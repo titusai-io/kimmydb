@@ -2696,9 +2696,11 @@ impl Engine {
             warn!(%error, "could not measure the swap register at open; its size reads 0 until the next retention pass");
         }
 
-        // Who the unbound stages are and the bytes they hold, for the gauges: a store that cannot be measured still opens and
-        // reads no stage until a retention pass or a commit that changes the register measures it.
-        engine.refresh_unbound_stages_or_warn(crate::walk::WalkScope::Background, true, "at open");
+        // Who the unbound stages are, for the gauges: the collections table and a point read of each stage's row, never a stage's
+        // documents. A stage after a crash during a large `$out` can hold millions of them, and a member must not read them all
+        // before it starts: the bytes are taken by the first retention pass. A store that cannot be measured still opens, and reads
+        // no stage until a retention pass or a commit that changes the register measures it.
+        engine.refresh_unbound_stages_or_warn(crate::walk::WalkScope::Background, false, "at open");
 
         // Last, so that the open's own transactions above (the rebuild of the loss records goes
         // through `begin_write`) are not refused by a halt that was in force when the store was

@@ -47,8 +47,8 @@ pub struct UnboundStageInfo {
     pub deadline: Hlc,
     /// Live documents currently stored in the stage (the kept live count, read by one point read).
     pub documents: u64,
-    /// Stored bytes held by the stage's rows in `DOCS`, as this member last measured them: at open, in each retention pass, and
-    /// never by a scrape or a describe. 0 for a stage that has not been measured yet.
+    /// Stored bytes held by the stage's rows in `DOCS`, as this member last measured them: in each retention pass, and
+    /// never at open, by a commit, a scrape or a describe. 0 for a stage that has not been measured yet.
     pub bytes: u64,
 }
 
@@ -271,8 +271,9 @@ impl Engine {
     }
 
     /// Measure who the alive unbound stages of this member are (the whole catalogue's, with every origin's), and store it for the
-    /// gauges. With `with_bytes`, also measure the bytes each holds, which reads every row of each stage: the open and the retention
-    /// pass ask it, a commit that changed the register does not (it keeps what was measured for a stage that is still unbound).
+    /// gauges. With `with_bytes`, also measure the bytes each holds, which reads every row of each stage: the retention pass asks it,
+    /// the open and a commit that changed the register do not (they keep what was measured for a stage that is still unbound, and
+    /// a stage not yet measured holds 0).
     ///
     /// Reads the generation of the register first, so a measure that a later commit has overtaken is not stored.
     pub(crate) fn refresh_unbound_stages(&self, scope: WalkScope, with_bytes: bool) -> Result<()> {
@@ -325,7 +326,7 @@ impl Engine {
         self.unbound_stages_summary_at(crate::physical_now_ms())
     }
 
-    /// Measure the unbound stages in full now (who they are and the bytes each holds), as the open and each retention pass do.
+    /// Measure the unbound stages in full now (who they are and the bytes each holds), as each retention pass does.
     /// For a caller that needs a reading that is current at a moment it chooses.
     pub fn measure_unbound_stages(&self) -> Result<()> {
         self.refresh_unbound_stages(WalkScope::Background, true)

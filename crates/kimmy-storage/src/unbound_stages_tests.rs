@@ -409,9 +409,10 @@ fn the_summary_moves_with_the_register_and_a_read_of_it_measures_nothing() {
     assert_eq!(summary(&a).count, 0, "abandoned");
 }
 
-/// What was measured of a stage's bytes is kept across a commit that changes the register, and measured again at the next open.
+/// What was measured of a stage's bytes is kept across a commit that changes the register. An open measures who the unbound stages
+/// are and reads no stage's documents: their bytes read 0 until the first retention pass takes them.
 #[test]
-fn the_bytes_of_a_stage_are_kept_across_a_register_commit_and_measured_at_open() {
+fn the_bytes_are_kept_across_a_register_commit_and_an_open_reads_no_stage_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kimmy.redb");
     let bytes = {
@@ -429,7 +430,18 @@ fn the_bytes_of_a_stage_are_kept_across_a_register_commit_and_measured_at_open()
     };
     let e = Engine::open(&path).unwrap();
     assert_eq!(summary(&e).count, 2, "the open measured who the stages are");
-    assert_eq!(summary(&e).total_bytes, bytes, "and what they hold");
+    assert_eq!(
+        summary(&e).total_bytes,
+        0,
+        "and read no row of either: nothing measured their bytes"
+    );
+    assert_eq!(
+        e.unbound_stages_for(DB, "orders", crate::WalkScope::Request).unwrap()[0].bytes,
+        0,
+        "describe reads the same"
+    );
+    e.collect_garbage(crate::RetentionPolicy::new(86_400, 86_400)).unwrap();
+    assert_eq!(summary(&e).total_bytes, bytes, "the first retention pass took them");
 }
 
 /// The cost of the reads as the register grows and as an unbound stage fills (ignored; run by name with `--nocapture`).

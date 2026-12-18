@@ -2150,7 +2150,7 @@ impl Metrics {
              # HELP kimmy_out_oldest_unbound_stage_age_seconds Seconds past its deadline, on this member's clock, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 while every stage is within its deadline, and 0 when none is held. Per member: a stage past its deadline is an orphan, so alert on this above 0, sustained.\n\
              # TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge\n\
              kimmy_out_oldest_unbound_stage_age_seconds {out_oldest_unbound_stage_age_seconds}\n\
-             # HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: at start and in each retention pass; 0 when none is held. Per member.\n\
+             # HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: in each retention pass, the first after start; 0 when none is held. Per member.\n\
              # TYPE kimmy_out_unbound_stage_bytes gauge\n\
              kimmy_out_unbound_stage_bytes {out_unbound_stage_bytes}\n\
              # HELP kimmy_commits Durable write transactions committed by the storage engine.\n\
@@ -4115,7 +4115,7 @@ kimmy_out_unbound_stages 8236
 # HELP kimmy_out_oldest_unbound_stage_age_seconds Seconds past its deadline, on this member's clock, of the oldest alive unbound `$out` stage held on this member (ADR-272, decision 15); 0 while every stage is within its deadline, and 0 when none is held. Per member: a stage past its deadline is an orphan, so alert on this above 0, sustained.
 # TYPE kimmy_out_oldest_unbound_stage_age_seconds gauge
 kimmy_out_oldest_unbound_stage_age_seconds 8237
-# HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: at start and in each retention pass; 0 when none is held. Per member.
+# HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: in each retention pass, the first after start; 0 when none is held. Per member.
 # TYPE kimmy_out_unbound_stage_bytes gauge
 kimmy_out_unbound_stage_bytes 8238
 # HELP kimmy_commits Durable write transactions committed by the storage engine.
