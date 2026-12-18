@@ -374,6 +374,95 @@ fn a_drop_made_elsewhere_and_met_by_the_writer_during_the_wait_abandons_the_out(
     );
 }
 
+/// A replicated database drop authored on another member, stamped above the stage's creation,
+/// reaches the writer while it waits to bind: the database drop buries both the target and the
+/// stage, and the bind reports `Dropped` without flipping.
+#[test]
+fn a_database_drop_made_elsewhere_above_the_stage_and_met_during_the_wait_reports_dropped() {
+    let mut pair = Pair::new(true);
+    let pending = pair.stage_on_a();
+    let stage_name = pending.physical().to_string();
+    let stage_created = pending.stage_meta().created;
+    tick();
+    assert!(pair.b.drop_database("app").unwrap());
+    let db_drop = everything(&pair.b)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.stamp.origin() == pair.b.origin())
+        .expect("premise: the peer authored a database drop entry");
+    assert!(
+        db_drop.stamp.hlc > stage_created,
+        "premise: the database drop is stamped above the stage's creation ({:?} > {:?})",
+        db_drop.stamp.hlc,
+        stage_created
+    );
+    pair.deliver_to(true);
+    assert_eq!(pair.withheld, 0, "premise: the database drop reached the writer");
+    assert!(
+        pair.a.get_collection("app", &stage_name).is_err(),
+        "premise: the database drop buried the stage"
+    );
+    let refused = pair.a.bind_out_stage(pending);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::OutTargetChanged { what: OutTargetChange::Dropped, .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(count_of(&pair.a, OpKind::BindCollection), 0, "must not flip");
+    assert_eq!(
+        count_of(&pair.a, OpKind::AbandonStage),
+        0,
+        "the stage was already buried by the database drop"
+    );
+    assert!(pair.a.resolve("app", "orders").is_err(), "target remains dropped");
+}
+
+/// A replicated database drop authored on another member, stamped below the stage's creation,
+/// reaches the writer while it waits to bind: the stage survives the drop, and the bind abandons
+/// the stage, reports `Dropped`, and does not flip.
+#[test]
+fn a_database_drop_made_elsewhere_below_the_stage_and_met_during_the_wait_abandons_the_out() {
+    let mut pair = Pair::new(true);
+    assert!(pair.b.drop_database("app").unwrap());
+    let db_drop = everything(&pair.b)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.stamp.origin() == pair.b.origin())
+        .expect("premise: the peer authored a database drop entry");
+    tick();
+    let pending = pair.stage_on_a();
+    let stage_name = pending.physical().to_string();
+    let stage_created = pending.stage_meta().created;
+    assert!(
+        db_drop.stamp.hlc < stage_created,
+        "premise: the database drop is stamped below the stage's creation ({:?} < {:?})",
+        db_drop.stamp.hlc,
+        stage_created
+    );
+    pair.deliver_to(true);
+    assert_eq!(pair.withheld, 0, "premise: the database drop reached the writer");
+    assert!(
+        pair.a.get_collection("app", &stage_name).is_ok(),
+        "premise: the stage survives a database drop stamped below its creation"
+    );
+    assert!(pair.a.resolve("app", "orders").is_err(), "premise: the target was dropped");
+    let refused = pair.a.bind_out_stage(pending);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::OutTargetChanged { what: OutTargetChange::Dropped, .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        (count_of(&pair.a, OpKind::BindCollection), count_of(&pair.a, OpKind::AbandonStage)),
+        (0, 1),
+        "must abandon the surviving stage and not flip"
+    );
+    assert!(pair.a.get_collection("app", &stage_name).is_err(), "the abandoned stage is buried");
+    assert!(pair.a.resolve("app", "orders").is_err(), "target remains dropped");
+}
+
 // -- Two members, one name ------------------------------------------------------------------------------------------------------------
 
 /// Two members each run a replacing `$out` of one name while they cannot reach each other: both bind, and after the exchange both
