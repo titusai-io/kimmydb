@@ -2759,6 +2759,26 @@ fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasti
         checks_inside: 0,
     }));
     // Bring `peer` to `mid`'s witnessed vector, then run the check both ways and fold it in.
+    let sync_empty_from = |to: &Engine, from: &Engine| {
+        let mine = to.witnessed_vector().unwrap();
+        let theirs = from.version_vector().unwrap();
+        let window = from
+            .entries_for_peer_holding(Hlc::ZERO, 100_000, Some(&mine), WalkScope::Background)
+            .unwrap();
+        to.apply_peer_window_into(
+            &theirs,
+            Some(&mine),
+            &window.entries,
+            PeerWindow {
+                scanned_to: window.scanned_to,
+                exhausted: window.exhausted,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut SyncOutcome::default(),
+        )
+        .unwrap();
+    };
     let check = {
         let (mid, peer, entries, seen) = (mid.clone(), peer.clone(), entries.clone(), seen.clone());
         move |inside: bool| {
@@ -2771,6 +2791,13 @@ fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasti
             if upto > s.applied_to_peer {
                 apply_window(&peer, &entries[s.applied_to_peer..upto]);
                 s.applied_to_peer = upto;
+            }
+            // Between windows, exchange empty peer-sync windows so member-local observations
+            // (such as `CollectionReplaced` appended on `BindCollection`) enter both witnessed
+            // vectors, matching how peers advertise their version vectors in a real cluster.
+            if !inside {
+                sync_empty_from(&mid, &peer);
+                sync_empty_from(&peer, &mid);
             }
             if inside {
                 s.checks_inside += 1;

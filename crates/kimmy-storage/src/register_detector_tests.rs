@@ -103,6 +103,33 @@ mod tests {
         apply_in_window(to, &entries, &theirs);
     }
 
+    /// Exchange peer-sync windows between `a` and `b` so member-local observations (such as
+    /// `CollectionReplaced` minted on `BindCollection`) enter both witnessed vectors.
+    fn sync_pair(a: &Engine, b: &Engine) {
+        for (to, from) in [(a, b), (b, a)] {
+            let mine = to.witnessed_vector().unwrap();
+            let theirs = from.version_vector().unwrap();
+            let window = from
+                .entries_for_peer_holding(Hlc::ZERO, 100_000, Some(&mine), WalkScope::Background)
+                .unwrap();
+            let mut outcome = SyncOutcome::default();
+            to.apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                &window.entries,
+                PeerWindow {
+                    scanned_to: window.scanned_to,
+                    exhausted: window.exhausted,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut outcome,
+            )
+            .unwrap();
+            assert!(outcome.unknown.is_none(), "unexpected unknown collection: {outcome:?}");
+        }
+    }
+
     /// Complete a whole-database snapshot pull from `sender` into `joiner`.
     fn pull_whole(joiner: &Engine, sender: &Engine) {
         let mut progress = SnapshotProgress::whole_database();
@@ -1563,6 +1590,7 @@ mod tests {
         let entries = all_entries(&a);
         let vv = a.version_vector().unwrap();
         apply_in_window(&b, &entries, &vv);
+        sync_pair(&a, &b);
 
         // Leg 1: Healthy equal-cut pair -> compared > 0, differs empty.
         let (ask_eq, rep_eq) = exchange_with_state(&a, &b);
@@ -1601,6 +1629,7 @@ mod tests {
             let (m2, _d2) = open_engine();
             apply_in_window(&m1, &entries, &vv);
             apply_in_window(&m2, &entries, &vv);
+            sync_pair(&m1, &m2);
             // Corrupt m2's applied collection metadata (change `definition_floor` on standing
             // stage row) WITHOUT changing any register fact, drop fact, or witnessed vector!
             {
@@ -1645,6 +1674,7 @@ mod tests {
             let (behind, _d2) = open_engine();
             apply_in_window(&ahead, &entries, &vv);
             apply_in_window(&behind, &entries, &vv);
+            sync_pair(&ahead, &behind);
             let _extra = ahead.create_collection(DB, "plain_ahead_only").unwrap();
             assert_ne!(
                 ahead.register_state_hash_ignoring_sweep_for_test(DB).unwrap(),
@@ -1703,6 +1733,7 @@ mod tests {
             let (other, _d2) = open_engine();
             apply_in_window(&dropped_side, &entries, &vv);
             apply_in_window(&other, &entries, &vv);
+            sync_pair(&dropped_side, &other);
             assert!(dropped_side.drop_database(DB).unwrap());
             let (ask1, rep1) = exchange_with_state(&dropped_side, &other);
             assert!(!ask1.witnessed_equals_cut);
@@ -1718,6 +1749,7 @@ mod tests {
             let (other, _d2) = open_engine();
             apply_in_window(&stage_side, &entries, &vv);
             apply_in_window(&other, &entries, &vv);
+            sync_pair(&stage_side, &other);
             let _s2 = stage_side
                 .create_stage(DB, "orders.__stg.inflight", MergePolicy::Document, future_deadline())
                 .unwrap();
@@ -2703,6 +2735,7 @@ mod tests {
         let sw_vv = sw_author.version_vector().unwrap();
         apply_in_window(&sw_a, &sw_entries, &sw_vv);
         apply_in_window(&sw_b, &sw_entries, &sw_vv);
+        sync_pair(&sw_a, &sw_b);
         {
             let txn = sw_b.begin_write(WriterHolder::Ddl).unwrap();
             let mark_stamp = Stamp::new(Hlc::new(5_000, 0), sw_b.node_id(), sw_b.epoch());
@@ -2862,6 +2895,9 @@ mod tests {
                 apply_in_window(member, std::slice::from_ref(entry), &all);
             }
         }
+        // `kept` minted a member-local `CollectionReplaced` when its binding took effect; exchange
+        // an empty peer window so both members sit at one witnessed cut without changing facts or state.
+        sync_pair(&lost, &kept);
         let served = |m: &Engine| m.resolve(DB, ORDERS).map(|r| r.physical.clone()).ok();
         assert_eq!(served(&lost), Some(ORDERS.to_string()), "premise: the abandon is final there");
         assert_eq!(served(&kept), Some(STAGE.to_string()), "premise: the other serves the stage");
