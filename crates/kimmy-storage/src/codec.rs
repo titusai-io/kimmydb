@@ -393,6 +393,7 @@ fn op_kind_tag(kind: OpKind) -> u8 {
         OpKind::AbandonStage => 16,
         OpKind::OutLossRecord => 17,
         OpKind::OutReplaced => 18,
+        OpKind::CollectionReplaced => 19,
     }
 }
 
@@ -416,6 +417,7 @@ fn op_kind_from_tag(tag: u8) -> Result<OpKind> {
         16 => OpKind::AbandonStage,
         17 => OpKind::OutLossRecord,
         18 => OpKind::OutReplaced,
+        19 => OpKind::CollectionReplaced,
         other => return Err(corrupt(&format!("unknown op kind {other}"))),
     })
 }
@@ -530,7 +532,7 @@ mod tests {
 
     /// Every kind and the tag it is stored under. The numbers are the stored format (storage schema
     /// 12 added 15, 16 and 17, schema 15 added 18) and are never renumbered or reused.
-    const OP_KIND_TAGS: [(OpKind, u8); 18] = [
+    const OP_KIND_TAGS: [(OpKind, u8); 19] = [
         (OpKind::Insert, 1),
         (OpKind::Update, 2),
         (OpKind::Replace, 3),
@@ -549,6 +551,7 @@ mod tests {
         (OpKind::AbandonStage, 16),
         (OpKind::OutLossRecord, 17),
         (OpKind::OutReplaced, 18),
+        (OpKind::CollectionReplaced, 19),
     ];
 
     #[test]

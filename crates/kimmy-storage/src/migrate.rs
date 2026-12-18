@@ -153,7 +153,8 @@ use crate::tables;
 /// record a member reported, since nothing before 0.65.0 mints one, so the step leaves them absent, which reads as empty, and the open
 /// that makes `OUT_LATE_FROM` finds no swapped name's write to judge: no row changes. A record that
 /// enters a member's state is told by an oplog entry of a kind of its own, `OutReplaced` (tag 18), a member's own observation that no
-/// store of schema 14 holds. The versions a snapshot page brought of a physical a swap buried (`OUT_RETAINED_VERSIONS`, tag 30) are
+/// store of schema 14 holds, and a binding that becomes visible on this member is told to database and cluster change streams by
+/// `CollectionReplaced` (tag 19), another member's own observation that no store of schema 14 holds and that never crosses the wire. The versions a snapshot page brought of a physical a swap buried (`OUT_RETAINED_VERSIONS`, tag 30) are
 /// the same: made by their first row, none in a store of schema 14. A tombstone keeps the `_id` of its document, whatever its
 /// collection's merge policy, from this release on: the one a store of schema 14 holds for a `document` collection's deleted document
 /// has an empty body, keeps no `_id`, and is read as it always was; no row changes.

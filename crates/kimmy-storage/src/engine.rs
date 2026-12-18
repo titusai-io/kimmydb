@@ -1430,6 +1430,10 @@ pub(crate) struct WriteTxn<'a> {
     /// The entries of a swap's loss records this transaction wrote, its records minted and its observations of records that entered
     /// this member's state: published by [`Self::commit`] once the inner commit has succeeded, and by nothing else.
     out_loss_written: parking_lot::Mutex<Vec<OplogEntry>>,
+    /// Member-local `CollectionReplaced` observations written when a binding took effect and became
+    /// visible in this transaction: published by [`Self::commit`] once the inner commit has
+    /// succeeded, and by nothing else.
+    collection_replaced_written: parking_lot::Mutex<Vec<OplogEntry>>,
     /// The bound-out burials the register made in this transaction (ADR-272, decision 5): finished by [`Self::commit`] once the
     /// inner commit has succeeded (their entry, if any, published; the rows handed to the purger; each announced once, under the buried
     /// physical's name), and by nothing else.
@@ -1664,6 +1668,12 @@ impl WriteTxn<'_> {
         self.out_loss_written.lock().push(entry);
     }
 
+    /// Note a member-local `CollectionReplaced` observation this transaction wrote, for the commit
+    /// to publish once it has landed.
+    pub(crate) fn note_collection_replaced(&self, entry: OplogEntry) {
+        self.collection_replaced_written.lock().push(entry);
+    }
+
     pub(crate) fn commit(mut self) -> Result<()> {
         // The one span in this crate, at the one place a write reaches the
         // disk. `commits_are_counted_at_one_chokepoint` already proves this is
@@ -1870,15 +1880,20 @@ impl WriteTxn<'_> {
                         .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            let out_loss_written = std::mem::take(&mut *self.out_loss_written.lock());
-            if !out_loss_written.is_empty() {
-                engine.publish(out_loss_written);
-            }
             if changes_collections {
                 engine.collections_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             if changes_register {
                 engine.register_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let collection_replaced_written =
+                std::mem::take(&mut *self.collection_replaced_written.lock());
+            if !collection_replaced_written.is_empty() {
+                engine.publish(collection_replaced_written);
+            }
+            let out_loss_written = std::mem::take(&mut *self.out_loss_written.lock());
+            if !out_loss_written.is_empty() {
+                engine.publish(out_loss_written);
             }
             // A commit by a class task is a local success and a beat (ADR-213).
             crate::class_step::commit_ok();
@@ -6423,6 +6438,7 @@ impl Engine {
             out_loss_dropped: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             flush_owed: std::sync::atomic::AtomicBool::new(false),
             out_loss_written: Default::default(),
+            collection_replaced_written: Default::default(),
             burials: Default::default(),
             swaps: Default::default(),
             joined: Default::default(),
@@ -8581,6 +8597,24 @@ impl Engine {
             && *stamp == effect
         {
             *txn.swaps.lock() += 1;
+            let detail = kimmy_core::CollectionReplacedDetail {
+                db: db.to_string(),
+                name: logical.to_string(),
+                binding_stamp: *stamp,
+            };
+            let entry = OplogEntry {
+                stamp: txn.engine().next_stamp(),
+                kind: OpKind::CollectionReplaced,
+                collection: CollectionId::derive(db, logical),
+                doc_id: None,
+                body: Some(
+                    bson::serialize_to_vec(&detail)
+                        .expect("CollectionReplacedDetail serializes to BSON"),
+                ),
+                meta: None,
+            };
+            crate::engine::append_oplog(txn, &entry)?;
+            txn.note_collection_replaced(entry);
         }
 
         let floor = definition_floor;

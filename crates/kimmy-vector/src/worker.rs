@@ -3528,6 +3528,7 @@ pub(crate) mod tests {
             OpKind::LossRecord,
             OpKind::OutLossRecord,
             OpKind::OutReplaced,
+            OpKind::CollectionReplaced,
         ] {
             assert!(!describes_a_change_to_embed(kind), "{kind:?} is no reason to embed again");
         }
