@@ -14214,7 +14214,14 @@ pub(crate) mod tests {
             .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
             .unwrap();
         apply_author_entries(&s, &stage_entries);
-        bind_orders_stage(&s, &author, &stage_entries, &stage.name);
+        let bind_hlc = bind_orders_stage(&s, &author, &stage_entries, &stage.name);
+        // Move the author's clock past the binding it stamped, so subsequent writes of the author
+        // sort above the bind regardless of wall clock.
+        author.engine.advance_clock_past(&Stamp::new(
+            bind_hlc,
+            author.engine.node_id(),
+            author.engine.epoch(),
+        ));
         let job = Job {
             id: "wh_marked".to_string(),
             url: String::new(),
@@ -14233,19 +14240,13 @@ pub(crate) mod tests {
             s.engine.resolve("shop", "orders").unwrap().meta.mark.for_webhooks().is_none(),
             "premise: the serving stage has no mark yet"
         );
-        assert!(pays(&s).due.mark.is_none(), "nothing is owed before a page applies state");
-        // The author writes to the stage, and S takes the stage by a page.
+        assert!(pays(&s).due.mark.is_none(), "nothing is owed before the serving stage is marked");
+        // The author writes to the stage above the bind, then writes a later entry to another
+        // collection. S applies the later entry first so its witnessed vector for the author moves
+        // past the stage write; when the stage write then arrives, it lands below what S has
+        // already witnessed and raises the serving stage's webhook mark deterministically.
         a_moment();
         author.engine.insert(&stage, bson::doc! { "_id": 11, "v": "paged" }).unwrap();
-        // S takes a later write of the author's by a page of another collection first, so the document comes under what S has
-        // already witnessed of the author: as state, with no arrival of its own
-        a_moment();
-        let notes = author
-            .engine
-            .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
-            .unwrap();
-        author.engine.insert(&notes, bson::doc! { "_id": 1, "n": 1 }).unwrap();
-        by_pages(&s, &author, notes.id);
         let late: Vec<_> = author
             .engine
             .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
@@ -14256,9 +14257,28 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(late.len(), 1, "premise: the document's own entry is the one S lacks");
+        assert!(late[0].stamp.hlc > bind_hlc, "premise: the stage write is stamped above the bind");
+        a_moment();
+        let notes = author
+            .engine
+            .create_collection_with_policy("shop", "notes", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        author.engine.insert(&notes, bson::doc! { "_id": 1, "n": 1 }).unwrap();
+        let notes_entries: Vec<_> = author
+            .engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.collection == notes.id)
+            .collect();
+        apply_author_entries(&s, &notes_entries);
+        assert!(
+            s.engine.witnessed_vector().unwrap().get(author.engine.origin()) > late[0].stamp.hlc,
+            "premise: S has already witnessed the author past the stage write"
+        );
         apply_author_entries(&s, &late);
         let raised = s.engine.resolve("shop", "orders").unwrap().meta.mark.for_webhooks();
-        assert!(raised.is_some(), "premise: the page raised the serving stage's mark");
+        assert!(raised.is_some(), "premise: the replayed write raised the serving stage's mark");
         let owed = pays(&s).due.mark;
         assert_eq!(
             owed.map(|(member, time)| (member, Some(time))),
