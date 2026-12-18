@@ -464,3 +464,73 @@ fn a_vector_configuration_made_on_another_member_during_the_job_is_discarded_on_
         );
     }
 }
+
+// -- What the real bind does to late writes and to the target's stream ------------------------------------------------------------------
+
+/// A write the other member made above the writer's bind, before the binding reached it, is lost to the swap: after the exchange it is not
+/// in the new physical, and both members hold its loss record.
+#[test]
+fn a_write_made_elsewhere_above_the_bind_before_the_binding_arrived_is_a_loss_record_on_both_members()
+ {
+    let mut pair = Pair::new(false);
+    pair.sever();
+    let pending = pair.stage_on_a();
+    let bind = pair.a.bind_out_stage(pending).expect("binds");
+    tick();
+    let on_b = pair.b.resolve("app", "orders").unwrap().meta;
+    pair.b.insert(&on_b, doc! { "_id": 3, "k": 3 }).unwrap();
+    let late = pair
+        .b
+        .read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind.is_document() && e.stamp.origin() == pair.b.origin())
+        .expect("the late write");
+    assert!(late.stamp > bind, "premise: the write is above the bind");
+    pair.heal();
+    pair.assert_converged();
+    assert_eq!(Pair::documents(&pair.a), ids(&[2]), "the late write is not in the new physical");
+    for (who, m) in [("writer", &pair.a), ("replica", &pair.b)] {
+        assert!(count_of(m, OpKind::OutLossRecord) >= 1, "{who}: holds the loss record entry");
+    }
+    let minted: u64 = [&pair.a, &pair.b]
+        .iter()
+        .map(|m| m.out_loss_records().iter().find(|(k, _)| *k == "late_write").unwrap().1)
+        .sum();
+    assert!(minted >= 1, "a member minted the record: {minted}");
+}
+
+/// On the writer itself, under its own bind and not a replicated one, a stream on the target ends with one `CollectionReplaced` and is
+/// never handed the binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_on_the_target_ends_with_collection_replaced_at_the_writers_own_bind() {
+    use crate::{ChangeEvent, InvalidateReason, WatchOptions, WatchScope};
+    let (a, _da) = engine();
+    let target = a.create_collection("app", "orders").unwrap();
+    a.insert(&target, doc! { "_id": 1, "k": 1 }).unwrap();
+    let mut stream = a
+        .watch(
+            WatchScope::Collection(kimmy_core::CollectionId::derive("app", "orders")),
+            WatchOptions::default(),
+        )
+        .expect("a stream opens");
+    let pending =
+        a.begin_out_stage("app", "orders", MergePolicy::Document, future(), true).unwrap();
+    a.insert(pending.stage_meta(), doc! { "_id": 2, "k": 2 }).unwrap();
+    a.bind_out_stage(pending).expect("binds");
+    let mut passed = Vec::new();
+    let ended = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next(&a)).await {
+            Err(_) | Ok(None) => break None,
+            Ok(Some(ChangeEvent::Change { entry, .. })) => {
+                passed.push((entry.kind, entry.collection))
+            }
+            Ok(Some(ChangeEvent::Invalidate { reason })) => break Some(reason),
+        }
+    };
+    assert_eq!(ended, Some(InvalidateReason::CollectionReplaced), "passed: {passed:?}");
+    assert!(
+        passed.iter().all(|(kind, _)| *kind != OpKind::BindCollection),
+        "no raw binding: {passed:?}"
+    );
+}
