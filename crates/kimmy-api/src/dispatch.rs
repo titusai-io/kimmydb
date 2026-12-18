@@ -13369,6 +13369,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// The tokenless row above, and B writes again after the registration, and A delivers that write. A's record then passes the
+    /// registration at B's origin, so B, which has no record of its own, adopts a place past what the registration holds there. CLAIM:
+    /// B still lowers the place to the registration there and not to nothing, and z, which B observed before the registration, is
+    /// not sent.
+    #[tokio::test]
+    async fn a_tokenless_member_whose_adopted_record_passes_the_registration_still_sends_no_observation_from_before_it()
+     {
+        let subscription = "wh_out_replaced_before_registration_adopted";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+        let (addr, receiver) = a_telling_receiver().await;
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B observed z");
+        let other = b.engine.get_collection("shop", "other").unwrap();
+        b.engine.insert(&other, bson::doc! { "_id": "u" }).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        register_seeded(
+            &a,
+            subscription,
+            a_tokenless_hook_listing(addr, &["insert", "outReplaced"]),
+        );
+        a_moment();
+        let registered_at = record_of(&a, subscription, &a)
+            .expect("premise: A holds the registration seed")
+            .get(b.engine.origin());
+        assert!(
+            registered_at > z[0].stamp.hlc,
+            "premise: the registration seed covers z at B's origin"
+        );
+        b.engine.insert(&other, bson::doc! { "_id": "v" }).unwrap();
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        write_of(&a, 1, "a");
+        a_keeping_pass(&a, node(0xAA), &mut Backoff::default()).await;
+        assert!(
+            record_of(&a, subscription, &a)
+                .is_some_and(|r| r.get(b.engine.origin()) > registered_at),
+            "premise: A delivered a write after B's, so its record is past the registration at B's origin"
+        );
+        let sent_by_a = receiver.told_from(0).len();
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        assert!(record_of(&b, subscription, &b).is_none(), "premise: B holds no record of its own");
+        for _ in 0..4 {
+            a_keeping_pass(&b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        assert!(
+            record_of(&b, subscription, &b).is_some(),
+            "control: B passed and wrote its own record"
+        );
+        let told = receiver.told_from(sent_by_a);
+        assert!(
+            !told.iter().any(|e| e["eventId"] == id.as_str()),
+            "CLAIM: z predates the registration and B does not send it; B's pass told {told:?}"
+        );
+    }
+
     /// The same with a receiver that keeps a token. Registered on A after z; A delivers first (its token covers z at B's origin);
     /// B takes over from it. CLAIM: z, from before the registration, is not sent.
     #[tokio::test]
