@@ -390,12 +390,14 @@ impl WebhookCollectionView {
     /// Whether `entry` belongs to this logical collection's visible timeline: matches the identity
     /// or any bound/recreated physical in its visible stamp window, never an unbound stage and
     /// never pre-flip staging writes. A write lost to a swap that this member observed is the
-    /// exception: it is judged by the name's identity alone, at any stamp.
+    /// exception: it is judged by its collection id alone, at any stamp, which is the name's
+    /// identity.
     pub fn matches_entry(&self, entry: &kimmy_core::OplogEntry) -> bool {
         // A write lost to a swap, which this member observed (`OutReplaced`), names the logical identity of its collection and keeps
         // it after the swap, and its stamp is the observation's, above the bind that buried the physical it was minted under. It is
-        // judged by that id alone, and not by the stamp windows of the physicals the name was bound to: a window would drop it for
-        // good once the flip is in effect.
+        // judged by its id alone, and not by the stamp windows of the physicals the name was bound to: a window would drop it for
+        // good once the flip is in effect. The id is matched against every physical of the view; an observation carries the
+        // identity, which is always one of them, so only the identity matches it.
         if entry.kind == kimmy_core::OpKind::OutReplaced {
             return self.physicals.iter().any(|p| p.id == entry.collection);
         }
