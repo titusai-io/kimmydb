@@ -8464,6 +8464,90 @@ pub(crate) mod tests {
         );
     }
 
+    /// **A replacement's `invalidate` waits for a change of the replaced collection held above the cap.** The world of
+    /// [`a_change_held_above_the_cap`]: g (f) is held by B under `Hold` above its cap, a change of the collection the name
+    /// answers from. B writes once of its own after g, and a stage another member made is bound above g, so T is the bind and
+    /// the collection that held g is the one the bind replaced. CLAIMS: while g stands above the cap, no `invalidate` is sent
+    /// and the held notice names g, though the window starts above g; after the cover, g, then ONE `invalidate`,
+    /// `CollectionReplaced` at T. Without the replaced collection among the ids asked for what is held, the `invalidate` goes
+    /// first and g, at or below what the receiver was told, is never sent.
+    #[tokio::test]
+    async fn a_replacements_invalidate_waits_for_a_change_of_the_replaced_collection_held_above_the_cap()
+     {
+        let subscription = "wh_replaced_held";
+        let (addr, receiver) = a_keeping_receiver().await;
+        let world = a_change_held_above_the_cap(subscription, hook_for(addr, true));
+        let o = world.f.stamp.origin();
+        let author_dir = tempfile::tempdir().unwrap();
+        let author = crate::state::tests::a_state(&author_dir);
+        // A write of B's own after g, so that the first pass carries B's place at its own origin above g and the next
+        // window starts above g: only the held list answers for g there.
+        a_moment();
+        let mine = write_elsewhere(&world.b, 99);
+        assert!(mine.stamp.hlc > world.f.stamp.hlc, "premise: B's own write is stamped above g");
+        a_moment();
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&world.b, &author, "orders.__stg.heldflip", 20, "staged");
+        let t = bind_orders_stage(&world.b, &author, &stage_entries, &stage.name);
+        assert_eq!(
+            world.b.engine.resolve("shop", "orders").unwrap().physical,
+            stage.name,
+            "premise: B flipped"
+        );
+        assert!(
+            world.f.stamp.hlc <= t
+                && world.b.engine.witnessed_vector().unwrap().get(o) < world.f.stamp.hlc,
+            "premise: g is at or below T, and still above B's cap: g {:?}, T {t}",
+            world.f.stamp
+        );
+        let held = world.b.engine.held_stamps_through(&[orders_id()], t, |_| true).unwrap();
+        assert!(held.contains(&world.f.stamp), "premise: g is held under the identity: {held:?}");
+
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let at = receiver.applied().len();
+        let next_start = the_next_windows_start(&world.b, &receiver, subscription);
+        assert!(
+            next_start.is_none_or(|start| start > world.f.stamp.hlc),
+            "premise: the second pass's window starts above g, or there is none: {next_start:?}, g {:?}; applied {:?}",
+            world.f.stamp,
+            applied_order_from(&receiver, 0)
+        );
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        let before_cover: Vec<String> = applied_order_from(&receiver, 0);
+        assert!(
+            !before_cover.iter().any(|e| e == "inv"),
+            "CLAIM: while g stands above the cap, no `invalidate` is sent: {before_cover:?}"
+        );
+        let listed = listed_on(&world.b, subscription);
+        assert_eq!(
+            listed["dropNoticeHeld"]["entry"].as_str(),
+            Some(event_id(&world.f).as_str()),
+            "CLAIM: the held notice names g: {listed}"
+        );
+
+        a_pull(&world.b, &world.w);
+        assert!(
+            world.b.engine.witnessed_vector().unwrap().get(o) >= world.f.stamp.hlc,
+            "premise: the cover raises B's vector past g"
+        );
+        for _ in 0..3 {
+            a_keeping_pass(&world.b, node(0xBB), &mut Backoff::default()).await;
+        }
+        let after = receiver.applied().get(at..).unwrap_or_default().to_vec();
+        let g_at = after.iter().position(|e| e["eventId"] == event_id(&world.f).as_str());
+        let invalidates: Vec<&serde_json::Value> =
+            after.iter().filter(|e| e["operationType"] == "invalidate").collect();
+        let inv_at = after.iter().position(|e| e["operationType"] == "invalidate");
+        assert!(
+            matches!((g_at, inv_at), (Some(g), Some(i)) if g < i) && invalidates.len() == 1,
+            "CLAIM: after the cover, g, then ONE invalidate: {:?}",
+            applied_order_from(&receiver, at)
+        );
+        assert_eq!(invalidates[0]["reason"], "CollectionReplaced", "{:?}", invalidates[0]);
+        assert_eq!(invalidates[0]["clusterTime"].as_str(), Some(t.to_string().as_str()));
+    }
+
     /// The `invalidate`s, `CollectionDropped`, that `heard` carried: a drop's notices.
     fn drop_notices(heard: &[Heard]) -> usize {
         heard
