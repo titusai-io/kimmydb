@@ -1144,7 +1144,8 @@ impl crate::Engine {
                         kept.push((id, loss));
                     } else if !holds(txn, &key_of(name_of(&loss), &loss, &id)?, loss.physical)? {
                         // a cell held already is found again by the state of a later write; it is counted when the cell that outranks it
-                        // enters and evicts it, and refused only if it is not here to be evicted
+                        // enters and evicts it, and refused only if it is not here to be evicted. A cell held that is pending (waiting for the
+                        // burial of its physical) is not in the window's rows: it is judged when it is promoted, not counted here
                         txn.note_out_loss_dropped(Dropped::Outranked);
                     }
                 }
