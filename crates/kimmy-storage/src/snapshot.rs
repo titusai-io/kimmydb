@@ -7335,6 +7335,63 @@ mod tests {
         txn.commit().unwrap();
     }
 
+    /// The first page of a pull restages only when the staging is not already what its news is, and "what its news is" is the keys and
+    /// the bodies: an earlier pull from the same sender and scope that left the same keys with other bodies is not the page's news, or
+    /// the page's carry would be lost. A staging that is exactly the rows is, and so is none of it for no rows; a row more or fewer,
+    /// or one body different, is not.
+    #[test]
+    fn a_staging_with_the_same_keys_and_other_bodies_is_not_the_news_of_a_page() {
+        let (e, _d) = engine();
+        let (this, other) = (NodeId::from_bytes([1; 16]), NodeId::from_bytes([2; 16]));
+        let scope = None;
+        let prefix = carry_stage_prefix(this, scope);
+        let held =
+            |bodies: &[(u8, &[u8], &[u8])]| -> std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>> {
+                bodies
+                    .iter()
+                    .map(|(tag, key, body)| ((*tag, key.to_vec()), body.to_vec()))
+                    .collect()
+            };
+        let db = e.db();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
+            for (tag, key, body) in [
+                (CARRY_OUT_RETAINED, b"a".as_slice(), b"one".as_slice()),
+                (CARRY_OUT_KEPT_ENTRY, b"b".as_slice(), b"two".as_slice()),
+            ] {
+                table.insert(carry_stage_key(&prefix, tag, key).as_slice(), body).unwrap();
+            }
+            // another pull's staging is no part of this one's
+            let theirs = carry_stage_prefix(other, scope);
+            table
+                .insert(
+                    carry_stage_key(&theirs, CARRY_OUT_RETAINED, b"z").as_slice(),
+                    b"nine".as_slice(),
+                )
+                .unwrap();
+        }
+        let same =
+            held(&[(CARRY_OUT_RETAINED, b"a", b"one"), (CARRY_OUT_KEPT_ENTRY, b"b", b"two")]);
+        assert!(carry_stage_is(&txn, &prefix, &same).unwrap(), "the staging as it is");
+        let other_body =
+            held(&[(CARRY_OUT_RETAINED, b"a", b"one"), (CARRY_OUT_KEPT_ENTRY, b"b", b"other")]);
+        assert!(
+            !carry_stage_is(&txn, &prefix, &other_body).unwrap(),
+            "CLAIM: the same keys with one body changed is not the staging"
+        );
+        let fewer = held(&[(CARRY_OUT_RETAINED, b"a", b"one")]);
+        assert!(!carry_stage_is(&txn, &prefix, &fewer).unwrap(), "a row the news does not name");
+        let more = held(&[
+            (CARRY_OUT_RETAINED, b"a", b"one"),
+            (CARRY_OUT_KEPT_ENTRY, b"b", b"two"),
+            (CARRY_OUT_KEPT_ENTRY, b"c", b"three"),
+        ]);
+        assert!(!carry_stage_is(&txn, &prefix, &more).unwrap(), "a row the staging lacks");
+        assert!(!carry_stage_is(&txn, &prefix, &held(&[])).unwrap(), "no news, a staging of rows");
+        txn.commit().unwrap();
+    }
+
     #[test]
     fn a_snapshot_definition_under_a_taken_name_settles_on_the_later_stamp() {
         // The snapshot route follows the rule the replicated `CreateIndex`
