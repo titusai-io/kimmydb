@@ -613,3 +613,167 @@ fn peer_and_webhook_scans_never_include_collection_replaced_and_bad_body_is_igno
         }
     }
 }
+
+#[tokio::test]
+async fn two_parked_bindings_with_history_duplicate_released_together_emit_for_visible() {
+    let (m, _d) = member_with_orders_and_other();
+    let (p1, _dp1) = engine();
+    let (p2, _dp2) = engine();
+    let staged1 = make_peer_stage(&p1, FIRST);
+    let staged2 = make_peer_stage(&p2, SECOND);
+    window(&m, &staged1);
+    window(&m, &staged2);
+    let mut live = m.watch(WatchScope::Database(DB.into()), WatchOptions::default()).unwrap();
+
+    let base = next_wall_above(&m);
+    // Park a later duplicate binding of FIRST and a binding of SECOND ahead of position, then
+    // deliver the earlier binding of FIRST in position so both parked bindings wait for the grant.
+    let bind1_early = bind_entry(&p1, FIRST, base + 5);
+    let bind2 = bind_entry(&p2, SECOND, base + 10);
+    let bind1_dup = bind_entry(&p1, FIRST, base + 20);
+    m.apply_batch(std::slice::from_ref(&bind1_dup)).expect("dup parks");
+    m.apply_batch(std::slice::from_ref(&bind2)).expect("bind2 parks");
+    window(&m, std::slice::from_ref(&bind1_early));
+    assert_eq!(m.resolve(DB, "orders").unwrap().physical, FIRST);
+    assert_eq!(m.out_swaps(), 1);
+
+    match tokio::time::timeout(Duration::from_secs(2), live.next(&m)).await.unwrap().unwrap() {
+        ChangeEvent::Change { entry, .. } => {
+            assert_eq!(entry.kind, OpKind::CollectionReplaced);
+            assert_eq!(decode_detail(&entry).binding_stamp, bind1_early.stamp);
+        }
+        other => panic!("expected first CollectionReplaced, got {other:?}"),
+    }
+
+    // Release both bind2 (becomes visible) and bind1_dup (history) in one grant transaction.
+    let mut vv = VersionVector::default();
+    vv.observe(bind2.stamp);
+    vv.observe(bind1_dup.stamp);
+    m.absorb_version_vector(&vv).expect("grant releases both");
+    assert_eq!(
+        m.resolve(DB, "orders").unwrap().physical,
+        SECOND,
+        "premise: SECOND became visible via bind2"
+    );
+
+    write_to(&m, DB, "other", "s_done");
+    let events = entries_before(&mut live, &m, "s_done").await;
+    let crs: Vec<CollectionReplacedDetail> = events
+        .iter()
+        .filter(|(e, _)| e.kind == OpKind::CollectionReplaced)
+        .map(|(e, _)| decode_detail(e))
+        .collect();
+    assert_eq!(
+        crs,
+        vec![CollectionReplacedDetail {
+            db: DB.into(),
+            name: "orders".into(),
+            binding_stamp: bind2.stamp,
+        }],
+        "bind2 became visible and must emit CollectionReplaced; out_swaps={}",
+        m.out_swaps()
+    );
+    assert_eq!(m.out_swaps(), 2, "bind2 became visible and must count a swap");
+}
+
+#[tokio::test]
+async fn two_distinct_parked_stages_released_together_emit_collection_replaced_for_visible() {
+    let (m, _d) = member_with_orders_and_other();
+    let (p1, _dp1) = engine();
+    let (p2, _dp2) = engine();
+    let staged1 = make_peer_stage(&p1, FIRST);
+    let staged2 = make_peer_stage(&p2, SECOND);
+    window(&m, &staged1);
+    window(&m, &staged2);
+    let mut live = m.watch(WatchScope::Database(DB.into()), WatchOptions::default()).unwrap();
+
+    let base = next_wall_above(&m);
+    let bind1 = bind_entry(&p1, FIRST, base + 20);
+    let bind2 = bind_entry(&p2, SECOND, base + 10);
+    m.apply_batch(std::slice::from_ref(&bind1)).expect("bind1 parks");
+    m.apply_batch(std::slice::from_ref(&bind2)).expect("bind2 parks");
+
+    let abandon1 = OplogEntry {
+        stamp: Stamp::new(Hlc::new(base + 15, 0), p1.node_id(), p1.epoch()),
+        kind: OpKind::AbandonStage,
+        collection: id(FIRST),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&kimmy_core::StageAbandon {
+                db: DB.into(),
+                physical: FIRST.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    window(&m, std::slice::from_ref(&abandon1));
+
+    // Grant releases both bind2 (visible) and bind1 (history above abandon1) in one transaction.
+    let mut vv = VersionVector::default();
+    vv.observe(bind2.stamp);
+    vv.observe(bind1.stamp);
+    m.absorb_version_vector(&vv).expect("grant releases both");
+    assert_eq!(m.resolve(DB, "orders").unwrap().physical, SECOND, "premise: SECOND is visible");
+
+    write_to(&m, DB, "other", "s_distinct");
+    let events = entries_before(&mut live, &m, "s_distinct").await;
+    let crs: Vec<CollectionReplacedDetail> = events
+        .iter()
+        .filter(|(e, _)| e.kind == OpKind::CollectionReplaced)
+        .map(|(e, _)| decode_detail(e))
+        .collect();
+    assert_eq!(
+        crs,
+        vec![CollectionReplacedDetail {
+            db: DB.into(),
+            name: "orders".into(),
+            binding_stamp: bind2.stamp,
+        }],
+        "bind2 became visible and must emit CollectionReplaced; out_swaps={}",
+        m.out_swaps()
+    );
+    assert_eq!(m.out_swaps(), 1, "bind2 became visible and must count 1 swap");
+}
+
+#[tokio::test]
+async fn snapshot_join_with_prior_parked_binding_emits_no_collection_replaced() {
+    let (src, _ds) = member_with_orders_and_other();
+    let (joiner, _dj) = engine();
+    let _ = joiner.create_collection(DB, "orders").unwrap();
+    let _ = joiner.create_collection(DB, "other").unwrap();
+
+    let pending = src.begin_out_stage(DB, "orders", MergePolicy::Document, future(), true).unwrap();
+    src.insert(pending.stage_meta(), doc! { "_id": "staged" }).unwrap();
+    later();
+    let bind_stamp = src.bind_out_stage(pending).unwrap();
+
+    // Joiner receives the stage entries and parks the bind ahead of position before snapshot join.
+    let src_entries = everything(&src);
+    let stage_entries: Vec<_> = src_entries
+        .iter()
+        .filter(|e| e.collection == id(&src.resolve(DB, "orders").unwrap().physical))
+        .cloned()
+        .collect();
+    let bind_entry = src_entries
+        .iter()
+        .find(|e| e.kind == OpKind::BindCollection && e.stamp == bind_stamp)
+        .cloned()
+        .unwrap();
+    joiner.apply_batch(&stage_entries).unwrap();
+    joiner.apply_batch(std::slice::from_ref(&bind_entry)).unwrap();
+
+    let mut progress = SnapshotProgress::whole_database();
+    while !progress.is_complete() {
+        let page = src.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        joiner.apply_snapshot_page(src.node_id(), &mut progress, &page).unwrap();
+    }
+    assert_eq!(joiner.out_swaps(), 0, "snapshot join must count no live swap");
+    let cr_in_log: Vec<OplogEntry> = joiner
+        .read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == OpKind::CollectionReplaced)
+        .collect();
+    assert!(cr_in_log.is_empty(), "snapshot join must write no CollectionReplaced: {cr_in_log:?}");
+}

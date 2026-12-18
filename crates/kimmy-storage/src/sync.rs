@@ -4722,8 +4722,11 @@ impl Engine {
                 && let Some((db, logical)) =
                     crate::register::parked_target(&txn, &entry.stamp, &entry.kind, body)?
             {
-                crate::register::release(&txn, &db, &logical, &entry.stamp)?;
-                txn.note_register_effect(&db, &logical, entry.stamp);
+                if crate::register::release(&txn, &db, &logical, &entry.stamp)?
+                    .is_some_and(|put| put.took_effect())
+                {
+                    txn.note_register_effect(&db, &logical, entry.stamp);
+                }
                 crate::register::check_released_took_effect(&txn, &entry.stamp)?;
             }
             txn.commit()?;
