@@ -14190,16 +14190,16 @@ pub(crate) mod tests {
     }
 
     /// **The mark a webhook owes is that of the physical collection the name is served by.** After a flip the identity is
-    /// buried: its mark is gone with it, and a read by the logical name reaches the stage. A page that applies state to the
-    /// serving stage with no event raises its mark, and the receiver is owed it; read from the identity's own row, nothing
-    /// would be.
+    /// buried: its mark is gone with it, and a read by the logical name reaches the stage. A replayed write below the
+    /// member's witnessed vector raises the serving stage's webhook mark, and the receiver is owed it; read from the
+    /// identity's own row, nothing would be.
     #[tokio::test]
     async fn the_mark_a_page_raises_on_the_stage_a_flipped_name_is_served_by_is_owed() {
         let (sd, cd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let s = crate::state::tests::a_state(&sd);
         let author = crate::state::tests::a_state(&cd);
         s.engine.create_collection("shop", "orders").unwrap();
-        // a field collection takes a page's document as state, which raises its mark
+        // a field collection raises its webhook mark when a replayed write lands below what S already witnessed
         let stage = author
             .engine
             .create_stage(
