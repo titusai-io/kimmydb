@@ -866,3 +866,73 @@ async fn aborted_write_txn_publishes_no_collection_replaced_and_corrupt_body_ski
         "aborted tx published nothing and corrupt CollectionReplaced was safely skipped"
     );
 }
+
+#[test]
+fn own_origin_bind_window_preserves_bind_entry_and_stamps_observation_above_binding() {
+    // Own-origin replay whose BindCollection stamp equals what `next_stamp()` would hand out next
+    // must never have its oplog row overwritten by the member-local CollectionReplaced observation,
+    // and the observation must sort strictly above the binding stamp even when the binding sits
+    // ahead of physical time.
+    let (m, _d) = member_with_orders_and_other();
+    m.create_stage(DB, FIRST, MergePolicy::Document, future()).unwrap();
+
+    // Advance the clock ahead of wall time so `next_stamp()` deterministically yields `base.successor()`.
+    let base = Hlc::new(physical_now_ms() + 2_000, 0);
+    m.advance_clock_past(&Stamp::new(base, m.node_id(), m.epoch()));
+    let exact_next = Stamp::new(base.successor(), m.node_id(), m.epoch());
+    let bind1 = OplogEntry {
+        stamp: exact_next,
+        kind: OpKind::BindCollection,
+        collection: id("orders"),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: "orders".into(),
+                physical: FIRST.into(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    window(&m, std::slice::from_ref(&bind1));
+
+    let peer_entries = everything(&m);
+    assert!(
+        peer_entries.iter().any(|e| e.kind == OpKind::BindCollection && e.stamp == bind1.stamp),
+        "BindCollection at exact_next must survive in OPLOG and remain shippable to peers"
+    );
+    let arrival = m.read_arrival_from(0, 1000).unwrap();
+    let cr1 = arrival
+        .iter()
+        .find(|e| {
+            e.kind == OpKind::CollectionReplaced && decode_detail(e).binding_stamp == bind1.stamp
+        })
+        .expect("CollectionReplaced emitted for bind1");
+    assert!(
+        cr1.stamp > bind1.stamp,
+        "CollectionReplaced stamp {:?} must sort strictly above binding stamp {:?}",
+        cr1.stamp,
+        bind1.stamp
+    );
+
+    // A remote binding ahead of physical time must also stamp CollectionReplaced strictly above the bind.
+    let (peer, _dp) = engine();
+    let staged2 = make_peer_stage(&peer, SECOND);
+    window(&m, &staged2);
+    let bind2 = bind_entry(&peer, SECOND, base.wall_ms + 1_000);
+    window(&m, std::slice::from_ref(&bind2));
+    let arrival2 = m.read_arrival_from(0, 1000).unwrap();
+    let cr2 = arrival2
+        .iter()
+        .find(|e| {
+            e.kind == OpKind::CollectionReplaced && decode_detail(e).binding_stamp == bind2.stamp
+        })
+        .expect("CollectionReplaced emitted for bind2");
+    assert!(
+        cr2.stamp > bind2.stamp,
+        "CollectionReplaced stamp {:?} must sort strictly above remote binding stamp {:?}",
+        cr2.stamp,
+        bind2.stamp
+    );
+}

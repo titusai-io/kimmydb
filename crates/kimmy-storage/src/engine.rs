@@ -8615,7 +8615,11 @@ impl Engine {
                 binding_stamp: *stamp,
             };
             let entry = OplogEntry {
-                stamp: txn.engine().next_stamp(),
+                // Stamp strictly above the binding itself: replicated apply commits before calling
+                // `witness(&entry.stamp)`, so an own-origin replay would otherwise collide with
+                // and overwrite the BindCollection row in `OPLOG`, and a remote binding ahead of
+                // local wall time would otherwise sort after its own observation.
+                stamp: txn.engine().next_stamp_above(Some(*stamp)),
                 kind: OpKind::CollectionReplaced,
                 collection: CollectionId::derive(db, logical),
                 doc_id: None,
