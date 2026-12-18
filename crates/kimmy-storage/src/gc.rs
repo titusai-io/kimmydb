@@ -123,8 +123,8 @@ impl Engine {
         if let Err(error) = self.refresh_register_carry_at(now_ms) {
             warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
         }
-        // The unbound stages' bytes, measured here and at open: a scrape reads the stored figure and walks no stage. Not a
-        // step that can fail the pass.
+        // The unbound stages' bytes, measured here and not at open, so that a start does not read every row of every stage: a
+        // scrape reads the stored figure and walks no stage. Not a step that can fail the pass.
         self.refresh_unbound_stages_or_warn(
             crate::walk::WalkScope::Background,
             true,

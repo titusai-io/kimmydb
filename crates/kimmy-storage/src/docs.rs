@@ -723,7 +723,7 @@ impl Engine {
     /// The stored bytes (key and value lengths across `DOCS`, deleted records included) of one physical collection, inside the
     /// caller's read transaction. Reads no record's content, so a record that does not decode is counted and never fails the walk.
     ///
-    /// Stop-aware via `open_walk_table`. Only the measure of the unbound stages asks it (ADR-272, decision 15): at open and in each
+    /// Stop-aware via `open_walk_table`. Only the measure of the unbound stages asks it (ADR-272, decision 15): in each
     /// retention pass, never on a scrape or a describe.
     pub(crate) fn collection_doc_bytes_in(
         &self,

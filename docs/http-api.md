@@ -623,8 +623,9 @@ stage's hidden physical name), `node` and `epoch` (the creating origin),
 deadline HLC, in the same form), `agePastDeadlineSeconds` (whole seconds past
 `deadline` on this member's clock, `0` before it), `documents` (live documents
 stored in the stage), `bytes` (stored bytes in `DOCS`, keys and values only, as
-this member last measured them: at start and in each retention pass, so a stage
-that is still filling can read less than it holds), and `removal`, which is the
+this member last measured them: in each retention pass, the first after start,
+so a stage that is still filling can read less than it holds, and a stage no pass
+has measured reads `0`), and `removal`, which is the
 sentence ``removed by the next `$out`, drop or creation of `<name>` made after
 `<deadline>` ``. A stage whose name was dropped within its deadline is not listed
 here, since the name answers `404`: the gauges show it, and creating the name
