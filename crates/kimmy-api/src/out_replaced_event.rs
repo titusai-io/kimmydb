@@ -90,7 +90,7 @@ pub fn out_replaced_event_id_at(
 }
 
 /// A stamp as a client reads it, in the form the webhooks' `eventId` of a document event uses: `hlc-node-epoch`.
-fn stamp_text(stamp: &Stamp) -> String {
+pub(crate) fn stamp_text(stamp: &Stamp) -> String {
     format!("{}-{}-{}", stamp.hlc, stamp.node, stamp.epoch.to_hex())
 }
 

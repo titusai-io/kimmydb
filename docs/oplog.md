@@ -319,6 +319,10 @@ enters its state (its own mint, a record taken in position, or the burial of the
 body is the record's, and its `collection` and `doc_id` are the record's. A replicated record's arrival is never what
 tells of it.
 
+Another member-local observation tells database and cluster change streams when a replacing `$out` binding becomes
+visible on this member: `CollectionReplaced` (19, storage schema 15), never replicated to peers and never delivered to
+webhooks. Its body is `{ db, name, binding_stamp }`, its `collection` is the logical name's id, and `doc_id` is absent.
+
 A stage is created by an ordinary `CreateCollection` whose body also carries `stage: { deadline }`: the hidden
 physical's creation, with the target's merge policy, and the deadline a binding of it may not pass. No new kind.
 

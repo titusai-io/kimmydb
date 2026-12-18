@@ -69,14 +69,14 @@ writes once there are any.
   Streams deliver the entries of the physical collection the name is served by,
   and of no other. So whether such a write was delivered depends on whether this
   member read it before it applied the bind: read before, it was; read after, it
-  is not. A later release tells a client to resync here with a `replaced`
-  invalidate; until then, resync as below. Each member judges by its own state,
-  so two members' streams differ while one has made a bind visible and the other
-  has not. **A swap changes the name's contents with no event on these
-  streams:** when a replacing `$out` binds its stage, or a recreation's physical
-  collection takes the name, the documents the name served before are gone and
-  the stage's are there, and a database or cluster stream says neither; it goes
-  on with the writes made to the name after it. Resync as below.
+  is not. Each member judges by its own state, so two members' streams differ
+  while one has made a bind visible and the other has not. **A replacing `$out`
+  delivers a non-terminal `collectionReplaced` event on these streams**
+  ([below](#collectionreplaced)): when a replacing `$out`'s binding takes effect
+  and becomes visible on this member, database and cluster streams emit one
+  `collectionReplaced` event naming the logical collection and the binding's
+  stamp, and stay open for writes made to the new collection afterwards. A
+  recreation after a drop still changes the name without an event.
 - **Vectors.** A vector collection's (`<collection>.__vectors`) events are
   carried, including while it is settling, when a read of it by its name is
   refused `503 vectors_settling`. Where a stage or a recreation's physical collection
@@ -86,15 +86,15 @@ writes once there are any.
 - **Not ended by a collection's mark, or by a swap.** A collection's stream ends
   when the member changes the collection with no event it was handed (a sweep, a
   snapshot page, a repair: `Invalidate{StateApplied}` or
-  `Invalidate{CollectionDropped}`, [below](#a-change-a-stream-was-never-handed-ends-it)).
-  A database or cluster stream is not ended by it, nor by a swap (above), so its
-  watcher can miss state that arrived without events, and a stream open across a
-  swap is in the same position as one open across a mark. A client that must
-  hold what the member holds resyncs when it has reason to doubt its copy (after
-  a replacing `$out` into a collection it holds, say): it opens a new stream,
-  reads the collections again, then applies the stream's events. One that must
-  be told of a mark watches each collection instead, and resyncs that collection
-  when its stream ends.
+  `Invalidate{CollectionDropped}`, [below](#a-change-a-stream-was-never-handed-ends-it)),
+  or when a replacing `$out` swaps it (`Invalidate{CollectionReplaced}`). A
+  database or cluster stream is not ended by either. For a replacing `$out`,
+  these streams deliver one non-terminal `collectionReplaced` event per visible
+  binding ([below](#collectionreplaced)) so a mirroring consumer knows to re-read
+  that collection and continue applying events after the event's `resumeToken`.
+  A collection's mark (or a recreation after a drop) still emits no event on
+  these streams: a client that must be told of a mark watches each collection
+  instead, and resyncs that collection when its stream ends.
 
 Each event is one JSON text frame:
 
@@ -115,7 +115,7 @@ Each event is one JSON text frame:
 | `full_document=true` | Include the post-image on every event |
 
 `operationType` is `insert`, `update`, `replace`, `delete`, `uniqueViolation`,
-`unkeyedDocument`, `conflictResolved`, `outReplaced`, or `invalidate`. Requires the `watch` action on the collection — which is
+`unkeyedDocument`, `conflictResolved`, `outReplaced`, `collectionReplaced`, or `invalidate`. Requires the `watch` action on the collection — which is
 **not** implied by `read`. See [Security](security.md).
 
 **On a `field` collection an event is what the member holds, not the write**
@@ -322,6 +322,26 @@ enters the member's state, which is when the replaced collection is buried there
 - **A rewind reports none**, and the record a rewound member holds is not announced again.
 
 A [webhook](webhooks.md#lost-writes-outreplaced) subscription that lists `outReplaced` in its `operations` is sent the same event too.
+
+### `collectionReplaced`
+
+When a replacing `$out` binding takes effect and becomes visible on this member ([ADR-272](decisions.md), decision 10), database- and cluster-scoped change streams emit a non-terminal `collectionReplaced` event and stay open for writes to the replacement collection:
+
+```json
+{
+  "operationType": "collectionReplaced",
+  "database": "shop",
+  "collection": "orders",
+  "resumeToken": "…",
+  "clusterTime": "1762300000000.0",
+  "bindingStamp": "1762300000000.0-9d5200f2-…-0000…"
+}
+```
+
+- **Database and cluster streams only.** A collection-scoped stream ends with `Invalidate{CollectionReplaced}` ([below](#a-replacing-out-ends-collection-streams-with-collectionreplaced)) and never receives `collectionReplaced`. Webhooks receive `invalidate` (`reason: "CollectionReplaced"`) instead.
+- **Once per visible binding on this member.** The event is recorded as a member-local observation when a binding takes effect and becomes the name's visible physical (at a local bind, an in-position replicated bind, or when a parked binding is released and takes effect). A parked binding emits nothing while parked, and an abandoned, superseded, or losing binding emits nothing; a snapshot join emits nothing.
+- **Non-terminal and resumable.** The WebSocket stays open and continues delivering subsequent writes to the replacement collection. Resuming with `resume_after` set to the event's `resumeToken` does not repeat `collectionReplaced` and continues with later writes; opening with `from_start=true` delivers each retained flip's `collectionReplaced` once in history order.
+- **Per-member observation.** Because each member records the observation when the binding becomes visible on that member, two members that flip at different times emit `collectionReplaced` at their own `clusterTime` with the same `bindingStamp`.
 
 ---
 
@@ -553,7 +573,8 @@ open collection stream on that physical collection ends with a single
 that lagged behind the member's burial notices is judged from the member's register
 instead, and ends with the same reason where the replacement is the name's latest
 removal on that member. Database- and cluster-scoped streams are not ended by a
-replacement.
+replacement; they receive a non-terminal [`collectionReplaced`](#collectionreplaced)
+event instead and continue delivering writes to the replacement collection.
 
 **The reason is the member's own.** A member tells the end of a stream from what its
 register holds when the stream ends. A member that holds the bind and no later removal
