@@ -1540,24 +1540,8 @@ impl Engine {
         kept_by_the_page: bool,
         cause: crate::ended_marks::Cause,
     ) -> Result<Dropped> {
-        let shadow_name = kimmy_core::vector_meta::shadow_name(name);
-        if kimmy_core::vector_meta::is_shadow(name) {
-            if let Some(kept) = self.judge_a_shadows_drop_by_its_parent(
-                db,
-                name,
-                dropped,
-                stop,
-                crate::ended_marks::cause_for_the_shadow(cause),
-            )? {
-                return Ok(kept);
-            }
-            return Ok(Dropped::Buried(self.drop_collection_inner_as(
-                db,
-                name,
-                Some(dropped),
-                cause,
-            )?));
-        }
+        let is_shadow = kimmy_core::vector_meta::is_shadow(name);
+        let shadow_name = (!is_shadow).then(|| kimmy_core::vector_meta::shadow_name(name));
         // Nothing to bury, answered without taking the writer. Only that: what is
         // buried is read again under the writer below.
         match self.get_collection(db, name) {
@@ -1580,7 +1564,10 @@ impl Engine {
             crate::sync::race_hooks::absorbed(crate::sync::race_hooks::Race::Burial);
             return Ok(Dropped::Buried(false));
         };
-        let mut shadow = read_collection(&txn, db, &shadow_name)?;
+        let mut shadow = match shadow_name.as_deref() {
+            Some(shadow_name) => read_collection(&txn, db, shadow_name)?,
+            None => None,
+        };
         // A stage never takes the survivors path (ADR-272, decision 9): a row stamped after the drop kept the
         // stage and its stage meta, the author's valid binding then made a partial output visible, and divergence repair spread it.
         // It is buried whole at the drop, whatever it holds. This is the one place every route to a drop passes: the sweep of a
@@ -1663,8 +1650,11 @@ impl Engine {
         hooks::took_the_survivors_path();
         notify.buried(self, db, name, &ids);
         let end = self.sweep_until_with(db, name, dropped, stop, kept_by_the_page)?;
-        if end.survived && self.get_collection(db, &shadow_name).is_ok() {
-            self.sweep_until_with(db, &shadow_name, dropped, stop, kept_by_the_page)?;
+        if end.survived
+            && let Some(shadow_name) = shadow_name.as_deref()
+            && self.get_collection(db, shadow_name).is_ok()
+        {
+            self.sweep_until_with(db, shadow_name, dropped, stop, kept_by_the_page)?;
         }
         // Two lines, because the survivors path is taken whenever the collection might
         // hold something stamped after the drop (its digest row is above it, or absent),
@@ -1703,15 +1693,24 @@ impl Engine {
         meta: &CollectionMeta,
         dropped: Hlc,
     ) -> Result<Kept> {
-        if let Some(row) = crate::register::base_options_in(txn, meta.id)?
-            && row.at > dropped
-        {
-            return Ok(Kept::Creation(row.at));
-        }
-        if holds_a_definition_stamped_after(meta, dropped)
-            || index_tombstone_above(txn, meta.id, dropped)?
-        {
-            return Ok(Kept::Fact);
+        if kimmy_core::vector_meta::is_shadow(&meta.name) {
+            if parent_config_above_in_txn(txn, meta, dropped)?
+                || holds_a_definition_stamped_after(meta, dropped)
+                || index_tombstone_above(txn, meta.id, dropped)?
+            {
+                return Ok(Kept::Fact);
+            }
+        } else {
+            if let Some(row) = crate::register::base_options_in(txn, meta.id)?
+                && row.at > dropped
+            {
+                return Ok(Kept::Creation(row.at));
+            }
+            if holds_a_definition_stamped_after(meta, dropped)
+                || index_tombstone_above(txn, meta.id, dropped)?
+            {
+                return Ok(Kept::Fact);
+            }
         }
         let rows = txn.open_table(tables::LIVE_DIGESTS)?;
         let Some(row) = crate::live_digest::kept_row(&rows, meta.id.0)? else {
@@ -1869,45 +1868,6 @@ impl Engine {
     fn the_parents_life_is_ended_at(&self, parent: &CollectionMeta, at: Hlc) -> Result<bool> {
         let records = [self.ended_at(parent.id)?, self.database_dropped_at(&parent.db)?];
         Ok(records.into_iter().flatten().chain(parent.sweep_owed).any(|drop| drop.hlc >= at))
-    }
-
-    /// A drop **addressed to a shadow**, stamped at or below its standing parent's `created`: the parent's life began
-    /// after it, so the shadow is not buried for it. It is re-dated just above the drop where it was made at or below
-    /// it, marked, and swept. `None` where the drop is not such a one (no parent stands, or the drop is above the
-    /// parent's `created`: a client's "drop vectors" of the standing life), and the caller buries as it did.
-    fn judge_a_shadows_drop_by_its_parent(
-        &self,
-        db: &str,
-        name: &str,
-        dropped: Stamp,
-        stop: StopCheck<'_>,
-        cause: crate::ended_marks::Cause,
-    ) -> Result<Option<Dropped>> {
-        let Some(base) = kimmy_core::vector_meta::base_name(name) else {
-            return Ok(None);
-        };
-        self.witness_hlc(dropped.hlc);
-        let txn = self.begin_write_as(WriterHolder::Drop, crate::engine::Continuing::No)?;
-        let judged = match (read_collection(&txn, db, base)?, read_collection(&txn, db, name)?) {
-            (Some(parent), Some(shadow)) if dropped.hlc <= parent.created => Some(shadow),
-            _ => None,
-        };
-        let Some(mut shadow) = judged else {
-            txn.abort()?;
-            return Ok(None);
-        };
-        let _ =
-            crate::ended_marks::record_collection_drop_in(&txn, cause, shadow.id, None, &dropped)?;
-        if shadow.created <= dropped.hlc {
-            redate(&mut shadow, dropped.hlc);
-        }
-        if owes_a_sweep(&shadow, dropped.hlc) && shadow.sweep_owed.is_none_or(|own| own < dropped) {
-            shadow.sweep_owed = Some(dropped);
-        }
-        Engine::put_collection_meta(&txn, &shadow)?;
-        txn.commit()?;
-        self.sweep_until_with(db, name, dropped, stop, false)?;
-        Ok(Some(Dropped::Kept))
     }
 
     /// In the commit that makes the collection `parent`, or raises the floor it is made with, over a vector shadow this
@@ -2178,13 +2138,7 @@ impl Engine {
         chunk_above: bool,
         delete_fact_above: bool,
     ) -> Result<ShadowStandingFacts> {
-        let parent_config_above = match kimmy_core::vector_meta::base_name(&shadow.name) {
-            Some(base) => read_collection(txn, &shadow.db, base)?.is_some_and(|parent| {
-                parent.vector.is_some()
-                    && parent.vector_changed.is_none_or(|changed| changed.hlc > floor)
-            }),
-            None => false,
-        };
+        let parent_config_above = parent_config_above_in_txn(txn, shadow, floor)?;
         let own_definition_above = holds_a_definition_stamped_after(shadow, floor)
             || index_tombstone_above(txn, shadow.id, floor)?;
         Ok(ShadowStandingFacts {
@@ -2194,6 +2148,21 @@ impl Engine {
             own_definition_above,
         })
     }
+}
+
+/// Whether `shadow`'s standing parent holds a vector configuration stamped above `floor`
+/// (or unstamped).
+fn parent_config_above_in_txn(
+    txn: &crate::engine::WriteTxn<'_>,
+    shadow: &CollectionMeta,
+    floor: Hlc,
+) -> Result<bool> {
+    let Some(base) = kimmy_core::vector_meta::base_name(&shadow.name) else {
+        return Ok(false);
+    };
+    Ok(read_collection(txn, &shadow.db, base)?.is_some_and(|parent| {
+        parent.vector.is_some() && parent.vector_changed.is_none_or(|changed| changed.hlc > floor)
+    }))
 }
 
 /// The four clauses of Rule 2 for whether a vector shadow stands at `floor`.
