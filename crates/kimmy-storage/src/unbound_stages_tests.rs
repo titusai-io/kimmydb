@@ -444,19 +444,27 @@ fn the_bytes_are_kept_across_a_register_commit_and_an_open_reads_no_stage_body()
     assert_eq!(summary(&e).total_bytes, bytes, "the first retention pass took them");
 }
 
-/// The cost of the reads as the register grows and as an unbound stage fills (ignored; run by name with `--nocapture`).
-/// `n - 1` buried, bound stages of `orders` (their rows only), the last alive and bound; then one alive unbound stage of `orders`
-/// holding `KIMMY_COST_DOCS` documents. Prints what a scrape's read, a describe's list, a measure without bytes and a measure with
-/// them cost.
+/// The cost of the reads as the catalogue grows and as an unbound stage fills (ignored; run by name with `--nocapture`).
+///
+/// For each `KIMMY_COST_COLLECTIONS` (comma separated, default 1000,10000,100000) it builds a store with that many plain collections
+/// and `KIMMY_COST_STAGES` (default 1000) other names, each served from its own stage and with that stage's row and binding; then one
+/// alive unbound stage of `orders` holding `KIMMY_COST_DOCS` documents (default 50000). It prints what a scrape's read, a describe's
+/// list, a measure without bytes and a measure with them cost. The build is linear in what it writes: the collections are rows of the
+/// collections table made in one transaction per chunk, and each name carries one binding, so no write reads a long timeline.
 #[test]
 #[ignore]
-fn unbound_stages_cost_by_register_size_and_stage_size() {
+fn unbound_stages_cost_by_catalogue_size_and_stage_size() {
     use kimmy_core::{RegisterEvent, StageInfo, StageMeta};
+    use redb::{ReadableDatabase, ReadableTable};
     use std::time::Instant;
-    let ns: Vec<u64> = std::env::var("KIMMY_COST_N")
-        .ok()
-        .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
-        .unwrap_or_else(|| vec![1_000, 10_000, 100_000]);
+    let env_list = |name: &str, default: &[u64]| -> Vec<u64> {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.split(',').map(|x| x.parse().unwrap()).collect())
+            .unwrap_or_else(|| default.to_vec())
+    };
+    let catalogues = env_list("KIMMY_COST_COLLECTIONS", &[1_000, 10_000, 100_000]);
+    let stages_n = env_list("KIMMY_COST_STAGES", &[1_000])[0];
     let docs_n: usize =
         std::env::var("KIMMY_COST_DOCS").ok().map(|s| s.parse().unwrap()).unwrap_or(50_000);
     let median = |f: &dyn Fn()| {
@@ -470,44 +478,60 @@ fn unbound_stages_cost_by_register_size_and_stage_size() {
         v.sort_unstable();
         v[3]
     };
-    for &n in &ns {
+    for &collections_n in &catalogues {
         let (e, _d) = engine();
+        e.create_collection(DB, "orders").unwrap();
+        // what a collection row holds, copied: the measure reads the keys of the collections table and nothing of a row's value
+        let row: Vec<u8> = {
+            let txn = e.db().begin_read().unwrap();
+            let table = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+            let held = table.get((DB, "orders")).unwrap().unwrap();
+            held.value().to_vec()
+        };
         let node = e.node_id();
         let epoch = e.epoch();
-        let base = physical_now_ms().saturating_sub(2 * n + 1_000);
-        let mut k = 1;
-        while k < n {
-            let end = (k + 5_000).min(n);
+        let base = physical_now_ms().saturating_sub(2 * stages_n + 1_000);
+        let mut k = 0;
+        while k < collections_n {
+            let end = (k + 20_000).min(collections_n);
+            let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
+            {
+                let mut table = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+                for j in k..end {
+                    table.insert((DB, format!("c{j:09}").as_str()), row.as_slice()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            k = end;
+        }
+        let mut k = 0;
+        while k < stages_n {
+            let end = (k + 5_000).min(stages_n);
             let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
             for j in k..end {
-                let physical = format!("orders{}{j:08x}", kimmy_core::swap::STAGE_NAME_MARK);
+                let logical = format!("n{j:09}");
+                let physical = format!("{logical}{}{j:08x}", kimmy_core::swap::STAGE_NAME_MARK);
                 let created = Stamp::new(Hlc::new(base + 2 * j, 0), node, epoch);
                 let info = StageInfo { deadline: Hlc::new(base + 2 * j + 30_000, 0) };
                 crate::register::write_stage_row(&txn, DB, &physical, &StageMeta { created, info })
                     .unwrap();
                 let bound = Stamp::new(Hlc::new(base + 2 * j + 1, 0), node, epoch);
-                crate::register::put(&txn, DB, "orders", bound, RegisterEvent::Bind { physical })
+                crate::register::put(
+                    &txn,
+                    DB,
+                    &logical,
+                    bound,
+                    RegisterEvent::Bind { physical: physical.clone() },
+                )
+                .unwrap();
+                txn.open_table(crate::tables::COLLECTIONS)
+                    .unwrap()
+                    .insert((DB, physical.as_str()), row.as_slice())
                     .unwrap();
             }
             txn.commit().unwrap();
             k = end;
         }
-        let last = format!("orders{}{n:08x}", kimmy_core::swap::STAGE_NAME_MARK);
-        let stage = e
-            .create_stage(
-                DB,
-                &last,
-                MergePolicy::Document,
-                Hlc::new(physical_now_ms() + 600_000, 0),
-            )
-            .unwrap();
-        e.insert(&stage, bson::doc! { "_id": 0i64 }).unwrap();
-        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
-        let bound = Stamp::new(Hlc::new(physical_now_ms() + 1, 0), node, epoch);
-        crate::register::put(&txn, DB, "orders", bound, RegisterEvent::Bind { physical: last })
-            .unwrap();
-        Engine::settle_register_in_txn(&txn, DB, "orders", Some(bound)).unwrap();
-        txn.commit().unwrap();
         e.measure_unbound_stages().unwrap();
         assert_eq!(summary(&e).count, 0, "premise: nothing unbound");
         let at_rest = (
@@ -546,7 +570,7 @@ fn unbound_stages_cost_by_register_size_and_stage_size() {
             median(&|| e.measure_unbound_stages().unwrap()),
         );
         eprintln!(
-            "unbound stages cost n={n} docs={docs_n} at_rest_us(scrape,describe,measure)={at_rest:?} filling_us(scrape,describe,measure,measure_with_bytes)={filling:?} bytes={}",
+            "unbound stages cost: collections={collections_n} stages={stages_n} docs={docs_n} at_rest_us(scrape,describe,measure)={at_rest:?} filling_us(scrape,describe,measure,measure_with_bytes)={filling:?} bytes={}",
             summary(&e).total_bytes
         );
     }
