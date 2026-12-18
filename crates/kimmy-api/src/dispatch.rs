@@ -4051,7 +4051,9 @@ pub async fn dispatch_once_owned(
             //
             // The stages are read AFTER the window, so a stage that landed between the view and the cap is in the list.
             // A stage's own creator's writes below its binding (or with none in effect) are its staging writes and never
-            // wait: they are never the name's, and an `$out` in flight holds nothing back.
+            // wait: they are never the name's, and an `$out` in flight holds nothing back. A write the old owner's account covers
+            // is not waited for, as it is not owed ([`owed`]): the read passes it over before this sees it, and this keeps the
+            // two lists of what a pass holds the same.
             let stages = if scanned.is_empty() {
                 Vec::new()
             } else {
@@ -4073,6 +4075,7 @@ pub async fn dispatch_once_owned(
                     && taken_if_bound(e)
                     && untold(e)
                     && progress.get(e.stamp.origin()) < e.stamp.hlc
+                    && !covered_elsewhere(e)
                     && e.stamp.hlc <= cap.get(e.stamp.origin())
             });
             let held_at: Option<Hlc> = waiting.map(|at| {
