@@ -6384,6 +6384,7 @@ pub(crate) mod tests {
             OpKind::AbandonStage,
             OpKind::OutLossRecord,
             OpKind::OutReplaced,
+            OpKind::CollectionReplaced,
         ] {
             assert!(!wanted(&entry(kind, 1, 1), 1, &[]), "{kind:?} must not be delivered");
             assert!(

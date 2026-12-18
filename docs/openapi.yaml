@@ -3723,10 +3723,12 @@ paths:
         stage's writes made before its bind never are, and nothing of the
         collection a bind or a recreation replaced is sent once it is
         replaced. Neither a collection's mark (ADR-276) nor a swap (a replacing
-        `$out`'s bind, a recreation) ends this stream, and neither sends an
-        event: a client that must hold what the member holds resyncs by opening
-        a new stream, reading the collections again, then applying the stream's
-        events. See change-streams.md.
+        `$out`'s bind, a recreation) ends this stream. When a replacing `$out`
+        binding becomes visible on this member, this stream emits a
+        non-terminal `collectionReplaced` event naming the logical collection
+        and the binding's stamp and continues delivering writes to the
+        replacement collection; a collection's mark or a recreation after a
+        drop sends no event. See change-streams.md.
       x-kimmy-action: watch over `db.*`
       parameters:
         - name: resume_after
@@ -3799,10 +3801,12 @@ paths:
         made it so, so a stage's writes made before its bind never are, and
         nothing of the collection a bind or a recreation replaced is sent once
         it is replaced. Neither a collection's mark (ADR-276) nor a swap
-        (a replacing `$out`'s bind, a recreation) ends this stream, and neither
-        sends an event: a client that must hold what the member holds resyncs
-        by opening a new stream, reading the collections again, then applying
-        the stream's events. See change-streams.md.
+        (a replacing `$out`'s bind, a recreation) ends this stream. When a
+        replacing `$out` binding becomes visible on this member, this stream
+        emits a non-terminal `collectionReplaced` event naming the logical
+        collection and the binding's stamp and continues delivering writes to
+        the replacement collection; a collection's mark or a recreation after a
+        drop sends no event. See change-streams.md.
       x-kimmy-action: watch over `*`
       parameters:
         - name: resume_after
@@ -5677,6 +5681,30 @@ components:
             imageOmitted: { const: true }
             omittedReason: { enum: [payloadTooLarge, noReceiverToken] }
         - type: object
+          title: collectionReplaced
+          description: |
+            A replacing `$out` binding took effect and became visible on this member (ADR-272,
+            decision 10). Emitted once per visible flip on database- and cluster-scoped change
+            streams (never on collection-scoped streams, which end with `invalidate`
+            `CollectionReplaced`, and never to webhooks). Non-terminal: the stream stays open and
+            continues delivering writes to the replacement collection.
+          required: [operationType, database, collection, resumeToken, clusterTime, bindingStamp]
+          properties:
+            operationType:
+              const: collectionReplaced
+            database:
+              type: string
+              description: The database of the replaced collection.
+            collection:
+              type: string
+              description: The logical name of the replaced collection, as clients address it.
+            resumeToken: { type: string }
+            clusterTime: { type: string }
+            bindingStamp:
+              type: string
+              description: |
+                The stamp of the binding that became visible, formatted as `<hlc>-<node>-<epoch>`.
+        - type: object
           title: invalidate
           description: |
             The stream is over. The server closes the socket after this frame.
@@ -5741,7 +5769,7 @@ components:
                 | Value | Meaning |
                 |---|---|
                 | `CollectionDropped` | The collection being watched was dropped, or a sweep of a drop changed it under the stream. Only streams scoped to it end; a node that learns of the drop by replication ends its streams too. A webhook is sent it after the dropped collection's last changes, and its subscription goes on. A receiver that keeps a token can be sent it a second time for one drop, with the same `clusterTime` and another `eventId`, and reads again both times |
-                | `CollectionReplaced` | A replacing `$out` bound a new collection under this name. A collection stream watching the replaced collection ends with this single event and receives no raw bind entry; database and cluster streams keep going. Every webhook subscription on the name is sent it after the replaced collection's last changes, and its subscription goes on with writes to the replacement collection. The reason is the member's own: a member that learned of a later drop of the name before it told the end says `CollectionDropped` for the same bind, so two members can tell one end differently; the client reads again either way |
+                | `CollectionReplaced` | A replacing `$out` bound a new collection under this name. A collection stream watching the replaced collection ends with this single event and receives no raw bind entry; database and cluster streams stay open and receive a non-terminal `collectionReplaced` event instead. Every webhook subscription on the name is sent it after the replaced collection's last changes, and its subscription goes on with writes to the replacement collection. The reason is the member's own: a member that learned of a later drop of the name before it told the end says `CollectionDropped` for the same bind, so two members can tell one end differently; the client reads again either way |
                 | `EventsNotRetained` | Webhooks only. The events after the receiver's place can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
