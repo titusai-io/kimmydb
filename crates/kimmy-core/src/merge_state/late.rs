@@ -24,17 +24,14 @@ pub struct LateCell {
     pub value: Option<LossValue>,
 }
 
-/// Whether the register of `path` in `life`, an explicit marker of a sub-document written at `stamp`, is a cell of its own. A marker
-/// holds up the cells under it (`{ m: { a: 1 } }` writes `m` and `m.a`), and is then no cell: what the write lost is the cells. A marker
-/// with no cell of the same write under it (`{ $set: { m: {} } }`) is the whole of what the write made: its cell is the empty document.
-/// The same on every member, being a function of the state.
-fn is_a_cell_of_its_own(state: &MergeState, life: &MStamp, path: &Path, stamp: &MStamp) -> bool {
-    let regs_below =
-        state.regs.iter().any(|((l, p), reg)| l == life && reg.stamp == *stamp && p.is_below(path));
-    let slots_below = state
-        .slots
-        .iter()
-        .any(|((l, p, _, _), slot)| l == life && slot.stamp == *stamp && p.is_below(path));
+/// Whether the register of `path` in `life`, an explicit marker of a sub-document, is a cell of its own. A marker holds up what the state
+/// holds under it (`{ m: { a: 1 } }` writes `m` and `m.a`), and is then no cell: what the write lost is the cells under it. A marker with
+/// no register and no counter slot under it, **of any write**, is the empty document some write set (`{ $set: { m: {} } }`). A later
+/// write that sets or unsets `m.a` leaves a register under the marker, so a marker whose cells a later write overwrote is not mistaken
+/// for an empty document the write never set. The same on every member, being a function of the state.
+fn is_a_cell_of_its_own(state: &MergeState, life: &MStamp, path: &Path) -> bool {
+    let regs_below = state.regs.keys().any(|(l, p)| l == life && p.is_below(path));
+    let slots_below = state.slots.keys().any(|(l, p, _, _)| l == life && p.is_below(path));
     !regs_below && !slots_below
 }
 
@@ -64,7 +61,7 @@ pub fn late_cells(
         }
         let lost = match reg.value {
             Value::ImplicitMap => false,
-            Value::Map => is_a_cell_of_its_own(state, life, path, &reg.stamp),
+            Value::Map => is_a_cell_of_its_own(state, life, path),
             _ => true,
         };
         if want(&reg.stamp) && lost {

@@ -237,3 +237,44 @@ fn the_id_of_a_late_insert_is_no_cell_of_it() {
     assert!(!at.contains(&&LossAt::Field(p("_id"))), "{at:?}");
     assert!(at.contains(&&LossAt::Document) && at.contains(&&LossAt::Field(p("v"))), "{at:?}");
 }
+
+/// A write that set `m` to `{ a: 0 }` never set it to `{}`. When a later write sets or unsets `m.a`, the marker the first write left is
+/// alone at its own stamp, and is still no cell: whatever the state holds below a marker, of any write, is why the marker is no cell.
+/// Only a marker with nothing below it at all is the empty document some write set.
+#[test]
+fn a_marker_whose_cell_a_later_write_overwrote_is_no_empty_document() {
+    let o = JoinOptions::default();
+    let ma = p("m").child("a").unwrap();
+    let marker_of = |cells: &[LateCell], stamp: &MStamp| {
+        cells.iter().any(|c| c.at == LossAt::Field(p("m")) && c.stamp == *stamp)
+    };
+    // an insert of `{ m: { a: 0 } }`, then a set of `m.a`
+    let mut m = Mem::new('A', &o);
+    let ins = m.ins(&[("m", Value::Document(vec![("a".to_string(), i(0))]))], 0).unwrap();
+    m.set_at(&ma, i(1), 0).unwrap();
+    let cells = late_cells(&m.w.state, &neg(), None, 4096);
+    assert!(!marker_of(&cells, &ins), "an insert, then a set of m.a: {cells:?}");
+    // a set of `m` to `{ a: 0 }`, then a set of `m.a`, and then an unset of it
+    let mut n = Mem::new('B', &o);
+    n.ins(&[("v", i(0))], 0).unwrap();
+    let set = n.set("m", Value::Document(vec![("a".to_string(), i(0))]), 0).unwrap();
+    n.set_at(&ma, i(1), 0).unwrap();
+    let cells = late_cells(&n.w.state, &neg(), None, 4096);
+    assert!(!marker_of(&cells, &set), "a set, then a set of m.a: {cells:?}");
+    n.unset_at(&ma, 0).unwrap();
+    let cells = late_cells(&n.w.state, &neg(), None, 4096);
+    assert!(!marker_of(&cells, &set), "a set, then an unset of m.a: {cells:?}");
+    // a set of `m` to `{ a: 0 }`, then an unset of `m.a` alone
+    let mut u = Mem::new('C', &o);
+    u.ins(&[("v", i(0))], 0).unwrap();
+    let set = u.set("m", Value::Document(vec![("a".to_string(), i(0))]), 0).unwrap();
+    u.unset_at(&ma, 0).unwrap();
+    let cells = late_cells(&u.w.state, &neg(), None, 4096);
+    assert!(!marker_of(&cells, &set), "a set, then an unset of m.a: {cells:?}");
+    // a set of `m` to `{}` with nothing under it is the empty document, whoever wrote it
+    let mut e = Mem::new('D', &o);
+    e.ins(&[("v", i(0))], 0).unwrap();
+    let empty = e.set("m", Value::Document(vec![]), 0).unwrap();
+    let cells = late_cells(&e.w.state, &neg(), None, 4096);
+    assert!(marker_of(&cells, &empty), "a set of m to {{}}: {cells:?}");
+}
