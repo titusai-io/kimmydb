@@ -765,7 +765,8 @@ impl Engine {
             && owes_a_sweep(&standing, dropped.hlc)
             && self.the_parents_life_is_ended_at(&standing, dropped.hlc)?
         {
-            self.sweep_until_with(db, parent, dropped, stop, kept_by_the_page)?;
+            // A page's hold for the shadow says nothing about whether the parent stands.
+            self.sweep_until_with(db, parent, dropped, stop, false)?;
         }
         let mut survived = true;
         let mut removed = 0usize;

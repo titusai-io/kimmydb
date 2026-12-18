@@ -1152,9 +1152,8 @@ fn direct_shadow_drop_without_rule2_facts_buries_shadow_in_both_orders() {
         .into_iter()
         .filter(|e| e.collection == orders_id())
         .collect();
-    // Apply parent drop + doc 9 to p1? Keep p1 as dropper of shadow at T1 > parent_floor:
-    // On p2, disable vectors with drop_vectors=true at T1 > parent_floor on a copy, while another
-    // copy writes a dead chunk at T2 > T1.
+    // Apply disable_vectors(drop_vectors=true) at T1 > parent_floor on a copy of p2, while p2
+    // writes a dead chunk (source <= parent_floor) at T2 > T1.
     let (dropper, _dd) = engine();
     quiesce(&[&p2, &dropper]);
     let before_t1 = everything(&dropper).last().unwrap().stamp.hlc;
@@ -1172,19 +1171,27 @@ fn direct_shadow_drop_without_rule2_facts_buries_shadow_in_both_orders() {
         own_entries_after(&p2, t1).into_iter().filter(|e| e.collection == shadow_id()).collect();
     assert_eq!(dead_chunk_entries.len(), 1, "premise: dead chunk stamped > T1");
 
-    // Order A: parent drop + doc 9 (remakes/keeps parent) + dead chunk? First hold dead chunk
-    // before shadow drop, with parent floor already D.
+    // Order A: doc 9 + dead chunk arrive before parent drop, followed by the direct shadow drop.
     order_a.apply_batch(&doc9_entries).unwrap();
     order_a.apply_batch(&dead_chunk_entries).unwrap();
     order_a.apply_batch(std::slice::from_ref(&parent_drop)).unwrap();
     order_a.finish_purges_now().unwrap();
-    // Re-create shadow? Wait: parent_drop already buried shadow because dead_chunk had source <= D!
-    // To test direct shadow drop directly on a standing shadow holding a dead chunk, apply parent_drop
-    // after re-applying or test drop_keeping_later_writes directly when parent has floor D:
-    assert!(!holds_shadow(&order_a), "premise: dead chunk did not keep shadow on parent drop");
+    order_a.apply_batch(&shadow_drop_entries).unwrap();
+    order_a.finish_purges_now().unwrap();
+    assert!(!holds_shadow(&order_a), "order A must stay without shadow");
+
+    // Order B: parent drop arrives first, then doc 9, direct shadow drop, and dead chunk.
+    order_b.apply_batch(std::slice::from_ref(&parent_drop)).unwrap();
+    order_b.finish_purges_now().unwrap();
+    order_b.apply_batch(&doc9_entries).unwrap();
+    order_b.apply_batch(&shadow_drop_entries).unwrap();
+    order_b.finish_purges_now().unwrap();
+    order_b.apply_batch(&dead_chunk_entries).unwrap();
+    assert!(!holds_shadow(&order_b), "order B must stay without shadow");
+    assert_register_state_matches("direct shadow drop burial case B", &order_a, &order_b);
 
     // Direct call to drop_keeping_later_writes on a shadow with dropped.hlc <= parent.created and
-    // no Rule 2 facts above dropped must return Dropped::Buried(true) (not Dropped::Kept).
+    // no standing facts above dropped must return Dropped::Buried(true) (not Dropped::Kept).
     let (m, _dm) = engine();
     let c0 = m.create_collection(DB, COLL).unwrap();
     m.configure_vectors(DB, COLL, byo_config()).unwrap();
@@ -1215,17 +1222,9 @@ fn direct_shadow_drop_without_rule2_facts_buries_shadow_in_both_orders() {
     assert_eq!(
         dropped_res,
         crate::late_drop::Dropped::Buried(true),
-        "direct shadow drop with dropped <= parent.created and no Rule 2 facts must bury and report Buried(true)"
+        "direct shadow drop with dropped <= parent.created and no standing facts must bury and report Buried(true)"
     );
     assert!(!holds_shadow(&m), "shadow must be buried");
-
-    // Order B with parent_drop + doc9 + shadow_drop + dead_chunk:
-    order_b.apply_batch(std::slice::from_ref(&parent_drop)).unwrap();
-    order_b.finish_purges_now().unwrap();
-    order_b.apply_batch(&doc9_entries).unwrap();
-    order_b.apply_batch(&shadow_drop_entries).unwrap();
-    order_b.apply_batch(&dead_chunk_entries).unwrap();
-    assert!(!holds_shadow(&order_b), "order B must stay without shadow");
 
     // Case C: parent already has floor D (from an earlier drop) and vector config is off;
     // shadow stands holding ONLY a dead chunk (`source_hlc <= D`, row stamp > T1 > D).
@@ -1444,4 +1443,64 @@ fn direct_shadow_drop_mixed_clauses_equality_and_register_hash_match_across_orde
         &drop_first,
         &reversed_shadow,
     );
+}
+
+#[test]
+fn shadow_kept_by_the_page_does_not_spare_empty_redated_parent() {
+    let (m, _d) = engine();
+    let orders = m.create_collection(DB, COLL).unwrap();
+    m.configure_vectors(DB, COLL, byo_config()).unwrap();
+    later();
+    let drop_d = m.next_stamp();
+    // Parent was re-dated by a drop at D with sweep_owed = D and holds nothing above D, so its
+    // own sweep must bury it. Shadow stands from before T1 < D.
+    let mut parent = m.get_collection(DB, COLL).unwrap();
+    parent.created = drop_d.hlc.successor();
+    parent.redated = Some(crate::meta::Redated {
+        created: parent.created,
+        first_arrival: None,
+        arrivals_from: None,
+    });
+    parent.sweep_owed = Some(drop_d);
+    parent.vector = None;
+    parent.vector_changed = Some(drop_d);
+    let mut shadow = m.get_collection(DB, &shadow_name()).unwrap();
+    let t1 = kimmy_core::Stamp::new(Hlc::new(drop_d.hlc.wall_ms - 1, 0), drop_d.node, drop_d.epoch);
+    shadow.created = Hlc::new(orders.created.wall_ms, 0);
+    let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+    Engine::put_collection_meta(&txn, &parent).unwrap();
+    Engine::put_collection_meta(&txn, &shadow).unwrap();
+    crate::ended_marks::record_collection_drop_in(
+        &txn,
+        crate::ended_marks::Cause::Drop,
+        parent.id,
+        Some((DB, COLL)),
+        &drop_d,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+
+    // Keeping the shadow on a snapshot page must not forward kept_by_the_page to the parent's
+    // prerequisite sweep.
+    let dropped = m
+        .drop_keeping_later_writes_with(
+            DB,
+            &shadow_name(),
+            t1,
+            &|| Ok(()),
+            crate::database_tombstone::Notify::Each,
+            true,
+            crate::ended_marks::Cause::Drop,
+        )
+        .unwrap();
+    assert_eq!(
+        dropped,
+        crate::late_drop::Dropped::Buried(true),
+        "burying the empty re-dated parent must bury the shadow too"
+    );
+    assert!(
+        m.get_collection(DB, COLL).is_err(),
+        "empty re-dated parent must be buried, not spared by shadow's kept_by_the_page"
+    );
+    assert!(!holds_shadow(&m), "shadow must be buried with its empty re-dated parent");
 }
