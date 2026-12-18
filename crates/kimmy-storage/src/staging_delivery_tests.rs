@@ -217,8 +217,11 @@ async fn after_the_flip_an_open_stream_delivers_writes_to_the_name_and_nothing_a
     for (scope, stream) in scopes().iter().zip(&mut streams) {
         assert_eq!(
             before(stream, &m, "s1").await,
-            [(OpKind::Insert, id(FIRST), text("after"))],
-            "{scope:?}: the write to the name after the flip, and nothing else"
+            [
+                (OpKind::CollectionReplaced, id("orders"), None),
+                (OpKind::Insert, id(FIRST), text("after")),
+            ],
+            "{scope:?}: the replacement observation, the write to the name after the flip, and nothing else"
         );
     }
 }
@@ -246,8 +249,11 @@ async fn an_out_into_a_new_name_delivers_only_the_writes_made_after_its_binding(
     for (scope, stream) in scopes().iter().zip(&mut streams) {
         assert_eq!(
             before(stream, &m, "s1").await,
-            [(OpKind::Insert, id(FIRST), text("after"))],
-            "{scope:?}: the write after the binding, and nothing else"
+            [
+                (OpKind::CollectionReplaced, id("orders"), None),
+                (OpKind::Insert, id(FIRST), text("after")),
+            ],
+            "{scope:?}: the replacement observation, the write after the binding, and nothing else"
         );
     }
 }
@@ -384,8 +390,12 @@ async fn an_orphaned_stage_s_rows_are_never_delivered() {
             .collect();
         assert_eq!(
             seen,
-            [(OpKind::Insert, id(FIRST), text("s1")), (OpKind::Insert, id(FIRST), text("s2"))],
-            "{scope:?}: the replay holds the writes to the name above the binding and nothing else of `orders`"
+            [
+                (OpKind::CollectionReplaced, id("orders"), None),
+                (OpKind::Insert, id(FIRST), text("s1")),
+                (OpKind::Insert, id(FIRST), text("s2")),
+            ],
+            "{scope:?}: the replay holds the replacement observation and the writes to the name above the binding, and nothing else of `orders`"
         );
     }
 }
@@ -531,7 +541,7 @@ async fn a_stage_bound_away_in_the_middle_of_a_batch_says_nothing_after_it() {
     });
     assert_eq!(
         before(&mut stream, &m, "s1").await,
-        [],
+        [(OpKind::CollectionReplaced, id("orders"), None)],
         "an entry of the stage bound away in the middle of the batch was delivered"
     );
 }
@@ -567,8 +577,8 @@ async fn a_binding_that_buries_nothing_in_the_middle_of_a_batch_is_seen_by_the_r
     });
     assert_eq!(
         before(&mut stream, &m, "s1").await,
-        [(OpKind::Insert, id(FIRST), text("w1"))],
-        "the staged write above the binding, judged after it"
+        [(OpKind::Insert, id(FIRST), text("w1")), (OpKind::CollectionReplaced, id("orders"), None),],
+        "the staged write above the binding, judged after it, and the replacement observation"
     );
 }
 
@@ -731,7 +741,11 @@ async fn a_replay_after_a_second_logical_drop_says_nothing_of_the_name() {
                 [id("orders"), id(FIRST), id(&physical)].contains(collection)
             })
             .collect();
-        assert_eq!(seen, [], "{scope:?}: something of the dropped name was delivered");
+        assert_eq!(
+            seen,
+            [(OpKind::CollectionReplaced, id("orders"), None)],
+            "{scope:?}: only the historical replacement observation of the earlier bind is in the log"
+        );
     }
 }
 

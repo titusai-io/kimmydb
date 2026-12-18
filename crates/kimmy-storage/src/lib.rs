@@ -38,6 +38,8 @@ pub mod own_clock;
 mod collection_mark;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]
+mod collection_replaced_stream_tests;
+#[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
 #[cfg(test)]

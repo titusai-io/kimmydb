@@ -2696,6 +2696,9 @@ impl ChangeStream {
         if entry.kind == OpKind::OutReplaced {
             return self.out_replaced_in_scope(engine, entry);
         }
+        if entry.kind == OpKind::CollectionReplaced {
+            return self.collection_replaced_in_scope(entry);
+        }
         if let WatchScope::Collection(id) = self.scope {
             return Ok(entry.collection == id);
         }
@@ -2708,6 +2711,24 @@ impl ChangeStream {
         Ok(match &self.scope {
             WatchScope::Database(db) => delivered && served.database() == Some(db.as_str()),
             _ => delivered,
+        })
+    }
+
+    /// Whether a `collectionReplaced` observation is this stream's: collection streams end with
+    /// `Invalidate { reason: CollectionReplaced }` from the burial notice and never take this
+    /// non-terminal event; a cluster stream takes it, and a database stream takes it when the
+    /// replaced collection belongs to its database. An observation whose body does not decode is
+    /// no stream's.
+    pub(crate) fn collection_replaced_in_scope(&self, entry: &OplogEntry) -> Result<bool> {
+        let Some(body) = entry.body.as_deref() else { return Ok(false) };
+        let Ok(detail) = bson::deserialize_from_slice::<kimmy_core::CollectionReplacedDetail>(body)
+        else {
+            return Ok(false);
+        };
+        Ok(match &self.scope {
+            WatchScope::Collection(_) => false,
+            WatchScope::Database(db) => detail.db == *db,
+            WatchScope::Cluster => true,
         })
     }
 
