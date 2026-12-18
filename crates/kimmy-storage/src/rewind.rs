@@ -270,6 +270,7 @@ impl Engine {
                         | OpKind::UnkeyedDocument
                         | OpKind::OutLossRecord
                         | OpKind::OutReplaced
+                        | OpKind::CollectionReplaced
                         | OpKind::LossRecord => continue,
                         OpKind::CreateCollection
                         | OpKind::DropCollection
@@ -374,7 +375,8 @@ impl Engine {
                     OpKind::UniqueViolation
                     | OpKind::UnkeyedDocument
                     | OpKind::OutLossRecord
-                    | OpKind::OutReplaced => {
+                    | OpKind::OutReplaced
+                    | OpKind::CollectionReplaced => {
                         continue;
                     }
                     OpKind::CreateCollection

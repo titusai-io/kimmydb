@@ -199,7 +199,7 @@ fn a_consumer_is_handed_what_was_written_and_the_one_observation_of_a_late_write
     for kind in [OpKind::Insert, OpKind::Replace, OpKind::Delete, OpKind::OutReplaced] {
         assert!(crate::is_delivered_to_consumers(kind), "{kind:?} is delivered");
     }
-    for kind in [OpKind::UniqueViolation, OpKind::UnkeyedDocument] {
+    for kind in [OpKind::UniqueViolation, OpKind::UnkeyedDocument, OpKind::CollectionReplaced] {
         assert!(
             !crate::is_delivered_to_consumers(kind),
             "{kind:?} is this member's own and is not delivered"
