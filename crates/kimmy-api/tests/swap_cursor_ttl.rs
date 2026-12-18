@@ -117,6 +117,9 @@ fn flip_collection(
         author.node_id(),
         author.epoch(),
     );
+    // A writer's own clock stamps its binding, so whatever it writes next is above it: the author's
+    // must be too, or a stage it makes in the binding's millisecond takes the binding's stamp.
+    author.advance_clock_past(&bind_stamp);
     entries.push(OplogEntry {
         stamp: bind_stamp,
         kind: OpKind::BindCollection,
@@ -638,4 +641,58 @@ async fn a_bound_frame_on_a_name_without_events_waits_and_a_malformed_one_is_a_4
         assert_eq!(status, StatusCode::BAD_REQUEST, "{raw:?}: {err}");
         assert_eq!(err["error"], "bad_request", "{raw:?}: {err}");
     }
+}
+
+/// The author's clock moves past each binding `flip_collection` stamps for it, as a writer's clock
+/// moves past the binding it mints: nothing the author writes after a flip can take the binding's
+/// stamp or sort below it. A stage created in the binding's own millisecond took its stamp, its
+/// creation replaced the binding in the target's log, and the next flip never took effect there.
+#[test]
+fn an_authors_write_after_a_flip_is_stamped_above_its_binding() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_author = tempfile::tempdir().unwrap();
+    let a = state_for(&dir_a);
+    let author = state_for(&dir_author);
+    a.engine.create_collection("shop", "orders").unwrap();
+
+    let bind = flip_collection(
+        &[&a.engine],
+        &author.engine,
+        "shop",
+        "orders",
+        "orders.__stg.mint1",
+        |eng, stage| {
+            eng.insert(stage, doc! { "_id": 1i64 }).unwrap();
+        },
+    );
+    // What the author's clock has handed out or witnessed decides, not the wall clock.
+    assert!(
+        author.engine.logical_clock_wall_ms() >= bind.hlc.wall_ms,
+        "the author's clock stands at {} below the binding it stamped, {:?}",
+        author.engine.logical_clock_wall_ms(),
+        bind.hlc
+    );
+
+    author
+        .engine
+        .create_stage(
+            "shop",
+            "orders.__stg.mint2",
+            MergePolicy::Document,
+            Hlc::new(u64::MAX / 2, 0),
+        )
+        .unwrap();
+    let created = author
+        .engine
+        .read_oplog_from(Hlc::ZERO, 10_000, WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == OpKind::CreateCollection)
+        .map(|e| e.stamp)
+        .max()
+        .expect("the second stage's creation");
+    assert!(
+        created > bind,
+        "a write after the flip at {created:?}, not above its binding {bind:?}"
+    );
 }
