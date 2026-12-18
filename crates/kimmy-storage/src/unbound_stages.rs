@@ -301,10 +301,24 @@ impl Engine {
         with_bytes: bool,
         when: &str,
     ) {
+        let _ = self.refresh_unbound_stages_stopping_or_warn(scope, with_bytes, when);
+    }
+
+    /// [`Self::refresh_unbound_stages`] for a stop-aware pass: propagates
+    /// [`StorageError::Stopping`](crate::error::StorageError::Stopping) when a walk stops, and logs
+    /// any other error without failing the pass.
+    pub(crate) fn refresh_unbound_stages_stopping_or_warn(
+        &self,
+        scope: WalkScope,
+        with_bytes: bool,
+        when: &str,
+    ) -> Result<()> {
         match self.refresh_unbound_stages(scope, with_bytes) {
-            Ok(()) | Err(crate::error::StorageError::Stopping(_)) => {}
+            Ok(()) => Ok(()),
+            Err(err @ crate::error::StorageError::Stopping(_)) => Err(err),
             Err(error) => {
-                warn!(%error, "could not measure the unbound stages {when}; the gauges keep their last reading")
+                warn!(%error, "could not measure the unbound stages {when}; the gauges keep their last reading");
+                Ok(())
             }
         }
     }

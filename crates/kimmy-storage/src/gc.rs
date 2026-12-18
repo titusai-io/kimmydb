@@ -124,13 +124,13 @@ impl Engine {
             warn!(%error, "could not measure the swap register in the retention pass; its size is not refreshed");
         }
         // Which stages are unbound, and so the count and the age, measured first for the same reason: a cheap read of the
-        // collections table and of one stage row each. Their bytes are the pass's last step, below. Not a step that can fail
-        // the pass.
-        self.refresh_unbound_stages_or_warn(
+        // collections table and of one stage row each. Their bytes are the pass's last step, below. Non-stopping errors are
+        // logged without failing the pass; a shutdown stop propagates so the pass exits promptly.
+        self.refresh_unbound_stages_stopping_or_warn(
             crate::walk::WalkScope::Background,
             false,
             "in the retention pass",
-        );
+        )?;
         // Non-fatal fallback for any post-grant database tombstone sweep whose bounded retries
         // exhausted: never fails the retention pass.
         if let Err(error) = self.bury_under_database_tombstones() {
@@ -174,13 +174,13 @@ impl Engine {
         self.advance_violations_through()?;
         // The unbound stages' bytes, measured here and not at open, so that a start does not read every row of every stage: a
         // scrape reads the stored figure and walks no stage. It reads every row of each unbound stage, a stage that is still
-        // filling included, so it comes after every collection of the pass and delays none of them. Not a step that can fail
-        // the pass.
-        self.refresh_unbound_stages_or_warn(
+        // filling included, so it comes after every collection of the pass and delays none of them. Non-stopping errors are
+        // logged without failing the pass; a shutdown stop propagates so the pass exits promptly.
+        self.refresh_unbound_stages_stopping_or_warn(
             crate::walk::WalkScope::Background,
             true,
             "in the retention pass",
-        );
+        )?;
 
         // Always, not only when something was removed: a pass that collects
         // nothing still reads, and how long it took is the one thing an
