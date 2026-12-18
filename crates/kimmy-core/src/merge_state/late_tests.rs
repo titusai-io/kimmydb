@@ -278,3 +278,53 @@ fn a_marker_whose_cell_a_later_write_overwrote_is_no_empty_document() {
     let cells = late_cells(&e.w.state, &neg(), None, 4096);
     assert!(marker_of(&cells, &empty), "a set of m to {{}}: {cells:?}");
 }
+
+/// A write that sets `m` to `{}` when `m` is not a map, over a field whose sub-fields an earlier write unset (or made
+/// a scalar over, or incremented), leaves only its marker; the tombstones and slots of the earlier writes lie below it. The
+/// write is still found, from its own entry and from the stored state.
+#[test]
+fn an_empty_document_over_the_tombstones_of_an_earlier_map_is_a_cell() {
+    let o = JoinOptions::default();
+    let ma = p("m").child("a").unwrap();
+    let mc = p("m").child("c").unwrap();
+    let marker_of = |cells: &[LateCell], stamp: &MStamp| {
+        cells.iter().any(|c| c.at == LossAt::Field(p("m")) && c.stamp == *stamp)
+    };
+    let mut misses = Vec::new();
+    let mut check = |form: &str, m: &Mem, empty: MStamp| {
+        let own = late_cells(&m.w.state, &neg(), Some(&empty), 4096);
+        let all = late_cells(&m.w.state, &neg(), None, 4096);
+        if !marker_of(&own, &empty) || !marker_of(&all, &empty) {
+            misses.push(format!(
+                "{form}: own {own:?}; regs {:?}; slots {}",
+                m.w.state
+                    .regs
+                    .iter()
+                    .map(|((_, q), r)| (q.to_string(), r.stamp.hlc, r.value.clone()))
+                    .collect::<Vec<_>>(),
+                m.w.state.slots.len()
+            ));
+        }
+    };
+    // insert { m: { a: 0 } }, unset m, set m to {}
+    let mut m = Mem::new('A', &o);
+    m.ins(&[("v", i(0)), ("m", Value::Document(vec![("a".to_string(), i(0))]))], 0).unwrap();
+    m.unset_at(&p("m"), 0).unwrap();
+    let e = m.set("m", Value::Document(vec![]), 0).unwrap();
+    check("unset m, then {}", &m, e);
+    // set m.a, set m to a scalar, set m to {}
+    let mut n = Mem::new('B', &o);
+    n.ins(&[("v", i(0))], 0).unwrap();
+    n.set_at(&ma, i(1), 0).unwrap();
+    n.set("m", i(5), 0).unwrap();
+    let e = n.set("m", Value::Document(vec![]), 0).unwrap();
+    check("m.a, m = 5, then {}", &n, e);
+    // increment m.c, unset m, set m to {}
+    let mut c = Mem::new('C', &o);
+    c.ins(&[("v", i(0))], 0).unwrap();
+    c.inc_at(&mc, 1, 0).unwrap();
+    c.unset_at(&p("m"), 0).unwrap();
+    let e = c.set("m", Value::Document(vec![]), 0).unwrap();
+    check("inc m.c, unset m, then {}", &c, e);
+    assert!(misses.is_empty(), "missed: {misses:#?}");
+}
