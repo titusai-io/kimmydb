@@ -699,12 +699,29 @@ pub(crate) fn newest_logical_drop_read(
     Ok((computed, true))
 }
 
+/// Whether a binding of the stage `physical` under `logical` is known here, in effect (the register) or parked (its information
+/// table), read in a read transaction.
+pub(crate) fn binding_of_stage_known_read(
+    txn: &redb::ReadTransaction,
+    db: &str,
+    logical: &str,
+    physical: &str,
+    stage: &StageMeta,
+) -> Result<bool> {
+    for table in [tables::REGISTER, tables::REGISTER_INFO] {
+        if binding_of_stage_stored_read(txn, table, db, logical, physical, stage)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `table` (the register or its information table) holds a binding of the stage `physical` under `logical`, read in a read
 /// transaction by the range of the name's rows that only a binding of this stage can fall in: from the stage's creation, which its own
 /// origin cannot bind before, to its effective deadline, above which a binding is invalid and is never stored
 /// ([`kimmy_core::register_state::valid_binding`]). So it reads the name's events of the stage's own hour, never its history, however
 /// many replacing `$out`s the name has had.
-pub(crate) fn binding_of_stage_stored_read(
+fn binding_of_stage_stored_read(
     txn: &redb::ReadTransaction,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
     db: &str,

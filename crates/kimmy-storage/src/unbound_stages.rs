@@ -138,19 +138,13 @@ impl UnboundStagesState {
 /// that has been swapped a hundred thousand times costs what one swapped once does, and a stage a name is served from, which is
 /// bound, is found bound by the same read.
 fn names_a_binding(txn: &redb::ReadTransaction, logical: &str, stage: &StageRow) -> Result<bool> {
-    for table in [tables::REGISTER, tables::REGISTER_INFO] {
-        if crate::register::binding_of_stage_stored_read(
-            txn,
-            table,
-            &stage.db,
-            logical,
-            &stage.physical,
-            &stage.meta,
-        )? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    crate::register::binding_of_stage_known_read(
+        txn,
+        &stage.db,
+        logical,
+        &stage.physical,
+        &stage.meta,
+    )
 }
 
 /// The `(db, physical)` of every collection standing here whose name is a stage's, read from the collections table. The stage
