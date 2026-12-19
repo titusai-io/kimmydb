@@ -1068,16 +1068,19 @@ where
         return Ok(());
     }
     let table = open_walk_table_in(txn, tables::INDEX_ENTRIES, engine.walk(WalkScope::Request))?;
-    let mut effective: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ranges.len() + SENTINELS.len());
+    let mut effective: Vec<Vec<u8>> = Vec::with_capacity(ranges.len() + SENTINELS.len());
     for sentinel in SENTINELS {
         if has_entries_at(&table, coll, index_id, sentinel)? {
-            effective.push((sentinel.to_vec(), sentinel.to_vec()));
+            effective.push(sentinel.to_vec());
         }
     }
-    effective.extend(ranges.iter().map(|(lower, upper)| {
-        let lower = if lower.is_empty() { ABOVE_SENTINELS.to_vec() } else { lower.clone() };
-        (lower, upper.clone())
-    }));
+    effective.extend(
+        ranges.iter().map(
+            |(lower, _)| {
+                if lower.is_empty() { ABOVE_SENTINELS.to_vec() } else { lower.clone() }
+            },
+        ),
+    );
     if effective.len() == 1 {
         exact_one_run_in_write(&table, coll, index_id, &effective[0], after, visit)
     } else {
@@ -1091,7 +1094,7 @@ fn exact_one_run_in_write<F>(
     table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: CollectionId,
     index_id: u32,
-    range: &(Vec<u8>, Vec<u8>),
+    lower: &[u8],
     after: Option<&[u8]>,
     mut visit: F,
 ) -> Result<()>
@@ -1099,15 +1102,14 @@ where
     F: FnMut(&[u8]) -> Result<bool>,
 {
     use std::ops::Bound;
-    let (lower, upper) = range;
     let start = match after {
-        Some(bound) => Bound::Excluded((coll.0, index_id, lower.as_slice(), bound)),
-        None => Bound::Included((coll.0, index_id, lower.as_slice(), [].as_slice())),
+        Some(bound) => Bound::Excluded((coll.0, index_id, lower, bound)),
+        None => Bound::Included((coll.0, index_id, lower, [].as_slice())),
     };
     for entry in table.range((start, Bound::Unbounded))? {
         let (found, _) = entry?;
         let (c, i, k, doc_key) = found.value();
-        if c != coll.0 || i != index_id || k > upper.as_slice() {
+        if c != coll.0 || i != index_id || k != lower {
             break;
         }
         if !visit(doc_key)? {
@@ -1124,7 +1126,7 @@ fn exact_merged_runs_in_write<F>(
     table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: CollectionId,
     index_id: u32,
-    ranges: &[(Vec<u8>, Vec<u8>)],
+    keys: &[Vec<u8>],
     after: Option<&[u8]>,
     mut visit: F,
 ) -> Result<()>
@@ -1135,8 +1137,8 @@ where
     use std::collections::BinaryHeap;
     use std::ops::Bound;
 
-    let mut runs = Vec::with_capacity(ranges.len());
-    for (lower, _) in ranges {
+    let mut runs = Vec::with_capacity(keys.len());
+    for lower in keys {
         let start = match after {
             Some(bound) => Bound::Excluded((coll.0, index_id, lower.as_slice(), bound)),
             None => Bound::Included((coll.0, index_id, lower.as_slice(), [].as_slice())),
@@ -1145,11 +1147,11 @@ where
     }
 
     let mut next = |i: usize| -> Result<Option<Vec<u8>>> {
-        let upper = ranges[i].1.as_slice();
+        let lower = keys[i].as_slice();
         match runs[i].next().transpose()? {
             Some((found, _)) => {
                 let (c, ix, k, doc_key) = found.value();
-                if c != coll.0 || ix != index_id || k > upper {
+                if c != coll.0 || ix != index_id || k != lower {
                     return Ok(None);
                 }
                 Ok(Some(doc_key.to_vec()))
@@ -1159,7 +1161,7 @@ where
     };
 
     let mut heads = BinaryHeap::new();
-    for i in 0..ranges.len() {
+    for i in 0..keys.len() {
         if let Some(key) = next(i)? {
             heads.push(Reverse((key, i)));
         }
