@@ -11787,7 +11787,7 @@ mod tests {
         // down to the figure.
         let above = Hlc::new(ver.wall_ms + 1, 0);
         {
-            let txn = a.db().begin_write().unwrap();
+            let txn = a.begin_write(crate::engine::WriterHolder::Write).unwrap();
             crate::engine::raise_origin_version(
                 &txn,
                 crate::tables::OPLOG_WITNESSED,
@@ -11986,7 +11986,7 @@ mod tests {
                 "premise: collected observation above figure before upgrade"
             );
             // Strip `oplog_collected_figure:` rows to simulate a v0.65.1 store before upgrade.
-            let txn = u.db().begin_write().unwrap();
+            let txn = u.begin_write(crate::engine::WriterHolder::Write).unwrap();
             {
                 let mut meta = txn.open_table(crate::tables::META).unwrap();
                 let keys: Vec<String> = meta
