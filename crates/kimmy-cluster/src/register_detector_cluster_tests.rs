@@ -2760,8 +2760,8 @@ fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasti
     }));
     // Bring `peer` to `mid`'s witnessed vector, then run the check both ways and fold it in.
     let sync_empty_from = |to: &Engine, from: &Engine| {
-        let mine = to.witnessed_vector().unwrap();
-        let theirs = from.version_vector().unwrap();
+        let mine = to.witnessed_figure().unwrap();
+        let theirs = from.figure_vector().unwrap();
         let window = from
             .entries_for_peer_holding(Hlc::ZERO, 100_000, Some(&mine), WalkScope::Background)
             .unwrap();
@@ -2804,7 +2804,7 @@ fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasti
                 mid.ignore_state_check_fence_for_test(true);
                 let ask = mid
                     .register_detector_ask(
-                        &peer.witnessed_vector().unwrap(),
+                        &peer.witnessed_figure().unwrap(),
                         None,
                         &PassedMarks::default(),
                     )
@@ -2831,7 +2831,7 @@ fn the_state_check_counts_nothing_through_a_schema_change_mix_and_counts_a_lasti
             for (asker, answerer, mine) in [(&*mid, &*peer, true), (&*peer, &*mid, false)] {
                 let ask = asker
                     .register_detector_ask(
-                        &answerer.witnessed_vector().unwrap(),
+                        &answerer.witnessed_figure().unwrap(),
                         None,
                         &PassedMarks::default(),
                     )

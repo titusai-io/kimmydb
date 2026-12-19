@@ -99,16 +99,15 @@ mod tests {
     /// Replicate all entries from `from` into `to` in-window so register events take effect.
     fn sync_window(to: &Engine, from: &Engine) {
         let entries = all_entries(from);
-        let theirs = from.version_vector().unwrap();
+        let theirs = from.figure_vector().unwrap();
         apply_in_window(to, &entries, &theirs);
     }
 
-    /// Exchange peer-sync windows between `a` and `b` so member-local observations (such as
-    /// `CollectionReplaced` minted on `BindCollection`) enter both witnessed vectors.
+    /// Exchange peer-sync windows between `a` and `b` using their servable figures.
     fn sync_pair(a: &Engine, b: &Engine) {
         for (to, from) in [(a, b), (b, a)] {
-            let mine = to.witnessed_vector().unwrap();
-            let theirs = from.version_vector().unwrap();
+            let mine = to.witnessed_figure().unwrap();
+            let theirs = from.figure_vector().unwrap();
             let window = from
                 .entries_for_peer_holding(Hlc::ZERO, 100_000, Some(&mine), WalkScope::Background)
                 .unwrap();
@@ -1551,7 +1550,7 @@ mod tests {
         asker: &Engine,
         peer: &Engine,
     ) -> (RegisterDetectorAsk, RegisterDetectorReplyWithState) {
-        let peer_vv = peer.witnessed_vector().unwrap();
+        let peer_vv = peer.witnessed_figure().unwrap();
         let peer_horizon = peer.tombstone_horizon().unwrap();
         let ask =
             asker.register_detector_ask(&peer_vv, peer_horizon, &PassedMarks::default()).unwrap();
@@ -1588,7 +1587,7 @@ mod tests {
         let _stage = a.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
         let _bind = bind_stage(&a, DB, ORDERS, STAGE);
         let entries = all_entries(&a);
-        let vv = a.version_vector().unwrap();
+        let vv = a.figure_vector().unwrap();
         apply_in_window(&b, &entries, &vv);
         sync_pair(&a, &b);
 

@@ -7803,3 +7803,151 @@ async fn a_replacing_out_of_a_member_whose_clock_is_ahead_is_refused_and_binds_o
         );
     }
 }
+
+/// After a replacing `$out` swap on a quiet cluster, oplog retention collects the sender's
+/// member-local `CollectionReplaced` observation, leaving `OPLOG_FIGURE < OPLOG_VERSIONS ==
+/// OPLOG_COLLECTED`. A fresh joiner seeded from that sender must catch up in a single snapshot,
+/// clear `catching_up`, and never loop into repeated `BeyondHorizon` snapshots.
+#[tokio::test]
+#[ignore = "boots a real three-node cluster and a fresh joiner; run with --ignored"]
+async fn a_fresh_joiner_clears_catching_up_in_one_snapshot_after_gc_of_a_local_observation() {
+    let client = reqwest::Client::new();
+    let retention =
+        "oplog_retention_secs = 6\ntombstone_retention_secs = 600\ngc_interval_secs = 1";
+    let (a, b, c) = three_nodes_with(&client, retention).await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
+
+    let a_token = a.login(&client).await;
+    let b_token = b.login(&client).await;
+
+    // Create `shop.orders` and seed one document on A.
+    let created = client
+        .post(a.url("/v1/db/shop/collections"))
+        .bearer_auth(&a_token)
+        .json(&serde_json::json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{:?}", created.status());
+    let stored = client
+        .post(a.url("/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&a_token)
+        .json(&serde_json::json!({ "_id": 1, "v": "old" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(stored.status().is_success(), "{:?}", stored.status());
+    eventually("initial document reaches B and C", || async {
+        orders_matching(&client, &b, &b_token, serde_json::json!({ "v": "old" })).await == Some(1)
+            && orders_matching(&client, &c, &b_token, serde_json::json!({ "v": "old" })).await
+                == Some(1)
+    })
+    .await;
+
+    // Run a replacing `$out` swap on A; this mints a member-local `CollectionReplaced` observation
+    // under A's origin (`OPLOG_FIGURE[A] < OPLOG_VERSIONS[A]`), and A makes no further writes.
+    let swapped = client
+        .post(a.url("/v1/db/shop/coll/orders/aggregate"))
+        .bearer_auth(&a_token)
+        .json(
+            &serde_json::json!({ "pipeline": [{ "$set": { "v": "new" } }, { "$out": "orders" }] }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(swapped.status().is_success(), "{:?}", swapped.text().await);
+    eventually("swap reaches B and C", || async {
+        orders_matching(&client, &b, &b_token, serde_json::json!({ "v": "new" })).await == Some(1)
+            && orders_matching(&client, &c, &b_token, serde_json::json!({ "v": "new" })).await
+                == Some(1)
+    })
+    .await;
+
+    // Write one document on B (not A) to another collection so the oplog's global tail on A moves
+    // past A's `CollectionReplaced` observation without advancing A's own origin. Retention will
+    // then collect A's `CollectionReplaced` entry, leaving `OPLOG_FIGURE[A] < OPLOG_VERSIONS[A]
+    // == OPLOG_COLLECTED[A]`.
+    let other_created = client
+        .post(b.url("/v1/db/shop/collections"))
+        .bearer_auth(&b_token)
+        .json(&serde_json::json!({ "name": "other" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(other_created.status().is_success(), "{:?}", other_created.status());
+    let other_doc = client
+        .post(b.url("/v1/db/shop/coll/other/docs"))
+        .bearer_auth(&b_token)
+        .json(&serde_json::json!({ "_id": 1, "v": "tail" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(other_doc.status().is_success(), "{:?}", other_doc.status());
+    eventually("B's tail write reaches A", || async {
+        let res = client
+            .post(a.url("/v1/db/shop/coll/other/find"))
+            .bearer_auth(&a_token)
+            .json(&serde_json::json!({ "filter": { "v": "tail" } }))
+            .send()
+            .await
+            .ok();
+        match res {
+            Some(r) if r.status().is_success() => {
+                r.json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["documents"].as_array().map(Vec::len))
+                    == Some(1)
+            }
+            _ => false,
+        }
+    })
+    .await;
+
+    // Wait for retention on A to collect every entry before the single retained tail entry
+    // (including A's `CollectionReplaced` observation).
+    eventually("oplog retention on A collects down to the single tail entry", || async {
+        a.gauge(&client, "kimmy_oplog_entries").await == Some(1)
+    })
+    .await;
+
+    // Spawn a fresh joiner D seeded from A alone. Without the fix, D receives `BeyondHorizon` on
+    // every sync tick after completing its snapshot and never clears `catching_up`.
+    let d = Node::spawn_with("node-d", ports::choose(), &[a.cluster], retention);
+    d.wait_ready(&client).await;
+    assert_eq!(
+        d.gauge(&client, "kimmy_catching_up{reason=\"none\"}").await,
+        Some(1),
+        "joiner D must clear catching_up:\n{}",
+        d.log()
+    );
+    assert!(!d.catching_up_file().exists(), "catching-up marker must be cleared:\n{}", d.log());
+
+    let d_token = d.login(&client).await;
+    eventually("joiner D holds the swapped collection", || async {
+        orders_matching(&client, &d, &d_token, serde_json::json!({ "v": "new" })).await == Some(1)
+    })
+    .await;
+
+    // Wait across several sync ticks to prove D does not re-enter snapshot catch-up or loop.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        d.gauge(&client, "kimmy_catching_up{reason=\"none\"}").await,
+        Some(1),
+        "joiner D must stay out of catching_up across subsequent sync ticks:\n{}",
+        d.log()
+    );
+    let d_log =
+        std::fs::read_to_string(d.dir.path().join("stderr.log")).unwrap_or_default() + &d.log();
+    let fallbacks = d_log.matches("falling back to a snapshot").count();
+    assert_eq!(
+        fallbacks, 1,
+        "joiner D must catch up in exactly one snapshot, not loop (saw {fallbacks}):\n{d_log}"
+    );
+    eventually("register state comparison runs cleanly on joiner D", || async {
+        d.gauge(&client, "kimmy_register_state_compared_total").await.unwrap_or(0) > 0
+    })
+    .await;
+    assert_eq!(d.gauge(&client, "kimmy_register_state_differs_total").await, Some(0));
+    assert_eq!(d.gauge(&client, "kimmy_register_findings_total").await, Some(0));
+}

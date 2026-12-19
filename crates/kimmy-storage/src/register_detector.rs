@@ -346,8 +346,8 @@ fn read_horizon_in(txn: &redb::ReadTransaction) -> Result<Option<Hlc>> {
 /// Read all tables needed by the register detector in one `redb::ReadTransaction`.
 /// Never opens `ENDED_MARKS`.
 fn read_store_snapshot(txn: &redb::ReadTransaction) -> Result<StoreSnapshot> {
-    let witnessed = Engine::read_versions_in(txn, tables::OPLOG_WITNESSED)?;
-    let serving = Engine::read_versions_in(txn, tables::OPLOG_VERSIONS)?;
+    let witnessed = Engine::witnessed_figure_in(txn)?;
+    let serving = Engine::figure_vector_in(txn)?;
     let horizon = read_horizon_in(txn)?;
     let register = register::detector_read_snapshot(txn)?;
     let drop_facts = ended_marks::all_drop_facts_read(txn)?;
