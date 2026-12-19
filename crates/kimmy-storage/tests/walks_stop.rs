@@ -284,7 +284,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "unbound_stages::stages_of_the_name_in",
-        "a prefix range of the collections table that reads the stages of ONE logical name, a handful, in the read transaction of a describe of that name (ADR-272, decision 15)",
+        "a prefix range of the collections table that reads the stages of ONE logical name, a handful, in the read transaction of a describe of that name or a post-commit refresh of touched names (ADR-272, decision 15)",
     ),
     (
         "register::not_alive_stage_ids",
@@ -598,9 +598,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "engine::Engine::count_probe_reading",
         "the collection registry: one row per collection, however many documents",
     ),
+    ("engine::Engine::create_collection_in_txn", "one row of each table: whether an id is free"),
     (
-        "engine::Engine::create_collection_in_txn",
-        "the registry, and one row of each table: whether an id is free",
+        "engine::Engine::load_collection_ids",
+        "at open, before the node serves: the collection registry, one row per collection, to seed the in-memory id-to-name map",
     ),
     (
         "engine::Engine::decide_violations_ready",

@@ -6,7 +6,7 @@
 //! brought it back and the window that puts it in effect, the stage is bound, not orphaned. The list is a question and changes
 //! nothing; the caller asks it again under the writer before it mints an abandon, since a binding can arrive between the two.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,8 +47,9 @@ pub struct UnboundStageInfo {
     pub deadline: Hlc,
     /// Live documents currently stored in the stage (the kept live count, read by one point read).
     pub documents: u64,
-    /// Stored bytes held by the stage's rows in `DOCS`, as this member last measured them: in each retention pass, and
-    /// never at open, by a commit, a scrape or a describe. 0 for a stage that has not been measured yet.
+    /// Stored bytes held by the stage's rows in `DOCS`, as this member last measured them: once in the background after start
+    /// and in each retention pass, and never synchronously at open, by a commit, a scrape or a describe. 0 for a stage that has
+    /// not been measured yet.
     pub bytes: u64,
 }
 
@@ -70,6 +71,8 @@ pub struct UnboundStagesSummary {
 #[derive(Clone, Debug)]
 struct Member {
     id: CollectionId,
+    db: String,
+    logical: String,
     deadline: Hlc,
 }
 
@@ -79,29 +82,88 @@ struct Member {
 #[derive(Debug, Default)]
 pub(crate) struct UnboundStagesState {
     stored: parking_lot::Mutex<Stored>,
-    /// Measures of who the unbound stages are, since start: at open, in each retention pass and after a commit that changed the
-    /// register. Never moved by a scrape or a describe.
+    /// Measures of who the unbound stages are, since start: at open, in each retention pass and after a commit that touched a
+    /// swapped name or a stage. Never moved by a scrape or a describe.
     measurements: AtomicU64,
+    #[cfg(test)]
+    full_scans: AtomicU64,
+    #[cfg(test)]
+    scanned_names: parking_lot::Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Default)]
 struct Stored {
-    /// The engine's `register_generation` the membership was read at, read before the read: a measure that began earlier than the
-    /// one held is not stored, so a slow measure never puts back a membership that a later commit has already replaced.
-    generation: u64,
+    /// The engine's `register_generation` of the most recent full-catalogue measure, read before the read: a full measure or a
+    /// per-name refresh that began earlier than it is not stored.
+    full_generation: u64,
+    /// Per `(db, logical)` generation of the most recent per-name refresh above `full_generation`, so concurrent commits on
+    /// disjoint names never drop each other while an older refresh on the same name never overwrites a newer one.
+    name_generations: HashMap<(String, String), u64>,
     members: Arc<Vec<Member>>,
     bytes: HashMap<CollectionId, u64>,
 }
 
 impl UnboundStagesState {
-    fn install(&self, generation: u64, members: Vec<Member>) {
+    fn install_full(&self, generation: u64, members: Vec<Member>) {
         let mut held = self.stored.lock();
-        if generation < held.generation {
+        if generation < held.full_generation {
             return;
         }
-        held.generation = generation;
-        held.bytes.retain(|id, _| members.iter().any(|member| member.id == *id));
-        held.members = Arc::new(members);
+        held.full_generation = generation;
+        // Preserve any logical name that already received a strictly newer per-name refresh, and take everything else from this
+        // full scan.
+        let mut next: Vec<Member> = held
+            .members
+            .iter()
+            .filter(|member| {
+                held.name_generations
+                    .get(&(member.db.clone(), member.logical.clone()))
+                    .is_some_and(|&g| g > generation)
+            })
+            .cloned()
+            .collect();
+        for member in members {
+            let fresher = held
+                .name_generations
+                .get(&(member.db.clone(), member.logical.clone()))
+                .is_some_and(|&g| g > generation);
+            if !fresher {
+                next.push(member);
+            }
+        }
+        held.name_generations.retain(|_, g| *g > generation);
+        held.bytes.retain(|id, _| next.iter().any(|member| member.id == *id));
+        held.members = Arc::new(next);
+    }
+
+    fn install_for_names(&self, generation: u64, updates: Vec<((String, String), Vec<Member>)>) {
+        let mut held = self.stored.lock();
+        if generation < held.full_generation {
+            return;
+        }
+        let mut applied_names: HashSet<(String, String)> = HashSet::new();
+        let mut added: Vec<Member> = Vec::new();
+        for (key, members) in updates {
+            let current = held.name_generations.get(&key).copied().unwrap_or(0);
+            if generation < current {
+                continue;
+            }
+            held.name_generations.insert(key.clone(), generation);
+            applied_names.insert(key);
+            added.extend(members);
+        }
+        if applied_names.is_empty() {
+            return;
+        }
+        let mut next: Vec<Member> = held
+            .members
+            .iter()
+            .filter(|member| !applied_names.contains(&(member.db.clone(), member.logical.clone())))
+            .cloned()
+            .collect();
+        next.extend(added);
+        held.bytes.retain(|id, _| next.iter().any(|member| member.id == *id));
+        held.members = Arc::new(next);
     }
 
     fn set_bytes(&self, id: CollectionId, bytes: u64) {
@@ -266,10 +328,10 @@ impl Engine {
 
     /// Measure who the alive unbound stages of this member are (the whole catalogue's, with every origin's), and store it for the
     /// gauges. With `with_bytes`, also measure the bytes each holds, which reads every row of each stage: the retention pass asks it,
-    /// the open and a commit that changed the register do not (they keep what was measured for a stage that is still unbound, and
-    /// a stage not yet measured holds 0).
+    /// while open does not (the startup background task measures persisted stage bytes once after open, and a commit refreshes only
+    /// the touched logical names without reading `DOCS`).
     ///
-    /// Reads the generation of the register first, so a measure that a later commit has overtaken is not stored.
+    /// Reads the generation of the register first, so a measure that a later commit has overtaken does not overwrite it.
     pub(crate) fn refresh_unbound_stages(&self, scope: WalkScope, with_bytes: bool) -> Result<()> {
         let generation = self.register_generation.load(Ordering::SeqCst);
         self.check_walk(scope)?;
@@ -277,18 +339,93 @@ impl Engine {
         let named = stage_physicals_in(&txn, self.walk(scope))?;
         let members: Vec<Member> = unbound_among(&txn, named)?
             .into_iter()
-            .map(|(_, stage)| Member {
+            .map(|(logical, stage)| Member {
                 id: CollectionId::derive(&stage.db, &stage.physical),
+                db: stage.db,
+                logical,
                 deadline: stage.meta.info.effective_deadline(&stage.meta.created),
             })
             .collect();
+        let ids_for_bytes: Vec<CollectionId> =
+            if with_bytes { members.iter().map(|member| member.id).collect() } else { Vec::new() };
         self.unbound_stages.measurements.fetch_add(1, Ordering::Relaxed);
-        self.unbound_stages.install(generation, members);
+        #[cfg(test)]
+        self.unbound_stages.full_scans.fetch_add(1, Ordering::Relaxed);
+        self.unbound_stages.install_full(generation, members);
         if with_bytes {
-            for member in self.unbound_stages.members().iter() {
-                let bytes = self.collection_doc_bytes_in(&txn, member.id, scope)?;
-                self.unbound_stages.set_bytes(member.id, bytes);
+            for id in ids_for_bytes {
+                let bytes = self.collection_doc_bytes_in(&txn, id, scope)?;
+                self.unbound_stages.set_bytes(id, bytes);
             }
+        }
+        Ok(())
+    }
+
+    /// Refresh the stored unbound-stage membership only for the logical names `names` that a commit touched, using each name's
+    /// bounded `{logical}.__stg.` prefix range rather than scanning the whole catalogue. Keeps previously measured bytes for
+    /// untouched names and for stages that remain unbound.
+    pub(crate) fn refresh_unbound_stages_for_names(
+        &self,
+        names: &BTreeSet<(String, String)>,
+        scope: WalkScope,
+    ) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let generation = self.register_generation.load(Ordering::SeqCst);
+        self.check_walk(scope)?;
+        let txn = self.db().begin_read()?;
+        let mut updates = Vec::with_capacity(names.len());
+        for (db, logical) in names {
+            let named = stages_of_the_name_in(&txn, db, logical)?;
+            let members: Vec<Member> = unbound_among(&txn, named)?
+                .into_iter()
+                .filter(|(logical_name, _)| logical_name == logical)
+                .map(|(logical_name, stage)| Member {
+                    id: CollectionId::derive(&stage.db, &stage.physical),
+                    db: stage.db,
+                    logical: logical_name,
+                    deadline: stage.meta.info.effective_deadline(&stage.meta.created),
+                })
+                .collect();
+            #[cfg(test)]
+            self.unbound_stages.scanned_names.lock().push((db.clone(), logical.clone()));
+            updates.push(((db.clone(), logical.clone()), members));
+        }
+        self.unbound_stages.measurements.fetch_add(1, Ordering::Relaxed);
+        self.unbound_stages.install_for_names(generation, updates);
+        Ok(())
+    }
+
+    /// [`Self::refresh_unbound_stages_for_names`] for a caller that cannot fail on it: logs any non-stopping error and keeps
+    /// the last stored reading.
+    pub(crate) fn refresh_unbound_stages_for_names_or_warn(
+        &self,
+        names: &BTreeSet<(String, String)>,
+        scope: WalkScope,
+        when: &str,
+    ) {
+        match self.refresh_unbound_stages_for_names(names, scope) {
+            Ok(()) | Err(crate::error::StorageError::Stopping(_)) => {}
+            Err(error) => {
+                warn!(%error, "could not measure the unbound stages {when}; the gauges keep their last reading");
+            }
+        }
+    }
+
+    /// Measure stored `DOCS` bytes for every currently known unbound stage under `scope`. Returns immediately without opening a
+    /// read transaction when no unbound stage is held. Intended for the one-time background pass right after node start so
+    /// persisted unbound stages report their bytes promptly without blocking [`Engine::open`] or `/readyz`.
+    pub fn measure_unbound_stage_bytes(&self, scope: WalkScope) -> Result<()> {
+        let members = self.unbound_stages.members();
+        if members.is_empty() {
+            return Ok(());
+        }
+        self.check_walk(scope)?;
+        let txn = self.db().begin_read()?;
+        for member in members.iter() {
+            let bytes = self.collection_doc_bytes_in(&txn, member.id, scope)?;
+            self.unbound_stages.set_bytes(member.id, bytes);
         }
         Ok(())
     }
@@ -341,8 +478,68 @@ impl Engine {
     }
 
     /// How many times the unbound stages have been measured since start: at open, in each retention pass and after a commit that
-    /// changed the register, never on a scrape or a describe.
+    /// touched a swapped name or a stage, never on a scrape or a describe.
     pub fn unbound_stages_measurements(&self) -> u64 {
         self.unbound_stages.measurements.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unbound_stages_full_scans_for_test(&self) -> u64 {
+        self.unbound_stages.full_scans.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_unbound_stages_scanned_names_for_test(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.unbound_stages.scanned_names.lock())
+    }
+}
+
+#[cfg(test)]
+mod state_unit_tests {
+    use super::*;
+
+    fn member(db: &str, logical: &str, physical: &str, deadline_ms: u64) -> Member {
+        Member {
+            id: CollectionId::derive(db, physical),
+            db: db.to_string(),
+            logical: logical.to_string(),
+            deadline: Hlc::new(deadline_ms, 0),
+        }
+    }
+
+    #[test]
+    fn per_name_and_full_installs_respect_generations_and_preserve_disjoint_names() {
+        let state = UnboundStagesState::default();
+        let o1 = member("app", "orders", "orders.__stg.1", 10_000);
+        let i1 = member("app", "items", "items.__stg.1", 20_000);
+
+        // Concurrent commits on disjoint names arriving out of generation order: both stick.
+        state.install_for_names(2, vec![(("app".into(), "items".into()), vec![i1.clone()])]);
+        state.install_for_names(1, vec![(("app".into(), "orders".into()), vec![o1.clone()])]);
+        state.set_bytes(o1.id, 111);
+        state.set_bytes(i1.id, 222);
+        let s = state.summary_at(30_000);
+        assert_eq!(s.count, 2);
+        assert_eq!(s.oldest_age_secs, 20);
+        assert_eq!(s.total_bytes, 333);
+
+        // Stale update on `orders` (gen 1) after newer update on `orders` (gen 3) is rejected.
+        state.install_for_names(3, vec![(("app".into(), "orders".into()), vec![])]);
+        state.install_for_names(1, vec![(("app".into(), "orders".into()), vec![o1.clone()])]);
+        let s = state.summary_at(30_000);
+        assert_eq!(s.count, 1);
+        assert_eq!(s.total_bytes, 222);
+        assert_eq!(state.bytes_of(o1.id), 0);
+
+        // An older full scan (gen 2) preserves `orders` (gen 3 > 2) while replacing other names.
+        let s2 = member("app", "shipments", "shipments.__stg.1", 15_000);
+        state.install_full(2, vec![o1.clone(), s2.clone()]);
+        let s = state.summary_at(30_000);
+        assert_eq!(
+            s.count, 1,
+            "orders stays cleared at gen 3, items replaced by shipments at gen 2"
+        );
+        assert_eq!(s.oldest_age_secs, 15);
+        assert_eq!(state.bytes_of(i1.id), 0);
     }
 }

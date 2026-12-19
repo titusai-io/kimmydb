@@ -1139,6 +1139,10 @@ impl Engine {
         {
             let mut collections = txn.open_table(tables::COLLECTIONS)?;
             collections.remove((db, name))?;
+            txn.note_collection_id_removed(meta.id);
+            if let Some(logical) = kimmy_core::swap::logical_of_stage(name) {
+                txn.note_unbound_stage_logical(db, logical);
+            }
         }
         crate::ended_marks::forget_id_for_test(&txn, meta.id)?;
         crate::register::forget_visible_row(&txn, db, name)?;

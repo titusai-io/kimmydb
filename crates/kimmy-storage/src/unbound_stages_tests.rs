@@ -444,6 +444,199 @@ fn the_bytes_are_kept_across_a_register_commit_and_an_open_reads_no_stage_body()
     assert_eq!(summary(&e).total_bytes, bytes, "the first retention pass took them");
 }
 
+/// Commits refresh only the touched logical names rather than rescanning the catalogue: plain DDL
+/// triggers no unbound-stage refresh at all, and stage create/write/parked-bind/bind/abandon/drop
+/// on `orders` never rescans `shipments` while staying exact against a full measure.
+#[test]
+fn commit_refresh_touches_only_affected_names_and_stays_exact_across_lifecycle() {
+    let (e, _d) = engine();
+    e.create_collection(DB, "orders").unwrap();
+    e.create_collection(DB, "shipments").unwrap();
+    e.create_collection(DB, "customers").unwrap();
+
+    let ship_stage = "shipments.__stg.keep1";
+    let s_ship = e.create_stage(DB, ship_stage, MergePolicy::Document, a_minute_away()).unwrap();
+    e.insert(&s_ship, bson::doc! { "_id": "sh1", "v": "untouched stage payload" }).unwrap();
+    e.measure_unbound_stages().unwrap();
+    let ship_bytes = summary(&e).total_bytes;
+    assert!(ship_bytes > 0);
+    assert_eq!(summary(&e).count, 1);
+
+    let full_scans_before = e.unbound_stages_full_scans_for_test();
+    let measurements_before = e.unbound_stages_measurements();
+    e.take_unbound_stages_scanned_names_for_test();
+
+    // Plain DDL creates must perform zero unbound-stage scans (neither full nor per-name).
+    for i in 0..20 {
+        e.create_collection(DB, &format!("plain_{i}")).unwrap();
+    }
+    assert_eq!(
+        e.unbound_stages_full_scans_for_test(),
+        full_scans_before,
+        "plain creates perform no full scan"
+    );
+    assert_eq!(
+        e.unbound_stages_measurements(),
+        measurements_before,
+        "plain creates trigger no unbound-stage refresh"
+    );
+    assert!(e.take_unbound_stages_scanned_names_for_test().is_empty());
+
+    let assert_only_orders_scanned = |step: &str| {
+        assert_eq!(
+            e.unbound_stages_full_scans_for_test(),
+            full_scans_before,
+            "{step}: no full catalogue scan on commit"
+        );
+        let scanned = e.take_unbound_stages_scanned_names_for_test();
+        assert!(!scanned.is_empty(), "{step}: orders was refreshed");
+        assert!(
+            scanned.iter().all(|(db, logical)| db == DB && logical == "orders"),
+            "{step}: untouched collections must not be rescanned; saw {scanned:?}"
+        );
+    };
+
+    // 1. Create two stages on `orders` and write docs to them.
+    let s1 = e.create_stage(DB, STAGE, MergePolicy::Document, Hlc::ZERO).unwrap();
+    e.insert(&s1, bson::doc! { "_id": "o1", "v": "one" }).unwrap();
+    assert_eq!(summary(&e).count, 2);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("create s1");
+
+    let s2 = e.create_stage(DB, LATER, MergePolicy::Document, a_minute_away()).unwrap();
+    e.insert(&s2, bson::doc! { "_id": "o2", "v": "two" }).unwrap();
+    assert_eq!(summary(&e).count, 3);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("create s2");
+
+    // 2. Park a binding for s2 (stamped above the latest oplog entry after the staged insert):
+    // s2 leaves unbound count without rescanning `shipments`.
+    let latest = everything(&e).into_iter().last().unwrap();
+    let bind2 = bind_above(&e, &latest, LATER);
+    e.apply_batch(std::slice::from_ref(&bind2)).unwrap();
+    assert_eq!(summary(&e).count, 2);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("park bind2");
+
+    // 3. Release bind2 in a window: s1 (clamped deadline) is doomed and buried; only shipments remains.
+    window(&e, &[bind2]);
+    assert_eq!(summary(&e).count, 1);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("release bind2");
+
+    // 4. Create and abandon a third stage on `orders`.
+    let s3 = "orders.__stg.a3";
+    e.create_stage(DB, s3, MergePolicy::Document, a_minute_away()).unwrap();
+    assert_eq!(summary(&e).count, 2);
+    assert_only_orders_scanned("create s3");
+    assert!(e.abandon_stage_of_this_origin(DB, s3, &|| true).unwrap());
+    assert_eq!(summary(&e).count, 1);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("abandon s3");
+
+    // 5. Create a fourth stage with clamped deadline and drop `orders`: s4 is buried by the drop.
+    let s4 = "orders.__stg.a4";
+    e.create_stage(DB, s4, MergePolicy::Document, Hlc::ZERO).unwrap();
+    assert_eq!(summary(&e).count, 2);
+    assert_only_orders_scanned("create s4");
+    e.drop_collection(DB, "orders").unwrap();
+    assert_eq!(summary(&e).count, 1);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+    assert_only_orders_scanned("drop orders");
+
+    // Full measure must match what incremental updates already held.
+    let incremental = summary(&e);
+    e.measure_unbound_stages().unwrap();
+    assert_eq!(e.unbound_stages_full_scans_for_test(), full_scans_before + 1);
+    assert_eq!(summary(&e).count, incremental.count);
+    assert_eq!(summary(&e).total_bytes, ship_bytes);
+
+    // 6. Drop the database: buries `ship_stage` and drops count/bytes to 0 without a full scan.
+    let full_after_measure = e.unbound_stages_full_scans_for_test();
+    e.drop_database(DB).unwrap();
+    assert_eq!(summary(&e).count, 0);
+    assert_eq!(summary(&e).total_bytes, 0);
+    assert_eq!(e.unbound_stages_full_scans_for_test(), full_after_measure);
+}
+
+/// `create_collection` enforces duplicate refusal, 64-bit id collision detection, hidden/shadow and
+/// stage lifecycle tracking without scanning `COLLECTIONS` on every create.
+#[test]
+fn create_collection_detects_collisions_duplicates_and_tracks_hidden_stages_and_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+
+    {
+        let e = Engine::open(&path).unwrap();
+        let _orders = e.create_collection(DB, "orders").unwrap();
+        // Duplicate create is refused with CollectionExists.
+        assert!(matches!(
+            e.create_collection(DB, "orders"),
+            Err(crate::StorageError::Core(kimmy_core::Error::CollectionExists { .. }))
+        ));
+
+        // Hidden system collection + unbound stage + drop/recreate keep counts accurate.
+        let hidden = e.create_system_collection(DB, "__internal").unwrap();
+        assert_eq!(hidden.name, "__internal");
+        e.create_stage(DB, STAGE, MergePolicy::Document, a_minute_away()).unwrap();
+        assert_eq!(summary(&e).count, 1);
+        assert!(e.abandon_stage_of_this_origin(DB, STAGE, &|| true).unwrap());
+        assert_eq!(summary(&e).count, 0);
+
+        // Creating many collections stays exact and does not affect unbound-stage count.
+        for i in 0..250 {
+            let c = e.create_collection(DB, &format!("tenant_{i}")).unwrap();
+            assert_eq!(c.id, CollectionId::derive(DB, &format!("tenant_{i}")));
+        }
+        assert_eq!(summary(&e).count, 0);
+
+        // Drop and recreate a plain collection reuses the same derived id cleanly.
+        let plain = e.create_collection(DB, "plain_recreate").unwrap();
+        e.drop_collection(DB, "plain_recreate").unwrap();
+        let recreated = e.create_collection(DB, "plain_recreate").unwrap();
+        assert_eq!(recreated.id, plain.id);
+
+        // Dropping and recreating `orders` (which had register history) succeeds cleanly too.
+        e.drop_collection(DB, "orders").unwrap();
+        let _ = e.create_collection(DB, "orders").unwrap();
+        assert_eq!(summary(&e).count, 0);
+
+        // Plant a synthetic row under `app.occupant` whose stored `CollectionMeta.id` collides
+        // with `CollectionId::derive(DB, "colliding")` so we can verify collision refusal after open.
+        let colliding_id = CollectionId::derive(DB, "colliding");
+        let forged = crate::CollectionMeta::new(
+            colliding_id,
+            DB,
+            "occupant",
+            Hlc::new(physical_now_ms(), 0),
+            None,
+        );
+        let txn = e.db().begin_write().unwrap();
+        {
+            let mut table = txn.open_table(crate::tables::COLLECTIONS).unwrap();
+            table
+                .insert((DB, "occupant"), serde_json::to_vec(&forged).unwrap().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Reopen: `Engine::open` seeds `collection_ids` from `COLLECTIONS`, including the forged id.
+    let e = Engine::open(&path).unwrap();
+    let err = e
+        .create_collection(DB, "colliding")
+        .expect_err("a colliding collection id must be refused");
+    assert!(
+        matches!(&err, crate::StorageError::Corrupt(msg) if msg.contains("collides with app.occupant")),
+        "expected Corrupt collision error naming app.occupant, got {err:?}"
+    );
+
+    // Dropping `app.occupant` removes its id from `collection_ids`, allowing `app.colliding` to be created.
+    e.drop_collection(DB, "occupant").unwrap();
+    let created = e.create_collection(DB, "colliding").unwrap();
+    assert_eq!(created.id, CollectionId::derive(DB, "colliding"));
+}
+
 /// The cost of the reads as the catalogue grows and as an unbound stage fills (ignored; run by name with `--nocapture`).
 ///
 /// For each `KIMMY_COST_COLLECTIONS` (comma separated, default 1000,10000,100000) it builds a store with that many plain collections

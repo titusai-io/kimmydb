@@ -3641,7 +3641,8 @@ fn spawn_stage_abandoner(
 /// How long the stage scan waits before it asks again for a stage it took and could not abandon.
 const STAGE_SCAN_RETRY: Duration = Duration::from_secs(5);
 
-/// Start the retention collector, unless it is disabled.
+/// Start the retention collector, and run the one-time background unbound-stage byte measurement
+/// at node start (even when retention collection is disabled).
 ///
 /// No history is removed from a member its mistaken-restore guard holds (ADR-274): no pass runs
 /// while the hold is on, and the first one after it is a whole interval away, which is what a
@@ -3653,18 +3654,43 @@ fn spawn_collector(
     shutdown: kimmy_task::Shutdown,
     catch_up: Arc<kimmy_cluster::catchup::CatchUp>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if config.storage.gc_interval_secs == 0 {
+    let gc_interval_secs = config.storage.gc_interval_secs;
+    if gc_interval_secs == 0 {
         warn!("retention collection is disabled; the oplog and tombstones will grow without bound");
-        return None;
     }
 
-    let interval = Duration::from_secs(config.storage.gc_interval_secs);
+    let interval = Duration::from_secs(gc_interval_secs);
     let policy = RetentionPolicy::new(
         config.storage.oplog_retention_secs,
         config.storage.tombstone_retention_secs,
     );
 
     Some(kimmy_task::supervise("retention_collector", shutdown.clone(), async move {
+        // Measure persisted unbound-stage bytes once in the background right after start so
+        // `kimmy_out_unbound_stage_bytes` reflects persisted stages promptly without blocking
+        // `Engine::open` or `/readyz`. Fast-paths to a no-op when no unbound stages exist at open,
+        // and honours `WalkScope::Background` so a shutdown stops the walk immediately.
+        let measured = Arc::clone(&engine);
+        match kimmy_storage::blocking(move || {
+            measured.measure_unbound_stage_bytes(kimmy_storage::WalkScope::Background)
+        }) {
+            Ok(()) => {}
+            Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                debug!(
+                    %reason,
+                    "startup unbound-stage byte measurement ended: this node is shutting down"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not measure unbound stage bytes at start; the gauge keeps 0 until the next retention pass"
+                );
+            }
+        }
+        if gc_interval_secs == 0 {
+            std::future::pending::<()>().await;
+        }
         // A sleep of the whole interval *after* each pass, not a ticker. A
         // pass that overruns the interval must not be followed by the next
         // one at once: a ticker's default catches up on every missed tick
@@ -4108,6 +4134,93 @@ mod tests {
             "removed {after:?} after the release, inside an interval of 2 s"
         );
         collector.abort();
+    }
+
+    /// Reopening a store holding a persisted unbound stage populates `unbound_stages_summary().total_bytes`
+    /// promptly via the one-time background startup pass without blocking `Engine::open` or waiting for
+    /// `storage.gc_interval_secs` (including when retention collection is disabled).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_measures_persisted_unbound_stage_bytes_without_waiting_for_gc_interval() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DATABASE_FILE);
+        let expected_bytes = {
+            let engine = Engine::open(&db_path).unwrap();
+            engine.create_collection("shop", "orders").unwrap();
+            let stage = engine
+                .create_stage(
+                    "shop",
+                    "orders.__stg.startup_bytes",
+                    kimmy_core::MergePolicy::Document,
+                    kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0),
+                )
+                .unwrap();
+            engine
+                .insert(&stage, bson::doc! { "_id": "d1", "payload": "persisted stage doc" })
+                .unwrap();
+            engine
+                .insert(&stage, bson::doc! { "_id": "d2", "payload": "second stage doc" })
+                .unwrap();
+            engine.measure_unbound_stages().unwrap();
+            let bytes = engine.unbound_stages_summary().total_bytes;
+            assert!(bytes > 0, "premise: persisted stage holds measurable DOCS bytes");
+            bytes
+        };
+
+        // Reopen with a long retention interval (1 hour): `Engine::open` does not read DOCS synchronously,
+        // and the startup background task fills `total_bytes` promptly without waiting for GC.
+        for gc_interval_secs in [3_600u64, 0u64] {
+            let engine = std::sync::Arc::new(Engine::open(&db_path).unwrap());
+            assert_eq!(engine.unbound_stages_summary().count, 1, "open measured membership");
+            assert_eq!(
+                engine.unbound_stages_summary().total_bytes,
+                0,
+                "open itself does not walk stage DOCS synchronously"
+            );
+
+            let catch_up =
+                kimmy_cluster::catchup::CatchUp::open(dir.path(), Duration::from_secs(120));
+            let mut config = crate::config::Config::default();
+            config.storage.gc_interval_secs = gc_interval_secs;
+            let shutdown = kimmy_task::Shutdown::new();
+            let collector = super::spawn_collector(
+                std::sync::Arc::clone(&engine),
+                &config,
+                shutdown.clone(),
+                catch_up,
+            )
+            .expect("collector runs startup unbound-stage byte measurement");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.unbound_stages_summary().total_bytes == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "startup background pass did not populate unbound_stage_bytes (gc_interval_secs={gc_interval_secs})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                engine.unbound_stages_summary().total_bytes,
+                expected_bytes,
+                "startup background pass measured exact persisted bytes (gc_interval_secs={gc_interval_secs})"
+            );
+
+            shutdown.begin();
+            engine.stop_walks();
+            let _ = tokio::time::timeout(Duration::from_secs(2), collector).await;
+        }
+
+        // Stop-token check: `measure_unbound_stage_bytes` honours `WalkScope::Background`.
+        let engine = Engine::open(&db_path).unwrap();
+        engine.stop_walks();
+        assert!(
+            matches!(
+                engine.measure_unbound_stage_bytes(kimmy_storage::WalkScope::Background),
+                Err(kimmy_storage::StorageError::Stopping(_))
+            ),
+            "startup byte measurement must stop immediately when walks are stopped"
+        );
     }
 
     /// The guard's hold is taken where the guarded decision is made: before the catch-up state is
