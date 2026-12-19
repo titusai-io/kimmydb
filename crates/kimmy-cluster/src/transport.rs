@@ -1102,7 +1102,7 @@ async fn serve_connection_with_wake<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Err(e) = serve_peer_counting_with_wake(
+    let Err(e) = serve_peer_counting(
         engine, stream, secret, binding, on_pushed, on_failed, budgets, members, pull_wake,
     )
     .await
@@ -1260,33 +1260,14 @@ async fn serve_peer<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_peer_counting(engine, stream, secret, binding, on_pushed, None, budgets, members).await
+    serve_peer_counting(engine, stream, secret, binding, on_pushed, None, budgets, members, None)
+        .await
 }
 
 /// [`serve_peer`], with the hook a failure that does not end the connection is
 /// counted through (a digest request whose cut is malformed).
 #[allow(clippy::too_many_arguments)]
 async fn serve_peer_counting<S>(
-    engine: &Engine,
-    stream: S,
-    secret: &str,
-    binding: &[u8],
-    on_pushed: Option<&PushHook>,
-    on_failed: Option<&ServeFailHook>,
-    budgets: ServeBudgets,
-    members: Option<&Members>,
-) -> Result<(), ProtocolError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    serve_peer_counting_with_wake(
-        engine, stream, secret, binding, on_pushed, on_failed, budgets, members, None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_peer_counting_with_wake<S>(
     engine: &Engine,
     stream: S,
     secret: &str,
@@ -17243,6 +17224,7 @@ mod tests {
             None,
             Some(&hook),
             ServeBudgets::serving(),
+            None,
             None,
         );
         let (other, good, bad) = (&other, &good, &bad);
