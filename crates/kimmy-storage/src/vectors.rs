@@ -128,11 +128,11 @@ pub(crate) enum Configured {
     FromEntry(kimmy_core::Stamp),
     /// A snapshot page's definition, with the stamp of the change it describes
     /// (`CollectionState::vector_changed`). The shadow is its own collection on the
-    /// page, restored at its own stamp, and is not created here. `shadow_kept_by_page`
-    /// is true when the same snapshot page carries the shadow collection itself, so a
-    /// disable restored for the parent must not retire the shadow before the page's own
-    /// rows for it are applied.
-    FromSnapshot { stamp: kimmy_core::Stamp, shadow_kept_by_page: bool },
+    /// page, restored at its own stamp, and is not created here. When the same page
+    /// carries the shadow collection with a `created` stamp strictly above the parent's
+    /// disable stamp, `shadow_page_created` carries that stamp so a receiver whose drop
+    /// floor is below it keeps the shadow in place while the page's rows are applied.
+    FromSnapshot { stamp: kimmy_core::Stamp, shadow_page_created: Option<kimmy_core::Hlc> },
     /// A late-drop sweep turning off a configuration of the life before (ADR-231),
     /// at the stamp given: the drop's, or the change's own where that sorts above the
     /// drop's in the drop's own `Hlc` (ADR-236: a tie is the drop's). Judged by
@@ -658,15 +658,18 @@ impl crate::Engine {
             } else {
                 // Rule 2: when vectors turn off without dropping stored vectors, a shadow that is
                 // covered by a prior drop floor and holds no post-floor facts no longer stands.
-                // Sweeps (`Configured::Swept`) evaluate Rule 2 on the shadow's own sweep path, and
-                // a snapshot page carrying the shadow itself will apply the shadow's rows next.
-                let skip_retire = matches!(
-                    by,
-                    Configured::Swept(_)
-                        | Configured::FromSnapshot { shadow_kept_by_page: true, .. }
-                );
-                if !skip_retire {
-                    match self.retire_shadow_on_disable_in_txn(&txn, &meta, &shadow_name) {
+                // Sweeps (`Configured::Swept`) evaluate Rule 2 on the shadow's own sweep path.
+                let shadow_page_created = match by {
+                    Configured::FromSnapshot { shadow_page_created, .. } => shadow_page_created,
+                    _ => None,
+                };
+                if !swept {
+                    match self.retire_shadow_on_disable_in_txn(
+                        &txn,
+                        &meta,
+                        &shadow_name,
+                        shadow_page_created,
+                    ) {
                         Ok(crate::late_drop::ShadowDisableOutcome::Keep) => {}
                         Ok(crate::late_drop::ShadowDisableOutcome::Buried(burial)) => {
                             retired_shadow = Some(burial);

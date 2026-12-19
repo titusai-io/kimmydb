@@ -125,6 +125,8 @@ pub(crate) struct Pending {
     /// Per collection, what the digest row owes (B3 half 1): written by
     /// [`crate::live_digest::flush`] in the same commit, beside the counts.
     digests: BTreeMap<u64, crate::live_digest::Delta>,
+    /// Distinct collection ids whose `DOCS` table was written in this transaction.
+    touched: std::collections::BTreeSet<u64>,
 }
 
 impl Pending {
@@ -204,6 +206,21 @@ impl Pending {
     pub(crate) fn appended(&mut self, mark: Vec<u8>) {
         self.mark = Some(mark);
     }
+
+    /// Record that `collection` had a row written or removed in `DOCS` during this transaction.
+    fn touch(&mut self, collection: u64) {
+        self.touched.insert(collection);
+    }
+
+    /// Whether `collection` had any `DOCS` row written or removed during this transaction.
+    pub(crate) fn touches(&self, collection: u64) -> bool {
+        self.touched.contains(&collection)
+    }
+
+    /// Snapshot the collection ids whose `DOCS` rows were modified in this transaction.
+    pub(crate) fn touched_collections(&self) -> Vec<u64> {
+        self.touched.iter().copied().collect()
+    }
 }
 
 /// Write the encoded `record` at `key` of `collection`, and move the
@@ -225,6 +242,7 @@ pub(crate) fn put_record(
     };
     let after = codec::doc_record_view(record)?;
     let mut pending = txn.live_counts().lock();
+    pending.touch(collection);
     pending.moved(collection, before.as_ref().is_some_and(|v| v.live), after.live);
     pending.wrote(collection, key, before.as_ref(), Some(&after));
     drop(pending);
@@ -273,6 +291,7 @@ pub(crate) fn remove_record(
         None => return Ok(false),
     };
     let mut pending = txn.live_counts().lock();
+    pending.touch(collection);
     pending.moved(collection, before.live, false);
     pending.wrote(collection, key, Some(&before), None);
     drop(pending);

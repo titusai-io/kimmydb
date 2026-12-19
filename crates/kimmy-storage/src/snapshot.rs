@@ -3044,16 +3044,28 @@ impl Engine {
                     page.dropped_collections.iter().find(|(c, _)| *c == id).map(|(_, s)| *s)
                 }
             };
-            let shadow_kept_by_page = !kimmy_core::vector_meta::is_shadow(&state.name) && {
+            // When a whole-database snapshot disables a parent's vectors AND carries the shadow
+            // dated strictly above that disable stamp, the sender genuinely holds post-floor
+            // shadow facts (a remade/kept shadow above the disable). Pass that stamp so the
+            // receiver defers retirement only if it is also above the receiver's own drop floor.
+            let shadow_page_created = if !kimmy_core::vector_meta::is_shadow(&state.name)
+                && state.vector.is_none()
+                && let Some(changed) = state.vector_changed
+            {
                 let shadow_name = kimmy_core::vector_meta::shadow_name(&state.name);
-                page.collections.iter().any(|s| s.db == state.db && s.name == shadow_name)
+                page.collections
+                    .iter()
+                    .find(|s| s.db == state.db && s.name == shadow_name && s.created > changed.hlc)
+                    .map(|s| s.created)
+            } else {
+                None
             };
             let restored = self.restore_collection(
                 state,
                 &page.versions,
                 carried,
                 seed_grant.as_ref(),
-                shadow_kept_by_page,
+                shadow_page_created,
             );
             // A vector shadow the page named and this member did not make, for being history by its parent, leaves a
             // record under its id (ADR-231).
@@ -5505,7 +5517,7 @@ impl Engine {
         versions: &VersionVector,
         carried: Option<Stamp>,
         _granted: Option<&VersionVector>,
-        shadow_kept_by_page: bool,
+        shadow_page_created: Option<Hlc>,
     ) -> Result<Restored> {
         // A definition under a name the swap reserves with nothing to make it the swap's is not made (ADR-272): the page is its sender's
         // current state, and a stage carries its information and a recreation its stamp, so this is a member whose own check was bypassed.
@@ -5911,7 +5923,7 @@ impl Engine {
         #[cfg(test)]
         crate::sync::race_hooks::reach(crate::sync::race_hooks::Race::RestoreIndexed);
         if !vectors_of_the_life_before {
-            match self.restore_vector_state(state, versions, shadow_kept_by_page)? {
+            match self.restore_vector_state(state, versions, shadow_page_created)? {
                 Restored::Done(skipped) => refused += skipped,
                 Restored::Gone => return Ok(Restored::Gone),
             }
@@ -6139,7 +6151,7 @@ impl Engine {
         &self,
         state: &CollectionState,
         versions: &VersionVector,
-        shadow_kept_by_page: bool,
+        shadow_page_created: Option<Hlc>,
     ) -> Result<Restored> {
         if Self::unless_gone(self.get_collection(&state.db, &state.name))?.is_none() {
             // Dropped here since the definitions began: nothing to put it on.
@@ -6177,7 +6189,7 @@ impl Engine {
         }
         let history = |standing: &CollectionMeta| self.definition_of_an_ended_life(standing, stamp);
         let history: &dyn Fn(&CollectionMeta) -> Result<bool> = &history;
-        let by = crate::vectors::Configured::FromSnapshot { stamp, shadow_kept_by_page };
+        let by = crate::vectors::Configured::FromSnapshot { stamp, shadow_page_created };
         match &state.vector {
             Some(config) => self.settled_vector_step(
                 state,
@@ -11982,7 +11994,7 @@ mod tests {
 
                 let definitions = |b: &Engine| {
                     for state in &page.collections {
-                        b.restore_collection(state, &page.versions, None, None, false).unwrap();
+                        b.restore_collection(state, &page.versions, None, None, None).unwrap();
                     }
                 };
                 if drops_first {
