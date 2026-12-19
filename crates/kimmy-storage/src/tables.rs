@@ -489,6 +489,24 @@ pub const META_STATE_HELD_END: &str = "state_held;";
 /// that origin was collected. [`OPLOG_COLLECTED`] is the same fact per origin.
 pub const META_OPLOG_COLLECTED_THROUGH: &str = "oplog_collected_through";
 
+/// Key prefix in `META` for the highest **non-observation (replicated)** `Hlc` retention has
+/// removed per origin (`oplog_collected_figure:<origin>` -> 10-byte `Hlc::to_bytes()`).
+///
+/// Mirrors [`OPLOG_COLLECTED`], excluding member-local observations
+/// (`OpKind::is_local_observation`) that are never shipped to peers. Stored in `META` (like
+/// [`META_STATE_HELD_PREFIX`]) so schema 15 and backup format remain unchanged: peer-serving
+/// horizon checks (`serve_verdict_in` and `behind_beyond_horizon`) compare against this record so
+/// collecting a local observation never causes a subsequent real write on that origin to trigger
+/// `BeyondHorizon` against a peer already at the figure, while [`OPLOG_COLLECTED`] stays intact
+/// for local change streams, webhooks, and `entry_is_owed_to_the_oplog`.
+///
+/// A value of `Hlc::ZERO` explicitly records that retention has collected only local observations
+/// (zero replicated entries) for that origin, distinguishing it from an origin whose record has
+/// not yet been seeded from an earlier build.
+pub const META_OPLOG_COLLECTED_FIGURE_PREFIX: &str = "oplog_collected_figure:";
+/// The first key after the `oplog_collected_figure:` rows (`;` follows `:`).
+pub const META_OPLOG_COLLECTED_FIGURE_END: &str = "oplog_collected_figure;";
+
 /// `META`: the highest arrival position ever removed from `OPLOG_ARRIVAL` (fault 18), as eight big-endian bytes. Raised
 /// in the transaction of every removal (retention, a rewind, the repair of the index at open) and never lowered; the
 /// next position is past it and past the index's last row (`crate::arrival_high_water::next_position`), so no position

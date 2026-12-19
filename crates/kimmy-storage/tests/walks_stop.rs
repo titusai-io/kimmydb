@@ -510,6 +510,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the metadata keys of one prefix: one row per origin a snapshot raised the servable vector over, a few in a cluster, read per pull served",
     ),
     (
+        "engine::Engine::read_collected_figure_rows_in",
+        "the metadata keys of one prefix: one row per origin retention collected entries for, a few in a cluster, read per serve_verdict and open",
+    ),
+    (
         "vectors::Engine::vector_rescans",
         "the metadata keys of one prefix: one row per collection that owes a scan, read at a start",
     ),

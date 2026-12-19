@@ -2249,4 +2249,80 @@ mod tests {
         assert_eq!(fine.await.unwrap(), Resolution::Confirmed);
         assert_eq!(b.served.windows().len(), 1, "one window for both");
     }
+
+    #[tokio::test]
+    async fn a_ddl_written_after_gc_of_a_local_observation_confirms_against_a_caught_up_peer() {
+        let b = member().await;
+        let a = pusher_for(&b, quick());
+
+        // `a` inserts into `shop.orders` and runs a replacing `$out` swap, minting a member-local
+        // `CollectionReplaced` observation under `a.origin()` above `OPLOG_FIGURE`.
+        let orders = a.engine.get_collection("shop", "orders").unwrap();
+        a.engine.insert(&orders, bson::doc! { "_id": 1, "v": "old" }).unwrap();
+        let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+        let pending = a
+            .engine
+            .begin_out_stage("shop", "orders", kimmy_core::MergePolicy::Document, deadline, true)
+            .unwrap();
+        a.engine.insert(pending.stage_meta(), bson::doc! { "_id": 2, "v": "new" }).unwrap();
+        a.engine.bind_out_stage(pending).unwrap();
+
+        // Sync `a`'s figure to `b` so `b` is caught up at `t_fig`.
+        let pull = |to: &Engine, from: &Engine| {
+            let mine = to.witnessed_figure().unwrap();
+            let theirs = from.figure_vector().unwrap();
+            let window = from
+                .entries_for_peer_holding(
+                    mine.behind(&theirs).unwrap_or(Hlc::ZERO),
+                    MAX_BATCH,
+                    Some(&mine),
+                    kimmy_storage::WalkScope::Background,
+                )
+                .unwrap();
+            to.apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                &window.entries,
+                kimmy_storage::PeerWindow {
+                    scanned_to: window.scanned_to,
+                    exhausted: window.exhausted,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut kimmy_storage::SyncOutcome::default(),
+            )
+            .unwrap();
+        };
+        pull(&b.engine, &a.engine);
+
+        // Move `a`'s global oplog tail past its `CollectionReplaced` via another origin and run GC
+        // so `OPLOG_COLLECTED[a]` rises to `t_obs > t_fig`.
+        let (other, _odir) = engine();
+        let other_coll = other.create_collection("shop", "other").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        other.insert(&other_coll, bson::doc! { "_id": 1 }).unwrap();
+        pull(&a.engine, &other);
+        pull(&b.engine, &other);
+        a.engine
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms() + 1_000_000_000,
+                kimmy_storage::RetentionPolicy::new(0, u64::MAX),
+            )
+            .unwrap();
+        assert!(
+            a.engine.oplog_collected().unwrap().get(a.engine.origin())
+                > a.engine.figure_vector().unwrap().get(a.engine.origin()),
+            "premise: retention collected `a`'s local observation above its figure"
+        );
+
+        // Now `a` writes a new confirmed DDL (`create_index`): `Confirmer` must push and confirm
+        // it against caught-up peer `b`, not fail with `ServeVerdict::Collected`.
+        let entry = create(&a.engine, "by_post_gc");
+        let confirmed = a.confirmer.enqueue(b.addr, b.engine.node_id(), entry).unwrap();
+        assert_eq!(
+            confirmed.await.unwrap(),
+            Resolution::Confirmed,
+            "DDL written after GC of a local observation must confirm against a caught-up peer"
+        );
+    }
 }
