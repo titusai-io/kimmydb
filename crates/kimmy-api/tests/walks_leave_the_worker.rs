@@ -44,7 +44,7 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 28] = [
+const WALKS: [&str; 29] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
     ".for_each_doc_after(",
@@ -55,6 +55,7 @@ const WALKS: [&str; 28] = [
     // The same walk with the keys of an inexact range charged to a hold (ADR-270).
     ".visit_index_candidates_held(",
     ".visit_index_candidates_versioned_held(",
+    ".visit_index_candidates_keyed_versioned_held(",
     ".count(&",
     ".live_unique_violations(",
     ".backup_to(",

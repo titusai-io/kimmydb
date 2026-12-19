@@ -242,7 +242,7 @@ pub fn choose_for_sort(
 /// keeping the first. Returns `None` if any sort key appears after `_id`,
 /// because unindexed sorting still evaluates post-`_id` keys (and may refuse
 /// parallel arrays with `400`).
-fn normalize_sort(sort: &[crate::shape::SortKey]) -> Option<Vec<(&str, bool)>> {
+pub fn normalize_sort(sort: &[crate::shape::SortKey]) -> Option<Vec<(&str, bool)>> {
     let mut out: Vec<(&str, bool)> = Vec::with_capacity(sort.len() + 1);
     let mut has_id = false;
     for key in sort {

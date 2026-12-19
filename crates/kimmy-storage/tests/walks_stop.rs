@@ -877,7 +877,11 @@ const DELEGATES: &[(&str, &str)] = &[
     ("docs::Engine::count", "Engine::for_each_doc"),
     ("index::Engine::visit_index_candidates", "Engine::visit_index_candidates_held"),
     ("index::Engine::visit_index_candidates_held", "Engine::visit_index_candidates_versioned_held"),
-    ("index::Engine::visit_index_candidates_versioned_held", "Walk::in_index_order"),
+    (
+        "index::Engine::visit_index_candidates_versioned_held",
+        "Engine::visit_index_candidates_keyed_versioned_held",
+    ),
+    ("index::Engine::visit_index_candidates_keyed_versioned_held", "Walk::in_index_order"),
     ("index::Engine::create_index_with", "Engine::create_index_inner"),
     // The build of an index: the one backfill, which the client's and the peer's creation (and the register's join) all call.
     ("index::Engine::create_index_inner", "Engine::backfill_index_in_txn"),

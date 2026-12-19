@@ -55,7 +55,7 @@ graph LR
 | **M8** | Prove, persist, polish — the cluster harness, vector durability, observability, and the API ergonomics backlog | ✅ Complete |
 | **M9** | Finish the query engine — computed expressions, TTL, `findAndModify`, partial indexes, cursors | ✅ Complete |
 | **M10** | The client protocol, formalized — a specified and versioned HTTP/WebSocket contract, and first-party Rust, Python and Go clients ([ADR-055](decisions.md)) | ✅ Complete |
-| **M11** | Index-ordered scans — sorted queries that stop early, and cursors that can sort by something other than `_id` | 🚧 Tasks 1–4 of 5 |
+| **M11** | Index-ordered scans — sorted queries that stop early, and cursors that can sort by something other than `_id` | ✅ Complete |
 
 Ordering note: vectors and MCP come **before** clustering, deliberately. The
 AI-facing features are the differentiator and are useful on a single node;
@@ -800,7 +800,7 @@ one.
 | 2 | ✅ **`IndexPlan` carries the order it yields** | `plan::choose_for_sort` attaches `IndexSortOrder` (`reverse`, `tie_descending`) when a non-multikey index's leading equality prefix and remaining fields match the query's sort and `_id` tie-break (forward or uniformly reversed), including unfiltered sorts and equality-sort-range prefixes |
 | 3 | ✅ **Index-ordered scans in storage** | `CandidateOrder::IndexOrder` streams forward, reverse, and opposite-tie-direction runs directly off `INDEX_ENTRIES` in O(1) memory, refusing in the read snapshot (`Ok(None)`) whenever the index is multikey or holds any unkeyed document so the executor falls back safely |
 | 4 | ✅ **Sorted `find` and leading `$sort` in `aggregate` stop early** | `exec::find` streams index-ordered sorts directly with `stop_after = Some(skip + limit)` without materializing matches in `TopK`, and `scan_pipeline` elides a leading `$sort` satisfied by an index so downstream streaming stages (such as `$skip` + `$limit`) stop the scan early; both report `"sortByIndex": true` in `explain` |
-| 5 | **Sorted cursors** | Lifting `exec.rs`'s refusal of any cursor sort but `{"_id": 1}`. This one **reaches the wire**: the token must carry the index key *plus* the document key, which touches `kimmy-core/src/cursor.rs`, `docs/openapi.yaml`, all three clients and the conformance scenarios |
+| 5 | ✅ **Sorted cursors** | Additive `[0xFF, 0x02]` cursor framing (`kimmy-core/src/cursor.rs`) carrying `(sort_fingerprint, optional bound_at, index_key, doc_key)` alongside existing raw `_id` and `[0xFF, 0x01]` bound `_id` tokens. `CandidateOrder::IndexOrder` resumes strictly past `(index_key, doc_key)` across all four `(reverse, tie_descending)` directions in O(1) memory, refusing multikey and unkeyed indexes in the read snapshot; `exec::find` emits and resumes sorted cursors on eligible index-ordered sorts (`skip: 0`), refusing sort/index/format mismatches, multikey/unkeyed indexes, and swap replacements cleanly |
 
 ### Decisions reserved for the maintainer
 
@@ -815,8 +815,10 @@ one.
   **Decided in [ADR-125](decisions.md)**: the position is pending work with
   a deadline, like a partial batch — held, and written with a batch or after
   at most one second, never per entry.
-- **The sorted cursor token's shape** (task 5). Public surface, and it must stay
-  additive under [ADR-058](decisions.md). Settle it before task 5 starts.
+- ✅ **The sorted cursor token's shape** (task 5). Settled as additive
+  `[0xFF, 0x02]` framing carrying `(sort_fingerprint, optional bound_at,
+  index_key, doc_key)` while preserving raw `keyenc` and `[0xFF, 0x01]`
+  `_id` cursors unchanged ([ADR-058](decisions.md)).
 
 Next ADR number: **ADR-062**.
 

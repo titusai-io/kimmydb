@@ -44,16 +44,64 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::error::{Error, Result};
 use crate::hlc::Stamp;
+use crate::index_meta::{IndexMeta, stored_filter};
 
-/// Leading magic byte for a cursor bound to a visible register stamp (ADR-272, decision 10).
+/// Leading magic byte for framed cursors (ADR-272, decision 10; sorted cursors).
 ///
 /// `keyenc::encode` only produces leading type-tag bytes in `0x01..=0xF0`, so `0xFF` can never
-/// collide with a raw encoded `_id` key. Unswapped collections keep issuing raw key bytes. The
-/// invariant is pinned by `keyenc`'s tests (`every_key_starts_below_the_bound_cursor_frame`), which
-/// read this constant.
+/// collide with a raw encoded `_id` key. Unswapped `_id` collections keep issuing raw key bytes.
+/// The invariant is pinned by `keyenc`'s tests (`every_key_starts_below_the_bound_cursor_frame`),
+/// which read this constant.
 pub(crate) const BOUND_CURSOR_MAGIC: u8 = 0xFF;
 const BOUND_CURSOR_VERSION: u8 = 0x01;
+const SORTED_CURSOR_VERSION: u8 = 0x02;
 const BOUND_CURSOR_HEADER_LEN: usize = 2 + Stamp::KEY_LEN;
+const SORTED_FLAG_UNBOUND: u8 = 0x00;
+const SORTED_FLAG_BOUND: u8 = 0x01;
+
+/// Deterministic 128-bit digest of a sorted cursor's normalized sort specification and backing
+/// index definition/walk direction.
+pub type SortFingerprint = [u8; 16];
+
+/// Compute a deterministic, node-portable fingerprint identifying the normalized sort order and
+/// backing index definition/direction of a sorted cursor.
+///
+/// Any change to the normalized sort (fields, directions, order, or `_id` tie-break), or dropping
+/// and recreating the backing index with a different id, field list, direction, or partial filter,
+/// yields a different fingerprint so mismatched cursors are refused cleanly.
+pub fn sort_fingerprint(
+    index: &IndexMeta,
+    normalized_sort: &[(&str, bool)],
+    reverse: bool,
+    tie_descending: bool,
+) -> SortFingerprint {
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(b"kimmy.sorted_cursor.v1\0");
+    buf.extend_from_slice(&index.id.to_be_bytes());
+    buf.extend_from_slice(&(index.fields.len() as u32).to_be_bytes());
+    for field in &index.fields {
+        buf.extend_from_slice(&(field.path.len() as u32).to_be_bytes());
+        buf.extend_from_slice(field.path.as_bytes());
+        buf.push(u8::from(field.descending));
+    }
+    match stored_filter::compared(&index.partial_filter) {
+        None => buf.push(0),
+        Some(filter_json) => {
+            buf.push(1);
+            buf.extend_from_slice(&(filter_json.len() as u32).to_be_bytes());
+            buf.extend_from_slice(filter_json.as_bytes());
+        }
+    }
+    buf.push(u8::from(reverse));
+    buf.push(u8::from(tie_descending));
+    buf.extend_from_slice(&(normalized_sort.len() as u32).to_be_bytes());
+    for &(path, descending) in normalized_sort {
+        buf.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(u8::from(descending));
+    }
+    crate::merge_state::hash128(&buf)
+}
 
 /// A position in `_id` order, exclusive: paging resumes *after* it.
 ///
@@ -105,8 +153,16 @@ impl Cursor {
     }
 
     /// Read a token into the key (and optional binding stamp) it names.
+    ///
+    /// Accepts only `_id`-ordered tokens (raw key bytes or `[0xFF, 0x01]` bound frames). Sorted
+    /// cursor tokens (`[0xFF, 0x02]`) are refused here so routes that only page in `_id` order
+    /// cannot accidentally interpret a sorted cursor as a document key.
     pub fn decode(s: &str) -> Result<Self> {
         let raw = URL_SAFE_NO_PAD.decode(s).map_err(|_| Error::MalformedCursor)?;
+        Self::decode_bytes(raw)
+    }
+
+    fn decode_bytes(raw: Vec<u8>) -> Result<Self> {
         // An empty key would mean "after the beginning", which is just the
         // first page — expressible by sending no cursor at all. Refusing it
         // keeps one way to say one thing.
@@ -140,6 +196,24 @@ pub enum CursorStanding {
     NotYetVisible,
 }
 
+fn cursor_standing(
+    bound_at: Option<Stamp>,
+    visible: Option<Stamp>,
+    newest_event: Option<Stamp>,
+) -> CursorStanding {
+    match (bound_at, visible) {
+        (None, None) => CursorStanding::Current,
+        (None, Some(_)) => CursorStanding::Replaced,
+        (Some(issued), Some(served)) if issued == served => CursorStanding::Current,
+        (Some(issued), Some(served)) if issued < served => CursorStanding::Replaced,
+        (Some(_), Some(_)) => CursorStanding::NotYetVisible,
+        (Some(issued), None) => match newest_event {
+            Some(newest) if issued < newest => CursorStanding::Replaced,
+            _ => CursorStanding::NotYetVisible,
+        },
+    }
+}
+
 impl Cursor {
     /// Judge the cursor against the stamp the name is served from here (`visible`), and the newest
     /// register event of the name this member holds (`newest_event`, `None` when it holds none).
@@ -152,21 +226,211 @@ impl Cursor {
     /// made-up one, and a stamp equal to the newest event held, a binding the member has and does
     /// not serve yet: a token a peer can have issued is never declared dead.
     pub fn standing(&self, visible: Option<Stamp>, newest_event: Option<Stamp>) -> CursorStanding {
-        match (self.bound_at, visible) {
-            (None, None) => CursorStanding::Current,
-            (None, Some(_)) => CursorStanding::Replaced,
-            (Some(issued), Some(served)) if issued == served => CursorStanding::Current,
-            (Some(issued), Some(served)) if issued < served => CursorStanding::Replaced,
-            (Some(_), Some(_)) => CursorStanding::NotYetVisible,
-            (Some(issued), None) => match newest_event {
-                Some(newest) if issued < newest => CursorStanding::Replaced,
-                _ => CursorStanding::NotYetVisible,
-            },
-        }
+        cursor_standing(self.bound_at, visible, newest_event)
     }
 }
 
 impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+/// An exclusive resume position in an index-ordered sort walk (`[0xFF, 0x02]` wire framing).
+///
+/// Carries the deterministic [`SortFingerprint`] of the normalized sort and backing index
+/// definition/direction, an optional swap-register binding stamp (`bound_at`), and the exact
+/// `(index_key, doc_key)` pair of the last document on the previous page so paging resumes
+/// strictly past it with deterministic `_id` tie-breaking.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SortedCursor {
+    sort_fingerprint: SortFingerprint,
+    bound_at: Option<Stamp>,
+    index_key: Vec<u8>,
+    doc_key: Vec<u8>,
+}
+
+impl SortedCursor {
+    /// Build a sorted cursor from its fingerprint, optional swap-register binding stamp, encoded
+    /// index key, and encoded document key.
+    pub fn new(
+        sort_fingerprint: SortFingerprint,
+        bound_at: Option<Stamp>,
+        index_key: Vec<u8>,
+        doc_key: Vec<u8>,
+    ) -> Self {
+        debug_assert!(!index_key.is_empty(), "sorted cursor index_key must not be empty");
+        debug_assert!(!doc_key.is_empty(), "sorted cursor doc_key must not be empty");
+        Self { sort_fingerprint, bound_at, index_key, doc_key }
+    }
+
+    /// Fingerprint of the normalized sort specification and backing index definition/direction.
+    pub fn sort_fingerprint(&self) -> SortFingerprint {
+        self.sort_fingerprint
+    }
+
+    /// The visible register stamp this cursor was issued against, or `None` for a plain identity.
+    pub fn bound_at(&self) -> Option<Stamp> {
+        self.bound_at
+    }
+
+    /// Encoded index key of the last document returned on the previous page.
+    pub fn index_key(&self) -> &[u8] {
+        &self.index_key
+    }
+
+    /// Encoded `_id` document key of the last document returned on the previous page.
+    pub fn doc_key(&self) -> &[u8] {
+        &self.doc_key
+    }
+
+    /// Judge this cursor's swap-register binding using the same standing rules as [`Cursor`].
+    pub fn standing(&self, visible: Option<Stamp>, newest_event: Option<Stamp>) -> CursorStanding {
+        cursor_standing(self.bound_at, visible, newest_event)
+    }
+
+    /// Canonical `[0xFF, 0x02]` encoding, base64url without padding:
+    /// `0xFF 0x02 ‖ flags ‖ sort_fingerprint(16) ‖ [bound_at(26)] ‖ len(index_key)(u32 BE) ‖ index_key ‖ len(doc_key)(u32 BE) ‖ doc_key`.
+    pub fn encode(&self) -> String {
+        let stamp_len = if self.bound_at.is_some() { Stamp::KEY_LEN } else { 0 };
+        let cap = 3
+            + self.sort_fingerprint.len()
+            + stamp_len
+            + 4
+            + self.index_key.len()
+            + 4
+            + self.doc_key.len();
+        let mut raw = Vec::with_capacity(cap);
+        raw.push(BOUND_CURSOR_MAGIC);
+        raw.push(SORTED_CURSOR_VERSION);
+        raw.push(if self.bound_at.is_some() { SORTED_FLAG_BOUND } else { SORTED_FLAG_UNBOUND });
+        raw.extend_from_slice(&self.sort_fingerprint);
+        if let Some(stamp) = self.bound_at {
+            raw.extend_from_slice(&stamp.to_key_bytes());
+        }
+        raw.extend_from_slice(&(self.index_key.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&self.index_key);
+        raw.extend_from_slice(&(self.doc_key.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&self.doc_key);
+        URL_SAFE_NO_PAD.encode(&raw)
+    }
+
+    /// Decode a `[0xFF, 0x02]` sorted cursor token.
+    pub fn decode(s: &str) -> Result<Self> {
+        let raw = URL_SAFE_NO_PAD.decode(s).map_err(|_| Error::MalformedCursor)?;
+        Self::decode_bytes(&raw)
+    }
+
+    fn decode_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 3 + 16 || raw[0] != BOUND_CURSOR_MAGIC || raw[1] != SORTED_CURSOR_VERSION {
+            return Err(Error::MalformedCursor);
+        }
+        let has_bound = match raw[2] {
+            SORTED_FLAG_UNBOUND => false,
+            SORTED_FLAG_BOUND => true,
+            _ => return Err(Error::MalformedCursor),
+        };
+        let sort_fingerprint: SortFingerprint =
+            raw[3..19].try_into().map_err(|_| Error::MalformedCursor)?;
+        let mut offset = 19usize;
+        let bound_at = if has_bound {
+            let end = offset.checked_add(Stamp::KEY_LEN).ok_or(Error::MalformedCursor)?;
+            if end > raw.len() {
+                return Err(Error::MalformedCursor);
+            }
+            let stamp_bytes: [u8; Stamp::KEY_LEN] =
+                raw[offset..end].try_into().map_err(|_| Error::MalformedCursor)?;
+            offset = end;
+            Some(Stamp::from_key_bytes(stamp_bytes))
+        } else {
+            None
+        };
+        let read_non_empty = |offset: &mut usize| -> Result<Vec<u8>> {
+            let len_end = offset.checked_add(4).ok_or(Error::MalformedCursor)?;
+            if len_end > raw.len() {
+                return Err(Error::MalformedCursor);
+            }
+            let len_bytes: [u8; 4] =
+                raw[*offset..len_end].try_into().map_err(|_| Error::MalformedCursor)?;
+            let len = usize::try_from(u32::from_be_bytes(len_bytes))
+                .map_err(|_| Error::MalformedCursor)?;
+            if len == 0 {
+                return Err(Error::MalformedCursor);
+            }
+            let data_end = len_end.checked_add(len).ok_or(Error::MalformedCursor)?;
+            if data_end > raw.len() {
+                return Err(Error::MalformedCursor);
+            }
+            let out = raw[len_end..data_end].to_vec();
+            *offset = data_end;
+            Ok(out)
+        };
+        let index_key = read_non_empty(&mut offset)?;
+        let doc_key = read_non_empty(&mut offset)?;
+        if offset != raw.len() {
+            return Err(Error::MalformedCursor);
+        }
+        Ok(Self { sort_fingerprint, bound_at, index_key, doc_key })
+    }
+}
+
+impl std::fmt::Display for SortedCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+/// Any cursor token accepted by `find`: either an `_id`-ordered cursor (raw `keyenc` or
+/// `[0xFF, 0x01]`) or an index-ordered sorted cursor (`[0xFF, 0x02]`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CursorToken {
+    Id(Cursor),
+    Sorted(SortedCursor),
+}
+
+impl CursorToken {
+    /// Decode either an `_id` cursor or a sorted cursor token.
+    pub fn decode(s: &str) -> Result<Self> {
+        let raw = URL_SAFE_NO_PAD.decode(s).map_err(|_| Error::MalformedCursor)?;
+        if raw.is_empty() {
+            return Err(Error::MalformedCursor);
+        }
+        if raw[0] == BOUND_CURSOR_MAGIC {
+            if raw.len() < 2 {
+                return Err(Error::MalformedCursor);
+            }
+            return match raw[1] {
+                BOUND_CURSOR_VERSION => Cursor::decode_bytes(raw).map(Self::Id),
+                SORTED_CURSOR_VERSION => SortedCursor::decode_bytes(&raw).map(Self::Sorted),
+                _ => Err(Error::MalformedCursor),
+            };
+        }
+        Cursor::decode_bytes(raw).map(Self::Id)
+    }
+
+    /// Encode this token to its wire representation.
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Id(c) => c.encode(),
+            Self::Sorted(c) => c.encode(),
+        }
+    }
+
+    /// The visible register stamp this cursor was issued against, or `None` for a plain identity.
+    pub fn bound_at(&self) -> Option<Stamp> {
+        match self {
+            Self::Id(c) => c.bound_at(),
+            Self::Sorted(c) => c.bound_at(),
+        }
+    }
+
+    /// Judge this token's swap-register binding against the collection's visible stamp.
+    pub fn standing(&self, visible: Option<Stamp>, newest_event: Option<Stamp>) -> CursorStanding {
+        cursor_standing(self.bound_at(), visible, newest_event)
+    }
+}
+
+impl std::fmt::Display for CursorToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.encode())
     }
@@ -325,5 +589,183 @@ mod tests {
         assert_eq!(bound(10).standing(None, Some(stamp(10))), NotYetVisible);
         assert_eq!(bound(5).standing(None, Some(stamp(10))), Replaced);
         assert_eq!(bound(20).standing(None, None), NotYetVisible);
+    }
+
+    fn sample_index(name: &str, fields: Vec<crate::IndexField>) -> IndexMeta {
+        IndexMeta {
+            id: IndexMeta::derive_id(name),
+            name: name.into(),
+            fields,
+            unique: false,
+            enforcement: crate::Enforcement::Local,
+            multikey: false,
+            expire_after_secs: None,
+            partial_filter: None,
+            created: None,
+        }
+    }
+
+    #[test]
+    fn sorted_cursor_round_trips_unbound_and_bound_and_rejects_malformed() {
+        let idx = sample_index("ts_1", vec![crate::IndexField::ascending("ts")]);
+        let fp = sort_fingerprint(&idx, &[("ts", false), ("_id", false)], false, false);
+        let index_key = keyenc::encode(&bson::Bson::Int64(1234)).unwrap();
+        let doc_key = key_of(&DocId::String("doc-7".into()));
+        let bound_stamp = stamp(42_000);
+
+        for bound_at in [None, Some(bound_stamp)] {
+            let c = SortedCursor::new(fp, bound_at, index_key.clone(), doc_key.clone());
+            let encoded = c.encode();
+            let raw = URL_SAFE_NO_PAD.decode(&encoded).unwrap();
+            assert_eq!(raw[0], BOUND_CURSOR_MAGIC);
+            assert_eq!(raw[1], SORTED_CURSOR_VERSION);
+
+            // Round-trips via SortedCursor::decode and CursorToken::decode.
+            assert_eq!(SortedCursor::decode(&encoded).unwrap(), c);
+            assert_eq!(CursorToken::decode(&encoded).unwrap(), CursorToken::Sorted(c.clone()));
+            assert_eq!(c.sort_fingerprint(), fp);
+            assert_eq!(c.bound_at(), bound_at);
+            assert_eq!(c.index_key(), index_key.as_slice());
+            assert_eq!(c.doc_key(), doc_key.as_slice());
+
+            // _id-only Cursor::decode refuses [0xFF, 0x02] tokens.
+            assert!(Cursor::decode(&encoded).is_err());
+        }
+
+        // Plain and [0xFF, 0x01] tokens decode as CursorToken::Id and are refused by SortedCursor::decode.
+        let plain = Cursor::from_key(doc_key.clone());
+        let bound_id = Cursor::from_key_bound(doc_key.clone(), Some(bound_stamp));
+        assert_eq!(CursorToken::decode(&plain.encode()).unwrap(), CursorToken::Id(plain.clone()));
+        assert_eq!(
+            CursorToken::decode(&bound_id.encode()).unwrap(),
+            CursorToken::Id(bound_id.clone())
+        );
+        assert!(SortedCursor::decode(&plain.encode()).is_err());
+        assert!(SortedCursor::decode(&bound_id.encode()).is_err());
+
+        // Malformed [0xFF, 0x02] frames must all fail decode cleanly.
+        let valid_unbound = URL_SAFE_NO_PAD
+            .decode(SortedCursor::new(fp, None, index_key.clone(), doc_key.clone()).encode())
+            .unwrap();
+        let valid_bound = URL_SAFE_NO_PAD
+            .decode(
+                SortedCursor::new(fp, Some(bound_stamp), index_key.clone(), doc_key.clone())
+                    .encode(),
+            )
+            .unwrap();
+
+        // Every prefix truncation of both unbound and bound tokens fails.
+        for valid in [&valid_unbound, &valid_bound] {
+            for cut in 0..valid.len() {
+                let tok = URL_SAFE_NO_PAD.encode(&valid[..cut]);
+                assert!(SortedCursor::decode(&tok).is_err(), "cut {cut} should fail");
+                if cut >= 2 && valid[0] == BOUND_CURSOR_MAGIC {
+                    assert!(CursorToken::decode(&tok).is_err(), "cut {cut} should fail");
+                }
+            }
+            // Any trailing byte fails.
+            let mut extra = valid.clone();
+            extra.push(0x00);
+            let tok = URL_SAFE_NO_PAD.encode(&extra);
+            assert!(SortedCursor::decode(&tok).is_err());
+            assert!(CursorToken::decode(&tok).is_err());
+        }
+
+        // Invalid flags byte (0x02), unknown version (0x03), zero-length index_key, zero-length doc_key.
+        let mut bad_flags = valid_unbound.clone();
+        bad_flags[2] = 0x02;
+        assert!(CursorToken::decode(&URL_SAFE_NO_PAD.encode(&bad_flags)).is_err());
+
+        let mut bad_ver = valid_unbound.clone();
+        bad_ver[1] = 0x03;
+        assert!(CursorToken::decode(&URL_SAFE_NO_PAD.encode(&bad_ver)).is_err());
+
+        let mut zero_ik = vec![BOUND_CURSOR_MAGIC, SORTED_CURSOR_VERSION, SORTED_FLAG_UNBOUND];
+        zero_ik.extend_from_slice(&fp);
+        zero_ik.extend_from_slice(&0u32.to_be_bytes());
+        zero_ik.extend_from_slice(&(doc_key.len() as u32).to_be_bytes());
+        zero_ik.extend_from_slice(&doc_key);
+        assert!(CursorToken::decode(&URL_SAFE_NO_PAD.encode(&zero_ik)).is_err());
+
+        let mut zero_dk = vec![BOUND_CURSOR_MAGIC, SORTED_CURSOR_VERSION, SORTED_FLAG_UNBOUND];
+        zero_dk.extend_from_slice(&fp);
+        zero_dk.extend_from_slice(&(index_key.len() as u32).to_be_bytes());
+        zero_dk.extend_from_slice(&index_key);
+        zero_dk.extend_from_slice(&0u32.to_be_bytes());
+        assert!(CursorToken::decode(&URL_SAFE_NO_PAD.encode(&zero_dk)).is_err());
+
+        // Standing matches Cursor::standing identically.
+        let s_unbound = SortedCursor::new(fp, None, index_key.clone(), doc_key.clone());
+        let s_bound = SortedCursor::new(fp, Some(stamp(10)), index_key, doc_key);
+        assert_eq!(s_unbound.standing(None, None), CursorStanding::Current);
+        assert_eq!(s_unbound.standing(Some(stamp(10)), Some(stamp(10))), CursorStanding::Replaced);
+        assert_eq!(s_bound.standing(Some(stamp(10)), None), CursorStanding::Current);
+        assert_eq!(s_bound.standing(Some(stamp(20)), None), CursorStanding::Replaced);
+        assert_eq!(s_bound.standing(Some(stamp(5)), None), CursorStanding::NotYetVisible);
+    }
+
+    #[test]
+    fn sort_fingerprint_changes_on_any_sort_or_index_change() {
+        let base_idx = sample_index(
+            "ab",
+            vec![crate::IndexField::ascending("a"), crate::IndexField::descending("b")],
+        );
+        let base =
+            sort_fingerprint(&base_idx, &[("a", false), ("b", true), ("_id", false)], false, false);
+
+        // Deterministic on identical inputs.
+        assert_eq!(
+            base,
+            sort_fingerprint(&base_idx, &[("a", false), ("b", true), ("_id", false)], false, false)
+        );
+
+        // Sort direction / field / order / tie-break changes.
+        assert_ne!(
+            base,
+            sort_fingerprint(&base_idx, &[("a", true), ("b", false), ("_id", false)], true, false)
+        );
+        assert_ne!(
+            base,
+            sort_fingerprint(&base_idx, &[("a", false), ("b", true), ("_id", true)], false, true)
+        );
+        assert_ne!(
+            base,
+            sort_fingerprint(&base_idx, &[("b", true), ("a", false), ("_id", false)], false, false)
+        );
+        assert_ne!(
+            base,
+            sort_fingerprint(&base_idx, &[("a", false), ("c", true), ("_id", false)], false, false)
+        );
+
+        // Index id (name), fields, field direction, and partial filter changes.
+        let renamed = sample_index(
+            "ab_v2",
+            vec![crate::IndexField::ascending("a"), crate::IndexField::descending("b")],
+        );
+        assert_ne!(
+            base,
+            sort_fingerprint(&renamed, &[("a", false), ("b", true), ("_id", false)], false, false)
+        );
+
+        let flipped_dir = sample_index(
+            "ab",
+            vec![crate::IndexField::ascending("a"), crate::IndexField::ascending("b")],
+        );
+        assert_ne!(
+            base,
+            sort_fingerprint(
+                &flipped_dir,
+                &[("a", false), ("b", true), ("_id", false)],
+                false,
+                false
+            )
+        );
+
+        let mut partial = base_idx.clone();
+        partial.partial_filter = Some(bson::doc! { "active": true });
+        assert_ne!(
+            base,
+            sort_fingerprint(&partial, &[("a", false), ("b", true), ("_id", false)], false, false)
+        );
     }
 }
