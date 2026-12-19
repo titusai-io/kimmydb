@@ -17639,12 +17639,9 @@ async fn a_pass_that_cannot_write_the_rewind_sends_nothing_and_the_next_one_tell
 // T is the newest time the identity's life ended, its burial or a later drop of the name (`removal_floor_at`), a finite stamp. A T that
 // stopped at the burial would never be above what a receiver was told, and a later drop would never be told.
 
-/// A stage of `shop.orders` and a binding of the name to it, both made on `state`, with the binding stamped `bind_ahead_ms` above the
-/// stage's. The binding buries the identity. Answers (the stage's entry, the binding's).
-fn swap_orders(
-    state: &kimmy_api::SharedState,
-    bind_ahead_ms: u64,
-) -> (kimmy_core::OplogEntry, kimmy_core::OplogEntry) {
+/// A stage of `shop.orders` and a binding of the name to it, both made on `state`, with the binding stamped strictly above the
+/// stage's via HLC advancement. The binding buries the identity. Answers (the stage's entry, the binding's).
+fn swap_orders(state: &kimmy_api::SharedState) -> (kimmy_core::OplogEntry, kimmy_core::OplogEntry) {
     use kimmy_core::{CollectionBind, MergePolicy, OpKind, OplogEntry, Stamp};
     let physical = "orders.__stg.a1";
     let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0);
@@ -17655,7 +17652,7 @@ fn swap_orders(
         .find(|e| e.kind == OpKind::CreateCollection && e.collection == stage.id)
         .expect("CLAIM (setup read): the stage's creation is logged");
     let stamp = Stamp::new(
-        Hlc::new(stage_entry.stamp.hlc.wall_ms + bind_ahead_ms, 0),
+        stage_entry.stamp.hlc.successor(),
         stage_entry.stamp.node,
         stage_entry.stamp.epoch,
     );
@@ -17695,7 +17692,7 @@ async fn a_receiver_told_of_a_swapped_names_drop_is_told_of_its_later_drop() {
     let state = state_for(&dir);
     document_orders(&state);
     later();
-    let (_stage, bind) = swap_orders(&state, 5);
+    let (_stage, bind) = swap_orders(&state);
     later();
     let (keeper, _id) = order_world_registered_through_the_api(&state, true).await;
     for _ in 0..2 {
@@ -17775,7 +17772,7 @@ async fn a_registration_after_the_drop_of_a_swapped_name_takes_the_drops_time_as
     let state = state_for(&dir);
     document_orders(&state);
     later();
-    let (_stage, bind) = swap_orders(&state, 5);
+    let (_stage, bind) = swap_orders(&state);
     later();
     assert!(
         state.engine.drop_collection("shop", "orders").unwrap(),
@@ -17855,20 +17852,17 @@ fn create_stage_of_orders(
         .expect("premise: the stage's creation is logged")
 }
 
-/// Bind `shop.orders` to `physical` on `state` (its creator) at `bind_ahead_ms` above `stage_entry`, applied in a window
-/// so the binding takes effect in position and replicates as an ordinary entry.
+/// Bind `shop.orders` to `physical` on `state` (its creator) strictly above `stage_entry` (and optional `floor`) via HLC
+/// advancement, applied in a window so the binding takes effect in position and replicates as an ordinary entry.
 fn bind_stage_of_orders(
     state: &kimmy_api::SharedState,
     physical: &str,
     stage_entry: &kimmy_core::OplogEntry,
-    bind_ahead_ms: u64,
+    floor: Option<Hlc>,
 ) -> kimmy_core::OplogEntry {
     use kimmy_core::{CollectionBind, OpKind, OplogEntry, Stamp, VersionVector};
-    let stamp = Stamp::new(
-        Hlc::new(stage_entry.stamp.hlc.wall_ms + bind_ahead_ms, 0),
-        stage_entry.stamp.node,
-        stage_entry.stamp.epoch,
-    );
+    let above = floor.map_or(stage_entry.stamp.hlc, |f| stage_entry.stamp.hlc.max(f));
+    let stamp = Stamp::new(above.successor(), stage_entry.stamp.node, stage_entry.stamp.epoch);
     let body =
         CollectionBind { db: "shop".into(), name: "orders".into(), physical: physical.into() };
     let bind = OplogEntry {
@@ -17942,13 +17936,13 @@ async fn an_earlier_concurrent_binding_arriving_after_a_replacement_was_told_tel
     let s1 = create_stage_of_orders(&b, "orders.__stg.a1");
     sync_windows(&a, &b);
     later();
-    let bind_low = bind_stage_of_orders(&b, "orders.__stg.a1", &s1, 5);
+    let bind_low = bind_stage_of_orders(&b, "orders.__stg.a1", &s1, None);
     let t_low = bind_low.stamp.hlc;
 
     // A creates stage S2 and binds S2 at t_high > t_low (having not yet seen bind_low).
     later();
     let s2 = create_stage_of_orders(&a, "orders.__stg.b2");
-    let bind_high = bind_stage_of_orders(&a, "orders.__stg.b2", &s2, 25);
+    let bind_high = bind_stage_of_orders(&a, "orders.__stg.b2", &s2, Some(t_low));
     let t_high = bind_high.stamp.hlc;
     assert!(t_low < t_high, "premise ({leg}): t_low ({t_low}) < t_high ({t_high})");
     assert_eq!(
@@ -18283,7 +18277,7 @@ async fn a_drop_arriving_after_the_recreation_it_precedes_lowers_the_time_told_a
     sync_windows(&a, &b);
     sync_windows(&c, &b);
     later();
-    let bind = bind_stage_of_orders(&b, "orders.__stg.l1", &stage, 5);
+    let bind = bind_stage_of_orders(&b, "orders.__stg.l1", &stage, None);
     sync_windows(&a, &b);
     sync_windows(&c, &b);
     assert_eq!(

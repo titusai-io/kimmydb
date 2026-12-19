@@ -581,8 +581,8 @@ fn a_peer_s_filled_stage(stage: &str) -> (tempfile::TempDir, Engine, Vec<kimmy_c
 }
 
 /// The peer's `BindCollection` of `stage` to `shop.orders`, applied to `server` as a pull's
-/// window would bring it after `staged`, which `server` already holds; it returns once the
-/// physical clock has passed the bind.
+/// window would bring it after `staged`, which `server` already holds; both engines' logical
+/// clocks are advanced past the bind so subsequent writes are strictly above it.
 fn bind_the_stage(
     server: &Server,
     peer: &Engine,
@@ -590,12 +590,22 @@ fn bind_the_stage(
     stage: &str,
 ) -> kimmy_core::Stamp {
     use kimmy_core::{CollectionBind, CollectionId, Hlc, OpKind, OplogEntry, Stamp, VersionVector};
-    let last = staged.iter().map(|e| e.stamp.hlc.wall_ms).max().unwrap();
+    let last = staged.iter().map(|e| e.stamp.hlc).max().unwrap();
     let served = server.engine.resolve("shop", "orders").unwrap();
-    let life = served.meta.created.wall_ms.max(served.visible.map_or(0, |v| v.hlc.wall_ms));
-    let wall = [life, last, kimmy_storage::physical_now_ms()].into_iter().max().unwrap() + 1;
+    let life = served.meta.created.max(served.visible.map_or(Hlc::ZERO, |v| v.hlc));
+    let server_highest = server
+        .engine
+        .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.stamp.hlc)
+        .max()
+        .unwrap_or(Hlc::ZERO);
+    let bind_hlc = life.max(last).max(server_highest).successor();
+    let bind_stamp = Stamp::new(bind_hlc, peer.node_id(), peer.epoch());
+    peer.advance_clock_past(&bind_stamp);
     let bind = OplogEntry {
-        stamp: Stamp::new(Hlc::new(wall, 0), peer.node_id(), peer.epoch()),
+        stamp: bind_stamp,
         kind: OpKind::BindCollection,
         collection: CollectionId::derive("shop", "orders"),
         doc_id: None,
@@ -635,8 +645,8 @@ fn bind_the_stage(
         stage,
         "premise: the bind is visible"
     );
-    // A write the caller makes next is stamped above the bind, whatever the clock has observed.
-    std::thread::sleep(Duration::from_millis(3));
+    // A write the caller makes next is stamped above the bind, deterministically via HLC.
+    server.engine.advance_clock_past(&bind.stamp);
     bind.stamp
 }
 

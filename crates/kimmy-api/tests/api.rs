@@ -24071,25 +24071,7 @@ async fn a_member_that_knows_of_a_binding_it_has_not_made_visible() -> (Server, 
     let (creation, from) = another_members_stage("orders.__stg.real");
     engine.apply_batch(std::slice::from_ref(&creation)).unwrap();
     // that member's binding, known ahead of its position (no window behind it)
-    let bind = kimmy_core::OplogEntry {
-        stamp: kimmy_core::Stamp::new(
-            kimmy_core::Hlc::new(creation.stamp.hlc.wall_ms + 1, 0),
-            from.node,
-            from.epoch,
-        ),
-        kind: kimmy_core::OpKind::BindCollection,
-        collection: kimmy_core::CollectionId::derive("shop", "orders"),
-        doc_id: None,
-        body: Some(
-            bson::serialize_to_vec(&kimmy_core::CollectionBind {
-                db: "shop".into(),
-                name: "orders".into(),
-                physical: "orders.__stg.real".into(),
-            })
-            .unwrap(),
-        ),
-        meta: None,
-    };
+    let bind = a_binding_of_orders("orders.__stg.real", from, creation.stamp.hlc);
     engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
 
     (server, token)
@@ -24214,25 +24196,7 @@ async fn a_merge_into_a_name_whose_replacement_the_member_knows_of_is_refused_50
     let engine = std::sync::Arc::clone(&server.state.engine);
     let (creation, from) = another_members_stage("orders.__stg.real");
     engine.apply_batch(std::slice::from_ref(&creation)).unwrap();
-    let bind = kimmy_core::OplogEntry {
-        stamp: kimmy_core::Stamp::new(
-            kimmy_core::Hlc::new(creation.stamp.hlc.wall_ms + 1, 0),
-            from.node,
-            from.epoch,
-        ),
-        kind: kimmy_core::OpKind::BindCollection,
-        collection: kimmy_core::CollectionId::derive("shop", "orders"),
-        doc_id: None,
-        body: Some(
-            bson::serialize_to_vec(&kimmy_core::CollectionBind {
-                db: "shop".into(),
-                name: "orders".into(),
-                physical: "orders.__stg.real".into(),
-            })
-            .unwrap(),
-        ),
-        meta: None,
-    };
+    let bind = a_binding_of_orders("orders.__stg.real", from, creation.stamp.hlc);
     engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
 
     let refused = server
@@ -25186,19 +25150,14 @@ fn far_deadline(engine: &kimmy_storage::Engine) -> kimmy_core::Hlc {
 // The cache forgets a graph on a notice of a burial that minted no entry, and it derives the shadow from the notice's database and NAME
 // (it ignores the ids), so the notice of a flip must name the physical the flip buried.
 
-/// The binding of `shop.orders` to `physical`, from the member `from` that made the stage, stamped `after_ms` above `above`.
+/// The binding of `shop.orders` to `physical`, from the member `from` that made the stage, stamped strictly above `above` via HLC advancement.
 fn a_binding_of_orders(
     physical: &str,
     from: kimmy_core::Origin,
     above: kimmy_core::Hlc,
-    after_ms: u64,
 ) -> kimmy_core::OplogEntry {
     kimmy_core::OplogEntry {
-        stamp: kimmy_core::Stamp::new(
-            kimmy_core::Hlc::new(above.wall_ms + after_ms, 0),
-            from.node,
-            from.epoch,
-        ),
+        stamp: kimmy_core::Stamp::new(above.successor(), from.node, from.epoch),
         kind: kimmy_core::OpKind::BindCollection,
         collection: kimmy_core::CollectionId::derive("shop", "orders"),
         doc_id: None,
@@ -25227,7 +25186,7 @@ async fn a_flip_that_buries_a_collection_with_vectors_forgets_the_graph_of_its_s
     let stage = "orders.__stg.real";
     let (creation, from) = another_members_stage(stage);
     engine.apply_batch(std::slice::from_ref(&creation)).unwrap();
-    let bind = a_binding_of_orders(stage, from, creation.stamp.hlc, 10);
+    let bind = a_binding_of_orders(stage, from, creation.stamp.hlc);
     engine.apply_batch(std::slice::from_ref(&bind)).unwrap();
     assert_eq!(
         engine.resolve("shop", "orders").unwrap().physical,
