@@ -413,49 +413,83 @@ pub async fn update(
         ));
     }
 
+    // Validate operations and filter upfront, before any outbound DNS check or writer lock.
+    let parsed_operations = match &request.operations {
+        Some(names) => {
+            let operations =
+                names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?;
+            if operations.contains(&WebhookOperation::ConflictResolved) {
+                let collection = crate::exec::collection(state, db, coll)?;
+                if collection.merge_policy != kimmy_core::MergePolicy::Field {
+                    return Err(ApiError::bad_request(format!(
+                        "conflictResolved needs a collection whose mergePolicy is \"field\"; \
+                         \"{db}\".\"{coll}\" is \"document\", so it never loses a write to a merge \
+                         and the subscription could not deliver"
+                    )));
+                }
+            }
+            Some(operations.iter().map(|o| o.name()).collect::<Vec<_>>())
+        }
+        None => None,
+    };
+
+    let parsed_filter = match &request.filter {
+        PatchField::Absent => PatchField::Absent,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(value) => {
+            let (filter_doc, _) = crate::event_filter::EventFilter::from_json(value)?;
+            PatchField::Set(filter_doc)
+        }
+    };
+
     let meta = registry(state)?;
     let key = kimmy_core::DocId::String(id.to_string());
-    let existing = state.engine.get(&meta, &key)?;
-    let Some(mut updated) = existing.filter(|d| {
+    let belongs = |d: &Document| {
         d.get_str("database").is_ok_and(|x| x == db)
             && d.get_str("collection").is_ok_and(|x| x == coll)
-    }) else {
-        return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
+
+    // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS egress work.
+    if !state.engine.get(&meta, &key)?.as_ref().is_some_and(belongs) {
+        return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+    }
 
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
-        updated.insert("url", url.clone());
     }
 
-    if let Some(names) = &request.operations {
-        let operations =
-            names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?;
-        if operations.contains(&WebhookOperation::ConflictResolved) {
-            let collection = crate::exec::collection(state, db, coll)?;
-            if collection.merge_policy != kimmy_core::MergePolicy::Field {
-                return Err(ApiError::bad_request(format!(
-                    "conflictResolved needs a collection whose mergePolicy is \"field\"; \
-                     \"{db}\".\"{coll}\" is \"document\", so it never loses a write to a merge \
-                     and the subscription could not deliver"
-                )));
+    // Re-read and replace atomically under the single writer after any `.await` so a concurrent
+    // delete returns 404 (never resurrecting or auditing an allow) and concurrent field updates
+    // merge cleanly without clobbering each other.
+    let updated = state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+        let Some(mut doc) = state.engine.get(&meta, &key)?.filter(belongs) else {
+            return Ok(None);
+        };
+        if let Some(url) = &request.url {
+            doc.insert("url", url.clone());
+        }
+        if let Some(ops) = &parsed_operations {
+            doc.insert("operations", ops.clone());
+        }
+        match &parsed_filter {
+            PatchField::Absent => {}
+            PatchField::Clear => {
+                doc.remove("filter");
+            }
+            PatchField::Set(filter_doc) => {
+                doc.insert("filter", filter_doc.clone());
             }
         }
-        updated.insert("operations", operations.iter().map(|o| o.name()).collect::<Vec<_>>());
-    }
-
-    match &request.filter {
-        PatchField::Absent => {}
-        PatchField::Clear => {
-            updated.remove("filter");
+        let outcome = scope.replace(&meta, &key, doc.clone(), false)?;
+        if !outcome.matched {
+            return Ok(None);
         }
-        PatchField::Set(value) => {
-            let (filter_doc, _) = crate::event_filter::EventFilter::from_json(value)?;
-            updated.insert("filter", filter_doc);
-        }
-    }
+        Ok(Some(doc))
+    })?;
 
-    state.engine.replace(&meta, &key, updated.clone(), false)?;
+    let Some(updated) = updated else {
+        return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+    };
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -658,5 +692,205 @@ mod tests {
             WebhookOperation::parse("conflictresolved").is_err(),
             "the name is exact, like the others"
         );
+    }
+
+    /// A DNS lookup seam that blocks until released, then resolves to a public IP
+    /// permitted by `EgressPolicy`, allowing deterministic tests of races across `.await`.
+    struct GatedLookup {
+        entered: std::sync::atomic::AtomicBool,
+        released: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl GatedLookup {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                entered: std::sync::atomic::AtomicBool::new(false),
+                released: std::sync::Mutex::new(false),
+                wake: std::sync::Condvar::new(),
+            })
+        }
+
+        fn lookup(self: &std::sync::Arc<Self>) -> crate::egress::Lookup {
+            let gate = std::sync::Arc::clone(self);
+            std::sync::Arc::new(move |_host: &str| {
+                gate.entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                let guard = gate.released.lock().unwrap();
+                let _ = gate
+                    .wake
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(20), |r| !*r)
+                    .unwrap();
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        }
+
+        async fn until_entered(&self) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.entered.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(tokio::time::Instant::now() < deadline, "gated lookup was never entered");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// A concurrent delete while `update` is suspended on DNS must produce `404`,
+    /// must not resurrect the deleted subscription, and must not emit an `UpdateWebhook`
+    /// allow audit entry.
+    #[tokio::test]
+    async fn update_returns_not_found_and_does_not_audit_when_deleted_during_dns() {
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast_policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let created = register(
+            &state,
+            &auth,
+            "shop",
+            "orders",
+            &RegisterRequest {
+                url: "http://127.0.0.1:9/hook".into(),
+                operations: None,
+                receiver_token: false,
+                filter: None,
+            },
+            &fast_policy,
+        )
+        .await
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let gated = GatedLookup::new();
+        let gated_policy =
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(gated.lookup());
+        let patch_url = UpdateRequest {
+            url: Some("http://slow.example/new".into()),
+            operations: None,
+            filter: PatchField::Absent,
+        };
+
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let b = buf.clone();
+                move || b.clone()
+            })
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let (update_res, ()) = async {
+            tokio::join!(
+                update(&state, &auth, "shop", "orders", &id, &patch_url, &gated_policy),
+                async {
+                    gated.until_entered().await;
+                    let removed = remove(&state, &auth, "shop", "orders", &id).unwrap();
+                    assert_eq!(removed["removed"], true);
+                    gated.release();
+                }
+            )
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let err = update_res.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND, "{}", err.message);
+
+        // Confirm the subscription was not resurrected.
+        let listed = list(&state, &auth, "shop", "orders").unwrap();
+        assert_eq!(listed["count"], 0, "{listed}");
+
+        // Confirm the capture saw RemoveWebhook (non-vacuous) and did not emit UpdateWebhook.
+        let logs = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        assert!(logs.contains("RemoveWebhook"), "expected RemoveWebhook in captured logs: {logs}");
+        assert!(
+            !logs.contains("UpdateWebhook"),
+            "must not emit UpdateWebhook audit on 404: {logs}"
+        );
+    }
+
+    /// A concurrent `PATCH {"filter": ...}` that commits while `PATCH {"url": ...}` is
+    /// suspended on DNS must not be clobbered when the URL update commits.
+    #[tokio::test]
+    async fn concurrent_url_and_filter_updates_preserve_both_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast_policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let created = register(
+            &state,
+            &auth,
+            "shop",
+            "orders",
+            &RegisterRequest {
+                url: "http://127.0.0.1:9/initial".into(),
+                operations: None,
+                receiver_token: false,
+                filter: None,
+            },
+            &fast_policy,
+        )
+        .await
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let gated = GatedLookup::new();
+        let gated_policy =
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(gated.lookup());
+        let patch_url = UpdateRequest {
+            url: Some("http://updated.example/hook".into()),
+            operations: None,
+            filter: PatchField::Absent,
+        };
+        let patch_filter = UpdateRequest {
+            url: None,
+            operations: None,
+            filter: PatchField::Set(json!({ "status": "paid" })),
+        };
+
+        let (url_res, filter_res) = tokio::join!(
+            update(&state, &auth, "shop", "orders", &id, &patch_url, &gated_policy),
+            async {
+                gated.until_entered().await;
+                let res =
+                    update(&state, &auth, "shop", "orders", &id, &patch_filter, &fast_policy).await;
+                gated.release();
+                res
+            }
+        );
+
+        let filter_body = filter_res.unwrap();
+        assert_eq!(filter_body["filter"], json!({ "status": "paid" }));
+
+        let url_body = url_res.unwrap();
+        assert_eq!(url_body["url"], "http://updated.example/hook");
+        assert_eq!(url_body["filter"], json!({ "status": "paid" }));
+
+        let listed = list(&state, &auth, "shop", "orders").unwrap();
+        let stored = &listed["webhooks"][0];
+        assert_eq!(stored["url"], "http://updated.example/hook");
+        assert_eq!(stored["filter"], json!({ "status": "paid" }));
     }
 }

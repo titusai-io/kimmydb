@@ -425,13 +425,14 @@ pub const MAX_SUBSCRIPTION_FILTER_NODES: usize = 256;
 /// enforcing depth and complexity bounds upfront on both the filter structure
 /// and any embedded `$expr` expressions.
 pub fn parse_subscription_filter(doc: &Document) -> Result<Filter> {
-    check_raw_filter_bounds(doc, 1)?;
+    let mut expr_nodes = 0usize;
+    check_raw_filter_bounds(doc, 1, &mut expr_nodes)?;
     let parsed = parse(doc)?;
     parsed.check_complexity(MAX_SUBSCRIPTION_FILTER_DEPTH, MAX_SUBSCRIPTION_FILTER_NODES)?;
     Ok(parsed)
 }
 
-fn check_raw_filter_bounds(doc: &Document, depth: usize) -> Result<()> {
+fn check_raw_filter_bounds(doc: &Document, depth: usize, expr_nodes: &mut usize) -> Result<()> {
     if depth > MAX_SUBSCRIPTION_FILTER_BSON_DEPTH {
         return Err(Error::InvalidQuery(format!(
             "filter exceeds maximum nesting depth of {MAX_SUBSCRIPTION_FILTER_BSON_DEPTH}"
@@ -439,26 +440,25 @@ fn check_raw_filter_bounds(doc: &Document, depth: usize) -> Result<()> {
     }
     for (key, value) in doc {
         if key == "$expr" {
-            let mut nodes = 0usize;
-            check_raw_expr_bounds(value, 1, &mut nodes)?;
+            check_raw_expr_bounds(value, 1, expr_nodes)?;
         } else {
-            check_raw_bson_value_depth(value, depth + 1)?;
+            check_raw_bson_value_depth(value, depth + 1, expr_nodes)?;
         }
     }
     Ok(())
 }
 
-fn check_raw_bson_value_depth(value: &Bson, depth: usize) -> Result<()> {
+fn check_raw_bson_value_depth(value: &Bson, depth: usize, expr_nodes: &mut usize) -> Result<()> {
     if depth > MAX_SUBSCRIPTION_FILTER_BSON_DEPTH {
         return Err(Error::InvalidQuery(format!(
             "filter exceeds maximum nesting depth of {MAX_SUBSCRIPTION_FILTER_BSON_DEPTH}"
         )));
     }
     match value {
-        Bson::Document(d) => check_raw_filter_bounds(d, depth),
+        Bson::Document(d) => check_raw_filter_bounds(d, depth, expr_nodes),
         Bson::Array(items) => {
             for item in items {
-                check_raw_bson_value_depth(item, depth + 1)?;
+                check_raw_bson_value_depth(item, depth + 1, expr_nodes)?;
             }
             Ok(())
         }
@@ -4508,6 +4508,20 @@ mod draws_random_and_branch_equality_tests {
             .map(|i| Bson::Document(doc! { "k": i as i64 }))
             .collect();
         let err = parse_subscription_filter(&doc! { "$or": clauses }).unwrap_err();
+        assert!(err.to_string().contains("complexity"), "unexpected error: {err}");
+
+        // Multiple constant-folding $expr clauses share one raw node budget so splitting
+        // across $and branches cannot bypass MAX_SUBSCRIPTION_FILTER_NODES.
+        let per_branch_args: Vec<Bson> = (0..80).map(Bson::Int32).collect();
+        let expr_clause =
+            Bson::Document(doc! { "$expr": { "$gt": [{ "$add": per_branch_args }, 0] } });
+        let multi_expr = doc! { "$and": [
+            expr_clause.clone(),
+            expr_clause.clone(),
+            expr_clause.clone(),
+            expr_clause,
+        ] };
+        let err = parse_subscription_filter(&multi_expr).unwrap_err();
         assert!(err.to_string().contains("complexity"), "unexpected error: {err}");
     }
 }

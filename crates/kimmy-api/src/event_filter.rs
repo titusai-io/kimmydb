@@ -55,8 +55,10 @@ impl EventFilter {
     /// Parse and validate a filter from a JSON value (returning both the BSON form to store
     /// and the compiled filter).
     pub fn from_json(value: &Value) -> Result<(Document, Self), ApiError> {
-        let doc = json_to_document(value)
-            .map_err(|_| ApiError::bad_request("filter must be a JSON object"))?;
+        if !value.is_object() {
+            return Err(ApiError::bad_request("filter must be a JSON object"));
+        }
+        let doc = json_to_document(value)?;
         let parsed = Self::from_document(&doc)?;
         Ok((doc, parsed))
     }
@@ -264,6 +266,19 @@ mod tests {
         assert_eq!(
             EventFilter::from_json_str(r#"{"$bogus": 1}"#).unwrap_err().status,
             axum::http::StatusCode::BAD_REQUEST
+        );
+        let oid_err =
+            EventFilter::from_json(&json!({ "_id": { "$oid": "not-an-oid" } })).unwrap_err();
+        assert_eq!(oid_err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            oid_err.message.contains("$oid") || oid_err.message.contains("ObjectId"),
+            "expected specific Extended JSON error, got: {}",
+            oid_err.message
+        );
+        assert!(
+            !oid_err.message.contains("filter must be a JSON object"),
+            "must not mask Extended JSON error: {}",
+            oid_err.message
         );
     }
 
