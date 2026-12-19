@@ -7900,21 +7900,36 @@ async fn compacted_member_syncs_and_compares_with_uncompacted_peer_and_serves_sn
     })
     .await;
 
-    // Wait for A to compact the two superseded bindings while B stays uncompacted.
-    eventually("A compacts superseded swap register events", || {
+    // Wait for A to compact the two superseded bindings AND their buried stages and unreferenced
+    // names (honoring A's configured 2s clock skew once stage deadlines elapse) while B stays
+    // completely uncompacted.
+    eventually("A compacts superseded swap register events, stages, and names", || {
         let (client, a) = (&client, &a);
         async move {
-            a.gauge(client, r#"kimmy_register_compacted_total{table="events"}"#)
+            let events = a
+                .gauge(client, r#"kimmy_register_compacted_total{table="events"}"#)
                 .await
-                .is_some_and(|n| n >= 2)
+                .unwrap_or(0);
+            let stages = a
+                .gauge(client, r#"kimmy_register_compacted_total{table="stages"}"#)
+                .await
+                .unwrap_or(0);
+            let names = a
+                .gauge(client, r#"kimmy_register_compacted_total{table="names"}"#)
+                .await
+                .unwrap_or(0);
+            events >= 2 && stages >= 1 && names >= 1
         }
     })
     .await;
-    assert_eq!(
-        b.gauge(&client, r#"kimmy_register_compacted_total{table="events"}"#).await,
-        Some(0),
-        "B must stay uncompacted for the compacted-vs-uncompacted comparison"
-    );
+    for table in ["events", "stages", "names"] {
+        assert_eq!(
+            b.gauge(&client, &format!(r#"kimmy_register_compacted_total{{table="{table}"}}"#))
+                .await,
+            Some(0),
+            "B must stay uncompacted for table={table} in the compacted-vs-uncompacted comparison"
+        );
+    }
 
     // Confirm a post-compaction register detector pass runs on both A and B with zero false diffs.
     let a_compared_before =

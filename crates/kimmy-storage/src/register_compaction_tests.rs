@@ -1136,3 +1136,563 @@ fn compaction_preserves_parked_events_and_their_stages_and_names() {
         "name referenced by parked event must remain in REGISTER_NAMES"
     );
 }
+
+/// Compacted swap physicals (stages and recreations) are permanently buried via `OUT_LATE_FROM`:
+/// - Replaying the original replicated `CreateCollection` never resurrects the physical into
+///   `COLLECTIONS` or re-inserts a compacted recreation event into `REGISTER`.
+/// - Pulling a whole-database snapshot from a lagging peer that still holds the compacted stage
+///   standing never resurrects it via `restore_collection`.
+#[test]
+fn compacted_physical_never_resurrected_by_replicated_create_or_lagging_snapshot() {
+    let (e, _dir) = new_engine();
+    let (lagging, _dl) = new_engine();
+    let base = physical_now_ms() + 10_000;
+
+    let col = e.create_collection(DB, COLL).unwrap();
+    e.insert(&col, doc! { "_id": 1_i64, "v": "v0" }).unwrap();
+
+    let s1 = stage_name(COLL, "s1");
+    let s2 = stage_name(COLL, "s2");
+    let t1 = base + 5_000;
+    let t_drop = base + 10_000;
+    let t_rc = base + 15_000;
+    let t2 = base + 20_000;
+
+    let _b1 = make_stage_and_bind(&e, COLL, &s1, MergePolicy::Document, t1, t1 + 1_000, "v1");
+    let s1_create_entry = all_entries(&e)
+        .into_iter()
+        .find(|entry| {
+            entry.kind == OpKind::CreateCollection
+                && entry.collection == CollectionId::derive(DB, &s1)
+        })
+        .expect("s1 CreateCollection entry");
+
+    // Lagging peer stops right here while `s1` is still standing in COLLECTIONS with a doc.
+    let entries_at_s1 = all_entries(&e);
+    let vv_at_s1 = e.witnessed_vector().unwrap();
+    apply_window_with_vv(&lagging, &entries_at_s1, &vv_at_s1);
+    assert!(lagging.get_collection(DB, &s1).is_ok(), "premise: lagging peer holds s1 standing");
+
+    // Drop `orders`, recreate via a recreation physical `orders.__rc.<stamp>`, then swap to `s2`.
+    let drop_stamp = Stamp::new(Hlc::new(t_drop, 0), e.node_id(), e.epoch());
+    let drop_entry = OplogEntry {
+        stamp: drop_stamp,
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, COLL),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&CollectionRef::new(DB, COLL)).unwrap()),
+        meta: None,
+    };
+    apply_window(&e, &[drop_entry]);
+
+    let rc_stamp = Stamp::new(Hlc::new(t_rc, 0), e.node_id(), e.epoch());
+    let rc_name = kimmy_core::recreation_name(COLL, &rc_stamp);
+    let rc_create_entry = OplogEntry {
+        stamp: rc_stamp,
+        kind: OpKind::CreateCollection,
+        collection: CollectionId::derive(DB, &rc_name),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionCreate {
+                db: DB.to_string(),
+                name: rc_name.clone(),
+                validator: None,
+                merge_policy: MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    apply_window(&e, std::slice::from_ref(&rc_create_entry));
+    assert!(e.get_collection(DB, &rc_name).is_ok(), "premise: recreation stands before s2 bind");
+
+    let b2 = make_stage_and_bind(&e, COLL, &s2, MergePolicy::Document, t2, t2 + 1_000, "v2");
+    drain_purges(&e);
+
+    // Compact b1, drop, rc1, and stage s1 completely so s1 and rc1 live only in OUT_LATE_FROM.
+    let ret = retention_policy();
+    let far_ms = t2 + 1_000 + DEFAULT_MAX_CLOCK_SKEW_MS + 60_000;
+    e.collect_garbage_at(far_ms + ret.tombstone_secs * 1000, ret).unwrap();
+    assert_eq!(compacted_count(&e, "events"), 3, "b1, drop, and rc1 compacted");
+    assert_eq!(compacted_count(&e, "stages"), 1, "s1 stage compacted");
+    assert!(e.get_collection(DB, &s1).is_err());
+    assert!(e.get_collection(DB, &rc_name).is_err());
+
+    // Route 1: Replicated `CreateCollection` for compacted `s1` and compacted `rc1` must not
+    // resurrect either collection into COLLECTIONS or re-insert `rc1` into REGISTER.
+    apply_window(&e, &[s1_create_entry, rc_create_entry]);
+    assert!(
+        e.get_collection(DB, &s1).is_err(),
+        "replicated CreateCollection must not resurrect compacted stage s1"
+    );
+    assert!(
+        e.get_collection(DB, &rc_name).is_err(),
+        "replicated CreateCollection must not resurrect compacted recreation rc1"
+    );
+    let logical_id = CollectionId::derive(DB, COLL);
+    let snap = register_snapshot(&e);
+    let kept_stamps: Vec<Stamp> = snap
+        .events
+        .iter()
+        .filter(|(id, _, _, parked)| *id == logical_id && !*parked)
+        .map(|(_, s, _, _)| *s)
+        .collect();
+    assert_eq!(kept_stamps, vec![b2], "compacted Create event must not resurrect into REGISTER");
+
+    // Route 2: Whole-database snapshot from the lagging peer that still holds `s1` standing must
+    // not resurrect `s1` via `restore_collection`.
+    let mut progress = SnapshotProgress::whole_database();
+    for _ in 0..100 {
+        if progress.is_complete() {
+            break;
+        }
+        let page = lagging.snapshot_page(progress.after().cloned(), None).unwrap();
+        e.apply_snapshot_page(lagging.node_id(), &mut progress, &page).unwrap();
+    }
+    assert!(progress.is_complete());
+    assert!(
+        e.get_collection(DB, &s1).is_err(),
+        "snapshot restore_collection from lagging peer must not resurrect compacted stage s1"
+    );
+    assert_eq!(e.resolve(DB, COLL).unwrap().physical, s2);
+    check_store_invariants(&e);
+}
+
+/// When `bury_compacted_physicals_in_txn` buries a non-served standing local physical whose birth
+/// was already compacted on the snapshot sender (joiner holds `s1` with docs and no `b1` in
+/// `REGISTER`, `s1`'s deadline > `b2`), `owed_purges()` discovers `s1` immediately and across a
+/// store restart so its documents are never leaked and its late-write scan completes.
+#[test]
+fn bury_compacted_physical_via_snapshot_discoverable_by_owed_purges_across_restart() {
+    let (sender, _ds) = new_engine();
+    let jdir = tempfile::tempdir().unwrap();
+    let joiner_path = jdir.path().join("joiner.redb");
+    let now = physical_now_ms();
+    let base = now + 10_000;
+
+    let col = sender.create_collection(DB, COLL).unwrap();
+    sender.insert(&col, doc! { "_id": 1_i64, "v": "v0" }).unwrap();
+
+    let s1 = stage_name(COLL, "s1");
+    let s2 = stage_name(COLL, "s2");
+    let s1_id = CollectionId::derive(DB, &s1);
+    let t1 = base + 5_000;
+    let t2 = base + 15_000;
+    // Give s1 a deadline well above t2 so s2's bind does not doom s1 via deadline alone.
+    let d1 = t2 + 60_000;
+
+    let s1_meta = sender.create_stage(DB, &s1, MergePolicy::Document, Hlc::new(d1, 0)).unwrap();
+    sender.insert(&s1_meta, doc! { "_id": 10_i64, "v": "s1_doc" }).unwrap();
+
+    // Replicate ONLY s1's creation + document (NOT b1) into joiner so joiner holds s1 standing
+    // with docs in DOCS and has NO b1 event in REGISTER.
+    let pre_bind_entries = all_entries(&sender);
+    let pre_bind_vv = sender.witnessed_vector().unwrap();
+    {
+        let joiner = Engine::open(&joiner_path).unwrap();
+        apply_window_with_vv(&joiner, &pre_bind_entries, &pre_bind_vv);
+        assert!(joiner.get_collection(DB, &s1).is_ok());
+        assert!(joiner.rows_under(s1_id).unwrap() > 0);
+    }
+
+    // Sender now binds s1 (b1), binds s2 (b2), purges s1, and compacts b1 (retaining OUT_LATE_FROM[s1]).
+    let b1_stamp = Stamp::new(Hlc::new(t1, 0), sender.node_id(), sender.epoch());
+    let b1_entry = OplogEntry {
+        stamp: b1_stamp,
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive(DB, COLL),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: COLL.into(),
+                physical: s1.clone(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    apply_window(&sender, &[b1_entry]);
+    let _b2 = make_stage_and_bind(&sender, COLL, &s2, MergePolicy::Document, t2, t2 + 60_000, "v2");
+    drain_purges(&sender);
+
+    let ret = retention_policy();
+    // Cutoff past b2 (so b1 compacts out of REGISTER while s1 stays in OUT_LATE_FROM).
+    let cut_events = t2 + 5_000;
+    sender.collect_garbage_at(cut_events + ret.tombstone_secs * 1000, ret).unwrap();
+    assert_eq!(compacted_count(&sender, "events"), 1, "b1 compacted on sender");
+
+    // Reopen joiner and pull whole-database snapshot from compacted sender.
+    // Because joiner never held b1 and s1's deadline > b2, `settle_noted_names_in_txn` leaves s1
+    // alive, and `bury_compacted_physicals_in_txn` takes the `Some((meta, shadow))` burial path.
+    {
+        let joiner = Engine::open(&joiner_path).unwrap();
+        let mut progress = SnapshotProgress::whole_database();
+        for _ in 0..100 {
+            if progress.is_complete() {
+                break;
+            }
+            let page = sender.snapshot_page(progress.after().cloned(), None).unwrap();
+            joiner.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        }
+        assert!(progress.is_complete());
+        assert!(joiner.get_collection(DB, &s1).is_err(), "s1 buried by bury_compacted_physicals");
+        assert!(joiner.rows_under(s1_id).unwrap() > 0, "docs remain before purger runs");
+        assert!(
+            joiner.owed_purges().unwrap().contains(&s1_id),
+            "owed_purges must include compacted physical buried via snapshot"
+        );
+    }
+
+    // Simulate restart before drop purger ran: reopened store must STILL discover s1 in owed_purges
+    // and purge every document cleanly.
+    let reopened = Engine::open(&joiner_path).unwrap();
+    assert!(
+        reopened.owed_purges().unwrap().contains(&s1_id),
+        "owed_purges must rediscover buried compacted physical after restart"
+    );
+    drain_purges(&reopened);
+    assert_eq!(reopened.rows_under(s1_id).unwrap(), 0, "all docs of buried s1 purged");
+    assert!(!reopened.owed_purges().unwrap().contains(&s1_id));
+    assert_eq!(reopened.resolve(DB, COLL).unwrap().physical, s2);
+    check_store_invariants(&reopened);
+}
+
+/// A `LogicalDrop` event must NOT be compacted while `DROP_FACTS` still holds it (for example when
+/// `oplog_retention_secs` keeps entries for the collection longer than `tombstone_retention_secs`):
+/// otherwise the next settle pass would re-derive and resurrect it. Once `DROP_FACTS` collects,
+/// compaction removes `LogicalDrop`, rewrites `REGISTER_VISIBLE` in-place (zero resolve fallback),
+/// and a subsequent swap never resurrects it.
+#[test]
+fn logical_drop_not_compacted_while_drop_facts_held_and_never_resurrects() {
+    let (e, _dir) = new_engine();
+    let base = physical_now_ms() + 10_000;
+
+    let col = e.create_collection(DB, COLL).unwrap();
+    e.insert(&col, doc! { "_id": 1_i64, "v": "v0" }).unwrap();
+
+    let s1 = stage_name(COLL, "s1");
+    let s2 = stage_name(COLL, "s2");
+    let s3 = stage_name(COLL, "s3");
+    let s4 = stage_name(COLL, "s4");
+    let t_s1 = base + 4_000;
+    let t1 = base + 5_000;
+    let t_drop = base + 10_000;
+    let t2 = base + 15_000;
+    let t3 = base + 20_000;
+    let t4 = base + 25_000;
+
+    // Plain `DropCollection` arrives BEFORE any stage of `orders` is known: writes `DROP_FACTS`
+    // under `logical_id`. Because `OPLOG` holds `orders`'s insert entry, `collect_dropped_collections`
+    // retains `DROP_FACTS[(logical_id, drop_stamp)]` while `oplog_retention_secs` keeps that insert.
+    let drop_stamp = Stamp::new(Hlc::new(t_drop, 0), e.node_id(), e.epoch());
+    let drop_entry = OplogEntry {
+        stamp: drop_stamp,
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, COLL),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&CollectionRef::new(DB, COLL)).unwrap()),
+        meta: None,
+    };
+    apply_window(&e, &[drop_entry]);
+
+    // Now a concurrent stage `s1` created below `drop_stamp` and its binding `b1` arrive,
+    // seeding `LogicalDrop@drop_stamp` into `REGISTER` and `REGISTER_DROPS` while `DROP_FACTS`
+    // still holds `(logical_id, drop_stamp)`.
+    let s1_entry = OplogEntry {
+        stamp: Stamp::new(Hlc::new(t_s1, 0), e.node_id(), e.epoch()),
+        kind: OpKind::CreateCollection,
+        collection: CollectionId::derive(DB, &s1),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionCreate {
+                db: DB.to_string(),
+                name: s1.clone(),
+                validator: None,
+                merge_policy: MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: Some(StageInfo { deadline: Hlc::new(t1 + 1_000, 0) }),
+                indexes: Vec::new(),
+                validator_changed: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    let b1_entry = OplogEntry {
+        stamp: Stamp::new(Hlc::new(t1, 0), e.node_id(), e.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive(DB, COLL),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionBind {
+                db: DB.into(),
+                name: COLL.into(),
+                physical: s1.clone(),
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    apply_window(&e, &[s1_entry, b1_entry]);
+    let b2 = make_stage_and_bind(&e, COLL, &s2, MergePolicy::Document, t2, t2 + 1_000, "v2");
+    drain_purges(&e);
+
+    // Premise: DROP_FACTS holds the collection drop fact at `drop_stamp`.
+    let logical_id = CollectionId::derive(DB, COLL);
+    {
+        let txn = e.db().begin_read().unwrap();
+        assert!(
+            crate::ended_marks::has_fact_read(&txn, logical_id, &drop_stamp).unwrap(),
+            "premise: DROP_FACTS holds plain collection drop fact"
+        );
+    }
+
+    // Long oplog retention keeps DROP_FACTS alive while tombstone_cutoff is past t2:
+    // b1 compacts cleanly, but LogicalDrop@drop_stamp MUST stay while DROP_FACTS holds it.
+    let long_oplog = RetentionPolicy::new(86_400, 1);
+    let cut1 = t2 + 1_000 + DEFAULT_MAX_CLOCK_SKEW_MS + 30_000;
+    e.collect_garbage_at(cut1 + 1_000, long_oplog).unwrap();
+    assert_eq!(compacted_count(&e, "events"), 1, "only b1 compacts while DROP_FACTS holds drop");
+
+    let snap1 = register_snapshot(&e);
+    let kept1: Vec<Stamp> = snap1
+        .events
+        .iter()
+        .filter(|(id, _, _, parked)| *id == logical_id && !*parked)
+        .map(|(_, s, _, _)| *s)
+        .collect();
+    assert_eq!(kept1, vec![drop_stamp, b2], "LogicalDrop stays until DROP_FACTS is collected");
+
+    // Next swap b3 settles without resurrecting anything.
+    let _b3 = make_stage_and_bind(&e, COLL, &s3, MergePolicy::Document, t3, t3 + 1_000, "v3");
+    drain_purges(&e);
+
+    // Write an unrelated entry so `b3` (addressed to `logical_id`) is no longer the oplog tail
+    // preserved by `collect_oplog`, then run with short oplog retention so `DROP_FACTS` collects
+    // and `LogicalDrop` compacts cleanly.
+    let other = e.create_collection(DB, "other").unwrap();
+    e.insert(&other, doc! { "_id": 1_i64 }).unwrap();
+    let short_both = RetentionPolicy::new(1, 1);
+    let cut2 = t3 + 1_000 + DEFAULT_MAX_CLOCK_SKEW_MS + 30_000;
+    let fallbacks_before = e.register_resolve_fallbacks();
+    e.collect_garbage_at(cut2 + 1_000, short_both).unwrap();
+    assert_eq!(compacted_count(&e, "events"), 3, "LogicalDrop and b2 now compact");
+
+    // Resolving right after LogicalDrop compaction hits the rewritten VisibleRow with 0 fallbacks.
+    assert_eq!(e.resolve(DB, COLL).unwrap().physical, s3);
+    assert_eq!(
+        e.register_resolve_fallbacks(),
+        fallbacks_before,
+        "LogicalDrop compaction must rewrite REGISTER_VISIBLE in-place without resolve fallback"
+    );
+
+    // Another swap b4 must NEVER resurrect the compacted LogicalDrop.
+    let b4 = make_stage_and_bind(&e, COLL, &s4, MergePolicy::Document, t4, t4 + 1_000, "v4");
+    drain_purges(&e);
+    let snap2 = register_snapshot(&e);
+    let kept2: Vec<Stamp> = snap2
+        .events
+        .iter()
+        .filter(|(id, _, _, parked)| *id == logical_id && !*parked)
+        .map(|(_, s, _, _)| *s)
+        .collect();
+    assert!(
+        !kept2.contains(&drop_stamp),
+        "compacted LogicalDrop must never resurrect on subsequent settle: {kept2:?}"
+    );
+    assert!(kept2.contains(&b4));
+    check_store_invariants(&e);
+}
+
+/// Buried stage compaction honors the engine's configured `max_clock_skew` rather than hardcoding
+/// the 300s default (both > 300s and < 300s).
+#[test]
+fn stage_compaction_respects_configured_max_clock_skew() {
+    // Part A: max_clock_skew = 600s (> 300s default) holds buried stage past d1 + 350s.
+    {
+        let (e, _dir) = new_engine();
+        e.set_max_clock_skew(std::time::Duration::from_secs(600));
+        let base = physical_now_ms() + 10_000;
+        let col = e.create_collection(DB, COLL).unwrap();
+        e.insert(&col, doc! { "_id": 1_i64, "v": "v0" }).unwrap();
+
+        let s1 = stage_name(COLL, "s1");
+        let s2 = stage_name(COLL, "s2");
+        let t1 = base + 5_000;
+        let d1 = t1 + 1_000;
+        let t2 = base + 10_000;
+        let d2 = t2 + 1_000;
+
+        let _b1 = make_stage_and_bind(&e, COLL, &s1, MergePolicy::Document, t1, d1, "v1");
+        let _b2 = make_stage_and_bind(&e, COLL, &s2, MergePolicy::Document, t2, d2, "v2");
+        drain_purges(&e);
+
+        let ret = retention_policy();
+        let at_350s = d1 + 350_000;
+        e.collect_garbage_at(at_350s + ret.tombstone_secs * 1000, ret).unwrap();
+        assert_eq!(compacted_count(&e, "events"), 1);
+        assert_eq!(
+            compacted_count(&e, "stages"),
+            0,
+            "stage must not compact at d1 + 350s when max_clock_skew is 600s"
+        );
+
+        let at_605s = d1 + 605_000;
+        e.collect_garbage_at(at_605s + ret.tombstone_secs * 1000, ret).unwrap();
+        assert_eq!(
+            compacted_count(&e, "stages"),
+            1,
+            "stage compacts once cutoff exceeds d1 + configured 600s skew"
+        );
+    }
+
+    // Part B: max_clock_skew = 5s (< 300s default) compacts buried stage promptly at d1 + 10s.
+    {
+        let (e, _dir) = new_engine();
+        e.set_max_clock_skew(std::time::Duration::from_secs(5));
+        let base = physical_now_ms();
+        let col = e.create_collection(DB, COLL).unwrap();
+        e.insert(&col, doc! { "_id": 1_i64, "v": "v0" }).unwrap();
+
+        let s1 = stage_name(COLL, "s1");
+        let s2 = stage_name(COLL, "s2");
+        let t1 = base + 500;
+        let d1 = t1 + 500;
+        let t2 = base + 1_500;
+        let d2 = t2 + 500;
+
+        let _b1 = make_stage_and_bind(&e, COLL, &s1, MergePolicy::Document, t1, d1, "v1");
+        let _b2 = make_stage_and_bind(&e, COLL, &s2, MergePolicy::Document, t2, d2, "v2");
+        drain_purges(&e);
+
+        let ret = retention_policy();
+        let at_10s = d1 + 10_000;
+        e.collect_garbage_at(at_10s + ret.tombstone_secs * 1000, ret).unwrap();
+        assert_eq!(compacted_count(&e, "events"), 1);
+        assert_eq!(
+            compacted_count(&e, "stages"),
+            1,
+            "stage compacts promptly at d1 + 10s when max_clock_skew is 5s"
+        );
+        assert_eq!(compacted_count(&e, "names"), 1);
+    }
+}
+
+/// Register detector: when Peer A compacted an older unbound stage `s0 < drop` below `drop_bound`
+/// (while Peer B still holds `s0`), a newer stage `s1` created strictly above `cut` (`s1 > drop`)
+/// on Peer A must NOT mask `RegisterDrop@drop` and cause a false diff against Peer B.
+#[test]
+fn register_detector_newer_stage_above_cut_does_not_mask_compacted_stage_drop() {
+    let (peer_a, _da) = new_engine();
+    let (peer_b, _db) = new_engine();
+    peer_a.set_max_clock_skew(std::time::Duration::from_secs(2));
+    // Place timestamps strictly in the past so peer_a's 2s clock-skew guard accepts them cleanly.
+    let base = physical_now_ms() - 60_000;
+
+    let s0 = stage_name(COLL, "s0");
+    let s1 = stage_name(COLL, "s1");
+    let t_s0 = base + 1_000;
+    let d_s0 = t_s0 + 1_000;
+    let t_drop = base + 20_000;
+    let t_s1 = base + 40_000;
+
+    // Create s0 (short deadline) and drop `orders` at t_drop > t_s0 on peer_a, then replicate
+    // both to peer_b so both record `REGISTER_DROPS[(orders, drop_stamp, KIND_DROP)]`.
+    let s0_stamp = Stamp::new(Hlc::new(t_s0, 0), peer_a.node_id(), peer_a.epoch());
+    let s0_entry = OplogEntry {
+        stamp: s0_stamp,
+        kind: OpKind::CreateCollection,
+        collection: CollectionId::derive(DB, &s0),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionCreate {
+                db: DB.to_string(),
+                name: s0.clone(),
+                validator: None,
+                merge_policy: MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: Some(StageInfo { deadline: Hlc::new(d_s0, 0) }),
+                indexes: Vec::new(),
+                validator_changed: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    let drop_stamp = Stamp::new(Hlc::new(t_drop, 0), peer_a.node_id(), peer_a.epoch());
+    let drop_entry = OplogEntry {
+        stamp: drop_stamp,
+        kind: OpKind::DropCollection,
+        collection: CollectionId::derive(DB, COLL),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&CollectionRef::new(DB, COLL)).unwrap()),
+        meta: None,
+    };
+    apply_window(&peer_a, &[s0_entry, drop_entry]);
+    drain_purges(&peer_a);
+
+    let shared_entries = all_entries(&peer_a);
+    let shared_vv = peer_a.witnessed_vector().unwrap();
+    apply_window_with_vv(&peer_b, &shared_entries, &shared_vv);
+    drain_purges(&peer_b);
+
+    // Compact ONLY s0 on peer_a at cutoff strictly between d_s0 + skew (t_s0 + 3s) and t_drop (t_s0 + 19s),
+    // so peer_a's horizon sits strictly below `drop_stamp` while `s0` is gone from peer_a's REGISTER_STAGES.
+    peer_a.test_set_tombstone_horizon(Hlc::new(1, 0)).unwrap();
+    peer_b.test_set_tombstone_horizon(Hlc::new(1, 0)).unwrap();
+    let ret = retention_policy();
+    let mid_cutoff = d_s0 + 5_000;
+    assert!(mid_cutoff < t_drop);
+    peer_a.collect_garbage_at(mid_cutoff + ret.tombstone_secs * 1000, ret).unwrap();
+    assert_eq!(compacted_count(&peer_a, "stages"), 1, "premise: s0 compacted on peer_a");
+    let a_horizon = peer_a.tombstone_horizon().unwrap().expect("peer_a horizon");
+    assert!(
+        a_horizon < drop_stamp.hlc,
+        "premise: drop_stamp sits strictly above drop_bound ({a_horizon:?} < {:?})",
+        drop_stamp.hlc
+    );
+
+    // Now peer_a creates a newer stage `s1` strictly ABOVE `cut` (`t_s1 > t_drop`, not replicated to peer_b).
+    let s1_stamp = Stamp::new(Hlc::new(t_s1, 0), peer_a.node_id(), peer_a.epoch());
+    let s1_entry = OplogEntry {
+        stamp: s1_stamp,
+        kind: OpKind::CreateCollection,
+        collection: CollectionId::derive(DB, &s1),
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionCreate {
+                db: DB.to_string(),
+                name: s1.clone(),
+                validator: None,
+                merge_policy: MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: Some(StageInfo { deadline: Hlc::new(t_s1 + 10_000, 0) }),
+                indexes: Vec::new(),
+                validator_changed: None,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    apply_window(&peer_a, &[s1_entry]);
+
+    // Peer B asks Peer A at shared `cut` (covering s0 and drop_stamp, NOT s1):
+    // Both peers must include RegisterDrop@drop_stamp -> 0 false diffs!
+    let (_ask, reply, finding) = exchange_detector(&peer_b, &peer_a, Some(a_horizon));
+    assert!(
+        reply.uncollected_differing.is_empty(),
+        "newer stage s1 > cut must not mask compacted s0 < drop_stamp: {:?}",
+        reply.uncollected_differing
+    );
+    assert!(finding.asker_lacks.is_empty());
+    assert!(!finding.peer_lacks_uncollected);
+}

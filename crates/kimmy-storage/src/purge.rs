@@ -392,7 +392,8 @@ impl Engine {
         let live: std::collections::HashSet<CollectionId> =
             self.all_collections()?.into_iter().map(|c| c.id).collect();
         let txn = self.db().begin_read()?;
-        let dropped = crate::ended_marks::all_ended_ids(&txn)?;
+        let mut dropped = crate::ended_marks::all_ended_ids(&txn)?;
+        dropped.extend(crate::out_loss::all_late_from_physical_ids_read(&txn)?);
         let docs = txn.open_table(tables::DOCS)?;
         let indexes = txn.open_table(tables::INDEX_ENTRIES)?;
         let mut owed = Vec::new();

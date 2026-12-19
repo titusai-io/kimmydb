@@ -566,19 +566,44 @@ impl StoreSnapshot {
         // 4. Filter register drop rows strictly above `drop_bound` and at or below `cut`:
         //    - `DatabaseDrop` at `d`: `in_range(d)` AND either some stage of `logical_id` has
         //      `stage.created <= cut && stage.created.hlc <= d.hlc`, OR an earlier in-effect
-        //      register event exists `<= cut`, OR (`!parked` and `drop_bound.is_some()` and no
-        //      stage of `logical_id` sits above `cut`, covering stages already compacted below
-        //      `drop_bound`).
+        //      non-drop register event exists `<= cut`, OR (`!parked` and `drop_bound.is_some()`
+        //      and no stage of `logical_id` sitting above `cut` has `stage.created.hlc <= d.hlc`,
+        //      covering stages already compacted below `drop_bound`).
         //    - `Drop` at `d`: `in_range(d)` AND EITHER:
         //      (a) some stage of `logical_id` has `stage.created <= cut && stage.created < d`,
         //      (b) a qualifying `DatabaseDrop` of `logical_id` at `db_d` has `db_d < d`,
-        //      (c) an earlier in-effect register event exists `< d` and `<= cut`, OR
-        //      (d) `!parked` and `drop_bound.is_some()` and no stage of `logical_id` sits above
-        //          `cut` (covering stages already compacted below `drop_bound`).
-        let has_stage_above_cut = |logical_id: &CollectionId| -> bool {
-            self.stages_by_logical
-                .get(logical_id)
-                .is_some_and(|stamps| stamps.iter().any(|s| !covered_by_cut(s, cut)))
+        //      (c) an earlier in-effect non-drop register event exists `< d` and `<= cut`, OR
+        //      (d) `!parked` and `drop_bound.is_some()` and no stage of `logical_id` sitting above
+        //          `cut` could explain `d` (either `stage.created < d` or `stage.created.hlc <= db_d.hlc`
+        //          for a `DatabaseDrop` at `db_d < d`), covering stages already compacted below
+        //          `drop_bound`.
+        let mut all_db_drops_by_logical: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
+        for (logical_id, stamp, drop_kind) in reg_drops.keys() {
+            if *drop_kind == RegisterDropKind::DatabaseDrop {
+                all_db_drops_by_logical.entry(*logical_id).or_default().push(*stamp);
+            }
+        }
+        let has_stage_above_cut_for_db_drop = |logical_id: &CollectionId, stamp: &Stamp| -> bool {
+            self.stages_by_logical.get(logical_id).is_some_and(|stamps| {
+                stamps.iter().any(|s| !covered_by_cut(s, cut) && s.hlc <= stamp.hlc)
+            })
+        };
+        let has_stage_above_cut_for_drop = |logical_id: &CollectionId, stamp: &Stamp| -> bool {
+            self.stages_by_logical.get(logical_id).is_some_and(|stamps| {
+                stamps.iter().any(|s| {
+                    if covered_by_cut(s, cut) {
+                        return false;
+                    }
+                    if *s < *stamp {
+                        return true;
+                    }
+                    // Same-HLC tie case: a stage above `cut` with `s.hlc <= db_d.hlc` for an
+                    // earlier `DatabaseDrop` at `db_d < stamp` can still explain `stamp`.
+                    all_db_drops_by_logical.get(logical_id).is_some_and(|db_drops| {
+                        db_drops.iter().any(|db_d| *db_d < *stamp && s.hlc <= db_d.hlc)
+                    })
+                })
+            })
         };
         let mut qualified_db_drops: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
         for ((logical_id, stamp, drop_kind), (_, parked)) in &reg_drops {
@@ -591,8 +616,9 @@ impl StoreSnapshot {
             let has_earlier_event = in_effect_stamps_by_logical
                 .get(logical_id)
                 .is_some_and(|stamps| stamps.iter().any(|e| *e < *stamp));
-            let compacted_stage =
-                !*parked && drop_bound.is_some() && !has_stage_above_cut(logical_id);
+            let compacted_stage = !*parked
+                && drop_bound.is_some()
+                && !has_stage_above_cut_for_db_drop(logical_id, stamp);
             if has_stage || has_earlier_event || compacted_stage {
                 qualified_db_drops.entry(*logical_id).or_default().push(*stamp);
             }
@@ -616,8 +642,9 @@ impl StoreSnapshot {
                     let by_event = in_effect_stamps_by_logical
                         .get(&logical_id)
                         .is_some_and(|stamps| stamps.iter().any(|e| *e < stamp));
-                    let compacted_stage =
-                        !parked && drop_bound.is_some() && !has_stage_above_cut(&logical_id);
+                    let compacted_stage = !parked
+                        && drop_bound.is_some()
+                        && !has_stage_above_cut_for_drop(&logical_id, &stamp);
                     by_stage || by_tie || by_event || compacted_stage
                 }
             };
