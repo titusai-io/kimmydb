@@ -1860,7 +1860,8 @@ mod tests {
             let coll = engine.create_collection("shop", "orders").unwrap();
             engine.drop_collection("shop", "orders").unwrap();
             assert!(engine.collection_range_is_empty(coll.id).unwrap());
-            let txn = engine.db().begin_write().unwrap();
+            let db = engine.db();
+            let txn = db.begin_write().unwrap();
             {
                 let mut table = txn.open_table(tables::VECTOR_ASIDE_DOCS).unwrap();
                 table.insert((coll.id.0, b"doc1".as_slice()), b"orphaned".as_slice()).unwrap();
