@@ -2758,7 +2758,9 @@ impl Engine {
             // A definition the tombstone here makes history is not restored
             // (`restore_collection`'s rule), so it waits on nothing, unless a definition of it above the floor makes the collection
             // again.
-            if self.the_register_marks(id)? {
+            if self.the_register_marks(id)?
+                || self.is_compacted_buried(&state.db, &state.name, id)?
+            {
                 continue;
             }
             let remade = self.remake_is_wanted(id, state_fact(state, &page.versions), None)?;
@@ -5618,11 +5620,13 @@ impl Engine {
         // whose register holds events were already intercepted above so their definitions above the drop are still carried.)
         if self.get_collection(&state.db, &state.name).is_err() {
             let id = CollectionId::derive(&state.db, &state.name);
-            if self.the_register_marks(id)? {
+            if self.the_register_marks(id)?
+                || self.is_compacted_buried(&state.db, &state.name, id)?
+            {
                 debug!(
                     db = %state.db,
                     collection = %state.name,
-                    "ignored a collection state whose id carries a register end mark"
+                    "ignored a collection state whose id carries a register end mark or compacted burial"
                 );
                 return Ok(Restored::Done(0));
             }
@@ -6345,7 +6349,7 @@ impl Engine {
             Err(e) => return Err(e),
         }
         let parent_id = CollectionId::derive(db, base);
-        if self.the_register_marks(parent_id)? {
+        if self.the_register_marks(parent_id)? || self.is_compacted_buried(db, base, parent_id)? {
             return Ok(true);
         }
         Ok(self.ended_at(parent_id)?.is_some_and(|buried| created <= buried.hlc))

@@ -3250,6 +3250,12 @@ impl Engine {
         if crate::ended_marks::register_mark_present(txn, entry.collection)? {
             return Ok(true);
         }
+        if let Some(body) = entry.body.as_deref()
+            && let Ok(create) = bson::deserialize_from_slice::<kimmy_core::CollectionCreate>(body)
+            && Self::is_compacted_buried_in_write(txn, &create.db, &create.name, entry.collection)?
+        {
+            return Ok(true);
+        }
         let Some(held) = crate::ended_marks::ended_at(txn, entry.collection)? else {
             return Ok(false);
         };
@@ -3382,20 +3388,23 @@ impl Engine {
                 // A creation older than the drop that removed it, or of an id already ended by the register, is history,
                 // not an instruction. Without this a peer partitioned across the drop would recreate the collection on
                 // rejoining. A tie on the `Hlc` is the drop's (`creation_is_history`, ADR-236).
-                let ended_as_history = match self.floor_of_id(entry.collection)? {
-                    Some(crate::ended_marks::Floor::Ended) => true,
-                    Some(crate::ended_marks::Floor::At(hlc)) => {
-                        creation_is_history(entry.stamp.hlc, hlc)
-                    }
-                    None => false,
-                };
+                let compacted_buried =
+                    self.is_compacted_buried(&target.db, &target.name, entry.collection)?;
+                let ended_as_history = compacted_buried
+                    || match self.floor_of_id(entry.collection)? {
+                        Some(crate::ended_marks::Floor::Ended) => true,
+                        Some(crate::ended_marks::Floor::At(hlc)) => {
+                            creation_is_history(entry.stamp.hlc, hlc)
+                        }
+                        None => false,
+                    };
                 if ended_as_history {
                     debug!(
                         db = %target.db,
                         collection = %target.name,
                         "ignored a creation older than the drop or register event that ended it"
                     );
-                    let reg = recreation_apply()?;
+                    let reg = if compacted_buried { None } else { recreation_apply()? };
                     return self.append_replicated_ddl_recording(
                         entry,
                         &[],

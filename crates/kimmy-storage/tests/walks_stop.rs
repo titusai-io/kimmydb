@@ -227,6 +227,14 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the late-from table, one row per superseded physical, re-checked under the retention writer before compacting register rows",
     ),
     (
+        "out_loss::all_late_from_physical_ids_read",
+        "the late-from table, one row per superseded physical, read in owed_purges and retention pre-checks to keep compacted buried physicals discoverable",
+    ),
+    (
+        "out_loss::all_late_from_physical_ids_write",
+        "the late-from table, one row per superseded physical, re-checked under the retention writer to keep compacted buried physicals discoverable",
+    ),
+    (
         "out_loss::carry_late_from_rows",
         "the late-from table, one row per superseded physical, read in one read transaction beside the last-page register carry",
     ),

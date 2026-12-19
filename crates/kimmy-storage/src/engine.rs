@@ -2393,7 +2393,7 @@ impl Engine {
         // Ensure every table exists up front so that read transactions never
         // have to handle a missing table.
         // A store with no late-from table judges the writes of every swapped name again once it is open: a fresh or upgraded one,
-        // which has none to judge, and a restored one, whose backup does not carry the table (ADR-272, decision 8).
+        // or a store restored from a backup predating `T_OUT_LATE_FROM` (ADR-272, decision 8).
         let judge_late_at_open = {
             use redb::{ReadableDatabase as _, TableHandle as _};
             let name = tables::OUT_LATE_FROM.name();
@@ -7552,6 +7552,21 @@ impl Engine {
                 }
                 None => None,
             };
+            // Two-sided `buried_here` for compacted swap physicals: `collections.get((db, name))`
+            // is already `None` above, so an `OUT_LATE_FROM` row on `id` (or on its absent base
+            // parent for a vector shadow) means the physical was permanently buried and compacted.
+            if crate::out_loss::has_late_from_write(txn, id)?
+                || kimmy_core::vector_meta::base_name(name).is_some_and(|parent| {
+                    collections.get((db, parent)).ok().flatten().is_none()
+                        && crate::out_loss::has_late_from_write(
+                            txn,
+                            CollectionId::derive(db, parent),
+                        )
+                        .unwrap_or(false)
+                })
+            {
+                return Ok(InTxn::History);
+            }
             // The database's drop is a tombstone of its own (ADR-229): a
             // creation from elsewhere that the database's drop covers is
             // history, by one comparison of the origin's `Hlc` against the
@@ -8642,6 +8657,7 @@ impl Engine {
                 continue;
             }
             let physical = meta.name.clone();
+            let shadow_id = shadow.as_ref().map(|s| s.id);
             let buried = self.bury_standing_in_txn(
                 txn,
                 db,
@@ -8651,6 +8667,18 @@ impl Engine {
                 Some(*superseded),
                 crate::ended_marks::Cause::Register,
             )?;
+            // Record a durable parent-drop mark for any buried vector shadow so `owed_purges()`
+            // and retention's `owed_ids` rediscover unpurged shadow rows across restarts
+            // (`OUT_LATE_FROM` carries the parent physical id itself).
+            if let Some(sid) = shadow_id {
+                let _ = crate::ended_marks::record_collection_drop_in(
+                    txn,
+                    crate::ended_marks::Cause::Parent,
+                    sid,
+                    None,
+                    superseded,
+                )?;
+            }
             let deferral = self.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed);
             if hold_purge || deferral > 0 {
                 let not_before = if hold_purge {
@@ -8678,6 +8706,66 @@ impl Engine {
             wrote = true;
         }
         Ok(wrote)
+    }
+
+    /// Two-sided `buried_here` predicate for compacted swap physicals (read transaction):
+    /// true iff `(db, name)` is NOT standing in `COLLECTIONS` and either `OUT_LATE_FROM[id]` is
+    /// present or `name` is a vector shadow whose absent parent has `OUT_LATE_FROM[parent_id]`.
+    pub(crate) fn is_compacted_buried_in_read(
+        txn: &redb::ReadTransaction,
+        db: &str,
+        name: &str,
+        id: CollectionId,
+    ) -> Result<bool> {
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        if collections.get((db, name))?.is_some() {
+            return Ok(false);
+        }
+        if crate::out_loss::has_late_from_read(txn, id)? {
+            return Ok(true);
+        }
+        if let Some(parent) = kimmy_core::vector_meta::base_name(name)
+            && collections.get((db, parent))?.is_none()
+            && crate::out_loss::has_late_from_read(txn, CollectionId::derive(db, parent))?
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Two-sided `buried_here` predicate for compacted swap physicals (write transaction).
+    pub(crate) fn is_compacted_buried_in_write(
+        txn: &redb::WriteTransaction,
+        db: &str,
+        name: &str,
+        id: CollectionId,
+    ) -> Result<bool> {
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        if collections.get((db, name))?.is_some() {
+            return Ok(false);
+        }
+        drop(collections);
+        if crate::out_loss::has_late_from_write(txn, id)? {
+            return Ok(true);
+        }
+        if let Some(parent) = kimmy_core::vector_meta::base_name(name)
+            && txn.open_table(tables::COLLECTIONS)?.get((db, parent))?.is_none()
+            && crate::out_loss::has_late_from_write(txn, CollectionId::derive(db, parent))?
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// [`Self::is_compacted_buried_in_read`] in a read transaction of its own.
+    pub(crate) fn is_compacted_buried(
+        &self,
+        db: &str,
+        name: &str,
+        id: CollectionId,
+    ) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        Self::is_compacted_buried_in_read(&txn, db, name, id)
     }
 
     /// Apply the register function's settled `answer` for `(db, logical)` in `txn`: buries every standing physical ended by

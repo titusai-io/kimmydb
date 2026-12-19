@@ -434,6 +434,7 @@ impl Engine {
         }
         if parent_bound == Some(crate::ended_marks::Floor::Ended)
             || crate::ended_marks::register_mark_present(txn, shadow_id)?
+            || crate::out_loss::has_late_from_write(txn, shadow_id)?
         {
             return Ok(ShadowRemake::History);
         }
