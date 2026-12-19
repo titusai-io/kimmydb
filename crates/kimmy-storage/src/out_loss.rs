@@ -783,6 +783,41 @@ pub(crate) fn owed_scan_physical_ids(
     Ok(ids)
 }
 
+/// All physical collection ids present in `OUT_LATE_FROM` (read transaction).
+pub(crate) fn all_late_from_physical_ids_read(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<CollectionId>> {
+    let table = match txn.open_table(tables::OUT_LATE_FROM) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = Vec::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        ids.push(CollectionId(key.value()));
+    }
+    Ok(ids)
+}
+
+/// All physical collection ids present in `OUT_LATE_FROM` (write transaction).
+pub(crate) fn all_late_from_physical_ids_write(
+    txn: &redb::WriteTransaction,
+) -> Result<Vec<CollectionId>> {
+    use redb::TableHandle as _;
+    let name = tables::OUT_LATE_FROM.name();
+    if !txn.list_tables()?.any(|held| held.name() == name) {
+        return Ok(Vec::new());
+    }
+    let table = txn.open_table(tables::OUT_LATE_FROM)?;
+    let mut ids = Vec::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        ids.push(CollectionId(key.value()));
+    }
+    Ok(ids)
+}
+
 /// `OUT_LATE_FROM` rows that cannot be re-derived from the sender's kept `REGISTER` rows
 /// (i.e. physicals whose birth or earliest superseding event was compacted), formatted for
 /// whole-database snapshot carry on the last page: `(physical_id_be_bytes, encoded LateFrom with
@@ -793,19 +828,14 @@ pub(crate) fn carry_late_from_rows(txn: &redb::ReadTransaction) -> Result<Vec<(V
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
+    let mut reg_cache = crate::register::DerivedLateFromCache::open(txn)?;
     let mut out = Vec::new();
     for row in table.iter()? {
         let (key, value) = row?;
         let phys_id = CollectionId(key.value());
         let mut decoded = decode_late_from(value.value())?;
         let superseded = decoded.superseded()?;
-        if crate::register::is_late_from_derived_by_register(
-            txn,
-            phys_id,
-            &decoded.db,
-            &decoded.name,
-            &superseded,
-        )? {
+        if reg_cache.is_derived(phys_id, &decoded.db, &decoded.name, &superseded)? {
             continue;
         }
         decoded.walk = None;
@@ -1237,9 +1267,11 @@ impl crate::Engine {
         Ok((wrote, covered))
     }
 
-    /// At the open of a store that had no late-from table (a restored one's: a backup does not carry it): every swapped name's events
-    /// are judged as their arrival judges them, so each physical they supersede is owed its walk and a late write that arrives later
-    /// is reported as on any member. Walks nothing: the purger does. Commits nothing when the register names no swapped name.
+    /// At the open of a store that had no late-from table (e.g. an upgraded store or a restore
+    /// from a backup predating `T_OUT_LATE_FROM`): every swapped name's events are judged as their
+    /// arrival judges them, so each physical they supersede is owed its walk and a late write that
+    /// arrives later is reported as on any member. Walks nothing: the purger does. Commits nothing
+    /// when the register names no swapped name.
     pub(crate) fn judge_late_writes_at_open(&self) -> Result<()> {
         let txn = self.begin_write(crate::WriterHolder::Ddl)?;
         let names = crate::register::identity_names(&txn)?;

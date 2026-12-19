@@ -601,8 +601,12 @@ impl Engine {
             if collections.get((db, shadow))?.is_some() {
                 return Ok(());
             }
-            // A parent decided by the register has its shadow's end carried by the register's marks, not a raw tombstone.
-            if crate::ended_marks::register_mark_present(&txn, parent_id)? {
+            // A parent decided by the register has its shadow's end carried by the register's marks
+            // or, once compacted, by `OUT_LATE_FROM` when the parent no longer stands in `COLLECTIONS`.
+            if crate::ended_marks::register_mark_present(&txn, parent_id)?
+                || (collections.get((db, base))?.is_none()
+                    && crate::out_loss::has_late_from_read(&txn, parent_id)?)
+            {
                 return Ok(());
             }
             let floor = match collections.get((db, base))? {

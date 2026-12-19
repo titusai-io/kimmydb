@@ -213,11 +213,18 @@ impl Engine {
         if !self.pulls_in_flight.lock().is_empty() {
             return Ok(crate::register::CompactOutcome::default());
         }
+        let max_clock_skew_ms = self.max_clock_skew_ms.load(std::sync::atomic::Ordering::Relaxed);
         let has_work = {
             let txn = self.db().begin_read()?;
             let owed = owed_ids_in_read(&txn)?;
             let pending_loss = crate::out_loss::pending_loss_physical_ids_read(&txn)?;
-            crate::register::has_compactable_register_rows(&txn, cutoff, &owed, &pending_loss)?
+            crate::register::has_compactable_register_rows(
+                &txn,
+                cutoff,
+                max_clock_skew_ms,
+                &owed,
+                &pending_loss,
+            )?
         };
         if !has_work {
             return Ok(crate::register::CompactOutcome::default());
@@ -229,7 +236,13 @@ impl Engine {
         }
         let owed = owed_ids_in_write(&txn)?;
         let pending_loss = crate::out_loss::pending_loss_physical_ids(&txn)?;
-        let outcome = crate::register::compact_register_below(&txn, cutoff, &owed, &pending_loss)?;
+        let outcome = crate::register::compact_register_below(
+            &txn,
+            cutoff,
+            max_clock_skew_ms,
+            &owed,
+            &pending_loss,
+        )?;
         if !outcome.is_empty() {
             crate::tombstone_horizon::raise_tombstone_horizon_in_txn(&txn, cutoff)?;
             txn.commit()?;
@@ -256,7 +269,7 @@ impl Engine {
     /// the id has no names row, and NO PULL IS IN FLIGHT: a pull this process is in the middle of (`pulls_in_flight`, set before a page's rows are
     /// judged, so on the first page too) judged the rows the member held not news and relies on them until it completes, and a later page of it may
     /// bring the tombstone of one; a stored progress record also defers the pass, as insurance. Never by comparing the row's `at` with a cutoff, and
-    /// never a names row (a names row outlives every event and stage row of its name; nothing collects one). Found in a read transaction and
+    /// never a names row (unreferenced names rows are collected only by `compact_register_below`, not here). Found in a read transaction and
     /// removed under the writer only when something was found, each re-checked there, so a pass with nothing to collect takes no writer (ADR-151).
     fn collect_options_rows(&self) -> Result<usize> {
         let free = {
@@ -1049,7 +1062,8 @@ fn owed_ids_in_read(
     txn: &redb::ReadTransaction,
 ) -> Result<std::collections::HashSet<CollectionId>> {
     let mut owed = crate::out_loss::owed_scan_physical_ids_read(txn)?;
-    let ended = crate::ended_marks::all_ended_ids(txn)?;
+    let mut ended = crate::ended_marks::all_ended_ids(txn)?;
+    ended.extend(crate::out_loss::all_late_from_physical_ids_read(txn)?);
     if ended.is_empty() {
         return Ok(owed);
     }
@@ -1071,7 +1085,8 @@ fn owed_ids_in_write(
     txn: &redb::WriteTransaction,
 ) -> Result<std::collections::HashSet<CollectionId>> {
     let mut owed = crate::out_loss::owed_scan_physical_ids(txn)?;
-    let ended = crate::ended_marks::all_ended_ids_in_write(txn)?;
+    let mut ended = crate::ended_marks::all_ended_ids_in_write(txn)?;
+    ended.extend(crate::out_loss::all_late_from_physical_ids_write(txn)?);
     if ended.is_empty() {
         return Ok(owed);
     }
