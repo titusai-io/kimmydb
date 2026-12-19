@@ -611,7 +611,7 @@ fn create_collection_detects_collisions_duplicates_and_tracks_hidden_stages_and_
             Hlc::new(physical_now_ms(), 0),
             None,
         );
-        let txn = e.db().begin_write().unwrap();
+        let txn = e.begin_write(crate::WriterHolder::Ddl).unwrap();
         {
             let mut table = txn.open_table(crate::tables::COLLECTIONS).unwrap();
             table
