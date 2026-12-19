@@ -4050,8 +4050,10 @@ fn snapshot_for_compaction_write(txn: &redb::WriteTransaction) -> Result<Compact
 fn plan_compaction(
     snap: &CompactionSnapshot,
     tombstone_cutoff: Hlc,
+    max_clock_skew_ms: u64,
     owed_ids: &std::collections::HashSet<CollectionId>,
     pending_loss_ids: &std::collections::HashSet<CollectionId>,
+    has_drop_fact: impl Fn(CollectionId, &Stamp) -> Result<bool>,
 ) -> Result<CompactionPlan> {
     use kimmy_core::register_state::Ready;
 
@@ -4153,6 +4155,14 @@ fn plan_compaction(
                 late_from_to_ensure.push((phys_id, superseded, db.clone(), logical.clone()));
                 compacted_physicals.push((db.clone(), physical.to_string()));
             } else {
+                // Do not compact a `LogicalDrop` while `DROP_FACTS` still holds it (either under
+                // `logical_id` or `database_drop_id(db)`): the next settle pass reads `DROP_FACTS`
+                // and would re-insert the compacted drop back into `REGISTER` and `REGISTER_DROPS`.
+                if has_drop_fact(*logical_id, stamp_i)?
+                    || has_drop_fact(kimmy_core::database_drop_id(&db), stamp_i)?
+                {
+                    break;
+                }
                 drops_to_delete.push((*logical_id, *stamp_i));
                 compacted_drop = true;
             }
@@ -4226,10 +4236,8 @@ fn plan_compaction(
     let mut kept_stage_ids: std::collections::HashSet<CollectionId> = Default::default();
     for (stage_id, stage_row) in &snap.stages {
         let deadline = stage_row.meta.info.effective_deadline(&stage_row.meta.created);
-        let safe_after = Hlc::new(
-            deadline.wall_ms.saturating_add(crate::clock_bound::DEFAULT_MAX_CLOCK_SKEW_MS),
-            deadline.counter,
-        );
+        let safe_after =
+            Hlc::new(deadline.wall_ms.saturating_add(max_clock_skew_ms), deadline.counter);
         let shadow_name = kimmy_core::vector_meta::shadow_name(&stage_row.physical);
         let shadow_id = CollectionId::derive(&stage_row.db, &shadow_name);
         let compactable =
@@ -4295,36 +4303,58 @@ fn plan_compaction(
     })
 }
 
-/// Whether `tables::REGISTER` for `(db, logical)` already derives `OUT_LATE_FROM[physical]` at or
-/// below `superseded` (so a whole-database snapshot carrying `REGISTER` does not need to repeat
-/// this row in `RegisterCarry::late_from`). Returns `false` once compaction has removed the birth
-/// or superseding event from `REGISTER`.
-pub(crate) fn is_late_from_derived_by_register(
-    txn: &redb::ReadTransaction,
-    physical: CollectionId,
-    db: &str,
-    logical: &str,
-    superseded: &Stamp,
-) -> Result<bool> {
-    let register = match txn.open_table(tables::REGISTER) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let logical_id = CollectionId::derive(db, logical);
-    let rows = rows_in(&register, logical_id)?;
-    if physical == logical_id {
-        return Ok(rows.first().is_some_and(|(stamp, _)| stamp <= superseded));
+/// Read-only cache over `tables::REGISTER` for filtering `OUT_LATE_FROM` rows during snapshot
+/// carry and carry measurement: opens `tables::REGISTER` once and caches each logical name's
+/// rows per `logical_id`.
+pub(crate) struct DerivedLateFromCache {
+    table: Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    rows_by_logical: std::collections::HashMap<CollectionId, Vec<(Stamp, RegisterEvent)>>,
+}
+
+impl DerivedLateFromCache {
+    pub(crate) fn open(txn: &redb::ReadTransaction) -> Result<Self> {
+        let table = match txn.open_table(tables::REGISTER) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { table, rows_by_logical: Default::default() })
     }
-    let Some(birth_idx) = rows.iter().position(|(_, event)| {
-        event.physical().is_some_and(|p| CollectionId::derive(db, p) == physical)
-    }) else {
-        return Ok(false);
-    };
-    Ok(rows[birth_idx + 1..].iter().any(|(stamp, event)| {
-        event.physical().is_none_or(|p| CollectionId::derive(db, p) != physical)
-            && stamp <= superseded
-    }))
+
+    /// Whether `tables::REGISTER` for `(db, logical)` already derives `OUT_LATE_FROM[physical]` at
+    /// or below `superseded` (so a whole-database snapshot carrying `REGISTER` does not need to
+    /// repeat this row in `RegisterCarry::late_from`). Returns `false` once compaction has removed
+    /// the birth or superseding event from `REGISTER`.
+    pub(crate) fn is_derived(
+        &mut self,
+        physical: CollectionId,
+        db: &str,
+        logical: &str,
+        superseded: &Stamp,
+    ) -> Result<bool> {
+        let Some(table) = &self.table else {
+            return Ok(false);
+        };
+        let logical_id = CollectionId::derive(db, logical);
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.rows_by_logical.entry(logical_id)
+        {
+            slot.insert(rows_in(table, logical_id)?);
+        }
+        let rows = &self.rows_by_logical[&logical_id];
+        if physical == logical_id {
+            return Ok(rows.first().is_some_and(|(stamp, _)| stamp <= superseded));
+        }
+        let Some(birth_idx) = rows.iter().position(|(_, event)| {
+            event.physical().is_some_and(|p| CollectionId::derive(db, p) == physical)
+        }) else {
+            return Ok(false);
+        };
+        Ok(rows[birth_idx + 1..].iter().any(|(stamp, event)| {
+            event.physical().is_none_or(|p| CollectionId::derive(db, p) != physical)
+                && stamp <= superseded
+        }))
+    }
 }
 
 /// Fast read-only check for whether swap register compaction has any rows eligible to remove below
@@ -4332,6 +4362,7 @@ pub(crate) fn is_late_from_derived_by_register(
 pub(crate) fn has_compactable_register_rows(
     txn: &redb::ReadTransaction,
     tombstone_cutoff: Hlc,
+    max_clock_skew_ms: u64,
     owed_ids: &std::collections::HashSet<CollectionId>,
     pending_loss_ids: &std::collections::HashSet<CollectionId>,
 ) -> Result<bool> {
@@ -4339,17 +4370,25 @@ pub(crate) fn has_compactable_register_rows(
         return Ok(false);
     }
     let snap = snapshot_for_compaction_read(txn)?;
-    let plan = plan_compaction(&snap, tombstone_cutoff, owed_ids, pending_loss_ids)?;
+    let plan = plan_compaction(
+        &snap,
+        tombstone_cutoff,
+        max_clock_skew_ms,
+        owed_ids,
+        pending_loss_ids,
+        |scope, stamp| crate::ended_marks::has_fact_read(txn, scope, stamp),
+    )?;
     Ok(!plan.is_empty())
 }
 
 /// Compact buried, superseded swap register history strictly below `tombstone_cutoff` inside the
 /// caller's retention write transaction. Preserves `cur`, parked events, the floor event below
 /// `tombstone_cutoff`, `OUT_LATE_FROM` for every compacted physical, alive/owed/pending physicals,
-/// stage rows within `effective_deadline + DEFAULT_MAX_CLOCK_SKEW_MS`, and referenced `REGISTER_NAMES`.
+/// stage rows within `effective_deadline + max_clock_skew_ms`, and referenced `REGISTER_NAMES`.
 pub(crate) fn compact_register_below(
     txn: &redb::WriteTransaction,
     tombstone_cutoff: Hlc,
+    max_clock_skew_ms: u64,
     owed_ids: &std::collections::HashSet<CollectionId>,
     pending_loss_ids: &std::collections::HashSet<CollectionId>,
 ) -> Result<CompactOutcome> {
@@ -4357,7 +4396,14 @@ pub(crate) fn compact_register_below(
         return Ok(CompactOutcome::default());
     }
     let snap = snapshot_for_compaction_write(txn)?;
-    let plan = plan_compaction(&snap, tombstone_cutoff, owed_ids, pending_loss_ids)?;
+    let plan = plan_compaction(
+        &snap,
+        tombstone_cutoff,
+        max_clock_skew_ms,
+        owed_ids,
+        pending_loss_ids,
+        |scope, stamp| crate::ended_marks::has_fact_in_write_txn(txn, scope, stamp),
+    )?;
     if plan.is_empty() {
         return Ok(CompactOutcome::default());
     }
@@ -4418,7 +4464,26 @@ pub(crate) fn compact_register_below(
         }
     }
     for (db, logical) in &plan.drop_compacted_logicals {
-        forget_visible_row(txn, db, logical)?;
+        let tl = timeline(txn, db, logical)?;
+        let visible = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            tl.visible(|p| {
+                if collections.get((db.as_str(), p)).ok().flatten().is_some() {
+                    kimmy_core::register_state::Ready::Alive
+                } else {
+                    kimmy_core::register_state::Ready::Buried
+                }
+            })
+        };
+        let newest_drop = tl
+            .events()
+            .iter()
+            .filter(|(_, event)| event.physical().is_none())
+            .map(|(stamp, _)| *stamp)
+            .max();
+        let newest_event = newest_stored_event(txn, db, logical)?;
+        let row = VisibleRow::decided(&visible, newest_drop, newest_event);
+        write_visible_row(txn, db, logical, &row)?;
     }
 
     Ok(outcome)

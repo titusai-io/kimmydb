@@ -993,14 +993,20 @@ pub(crate) fn never_swapped_drop_facts(
             continue;
         }
         let scope = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
-        if owned.contains(&scope) || register_mark_present(txn, scope)? {
+        if owned.contains(&scope)
+            || register_mark_present(txn, scope)?
+            || crate::out_loss::has_late_from_read(txn, scope)?
+        {
             continue;
         }
         if let Ok(Some((db, name))) = fact_names(value.value())
             && let Some(parent) = vector_meta::base_name(&name)
         {
             let parent_id = CollectionId::derive(&db, parent);
-            if owned.contains(&parent_id) || register_mark_present(txn, parent_id)? {
+            if owned.contains(&parent_id)
+                || register_mark_present(txn, parent_id)?
+                || crate::out_loss::has_late_from_read(txn, parent_id)?
+            {
                 continue;
             }
         }
