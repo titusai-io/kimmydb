@@ -63,6 +63,10 @@ impl Rank {
     }
 }
 
+/// One covered `OUT_LATE_FROM` entry handed from snapshot carry merge to post-grant burial:
+/// `(physical, superseded, db, logical)`.
+pub(crate) type LateFromTarget = (CollectionId, Stamp, String, String);
+
 impl Record {
     /// The record an `OutLossRecord` entry is: its body must be an [`OutLoss`] whose names derive the entry's collection, and it must
     /// name a document. A cell that does not decode, or a cell with no window, is damaged.
@@ -331,11 +335,12 @@ enum PhysicalHere {
     Gone,
 }
 
-/// Where the physical a record's write was addressed to stands here. The identity is the logical name itself, which the register knows
-/// from the start: alive when a collection stands under it, else gone. Any other physical is known by its names row, which says it was
-/// named, and not that it ended here: a names row crosses a join with no grant filter, so a stage created above the grant has one here
-/// before its creation does. It is gone only when the register's own answer over what this member holds of the name ends it (`dead`: a
-/// physical an event in effect buries), `answer` when the caller holds it, and otherwise it is not known to be: it waits.
+/// Where the physical a record's write was addressed to stands here. Live presence in `COLLECTIONS`
+/// is checked first (never treat a still-served local physical as buried before `settle` flips the
+/// visible head). When not standing locally, the identity is gone, a physical recorded in
+/// `OUT_LATE_FROM` (including one whose register events and names row were compacted below
+/// `tombstone_horizon`) is gone, and any other named physical is gone when the register's own
+/// answer ends it (`dead`); otherwise it is not known to be buried yet and waits.
 fn physical_here(
     txn: &redb::WriteTransaction,
     loss: &OutLoss,
@@ -347,15 +352,20 @@ fn physical_here(
     } else {
         crate::register::physical_named(txn, loss.physical, &loss.db, &loss.name)?
     };
-    let Some(physical) = named else { return Ok(PhysicalHere::Unknown) };
-    let alive =
-        txn.open_table(tables::COLLECTIONS)?.get((loss.db.as_str(), physical.as_str()))?.is_some();
+    let alive = {
+        let collections = txn.open_table(tables::COLLECTIONS)?;
+        match &named {
+            Some(physical) => collections.get((loss.db.as_str(), physical.as_str()))?.is_some(),
+            None => crate::engine::collection_stands_under(&collections, loss.physical)?,
+        }
+    };
     if alive {
         return Ok(PhysicalHere::Alive);
     }
-    if identity {
+    if identity || has_late_from_write(txn, loss.physical)? {
         return Ok(PhysicalHere::Gone);
     }
+    let Some(physical) = named else { return Ok(PhysicalHere::Unknown) };
     let held;
     let answer = match answer {
         Some(answer) => answer,
@@ -640,6 +650,209 @@ fn put_late_from(txn: &WriteTxn<'_>, physical: CollectionId, row: &LateFrom) -> 
 /// Whether a walk of `physical`'s stored rows is owed, as `txn` sees it.
 pub(crate) fn scan_owed_in(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<bool> {
     Ok(late_from(txn, physical)?.is_some_and(|row| row.walk.is_some()))
+}
+
+/// Whether `OUT_LATE_FROM` holds a row for `physical` (read transaction).
+pub(crate) fn has_late_from_read(
+    txn: &redb::ReadTransaction,
+    physical: CollectionId,
+) -> Result<bool> {
+    match txn.open_table(tables::OUT_LATE_FROM) {
+        Ok(table) => Ok(table.get(physical.0)?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `OUT_LATE_FROM` holds a row for `physical` (write transaction).
+pub(crate) fn has_late_from_write(
+    txn: &redb::WriteTransaction,
+    physical: CollectionId,
+) -> Result<bool> {
+    use redb::TableHandle as _;
+    let name = tables::OUT_LATE_FROM.name();
+    if !txn.list_tables()?.any(|held| held.name() == name) {
+        return Ok(false);
+    }
+    Ok(txn.open_table(tables::OUT_LATE_FROM)?.get(physical.0)?.is_some())
+}
+
+/// Ensure `OUT_LATE_FROM[physical]` records a superseding stamp at or below `superseded`, keeping
+/// any lower existing stamp and any existing `walk` cursor. Called before swap register compaction
+/// deletes a `Bind` or `Create` event (or advances past the earliest event for the identity).
+pub(crate) fn ensure_late_from_in(
+    txn: &redb::WriteTransaction,
+    physical: CollectionId,
+    superseded: &Stamp,
+    db: &str,
+    name: &str,
+) -> Result<bool> {
+    let existing = {
+        let table = txn.open_table(tables::OUT_LATE_FROM)?;
+        table.get(physical.0)?.map(|raw| raw.value().to_vec())
+    };
+    let existing = existing.map(|raw| decode_late_from(&raw)).transpose()?;
+    if let Some(row) = &existing
+        && row.superseded()? <= *superseded
+    {
+        return Ok(false);
+    }
+    let next = LateFrom {
+        superseded: crate::codec::oplog_key(superseded).to_vec(),
+        db: db.into(),
+        name: name.into(),
+        walk: existing.and_then(|row| row.walk),
+    };
+    txn.open_table(tables::OUT_LATE_FROM)?
+        .insert(physical.0, bson::serialize_to_vec(&next)?.as_slice())?;
+    Ok(true)
+}
+
+/// Distinct physical collection ids that currently have at least one waiting row in
+/// `OUT_LOSS_PENDING` (read transaction).
+pub(crate) fn pending_loss_physical_ids_read(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let table = match txn.open_table(tables::OUT_LOSS_PENDING) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        if let Some(prefix) = key.value().get(..8) {
+            ids.insert(CollectionId(u64::from_be_bytes(prefix.try_into().expect("8 bytes"))));
+        }
+    }
+    Ok(ids)
+}
+
+/// Distinct physical collection ids that currently have at least one waiting row in
+/// `OUT_LOSS_PENDING` (write transaction).
+pub(crate) fn pending_loss_physical_ids(
+    txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    if !has_table(txn, tables::OUT_LOSS_PENDING)? {
+        return Ok(Default::default());
+    }
+    let table = txn.open_table(tables::OUT_LOSS_PENDING)?;
+    let mut ids = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        if let Some(prefix) = key.value().get(..8) {
+            ids.insert(CollectionId(u64::from_be_bytes(prefix.try_into().expect("8 bytes"))));
+        }
+    }
+    Ok(ids)
+}
+
+/// Physical collection ids whose `OUT_LATE_FROM` row still owes a stored-row late-write scan
+/// (`walk: Some(_)`) (read transaction).
+pub(crate) fn owed_scan_physical_ids_read(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let table = match txn.open_table(tables::OUT_LATE_FROM) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        if walk_owed(value.value())? {
+            ids.insert(CollectionId(key.value()));
+        }
+    }
+    Ok(ids)
+}
+
+/// Physical collection ids whose `OUT_LATE_FROM` row still owes a stored-row late-write scan
+/// (`walk: Some(_)`) (write transaction).
+pub(crate) fn owed_scan_physical_ids(
+    txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let table = txn.open_table(tables::OUT_LATE_FROM)?;
+    let mut ids = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        if walk_owed(value.value())? {
+            ids.insert(CollectionId(key.value()));
+        }
+    }
+    Ok(ids)
+}
+
+/// `OUT_LATE_FROM` rows that cannot be re-derived from the sender's kept `REGISTER` rows
+/// (i.e. physicals whose birth or earliest superseding event was compacted), formatted for
+/// whole-database snapshot carry on the last page: `(physical_id_be_bytes, encoded LateFrom with
+/// node-local walk cleared)`.
+pub(crate) fn carry_late_from_rows(txn: &redb::ReadTransaction) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let table = match txn.open_table(tables::OUT_LATE_FROM) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let phys_id = CollectionId(key.value());
+        let mut decoded = decode_late_from(value.value())?;
+        let superseded = decoded.superseded()?;
+        if crate::register::is_late_from_derived_by_register(
+            txn,
+            phys_id,
+            &decoded.db,
+            &decoded.name,
+            &superseded,
+        )? {
+            continue;
+        }
+        decoded.walk = None;
+        out.push((key.value().to_be_bytes().to_vec(), bson::serialize_to_vec(&decoded)?));
+    }
+    Ok(out)
+}
+
+/// All `OUT_LATE_FROM` rows as stored, for online backups (`T_OUT_LATE_FROM`).
+pub(crate) fn backup_late_from_rows(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let table = match txn.open_table(tables::OUT_LATE_FROM) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        out.push((key.value().to_be_bytes().to_vec(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
+/// Validate and decode a carried or backed-up `OUT_LATE_FROM` row.
+fn judge_late_from_row(key: &[u8], value: &[u8]) -> Result<(CollectionId, LateFrom, Stamp)> {
+    let id_bytes: [u8; 8] =
+        key.try_into().map_err(|_| damaged("a late-from row key of the wrong length"))?;
+    let row = decode_late_from(value)?;
+    let superseded = row.superseded()?;
+    Ok((CollectionId(u64::from_be_bytes(id_bytes)), row, superseded))
+}
+
+/// Restore a backed-up `OUT_LATE_FROM` row, refusing damaged keys or values.
+pub(crate) fn restore_late_from_row(
+    txn: &redb::WriteTransaction,
+    key: &[u8],
+    value: &[u8],
+) -> Result<()> {
+    let (physical, _, _) = judge_late_from_row(key, value).map_err(|e| {
+        StorageError::Database(format!(
+            "the backup is refused as damaged: {e}; nothing was restored"
+        ))
+    })?;
+    txn.open_table(tables::OUT_LATE_FROM)?.insert(physical.0, value)?;
+    Ok(())
 }
 
 /// What judges the writes of a physical a register event supersedes: that event's arrival, or the open of a store that has no memory of
@@ -967,6 +1180,61 @@ impl crate::Engine {
             )?;
         }
         Ok(())
+    }
+
+    /// Merge `OUT_LATE_FROM` rows carried on the last page of a whole-database snapshot in the
+    /// grant transaction: holds each row to `granted`, keeps the minimum superseding stamp per
+    /// physical, judges oplog/retained entries above a newly lowered stamp, and marks any stored
+    /// rows of that physical for the late-write scan when retention has collected past the stamp.
+    ///
+    /// Returns `(wrote, covered)` where `covered` lists every `(physical, superseded, db, logical)`
+    /// covered by `granted` so the caller can bury any still-alive non-served local physical
+    /// through the normal burial path and promote waiting loss records for buried physicals.
+    pub(crate) fn merge_carried_late_from_in(
+        &self,
+        txn: &WriteTxn<'_>,
+        rows: &[(serde_bytes::ByteBuf, serde_bytes::ByteBuf)],
+        granted: &VersionVector,
+    ) -> Result<(bool, Vec<LateFromTarget>)> {
+        let mut wrote = false;
+        let mut covered = Vec::new();
+        for (key, value) in rows {
+            let (physical, carried, superseded) = judge_late_from_row(key, value)?;
+            if superseded.hlc > granted.get(superseded.origin()) {
+                continue;
+            }
+            covered.push((physical, superseded, carried.db.clone(), carried.name.clone()));
+            let kept = late_from(txn, physical)?;
+            let held = kept.as_ref().map(LateFrom::superseded).transpose()?;
+            if held.is_some_and(|held| held <= superseded) {
+                continue;
+            }
+            self.judge_oplog_above(txn, &carried.db, &carried.name, physical, superseded, held)?;
+            let oplog_holds_every_write = !retention_collected_above(txn, &superseded)?;
+            let rows_to_walk = !oplog_holds_every_write
+                && txn
+                    .open_table(tables::DOCS)?
+                    .range(crate::engine::doc_range(physical))?
+                    .next()
+                    .is_some();
+            let walk = if rows_to_walk {
+                Some(serde_bytes::ByteBuf::new())
+            } else {
+                kept.and_then(|row| row.walk)
+            };
+            put_late_from(
+                txn,
+                physical,
+                &LateFrom {
+                    superseded: crate::codec::oplog_key(&superseded).to_vec(),
+                    db: carried.db,
+                    name: carried.name,
+                    walk,
+                },
+            )?;
+            wrote = true;
+        }
+        Ok((wrote, covered))
     }
 
     /// At the open of a store that had no late-from table (a restored one's: a backup does not carry it): every swapped name's events

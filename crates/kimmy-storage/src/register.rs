@@ -1978,24 +1978,45 @@ pub(crate) fn base_options_in(
 }
 
 /// Whether a pull has left a stored progress record on this member, which a pull leaves from its first page that wrote anything until its completion
-/// (or its forgetting) removes it. The collector of the options rows leaves every row alone while one exists (insurance: the pulls in flight of this
-/// process are registered in memory, and the pass reads that too, `Engine::pulls_in_flight`).
+/// (or its forgetting) removes it. The collector of the options rows and swap register compaction leave every row alone while one exists (insurance:
+/// the pulls in flight of this process are registered in memory, and the pass reads that too, `Engine::pulls_in_flight`).
 fn a_pull_is_in_flight(
     progress: &impl ReadableTable<&'static [u8], &'static [u8]>,
 ) -> Result<bool> {
     Ok(progress.iter()?.next().is_some())
 }
 
-/// Whether anything still holds an options row (P12): a collection stands under its id (by name: the key derives from the names the row
+/// Whether `SNAPSHOT_PROGRESS` currently records an inbound pull in flight (read transaction).
+pub(crate) fn a_pull_is_in_flight_read(txn: &redb::ReadTransaction) -> Result<bool> {
+    match txn.open_table(tables::SNAPSHOT_PROGRESS) {
+        Ok(table) => a_pull_is_in_flight(&table),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `SNAPSHOT_PROGRESS` currently records an inbound pull in flight (write transaction),
+/// without creating the table if absent.
+pub(crate) fn a_pull_is_in_flight_write(txn: &redb::WriteTransaction) -> Result<bool> {
+    use redb::TableHandle as _;
+    let name = tables::SNAPSHOT_PROGRESS.name();
+    if !txn.list_tables()?.any(|held| held.name() == name) {
+        return Ok(false);
+    }
+    a_pull_is_in_flight(&txn.open_table(tables::SNAPSHOT_PROGRESS)?)
+}
+
+/// Whether anything still holds an options row: a collection stands under its id (by name: the key derives from the names the row
 /// holds), a tombstone of the collection's own or of its database is held (the id is covered: a remake from the row, a fetch's answer and the
-/// restore's clauses all read it), or the id has a NAMES row (a stage, a recreation or a swapped identity: a row the register's own rows refer to,
-/// which nothing collects). `names_row_held` is read by the caller from the names table it holds.
+/// restore's clauses all read it), the id has a NAMES row, or the id is a `field` physical still recorded in `OUT_LATE_FROM` (whose
+/// `loss_limits` are needed to judge post-compaction late writes).
 fn an_options_row_is_held(
     txn: &impl crate::ended_marks::EndedReads,
     key: &[u8],
     row: &BaseOptions,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
     names_row_held: bool,
+    late_from_held: bool,
 ) -> Result<bool> {
     if collections.get((row.db.as_str(), row.name.as_str()))?.is_some() {
         return Ok(true);
@@ -2007,23 +2028,20 @@ fn an_options_row_is_held(
     if crate::ended_marks::ended_at(txn, kimmy_core::database_drop_id(&row.db))?.is_some() {
         return Ok(true);
     }
+    if row.merge_policy == kimmy_core::MergePolicy::Field && late_from_held {
+        return Ok(true);
+    }
     Ok(names_row_held)
 }
 
 /// The options rows nothing holds, as (key, value) pairs the writer re-checks: none while a pull is in flight, and a row is listed only when no
-/// collection stands under its id, neither its own tombstone nor its database's is held, and the id has no names row. Read in a read transaction:
-/// a pass with nothing to collect takes no writer. A row that does not decode is kept.
+/// collection stands under its id, neither its own tombstone nor its database's is held, the id has no names row, and (for a `field`
+/// physical) no `OUT_LATE_FROM` row needs its loss limits. Read in a read transaction: a pass with nothing to collect takes no writer.
+/// A row that does not decode is kept.
 pub(crate) fn options_rows_nothing_holds(
     txn: &redb::ReadTransaction,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let progress = match txn.open_table(tables::SNAPSHOT_PROGRESS) {
-        Ok(table) => Some(table),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(progress) = &progress
-        && a_pull_is_in_flight(progress)?
-    {
+    if a_pull_is_in_flight_read(txn)? {
         return Ok(Vec::new());
     }
     let options = match txn.open_table(tables::COLLECTION_BASE_OPTIONS) {
@@ -2045,7 +2063,19 @@ pub(crate) fn options_rows_nothing_holds(
             Some(names) => names.get(key.value())?.is_some(),
             None => false,
         };
-        if !an_options_row_is_held(txn, key.value(), &parsed, &collections, names_row_held)? {
+        let late_from_held = <[u8; 8]>::try_from(key.value())
+            .ok()
+            .map(|b| crate::out_loss::has_late_from_read(txn, CollectionId(u64::from_be_bytes(b))))
+            .transpose()?
+            .unwrap_or(false);
+        if !an_options_row_is_held(
+            txn,
+            key.value(),
+            &parsed,
+            &collections,
+            names_row_held,
+            late_from_held,
+        )? {
             free.push((key.value().to_vec(), value.value().to_vec()));
         }
     }
@@ -2058,14 +2088,12 @@ pub(crate) fn remove_options_rows(
     txn: &redb::WriteTransaction,
     seen: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<usize> {
-    {
-        let progress = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
-        if a_pull_is_in_flight(&progress)? {
-            return Ok(0);
-        }
+    if a_pull_is_in_flight_write(txn)? {
+        return Ok(0);
     }
     let collections = txn.open_table(tables::COLLECTIONS)?;
-    let names = txn.open_table(tables::REGISTER_NAMES)?;
+    let names =
+        if names_table_exists(txn)? { Some(txn.open_table(tables::REGISTER_NAMES)?) } else { None };
     let mut options = txn.open_table(tables::COLLECTION_BASE_OPTIONS)?;
     let mut removed = 0usize;
     for (key, value) in seen {
@@ -2075,8 +2103,17 @@ pub(crate) fn remove_options_rows(
             continue;
         }
         let Ok(parsed) = serde_json::from_slice::<BaseOptions>(value) else { continue };
-        let names_row_held = names.get(key.as_slice())?.is_some();
-        if an_options_row_is_held(txn, key, &parsed, &collections, names_row_held)? {
+        let names_row_held = match &names {
+            Some(names) => names.get(key.as_slice())?.is_some(),
+            None => false,
+        };
+        let late_from_held = <[u8; 8]>::try_from(key.as_slice())
+            .ok()
+            .map(|b| crate::out_loss::has_late_from_write(txn, CollectionId(u64::from_be_bytes(b))))
+            .transpose()?
+            .unwrap_or(false);
+        if an_options_row_is_held(txn, key, &parsed, &collections, names_row_held, late_from_held)?
+        {
             continue;
         }
         if options.remove(key.as_slice())?.is_some() {
@@ -3828,4 +3865,564 @@ pub(crate) fn detector_has_fact_in_write_txn(
         }
         RegisterFactKind::RegisterDrop(_) | RegisterFactKind::CollectionDrop => Ok(false),
     }
+}
+
+// -- Swap register compaction --------------------------------------------------------------------------------------------
+
+/// Rows removed by one swap register compaction pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactOutcome {
+    pub(crate) events_removed: usize,
+    pub(crate) stages_removed: usize,
+    pub(crate) names_removed: usize,
+    pub(crate) register_drops_removed: usize,
+}
+
+impl CompactOutcome {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events_removed == 0
+            && self.stages_removed == 0
+            && self.names_removed == 0
+            && self.register_drops_removed == 0
+    }
+}
+
+struct CompactionSnapshot {
+    live_collections: std::collections::HashSet<(String, String)>,
+    stages: Vec<(CollectionId, StageRow)>,
+    register_rows: std::collections::BTreeMap<CollectionId, Vec<(Stamp, RegisterEvent)>>,
+    parked_rows: std::collections::BTreeMap<CollectionId, Vec<(Stamp, RegisterEvent)>>,
+    names_map: std::collections::HashMap<CollectionId, (String, String, String)>,
+    register_drops: Vec<(CollectionId, Stamp)>,
+    post_ids: std::collections::HashSet<CollectionId>,
+}
+
+struct CompactionPlan {
+    events_to_delete: Vec<(CollectionId, Stamp)>,
+    drops_to_delete: Vec<(CollectionId, Stamp)>,
+    late_from_to_ensure: Vec<(CollectionId, Stamp, String, String)>,
+    stages_to_delete: Vec<CollectionId>,
+    names_to_delete: Vec<CollectionId>,
+    compacted_physicals: Vec<(String, String)>,
+    affected_logicals: Vec<(String, String)>,
+    drop_compacted_logicals: Vec<(String, String)>,
+}
+
+impl CompactionPlan {
+    fn is_empty(&self) -> bool {
+        self.events_to_delete.is_empty()
+            && self.stages_to_delete.is_empty()
+            && self.names_to_delete.is_empty()
+    }
+}
+
+fn read_register_table_grouped(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<std::collections::BTreeMap<CollectionId, Vec<(Stamp, RegisterEvent)>>> {
+    let mut grouped: std::collections::BTreeMap<CollectionId, Vec<(Stamp, RegisterEvent)>> =
+        Default::default();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        if key.len() != ROW_KEY_LEN {
+            return Err(corrupt("a register row key of the wrong length"));
+        }
+        let id = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        let event = RegisterEvent::decode(value.value()).map_err(|e| corrupt(&e.to_string()))?;
+        grouped.entry(id).or_default().push((stamp, event));
+    }
+    Ok(grouped)
+}
+
+fn read_stages_all(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Vec<(CollectionId, StageRow)>> {
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        let stage = stage_row_meta(key, value.value()).map_err(corrupt)?;
+        let id = CollectionId(u64::from_be_bytes(key.try_into().expect("8 bytes")));
+        out.push((id, stage));
+    }
+    Ok(out)
+}
+
+fn read_names_all(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<std::collections::HashMap<CollectionId, (String, String, String)>> {
+    let mut out = std::collections::HashMap::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        let key = key.value();
+        let (db, logical, physical) = names_of(key, value.value()).map_err(corrupt)?;
+        let id = CollectionId(u64::from_be_bytes(key.try_into().expect("8 bytes")));
+        out.insert(id, (db, logical, physical));
+    }
+    Ok(out)
+}
+
+fn read_post_ids(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let mut out = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        if let Ok(bytes) = <[u8; 8]>::try_from(key.value()) {
+            out.insert(CollectionId(u64::from_be_bytes(bytes)));
+        }
+    }
+    Ok(out)
+}
+
+fn read_live_collections(
+    table: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    let mut out = std::collections::HashSet::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        let (db, name) = key.value();
+        out.insert((db.to_string(), name.to_string()));
+    }
+    Ok(out)
+}
+
+fn snapshot_for_compaction_read(txn: &redb::ReadTransaction) -> Result<CompactionSnapshot> {
+    let live_collections = read_live_collections(&txn.open_table(tables::COLLECTIONS)?)?;
+    let stages = match txn.open_table(tables::REGISTER_STAGES) {
+        Ok(table) => read_stages_all(&table)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let register_rows = match txn.open_table(tables::REGISTER) {
+        Ok(table) => read_register_table_grouped(&table)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let parked_rows = match txn.open_table(tables::REGISTER_INFO) {
+        Ok(table) => read_register_table_grouped(&table)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let names_map = match txn.open_table(tables::REGISTER_NAMES) {
+        Ok(table) => read_names_all(&table)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let register_drops = crate::ended_marks::register_drop_keys_read(txn)?;
+    let post_ids = match txn.open_table(tables::REGISTER_POST) {
+        Ok(table) => read_post_ids(&table)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(CompactionSnapshot {
+        live_collections,
+        stages,
+        register_rows,
+        parked_rows,
+        names_map,
+        register_drops,
+        post_ids,
+    })
+}
+
+fn snapshot_for_compaction_write(txn: &redb::WriteTransaction) -> Result<CompactionSnapshot> {
+    let live_collections = read_live_collections(&txn.open_table(tables::COLLECTIONS)?)?;
+    let stages = read_stages_all(&txn.open_table(tables::REGISTER_STAGES)?)?;
+    let register_rows = read_register_table_grouped(&txn.open_table(tables::REGISTER)?)?;
+    let parked_rows = read_register_table_grouped(&txn.open_table(tables::REGISTER_INFO)?)?;
+    let names_map = if names_table_exists(txn)? {
+        read_names_all(&txn.open_table(tables::REGISTER_NAMES)?)?
+    } else {
+        Default::default()
+    };
+    let register_drops = crate::ended_marks::register_drop_keys(txn)?;
+    let post_ids = read_post_ids(&txn.open_table(tables::REGISTER_POST)?)?;
+    Ok(CompactionSnapshot {
+        live_collections,
+        stages,
+        register_rows,
+        parked_rows,
+        names_map,
+        register_drops,
+        post_ids,
+    })
+}
+
+fn plan_compaction(
+    snap: &CompactionSnapshot,
+    tombstone_cutoff: Hlc,
+    owed_ids: &std::collections::HashSet<CollectionId>,
+    pending_loss_ids: &std::collections::HashSet<CollectionId>,
+) -> Result<CompactionPlan> {
+    use kimmy_core::register_state::Ready;
+
+    let mut stage_meta_by_db_phys: std::collections::HashMap<(&str, &str), StageMeta> =
+        Default::default();
+    let mut logical_names_by_id: std::collections::HashMap<CollectionId, (String, String)> =
+        Default::default();
+
+    for (id, (db, logical, physical)) in &snap.names_map {
+        if logical == physical {
+            logical_names_by_id.insert(*id, (db.clone(), logical.clone()));
+        }
+    }
+    for (_, stage) in &snap.stages {
+        stage_meta_by_db_phys.insert((stage.db.as_str(), stage.physical.as_str()), stage.meta);
+        if let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical) {
+            logical_names_by_id
+                .entry(CollectionId::derive(&stage.db, logical))
+                .or_insert_with(|| (stage.db.clone(), logical.to_string()));
+        }
+    }
+    for (db, name) in &snap.live_collections {
+        logical_names_by_id
+            .entry(CollectionId::derive(db, name))
+            .or_insert_with(|| (db.clone(), name.clone()));
+        if let Some(logical) = kimmy_core::swap::logical_of_stage(name)
+            .or_else(|| kimmy_core::logical_of_recreation(name))
+        {
+            logical_names_by_id
+                .entry(CollectionId::derive(db, logical))
+                .or_insert_with(|| (db.clone(), logical.to_string()));
+        }
+    }
+
+    let mut events_to_delete: Vec<(CollectionId, Stamp)> = Vec::new();
+    let mut drops_to_delete: Vec<(CollectionId, Stamp)> = Vec::new();
+    let mut late_from_to_ensure: Vec<(CollectionId, Stamp, String, String)> = Vec::new();
+    let mut compacted_physicals: Vec<(String, String)> = Vec::new();
+    let mut affected_logicals: Vec<(String, String)> = Vec::new();
+    let mut drop_compacted_logicals: Vec<(String, String)> = Vec::new();
+
+    for (logical_id, raw_events) in &snap.register_rows {
+        let Some((db, logical)) = logical_names_by_id.get(logical_id).cloned() else {
+            continue;
+        };
+        let timeline = timeline_from(raw_events.clone(), &logical, |event| match event {
+            RegisterEvent::Bind { physical } => {
+                Ok(stage_meta_by_db_phys.get(&(db.as_str(), physical.as_str())).copied())
+            }
+            RegisterEvent::Create { .. } | RegisterEvent::LogicalDrop => Ok(None),
+        })?;
+        let visible = timeline.visible(|physical| {
+            if snap.live_collections.contains(&(db.clone(), physical.to_string())) {
+                Ready::Alive
+            } else {
+                Ready::Buried
+            }
+        });
+        let Some(cur_stamp) = visible.stamp().copied() else {
+            continue;
+        };
+        let events = timeline.events();
+        let Some(k) = events.iter().position(|(stamp, _)| *stamp == cur_stamp) else {
+            continue;
+        };
+        let mut compacted_any = false;
+        let mut compacted_drop = false;
+        for i in 0..k {
+            let (stamp_i, event_i) = &events[i];
+            let (stamp_next, _) = &events[i + 1];
+            if !(stamp_i.hlc < tombstone_cutoff && stamp_next.hlc < tombstone_cutoff) {
+                break;
+            }
+            if i == 0 {
+                let id_shadow = kimmy_core::vector_meta::shadow_name(&logical);
+                let id_shadow_id = CollectionId::derive(&db, &id_shadow);
+                if snap.live_collections.contains(&(db.clone(), logical.clone()))
+                    || snap.live_collections.contains(&(db.clone(), id_shadow))
+                    || owed_ids.contains(logical_id)
+                    || owed_ids.contains(&id_shadow_id)
+                    || pending_loss_ids.contains(logical_id)
+                {
+                    break;
+                }
+            }
+            if let Some(physical) = event_i.physical() {
+                let phys_id = CollectionId::derive(&db, physical);
+                let shadow_name = kimmy_core::vector_meta::shadow_name(physical);
+                let shadow_id = CollectionId::derive(&db, &shadow_name);
+                if snap.live_collections.contains(&(db.clone(), physical.to_string()))
+                    || snap.live_collections.contains(&(db.clone(), shadow_name))
+                    || owed_ids.contains(&phys_id)
+                    || owed_ids.contains(&shadow_id)
+                    || pending_loss_ids.contains(&phys_id)
+                {
+                    break;
+                }
+                let superseded = timeline.superseded_at(physical).unwrap_or(*stamp_next);
+                late_from_to_ensure.push((phys_id, superseded, db.clone(), logical.clone()));
+                compacted_physicals.push((db.clone(), physical.to_string()));
+            } else {
+                drops_to_delete.push((*logical_id, *stamp_i));
+                compacted_drop = true;
+            }
+            if i == 0 {
+                late_from_to_ensure.push((*logical_id, *stamp_i, db.clone(), logical.clone()));
+            }
+            events_to_delete.push((*logical_id, *stamp_i));
+            compacted_any = true;
+        }
+        if compacted_any {
+            affected_logicals.push((db.clone(), logical.clone()));
+        }
+        if compacted_drop {
+            drop_compacted_logicals.push((db, logical));
+        }
+    }
+
+    let deleted_events: std::collections::HashSet<(CollectionId, Stamp)> =
+        events_to_delete.iter().copied().collect();
+    let deleted_drops: std::collections::HashSet<(CollectionId, Stamp)> =
+        drops_to_delete.iter().copied().collect();
+
+    let mut kept_event_stages: std::collections::HashSet<(String, String)> = Default::default();
+    let mut kept_event_recreations: std::collections::HashSet<(String, String)> =
+        Default::default();
+    let mut referenced_names: std::collections::HashSet<CollectionId> = Default::default();
+
+    for (logical_id, rows) in &snap.register_rows {
+        let db = logical_names_by_id.get(logical_id).map(|(db, _)| db.as_str());
+        for (stamp, event) in rows {
+            if deleted_events.contains(&(*logical_id, *stamp)) {
+                continue;
+            }
+            referenced_names.insert(*logical_id);
+            if let Some(db) = db {
+                match event {
+                    RegisterEvent::Bind { physical } => {
+                        kept_event_stages.insert((db.to_string(), physical.clone()));
+                        referenced_names.insert(CollectionId::derive(db, physical));
+                    }
+                    RegisterEvent::Create { physical } => {
+                        kept_event_recreations.insert((db.to_string(), physical.clone()));
+                        referenced_names.insert(CollectionId::derive(db, physical));
+                    }
+                    RegisterEvent::LogicalDrop => {}
+                }
+            }
+        }
+    }
+    for (logical_id, rows) in &snap.parked_rows {
+        let db = logical_names_by_id.get(logical_id).map(|(db, _)| db.as_str());
+        for (_, event) in rows {
+            referenced_names.insert(*logical_id);
+            if let Some(db) = db {
+                match event {
+                    RegisterEvent::Bind { physical } => {
+                        kept_event_stages.insert((db.to_string(), physical.clone()));
+                        referenced_names.insert(CollectionId::derive(db, physical));
+                    }
+                    RegisterEvent::Create { physical } => {
+                        kept_event_recreations.insert((db.to_string(), physical.clone()));
+                        referenced_names.insert(CollectionId::derive(db, physical));
+                    }
+                    RegisterEvent::LogicalDrop => {}
+                }
+            }
+        }
+    }
+
+    let mut stages_to_delete: Vec<CollectionId> = Vec::new();
+    let mut kept_stage_ids: std::collections::HashSet<CollectionId> = Default::default();
+    for (stage_id, stage_row) in &snap.stages {
+        let deadline = stage_row.meta.info.effective_deadline(&stage_row.meta.created);
+        let safe_after = Hlc::new(
+            deadline.wall_ms.saturating_add(crate::clock_bound::DEFAULT_MAX_CLOCK_SKEW_MS),
+            deadline.counter,
+        );
+        let shadow_name = kimmy_core::vector_meta::shadow_name(&stage_row.physical);
+        let shadow_id = CollectionId::derive(&stage_row.db, &shadow_name);
+        let compactable =
+            !snap.live_collections.contains(&(stage_row.db.clone(), stage_row.physical.clone()))
+                && !snap.live_collections.contains(&(stage_row.db.clone(), shadow_name))
+                && !owed_ids.contains(stage_id)
+                && !owed_ids.contains(&shadow_id)
+                && !pending_loss_ids.contains(stage_id)
+                && !kept_event_stages.contains(&(stage_row.db.clone(), stage_row.physical.clone()))
+                && safe_after < tombstone_cutoff;
+        if compactable {
+            stages_to_delete.push(*stage_id);
+            compacted_physicals.push((stage_row.db.clone(), stage_row.physical.clone()));
+        } else {
+            kept_stage_ids.insert(*stage_id);
+            referenced_names.insert(*stage_id);
+            if let Some(logical) = kimmy_core::swap::logical_of_stage(&stage_row.physical) {
+                referenced_names.insert(CollectionId::derive(&stage_row.db, logical));
+            }
+        }
+    }
+
+    for (db, name) in &snap.live_collections {
+        referenced_names.insert(CollectionId::derive(db, name));
+        if let Some(logical) = kimmy_core::swap::logical_of_stage(name)
+            .or_else(|| kimmy_core::logical_of_recreation(name))
+        {
+            referenced_names.insert(CollectionId::derive(db, logical));
+        }
+    }
+    for (logical_id, stamp) in &snap.register_drops {
+        if !deleted_drops.contains(&(*logical_id, *stamp)) {
+            referenced_names.insert(*logical_id);
+        }
+    }
+    for post_id in &snap.post_ids {
+        referenced_names.insert(*post_id);
+    }
+
+    let mut names_to_delete: Vec<CollectionId> =
+        snap.names_map.keys().copied().filter(|id| !referenced_names.contains(id)).collect();
+    names_to_delete.sort_unstable_by_key(|id| id.0);
+
+    compacted_physicals.retain(|(db, phys)| {
+        let id = CollectionId::derive(db, phys);
+        !kept_stage_ids.contains(&id)
+            && !kept_event_stages.contains(&(db.clone(), phys.clone()))
+            && !kept_event_recreations.contains(&(db.clone(), phys.clone()))
+            && !snap.live_collections.contains(&(db.clone(), phys.clone()))
+    });
+    compacted_physicals.sort();
+    compacted_physicals.dedup();
+
+    Ok(CompactionPlan {
+        events_to_delete,
+        drops_to_delete,
+        late_from_to_ensure,
+        stages_to_delete,
+        names_to_delete,
+        compacted_physicals,
+        affected_logicals,
+        drop_compacted_logicals,
+    })
+}
+
+/// Whether `tables::REGISTER` for `(db, logical)` already derives `OUT_LATE_FROM[physical]` at or
+/// below `superseded` (so a whole-database snapshot carrying `REGISTER` does not need to repeat
+/// this row in `RegisterCarry::late_from`). Returns `false` once compaction has removed the birth
+/// or superseding event from `REGISTER`.
+pub(crate) fn is_late_from_derived_by_register(
+    txn: &redb::ReadTransaction,
+    physical: CollectionId,
+    db: &str,
+    logical: &str,
+    superseded: &Stamp,
+) -> Result<bool> {
+    let register = match txn.open_table(tables::REGISTER) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let logical_id = CollectionId::derive(db, logical);
+    let rows = rows_in(&register, logical_id)?;
+    if physical == logical_id {
+        return Ok(rows.first().is_some_and(|(stamp, _)| stamp <= superseded));
+    }
+    let Some(birth_idx) = rows.iter().position(|(_, event)| {
+        event.physical().is_some_and(|p| CollectionId::derive(db, p) == physical)
+    }) else {
+        return Ok(false);
+    };
+    Ok(rows[birth_idx + 1..].iter().any(|(stamp, event)| {
+        event.physical().is_none_or(|p| CollectionId::derive(db, p) != physical)
+            && stamp <= superseded
+    }))
+}
+
+/// Fast read-only check for whether swap register compaction has any rows eligible to remove below
+/// `tombstone_cutoff`, so an idle retention pass never takes the writer lock.
+pub(crate) fn has_compactable_register_rows(
+    txn: &redb::ReadTransaction,
+    tombstone_cutoff: Hlc,
+    owed_ids: &std::collections::HashSet<CollectionId>,
+    pending_loss_ids: &std::collections::HashSet<CollectionId>,
+) -> Result<bool> {
+    if a_pull_is_in_flight_read(txn)? {
+        return Ok(false);
+    }
+    let snap = snapshot_for_compaction_read(txn)?;
+    let plan = plan_compaction(&snap, tombstone_cutoff, owed_ids, pending_loss_ids)?;
+    Ok(!plan.is_empty())
+}
+
+/// Compact buried, superseded swap register history strictly below `tombstone_cutoff` inside the
+/// caller's retention write transaction. Preserves `cur`, parked events, the floor event below
+/// `tombstone_cutoff`, `OUT_LATE_FROM` for every compacted physical, alive/owed/pending physicals,
+/// stage rows within `effective_deadline + DEFAULT_MAX_CLOCK_SKEW_MS`, and referenced `REGISTER_NAMES`.
+pub(crate) fn compact_register_below(
+    txn: &redb::WriteTransaction,
+    tombstone_cutoff: Hlc,
+    owed_ids: &std::collections::HashSet<CollectionId>,
+    pending_loss_ids: &std::collections::HashSet<CollectionId>,
+) -> Result<CompactOutcome> {
+    if a_pull_is_in_flight_write(txn)? {
+        return Ok(CompactOutcome::default());
+    }
+    let snap = snapshot_for_compaction_write(txn)?;
+    let plan = plan_compaction(&snap, tombstone_cutoff, owed_ids, pending_loss_ids)?;
+    if plan.is_empty() {
+        return Ok(CompactOutcome::default());
+    }
+
+    for (phys_id, superseded, db, logical) in &plan.late_from_to_ensure {
+        crate::out_loss::ensure_late_from_in(txn, *phys_id, superseded, db, logical)?;
+    }
+
+    let mut outcome = CompactOutcome::default();
+    if !plan.events_to_delete.is_empty() {
+        let mut table = txn.open_table(tables::REGISTER)?;
+        for (logical_id, stamp) in &plan.events_to_delete {
+            if table.remove(row_key(*logical_id, stamp).as_slice())?.is_some() {
+                outcome.events_removed += 1;
+            }
+        }
+    }
+    for (logical_id, stamp) in &plan.drops_to_delete {
+        if crate::ended_marks::remove_register_drop_in(txn, *logical_id, stamp)? {
+            outcome.register_drops_removed += 1;
+        }
+    }
+    if !plan.stages_to_delete.is_empty() {
+        let mut table = txn.open_table(tables::REGISTER_STAGES)?;
+        for stage_id in &plan.stages_to_delete {
+            if table.remove(stage_id.0.to_be_bytes().as_slice())?.is_some() {
+                outcome.stages_removed += 1;
+            }
+        }
+    }
+    if !plan.names_to_delete.is_empty() && names_table_exists(txn)? {
+        let mut table = txn.open_table(tables::REGISTER_NAMES)?;
+        for id in &plan.names_to_delete {
+            if table.remove(id.0.to_be_bytes().as_slice())?.is_some() {
+                outcome.names_removed += 1;
+            }
+        }
+    }
+    for (db, physical) in &plan.compacted_physicals {
+        let id = CollectionId::derive(db, physical);
+        crate::ended_marks::clear_register_mark_in(txn, id)?;
+        if !kimmy_core::vector_meta::is_shadow(physical) {
+            let shadow = CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(physical));
+            crate::ended_marks::clear_register_mark_in(txn, shadow)?;
+        }
+    }
+    for (db, logical) in &plan.affected_logicals {
+        let settled = crate::ended_marks::settle(txn, db, logical)?;
+        for (id, stamp) in settled.ids {
+            let abandoned = stage_row_named(txn, id)?.and_then(|row| row.abandoned);
+            if stamp.is_none()
+                && abandoned.is_some()
+                && crate::ended_marks::register_mark_in_write(txn, id)? == abandoned
+            {
+                continue;
+            }
+            crate::ended_marks::set_register_mark_in(txn, id, stamp)?;
+        }
+    }
+    for (db, logical) in &plan.drop_compacted_logicals {
+        forget_visible_row(txn, db, logical)?;
+    }
+
+    Ok(outcome)
 }

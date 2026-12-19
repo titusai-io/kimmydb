@@ -162,7 +162,16 @@ impl Engine {
                 + self.collect_dropped_collections(tombstone_cutoff, oplog_cutoff)?
                 + self.collect_dropped_indexes(tombstone_cutoff)?,
         };
-        // After the tombstones: an options row nothing holds any more (P12) goes with the last tombstone that covered it
+        // Swap register compaction: remove buried superseded history strictly below
+        // `tombstone_cutoff` after dropped collections are collected and before base-options GC.
+        let compacted = self.compact_register(tombstone_cutoff)?;
+        if !compacted.is_empty()
+            && let Err(error) = self.refresh_register_carry_at(now_ms)
+        {
+            warn!(%error, "could not refresh swap register size after compaction");
+        }
+        // After the tombstones and register compaction: an options row nothing holds any more goes
+        // with the last tombstone or names row that covered it.
         self.collect_options_rows()?;
         // The one place the violations table's `through` moves forward, when
         // the table is ready, in every pass: a start that found no violation
@@ -191,6 +200,55 @@ impl Engine {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "retention pass"
         );
+        Ok(outcome)
+    }
+
+    /// Compact buried, superseded swap register history strictly below `cutoff`, skipping while
+    /// any inbound snapshot pull is in flight (`pulls_in_flight` or `SNAPSHOT_PROGRESS`).
+    ///
+    /// Runs a read-only eligibility check first so an idle pass takes no write lock. When rows are
+    /// removed, raises `META_TOMBSTONE_HORIZON` in the same commit, bumps
+    /// `kimmy_register_compacted_total{table}`, and logs an `INFO` summary.
+    pub(crate) fn compact_register(&self, cutoff: Hlc) -> Result<crate::register::CompactOutcome> {
+        if !self.pulls_in_flight.lock().is_empty() {
+            return Ok(crate::register::CompactOutcome::default());
+        }
+        let has_work = {
+            let txn = self.db().begin_read()?;
+            let owed = owed_ids_in_read(&txn)?;
+            let pending_loss = crate::out_loss::pending_loss_physical_ids_read(&txn)?;
+            crate::register::has_compactable_register_rows(&txn, cutoff, &owed, &pending_loss)?
+        };
+        if !has_work {
+            return Ok(crate::register::CompactOutcome::default());
+        }
+        let txn = self.begin_write(WriterHolder::Retention)?;
+        if !self.pulls_in_flight.lock().is_empty() {
+            txn.abort()?;
+            return Ok(crate::register::CompactOutcome::default());
+        }
+        let owed = owed_ids_in_write(&txn)?;
+        let pending_loss = crate::out_loss::pending_loss_physical_ids(&txn)?;
+        let outcome = crate::register::compact_register_below(&txn, cutoff, &owed, &pending_loss)?;
+        if !outcome.is_empty() {
+            crate::tombstone_horizon::raise_tombstone_horizon_in_txn(&txn, cutoff)?;
+            txn.commit()?;
+            self.record_register_compacted(
+                outcome.events_removed,
+                outcome.stages_removed,
+                outcome.names_removed,
+            );
+            tracing::info!(
+                events = outcome.events_removed,
+                stages = outcome.stages_removed,
+                names = outcome.names_removed,
+                register_drops = outcome.register_drops_removed,
+                cutoff_ms = cutoff.wall_ms,
+                "compacted swap register history"
+            );
+        } else {
+            txn.abort()?;
+        }
         Ok(outcome)
     }
 
@@ -984,6 +1042,56 @@ fn is_a_database_drop(kind: OpKind, key: &[u8], value: &[u8]) -> bool {
 fn cutoff(now_ms: u64, retention_secs: u64) -> Hlc {
     let age_ms = retention_secs.saturating_mul(1000);
     Hlc::new(now_ms.saturating_sub(age_ms), 0)
+}
+
+/// Collection ids that still owe rows to the drop purger or late-write row scan (read transaction).
+fn owed_ids_in_read(
+    txn: &redb::ReadTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let mut owed = crate::out_loss::owed_scan_physical_ids_read(txn)?;
+    let ended = crate::ended_marks::all_ended_ids(txn)?;
+    if ended.is_empty() {
+        return Ok(owed);
+    }
+    let docs = txn.open_table(tables::DOCS)?;
+    let indexes = txn.open_table(tables::INDEX_ENTRIES)?;
+    for id in ended {
+        if docs.range(crate::engine::doc_range(id))?.next().is_some()
+            || indexes.range(crate::engine::index_range(id))?.next().is_some()
+            || crate::vector_aside::holds_rows_of(txn, id.0)?
+        {
+            owed.insert(id);
+        }
+    }
+    Ok(owed)
+}
+
+/// Collection ids that still owe rows to the drop purger or late-write row scan (write transaction).
+fn owed_ids_in_write(
+    txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<CollectionId>> {
+    let mut owed = crate::out_loss::owed_scan_physical_ids(txn)?;
+    let ended = crate::ended_marks::all_ended_ids_in_write(txn)?;
+    if ended.is_empty() {
+        return Ok(owed);
+    }
+    {
+        let docs = txn.open_table(tables::DOCS)?;
+        let indexes = txn.open_table(tables::INDEX_ENTRIES)?;
+        for id in &ended {
+            if docs.range(crate::engine::doc_range(*id))?.next().is_some()
+                || indexes.range(crate::engine::index_range(*id))?.next().is_some()
+            {
+                owed.insert(*id);
+            }
+        }
+    }
+    for id in ended {
+        if !owed.contains(&id) && crate::vector_aside::holds_rows_of_in_write(txn, id.0)? {
+            owed.insert(id);
+        }
+    }
+    Ok(owed)
 }
 
 #[cfg(test)]

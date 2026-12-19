@@ -428,26 +428,29 @@ fn d24b_per_peer_turn_cursor_whole_records_shared_facts_and_independent_peers() 
     );
 }
 
-/// D36 + D21:
-/// - When the responder's tombstone horizon is strictly above the asker's `drop_bound`, the drop
-///   part answers `NotCompared { peer_horizon }` (`not_compared == 1`, raising `known_peer_horizon`),
-///   while the uncollected part STILL compares, confirms, and heals a lost binding!
+/// D36 + D21 (R1 contract):
+/// - When the responder's tombstone horizon is strictly above the asker's `drop_bound`, Contact 1
+///   answers `NotCompared { peer_horizon }` (`not_compared == 1`, raising `known_peer_horizon`),
+///   and skips fact comparison (zero false diffs across mismatched bounds); subsequent contacts
+///   with the raised `drop_bound` compare, confirm, and heal a lost binding stamped above it!
 /// - When the asker holds a fact the responder lacks, `peer_lacks` increments with zero findings.
 #[tokio::test]
 async fn d36_and_d21_horizon_not_compared_still_heals_uncollected_and_counts_peer_lacks() {
     let sender = start_node().await;
     let member = start_node().await;
-    let (_bind_fact, _) = setup_lost_binding(&sender.engine, &member.engine, "d36");
 
-    // Advance sender's tombstone horizon by creating + dropping a dummy collection and collecting
-    // tombstones ONLY (`oplog_retention_secs = u64::MAX, tombstone_retention_secs = 0`) so
-    // sender's oplog still serves windows normally (no ordinary `BeyondHorizon` snapshot!).
+    // Advance sender's tombstone horizon BEFORE the lost binding is stamped (creating + dropping a
+    // dummy collection and collecting tombstones ONLY with `oplog_retention_secs = u64::MAX`,
+    // `tombstone_retention_secs = 0`), so `member.horizon < sender.horizon < bind_stamp`.
     sender.engine.create_collection(DB, "ephemeral_drop").unwrap();
     sender.engine.drop_collection(DB, "ephemeral_drop").unwrap();
     let c_ephem = creation_entry(&sender.engine, DB, "ephemeral_drop");
     let d_ephem = drop_entry(&sender.engine, CollectionId::derive(DB, "ephemeral_drop"));
     member.engine.apply_batch(&[c_ephem, d_ephem]).unwrap();
-    sender.engine.collect_garbage_at(now_ms() + 60_000, RetentionPolicy::new(u64::MAX, 0)).unwrap();
+    let horizon_now = now_ms() + 10;
+    sender.engine.collect_garbage_at(horizon_now, RetentionPolicy::new(u64::MAX, 0)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (_bind_fact, _) = setup_lost_binding(&sender.engine, &member.engine, "d36");
     assert!(
         sender.engine.tombstone_horizon().unwrap() > member.engine.tombstone_horizon().unwrap(),
         "premise: sender's tombstone horizon is strictly above member's horizon"
@@ -456,7 +459,7 @@ async fn d36_and_d21_horizon_not_compared_still_heals_uncollected_and_counts_pee
     let mut stalls = PeerStalls::new();
     let sender_id = sender.engine.node_id();
 
-    // Contact 1: drops NotCompared (not_compared == 1), known_peer_horizon raised, uncollected seen.
+    // Contact 1: drops NotCompared (not_compared == 1), known_peer_horizon raised, uncollected skipped.
     let o1 = sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
     assert!(o1.exhausted && o1.applied == 0, "premise: contact 1 settled without snapshot heal");
     assert_eq!(stalls.register_detector_counts().not_compared, 1, "D36: drop part NotCompared");
@@ -464,9 +467,13 @@ async fn d36_and_d21_horizon_not_compared_still_heals_uncollected_and_counts_pee
         stalls.known_peer_horizon_for_test(sender_id).is_some(),
         "D36: known_peer_horizon updated from NotCompared"
     );
+    assert_eq!(stalls.register_detector_counts().findings, 0, "no finding on NotCompared contact");
+
+    // Contact 2: drops and uncollected both compared at raised bound -> 1st sighting.
+    sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
     assert_eq!(stalls.register_detector_counts().findings, 0, "1st sighting only");
 
-    // Contact 2: drops now compared (bound >= peer_horizon), uncollected binding confirmed!
+    // Contact 3: 2nd sighting confirms and plans Register repair!
     sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
     assert_eq!(stalls.register_detector_counts().findings, 1, "D36: uncollected confirmed");
     assert_eq!(
@@ -475,7 +482,7 @@ async fn d36_and_d21_horizon_not_compared_still_heals_uncollected_and_counts_pee
         "D36: Register repair planned"
     );
 
-    // Contact 3: heals!
+    // Contact 4: heals!
     sync_once_with(&member.engine, sender.addr, SECRET, None, &mut stalls).await.unwrap();
     assert!(member.engine.pending_register_repair_records().unwrap().is_empty());
 

@@ -342,6 +342,7 @@ impl AppState {
             // Swaps, and the burials and loss records of swaps, this member's own commits made (ADR-272)
             out_swaps: self.engine.out_swaps(),
             out_buried: self.engine.out_buried(),
+            register_compacted: self.engine.register_compacted(),
             out_loss_records: self.engine.out_loss_records(),
             out_loss_dropped: self.engine.out_loss_dropped(),
             out_vector_config_discarded: self.engine.out_vector_config_discarded(),

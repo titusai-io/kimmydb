@@ -302,8 +302,13 @@ mod tests {
         assert!(!finding_after.peer_lacks_uncollected);
 
         // Reverse direction (D21): healthy holder asks poisoned -> peer_lacks_uncollected, asker lacks nothing.
-        let (_ask_rev, reply_rev, finding_rev) =
-            exchange(&holder, &poisoned, None, &[bind_fact], &PassedMarks::default());
+        let (_ask_rev, reply_rev, finding_rev) = exchange(
+            &holder,
+            &poisoned,
+            poisoned.tombstone_horizon().unwrap(),
+            &[bind_fact],
+            &PassedMarks::default(),
+        );
         assert!(!reply_rev.uncollected_differing.is_empty(), "hashes differ in reverse too");
         assert_eq!(reply_rev.fact_answers, vec![RegisterFactAnswer::NotRecorded]);
         assert!(finding_rev.asker_lacks.is_empty(), "holder lacks nothing");
@@ -958,9 +963,11 @@ mod tests {
         );
     }
 
-    /// D33, D34, D35: A lost binding older than every member's horizon (D33), after a reopen on a
-    /// new build that raises the horizon above the binding (D34), and after adopting a higher
-    /// horizon from a newer member's whole pull (D35) is STILL found in every case.
+    /// D33, D34, D35 (post-compaction R1 contract): compactable register facts at or below
+    /// `drop_bound` — after GC raises horizons above the binding (D33), after a reopen on a new
+    /// build resets horizon above the binding (D34), or after adopting a higher horizon from a
+    /// whole pull (D35) — are gated out of `uncollected` (`finding.asker_lacks` empty) while
+    /// `RegisterStateDbHash` at equal cut still detects the visible-head divergence at any age.
     #[test]
     fn d33_d34_d35_old_binding_above_or_below_horizon_is_always_found() {
         let (author, _da) = open_engine();
@@ -988,19 +995,27 @@ mod tests {
             kind: RegisterFactKind::Binding,
         };
 
-        // D33: Both members' horizons raised far above bind_stamp.
+        // D33: Both members' horizons raised far above bind_stamp -> fact detector gates
+        // `bind_stamp <= drop_bound`, while equal-cut applied state hash still catches it.
         let high_horizon = Hlc::new(bind_stamp.hlc.wall_ms + 100_000, 0);
+        author.test_set_tombstone_horizon(high_horizon).unwrap();
         holder.test_set_tombstone_horizon(high_horizon).unwrap();
         poisoned.test_set_tombstone_horizon(high_horizon).unwrap();
-        let (ask33, _reply33, finding33) =
-            exchange(&poisoned, &holder, None, &[bind_fact], &PassedMarks::default());
+        let (ask33, reply33, finding33) =
+            exchange(&poisoned, &holder, Some(high_horizon), &[bind_fact], &PassedMarks::default());
         assert!(
             ask33.drop_bound.is_some_and(|b| b > bind_stamp.hlc),
             "D33 premise: drop_bound is above bind_stamp"
         );
         assert!(
-            finding33.asker_lacks.iter().any(|m| m.fact == bind_fact),
-            "D33: old binding below horizon is still found"
+            finding33.asker_lacks.is_empty() && reply33.uncollected_differing.is_empty(),
+            "D33 (R1): binding at/below drop_bound is gated out of uncollected"
+        );
+        let (_ask_s33, rep_s33) = exchange_with_state(&poisoned, &author);
+        assert!(
+            matches!(&rep_s33.state, RegisterStateReply::Compared(cmp) if cmp.differs == vec![DB.to_string()]),
+            "D33 (R1): RegisterStateDbHash still detects missing visible head below horizon: {:?}",
+            rep_s33.state
         );
 
         // D34: Reopen poisoned on a different build so open resets horizon to start time (> bind_stamp).
@@ -1013,39 +1028,61 @@ mod tests {
             reopened.tombstone_horizon().unwrap().is_some_and(|h| h > bind_stamp.hlc),
             "D34 premise: reopen reset horizon above bind_stamp"
         );
-        let (_ask34, _reply34, finding34) =
-            exchange(&reopened, &holder, None, &[bind_fact], &PassedMarks::default());
+        let (_ask34, _reply34, finding34) = exchange(
+            &reopened,
+            &holder,
+            holder.tombstone_horizon().unwrap(),
+            &[bind_fact],
+            &PassedMarks::default(),
+        );
         assert!(
-            finding34.asker_lacks.iter().any(|m| m.fact == bind_fact),
-            "D34: binding below post-reopen horizon is still found"
+            finding34.asker_lacks.is_empty(),
+            "D34 (R1): binding below post-reopen horizon is gated out of uncollected"
+        );
+        let (_ask_s34, rep_s34) = exchange_with_state(&reopened, &author);
+        assert!(
+            matches!(&rep_s34.state, RegisterStateReply::Compared(cmp) if cmp.differs == vec![DB.to_string()]),
+            "D34 (R1): RegisterStateDbHash still detects missing visible head after reopen: {:?}",
+            rep_s34.state
         );
 
         // D35: Fresh member with a higher (non-future) horizon; poisoned2 adopts that horizon via
-        // whole pull, then still finds bind_stamp against holder.
+        // whole pull, gating `bind_stamp <= adopted_horizon` while RegisterStateDbHash still detects it.
         std::thread::sleep(std::time::Duration::from_millis(10));
         let (newer, _dn) = open_engine();
         let adopted_horizon = Hlc::new(bind_stamp.hlc.wall_ms + 5, 0);
         newer.test_set_tombstone_horizon(adopted_horizon).unwrap();
         let (poisoned2, _dp2) = open_engine();
         apply_in_window(&poisoned2, &without_bind, &author_vv);
-        // Set poisoned2 horizon lower first, then adopt newer's horizon via whole pull.
         poisoned2.test_set_tombstone_horizon(Hlc::new(1, 0)).unwrap();
         pull_whole(&poisoned2, &newer);
         assert!(
             poisoned2.tombstone_horizon().unwrap().is_some_and(|h| h >= adopted_horizon),
             "D35 premise: poisoned2 adopted higher horizon from whole pull"
         );
-        let (_ask35, _reply35, finding35) =
-            exchange(&poisoned2, &holder, None, &[bind_fact], &PassedMarks::default());
+        let (_ask35, _reply35, finding35) = exchange(
+            &poisoned2,
+            &holder,
+            holder.tombstone_horizon().unwrap(),
+            &[bind_fact],
+            &PassedMarks::default(),
+        );
         assert!(
-            finding35.asker_lacks.iter().any(|m| m.fact == bind_fact),
-            "D35: binding below adopted horizon is still found"
+            finding35.asker_lacks.is_empty(),
+            "D35 (R1): binding below adopted horizon is gated out of uncollected"
+        );
+        let (_ask_s35, rep_s35) = exchange_with_state(&poisoned2, &author);
+        assert!(
+            matches!(&rep_s35.state, RegisterStateReply::Compared(cmp) if cmp.differs == vec![DB.to_string()]),
+            "D35 (R1): RegisterStateDbHash still detects missing visible head after horizon adoption: {:?}",
+            rep_s35.state
         );
     }
 
-    /// D36 (storage half): When the peer's horizon has moved above the ask's drop bound, the
-    /// drop part answers `NotCompared { peer_horizon }` while a lost binding is STILL found in
-    /// the exact same contact; the next contact with the updated peer horizon compares drops.
+    /// D36 (storage half, R1 contract): When the peer's horizon has moved above the ask's drop
+    /// bound, Contact 1 returns `DropCompareReply::NotCompared { peer_horizon }` and skips
+    /// `uncollected` comparison (zero false diffs across mismatched bounds); Contact 2 with the
+    /// updated peer horizon compares both parts and finds a lost binding strictly above that bound.
     #[test]
     fn d36_moved_peer_horizon_leaves_drops_not_compared_while_uncollected_still_finds_binding() {
         let (author, _da) = open_engine();
@@ -1065,11 +1102,12 @@ mod tests {
             entries.iter().filter(|e| e.stamp != bind_stamp).cloned().collect();
         apply_in_window(&poisoned, &without_bind, &author_vv);
 
-        // Holder's horizon is strictly above poisoned's horizon.
+        // Holder's horizon is strictly above poisoned's horizon, and strictly below `bind_stamp`.
         let low = Hlc::new(1_000, 0);
-        let high = Hlc::new(bind_stamp.hlc.wall_ms + 50_000, 0);
+        let mid = Hlc::new(bind_stamp.hlc.wall_ms.saturating_sub(1), 0);
+        assert!(low < mid && mid < bind_stamp.hlc);
         poisoned.test_set_tombstone_horizon(low).unwrap();
-        holder.test_set_tombstone_horizon(high).unwrap();
+        holder.test_set_tombstone_horizon(mid).unwrap();
 
         let bind_fact = RegisterFact {
             name_id: CollectionId::derive(DB, ORDERS),
@@ -1077,35 +1115,40 @@ mod tests {
             kind: RegisterFactKind::Binding,
         };
 
-        // Contact 1: known_peer_horizon = None -> drop_bound = low < high.
+        // Contact 1: known_peer_horizon = None -> drop_bound = low < mid -> NotCompared, 0 false diffs.
         let (_ask1, reply1, finding1) =
             exchange(&poisoned, &holder, None, &[bind_fact], &PassedMarks::default());
         assert_eq!(
             reply1.drops,
-            DropCompareReply::NotCompared { peer_horizon: high },
+            DropCompareReply::NotCompared { peer_horizon: mid },
             "D36: drop part answers NotCompared with peer's horizon"
         );
-        assert_eq!(finding1.peer_horizon_not_compared, Some(high));
+        assert_eq!(finding1.peer_horizon_not_compared, Some(mid));
         assert!(
-            finding1.asker_lacks.iter().any(|m| m.fact == bind_fact),
-            "D36: lost binding is STILL found in the same contact"
+            reply1.uncollected_differing.is_empty(),
+            "D36 (R1): uncollected comparison skipped on Contact 1 while peer horizon > drop_bound"
         );
         assert!(!finding1.peer_lacks_drops);
 
-        // Contact 2: asker passes known_peer_horizon = Some(high) -> drops ARE compared now.
+        // Contact 2: asker passes known_peer_horizon = Some(mid) -> both parts compare and find bind_fact (> mid).
         let (_ask2, reply2, finding2) =
-            exchange(&poisoned, &holder, Some(high), &[bind_fact], &PassedMarks::default());
+            exchange(&poisoned, &holder, Some(mid), &[bind_fact], &PassedMarks::default());
         assert_eq!(
             reply2.drops,
             DropCompareReply::Compared { differing: Default::default() },
             "D36: second contact with updated peer horizon compares drops"
         );
         assert_eq!(finding2.peer_horizon_not_compared, None);
-        assert!(finding2.asker_lacks.iter().any(|m| m.fact == bind_fact));
+        assert!(
+            finding2.asker_lacks.iter().any(|m| m.fact == bind_fact),
+            "D36 (R1): lost binding strictly above raised drop_bound is found on Contact 2"
+        );
     }
 
-    /// D42 (storage half): A member lacking a `REGISTER_DROPS` row whose plain drop fact every
-    /// member has collected (and whose horizon is above the drop) is found at any age.
+    /// D42 (storage half, R1 contract): A member lacking a `REGISTER_DROPS` row whose plain drop
+    /// fact was collected is found by `uncollected` when strictly above `drop_bound`; once
+    /// `drop_bound` passes the drop stamp, `uncollected` gates it cleanly while
+    /// `RegisterStateDbHash` at equal cut still flags the applied-state difference.
     #[test]
     fn d42_missing_register_drop_row_found_at_any_age_after_plain_fact_collected() {
         let (author, _da) = open_engine();
@@ -1126,7 +1169,7 @@ mod tests {
         apply_in_window(&holder, &entries, &author_vv);
         apply_in_window(&poisoned, &entries, &author_vv);
 
-        // Collect DROP_FACTS below cutoff and raise tombstone_horizon above drop_stamp on both.
+        // Remove DROP_FACTS on both while keeping horizons strictly below drop_stamp first.
         let cutoff = Hlc::new(drop_stamp.hlc.wall_ms + 50_000, 0);
         collect_drops_below(&holder, logical_id, cutoff);
         collect_drops_below(&poisoned, logical_id, cutoff);
@@ -1155,16 +1198,44 @@ mod tests {
             stamp: drop_stamp,
             kind: RegisterFactKind::RegisterDrop(RegisterDropKind::Drop),
         };
+        // Leg 1: With horizon > drop_stamp (R1 drop_bound), fact comparison gates the old
+        // RegisterDrop (no false diff against compacted peers), while per-fact query still
+        // answers RecordedUnparked.
         let (_ask, reply, finding) =
-            exchange(&poisoned, &holder, None, &[reg_drop_fact], &PassedMarks::default());
+            exchange(&poisoned, &holder, Some(cutoff), &[reg_drop_fact], &PassedMarks::default());
         assert_eq!(
             reply.drops,
             DropCompareReply::Compared { differing: Default::default() },
             "D42: drop part is equal because drop is below horizon"
         );
         assert_eq!(reply.fact_answers, vec![RegisterFactAnswer::RecordedUnparked]);
-        assert_eq!(finding.asker_lacks.len(), 1);
-        assert_eq!(finding.asker_lacks[0].fact, reg_drop_fact);
+        assert!(
+            finding.asker_lacks.is_empty(),
+            "D42 (R1): RegisterDrop at/below drop_bound is gated out of uncollected"
+        );
+
+        // Leg 2: With drop_bound strictly below drop_stamp (plain DROP_FACTS absent), the missing
+        // REGISTER_DROPS row IS found in uncollected (and also as CollectionDrop since drop_bound
+        // is below drop_stamp).
+        let low = Hlc::new(drop_stamp.hlc.wall_ms.saturating_sub(1), 0);
+        holder.test_set_tombstone_horizon(low).unwrap();
+        poisoned.test_set_tombstone_horizon(low).unwrap();
+        let (_ask_low, reply_low, finding_low) =
+            exchange(&poisoned, &holder, Some(low), &[reg_drop_fact], &PassedMarks::default());
+        assert_eq!(reply_low.fact_answers, vec![RegisterFactAnswer::RecordedUnparked]);
+        assert!(
+            finding_low.asker_lacks.iter().any(|m| m.fact == reg_drop_fact),
+            "D42 (R1): missing REGISTER_DROPS row above drop_bound must be found: {:?}",
+            finding_low.asker_lacks
+        );
+        assert!(
+            finding_low
+                .asker_lacks
+                .iter()
+                .all(|m| m.fact.name_id == logical_id && m.fact.stamp == drop_stamp),
+            "D42 (R1): only the missing drop stamp is reported: {:?}",
+            finding_low.asker_lacks
+        );
     }
 
     /// D42b: A healthy peer whose vector covers a drop and NOT yet the stage that makes it a
@@ -1268,10 +1339,11 @@ mod tests {
         apply_in_window(&behind_stage, &[e_db, e_col], &no_stage_vv);
 
         let logical_id = CollectionId::derive(DB, ORDERS);
-        let cutoff = Hlc::new(t.wall_ms + 50_000, 0);
+        let low = Hlc::new(t.wall_ms.saturating_sub(1), 0);
         for eng in [&h1, &h2, &poisoned, &behind_stage] {
-            collect_drops_below(eng, logical_id, cutoff);
-            collect_drops_below(eng, database_drop_id(DB), cutoff);
+            // Keep drop_bound strictly below `t` so the tie RegisterDrop is in the active
+            // comparison window above `drop_bound`.
+            eng.test_set_tombstone_horizon(low).unwrap();
         }
 
         // Premises on H1 and H2: both hold DatabaseDrop@db_drop_stamp AND Drop@col_drop_stamp in
