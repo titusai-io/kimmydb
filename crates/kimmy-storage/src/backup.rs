@@ -1089,8 +1089,8 @@ mod tests {
             );
         }
         let late_from_start = losses.find("pub(crate) fn backup_late_from_rows(").unwrap();
-        let late_from_reads = &losses
-            [late_from_start..late_from_start + losses[late_from_start..].find("\n}\n").unwrap()];
+        let late_from_reads = &losses[late_from_start
+            ..late_from_start + losses[late_from_start..].find("fn judge_late_from_row(").unwrap()];
         assert!(
             write_side.contains("out_loss::backup_late_from_rows("),
             "backup_to does not write OUT_LATE_FROM"
