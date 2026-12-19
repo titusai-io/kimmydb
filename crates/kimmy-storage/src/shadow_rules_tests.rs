@@ -1489,7 +1489,7 @@ fn shadow_kept_by_the_page_does_not_spare_empty_redated_parent() {
             t1,
             &|| Ok(()),
             crate::database_tombstone::Notify::Each,
-            true,
+            crate::late_drop::PageHold::self_only(true),
             crate::ended_marks::Cause::Drop,
         )
         .unwrap();
@@ -2493,7 +2493,7 @@ fn multichunk_source_walk_detects_concurrent_snapshot_bare_tombstone_and_ignores
         }
         Ok(())
     };
-    m.walk_the_shadows_sources(DB, &shadow_name(), p_stamp, &stop).unwrap();
+    m.walk_the_shadows_sources(DB, &shadow_name(), p_stamp, &stop, false).unwrap();
     assert!(calls.get() > 2, "premise: walk restarted after detecting concurrent bare tombstone");
     assert!(
         holds_shadow(&m),
@@ -2549,7 +2549,7 @@ fn multichunk_source_walk_detects_concurrent_snapshot_bare_tombstone_and_ignores
         m2.insert(&other, doc! { "_id": n as i64, "v": "noise" }).unwrap();
         Ok(())
     };
-    m2.walk_the_shadows_sources(DB, &shadow_name(), p2, &stop2).unwrap();
+    m2.walk_the_shadows_sources(DB, &shadow_name(), p2, &stop2, false).unwrap();
     assert_eq!(calls2.get(), 2, "unrelated writes must not trigger shadow walk restarts");
     assert!(!holds_shadow(&m2), "empty shadow must be buried despite unrelated collection writes");
 }

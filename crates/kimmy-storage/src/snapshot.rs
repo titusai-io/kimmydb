@@ -3044,28 +3044,40 @@ impl Engine {
                     page.dropped_collections.iter().find(|(c, _)| *c == id).map(|(_, s)| *s)
                 }
             };
+            let shadow_on_page = (!kimmy_core::vector_meta::is_shadow(&state.name))
+                .then(|| {
+                    let shadow_name = kimmy_core::vector_meta::shadow_name(&state.name);
+                    page.collections.iter().find(|s| s.db == state.db && s.name == shadow_name)
+                })
+                .flatten();
             // When a whole-database snapshot disables a parent's vectors AND carries the shadow
             // dated strictly above that disable stamp, the sender genuinely holds post-floor
             // shadow facts (a remade/kept shadow above the disable). Pass that stamp so the
             // receiver defers retirement only if it is also above the receiver's own drop floor.
-            let shadow_page_created = if !kimmy_core::vector_meta::is_shadow(&state.name)
-                && state.vector.is_none()
+            let shadow_page_created = if state.vector.is_none()
                 && let Some(changed) = state.vector_changed
+                && let Some(shadow_state) = shadow_on_page
+                && shadow_state.created > changed.hlc
             {
-                let shadow_name = kimmy_core::vector_meta::shadow_name(&state.name);
-                page.collections
-                    .iter()
-                    .find(|s| s.db == state.db && s.name == shadow_name && s.created > changed.hlc)
-                    .map(|s| s.created)
+                Some(shadow_state.created)
             } else {
                 None
             };
+            let shadow_kept_above_floor = state.incarnation_floor.is_some_and(|floor| {
+                shadow_on_page.is_some_and(|s| {
+                    s.stage.is_none()
+                        && s.created > floor
+                        && (state.vector.is_some()
+                            || state.vector_changed.is_none_or(|changed| s.created > changed.hlc))
+                })
+            });
             let restored = self.restore_collection(
                 state,
                 &page.versions,
                 carried,
                 seed_grant.as_ref(),
                 shadow_page_created,
+                shadow_kept_above_floor,
             );
             // A vector shadow the page named and this member did not make, for being history by its parent, leaves a
             // record under its id (ADR-231).
@@ -4709,10 +4721,25 @@ impl Engine {
                         self.note_creation_seen(&creation_seen)?;
                     }
                 }
+                let shadow_kept = page_state.is_some_and(|parent_state| {
+                    !kimmy_core::vector_meta::is_shadow(&parent_state.name) && {
+                        let shadow_name = kimmy_core::vector_meta::shadow_name(&parent_state.name);
+                        page.collections.iter().any(|s| {
+                            s.stage.is_none()
+                                && s.db == parent_state.db
+                                && s.name == shadow_name
+                                && s.created > dropped.hlc
+                                && (parent_state.vector.is_some()
+                                    || parent_state
+                                        .vector_changed
+                                        .is_none_or(|changed| s.created > changed.hlc))
+                        })
+                    }
+                });
                 self.restore_collection_drop_with(
                     *id,
                     *dropped,
-                    page_state.is_some(),
+                    crate::late_drop::PageHold { self_kept: page_state.is_some(), shadow_kept },
                     crate::ended_marks::Cause::Drop,
                 )?;
             } else {
@@ -4860,7 +4887,12 @@ impl Engine {
     /// node serves carries on, so a member that took the drop this way and one
     /// that took it as an entry end with the same table.
     fn restore_collection_drop(&self, id: CollectionId, dropped: Stamp) -> Result<()> {
-        self.restore_collection_drop_with(id, dropped, false, crate::ended_marks::Cause::Drop)
+        self.restore_collection_drop_with(
+            id,
+            dropped,
+            crate::late_drop::PageHold::none(),
+            crate::ended_marks::Cause::Drop,
+        )
     }
 
     /// [`Self::restore_collection_drop`] with the page's decision (P10b): see [`Engine::drop_keeping_later_writes_with`].
@@ -4868,7 +4900,7 @@ impl Engine {
         &self,
         id: CollectionId,
         dropped: Stamp,
-        kept_by_the_page: bool,
+        hold: crate::late_drop::PageHold,
         cause: crate::ended_marks::Cause,
     ) -> Result<()> {
         // What the drop is recorded under (ADR-231): the shadow's id too, where this member can say the name.
@@ -4925,7 +4957,7 @@ impl Engine {
                 dropped,
                 &|| self.check_walk(crate::WalkScope::Background),
                 crate::database_tombstone::Notify::Each,
-                kept_by_the_page,
+                hold,
                 cause,
             )? {
                 crate::late_drop::Dropped::Kept => {
@@ -5434,6 +5466,16 @@ impl Engine {
         versions: &VersionVector,
         carried: Option<Stamp>,
     ) -> Result<()> {
+        self.bury_the_life_this_one_followed_with(state, versions, carried, false)
+    }
+
+    fn bury_the_life_this_one_followed_with(
+        &self,
+        state: &CollectionState,
+        versions: &VersionVector,
+        carried: Option<Stamp>,
+        shadow_kept_above_floor: bool,
+    ) -> Result<()> {
         let Some(floor) = state.incarnation_floor.filter(|floor| hlc_is_named(*floor, versions))
         else {
             return Ok(());
@@ -5492,7 +5534,10 @@ impl Engine {
         self.restore_collection_drop_with(
             CollectionId::derive(&state.db, &state.name),
             stamp,
-            state.created > floor,
+            crate::late_drop::PageHold {
+                self_kept: state.created > floor,
+                shadow_kept: shadow_kept_above_floor,
+            },
             crate::ended_marks::Cause::Floor,
         )
     }
@@ -5518,6 +5563,7 @@ impl Engine {
         carried: Option<Stamp>,
         _granted: Option<&VersionVector>,
         shadow_page_created: Option<Hlc>,
+        shadow_kept_above_floor: bool,
     ) -> Result<Restored> {
         // A definition under a name the swap reserves with nothing to make it the swap's is not made (ADR-272): the page is its sender's
         // current state, and a stage carries its information and a recreation its stamp, so this is a member whose own check was bypassed.
@@ -5558,7 +5604,12 @@ impl Engine {
         // The creation, before it is stored: the clock must be past the incarnation this
         // node is about to serve, or its next local write is stamped below it.
         self.witness_covered_hlc(state.created, versions);
-        self.bury_the_life_this_one_followed(state, versions, carried)?;
+        self.bury_the_life_this_one_followed_with(
+            state,
+            versions,
+            carried,
+            shadow_kept_above_floor,
+        )?;
         // A name this member swapped, whose identity is buried (the register answers from a stage or a recreation, or the name is absent under
         // a drop in effect): the identity is not made again beside it, and what the page offers is judged and applied through the register as
         // the replicated arms do (ADR-272, decision 6; Q6.5-4).
@@ -11994,7 +12045,8 @@ mod tests {
 
                 let definitions = |b: &Engine| {
                     for state in &page.collections {
-                        b.restore_collection(state, &page.versions, None, None, None).unwrap();
+                        b.restore_collection(state, &page.versions, None, None, None, false)
+                            .unwrap();
                     }
                 };
                 if drops_first {
