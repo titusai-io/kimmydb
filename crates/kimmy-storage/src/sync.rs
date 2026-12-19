@@ -3427,6 +3427,33 @@ impl Engine {
                     Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
                         ..
                     })) => {
+                        // A vector shadow creation whose parent is already disabled at or above
+                        // this stamp under a finite drop floor is superseded under Rule 2: if a
+                        // later configuration wins LWW, `configure_vectors_inner` creates the
+                        // shadow; if a post-floor chunk/delete/index arrives, `remake_shadow`
+                        // remakes it.
+                        if kimmy_core::vector_meta::is_shadow(&target.name)
+                            && self.shadow_superseded_by_disable(
+                                &target.db,
+                                &target.name,
+                                entry.stamp.hlc,
+                                &target.indexes,
+                                None,
+                            )?
+                        {
+                            debug!(
+                                db = %target.db,
+                                collection = %target.name,
+                                "ignored a vector shadow creation superseded by a newer disable under a drop floor"
+                            );
+                            return self.append_replicated_ddl_recording(
+                                entry,
+                                &[],
+                                position,
+                                None,
+                                None,
+                            );
+                        }
                         #[cfg(test)]
                         race_hooks::reach(race_hooks::Race::ReplicatedCreate);
                         // The tombstone rule above, judged again under the
