@@ -1510,6 +1510,10 @@ fn the_floor_is_read_directly_only_where_the_list_says() {
             "snapshot.rs",
             "state.incarnation_floor.filter(|floor| hlc_is_named(*floor, &page.versions))",
         ),
+        (
+            "snapshot.rs",
+            "let shadow_kept_above_floor = state.incarnation_floor.is_some_and(|floor| {",
+        ),
         // A stream's own field of that name.
         ("watch.rs", "if let Some((collection, floor)) = self.incarnation_floor"),
     ];
