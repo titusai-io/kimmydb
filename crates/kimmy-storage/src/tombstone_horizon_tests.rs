@@ -173,7 +173,8 @@ fn every_tombstone_collector_raises_the_horizon_in_its_removing_transaction() {
         let removes = function.contains("begin_write(WriterHolder::Retention)")
             && (function.contains("tables::DOCS")
                 || function.contains("collect_expired_id")
-                || function.contains("INDEXES_DROPPED"));
+                || function.contains("INDEXES_DROPPED")
+                || function.contains("compact_register_below"));
         if !removes {
             continue;
         }
@@ -196,7 +197,10 @@ fn every_tombstone_collector_raises_the_horizon_in_its_removing_transaction() {
             "{name}: the horizon is not raised inside the removing transaction"
         );
     }
-    assert_eq!(checked, 3, "the three collectors: documents, collections and databases, indexes");
+    assert_eq!(
+        checked, 4,
+        "the four collectors: documents, collections and databases, indexes, swap register"
+    );
 }
 
 #[test]

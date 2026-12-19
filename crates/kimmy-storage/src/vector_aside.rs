@@ -998,6 +998,18 @@ pub(crate) fn holds_rows_of(txn: &redb::ReadTransaction, id: u64) -> Result<bool
     Ok(first.is_some_and(|(key, _)| key.value().0 == id))
 }
 
+/// Whether either side table holds a row under the collection `id` (write transaction).
+pub(crate) fn holds_rows_of_in_write(txn: &redb::WriteTransaction, id: u64) -> Result<bool> {
+    let side = txn.open_table(tables::VECTOR_ASIDE)?;
+    let first = side.range((id, [].as_slice())..)?.next().transpose()?;
+    if first.is_some_and(|(key, _)| key.value().0 == id) {
+        return Ok(true);
+    }
+    let documents_aside = txn.open_table(tables::VECTOR_ASIDE_DOCS)?;
+    let first = documents_aside.range((id, [].as_slice())..)?.next().transpose()?;
+    Ok(first.is_some_and(|(key, _)| key.value().0 == id))
+}
+
 /// How many records `VECTOR_ASIDE` and `VECTOR_ASIDE_DOCS` hold, read at open.
 pub(crate) fn rows_at_open(db: &redb::Database) -> Result<(u64, u64)> {
     let txn = db.begin_read()?;

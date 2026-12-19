@@ -218,6 +218,8 @@ pub struct StorageReadings {
     pub out_swaps: u64,
     /// Burials of a swap's physicals since start, by cause (`Engine::out_buried`): the series `kimmy_out_buried_total{cause}`.
     pub out_buried: Vec<(&'static str, u64)>,
+    /// Swap register rows compacted since start, by table (`Engine::register_compacted`): the series `kimmy_register_compacted_total{table}`.
+    pub register_compacted: Vec<(&'static str, u64)>,
     /// Loss records of a swap minted on this member since start, by kind (`Engine::out_loss_records`): the series
     /// `kimmy_out_loss_records_total{kind}`.
     pub out_loss_records: Vec<(&'static str, u64)>,
@@ -484,6 +486,8 @@ pub struct MetricsSnapshot {
     pub out_swaps: u64,
     /// Burials of a swap's physicals, in the order of `kimmy_storage::OUT_BURIAL_CAUSES`: the series `kimmy_out_buried_total{cause}`.
     pub out_buried: [u64; kimmy_storage::OUT_BURIAL_CAUSES.len()],
+    /// Swap register rows compacted, in the order of `kimmy_storage::REGISTER_COMPACTED_TABLES`: the series `kimmy_register_compacted_total{table}`.
+    pub register_compacted: [u64; kimmy_storage::REGISTER_COMPACTED_TABLES.len()],
     /// Loss records of a swap, in the order of `kimmy_storage::OUT_LOSS_KINDS`: the series `kimmy_out_loss_records_total{kind}`.
     pub out_loss_records: [u64; kimmy_storage::OUT_LOSS_KINDS.len()],
     /// Loss records not kept, in the order of `kimmy_storage::OUT_LOSS_DROP_REASONS`: the series
@@ -1719,6 +1723,10 @@ impl Metrics {
             },
             out_swaps: readings.out_swaps,
             out_buried: labelled(&kimmy_storage::OUT_BURIAL_CAUSES, &readings.out_buried),
+            register_compacted: labelled(
+                &kimmy_storage::REGISTER_COMPACTED_TABLES,
+                &readings.register_compacted,
+            ),
             out_loss_records: labelled(&kimmy_storage::OUT_LOSS_KINDS, &readings.out_loss_records),
             out_loss_dropped: labelled(
                 &kimmy_storage::OUT_LOSS_DROP_REASONS,
@@ -2138,6 +2146,9 @@ impl Metrics {
              # HELP kimmy_out_buried_total Physicals of a replacing `$out` that this member buried, by cause: `bound_out` (a later event of the name became visible and the loser rule buried it), `doomed` (a stage no event can make visible, buried with the event that proves it), `orphan` (a stage its creator abandoned before binding it, buried at the abandon) and `drop` (a drop of the name or of its database). Counted by the commit that finished the burial, once per physical this member held; a physical it never held counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_buried_total counter\n\
              {out_buried_lines}\
+             # HELP kimmy_register_compacted_total Swap register rows removed by retention compaction, by table: `events` (`REGISTER`), `stages` (`REGISTER_STAGES`), and `names` (`REGISTER_NAMES`). Only buried, superseded history strictly below `tombstone_retention_secs` is compacted; the visible head, its floor event, parked events, and live stages are always kept. This member's own count. Not part of any state, and not replicated.\n\
+             # TYPE kimmy_register_compacted_total counter\n\
+             {register_compacted_lines}\
              # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_vector_config_discarded_total counter\n\
              kimmy_out_vector_config_discarded_total {out_vector_config_discarded}\n\
@@ -2831,6 +2842,17 @@ impl Metrics {
                         .find(|(label, _)| label == cause)
                         .map_or(0, |(_, n)| *n);
                     format!("kimmy_out_buried_total{{cause=\"{cause}\"}} {n}\n")
+                })
+                .collect::<String>(),
+            register_compacted_lines = kimmy_storage::REGISTER_COMPACTED_TABLES
+                .iter()
+                .map(|table| {
+                    let n = readings
+                        .register_compacted
+                        .iter()
+                        .find(|(label, _)| label == table)
+                        .map_or(0, |(_, n)| *n);
+                    format!("kimmy_register_compacted_total{{table=\"{table}\"}} {n}\n")
                 })
                 .collect::<String>(),
             out_target_changed_lines = kimmy_storage::OUT_TARGET_CHANGE_KINDS
@@ -3970,6 +3992,7 @@ mod tests {
                 ("orphan", 8_213),
                 ("drop", 8_214),
             ],
+            register_compacted: vec![("events", 8_215), ("stages", 8_216), ("names", 8_217)],
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
             out_loss_dropped: vec![("outranked", 8_223), ("evicted", 8_224)],
             out_vector_config_discarded: 8_231,
@@ -4101,6 +4124,11 @@ kimmy_out_buried_total{cause=\"bound_out\"} 8211
 kimmy_out_buried_total{cause=\"doomed\"} 8212
 kimmy_out_buried_total{cause=\"orphan\"} 8213
 kimmy_out_buried_total{cause=\"drop\"} 8214
+# HELP kimmy_register_compacted_total Swap register rows removed by retention compaction, by table: `events` (`REGISTER`), `stages` (`REGISTER_STAGES`), and `names` (`REGISTER_NAMES`). Only buried, superseded history strictly below `tombstone_retention_secs` is compacted; the visible head, its floor event, parked events, and live stages are always kept. This member's own count. Not part of any state, and not replicated.
+# TYPE kimmy_register_compacted_total counter
+kimmy_register_compacted_total{table=\"events\"} 8215
+kimmy_register_compacted_total{table=\"stages\"} 8216
+kimmy_register_compacted_total{table=\"names\"} 8217
 # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_vector_config_discarded_total counter
 kimmy_out_vector_config_discarded_total 8231
@@ -5406,6 +5434,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 s.out_buried[slot]
             ));
         }
+        for (slot, table) in kimmy_storage::REGISTER_COMPACTED_TABLES.iter().enumerate() {
+            expect(&format!(
+                "kimmy_register_compacted_total{{table=\"{table}\"}} {}\n",
+                s.register_compacted[slot]
+            ));
+        }
         expect(&format!(
             "kimmy_out_vector_config_discarded_total {}\n",
             s.out_vector_config_discarded
@@ -6063,6 +6097,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             + kimmy_storage::SNAPSHOT_SKIP_LABELS.len()
             // Since ADR-272 (Q6.6, C2d), the gauge `kimmy_snapshot_register_carry_bytes`.
             + 1
+            // Swap register compaction counters (`kimmy_register_compacted_total{table}`).
+            + kimmy_storage::REGISTER_COMPACTED_TABLES.len()
             // Since ADR-272 (decision 15), the three unbound-stage gauges (`kimmy_out_unbound_stages`,
             // `kimmy_out_oldest_unbound_stage_age_seconds`, `kimmy_out_unbound_stage_bytes`).
             + 3
@@ -7007,6 +7043,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             let line = format!("kimmy_out_buried_total{{cause=\"{cause}\"}} 0\n");
             assert!(page.contains(&line), "no `{line}` in the page at rest");
         }
+        for table in kimmy_storage::REGISTER_COMPACTED_TABLES {
+            let line = format!("kimmy_register_compacted_total{{table=\"{table}\"}} 0\n");
+            assert!(page.contains(&line), "no `{line}` in the page at rest");
+        }
         assert!(
             page.contains("kimmy_out_vector_config_discarded_total 0\n"),
             "no `kimmy_out_vector_config_discarded_total 0` in the page at rest"
@@ -7045,6 +7085,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             page.matches("kimmy_out_buried_total{").count(),
             4,
             "the four causes and no `other`"
+        );
+        assert_eq!(
+            page.matches("kimmy_register_compacted_total{").count(),
+            3,
+            "the three compacted register tables and no `other`"
         );
         assert_eq!(
             page.matches("kimmy_out_loss_records_total{").count(),

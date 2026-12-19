@@ -93,6 +93,8 @@ mod register;
 mod register_carry;
 #[cfg(test)]
 mod register_carry_tests;
+#[cfg(test)]
+mod register_compaction_tests;
 pub mod register_detector;
 #[cfg(test)]
 mod register_detector_tests;
@@ -580,7 +582,7 @@ pub use engine::Arrival;
 pub use engine::{ARMED_FAULT, FailPoint};
 pub use engine::{
     BuryCause, LIFE_BURIAL_LABELS, OUT_BURIAL_CAUSES, OUT_LOSS_DROP_REASONS, OUT_LOSS_KINDS,
-    SNAPSHOT_SKIP_LABELS,
+    REGISTER_COMPACTED_TABLES, SNAPSHOT_SKIP_LABELS,
 };
 pub use engine::{
     CacheReading, DurabilityClass, Engine, NotClosed, OpenOptions, PendingBind, RepairsAtOpen,

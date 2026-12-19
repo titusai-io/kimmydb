@@ -556,21 +556,21 @@ impl RegisterDivergenceState {
             }
         }
 
-        // Update previous-contact sighting set; if drops were not compared this round, keep prior
-        // drop sightings intact so a moved horizon does not reset drop confirmation tracking.
+        // Update previous-contact sighting set; if the peer answered `NotCompared` (its horizon
+        // moved above our `drop_bound`), keep prior sightings intact so a moved horizon does not
+        // reset confirmation tracking before the next contact compares at the raised bound.
         let prev = self.seen_prev.entry(peer).or_default();
         if drops_compared {
             *prev = current_missing.keys().copied().collect();
         } else {
-            prev.retain(|fact| fact.kind.is_collected());
             prev.extend(current_missing.keys().copied());
         }
 
         // Prune counted findings that cleared so a reappearing divergence is counted again.
-        if let Some(counted) = self.findings_counted.get_mut(&peer) {
-            counted.retain(|fact| {
-                current_missing.contains_key(fact) || (!drops_compared && fact.kind.is_collected())
-            });
+        if let Some(counted) = self.findings_counted.get_mut(&peer)
+            && drops_compared
+        {
+            counted.retain(|fact| current_missing.contains_key(fact));
         }
 
         if !confirmed.is_empty() {

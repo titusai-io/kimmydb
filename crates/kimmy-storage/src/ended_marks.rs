@@ -814,6 +814,34 @@ pub(crate) fn all_ended_ids(txn: &redb::ReadTransaction) -> Result<BTreeSet<Coll
     Ok(ids)
 }
 
+/// Every distinct id present in `DROP_FACTS` or `ENDED_MARKS` (write transaction).
+pub(crate) fn all_ended_ids_in_write(
+    txn: &redb::WriteTransaction,
+) -> Result<BTreeSet<CollectionId>> {
+    let mut ids = BTreeSet::new();
+    {
+        let table = txn.open_table(tables::DROP_FACTS)?;
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let key = key.value();
+            if key.len() != KEY_LEN {
+                tracing::warn!("undecodable drop fact key skipped");
+                continue;
+            }
+            let scope = u64::from_be_bytes(key[..8].try_into().expect("8 bytes"));
+            ids.insert(CollectionId(scope));
+        }
+    }
+    {
+        let table = txn.open_table(tables::ENDED_MARKS)?;
+        for row in table.iter()? {
+            let (id, _) = row?;
+            ids.insert(CollectionId(id.value()));
+        }
+    }
+    Ok(ids)
+}
+
 /// Every id this member holds an end for, and when it was ended: derived from `DROP_FACTS` and `ENDED_MARKS`.
 pub(crate) fn ended_ids(txn: &redb::ReadTransaction) -> Result<Vec<(CollectionId, Stamp)>> {
     let mut ids = all_ended_ids(txn)?;
@@ -1403,6 +1431,93 @@ pub(crate) fn clear_drop_fact_and_register_drop_at(
     Ok(())
 }
 
+/// Remove a compacted `LogicalDrop` row `(logical, stamp)` from `REGISTER_DROPS`.
+pub(crate) fn remove_register_drop_in(
+    txn: &redb::WriteTransaction,
+    logical: CollectionId,
+    stamp: &Stamp,
+) -> Result<bool> {
+    let key = fact_key(logical, stamp);
+    Ok(txn.open_table(tables::REGISTER_DROPS)?.remove(key.as_slice())?.is_some())
+}
+
+/// Clear `by_register` in `ENDED_MARKS` for a compacted physical (or its shadow), removing the
+/// marks row if no other mark remains.
+pub(crate) fn clear_register_mark_in(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+) -> Result<bool> {
+    set_register_mark_in(txn, id, None)
+}
+
+/// The current `by_register` mark for `id` inside a write transaction.
+pub(crate) fn register_mark_in_write(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+) -> Result<Option<Stamp>> {
+    let table = txn.open_table(tables::ENDED_MARKS)?;
+    Ok(marks_in(&table, id)?.by_register)
+}
+
+/// Update `by_register` in `ENDED_MARKS` for `id` to `stamp`, removing the row if all marks are
+/// now `None`. Returns `true` when the row changed.
+pub(crate) fn set_register_mark_in(
+    txn: &redb::WriteTransaction,
+    id: CollectionId,
+    stamp: Option<Stamp>,
+) -> Result<bool> {
+    let mut table = txn.open_table(tables::ENDED_MARKS)?;
+    let mut marks = marks_in(&table, id)?;
+    if marks.by_register == stamp {
+        return Ok(false);
+    }
+    marks.by_register = stamp;
+    store_marks(&mut table, id, &marks)?;
+    Ok(true)
+}
+
+/// All `(logical_id, stamp)` keys currently in `REGISTER_DROPS` (write transaction).
+pub(crate) fn register_drop_keys(
+    txn: &redb::WriteTransaction,
+) -> Result<Vec<(CollectionId, Stamp)>> {
+    let table = txn.open_table(tables::REGISTER_DROPS)?;
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        let key = key.value();
+        if key.len() != KEY_LEN {
+            return Err(corrupt("a register drop row key of the wrong length"));
+        }
+        let logical = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        out.push((logical, stamp));
+    }
+    Ok(out)
+}
+
+/// All `(logical_id, stamp)` keys currently in `REGISTER_DROPS` (read transaction).
+pub(crate) fn register_drop_keys_read(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<(CollectionId, Stamp)>> {
+    let table = match txn.open_table(tables::REGISTER_DROPS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for row in table.iter()? {
+        let (key, _) = row?;
+        let key = key.value();
+        if key.len() != KEY_LEN {
+            return Err(corrupt("a register drop row key of the wrong length"));
+        }
+        let logical = CollectionId(u64::from_be_bytes(key[..8].try_into().expect("8 bytes")));
+        let stamp = crate::codec::decode_oplog_key(&key[8..])?;
+        out.push((logical, stamp));
+    }
+    Ok(out)
+}
+
 /// Write the register's `by_register` marks (for every physical and its shadow) and `REGISTER_DROPS` rows
 /// derived from `answer` in `txn`.
 pub(crate) fn write_settled_marks_and_drops(
@@ -1673,7 +1788,11 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
         answered.extend(settle(txn, &db, &logical)?.ids);
     }
     for (id, marks) in &held {
-        if marks.by_register.is_some() && !answered.contains_key(&CollectionId(*id)) {
+        let cid = CollectionId(*id);
+        if marks.by_register.is_some()
+            && !answered.contains_key(&cid)
+            && !crate::out_loss::has_late_from_write(txn, cid)?
+        {
             return Err(damaged("a register mark with no name in the register to explain it"));
         }
     }

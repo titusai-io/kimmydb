@@ -211,6 +211,82 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "one seek, for whether the physical stores a row at all, in the write transaction of the settle pass: it reads one row of the rows it is asked to walk, and walks none (ADR-272, decision 8)",
     ),
     (
+        "out_loss::pending_loss_physical_ids_read",
+        "the pending swap loss table, read in a retention pass to skip compacting physicals with waiting loss records; bounded by pending swap losses",
+    ),
+    (
+        "out_loss::pending_loss_physical_ids",
+        "the pending swap loss table, re-checked under the retention writer before compacting register rows; bounded by pending swap losses",
+    ),
+    (
+        "out_loss::owed_scan_physical_ids_read",
+        "the late-from table, one row per superseded physical, read in a retention pass to skip compacting physicals whose late-write scan is owed",
+    ),
+    (
+        "out_loss::owed_scan_physical_ids",
+        "the late-from table, one row per superseded physical, re-checked under the retention writer before compacting register rows",
+    ),
+    (
+        "out_loss::carry_late_from_rows",
+        "the late-from table, one row per superseded physical, read in one read transaction beside the last-page register carry",
+    ),
+    (
+        "out_loss::backup_late_from_rows",
+        "the late-from table, one row per superseded physical, read in a backup's single read transaction",
+    ),
+    (
+        "out_loss::Engine::merge_carried_late_from_in",
+        "one seek per carried late-from physical, in the snapshot grant write transaction, to check whether stored rows owe a late-write scan",
+    ),
+    (
+        "ended_marks::register_drop_keys",
+        "the register drops table, one row per logical drop of a swapped name, read under the retention writer for register compaction",
+    ),
+    (
+        "ended_marks::register_drop_keys_read",
+        "the register drops table, one row per logical drop of a swapped name, read in a retention pass for register compaction eligibility",
+    ),
+    (
+        "ended_marks::all_ended_ids_in_write",
+        "the drop facts and ended marks tables, one row per dropped collection, read under the retention writer to find owed purges before register compaction",
+    ),
+    (
+        "vector_aside::holds_rows_of_in_write",
+        "two single-row prefix seeks on the vector aside tables for one collection id under the retention writer",
+    ),
+    (
+        "register::read_register_table_grouped",
+        "the register event table, bounded by swap history and shrunk by compaction, read in a retention pass for compaction planning",
+    ),
+    (
+        "register::read_stages_all",
+        "the register stages table, one row per stage, read in a retention pass for compaction planning",
+    ),
+    (
+        "register::read_names_all",
+        "the register names table, one row per swapped name or physical, read in a retention pass for compaction planning",
+    ),
+    (
+        "register::read_post_ids",
+        "the register post-drop table, at most one row per currently dropped swapped name, read in a retention pass for compaction planning",
+    ),
+    (
+        "register::read_live_collections",
+        "the collection catalogue, one row per live collection, read in a retention pass for compaction planning",
+    ),
+    (
+        "gc::owed_ids_in_read",
+        "two single-row prefix seeks per ended collection id in a retention pass to skip compacting physicals whose drop purge still owes rows",
+    ),
+    (
+        "gc::owed_ids_in_write",
+        "two single-row prefix seeks per ended collection id under the retention writer before compacting register rows",
+    ),
+    (
+        "engine::Engine::bury_compacted_physicals_in_txn",
+        "the collection catalogue, one row per live collection, checked in the snapshot grant transaction to bury local non-served physicals compacted on the sender",
+    ),
+    (
         "out_loss::Engine::scan_chunk",
         "one chunk of the walk of a superseded physical's stored rows: at most the chunk's rows (LATE_SCAN_CHUNK) from the cursor its row in OUT_LATE_FROM keeps, in one write transaction of its own that the purger lets go of between two; it asks check_walk first, and the purger takes the physical only after the last chunk has cleared the mark (ADR-272, decision 8)",
     ),
