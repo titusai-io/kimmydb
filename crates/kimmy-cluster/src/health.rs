@@ -80,6 +80,10 @@ impl PeerHealth {
         Self { state: HashMap::new(), cursor: 0, fanout: fanout.max(1), base }
     }
 
+    pub fn fanout(&self) -> usize {
+        self.fanout
+    }
+
     /// Choose which peers to contact now.
     pub fn select(&mut self, peers: &BTreeSet<SocketAddr>, now: Instant) -> Vec<SocketAddr> {
         self.select_excluding(peers, &BTreeSet::new(), now, 0)

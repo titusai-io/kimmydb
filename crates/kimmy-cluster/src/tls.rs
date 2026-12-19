@@ -96,18 +96,32 @@ impl ClusterTls {
             .with_single_cert(vec![cert], key)
             .map_err(|e| format!("building the cluster TLS server config: {e}"))?;
 
-        let algs = CryptoProvider::get_default()
-            .expect("install_provider installed the process crypto provider")
-            .signature_verification_algorithms;
-        let client = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { algs }))
-            .with_no_client_auth();
-
         Ok(Self {
             acceptor: TlsAcceptor::from(Arc::new(server)),
-            connector: TlsConnector::from(Arc::new(client)),
+            connector: Self::client_connector(),
         })
+    }
+
+    /// A process-wide stateless client TLS connector (no client certificate;
+    /// authentication is performed by the channel-bound HMAC handshake).
+    ///
+    /// Reused across outbound dials so a dialler never generates and discards
+    /// an unused self-signed server certificate on every connection.
+    pub fn client_connector() -> TlsConnector {
+        static CONNECTOR: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
+        CONNECTOR
+            .get_or_init(|| {
+                install_provider();
+                let algs = CryptoProvider::get_default()
+                    .expect("install_provider installed the process crypto provider")
+                    .signature_verification_algorithms;
+                let client = ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { algs }))
+                    .with_no_client_auth();
+                TlsConnector::from(Arc::new(client))
+            })
+            .clone()
     }
 
     pub fn acceptor(&self) -> TlsAcceptor {

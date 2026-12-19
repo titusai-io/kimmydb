@@ -292,6 +292,7 @@ const KEEPALIVE_PROBES: u32 = 3;
 /// Turn keepalive on for `stream`. Best effort: a socket that refuses it still
 /// serves, and the idle bound still ends a dead peer.
 fn set_keepalive(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
         .with_interval(KEEPALIVE_INTERVAL)
@@ -866,6 +867,35 @@ pub async fn serve_with(
     tls: Arc<crate::tls::ClusterTls>,
     members: Option<Members>,
 ) {
+    serve_with_wake(
+        engine,
+        listener,
+        secret,
+        on_pushed,
+        on_failed,
+        on_accept_error,
+        tls,
+        members,
+        None,
+    )
+    .await;
+}
+
+/// [`serve_with`], wired with an optional [`crate::push_notify::PullWake`] so
+/// inbound authenticated [`Message::Notify`] hints wake this member's pull loop
+/// when they advance past its witnessed watermark.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_wake(
+    engine: Arc<Engine>,
+    listener: TcpListener,
+    secret: String,
+    on_pushed: Option<PushHook>,
+    on_failed: Option<ServeFailHook>,
+    on_accept_error: Option<AcceptErrorHook>,
+    tls: Arc<crate::tls::ClusterTls>,
+    members: Option<Members>,
+    pull_wake: Option<crate::push_notify::PullWake>,
+) {
     let local = listener.local_addr().ok();
     info!(bind = ?local, "serving cluster replication over TLS");
 
@@ -888,6 +918,7 @@ pub async fn serve_with(
         let on_pushed = on_pushed.clone();
         let on_failed = on_failed.clone();
         let members = members.clone();
+        let pull_wake = pull_wake.clone();
         let acceptor = tls.acceptor();
         // One task per peer: a slow or hostile peer must not stall the others,
         // and a panic in one connection must not take the listener down. The
@@ -929,7 +960,7 @@ pub async fn serve_with(
                     }
                 }
             };
-            serve_connection(
+            serve_connection_with_wake(
                 &engine,
                 tls_stream,
                 &secret,
@@ -939,6 +970,7 @@ pub async fn serve_with(
                 peer,
                 ServeBudgets::serving(),
                 members.as_ref(),
+                pull_wake.as_ref(),
             )
             .await;
         });
@@ -1049,8 +1081,29 @@ async fn serve_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Err(e) = serve_peer_counting(
-        engine, stream, secret, binding, on_pushed, on_failed, budgets, members,
+    serve_connection_with_wake(
+        engine, stream, secret, binding, on_pushed, on_failed, peer, budgets, members, None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection_with_wake<S>(
+    engine: &Engine,
+    stream: S,
+    secret: &str,
+    binding: &[u8],
+    on_pushed: Option<&PushHook>,
+    on_failed: Option<&ServeFailHook>,
+    peer: impl std::fmt::Display,
+    budgets: ServeBudgets,
+    members: Option<&Members>,
+    pull_wake: Option<&crate::push_notify::PullWake>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Err(e) = serve_peer_counting_with_wake(
+        engine, stream, secret, binding, on_pushed, on_failed, budgets, members, pull_wake,
     )
     .await
     else {
@@ -1222,6 +1275,27 @@ async fn serve_peer_counting<S>(
     on_failed: Option<&ServeFailHook>,
     budgets: ServeBudgets,
     members: Option<&Members>,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_peer_counting_with_wake(
+        engine, stream, secret, binding, on_pushed, on_failed, budgets, members, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_peer_counting_with_wake<S>(
+    engine: &Engine,
+    stream: S,
+    secret: &str,
+    binding: &[u8],
+    on_pushed: Option<&PushHook>,
+    on_failed: Option<&ServeFailHook>,
+    budgets: ServeBudgets,
+    members: Option<&Members>,
+    pull_wake: Option<&crate::push_notify::PullWake>,
 ) -> Result<(), ProtocolError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1789,6 +1863,28 @@ where
                 )
                 .await?;
             }
+            Message::Notify { origin, hlc } => {
+                if let Some(wake) = pull_wake {
+                    match engine.witnessed_figure() {
+                        Ok(witnessed) => {
+                            if crate::push_notify::should_wake_for_notify(
+                                &witnessed,
+                                engine.node_id(),
+                                origin,
+                                hlc,
+                            ) {
+                                wake.wake(origin, hlc);
+                                debug!(%peer, %origin, ?hlc, "received push-notify hint ahead of watermark; waking pull loop");
+                            } else {
+                                debug!(%peer, %origin, ?hlc, "ignored stale or local push-notify hint");
+                            }
+                        }
+                        Err(e) => {
+                            debug!(%peer, %origin, error = %e, "could not read witnessed vector for push-notify hint; leaving to periodic pull");
+                        }
+                    }
+                }
+            }
             Message::Fault(reason) => return Err(ProtocolError::Fault(reason)),
             // A verified peer tells this host that a newer epoch of its node exists (ADR-274): it
             // acts, and the contact ends.
@@ -2130,10 +2226,9 @@ pub(crate) async fn dial_claimed(
 
     set_keepalive(&tcp);
 
-    // Built per round rather than held: a sync round is seconds apart, and a
-    // dialling node has no accept loop to amortise it against.
-    let tls = crate::tls::ClusterTls::new()
-        .map_err(|e| ProtocolError::Malformed(format!("cluster TLS: {e}")))?;
+    // Reuse the process-wide stateless client connector so outbound dials do not
+    // generate and discard an unused self-signed server certificate per round.
+    let connector = crate::tls::ClusterTls::client_connector();
 
     // Bounded for the same reason as the connect above, and separately from it:
     // a host that completes a TCP handshake and then says nothing leaves the
@@ -2141,7 +2236,7 @@ pub(crate) async fn dial_claimed(
     // unroutable address does.
     let mut stream = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tls.connector().connect(crate::tls::ClusterTls::server_name(), tcp),
+        connector.connect(crate::tls::ClusterTls::server_name(), tcp),
     )
     .await
     .map_err(|_| {
@@ -2197,9 +2292,9 @@ pub(crate) async fn probe_answer(
     let attempt = async {
         let tcp = TcpStream::connect(peer).await.ok()?;
         set_keepalive(&tcp);
-        let tls = crate::tls::ClusterTls::new().ok()?;
+        let connector = crate::tls::ClusterTls::client_connector();
         let mut stream =
-            tls.connector().connect(crate::tls::ClusterTls::server_name(), tcp).await.ok()?;
+            connector.connect(crate::tls::ClusterTls::server_name(), tcp).await.ok()?;
         let binding = {
             let (_, conn) = stream.get_ref();
             crate::tls::binding(conn).ok()?
@@ -14988,7 +15083,7 @@ mod tests {
                 "this member speaks cluster protocol {} (KimmyDB {}); the peer speaks none \
                  (0.52.x or older); every member must run one release",
                 crate::protocol::PROTOCOL,
-                kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+                kimmy_core::build::PUSH_NOTIFY_PROTOCOL_RELEASE
             )
         );
         assert_eq!(answer, Message::Fault(reason));
@@ -15025,6 +15120,45 @@ mod tests {
         let Message::Fault(reason) = answer else { panic!("expected a Fault, got {answer:?}") };
         let ours = format!("protocol {}", crate::protocol::PROTOCOL);
         assert!(reason.contains(&ours) && reason.contains("cluster protocol 2"), "{reason}");
+    }
+
+    /// Protocol 8 refuses a protocol-7 peer cleanly at the handshake, naming both.
+    #[tokio::test]
+    async fn a_hello_naming_protocol_7_is_refused_by_protocol_8() {
+        const SECRET: &str = "a-release-secret";
+        const BINDING: &[u8] = b"a-release-binding";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let (mut ours, mut theirs) = tokio::io::duplex(MAX_FRAME);
+        let peer = kimmy_core::NodeId::generate();
+        let refusing = accept_handshake(&engine, &mut theirs, SECRET, BINDING, None);
+        let asking = async {
+            write_frame(
+                &mut ours,
+                &Message::Hello {
+                    node: peer,
+                    nonce: nonce(peer),
+                    protocol: Some(7),
+                    schema: Some(crate::protocol::SCHEMA),
+                    epoch: Some(kimmy_core::Epoch::from_u64(1)),
+                    probe: false,
+                },
+            )
+            .await
+            .unwrap();
+            read_frame(&mut ours).await.unwrap()
+        };
+        let (refused, answer) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(refusing, asking) })
+                .await
+                .expect("protocol 7 refusal ends the handshake promptly");
+        assert!(matches!(refused, Err(ProtocolError::Release(_))), "{refused:?}");
+        let Message::Fault(reason) = answer else { panic!("expected a Fault, got {answer:?}") };
+        assert!(
+            reason.contains("cluster protocol 8 (KimmyDB 0.67.0)")
+                && reason.contains("cluster protocol 7"),
+            "{reason}"
+        );
     }
 
     /// A `Welcome` that names no protocol is refused by the initiator, which

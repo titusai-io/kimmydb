@@ -64,9 +64,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// raises the schema without raising the protocol (ADR-286). It does not guard a copy of a
 /// member's old store put back on that member alone and started on this build: the copy is
 /// upgraded again and keeps its epoch, so set-aside copies go back on every member together,
-/// on the old release. Protocol 7 carries a stage's abandon in the stage's row of a snapshot
-/// page's register.
-pub const PROTOCOL: u32 = 7;
+/// on the old release. Protocol 7 carried a stage's abandon in the stage's row of a snapshot
+/// page's register. Protocol 8 adds the best-effort `Notify` wake-up hint frame on commit.
+pub const PROTOCOL: u32 = 8;
 
 /// The storage schema this build keeps, named in its `Hello` and `Welcome`. A peer that names
 /// another one is refused ([`schema_fault`]).
@@ -81,7 +81,7 @@ pub fn release_fault(theirs: Option<u32>) -> String {
     };
     format!(
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}); the peer speaks {peer}; every member must run one release",
-        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+        kimmy_core::build::PUSH_NOTIFY_PROTOCOL_RELEASE
     )
 }
 
@@ -112,7 +112,7 @@ pub fn pre_containment_fault() -> String {
         "this member speaks cluster protocol {PROTOCOL} (KimmyDB {}) and needs the peer's epoch in \
          the handshake; the peer names protocol {PROTOCOL} and sends no epoch, as only a build from \
          before containment did; every member must run one release",
-        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+        kimmy_core::build::PUSH_NOTIFY_PROTOCOL_RELEASE
     )
 }
 
@@ -849,6 +849,13 @@ pub enum Message {
         /// the batch did not stop.
         stopped_at: Option<kimmy_core::Stamp>,
     },
+    /// Best-effort wake-up hint: `origin` committed new oplog entries up to `hlc`.
+    ///
+    /// Carries no payload — only a hint for the receiver to wake its pull loop early if `hlc`
+    /// is ahead of what it has already witnessed for `origin`. Periodic pull anti-entropy
+    /// remains the sole correctness mechanism: a dropped, delayed, reordered, or coalesced
+    /// `Notify` never loses writes or stalls convergence.
+    Notify { origin: NodeId, hlc: Hlc },
     /// Something went wrong; the sender is closing.
     Fault(String),
 }
@@ -948,8 +955,10 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         return Err(ProtocolError::TooLarge { size: body.len() });
     }
 
-    writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    writer.write_all(&body).await?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -2965,5 +2974,26 @@ mod tests {
             ),
             "malformed register reply must drop only register: {decoded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn notify_round_trips_and_protocol_8_refuses_protocol_7() {
+        assert_eq!(PROTOCOL, 8);
+        assert_eq!(SCHEMA, 15, "protocol 8 keeps storage schema at 15");
+
+        let fault = release_fault(Some(7));
+        assert!(
+            fault.contains("cluster protocol 8 (KimmyDB 0.67.0)")
+                && fault.contains("cluster protocol 7"),
+            "{fault}"
+        );
+
+        let origin = NodeId::from_bytes([0x42; 16]);
+        let hlc = Hlc::new(1_700_000_000_000, 7);
+        let msg = Message::Notify { origin, hlc };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).await.unwrap();
+        let decoded = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert_eq!(decoded, msg);
     }
 }

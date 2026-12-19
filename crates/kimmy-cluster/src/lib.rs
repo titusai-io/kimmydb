@@ -31,6 +31,7 @@ pub mod health;
 pub mod membership;
 pub mod peers;
 pub mod protocol;
+pub mod push_notify;
 pub mod register_repair;
 pub mod repair_ledger;
 mod said_once;
@@ -105,9 +106,13 @@ pub use peers::{
     ENTRY_WAIT_BUCKETS_US, Histogram, LagVectors, MAX_PULLS_PER_CONTACT, PULL_BUCKETS_US,
     PullReport, ReplicationConfig, RoundHook, RoundReport, SELF_RECHECK, replicate,
 };
+pub use push_notify::{
+    DEFAULT_PUSH_NOTIFY_DEBOUNCE, MAX_PUSH_NOTIFY_DEBOUNCE_MS, PullWake, PushNotifyCountHook,
+};
 pub use transport::{
     AcceptErrorHook, AcceptListener, DefinitionJudgement, DigestRepairOutcome, FROZEN_CONTACTS,
     Judgement, PeerPosition, PeerStalls, PushHook, REPAIR_ATTEMPTS, REPAIR_COOLDOWN_ROUNDS, Repair,
     RepairCounts, ReplayCounters, ReplayResult, RowResult, ServeFailHook, ServeFailure,
-    accept_error_is_the_listeners, replay_counters, serve, serve_with, sync_once, sync_once_with,
+    accept_error_is_the_listeners, replay_counters, serve, serve_with, serve_with_wake, sync_once,
+    sync_once_with,
 };

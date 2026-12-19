@@ -8169,3 +8169,254 @@ async fn compacted_member_syncs_and_compares_with_uncompacted_peer_and_serves_sn
         c.log()
     );
 }
+
+async fn three_nodes_configured(
+    client: &reqwest::Client,
+    storage: &str,
+    sync_interval_secs: u64,
+    cluster_extra: &str,
+) -> (Node, Node, Node) {
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let (pa, pb, pc) = (ports::choose(), ports::choose(), ports::choose());
+        let a =
+            Node::spawn_configured("node-a", pa, &[pb], storage, sync_interval_secs, cluster_extra);
+        let b =
+            Node::spawn_configured("node-b", pb, &[pa], storage, sync_interval_secs, cluster_extra);
+        let c =
+            Node::spawn_configured("node-c", pc, &[pa], storage, sync_interval_secs, cluster_extra);
+        let mut collided = false;
+        for node in [&a, &b, &c] {
+            match node.try_ready(client).await {
+                Ok(()) => {}
+                Err(exited) if ports::in_use(&exited.stderr) => {
+                    eprintln!("{exited}\nstarting the three again on new ports");
+                    collided = true;
+                    break;
+                }
+                Err(exited) => panic!("{exited}"),
+            }
+        }
+        if !collided {
+            return (a, b, c);
+        }
+    }
+    panic!("{ATTEMPTS} attempts at three nodes each lost a port to another process");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn push_notify_accelerates_cross_member_sync_and_survives_peer_loss() {
+    const SYNC_SECS: u64 = 5;
+    let client = reqwest::Client::new();
+    let (a, b, c) = three_nodes_configured(&client, "", SYNC_SECS, "").await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
+
+    let tok_a = a.login(&client).await;
+    let tok_b = b.login(&client).await;
+    let tok_c = c.login(&client).await;
+
+    // Seed collection and wait for initial visibility so startup jitter is settled.
+    let res = client
+        .post(a.url("/v1/db/shop/collections"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "create collection: {}", res.status());
+    let warmup = client
+        .post(a.url("/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({ "v": "warmup" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(warmup.status().is_success(), "warmup insert: {}", warmup.status());
+    eventually("warmup reaches B and C", || {
+        let (client, b, c, tok_b, tok_c) = (&client, &b, &c, &tok_b, &tok_c);
+        async move {
+            orders_matching(client, b, tok_b, serde_json::json!({ "v": "warmup" })).await == Some(1)
+                && orders_matching(client, c, tok_c, serde_json::json!({ "v": "warmup" })).await
+                    == Some(1)
+        }
+    })
+    .await;
+
+    // Measure 5 spaced single-document writes on A -> observed on B via push-notify.
+    // Even with sync_interval_secs = 5, delivery completes in well under a second (median < 250ms).
+    let mut latencies = Vec::new();
+    for i in 0..5 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let tag = format!("probe-{i}");
+        let start = std::time::Instant::now();
+        let ins = client
+            .post(a.url("/v1/db/shop/coll/orders/docs"))
+            .bearer_auth(&tok_a)
+            .json(&serde_json::json!({ "v": tag }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ins.status().is_success(), "insert {i}: {}", ins.status());
+        let deadline = start + Duration::from_secs(2);
+        loop {
+            if orders_matching(&client, &b, &tok_b, serde_json::json!({ "v": tag })).await
+                == Some(1)
+            {
+                latencies.push(start.elapsed());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "probe {i} did not reach B via push-notify within 2s (sync_interval_secs={SYNC_SECS})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    latencies.sort();
+    let median = latencies[latencies.len() / 2];
+    eprintln!("push-notify cross-member latencies: {latencies:?}, median={median:?}");
+    assert!(
+        median < Duration::from_millis(250),
+        "expected median cross-member delivery < 250ms with push-notify enabled, got {median:?} ({latencies:?})"
+    );
+    assert!(
+        a.gauge(&client, "kimmy_cluster_push_notify_sent_total").await.unwrap_or(0) > 0,
+        "A should report sent push-notify hints"
+    );
+    assert!(
+        b.gauge(&client, "kimmy_cluster_push_notify_woke_pull_total").await.unwrap_or(0) > 0,
+        "B should report pull ticks woken by push-notify hints"
+    );
+
+    // Rapid write burst on A coalesces hints cleanly and still converges on B and C.
+    let sent_before_burst =
+        a.gauge(&client, "kimmy_cluster_push_notify_sent_total").await.unwrap_or(0);
+    let coalesced_before_burst =
+        a.gauge(&client, "kimmy_cluster_push_notify_coalesced_total").await.unwrap_or(0);
+    for i in 0..20 {
+        let ins = client
+            .post(a.url("/v1/db/shop/coll/orders/docs"))
+            .bearer_auth(&tok_a)
+            .json(&serde_json::json!({ "burst": true, "seq": i }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ins.status().is_success(), "burst insert {i}: {}", ins.status());
+    }
+    eventually("burst reaches B and C", || {
+        let (client, b, c, tok_b, tok_c) = (&client, &b, &c, &tok_b, &tok_c);
+        async move {
+            orders_matching(client, b, tok_b, serde_json::json!({ "burst": true })).await
+                == Some(20)
+                && orders_matching(client, c, tok_c, serde_json::json!({ "burst": true })).await
+                    == Some(20)
+        }
+    })
+    .await;
+    let sent_after_burst =
+        a.gauge(&client, "kimmy_cluster_push_notify_sent_total").await.unwrap_or(0);
+    let coalesced_after_burst =
+        a.gauge(&client, "kimmy_cluster_push_notify_coalesced_total").await.unwrap_or(0);
+    assert!(
+        coalesced_after_burst > coalesced_before_burst,
+        "burst writes should coalesce hints: before={coalesced_before_burst}, after={coalesced_after_burst}"
+    );
+    assert!(
+        sent_after_burst - sent_before_burst < 40,
+        "burst should coalesce rather than sending one hint per write per peer (delta={})",
+        sent_after_burst - sent_before_burst
+    );
+
+    // Fault resilience: kill Node B -> Node A writes stay fast without blocking, and Node C
+    // continues receiving them promptly.
+    drop(b);
+    let dead_peer_start = std::time::Instant::now();
+    for i in 0..10 {
+        let ins = client
+            .post(a.url("/v1/db/shop/coll/orders/docs"))
+            .bearer_auth(&tok_a)
+            .json(&serde_json::json!({ "after_b_dead": true, "seq": i }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ins.status().is_success(), "post-kill insert {i}: {}", ins.status());
+    }
+    assert!(
+        dead_peer_start.elapsed() < Duration::from_secs(3),
+        "Node A writes must not block when peer B is dead: {:?}",
+        dead_peer_start.elapsed()
+    );
+    eventually("post-kill writes reach C promptly", || {
+        let (client, c, tok_c) = (&client, &c, &tok_c);
+        async move {
+            orders_matching(client, c, tok_c, serde_json::json!({ "after_b_dead": true })).await
+                == Some(10)
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn push_notify_disabled_falls_back_to_periodic_pull() {
+    const SYNC_SECS: u64 = 5;
+    let client = reqwest::Client::new();
+    let (a, b, c) =
+        three_nodes_configured(&client, "", SYNC_SECS, "push_notify_enabled = false").await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
+
+    let tok_a = a.login(&client).await;
+    let tok_b = b.login(&client).await;
+    let tok_c = c.login(&client).await;
+
+    let res = client
+        .post(a.url("/v1/db/shop/collections"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "create collection: {}", res.status());
+    let ins = client
+        .post(a.url("/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({ "v": "timer-only" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ins.status().is_success(), "insert: {}", ins.status());
+
+    // Converges cleanly via periodic timer pull even with push-notify disabled.
+    eventually("timer-only write reaches B and C", || {
+        let (client, b, c, tok_b, tok_c) = (&client, &b, &c, &tok_b, &tok_c);
+        async move {
+            orders_matching(client, b, tok_b, serde_json::json!({ "v": "timer-only" })).await
+                == Some(1)
+                && orders_matching(client, c, tok_c, serde_json::json!({ "v": "timer-only" })).await
+                    == Some(1)
+        }
+    })
+    .await;
+
+    for node in [&a, &b, &c] {
+        assert_eq!(
+            node.gauge(&client, "kimmy_cluster_push_notify_sent_total").await,
+            Some(0),
+            "{} must send 0 push-notify hints when disabled",
+            node.name
+        );
+        assert_eq!(
+            node.gauge(&client, "kimmy_cluster_push_notify_coalesced_total").await,
+            Some(0),
+            "{} must coalesce 0 push-notify hints when disabled",
+            node.name
+        );
+        assert_eq!(
+            node.gauge(&client, "kimmy_cluster_push_notify_woke_pull_total").await,
+            Some(0),
+            "{} must wake 0 pull ticks when disabled",
+            node.name
+        );
+    }
+}
