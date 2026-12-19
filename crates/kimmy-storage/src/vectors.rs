@@ -128,8 +128,11 @@ pub(crate) enum Configured {
     FromEntry(kimmy_core::Stamp),
     /// A snapshot page's definition, with the stamp of the change it describes
     /// (`CollectionState::vector_changed`). The shadow is its own collection on the
-    /// page, restored at its own stamp, and is not created here.
-    FromSnapshot(kimmy_core::Stamp),
+    /// page, restored at its own stamp, and is not created here. `shadow_kept_by_page`
+    /// is true when the same snapshot page carries the shadow collection itself, so a
+    /// disable restored for the parent must not retire the shadow before the page's own
+    /// rows for it are applied.
+    FromSnapshot { stamp: kimmy_core::Stamp, shadow_kept_by_page: bool },
     /// A late-drop sweep turning off a configuration of the life before (ADR-231),
     /// at the stamp given: the drop's, or the change's own where that sorts above the
     /// drop's in the drop's own `Hlc` (ADR-236: a tie is the drop's). Judged by
@@ -147,7 +150,7 @@ impl Configured {
     /// and cannot be replayed here. Never a local change, which mints its own stamp
     /// and is a client's request to be refused or not on this member's state.
     fn is_dated_from_elsewhere(self) -> bool {
-        matches!(self, Self::FromSnapshot(_) | Self::FromEntry(_))
+        matches!(self, Self::FromSnapshot { .. } | Self::FromEntry(_))
     }
 
     /// The stamp of the change this applies, when it comes with one from another
@@ -156,7 +159,9 @@ impl Configured {
     fn stamp(self) -> Option<kimmy_core::Stamp> {
         match self {
             Self::Locally => None,
-            Self::FromEntry(stamp) | Self::Swept(stamp) | Self::FromSnapshot(stamp) => Some(stamp),
+            Self::FromEntry(stamp) | Self::Swept(stamp) | Self::FromSnapshot { stamp, .. } => {
+                Some(stamp)
+            }
         }
     }
 }
@@ -362,7 +367,7 @@ impl crate::Engine {
                     None,
                 )),
                 // A sweep only turns a configuration off, and never configures.
-                Configured::FromSnapshot(_) | Configured::Swept(_) => None,
+                Configured::FromSnapshot { .. } | Configured::Swept(_) => None,
             };
             // A replicated configuration makes the shadow through `create_collection_in_txn` WITH an origin, so it passes neither route's
             // top, and that function writes the options row of a local creation only. The creation is SEEN here, whatever becomes of it
@@ -637,14 +642,12 @@ impl crate::Engine {
             // commit used to follow this one, and a failure between the two
             // answered an error for a configuration change that had landed
             // (ADR-192).
+            let shadow_name = vector_meta::shadow_name(collection);
+            let mut retired_shadow = None;
+            let mut recheck_shadow = None;
             let shadow = if drop_vectors && !already_off {
-                let burial = self.bury_in_txn(
-                    &txn,
-                    db,
-                    &vector_meta::shadow_name(collection),
-                    None,
-                    crate::ended_marks::Cause::Drop,
-                );
+                let burial =
+                    self.bury_in_txn(&txn, db, &shadow_name, None, crate::ended_marks::Cause::Drop);
                 match burial {
                     Ok(burial) => burial,
                     Err(e) => {
@@ -653,6 +656,30 @@ impl crate::Engine {
                     }
                 }
             } else {
+                // Rule 2: when vectors turn off without dropping stored vectors, a shadow that is
+                // covered by a prior drop floor and holds no post-floor facts no longer stands.
+                // Sweeps (`Configured::Swept`) evaluate Rule 2 on the shadow's own sweep path, and
+                // a snapshot page carrying the shadow itself will apply the shadow's rows next.
+                let skip_retire = matches!(
+                    by,
+                    Configured::Swept(_)
+                        | Configured::FromSnapshot { shadow_kept_by_page: true, .. }
+                );
+                if !skip_retire {
+                    match self.retire_shadow_on_disable_in_txn(&txn, &meta, &shadow_name) {
+                        Ok(crate::late_drop::ShadowDisableOutcome::Keep) => {}
+                        Ok(crate::late_drop::ShadowDisableOutcome::Buried(burial)) => {
+                            retired_shadow = Some(burial);
+                        }
+                        Ok(crate::late_drop::ShadowDisableOutcome::Recheck(floor)) => {
+                            recheck_shadow = Some(floor);
+                        }
+                        Err(e) => {
+                            txn.abort()?;
+                            return Err(e);
+                        }
+                    }
+                }
                 None
             };
             txn.commit()?;
@@ -661,7 +688,16 @@ impl crate::Engine {
             }
             let dropped_vectors = shadow.is_some();
             if let Some(burial) = shadow {
-                self.finish_burial(db, &vector_meta::shadow_name(collection), burial);
+                self.finish_burial(db, &shadow_name, burial);
+            }
+            if let Some(burial) = retired_shadow {
+                let ids = self.finish_burial(db, &shadow_name, burial);
+                crate::database_tombstone::Notify::Each.buried(self, db, &shadow_name, &ids);
+            }
+            if let Some(floor) = recheck_shadow {
+                self.recheck_shadow_standing_after_disable(db, &shadow_name, floor, &|| {
+                    self.check_walk(crate::WalkScope::Background)
+                })?;
             }
             if already_off {
                 return Ok(VectorsOff { disabled: false, dropped_vectors: false });

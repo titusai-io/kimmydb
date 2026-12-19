@@ -1955,7 +1955,7 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         ("vectors.rs", "if crate::vector_source::chunk_record_is_history(&record, ended) {"),
         // The parent's sweep, over the vectors held of what it removes or thins, and the source walk.
         ("late_drop.rs", "if chunk_record_is_history(&chunk, Some(dropped.hlc)) {"),
-        ("late_drop.rs", ".is_ok_and(|chunk| chunk_record_is_history(&chunk, Some(owed.hlc)));"),
+        ("late_drop.rs", "Ok(chunk) if chunk_record_is_history(&chunk, parents_bound) => {"),
         // The helpers for a row with a body, over what is committed and as a writer sees it.
         ("vector_source.rs", "source_is_history(Some(effective), bound)"),
         ("vector_source.rs", "if chunk_record_is_history(&record, bound) {"),
@@ -2629,7 +2629,7 @@ fn a_stop_part_way_through_the_walk_leaves_the_rest_to_a_start() {
             _ => Err(crate::StorageError::Stopping(crate::StopReason::Shutdown)),
         }
     };
-    let walked = m.walk_the_shadows_sources("shop", &vectors, owed, &ask);
+    let walked = m.walk_the_shadows_sources("shop", &vectors, owed, &ask, false);
     assert!(walked.is_err(), "premise: stopped after one commit's worth: {walked:?}");
     let (m, _dir) = started_again(m, dir);
     claim_the_walk_has_run(&m);
