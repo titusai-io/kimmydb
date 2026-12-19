@@ -647,6 +647,22 @@ pub struct ReplicationConfig {
     /// before it is tried again with that peer after failing or being released for not moving,
     /// and how long a peer's answer that it holds a fact parked is remembered.
     pub register_repair_cooldown: Duration,
+    /// `cluster.push_notify_enabled`: whether this member sends best-effort `Notify` wake-up
+    /// hints on local commit and wakes its pull loop early on inbound `Notify` hints.
+    /// Periodic anti-entropy (`sync_interval`) remains the sole correctness mechanism.
+    pub push_notify_enabled: bool,
+    /// `cluster.push_notify_debounce_ms`: debounce window for coalescing local commits before
+    /// sending `Notify` hints and minimum spacing between wake-triggered pull ticks.
+    pub push_notify_debounce: Duration,
+    /// Shared wake handle wired from `transport::serve_with_wake` to wake this loop when an
+    /// authenticated `Message::Notify` arrives ahead of our witnessed watermark.
+    pub pull_wake: Option<crate::push_notify::PullWake>,
+    /// Hook counting `Notify` hints successfully sent to peers.
+    pub on_push_notify_sent: Option<crate::push_notify::PushNotifyCountHook>,
+    /// Hook counting local commits or in-flight hints coalesced rather than sent individually.
+    pub on_push_notify_coalesced: Option<crate::push_notify::PushNotifyCountHook>,
+    /// Hook counting wake-triggered pull ticks started from inbound `Notify` hints.
+    pub on_push_notify_woke_pull: Option<crate::push_notify::PushNotifyCountHook>,
 }
 
 /// Each peer's last advertised vector, kept for the replication lag gauge,
@@ -746,6 +762,12 @@ impl ReplicationConfig {
             repair_max_documents: 2_000_000,
             repair_max_index_documents: 250_000,
             register_repair_cooldown: Duration::from_secs(600),
+            push_notify_enabled: false,
+            push_notify_debounce: crate::push_notify::DEFAULT_PUSH_NOTIFY_DEBOUNCE,
+            pull_wake: None,
+            on_push_notify_sent: None,
+            on_push_notify_coalesced: None,
+            on_push_notify_woke_pull: None,
         }
     }
 }
@@ -850,9 +872,31 @@ impl DialsInFlight {
     }
 }
 
+/// Wait until `wake` has at least one pending hint, enforcing at least
+/// `min_gap` since `last_wake_at` so continuous commit streams coalesce rather
+/// than spinning back-to-back wake ticks.
+async fn wait_for_pull_wake(
+    wake: Option<&crate::push_notify::PullWake>,
+    last_wake_at: Option<Instant>,
+    min_gap: Duration,
+) {
+    let Some(wake) = wake else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    wake.wait().await;
+    if let Some(last) = last_wake_at {
+        let elapsed = last.elapsed();
+        if elapsed < min_gap {
+            tokio::time::sleep(min_gap - elapsed).await;
+        }
+    }
+}
+
 /// Run anti-entropy against known peers, forever.
 pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     let mut discovered: BTreeSet<SocketAddr> = BTreeSet::new();
+    let discovered_shared = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
     let mut health = PeerHealth::new(config.fanout, config.sync_interval);
     // What membership listed as live at the tick before, for the peers it lists again (a backoff is a guess made from failed
     // rounds, and membership is the better evidence that a peer is back).
@@ -910,6 +954,20 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
             members.clone(),
             queue,
         ))
+    });
+    // Best-effort outbound push-notify driver: runs beside this loop and is
+    // aborted with it. Disabled when `push_notify_enabled` is false.
+    let _push_notify = config.push_notify_enabled.then(|| {
+        crate::push_notify::Driver::start(
+            Arc::clone(&engine),
+            config.secret.clone(),
+            config.local,
+            config.members.clone(),
+            Arc::clone(&discovered_shared),
+            config.push_notify_debounce,
+            config.on_push_notify_sent.clone(),
+            config.on_push_notify_coalesced.clone(),
+        )
     });
     // A snapshot this node was part-way through when it stopped resumes where
     // it left off rather than transferring everything again (ADR-161). Never
@@ -985,6 +1043,13 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // scheduled early because the last one did (see `early_retry_delay`).
     let mut peerless_ticks: u32 = 0;
     let mut tick_is_early_retry = false;
+    // Push-notify wake scheduling: tracks when the next periodic anti-entropy
+    // tick is due so wake ticks never starve or postpone the periodic timer,
+    // which peers were woken, and the last wake instant for rate-limiting.
+    let mut next_periodic_tick = Instant::now() + config.sync_interval;
+    let mut tick_is_a_wake = false;
+    let mut woken_peers: BTreeSet<SocketAddr> = BTreeSet::new();
+    let mut last_wake_at: Option<Instant> = None;
     let mut discoveries: u64 = 0;
     // The seeds are resolved beside the loop, never inside it: a resolver that
     // hangs (DNS that does not answer) holds a task for its own timeout (at
@@ -1070,6 +1135,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 };
                 let fresh = found != discovered;
                 discovered = found;
+                *discovered_shared.lock() = discovered.clone();
                 discoveries += 1;
                 debug!(count = discovered.len(), "resolved peers");
                 // A round goes to the members that membership lists, whenever it lists any, so a
@@ -1110,6 +1176,53 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     tick_is_early_retry = true;
                 }
             }
+            () = wait_for_pull_wake(
+                config.pull_wake.as_ref(),
+                last_wake_at,
+                config.push_notify_debounce,
+            ), if config.push_notify_enabled && config.pull_wake.is_some() => {
+                if let Some(wake) = &config.pull_wake {
+                    let hints = wake.drain();
+                    if !hints.is_empty() {
+                        let ahead = crate::push_notify::filter_ahead_of_witnessed(&engine, &hints);
+                        if !ahead.is_empty() {
+                            let now = Instant::now();
+                            self_addresses.retain(|_, at| at.elapsed() < config.self_recheck);
+                            let ready_targets: BTreeSet<SocketAddr> = match &config.members {
+                                Some(members) if !members.is_empty() => members
+                                    .entries()
+                                    .into_iter()
+                                    .filter(|(addr, node)| {
+                                        ahead.contains_key(node)
+                                            && *addr != config.local
+                                            && !self_addresses.contains_key(addr)
+                                            && health.ready(*addr, now)
+                                    })
+                                    .map(|(addr, _)| addr)
+                                    .collect(),
+                                _ => discovered
+                                    .iter()
+                                    .copied()
+                                    .filter(|addr| {
+                                        *addr != config.local
+                                            && !self_addresses.contains_key(addr)
+                                            && health.ready(*addr, now)
+                                    })
+                                    .collect(),
+                            };
+                            if !ready_targets.is_empty() {
+                                if let Some(hook) = &config.on_push_notify_woke_pull {
+                                    hook(1);
+                                }
+                                woken_peers = ready_targets;
+                                tick_is_a_wake = true;
+                                last_wake_at = Some(now);
+                                sync.reset_immediately();
+                            }
+                        }
+                    }
+                }
+            }
             _ = sync.tick() => {
                 // The catching-up wait counts from the first of these (ADR-202).
                 if let Some(catch_up) = &config.catch_up {
@@ -1121,6 +1234,8 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // however this tick itself ends.
                 let this_tick_is_a_reset = std::mem::take(&mut tick_is_a_reset);
                 let this_tick_is_an_early_retry = std::mem::take(&mut tick_is_early_retry);
+                let raw_wake = std::mem::take(&mut tick_is_a_wake);
+                let raw_woken_peers = std::mem::take(&mut woken_peers);
                 if this_tick_is_a_reset {
                     debug!(
                         "reset tick starting, continuing a draining contact rather than \
@@ -1137,6 +1252,13 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // line that says afterwards how long it was and that it was
                 // this loop.
                 let tick_started = Instant::now();
+                let (this_tick_is_a_wake, this_woken_peers) =
+                    if !raw_wake || tick_started >= next_periodic_tick {
+                        next_periodic_tick = tick_started + config.sync_interval;
+                        (false, BTreeSet::new())
+                    } else {
+                        (true, raw_woken_peers)
+                    };
                 // The marks made so far, ahead of this tick's first contact: a rule is
                 // not applied over one made later (ADR-202).
                 let marks_before = config.catch_up.as_ref().map(|catch_up| catch_up.marks_seen());
@@ -1312,7 +1434,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // often as over it, and gating every tick on that comparison
                 // would silently drop close to half of ordinary opens to
                 // timer jitter, with no drain and no reset in sight.
-                if !(this_tick_is_a_reset || this_tick_is_an_early_retry)
+                if !(this_tick_is_a_reset || this_tick_is_an_early_retry || this_tick_is_a_wake)
                     || last_opened
                         .is_none_or(|last| tick_started.saturating_duration_since(last) >= config.sync_interval)
                 {
@@ -1371,7 +1493,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 };
                 let listed_at =
                     config.members.as_ref().map(Members::entries).unwrap_or_default();
-                let reserved = choose_contacts_with_reservation(
+                let wake_targets =
+                    (this_tick_is_a_wake && !this_woken_peers.is_empty()).then_some(&this_woken_peers);
+                let reserved = choose_contacts_with_reservation_and_wake(
                     &peers,
                     &draining_carried,
                     &deferred_carried,
@@ -1383,6 +1507,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     config.fanout,
                     config.sync_interval,
                     Instant::now(),
+                    wake_targets,
                 );
                 let contacts = reserved.contacts;
                 let displacement = reserved.displacement;
@@ -2095,6 +2220,17 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 } else {
                     peerless_ticks = 0;
                 }
+                // Restore the periodic anti-entropy deadline after a wake tick so
+                // continuous push-notify wakes can never starve or postpone the
+                // periodic full-rotation timer.
+                if this_tick_is_a_wake && !tick_is_a_reset && !tick_is_early_retry {
+                    let now = Instant::now();
+                    if next_periodic_tick <= now {
+                        sync.reset_immediately();
+                    } else {
+                        sync.reset_at(tokio::time::Instant::from_std(next_periodic_tick));
+                    }
+                }
                 report.reset = this_tick_is_a_reset;
                 report.early_retry = this_tick_is_an_early_retry;
                 report.peers_known = peers.len();
@@ -2237,6 +2373,18 @@ pub(crate) fn choose_contacts(
     health: &mut PeerHealth,
     now: Instant,
 ) -> TickContacts {
+    choose_contacts_with_wake(peers, carried, turns, listed, health, now, None)
+}
+
+pub(crate) fn choose_contacts_with_wake(
+    peers: &BTreeSet<SocketAddr>,
+    carried: &BTreeSet<SocketAddr>,
+    turns: &[PullTurn],
+    listed: &[(SocketAddr, NodeId)],
+    health: &mut PeerHealth,
+    now: Instant,
+    wake_targets: Option<&BTreeSet<SocketAddr>>,
+) -> TickContacts {
     // The address taken of `among`: the one the pull's last round reached its peer at, else
     // the lowest.
     let taken = |among: &[SocketAddr], last: Option<SocketAddr>| {
@@ -2266,7 +2414,20 @@ pub(crate) fn choose_contacts(
             None => missed.push(turn.node),
         }
     }
-    let mut picks = health.select_excluding(peers, carried, now, carried.len());
+    let mut picks = match wake_targets {
+        Some(targets) => {
+            let budget = health.fanout().saturating_sub(carried.len());
+            targets
+                .iter()
+                .copied()
+                .filter(|peer| {
+                    peers.contains(peer) && !carried.contains(peer) && health.ready(*peer, now)
+                })
+                .take(budget)
+                .collect()
+        }
+        None => health.select_excluding(peers, carried, now, carried.len()),
+    };
     let mut added = false;
     let pull = chosen.map(|(addresses, otherwise, last)| {
         let of_its_node: Vec<SocketAddr> =
@@ -2310,6 +2471,37 @@ pub(crate) fn choose_contacts_with_reservation(
     sync_interval: Duration,
     now: Instant,
 ) -> ReservedTickContacts {
+    choose_contacts_with_reservation_and_wake(
+        peers,
+        draining_carried,
+        deferred_carried,
+        carried_tracker,
+        stalls,
+        held_by,
+        listed,
+        health,
+        fanout,
+        sync_interval,
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_contacts_with_reservation_and_wake(
+    peers: &BTreeSet<SocketAddr>,
+    draining_carried: &BTreeSet<SocketAddr>,
+    deferred_carried: &BTreeSet<SocketAddr>,
+    carried_tracker: &mut crate::whole_pull_gate::CarriedTracker,
+    stalls: &mut PeerStalls,
+    held_by: Option<&BTreeSet<NodeId>>,
+    listed: &[(SocketAddr, NodeId)],
+    health: &mut PeerHealth,
+    fanout: usize,
+    sync_interval: Duration,
+    now: Instant,
+    wake_targets: Option<&BTreeSet<SocketAddr>>,
+) -> ReservedTickContacts {
     let mut carried: BTreeSet<SocketAddr> =
         draining_carried.iter().copied().chain(deferred_carried.iter().copied()).collect();
     carried_tracker.sync_with_carried(&carried);
@@ -2340,7 +2532,8 @@ pub(crate) fn choose_contacts_with_reservation(
         carried.insert(choice.addr);
     }
     let turns = stalls.pull_turns(held_by);
-    let contacts = choose_contacts(peers, &carried, &turns, listed, health, now);
+    let contacts =
+        choose_contacts_with_wake(peers, &carried, &turns, listed, health, now, wake_targets);
     ReservedTickContacts { contacts, displacement }
 }
 
@@ -7723,6 +7916,266 @@ mod definition_fold_tests {
             assert_eq!(call_sites(&text, "fold_check").len(), 1, "only the call, over two lines");
             assert_eq!(call_sites(&text, ".retain_ledger").len(), 1, "a method named by its dot");
             assert!(call_sites(&text, "plan_count_repairs").is_empty());
+        }
+    }
+
+    mod push_notify_loop_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::net::TcpListener;
+
+        const SECRET: &str = "push-notify-loop-secret";
+
+        #[test]
+        fn choose_contacts_with_wake_targets_ready_woken_peers_and_keeps_safety_gates() {
+            let p1: SocketAddr = "127.0.0.1:7101".parse().unwrap();
+            let p2: SocketAddr = "127.0.0.1:7102".parse().unwrap();
+            let p3: SocketAddr = "127.0.0.1:7103".parse().unwrap();
+            let peers = BTreeSet::from([p1, p2, p3]);
+            let now = Instant::now();
+            let mut health = PeerHealth::new(2, Duration::from_secs(5));
+            // Back off p2 so a wake targeting p2 must NOT bypass backoff.
+            health.failed(p2, now);
+
+            let wake = BTreeSet::from([p1, p2]);
+            let contacts = choose_contacts_with_wake(
+                &peers,
+                &BTreeSet::new(),
+                &[],
+                &[],
+                &mut health,
+                now,
+                Some(&wake),
+            );
+            assert_eq!(
+                contacts.queue,
+                vec![p1],
+                "only ready woken peer is picked; backed-off p2 skipped"
+            );
+
+            // Carried peers keep priority and fanout cap is still enforced.
+            let carried = BTreeSet::from([p3]);
+            let wake_all = BTreeSet::from([p1, p3]);
+            let contacts = choose_contacts_with_wake(
+                &peers,
+                &carried,
+                &[],
+                &[],
+                &mut health,
+                now,
+                Some(&wake_all),
+            );
+            assert_eq!(
+                contacts.queue,
+                vec![p3, p1],
+                "carried runs first; no duplicates; within fanout=2"
+            );
+        }
+
+        #[tokio::test]
+        async fn push_notify_wakes_peer_pull_ahead_of_long_sync_interval_and_ignores_stale_hints() {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let wake_a = crate::push_notify::PullWake::new();
+            let wake_b = crate::push_notify::PullWake::new();
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+                Some(wake_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+                Some(wake_b.clone()),
+            ));
+
+            let sent_a = Arc::new(AtomicU64::new(0));
+            let woke_b = Arc::new(AtomicU64::new(0));
+
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = true;
+            cfg_a.push_notify_debounce = Duration::from_millis(15);
+            cfg_a.pull_wake = Some(wake_a);
+            cfg_a.on_push_notify_sent = Some(Arc::new({
+                let sent_a = Arc::clone(&sent_a);
+                move |n| {
+                    sent_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_secs(60);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = true;
+            cfg_b.push_notify_debounce = Duration::from_millis(15);
+            cfg_b.pull_wake = Some(wake_b.clone());
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            // Let initial startup tick finish so the 60s timer is idle.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let woke_before = woke_b.load(Ordering::Relaxed);
+
+            // Commit on A and verify B pulls promptly well ahead of the 60s sync interval.
+            let coll_a = engine_a.create_collection("app", "orders").unwrap();
+            engine_a.insert(&coll_a, bson::doc! { "item": "rocket" }).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(coll_b) = engine_b.get_collection("app", "orders")
+                    && engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) == 1
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "peer B did not pull via push-notify within 5s");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(sent_a.load(Ordering::Relaxed) >= 1, "A sent at least one notify");
+            assert!(woke_b.load(Ordering::Relaxed) > woke_before, "B woke its pull loop on Notify");
+
+            // Wait briefly for any trailing notify to settle, then send a stale hint (hlc <= witnessed)
+            // and verify B does not wake again.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let woke_settled = woke_b.load(Ordering::Relaxed);
+            let witnessed_a = crate::push_notify::max_hlc_for_node(
+                &engine_b.witnessed_figure().unwrap(),
+                engine_a.node_id(),
+            );
+            assert!(witnessed_a > kimmy_core::Hlc::ZERO);
+            wake_b.wake(engine_a.node_id(), witnessed_a);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                woke_b.load(Ordering::Relaxed),
+                woke_settled,
+                "stale hint at or below witnessed watermark must not wake pull loop"
+            );
+
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
+        }
+
+        #[tokio::test]
+        async fn push_notify_disabled_does_not_send_or_wake() {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+            ));
+
+            let sent_a = Arc::new(AtomicU64::new(0));
+            let woke_b = Arc::new(AtomicU64::new(0));
+            let wake_b = crate::push_notify::PullWake::new();
+
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = false;
+            cfg_a.on_push_notify_sent = Some(Arc::new({
+                let sent_a = Arc::clone(&sent_a);
+                move |n| {
+                    sent_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_secs(60);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = false;
+            cfg_b.pull_wake = Some(wake_b.clone());
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let coll_a = engine_a.create_collection("app", "orders").unwrap();
+            engine_a.insert(&coll_a, bson::doc! { "item": "silent" }).unwrap();
+            // Even a manual wake hint must be ignored while push_notify_enabled is false.
+            wake_b.wake(engine_a.node_id(), kimmy_core::Hlc::new(u64::MAX / 2, 0));
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(sent_a.load(Ordering::Relaxed), 0, "disabled driver sends nothing");
+            assert_eq!(woke_b.load(Ordering::Relaxed), 0, "disabled loop ignores wake hints");
+            assert!(
+                engine_b.get_collection("app", "orders").is_err(),
+                "without push-notify, B waits for its 60s timer pull"
+            );
+
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
         }
     }
 }

@@ -785,6 +785,12 @@ pub struct MetricsSnapshot {
     /// is a peer with a deep enough backlog to fill every tick's budget;
     /// it stops once that peer catches up.
     pub sync_reset_ticks: u64,
+    /// Best-effort push-notify wake-up hints sent to peers after local commits.
+    pub cluster_push_notify_sent: u64,
+    /// Local commits or in-flight push-notify hints coalesced rather than sent individually.
+    pub cluster_push_notify_coalesced: u64,
+    /// Replication pull ticks woken early by an inbound `Notify` hint ahead of this member's watermark.
+    pub cluster_push_notify_woke_pull: u64,
     /// Where sync pulls spent their time, how long what they carried had
     /// waited, and how contacts ended (ADR-175): the loop's report, summed
     /// since start. The histograms' buckets are on `/metrics` alone; their
@@ -932,6 +938,9 @@ pub struct Metrics {
     register_state_differs: AtomicU64,
     sync_count_repair_hidden_refused: AtomicU64,
     sync_reset_ticks: AtomicU64,
+    cluster_push_notify_sent: AtomicU64,
+    cluster_push_notify_coalesced: AtomicU64,
+    cluster_push_notify_woke_pull: AtomicU64,
     /// The worst scheduling delay the runtime probe saw since the last
     /// scrape, in microseconds. A worker that blocks on a storage commit
     /// shows up here before it shows up as a peer's handshake timeout.
@@ -1065,6 +1074,9 @@ impl Default for Metrics {
             register_state_differs: AtomicU64::new(0),
             sync_count_repair_hidden_refused: AtomicU64::new(0),
             sync_reset_ticks: AtomicU64::new(0),
+            cluster_push_notify_sent: AtomicU64::new(0),
+            cluster_push_notify_coalesced: AtomicU64::new(0),
+            cluster_push_notify_woke_pull: AtomicU64::new(0),
             runtime_stall_us: AtomicU64::new(0),
             runtime_stall_otlp_us: AtomicU64::new(0),
             requests: AtomicU64::new(0),
@@ -1471,6 +1483,21 @@ impl Metrics {
     /// One window pushed to confirm schema changes (ADR-191).
     pub fn record_ddl_confirm_push(&self) {
         self.ddl_confirm_pushes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count best-effort push-notify wake-up hints sent to peers.
+    pub fn record_cluster_push_notify_sent(&self, count: u64) {
+        self.cluster_push_notify_sent.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Count local commits or in-flight push-notify hints coalesced rather than sent individually.
+    pub fn record_cluster_push_notify_coalesced(&self, count: u64) {
+        self.cluster_push_notify_coalesced.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Count pull ticks woken early by an inbound `Notify` hint ahead of the witnessed watermark.
+    pub fn record_cluster_push_notify_woke_pull(&self, count: u64) {
+        self.cluster_push_notify_woke_pull.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Count schema changes a peer pushed to this node that it applied
@@ -1914,6 +1941,9 @@ impl Metrics {
             register_state_skipped_busy: readings.register_state_skipped_busy,
             sync_count_repair_hidden_refused: self.get(&self.sync_count_repair_hidden_refused),
             sync_reset_ticks: self.get(&self.sync_reset_ticks),
+            cluster_push_notify_sent: self.get(&self.cluster_push_notify_sent),
+            cluster_push_notify_coalesced: self.get(&self.cluster_push_notify_coalesced),
+            cluster_push_notify_woke_pull: self.get(&self.cluster_push_notify_woke_pull),
             sync_pulls: *self.sync_pulls.lock(),
             tls_reloads_ok: self.get(&self.tls_reloads_ok),
             tls_reloads_failed: self.get(&self.tls_reloads_failed),
@@ -2496,6 +2526,15 @@ impl Metrics {
              # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.\n\
              # TYPE kimmy_sync_reset_ticks_total counter\n\
              kimmy_sync_reset_ticks_total {sync_reset_ticks}\n\
+             # HELP kimmy_cluster_push_notify_sent_total Best-effort push-notify wake-up hints sent to peers after local commits.\n\
+             # TYPE kimmy_cluster_push_notify_sent_total counter\n\
+             kimmy_cluster_push_notify_sent_total {cluster_push_notify_sent}\n\
+             # HELP kimmy_cluster_push_notify_coalesced_total Local commits or in-flight push-notify hints coalesced rather than sent individually.\n\
+             # TYPE kimmy_cluster_push_notify_coalesced_total counter\n\
+             kimmy_cluster_push_notify_coalesced_total {cluster_push_notify_coalesced}\n\
+             # HELP kimmy_cluster_push_notify_woke_pull_total Replication pull ticks woken early by an inbound Notify hint ahead of this member's witnessed watermark.\n\
+             # TYPE kimmy_cluster_push_notify_woke_pull_total counter\n\
+             kimmy_cluster_push_notify_woke_pull_total {cluster_push_notify_woke_pull}\n\
              # HELP kimmy_sync_pulled_entries_total Entries sync pulls carried from peers, whatever became of each - applied, superseded, a schema change or left for a later window. Divide the growth of kimmy_sync_pull_seconds_sum{{phase=\"apply\"}} by the growth of this for what applying one entry costs, whatever size the batches were.\n\
              # TYPE kimmy_sync_pulled_entries_total counter\n\
              kimmy_sync_pulled_entries_total {sync_pulled_entries}\n\
@@ -2907,6 +2946,9 @@ impl Metrics {
             register_state_differs = self.get(&self.register_state_differs),
             register_state_skipped_busy = readings.register_state_skipped_busy,
             sync_reset_ticks = self.get(&self.sync_reset_ticks),
+            cluster_push_notify_sent = self.get(&self.cluster_push_notify_sent),
+            cluster_push_notify_coalesced = self.get(&self.cluster_push_notify_coalesced),
+            cluster_push_notify_woke_pull = self.get(&self.cluster_push_notify_woke_pull),
             sync_pulled_entries = pulls.entries,
             sync_entry_wait_ahead = pulls.entry_wait_ahead,
             sync_ended_caught_up = pulls.contacts[kimmy_cluster::ContactEnd::CaughtUp.slot()],
@@ -3808,6 +3850,9 @@ mod tests {
         for _ in 0..137 {
             m.record_ddl_confirm_push();
         }
+        m.record_cluster_push_notify_sent(138);
+        m.record_cluster_push_notify_coalesced(139);
+        m.record_cluster_push_notify_woke_pull(140);
         for _ in 0..20 {
             m.record_tls_reload(true);
         }
@@ -4916,6 +4961,15 @@ kimmy_register_state_skipped_busy_total 8232
 # HELP kimmy_sync_reset_ticks_total Sync ticks scheduled by a reset rather than by cluster.sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once instead of waiting out the rest of the interval. Rising steadily, tick after tick, is a peer with a backlog deep enough to fill every tick's budget; it stops once that peer catches up or the contact instead hits the pull ceiling, which is never resumed this way.
 # TYPE kimmy_sync_reset_ticks_total counter
 kimmy_sync_reset_ticks_total 1
+# HELP kimmy_cluster_push_notify_sent_total Best-effort push-notify wake-up hints sent to peers after local commits.
+# TYPE kimmy_cluster_push_notify_sent_total counter
+kimmy_cluster_push_notify_sent_total 138
+# HELP kimmy_cluster_push_notify_coalesced_total Local commits or in-flight push-notify hints coalesced rather than sent individually.
+# TYPE kimmy_cluster_push_notify_coalesced_total counter
+kimmy_cluster_push_notify_coalesced_total 139
+# HELP kimmy_cluster_push_notify_woke_pull_total Replication pull ticks woken early by an inbound Notify hint ahead of this member's witnessed watermark.
+# TYPE kimmy_cluster_push_notify_woke_pull_total counter
+kimmy_cluster_push_notify_woke_pull_total 140
 # HELP kimmy_sync_pulled_entries_total Entries sync pulls carried from peers, whatever became of each - applied, superseded, a schema change or left for a later window. Divide the growth of kimmy_sync_pull_seconds_sum{phase=\"apply\"} by the growth of this for what applying one entry costs, whatever size the batches were.
 # TYPE kimmy_sync_pulled_entries_total counter
 kimmy_sync_pulled_entries_total 1105
@@ -5710,6 +5764,15 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             s.register_state_skipped_busy
         ));
         expect(&format!("kimmy_sync_reset_ticks_total {}\n", s.sync_reset_ticks));
+        expect(&format!("kimmy_cluster_push_notify_sent_total {}\n", s.cluster_push_notify_sent));
+        expect(&format!(
+            "kimmy_cluster_push_notify_coalesced_total {}\n",
+            s.cluster_push_notify_coalesced
+        ));
+        expect(&format!(
+            "kimmy_cluster_push_notify_woke_pull_total {}\n",
+            s.cluster_push_notify_woke_pull
+        ));
         expect(&format!("kimmy_sync_pulled_entries_total {}\n", s.sync_pulls.entries));
         expect(&format!("kimmy_sync_entry_wait_ahead_total {}\n", s.sync_pulls.entry_wait_ahead));
         for end in kimmy_cluster::ContactEnd::ALL {
@@ -6068,9 +6131,13 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // decide them, went with ADR-238.)
         assert_eq!(
             samples,
+            // Push-notify counters (`kimmy_cluster_push_notify_sent_total`,
+            // `kimmy_cluster_push_notify_coalesced_total`,
+            // `kimmy_cluster_push_notify_woke_pull_total`).
+            3
             // Since U1, the skipped-entries series for `clock_refused` and the one `origin="other"`
             // sample of `kimmy_sync_clock_refused_total` that exists before any origin is named.
-            2
+            + 2
             // `kimmy_sync_register_holes`, `kimmy_sync_register_stops`,
             // `kimmy_sync_register_answer_above_vector_total`, and
             // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.

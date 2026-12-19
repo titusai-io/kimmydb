@@ -2722,6 +2722,27 @@ impl TelemetryGuard {
             "Sync ticks scheduled by a reset rather than by sync_interval_secs: the previous tick ended a peer's contact still draining and this one resumed it at once.",
             sync_reset_ticks
         );
+        observe!(
+            u64_observable_counter,
+            "kimmy.cluster.push_notify.sent",
+            "{hint}",
+            "Best-effort push-notify wake-up hints sent to peers after local commits.",
+            cluster_push_notify_sent
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.cluster.push_notify.coalesced",
+            "{hint}",
+            "Local commits or in-flight push-notify hints coalesced rather than sent individually.",
+            cluster_push_notify_coalesced
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.cluster.push_notify.woke_pull",
+            "{wake}",
+            "Replication pull ticks woken early by an inbound Notify hint ahead of this member's witnessed watermark.",
+            cluster_push_notify_woke_pull
+        );
 
         // The embedding worker. Every one of these reads 0 on a node where the
         // worker is disabled, which is the distinction an operator is looking

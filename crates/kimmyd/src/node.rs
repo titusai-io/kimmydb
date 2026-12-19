@@ -3051,7 +3051,8 @@ async fn spawn_cluster(
     let guarded = hold.is_some();
     let (gate_tx, gate_rx) =
         tokio::sync::watch::channel::<Option<bool>>((!guarded).then_some(true));
-    let serve = kimmy_cluster::serve_with(
+    let pull_wake = config.cluster.push_notify_enabled.then(kimmy_cluster::PullWake::new);
+    let serve = kimmy_cluster::serve_with_wake(
         Arc::clone(&engine),
         listener,
         secret.clone(),
@@ -3060,6 +3061,7 @@ async fn spawn_cluster(
         Some(on_accept_error),
         cluster_tls,
         live.clone(),
+        pull_wake.clone(),
     );
     let serving = kimmy_task::supervise("replication_server", shutdown.clone(), serve);
     spawn_met_recorder(Arc::clone(&engine));
@@ -3236,6 +3238,33 @@ async fn spawn_cluster(
             register_repair_cooldown: Duration::from_secs(
                 config.cluster.register_repair_cooldown_secs,
             ),
+            push_notify_enabled: config.cluster.push_notify_enabled,
+            push_notify_debounce: Duration::from_millis(config.cluster.push_notify_debounce_ms),
+            pull_wake,
+            on_push_notify_sent: Some(Arc::new({
+                let state = Arc::downgrade(&state);
+                move |n| {
+                    if let Some(state) = state.upgrade() {
+                        state.metrics.record_cluster_push_notify_sent(n);
+                    }
+                }
+            })),
+            on_push_notify_coalesced: Some(Arc::new({
+                let state = Arc::downgrade(&state);
+                move |n| {
+                    if let Some(state) = state.upgrade() {
+                        state.metrics.record_cluster_push_notify_coalesced(n);
+                    }
+                }
+            })),
+            on_push_notify_woke_pull: Some(Arc::new({
+                let state = Arc::downgrade(&state);
+                move |n| {
+                    if let Some(state) = state.upgrade() {
+                        state.metrics.record_cluster_push_notify_woke_pull(n);
+                    }
+                }
+            })),
         },
     );
     let replicating = kimmy_task::supervise("replication", shutdown.clone(), {

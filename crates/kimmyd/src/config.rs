@@ -1057,6 +1057,16 @@ pub struct ClusterConfig {
     /// long a peer's answer that it holds a fact parked is remembered. With clustering
     /// on it must be at least `cluster.catch_up_wait_secs`.
     pub register_repair_cooldown_secs: u64,
+    /// Whether this member sends best-effort `Notify` wake-up hints on local commit
+    /// and wakes its pull loop early when a peer's hint is ahead of its witnessed
+    /// watermark. `true` by default; `false` reverts to pure timer-driven pulls
+    /// (`cluster.sync_interval_secs`). Periodic pull anti-entropy remains the sole
+    /// correctness mechanism either way.
+    pub push_notify_enabled: bool,
+    /// Debounce window (in milliseconds) for coalescing local commits before firing
+    /// best-effort `Notify` hints and minimum spacing between wake-triggered pull ticks.
+    /// Defaults to `25`. `0` fires immediately without waiting; at most `10000`.
+    pub push_notify_debounce_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1444,6 +1454,8 @@ impl Default for ClusterConfig {
             repair_max_documents: 2_000_000,
             repair_max_index_documents: 250_000,
             register_repair_cooldown_secs: 600,
+            push_notify_enabled: true,
+            push_notify_debounce_ms: kimmy_cluster::DEFAULT_PUSH_NOTIFY_DEBOUNCE.as_millis() as u64,
         }
     }
 }
@@ -1689,6 +1701,18 @@ impl Config {
             anyhow::bail!(
                 "cluster.discovery_interval_secs must be greater than zero; a node that never \
                  re-resolves its seeds would never see a peer that joined after it started"
+            );
+        }
+        if self.cluster.enabled
+            && self.cluster.push_notify_debounce_ms > kimmy_cluster::MAX_PUSH_NOTIFY_DEBOUNCE_MS
+        {
+            anyhow::bail!(
+                "cluster.push_notify_debounce_ms ({}) must be at most {} (ten seconds); it is a \
+                 short coalescing window for push-notify wake-up hints, and periodic pulls \
+                 handle longer intervals (set cluster.push_notify_enabled = false to disable \
+                 push-notify)",
+                self.cluster.push_notify_debounce_ms,
+                kimmy_cluster::MAX_PUSH_NOTIFY_DEBOUNCE_MS
             );
         }
 
@@ -2968,6 +2992,38 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
         // Below the wait is accepted when clustering is off.
         cfg.cluster.enabled = false;
         cfg.cluster.register_repair_cooldown_secs = 30;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn push_notify_defaults_parse_and_debounce_bounds_are_validated() {
+        let cfg = Config::default();
+        assert!(cfg.cluster.push_notify_enabled, "on by default");
+        assert_eq!(cfg.cluster.push_notify_debounce_ms, 25);
+
+        let parsed: Config = toml::from_str(
+            "[cluster]\npush_notify_enabled = false\npush_notify_debounce_ms = 50\n",
+        )
+        .unwrap();
+        assert!(!parsed.cluster.push_notify_enabled);
+        assert_eq!(parsed.cluster.push_notify_debounce_ms, 50);
+
+        let mut cfg = valid();
+        cfg.cluster.enabled = true;
+        cfg.cluster.seeds = vec!["dns:seeds.internal".parse().unwrap()];
+        cfg.cluster.cluster_secret = Some("shared".into());
+
+        cfg.cluster.push_notify_debounce_ms = 0;
+        cfg.validate().unwrap();
+        cfg.cluster.push_notify_debounce_ms = kimmy_cluster::MAX_PUSH_NOTIFY_DEBOUNCE_MS;
+        cfg.validate().unwrap();
+
+        cfg.cluster.push_notify_debounce_ms = kimmy_cluster::MAX_PUSH_NOTIFY_DEBOUNCE_MS + 1;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cluster.push_notify_debounce_ms"), "unhelpful error: {err}");
+
+        // Accepted when clustering is off.
+        cfg.cluster.enabled = false;
         cfg.validate().unwrap();
     }
 
