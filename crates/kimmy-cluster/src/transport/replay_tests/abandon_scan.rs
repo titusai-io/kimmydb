@@ -33,8 +33,8 @@ fn the_loop_settles(catch_up: &CatchUp, me: &Engine, reached: &[&Engine]) {
         .iter()
         .map(|peer| crate::catchup::Reached {
             node: peer.node_id(),
-            servable: peer.version_vector().unwrap(),
-            witnessed: peer.witnessed_vector().unwrap(),
+            servable: peer.figure_vector().unwrap(),
+            witnessed: peer.witnessed_figure().unwrap(),
             facts: None,
         })
         .collect();

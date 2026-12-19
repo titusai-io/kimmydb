@@ -713,7 +713,7 @@ fn a_rule_would_hold(
     let dir = tempfile::tempdir().unwrap();
     let other = CatchUp::open(dir.path(), Duration::from_secs(120));
     other.mark(crate::facts::CatchUpReason::Restored).unwrap();
-    let (witnessed, servable) = (b.witnessed_vector().unwrap(), b.version_vector().unwrap());
+    let (witnessed, servable) = (b.witnessed_figure().unwrap(), b.figure_vector().unwrap());
     let live: std::collections::BTreeSet<NodeId> = [a].into();
     let since = other.marks_seen();
     let decision = other.evaluate(&crate::catchup::Tick {
@@ -1078,8 +1078,8 @@ impl Probe {
     fn ticks_reaching(&self, of: &Engine) -> crate::catchup::Decision {
         let reached = [crate::catchup::Reached {
             node: of.node_id(),
-            servable: of.version_vector().unwrap(),
-            witnessed: of.witnessed_vector().unwrap(),
+            servable: of.figure_vector().unwrap(),
+            witnessed: of.witnessed_figure().unwrap(),
             facts: None,
         }];
         judges_reaching(&self.b, &self.catch_up, of.node_id(), &reached)
@@ -1274,8 +1274,8 @@ async fn a_member_with_its_own_event_parked_stays_gated_until_it_is_released() {
     );
     let reaching_s = [crate::catchup::Reached {
         node: p.s.node_id(),
-        servable: p.s.version_vector().unwrap(),
-        witnessed: p.s.witnessed_vector().unwrap(),
+        servable: p.s.figure_vector().unwrap(),
+        witnessed: p.s.witnessed_figure().unwrap(),
         facts: None,
     }];
     a_rule_would_hold(&p.b, p.s.node_id(), &reaching_s, begun);
@@ -1292,8 +1292,8 @@ async fn a_member_with_its_own_event_parked_stays_gated_until_it_is_released() {
     assert!(!p.parked(), "premise: the holder releases the binding");
     let reaching_h = [crate::catchup::Reached {
         node: p.holder.node_id(),
-        servable: p.holder.version_vector().unwrap(),
-        witnessed: p.holder.witnessed_vector().unwrap(),
+        servable: p.holder.figure_vector().unwrap(),
+        witnessed: p.holder.witnessed_figure().unwrap(),
         facts: None,
     }];
     let later = past + Duration::from_secs(1);
@@ -1670,8 +1670,8 @@ async fn a_member_held_by_its_own_parked_event_says_so_periodically() {
     let reached = [
         crate::catchup::Reached {
             node: p.s.node_id(),
-            servable: p.s.version_vector().unwrap(),
-            witnessed: p.s.witnessed_vector().unwrap(),
+            servable: p.s.figure_vector().unwrap(),
+            witnessed: p.s.witnessed_figure().unwrap(),
             facts: None,
         },
         bare,
@@ -1812,8 +1812,8 @@ async fn a_failed_apply_of_what_was_kept_fails_no_round_and_is_made_again() {
         (holds(&w.b, "items", 901), holds(&w.b, STAGE, 4));
     let reached = [crate::catchup::Reached {
         node: sender.node_id(),
-        servable: sender.version_vector().unwrap(),
-        witnessed: sender.witnessed_vector().unwrap(),
+        servable: sender.figure_vector().unwrap(),
+        witnessed: sender.witnessed_figure().unwrap(),
         facts: None,
     }];
     judges_at(&w.b, &w.catch_up, sender.node_id(), &reached, std::time::Instant::now());
@@ -2109,8 +2109,8 @@ async fn what_was_kept_and_cannot_be_read_fails_no_round_and_is_named() {
     contact(&w.b, &sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     let reached = [crate::catchup::Reached {
         node: sender.node_id(),
-        servable: sender.version_vector().unwrap(),
-        witnessed: sender.witnessed_vector().unwrap(),
+        servable: sender.figure_vector().unwrap(),
+        witnessed: sender.witnessed_figure().unwrap(),
         facts: None,
     }];
     judges_at(
@@ -2809,8 +2809,8 @@ async fn what_was_kept_and_stops_for_another_cause_holds_the_member_until_it_is_
     contact(&w.b, &w.sender, Some(&w.catch_up), &mut stalls, REQUEST_TIMEOUT).await;
     let reached = [crate::catchup::Reached {
         node: w.sender.node_id(),
-        servable: w.sender.version_vector().unwrap(),
-        witnessed: w.sender.witnessed_vector().unwrap(),
+        servable: w.sender.figure_vector().unwrap(),
+        witnessed: w.sender.witnessed_figure().unwrap(),
         facts: None,
     }];
     assert_eq!(w.catch_up.owed_members(), Vec::new(), "premise: no peer owes");
@@ -2852,8 +2852,8 @@ async fn what_was_kept_and_stops_for_another_cause_holds_the_member_until_it_is_
     assert!(w.b.get_collection("shop", "late").is_ok(), "premise: the pull brought `late`");
     let reached = [crate::catchup::Reached {
         node: w.holder.node_id(),
-        servable: w.holder.version_vector().unwrap(),
-        witnessed: w.holder.witnessed_vector().unwrap(),
+        servable: w.holder.figure_vector().unwrap(),
+        witnessed: w.holder.witnessed_figure().unwrap(),
         facts: None,
     }];
     let later = judged_at + crate::catchup::WARN_EVERY + wait + wait;
