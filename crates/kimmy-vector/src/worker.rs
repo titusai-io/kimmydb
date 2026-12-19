@@ -1185,6 +1185,9 @@ impl EmbeddingWorker {
                     {
                         return Err(stopped(reason));
                     }
+                    if let Some(token) = stream.take_filtered_checkpoint() {
+                        pending.hold(token, Instant::now());
+                    }
                     self.flush(&mut pending).await?;
                     let cause = stream.ended_by().map_or_else(
                         || "the stream closed with no storage error recorded".to_owned(),
@@ -1195,8 +1198,15 @@ impl EmbeddingWorker {
                 Ok(Err(infallible)) => match infallible {},
                 Err(_) => {
                     // The combined deadline: whichever of the batch wait and
-                    // the position wait is due, one flush serves both.
+                    // the position wait is due, one flush serves both. Any
+                    // entries the change stream filtered out (such as hidden
+                    // stage writes during a replacing `$out`) still advance
+                    // the held position so a quiet cluster does not fall behind
+                    // oplog retention on restart.
                     let now = Instant::now();
+                    if let Some(token) = stream.take_filtered_checkpoint() {
+                        pending.hold(token, now);
+                    }
                     if pending.deadline(self.batching.max_wait).is_some_and(|due| due <= now) {
                         self.flush(&mut pending).await?;
                     }
@@ -9097,5 +9107,152 @@ pub(crate) mod tests {
             .await
             .expect("shutdown ends Retry::forever")
             .unwrap();
+    }
+
+    /// Filtered-out entries on the cluster stream (such as hidden stage writes during a replacing
+    /// `$out`) must still advance the persisted consumer position so that oplog retention on an
+    /// otherwise quiet cluster does not expire the old position and force a full rescan on
+    /// restart, while staying quiet (no repeated commits) once the checkpoint has landed.
+    #[tokio::test]
+    async fn filtered_entries_advance_the_checkpoint_and_restart_resumes_without_rescan() {
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                test_hooks::TICK.with(|t| t.set(None));
+                test_hooks::POSITION.with(|t| t.set(None));
+            }
+        }
+        let _reset = ResetHooks;
+        test_hooks::TICK.with(|t| t.set(Some(Duration::from_millis(25))));
+        test_hooks::POSITION.with(|t| t.set(Some(Duration::from_millis(25))));
+
+        let (engine, coll, mut worker, _dir) = setup().await;
+        let fake = FakeProvider::new(4);
+        worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+        let id1 =
+            engine.insert(&coll, doc! { "_id": "first", "title": "before quiet fill" }).unwrap();
+
+        let running = tokio::spawn(async move { worker.run().await });
+        // Wait until the worker has recorded the checkpoint for `first` (and its vector write).
+        let deadline_wait = Instant::now() + Duration::from_secs(3);
+        let pos_before = loop {
+            let latest = last_entry(&engine).stamp.hlc;
+            if embedded_ids(&engine, &coll, std::slice::from_ref(&id1)) == 1
+                && let Some(pos) = engine.consumer_position(CONSUMER).unwrap()
+                && pos.hlc >= latest
+            {
+                break pos;
+            }
+            assert!(
+                Instant::now() < deadline_wait,
+                "premise: consumer position settled on first document and its vectors"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        // Write filtered-out entries: an unbound stage collection's creation and inserts are
+        // filtered by ChangeStream::in_scope and never yielded to the worker.
+        let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0);
+        let stage = engine
+            .create_stage(
+                "app",
+                "orders.__stg.quiet_fill",
+                kimmy_core::MergePolicy::Document,
+                deadline,
+            )
+            .unwrap();
+        for i in 0..10i64 {
+            engine.insert(&stage, doc! { "_id": i, "body": "staged" }).unwrap();
+        }
+        let stage_last = last_entry(&engine).stamp;
+        assert!(
+            stage_last.hlc > pos_before.hlc,
+            "premise: stage writes are stamped after the previous checkpoint"
+        );
+
+        let advanced =
+            position_advances_past_for(&engine, Some(pos_before.clone()), Duration::from_secs(3))
+                .await;
+        assert!(
+            advanced,
+            "filtered-out stage entries must advance the stored consumer position past {:?}",
+            pos_before.hlc
+        );
+        let pos_after = engine
+            .consumer_position(CONSUMER)
+            .unwrap()
+            .expect("checkpoint stored after filtered entries");
+        assert!(
+            pos_after.hlc >= stage_last.hlc,
+            "stored checkpoint ({:?}) must reach the last filtered entry ({:?})",
+            pos_after.hlc,
+            stage_last.hlc
+        );
+
+        // Once the checkpoint has landed, an idle worker must not keep writing commits.
+        let commits_after_checkpoint = engine.commits();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.commits(),
+            commits_after_checkpoint,
+            "idle turns after a filtered-entry checkpoint must not write extra commits"
+        );
+        running.abort();
+        let _ = running.await;
+
+        // Collect all oplog entries below the newest retained entry (`stage_last`): the old
+        // `pos_before` is now expired, while `pos_after` remains valid.
+        engine
+            .collect_garbage_at(
+                stage_last.hlc.wall_ms + 1_000_000,
+                kimmy_storage::RetentionPolicy::new(0, u64::MAX),
+            )
+            .unwrap();
+        let old_refused =
+            engine.watch(WatchScope::Cluster, WatchOptions::wake_up(Some(pos_before.clone())));
+        assert!(
+            matches!(&old_refused, Err(e) if is_lost_position(e)),
+            "premise: retention collected the pre-fill position: {:?}",
+            old_refused.as_ref().err()
+        );
+        drop(old_refused);
+
+        // Restarting a fresh worker must resume from `pos_after` without falling back to a
+        // full rescan (only one stream open, with resume_after set and start_at None).
+        let mut worker2 = EmbeddingWorker::new(Arc::clone(&engine));
+        let fake2 = FakeProvider::new(4);
+        worker2.set_provider(coll.id.0, Arc::clone(&fake2) as Arc<dyn EmbeddingProvider>);
+        let opened2 = Arc::clone(&worker2.opened);
+        let running2 = tokio::spawn(async move { worker2.run().await });
+
+        let id2 = engine.insert(&coll, doc! { "_id": "second", "title": "after restart" }).unwrap();
+        for _ in 0..2_000 {
+            if embedded_ids(&engine, &coll, std::slice::from_ref(&id2)) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(embedded_ids(&engine, &coll, std::slice::from_ref(&id2)), 1);
+        running2.abort();
+        let _ = running2.await;
+
+        let opens = opened2.lock().unwrap().clone();
+        assert_eq!(
+            opens.len(),
+            1,
+            "restarted worker must resume cleanly without reopening for a lost-position rescan: {opens:?}"
+        );
+        assert!(
+            opens[0].resume_after.as_ref().is_some_and(|t| t.hlc >= stage_last.hlc)
+                && opens[0].start_at.is_none(),
+            "restarted worker must resume at or after the filtered-entry checkpoint: {:?}",
+            opens[0]
+        );
+        let inputs2 = fake2.inputs.lock().unwrap().clone();
+        assert!(
+            inputs2.iter().any(|s| s.contains("after restart"))
+                && !inputs2.iter().any(|s| s.contains("before quiet fill")),
+            "restarted worker must embed only post-restart documents: {inputs2:?}"
+        );
     }
 }
