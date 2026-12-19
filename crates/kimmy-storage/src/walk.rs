@@ -18,18 +18,20 @@
 //! deadline, or when the storage has failed, which is when
 //! [`Engine::is_stopping`] turns.
 //!
-//! **A write transaction's walks do not stop**, with one exception. It holds
+//! **A write transaction's walks do not stop**, with two exceptions. It holds
 //! the single writer, so `close_writes` bounds it: the stop waits for it up to
 //! its cap and refuses a clean exit past that (ADR-192). Its tables are opened
 //! with [`WalkStop::in_write`], and each place that does is listed in the
-//! guard. The exception is the gather of the keys of an index range that an
-//! `update`, a `delete` or a `find_and_modify` makes before it reads a document
-//! (`index::scan_range_in_write`), which is as long as the range and nothing
-//! else bounds: it is a [`WalkScope::Request`] walk, so it ends at the drain's
-//! deadline and at the request's own deadline, with nothing of the transaction
-//! written. Where the request has already committed a chunk the deadline is set
-//! aside (ADR-192) and only the engine's stop reaches it, which ends the
-//! request as ADR-192 says of any stop after a commit.
+//! guard. The exceptions are the index walks that an `update`, a `delete` or a
+//! `find_and_modify` runs to find candidate keys inside the write transaction
+//! (`index::scan_range_in_write` for an inexact range gather and
+//! `index::visit_exact_keys_in_write` for a streamed exact probe), which are as
+//! long as the range and nothing else bounds: both are [`WalkScope::Request`]
+//! walks, so they end at the drain's deadline and at the request's own
+//! deadline, with nothing of the transaction written. Where the request has
+//! already committed a chunk the deadline is set aside (ADR-192) and only the
+//! engine's stop reaches them, which ends the request as ADR-192 says of any
+//! stop after a commit.
 //!
 //! The guard in `tests/walks_stop.rs` holds the storage crate to this: every
 //! function that iterates a table is listed as a stop-aware walk or as a
@@ -859,7 +861,7 @@ mod tests {
             }),
             // covers: index::exact_one_run_in_write, index::has_entries_at
             ("a filtered write's exact single probe", |e, c| {
-                let index = c.index("by_n").unwrap();
+                let index = c.index("by_u").unwrap();
                 let k = kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap();
                 let mut hi = k.clone();
                 hi.push(0xFF);
@@ -882,7 +884,7 @@ mod tests {
                 };
                 let candidates = crate::Candidates::Index {
                     index_id: index.id,
-                    ranges: vec![probe(1), probe(2)],
+                    ranges: vec![probe(2), probe(5), probe(8)],
                     both_bounds: false,
                     exact: true,
                 };

@@ -801,8 +801,9 @@ impl Engine {
             Candidates::Keys(keys) => lookup(keys.clone(), &mut matches)?,
             Candidates::Index { index_id, ranges, both_bounds, exact } => {
                 // Re-read the index definition inside the write transaction: a
-                // dropped index or a concurrent multikey flip (when intersecting
-                // both bounds) falls back to a collection scan.
+                // dropped or redefined index, a replaced collection, or a
+                // concurrent multikey flip (when intersecting both bounds)
+                // falls back to a collection scan.
                 let sound = self.index_usable_in_write(txn, coll, *index_id, *both_bounds)?;
                 if sound && *exact {
                     index::visit_exact_keys_in_write(
@@ -864,12 +865,20 @@ impl Engine {
         index_id: u32,
         both_bounds: bool,
     ) -> Result<bool> {
+        let Some(planned) = coll.index_by_id(index_id) else {
+            return Ok(false);
+        };
         let collections = txn.open_table(tables::COLLECTIONS)?;
         let Some(raw) = collections.get((coll.db.as_str(), coll.name.as_str()))? else {
             return Ok(false);
         };
         let fresh: CollectionMeta = serde_json::from_slice(raw.value())?;
-        Ok(fresh.index_by_id(index_id).is_some_and(|i| !(both_bounds && i.multikey)))
+        if fresh.id != coll.id {
+            return Ok(false);
+        }
+        Ok(fresh
+            .index_by_id(index_id)
+            .is_some_and(|i| !(both_bounds && i.multikey) && planned.differences(i).is_empty()))
     }
 
     /// Write the chosen document's new state and return its oplog entry, or
@@ -3462,5 +3471,345 @@ mod tests {
             "unkeyed document must be visited and updated by single exact probe"
         );
         assert_eq!(engine.unkeyed_count(&coll, index.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn recreated_same_name_compound_index_between_chunks_falls_back_to_scan() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        engine.set_multi_chunk_docs(2);
+        engine.create_collection("app", "jobs").unwrap();
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("status")],
+                false,
+                Some("idx".into()),
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let batch: Vec<Document> = (0..4_i64)
+            .map(|id| doc! { "_id": id, "status": "open", "seq": id, "v": 0_i64 })
+            .collect();
+        engine.insert_many(&coll, batch).unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+
+        let index = coll.index("idx").unwrap();
+        let lower = kimmy_core::keyenc::encode_compound_ordered(&[(
+            bson::Bson::String("open".into()),
+            false,
+        )])
+        .unwrap();
+        let mut upper = lower.clone();
+        upper.push(0xFF);
+        let candidates = Candidates::Index {
+            index_id: index.id,
+            ranges: vec![(lower, upper)],
+            both_bounds: false,
+            exact: true,
+        };
+
+        let racer = Arc::clone(&engine);
+        crate::sync::race_hooks::at(crate::sync::race_hooks::Race::BetweenChunks, move || {
+            racer.drop_index("app", "jobs", "idx").unwrap();
+            racer
+                .create_index(
+                    "app",
+                    "jobs",
+                    vec![
+                        kimmy_core::IndexField::ascending("status"),
+                        kimmy_core::IndexField::ascending("seq"),
+                    ],
+                    false,
+                    Some("idx".into()),
+                )
+                .unwrap();
+        });
+
+        let calls = AtomicUsize::new(0);
+        let spec = TestSpec {
+            matches: |d: &Document| d.get_str("status").is_ok_and(|s| s == "open"),
+            compare: |_: &Document, _: &Document| Ordering::Equal,
+            apply: |d: &Document| {
+                let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                if n > 10 {
+                    return Err(format!("exceeded apply cap ({n}) on {d:?}"));
+                }
+                let mut next = d.clone();
+                let v = d.get_i64("v").unwrap_or(0);
+                next.insert("v", v + 1);
+                Ok(Some(next))
+            },
+            upsert: None,
+        };
+
+        let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+        assert_eq!((out.matched, out.modified, out.commits), (4, 4, 2));
+        for id in 0..4_i64 {
+            let doc = engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap();
+            assert_eq!(doc.get_i64("v").unwrap(), 1, "id {id} must be updated exactly once");
+        }
+    }
+
+    #[test]
+    fn recreated_same_name_index_with_different_definition_falls_back_to_scan() {
+        let (engine, _coll, _dir) = engine();
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("status")],
+                false,
+                Some("idx".into()),
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let batch: Vec<Document> = (0..5_i64)
+            .map(|id| doc! { "_id": id, "status": "open", "other": "x", "v": 0_i64 })
+            .collect();
+        engine.insert_many(&coll, batch).unwrap();
+        let planned_coll = engine.get_collection("app", "jobs").unwrap();
+
+        let index = planned_coll.index("idx").unwrap();
+        let lower = kimmy_core::keyenc::encode_compound_ordered(&[(
+            bson::Bson::String("open".into()),
+            false,
+        )])
+        .unwrap();
+        let mut upper = lower.clone();
+        upper.push(0xFF);
+        let candidates = Candidates::Index {
+            index_id: index.id,
+            ranges: vec![(lower, upper)],
+            both_bounds: false,
+            exact: true,
+        };
+
+        let matching = |delta: i64| TestSpec {
+            matches: |d: &Document| d.get_str("status").is_ok_and(|s| s == "open"),
+            compare: |_: &Document, _: &Document| Ordering::Equal,
+            apply: move |d: &Document| {
+                let mut next = d.clone();
+                let v = d.get_i64("v").unwrap_or(0);
+                next.insert("v", v + delta);
+                Ok(Some(next))
+            },
+            upsert: None,
+        };
+
+        // Recreate under the same name on a different field.
+        engine.drop_index("app", "jobs", "idx").unwrap();
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("other")],
+                false,
+                Some("idx".into()),
+            )
+            .unwrap();
+        let out = engine.modify_where(&planned_coll, &candidates, &matching(1), None).unwrap();
+        assert_eq!((out.matched, out.modified), (5, 5), "different-field recreate must fall back");
+
+        // Recreate under the same name with a narrower partial filter.
+        engine.drop_index("app", "jobs", "idx").unwrap();
+        engine
+            .create_index_with(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("status")],
+                false,
+                Default::default(),
+                Some("idx".into()),
+                None,
+                Some(doc! { "flag": true }),
+            )
+            .unwrap();
+        let out = engine.modify_where(&planned_coll, &candidates, &matching(10), None).unwrap();
+        assert_eq!((out.matched, out.modified), (5, 5), "narrower partial filter must fall back");
+
+        // Recreate under the same name with opposite sort direction.
+        engine.drop_index("app", "jobs", "idx").unwrap();
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::descending("status")],
+                false,
+                Some("idx".into()),
+            )
+            .unwrap();
+        let out = engine.modify_where(&planned_coll, &candidates, &matching(100), None).unwrap();
+        assert_eq!((out.matched, out.modified), (5, 5), "reversed direction must fall back");
+
+        for id in 0..5_i64 {
+            let doc = engine.get(&planned_coll, &DocId::Int64(id)).unwrap().unwrap();
+            assert_eq!(doc.get_i64("v").unwrap(), 111, "id {id}");
+        }
+
+        // Defense-in-depth checks on `index_usable_in_write`: a collection whose
+        // standing id differs from `coll.id`, or an `index_id` absent from `coll`,
+        // is rejected.
+        let fresh_coll = engine.get_collection("app", "jobs").unwrap();
+        let mut wrong_id = fresh_coll.clone();
+        wrong_id.id = kimmy_core::CollectionId(fresh_coll.id.0 ^ 1);
+        let txn = engine.db().begin_write().unwrap();
+        assert!(!engine.index_usable_in_write(&txn, &wrong_id, index.id, false).unwrap());
+        assert!(!engine.index_usable_in_write(&txn, &fresh_coll, index.id ^ 1, false).unwrap());
+        txn.abort().unwrap();
+
+        // Defense-in-depth on `visit_exact_keys_in_write`: both the single-run
+        // and merged-run walkers require exact key equality (`k == lower`), so a
+        // prefix key never matches longer compound entries even when `upper`
+        // extends past continuations.
+        engine.drop_index("app", "jobs", "idx").unwrap();
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![
+                    kimmy_core::IndexField::ascending("status"),
+                    kimmy_core::IndexField::ascending("other"),
+                ],
+                false,
+                Some("idx".into()),
+            )
+            .unwrap();
+        let compound_coll = engine.get_collection("app", "jobs").unwrap();
+        let compound_idx = compound_coll.index("idx").unwrap();
+        let prefix = kimmy_core::keyenc::encode_compound_ordered(&[(
+            bson::Bson::String("open".into()),
+            false,
+        )])
+        .unwrap();
+        let mut prefix_hi = prefix.clone();
+        prefix_hi.push(0xFF);
+        let other_prefix = kimmy_core::keyenc::encode_compound_ordered(&[(
+            bson::Bson::String("closed".into()),
+            false,
+        )])
+        .unwrap();
+        let mut other_hi = other_prefix.clone();
+        other_hi.push(0xFF);
+        let txn = engine.db().begin_write().unwrap();
+        let mut visited_single = 0usize;
+        crate::index::visit_exact_keys_in_write(
+            &engine,
+            &txn,
+            compound_coll.id,
+            compound_idx.id,
+            &[(prefix.clone(), prefix_hi.clone())],
+            None,
+            |_| {
+                visited_single += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(visited_single, 0, "single exact walker must reject longer compound keys");
+        let mut visited_merged = 0usize;
+        crate::index::visit_exact_keys_in_write(
+            &engine,
+            &txn,
+            compound_coll.id,
+            compound_idx.id,
+            &[(other_prefix, other_hi), (prefix, prefix_hi)],
+            None,
+            |_| {
+                visited_merged += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(visited_merged, 0, "merged exact walker must reject longer compound keys");
+        txn.abort().unwrap();
+    }
+
+    #[test]
+    fn exact_index_streaming_mutating_indexed_field_across_chunks() {
+        let (engine, _coll, _dir) = engine();
+        engine.set_multi_chunk_docs(3);
+        engine
+            .create_index(
+                "app",
+                "jobs",
+                vec![kimmy_core::IndexField::ascending("status")],
+                false,
+                Some("status_1".into()),
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let batch: Vec<Document> =
+            (0..10_i64).map(|id| doc! { "_id": id, "status": "open", "v": 0_i64 }).collect();
+        engine.insert_many(&coll, batch).unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+
+        let index = coll.index("status_1").unwrap();
+        let encode = |s: &str| {
+            let k = kimmy_core::keyenc::encode_compound_ordered(&[(
+                bson::Bson::String(s.into()),
+                false,
+            )])
+            .unwrap();
+            let mut hi = k.clone();
+            hi.push(0xFF);
+            (k, hi)
+        };
+
+        // Single exact probe mutating the indexed field ("open" -> "closed") across chunks.
+        let one = Candidates::Index {
+            index_id: index.id,
+            ranges: vec![encode("open")],
+            both_bounds: false,
+            exact: true,
+        };
+        let hold_one = KeyLog::new();
+        let spec_one = Held {
+            inner: Operators::new(doc! { "$set": { "status": "closed" }, "$inc": { "v": 1_i64 } }),
+            hold: &hold_one,
+        };
+        let out = engine.modify_where(&coll, &one, &spec_one, None).unwrap();
+        assert_eq!((out.matched, out.modified, out.commits), (10, 10, 4));
+        assert_eq!(hold_one.takes.get(), 0, "exact single probe must gather zero keys");
+        for id in 0..10_i64 {
+            let doc = engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap();
+            assert_eq!(doc.get_str("status").unwrap(), "closed", "id {id}");
+            assert_eq!(doc.get_i64("v").unwrap(), 1, "id {id}");
+        }
+        let rerun = engine.modify_where(&coll, &one, &spec_one, None).unwrap();
+        assert_eq!((rerun.matched, rerun.modified, rerun.commits), (0, 0, 0));
+
+        // Exact `$in: ["open", "retry"]` mutating "open" -> "retry" across chunks: moved entries
+        // under "retry" sit at or below the chunk watermark `after`, so each document is updated
+        // exactly once.
+        let union_batch: Vec<Document> = (10..20_i64)
+            .map(|id| {
+                let status = if id % 2 == 0 { "open" } else { "retry" };
+                doc! { "_id": id, "status": status, "v": 0_i64 }
+            })
+            .collect();
+        engine.insert_many(&coll, union_batch).unwrap();
+        let coll = engine.get_collection("app", "jobs").unwrap();
+        let mut ranges = vec![encode("open"), encode("retry")];
+        ranges.sort();
+        let union =
+            Candidates::Index { index_id: index.id, ranges, both_bounds: false, exact: true };
+        let hold_union = KeyLog::new();
+        let spec_union = Held {
+            inner: Operators::new(doc! { "$set": { "status": "retry" }, "$inc": { "v": 1_i64 } }),
+            hold: &hold_union,
+        };
+        let out_u = engine.modify_where(&coll, &union, &spec_union, None).unwrap();
+        assert_eq!((out_u.matched, out_u.modified, out_u.commits), (10, 10, 4));
+        assert_eq!(hold_union.takes.get(), 0, "exact $in union must gather zero keys");
+        for id in 10..20_i64 {
+            let doc = engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap();
+            assert_eq!(doc.get_str("status").unwrap(), "retry", "id {id}");
+            assert_eq!(doc.get_i64("v").unwrap(), 1, "id {id} must be updated once");
+        }
     }
 }

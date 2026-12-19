@@ -590,6 +590,113 @@ fn the_other_paths_of_a_write_take_no_lease_and_touch_no_pool() {
 }
 
 #[test]
+fn exact_index_write_past_free_window_streams_with_zero_limit_and_zero_pool() {
+    // More than `FREE` (10,000) documents under a single exact key (`status: "pending"`), with a
+    // zero request limit and a zero pool: both a single-document queue claim (`multi: false`, plus
+    // `find_and_modify`) and `multi: true` updates over single-probe and `$in` exact plans must
+    // stream directly without gathering keys or refusing with 413/503.
+    let dir = tempfile::tempdir().unwrap();
+    let state = live_state(&dir);
+    state.set_aggregate_memory(AggregateMemory::new(0, 0));
+    state.engine.create_collection("app", "jobs").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "jobs",
+            vec![kimmy_storage::IndexField::ascending("status")],
+            false,
+            None,
+        )
+        .unwrap();
+    let meta = state.engine.get_collection("app", "jobs").unwrap();
+    let pending = (FREE + 105) as i64;
+    let retry = 100_i64;
+    let mut docs = Vec::with_capacity((pending + retry) as usize);
+    for i in 0..pending {
+        if i == pending - 1 {
+            docs.push(doc! { "_id": i, "status": "pending", "target": true });
+        } else {
+            docs.push(doc! { "_id": i, "status": "pending" });
+        }
+    }
+    for i in pending..(pending + retry) {
+        docs.push(doc! { "_id": i, "status": "retry" });
+    }
+    state.engine.insert_many(&meta, docs).unwrap();
+
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    key_hooks::after_each_key(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let pool = pool_of(&state);
+
+    // Single-document claim (`multi: false`) on a queue deeper than `FREE`.
+    let claim = update(
+        &state,
+        &root(),
+        "app",
+        "jobs",
+        &json!({ "$set": { "status": "claimed" } }),
+        write(json!({ "status": "pending" }), false),
+    )
+    .unwrap();
+    assert_eq!((&claim["matched"], &claim["modified"]), (&json!(1), &json!(1)));
+
+    // `find_and_modify` streaming past > `FREE` index entries to match the tail document.
+    let fam = find_and_modify(
+        &state,
+        &root(),
+        "app",
+        "jobs",
+        FindAndModifySpec {
+            filter: Some(json!({ "status": "pending", "target": true })),
+            update: Some(json!({ "$set": { "status": "claimed" } })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((&fam["matched"], &fam["modified"]), (&json!(1), &json!(1)));
+
+    // `multi: true` update over all remaining > 10,000 pending documents.
+    let remaining_pending = pending - 2;
+    assert!(remaining_pending as usize > FREE);
+    let multi = update(
+        &state,
+        &root(),
+        "app",
+        "jobs",
+        &json!({ "$set": { "x": 1 } }),
+        write(json!({ "status": "pending" }), true),
+    )
+    .unwrap();
+    assert_eq!(
+        (&multi["matched"], &multi["modified"]),
+        (&json!(remaining_pending), &json!(remaining_pending))
+    );
+
+    // `multi: true` update over an exact `$in` union of > 10,000 documents.
+    let union_total = remaining_pending + retry;
+    let union = update(
+        &state,
+        &root(),
+        "app",
+        "jobs",
+        &json!({ "$set": { "y": 1 } }),
+        write(json!({ "status": { "$in": ["pending", "retry"] } }), true),
+    )
+    .unwrap();
+    assert_eq!((&union["matched"], &union["modified"]), (&json!(union_total), &json!(union_total)));
+
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "exact streaming past FREE must gather zero keys");
+    assert_eq!(
+        (pool.used(), pool.limit_refusals(), pool.pool_refusals(), pool.holders()),
+        (0, 0, 0, 0)
+    );
+}
+
+#[test]
 fn a_write_gives_its_lease_back_on_every_way_out() {
     let dir = tempfile::tempdir().unwrap();
     let state = indexed(&dir, 10_101, 64 << 20, 64 << 20);
