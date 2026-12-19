@@ -3657,7 +3657,7 @@ mod tests {
         let fresh_coll = engine.get_collection("app", "jobs").unwrap();
         let mut wrong_id = fresh_coll.clone();
         wrong_id.id = kimmy_core::CollectionId(fresh_coll.id.0 ^ 1);
-        let txn = engine.db().begin_write().unwrap();
+        let txn = engine.begin_write(WriterHolder::Write).unwrap();
         assert!(!engine.index_usable_in_write(&txn, &wrong_id, index.id, false).unwrap());
         assert!(!engine.index_usable_in_write(&txn, &fresh_coll, index.id ^ 1, false).unwrap());
         txn.abort().unwrap();
@@ -3695,7 +3695,7 @@ mod tests {
         .unwrap();
         let mut other_hi = other_prefix.clone();
         other_hi.push(0xFF);
-        let txn = engine.db().begin_write().unwrap();
+        let txn = engine.begin_write(WriterHolder::Write).unwrap();
         let mut visited_single = 0usize;
         crate::index::visit_exact_keys_in_write(
             &engine,
