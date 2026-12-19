@@ -2153,3 +2153,510 @@ fn parent_drop_reconfig_with_swept_dead_chunk_then_disable_retires_shadow() {
     );
     assert_register_state_matches("swept dead chunk maxw recheck on disable", &order_d, &order_b);
 }
+
+#[test]
+fn parent_kept_by_page_does_not_spare_empty_shadow_on_sweep_or_source_walk() {
+    let (sender, _ds) = engine();
+    let (receiver, _dr) = engine();
+
+    let orders = sender.create_collection(DB, COLL).unwrap();
+    sender.configure_vectors(DB, COLL, byo_config()).unwrap();
+    let (_, s1) = sender.insert_stamped(&orders, doc! { "_id": 1i64, "text": "old" }).unwrap();
+    let shadow_s = sender.get_collection(DB, &shadow_name()).unwrap();
+    sender.put_vectors(&shadow_s, &DocId::Int64(1), &[chunk_of(1, s1.hlc, "old")]).unwrap();
+    quiesce(&[&sender, &receiver]);
+
+    // Sender drops parent at P and recreates parent at R > P (no vectors, no shadow).
+    later();
+    assert!(sender.drop_collection(DB, COLL).unwrap());
+    sender.finish_purges_now().unwrap();
+    let p_hlc = drop_entry_of(&sender).stamp.hlc;
+
+    later();
+    sender.create_collection(DB, COLL).unwrap();
+    assert!(sender.get_collection(DB, COLL).is_ok());
+    assert!(!holds_shadow(&sender), "premise: sender has no shadow");
+
+    // Receiver (unaware of P) writes a chunk from dead doc 1 at T2 > P.
+    later();
+    let shadow_r = receiver.get_collection(DB, &shadow_name()).unwrap();
+    receiver
+        .put_vectors(&shadow_r, &DocId::Int64(1), &[chunk_of(1, s1.hlc, "stale-after-p")])
+        .unwrap();
+    assert!(
+        receiver
+            .document_stamp(&shadow_r, &VectorRecord::id(&ChunkSource::from(&DocId::Int64(1)), 0))
+            .unwrap()
+            .unwrap()
+            .hlc
+            > p_hlc
+    );
+
+    let mut progress = crate::SnapshotProgress::whole_database();
+    for _ in 0..20 {
+        if progress.is_complete() {
+            break;
+        }
+        let page = sender.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = receiver.apply_snapshot_page(sender.node_id(), &mut progress, &page).unwrap();
+        if let Some(id) = applied.purge_pending {
+            receiver.purge_dropped_collection(id).unwrap();
+        }
+    }
+    assert!(progress.is_complete(), "premise: snapshot completed");
+    receiver.finish_purges_now().unwrap();
+
+    assert!(
+        !holds_shadow(&receiver),
+        "parent's kept_by_the_page must not spare an empty shadow on sweep or source walk"
+    );
+    // Quiesce sender with receiver's dead chunk entry so both reach equal witnessed cut.
+    quiesce(&[&sender, &receiver]);
+    sender.finish_purges_now().unwrap();
+    receiver.finish_purges_now().unwrap();
+    assert!(!holds_shadow(&sender), "sender must still have no shadow after dead chunk arrives");
+    assert!(!holds_shadow(&receiver), "receiver must still have no shadow after quiesce");
+    assert_register_state_matches("parent kept_by_the_page vs absent shadow", &sender, &receiver);
+}
+
+#[test]
+fn behind_sender_unfloored_empty_shadow_does_not_block_retiring_floored_shadow() {
+    let (a, b, _da, _db) = a_and_b_with_vectors();
+    let (r, _dr) = engine();
+    quiesce(&[&a, &r]);
+    let base_hlc = everything(&a).last().unwrap().stamp.hlc;
+
+    // A disables vectors with drop_vectors=true at T1.
+    later();
+    assert!(a.disable_vectors(DB, COLL, true).unwrap());
+    a.finish_purges_now().unwrap();
+    let a_entries = disable_and_shadow_drop_entries(&a, base_hlc);
+    let drop_hlc = a_entries.iter().find(|e| e.kind == OpKind::DropCollection).unwrap().stamp.hlc;
+
+    // B (unaware of T1, so unfloored) reconfigures at T2 > T1 and disables without drop at T3 > T2.
+    later();
+    let mut cfg2 = byo_config();
+    cfg2.fields = vec!["title".into()];
+    b.configure_vectors(DB, COLL, cfg2).unwrap();
+    let b_reconfig = own_entries_after(&b, drop_hlc);
+
+    later();
+    assert!(b.disable_vectors(DB, COLL, false).unwrap());
+    assert!(holds_shadow(&b), "premise: unfloored B keeps empty shadow on disable(false)");
+
+    // R has T1 + T2 (floored empty shadow), then pulls whole-database snapshot from behind B.
+    r.apply_batch(&a_entries).unwrap();
+    r.finish_purges_now().unwrap();
+    r.apply_batch(&b_reconfig).unwrap();
+    assert!(holds_shadow(&r), "premise: R holds empty floored shadow at T2");
+
+    let mut progress = crate::SnapshotProgress::whole_database();
+    for _ in 0..20 {
+        if progress.is_complete() {
+            break;
+        }
+        let page = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+        let applied = r.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+        if let Some(id) = applied.purge_pending {
+            r.purge_dropped_collection(id).unwrap();
+        }
+    }
+    assert!(progress.is_complete(), "premise: snapshot from behind B completed on R");
+    r.finish_purges_now().unwrap();
+
+    // B later receives T1 and buries its shadow.
+    b.apply_batch(&a_entries).unwrap();
+    b.finish_purges_now().unwrap();
+    assert!(!holds_shadow(&b), "premise: B buried shadow once T1 arrived");
+    assert!(
+        !holds_shadow(&r),
+        "behind sender's unfloored empty shadow must not prevent retiring R's floored empty shadow"
+    );
+    assert_register_state_matches("behind sender unfloored empty shadow", &b, &r);
+}
+
+#[test]
+fn snapshot_with_disabled_parent_and_post_floor_shadow_facts_preserves_shadow() {
+    for with_own_index in [false, true] {
+        let (a, b, _da, _db) = a_and_b_with_vectors();
+        let (r, _dr) = engine();
+        quiesce(&[&a, &r]);
+        let base_hlc = everything(&a).last().unwrap().stamp.hlc;
+
+        later();
+        assert!(a.disable_vectors(DB, COLL, true).unwrap());
+        a.finish_purges_now().unwrap();
+        let a_entries = disable_and_shadow_drop_entries(&a, base_hlc);
+        let drop_hlc =
+            a_entries.iter().find(|e| e.kind == OpKind::DropCollection).unwrap().stamp.hlc;
+
+        // B sees T1, reconfigures at T2 > T1, writes post-T1 facts (live chunk or own index),
+        // then disables without drop at T3 > T2.
+        b.apply_batch(&a_entries).unwrap();
+        b.finish_purges_now().unwrap();
+        later();
+        let mut cfg2 = byo_config();
+        cfg2.fields = vec!["title".into()];
+        b.configure_vectors(DB, COLL, cfg2).unwrap();
+        let b_reconfig = own_entries_after(&b, drop_hlc);
+        if with_own_index {
+            b.create_index(
+                DB,
+                &shadow_name(),
+                vec![IndexField::ascending("text")],
+                false,
+                Some("by_text".into()),
+            )
+            .unwrap();
+        } else {
+            let on_b = b.get_collection(DB, COLL).unwrap();
+            let (_, s5) = b.insert_stamped(&on_b, doc! { "_id": 5i64, "title": "five" }).unwrap();
+            let shadow_b = b.get_collection(DB, &shadow_name()).unwrap();
+            b.put_vectors(&shadow_b, &DocId::Int64(5), &[chunk_of(5, s5.hlc, "five")]).unwrap();
+        }
+        later();
+        assert!(b.disable_vectors(DB, COLL, false).unwrap());
+        assert!(holds_shadow(&b), "premise: B keeps shadow with post-drop fact");
+
+        // R holds T1 + T2 (floored empty shadow) and catches up from B via whole-db snapshot.
+        r.apply_batch(&a_entries).unwrap();
+        r.finish_purges_now().unwrap();
+        r.apply_batch(&b_reconfig).unwrap();
+        assert!(holds_shadow(&r), "premise: R holds floored empty shadow before snapshot");
+
+        let mut progress = crate::SnapshotProgress::whole_database();
+        for _ in 0..20 {
+            if progress.is_complete() {
+                break;
+            }
+            let page = b.snapshot_page(progress.after().cloned(), progress.scope()).unwrap();
+            let applied = r.apply_snapshot_page(b.node_id(), &mut progress, &page).unwrap();
+            if let Some(id) = applied.purge_pending {
+                r.purge_dropped_collection(id).unwrap();
+            }
+        }
+        assert!(progress.is_complete(), "premise: snapshot completed");
+        r.finish_purges_now().unwrap();
+
+        let label = if with_own_index {
+            "snapshot disabled parent + post-floor shadow index"
+        } else {
+            "snapshot disabled parent + post-floor live chunk"
+        };
+        assert!(holds_shadow(&r), "{label}: receiver must preserve shadow with post-floor fact");
+        let sr = r.get_collection(DB, &shadow_name()).unwrap();
+        if with_own_index {
+            assert!(sr.indexes.iter().any(|i| i.name == "by_text"), "{label}: index preserved");
+        } else {
+            assert_eq!(
+                r.get_vectors(&sr, &DocId::Int64(5)).unwrap().len(),
+                1,
+                "{label}: live chunk preserved"
+            );
+        }
+        assert_register_state_matches(label, &b, &r);
+    }
+}
+
+#[test]
+fn recheck_interrupted_by_stop_walks_resumes_on_restart_reconcile() {
+    let (a, b, _da, _db) = a_and_b_with_vectors();
+    let (order_b, _d1) = engine();
+    let dir_d = tempfile::tempdir().unwrap();
+    let path_d = dir_d.path().join("kimmy.redb");
+    let order_d = Engine::open(&path_d).unwrap();
+    quiesce(&[&a, &order_b, &order_d]);
+
+    later();
+    assert!(a.drop_collection(DB, COLL).unwrap());
+    a.finish_purges_now().unwrap();
+    let parent_drop = drop_entry_of(&a);
+    let p_hlc = parent_drop.stamp.hlc;
+
+    later();
+    let on_b = b.get_collection(DB, COLL).unwrap();
+    let s1 = b.document_stamp(&on_b, &DocId::Int64(1)).unwrap().unwrap().hlc;
+    let mut cfg2 = byo_config();
+    cfg2.fields = vec!["title".into()];
+    b.configure_vectors(DB, COLL, cfg2).unwrap();
+    let shadow_b = b.get_collection(DB, &shadow_name()).unwrap();
+    b.put_vectors(&shadow_b, &DocId::Int64(1), &[chunk_of(1, s1, "dead-after-drop")]).unwrap();
+    let b_before_disable = own_entries_after(&b, p_hlc);
+    let before_disable_hlc = b_before_disable.last().unwrap().stamp.hlc;
+
+    later();
+    assert!(b.disable_vectors(DB, COLL, false).unwrap());
+    let b_disable = own_entries_after(&b, before_disable_hlc);
+
+    order_b.apply_batch(std::slice::from_ref(&parent_drop)).unwrap();
+    order_b.finish_purges_now().unwrap();
+    order_b.apply_batch(&b_before_disable).unwrap();
+    order_b.apply_batch(&b_disable).unwrap();
+    order_b.finish_purges_now().unwrap();
+    assert!(!holds_shadow(&order_b), "premise: order B has no shadow");
+
+    order_d.apply_batch(&b_before_disable).unwrap();
+    order_d.apply_batch(std::slice::from_ref(&parent_drop)).unwrap();
+    order_d.finish_purges_now().unwrap();
+    assert!(holds_shadow(&order_d), "premise: shadow kept by parent config");
+
+    // Simulate graceful shutdown drain stopping background walks while disable commits.
+    order_d.stop_walks();
+    let stopped = order_d.apply_batch(&b_disable);
+    assert!(stopped.is_err(), "premise: post-commit recheck stopped by stop_walks");
+    assert!(
+        order_d.get_collection(DB, &shadow_name()).unwrap().sweep_owed.is_some(),
+        "premise: durable recheck marker recorded on shadow before recheck stopped"
+    );
+
+    // Reopen from disk, run startup reconcile, and replay disable.
+    drop(order_d);
+    let order_d = Engine::open(&path_d).unwrap();
+    order_d.reconcile_late_drops().unwrap();
+    order_d.finish_purges_now().unwrap();
+    order_d.apply_batch(&b_disable).unwrap();
+    order_d.finish_purges_now().unwrap();
+
+    assert!(order_d.get_collection(DB, COLL).unwrap().vector.is_none());
+    assert!(
+        !holds_shadow(&order_d),
+        "interrupted post-commit recheck must resume on reconcile_late_drops and bury empty shadow"
+    );
+    assert_register_state_matches("restart after stopped recheck", &order_d, &order_b);
+}
+
+#[test]
+fn multichunk_source_walk_detects_concurrent_snapshot_bare_tombstone_and_ignores_unrelated_writes()
+{
+    // Part 1: concurrent snapshot bare tombstone landing in chunk 1 keeps the shadow standing.
+    let (m, _dm) = engine();
+    let (peer, _dp) = engine();
+
+    let orders = m.create_collection(DB, COLL).unwrap();
+    m.configure_vectors(DB, COLL, byo_config()).unwrap();
+    m.insert_stamped(&orders, doc! { "_id": 1i64, "text": "old" }).unwrap();
+    quiesce(&[&m, &peer]);
+
+    later();
+    let p_stamp = m.next_stamp();
+    let shadow = m.get_collection(DB, &shadow_name()).unwrap();
+    {
+        let txn = m.begin_write(crate::WriterHolder::Drop).unwrap();
+        let tomb = codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(p_stamp));
+        {
+            let mut docs = txn.open_table(tables::DOCS).unwrap();
+            for i in 0..(crate::late_drop::SWEEP_CHUNK as i64 + 10) {
+                let key = crate::docs::doc_key(&VectorRecord::id(
+                    &ChunkSource::from(&DocId::Int64(i)),
+                    0,
+                ))
+                .unwrap();
+                crate::live_count::put_bare_tombstone(
+                    &txn,
+                    &mut docs,
+                    shadow.id.0,
+                    &key,
+                    &tomb,
+                    crate::vector_removal::Why::Dropped,
+                )
+                .unwrap();
+            }
+        }
+        let mut parent_meta = m.get_collection(DB, COLL).unwrap();
+        parent_meta.vector = None;
+        parent_meta.vector_changed = Some(m.next_stamp());
+        parent_meta.incarnation_floor = Some(p_stamp.hlc);
+        Engine::put_collection_meta(&txn, &parent_meta).unwrap();
+        let mut s_meta = shadow.clone();
+        s_meta.incarnation_floor = Some(p_stamp.hlc);
+        s_meta.source_walk_owed = Some(p_stamp);
+        Engine::put_collection_meta(&txn, &s_meta).unwrap();
+        txn.commit().unwrap();
+    }
+
+    later();
+    let shadow_peer = peer.get_collection(DB, &shadow_name()).unwrap();
+    let doc0_id = VectorRecord::id(&ChunkSource::from(&DocId::Int64(0)), 0);
+    peer.put_vectors(&shadow_peer, &DocId::Int64(0), &[chunk_of(0, peer.next_stamp().hlc, "tmp")])
+        .unwrap();
+    assert!(peer.delete(&shadow_peer, &doc0_id).unwrap(), "premise: post-floor delete on peer");
+    let peer_page = peer.snapshot_page(None, Some(shadow.id)).unwrap();
+    assert!(peer_page.next.is_none(), "premise: single-page scoped snapshot");
+
+    let calls = std::cell::Cell::new(0usize);
+    let stop = || {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n == 1 {
+            let mut prog = crate::SnapshotProgress::of_collection(shadow.id);
+            m.apply_snapshot_page(peer.node_id(), &mut prog, &peer_page).unwrap();
+        }
+        Ok(())
+    };
+    m.walk_the_shadows_sources(DB, &shadow_name(), p_stamp, &stop).unwrap();
+    assert!(calls.get() > 2, "premise: walk restarted after detecting concurrent bare tombstone");
+    assert!(
+        holds_shadow(&m),
+        "multi-chunk walk_the_shadows_sources must keep shadow when a concurrent snapshot bare tombstone lands in chunk 1"
+    );
+
+    // Part 2: concurrent writes to an unrelated collection must NOT cause false-positive restarts
+    // or prevent burying an empty shadow.
+    let (m2, _dm2) = engine();
+    m2.create_collection(DB, COLL).unwrap();
+    m2.configure_vectors(DB, COLL, byo_config()).unwrap();
+    let other = m2.create_collection(DB, "unrelated").unwrap();
+    later();
+    let p2 = m2.next_stamp();
+    let shadow2 = m2.get_collection(DB, &shadow_name()).unwrap();
+    {
+        let txn = m2.begin_write(crate::WriterHolder::Drop).unwrap();
+        let tomb = codec::encode_doc_record(&kimmy_core::DocRecord::tombstone(p2));
+        {
+            let mut docs = txn.open_table(tables::DOCS).unwrap();
+            for i in 0..(crate::late_drop::SWEEP_CHUNK as i64 + 10) {
+                let key = crate::docs::doc_key(&VectorRecord::id(
+                    &ChunkSource::from(&DocId::Int64(i)),
+                    0,
+                ))
+                .unwrap();
+                crate::live_count::put_bare_tombstone(
+                    &txn,
+                    &mut docs,
+                    shadow2.id.0,
+                    &key,
+                    &tomb,
+                    crate::vector_removal::Why::Dropped,
+                )
+                .unwrap();
+            }
+        }
+        let mut parent_meta = m2.get_collection(DB, COLL).unwrap();
+        parent_meta.vector = None;
+        parent_meta.vector_changed = Some(m2.next_stamp());
+        parent_meta.incarnation_floor = Some(p2.hlc);
+        Engine::put_collection_meta(&txn, &parent_meta).unwrap();
+        let mut s_meta = shadow2.clone();
+        s_meta.incarnation_floor = Some(p2.hlc);
+        s_meta.source_walk_owed = Some(p2);
+        Engine::put_collection_meta(&txn, &s_meta).unwrap();
+        txn.commit().unwrap();
+    }
+    let calls2 = std::cell::Cell::new(0usize);
+    let stop2 = || {
+        let n = calls2.get();
+        calls2.set(n + 1);
+        m2.insert(&other, doc! { "_id": n as i64, "v": "noise" }).unwrap();
+        Ok(())
+    };
+    m2.walk_the_shadows_sources(DB, &shadow_name(), p2, &stop2).unwrap();
+    assert_eq!(calls2.get(), 2, "unrelated writes must not trigger shadow walk restarts");
+    assert!(!holds_shadow(&m2), "empty shadow must be buried despite unrelated collection writes");
+}
+
+#[test]
+fn retiring_shadow_without_prior_end_mark_records_parent_mark_for_owed_purges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kimmy.redb");
+    let m = Engine::open(&path).unwrap();
+    let orders = m.create_collection(DB, COLL).unwrap();
+    m.configure_vectors(DB, COLL, byo_config()).unwrap();
+    let (_, s1) = m.insert_stamped(&orders, doc! { "_id": 1i64, "text": "old" }).unwrap();
+    let shadow = m.get_collection(DB, &shadow_name()).unwrap();
+    m.put_vectors(&shadow, &DocId::Int64(1), &[chunk_of(1, s1.hlc, "old")]).unwrap();
+
+    // Plant parent.incarnation_floor >= s1 without any DROP_FACTS / ENDED_MARKS row for shadow.id
+    // (as happens when a snapshot adopts a parent floor after drop-tombstone retention GC).
+    later();
+    let floor = m.next_stamp().hlc;
+    {
+        let mut parent = m.get_collection(DB, COLL).unwrap();
+        parent.incarnation_floor = Some(floor);
+        let txn = m.begin_write(crate::WriterHolder::Ddl).unwrap();
+        Engine::put_collection_meta(&txn, &parent).unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(m.ended_at(shadow_id()).unwrap().is_none(), "premise: no prior end mark for shadow");
+
+    // Disable without drop retires the shadow while its old chunk remains unpurged on disk.
+    assert!(m.disable_vectors(DB, COLL, false).unwrap());
+    assert!(!holds_shadow(&m), "shadow retired under parent.incarnation_floor");
+
+    // Reopen without having run purges: owed_purges() must still discover the unpurged shadow!
+    drop(m);
+    let m = Engine::open(&path).unwrap();
+    let owed = m.owed_purges().unwrap();
+    assert!(
+        owed.contains(&shadow_id()),
+        "owed_purges() must discover retired shadow after restart even with no prior drop fact: {owed:?}"
+    );
+    m.finish_purges_now().unwrap();
+    assert!(m.owed_purges().unwrap().is_empty(), "purger cleaned all rows");
+}
+
+#[test]
+fn four_op_drop_reconfig_disable_reconfig_and_unfloored_disable_converge() {
+    let (a, b, _da, _db) = a_and_b_with_vectors();
+    let (c, _dc) = engine();
+    let (o1, _d1) = engine();
+    let (o2, _d2) = engine();
+    let (o3, _d3) = engine();
+    let (o4, _d4) = engine();
+    let (unfloored, _du) = engine();
+    quiesce(&[&a, &c, &o1, &o2, &o3, &o4, &unfloored]);
+    let base_hlc = everything(&a).last().unwrap().stamp.hlc;
+
+    // Unfloored disable(false) always keeps the shadow standing.
+    assert!(unfloored.disable_vectors(DB, COLL, false).unwrap());
+    unfloored.finish_purges_now().unwrap();
+    assert!(holds_shadow(&unfloored), "unfloored disable(false) must keep shadow standing");
+
+    later();
+    assert!(a.disable_vectors(DB, COLL, true).unwrap());
+    a.finish_purges_now().unwrap();
+    let t1_entries = disable_and_shadow_drop_entries(&a, base_hlc);
+    let t1_hlc = t1_entries.iter().find(|e| e.kind == OpKind::DropCollection).unwrap().stamp.hlc;
+
+    later();
+    let mut cfg2 = byo_config();
+    cfg2.fields = vec!["title".into()];
+    b.configure_vectors(DB, COLL, cfg2).unwrap();
+    let t2_entries = own_entries_after(&b, t1_hlc);
+    let t2_hlc = t2_entries.last().unwrap().stamp.hlc;
+
+    later();
+    assert!(b.disable_vectors(DB, COLL, false).unwrap());
+    let t3_entries = own_entries_after(&b, t2_hlc);
+    let t3_hlc = t3_entries.last().unwrap().stamp.hlc;
+
+    later();
+    let mut cfg3 = byo_config();
+    cfg3.fields = vec!["body".into()];
+    c.configure_vectors(DB, COLL, cfg3).unwrap();
+    let t4_entries = own_entries_after(&c, t3_hlc);
+
+    for batch in [&t1_entries, &t2_entries, &t3_entries, &t4_entries] {
+        o1.apply_batch(batch).unwrap();
+        o1.finish_purges_now().unwrap();
+    }
+    for batch in [&t1_entries, &t4_entries, &t3_entries, &t2_entries] {
+        o2.apply_batch(batch).unwrap();
+        o2.finish_purges_now().unwrap();
+    }
+    for batch in [&t4_entries, &t3_entries, &t2_entries, &t1_entries] {
+        o3.apply_batch(batch).unwrap();
+        o3.finish_purges_now().unwrap();
+    }
+    for batch in [&t3_entries, &t1_entries, &t4_entries, &t2_entries] {
+        o4.apply_batch(batch).unwrap();
+        o4.finish_purges_now().unwrap();
+    }
+
+    for (name, m) in [("o1", &o1), ("o2", &o2), ("o3", &o3), ("o4", &o4)] {
+        assert!(m.get_collection(DB, COLL).unwrap().vector.is_some(), "{name}: T4 wins");
+        assert!(holds_shadow(m), "{name}: shadow must stand under T4");
+    }
+    assert_register_state_matches("4op o1 vs o2", &o1, &o2);
+    assert_register_state_matches("4op o1 vs o3", &o1, &o3);
+    assert_register_state_matches("4op o1 vs o4", &o1, &o4);
+}

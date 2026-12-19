@@ -172,6 +172,9 @@ pub struct Engine {
     /// count misses the case where one document is deleted and another added.
     /// A counter is exact and free.
     vector_generations: Mutex<std::collections::HashMap<CollectionId, u64>>,
+    /// Per-collection `DOCS` write generation, bumped on commit for every collection whose `DOCS`
+    /// table was written or removed in the transaction.
+    docs_generations: Mutex<std::collections::HashMap<CollectionId, u64>>,
     /// For a collection absent here, the coverage of the scoped pages that left it
     /// absent from a sender holding no life of it (ADR-236 item 4). A definition that
     /// coverage names is one its sender processed and holds no life for: history here,
@@ -1783,7 +1786,11 @@ impl WriteTxn<'_> {
         // the same commit as the records that moved them and a failure here
         // fails the write rather than leaving a landed batch miscounted.
         crate::containment::flush_pending_epochs(self.engine, &txn)?;
-        crate::live_count::flush(&txn, &self.live_counts.lock())?;
+        let docs_touched = {
+            let pending = self.live_counts.lock();
+            crate::live_count::flush(&txn, &pending)?;
+            pending.touched_collections()
+        };
         self.counted_at = Some(std::time::Instant::now());
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Commit);
@@ -1823,6 +1830,12 @@ impl WriteTxn<'_> {
                 });
             }
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !docs_touched.is_empty() {
+                let mut gens = engine.docs_generations.lock();
+                for id in docs_touched {
+                    *gens.entry(CollectionId(id)).or_insert(0) += 1;
+                }
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             crate::register_detector::commit_hooks::after_commit();
             // Moved once the inner commit has landed, when what it held and took off the side is visible: the gauge and
@@ -2571,6 +2584,7 @@ impl Engine {
             collections_generation: std::sync::atomic::AtomicU64::new(0),
             register_generation: std::sync::atomic::AtomicU64::new(0),
             vector_generations: Mutex::new(Default::default()),
+            docs_generations: Mutex::new(Default::default()),
             answered_absent: Mutex::new(Default::default()),
             answered_name_swapped: Mutex::new(Default::default()),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -4144,6 +4158,12 @@ impl Engine {
     /// generation against the old data and be served as fresh for it.
     pub(crate) fn bump_vector_generation(&self, collection: CollectionId) {
         *self.vector_generations.lock().entry(collection).or_insert(0) += 1;
+    }
+
+    /// Current `DOCS` write generation for `collection`, bumped on every committed transaction
+    /// that wrote or removed a `DOCS` row for that collection.
+    pub(crate) fn docs_generation(&self, collection: CollectionId) -> u64 {
+        self.docs_generations.lock().get(&collection).copied().unwrap_or(0)
     }
 
     /// Subscribe to the live change feed.

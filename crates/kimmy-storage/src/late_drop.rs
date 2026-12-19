@@ -761,6 +761,12 @@ impl Engine {
         floor: Stamp,
         stop: StopCheck<'_>,
     ) -> Result<()> {
+        if Self::unless_gone(self.get_collection(db, shadow_name))?
+            .is_some_and(|standing| owes_a_sweep(&standing, floor.hlc))
+        {
+            let _ = self.sweep_until_with(db, shadow_name, floor, stop, false)?;
+            return Ok(());
+        }
         let _ = self.sweep_until_mode(db, shadow_name, floor, stop, SweepMode::RecheckShadow)?;
         Ok(())
     }
@@ -804,8 +810,9 @@ impl Engine {
         let mut after: Option<Vec<u8>> = None;
         let mut started = false;
         let mut chunks_seen = 0usize;
-        let mut start_arrival: Option<u64> = None;
-        let mut start_applied: Option<Hlc> = None;
+        let mut restarts = 0usize;
+        let mut expected_docs_gen: Option<u64> = None;
+        let mut docs_changed_concurrently = false;
         let mut first_arrival: Option<u64> = None;
         let mut kept_after = false;
         let mut kept_chunk_after = false;
@@ -844,9 +851,11 @@ impl Engine {
                 }
                 return Ok(SweepEnd { removed, survived: true });
             }
-            if chunks_seen == 0 {
-                start_arrival = Some(next_arrival_in(&txn)?);
-                start_applied = standing.mark.applied;
+            let current_docs_gen = self.docs_generation(standing.id);
+            if chunks_seen > 0
+                && expected_docs_gen.is_some_and(|expected| current_docs_gen != expected)
+            {
+                docs_changed_concurrently = true;
             }
             chunks_seen += 1;
             if !started {
@@ -873,13 +882,16 @@ impl Engine {
             };
             let mut buried = None;
             let mut restart = false;
+            let mut capped = false;
+            let mut cleared_recheck = false;
             if chunk.exhausted {
                 // The floor, in the commit of the last chunk: it says the
                 // sweep is done, and there is no instant at which the records
                 // are gone and a straggler at the drop's own `Hlc` is refused
                 // by neither the tombstone (strict) nor the floor.
                 let redated = standing.is_redated();
-                let bury_now = if kimmy_core::vector_meta::is_shadow(&standing.name) {
+                let is_shadow = kimmy_core::vector_meta::is_shadow(&standing.name);
+                let bury_now = if is_shadow {
                     // Rule 2: a vector shadow stands iff any of the four clauses of
                     // `shadow_stands` holds; `kept_by_the_page` stays as a hold.
                     let facts = self.shadow_standing_facts_in_txn(
@@ -915,20 +927,24 @@ impl Engine {
                         && !kept_by_the_page
                         && !holds_a_definition_stamped_after(&standing, dropped.hlc)
                 };
-                if bury_now && recheck_shadow {
+                if bury_now && is_shadow {
                     let live_after = txn
                         .open_table(tables::LIVE_COUNTS)?
                         .get(standing.id.0)?
                         .map_or(0, |count| count.value())
                         .saturating_sub((chunk.removed + chunk.killed) as u64);
-                    let concurrent_write = chunks_seen > 1
-                        && (live_after > 0
-                            || Some(next_arrival_in(&txn)?) != start_arrival
-                            || standing.mark.applied != start_applied);
+                    let concurrent_write =
+                        chunks_seen > 1 && (live_after > 0 || docs_changed_concurrently);
                     if concurrent_write {
-                        restart = true;
-                    } else {
+                        if restarts < MAX_SHADOW_WALK_RESTARTS {
+                            restarts += 1;
+                            restart = true;
+                        } else {
+                            capped = true;
+                        }
+                    } else if recheck_shadow {
                         survived = false;
+                        let cause = shadow_retire_cause_in_txn(&txn, standing.id)?;
                         buried = Some(self.bury_standing_in_txn(
                             &txn,
                             db,
@@ -936,13 +952,22 @@ impl Engine {
                             standing.clone(),
                             None,
                             Some(dropped),
-                            crate::ended_marks::Cause::Register,
+                            cause,
                         )?);
+                    } else {
+                        survived = false;
+                        buried = Some(self.bury_redated_in_txn(&txn, &standing, dropped)?);
                     }
                 } else if bury_now {
                     survived = false;
                     buried = Some(self.bury_redated_in_txn(&txn, &standing, dropped)?);
-                } else if !recheck_shadow {
+                } else if recheck_shadow {
+                    if standing.sweep_owed.is_some_and(|owed| owed.hlc <= dropped.hlc) {
+                        standing.sweep_owed = None;
+                        Engine::put_collection_meta(&txn, &standing)?;
+                        cleared_recheck = true;
+                    }
+                } else {
                     if redated && let Some(marker) = standing.redated.as_mut() {
                         marker.first_arrival = match (first_arrival, marker.arrivals_from) {
                             (Some(seen), Some(seed)) => Some(seen.min(seed)),
@@ -990,15 +1015,19 @@ impl Engine {
             }
             // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
             debug_assert!(txn.owes_no_applied_mark(), "a sweep's chunk noted an applied mark");
+            let will_bump_docs = txn.live_counts().lock().touches(standing.id.0);
             if recheck_shadow
                 && !chunk.changed
                 && chunk.removed == 0
                 && chunk.killed == 0
                 && buried.is_none()
+                && !cleared_recheck
             {
                 txn.abort()?;
+                expected_docs_gen = Some(current_docs_gen);
             } else {
                 txn.commit()?;
+                expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
             }
             let marked = held.take().is_some();
             #[cfg(test)]
@@ -1025,14 +1054,14 @@ impl Engine {
             if restart {
                 after = None;
                 chunks_seen = 0;
-                start_arrival = None;
-                start_applied = None;
+                expected_docs_gen = None;
+                docs_changed_concurrently = false;
                 kept_after = false;
                 kept_chunk_after = false;
                 kept_delete_fact_after = false;
                 continue;
             }
-            if chunk.exhausted {
+            if capped || chunk.exhausted {
                 break;
             }
             after = chunk.last;
@@ -1043,12 +1072,12 @@ impl Engine {
             if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow))?
                 .and_then(|standing| standing.sweep_owed)
             {
-                removed +=
-                    self.sweep_until_with(db, &shadow, owed, stop, kept_by_the_page)?.removed;
+                // A page's hold for the parent says nothing about whether the shadow stands.
+                removed += self.sweep_until_with(db, &shadow, owed, stop, false)?.removed;
             }
             // And whether or not the shadow owed a sweep of its own: the pass over its rows by what they were made
             // from, after which the collection's record is cleared.
-            removed += self.finish_the_pass_over_the_shadow(db, name, stop, kept_by_the_page)?;
+            removed += self.finish_the_pass_over_the_shadow(db, name, stop)?;
         }
         if skipped > 0 {
             warn!(
@@ -1751,7 +1780,8 @@ impl Engine {
             && let Some(shadow_name) = shadow_name.as_deref()
             && self.get_collection(db, shadow_name).is_ok()
         {
-            self.sweep_until_with(db, shadow_name, dropped, stop, kept_by_the_page)?;
+            // A page's hold for the parent says nothing about whether the shadow stands.
+            self.sweep_until_with(db, shadow_name, dropped, stop, false)?;
         }
         // Two lines, because the survivors path is taken whenever the collection might
         // hold something stamped after the drop (its digest row is above it, or absent),
@@ -2036,13 +2066,9 @@ impl Engine {
         if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow_name))?
             .and_then(|shadow| shadow.source_walk_owed)
         {
-            self.walk_the_shadows_sources(
-                db,
-                &shadow_name,
-                owed,
-                &|| self.check_walk(crate::WalkScope::Background),
-                false,
-            )?;
+            self.walk_the_shadows_sources(db, &shadow_name, owed, &|| {
+                self.check_walk(crate::WalkScope::Background)
+            })?;
         }
         Ok(())
     }
@@ -2057,7 +2083,6 @@ impl Engine {
         db: &str,
         name: &str,
         stop: StopCheck<'_>,
-        kept_by_the_page: bool,
     ) -> Result<usize> {
         let Some(standing) = Self::unless_gone(self.get_collection(db, name))? else {
             return Ok(0);
@@ -2066,8 +2091,7 @@ impl Engine {
             return Ok(0);
         };
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
-        let removed =
-            self.walk_the_shadows_sources(db, &shadow_name, owed, stop, kept_by_the_page)?;
+        let removed = self.walk_the_shadows_sources(db, &shadow_name, owed, stop)?;
         // S-shadow: a stop a test armed lands here, the rows walked and the record not yet cleared.
         #[cfg(any(test, feature = "test-hooks"))]
         crate::drop_seams::stop_the_shadow_pass_if_armed()?;
@@ -2090,20 +2114,20 @@ impl Engine {
     /// ([`kimmy_core::VectorRecord::source_oldest`] at or below its time), a chunk of rows a commit. The removal is the
     /// sweep's kind: a tombstone at `owed` with no entry behind it. The same chunk arriving again is refused by what it
     /// was made from. The last commit clears the shadow's own record of the walk, where it covers it, and buries the
-    /// shadow if Rule 2 (`shadow_stands`) no longer holds at its floor (unless `kept_by_the_page` holds it).
+    /// shadow if Rule 2 (`shadow_stands`) no longer holds at its floor.
     pub(crate) fn walk_the_shadows_sources(
         &self,
         db: &str,
         name: &str,
         owed: Stamp,
         stop: StopCheck<'_>,
-        kept_by_the_page: bool,
     ) -> Result<usize> {
         let mut after: Option<Vec<u8>> = None;
         let mut removed = 0usize;
         let mut chunks_seen = 0usize;
-        let mut start_arrival: Option<u64> = None;
-        let mut start_applied: Option<Hlc> = None;
+        let mut restarts = 0usize;
+        let mut expected_docs_gen: Option<u64> = None;
+        let mut docs_changed_concurrently = false;
         let mut kept_chunk_after = false;
         let mut kept_delete_fact_after = false;
         loop {
@@ -2113,7 +2137,8 @@ impl Engine {
                 txn.abort()?;
                 return Ok(removed);
             };
-            let parents_bound = match kimmy_core::vector_meta::base_name(name) {
+            let base = kimmy_core::vector_meta::base_name(name);
+            let parents_bound = match base {
                 Some(base) => {
                     let collections = txn.open_table(tables::COLLECTIONS)?;
                     crate::ended_marks::later_floor(
@@ -2124,18 +2149,24 @@ impl Engine {
                 None => Some(crate::ended_marks::Floor::At(owed.hlc)),
             };
             let own_drop = crate::ended_marks::ended_at(&txn, shadow.id)?;
+            let parent_drop = match base {
+                Some(base) => crate::ended_marks::ended_at(&txn, CollectionId::derive(db, base))?,
+                None => None,
+            };
             let db_drop = crate::ended_marks::ended_at(&txn, kimmy_core::database_drop_id(db))?;
             let floor_hlc = [
                 Some(owed.hlc),
+                parents_bound.and_then(crate::ended_marks::Floor::at),
                 shadow.floor_in_force(),
                 own_drop.map(|s| s.hlc),
+                parent_drop.map(|s| s.hlc),
                 db_drop.map(|s| s.hlc),
             ]
             .into_iter()
             .flatten()
             .max()
             .unwrap_or(owed.hlc);
-            let floor_stamp = [own_drop, db_drop, Some(owed)]
+            let floor_stamp = [own_drop, parent_drop, db_drop, Some(owed)]
                 .into_iter()
                 .flatten()
                 .find(|s| s.hlc == floor_hlc)
@@ -2144,9 +2175,11 @@ impl Engine {
                     kimmy_core::NodeId::from_bytes([0; 16]),
                     kimmy_core::Epoch::ZERO,
                 ));
-            if chunks_seen == 0 {
-                start_arrival = Some(next_arrival_in(&txn)?);
-                start_applied = shadow.mark.applied;
+            let current_docs_gen = self.docs_generation(shadow.id);
+            if chunks_seen > 0
+                && expected_docs_gen.is_some_and(|expected| current_docs_gen != expected)
+            {
+                docs_changed_concurrently = true;
             }
             chunks_seen += 1;
             let mut found: Vec<(Vec<u8>, bson::Document)> = Vec::new();
@@ -2218,7 +2251,7 @@ impl Engine {
             for (key, previous) in &found {
                 crate::index::maintain_remote(self, &txn, &shadow, Some(previous), None, key)?;
             }
-            if let Some(base) = kimmy_core::vector_meta::base_name(name)
+            if let Some(base) = base
                 && let Some(parent) = read_collection(&txn, db, base)?
             {
                 let documents: Vec<&bson::Document> =
@@ -2229,7 +2262,11 @@ impl Engine {
             }
             let mut buried = None;
             let mut restart = false;
-            if exhausted && !kept_by_the_page && !owes_a_sweep(&shadow, floor_hlc) {
+            let mut capped = false;
+            if exhausted
+                && parents_bound != Some(crate::ended_marks::Floor::Ended)
+                && !owes_a_sweep(&shadow, floor_hlc)
+            {
                 let facts = self.shadow_standing_facts_in_txn(
                     &txn,
                     &shadow,
@@ -2243,13 +2280,17 @@ impl Engine {
                         .get(shadow.id.0)?
                         .map_or(0, |count| count.value())
                         .saturating_sub(found.len() as u64);
-                    let concurrent_write = chunks_seen > 1
-                        && (live_after > 0
-                            || Some(next_arrival_in(&txn)?) != start_arrival
-                            || shadow.mark.applied != start_applied);
+                    let concurrent_write =
+                        chunks_seen > 1 && (live_after > 0 || docs_changed_concurrently);
                     if concurrent_write {
-                        restart = true;
+                        if restarts < MAX_SHADOW_WALK_RESTARTS {
+                            restarts += 1;
+                            restart = true;
+                        } else {
+                            capped = true;
+                        }
                     } else {
+                        let cause = shadow_retire_cause_in_txn(&txn, shadow.id)?;
                         buried = Some(self.bury_standing_in_txn(
                             &txn,
                             db,
@@ -2257,13 +2298,14 @@ impl Engine {
                             shadow.clone(),
                             None,
                             Some(floor_stamp),
-                            crate::ended_marks::Cause::Register,
+                            cause,
                         )?);
                     }
                 }
             }
             let clears = buried.is_none()
                 && !restart
+                && !capped
                 && exhausted
                 && shadow.source_walk_owed.is_some_and(|walk| walk.hlc <= owed.hlc);
             if clears {
@@ -2285,10 +2327,13 @@ impl Engine {
             }
             // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
             debug_assert!(txn.owes_no_applied_mark(), "the source walk noted an applied mark");
+            let will_bump_docs = txn.live_counts().lock().touches(shadow.id.0);
             if found.is_empty() && !clears && buried.is_none() {
                 txn.abort()?;
+                expected_docs_gen = Some(current_docs_gen);
             } else {
                 txn.commit()?;
+                expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
             }
             if let Some(held) = held {
                 drop(held);
@@ -2311,20 +2356,20 @@ impl Engine {
             if restart {
                 after = None;
                 chunks_seen = 0;
-                start_arrival = None;
-                start_applied = None;
+                expected_docs_gen = None;
+                docs_changed_concurrently = false;
                 kept_chunk_after = false;
                 kept_delete_fact_after = false;
                 continue;
             }
-            if exhausted {
+            if capped || exhausted {
                 return Ok(removed);
             }
         }
     }
 
-    /// What a stop left of the walks: the pass a swept collection still owes over its shadow, and the walk a shadow's
-    /// own row says it owes.
+    /// What a stop left of the walks: the pass a swept collection still owes over its shadow, the walk a shadow's
+    /// own row says it owes, and any pending Rule 2 recheck recorded on a shadow after a vector disable.
     fn finish_the_owed_walks(&self) -> Result<usize> {
         let stop = || {
             if crate::open_progress::open_stop_requested() {
@@ -2336,21 +2381,23 @@ impl Engine {
         for standing in self.all_collections()? {
             if kimmy_core::vector_meta::is_shadow(&standing.name) {
                 if let Some(owed) = standing.source_walk_owed {
-                    removed += self.walk_the_shadows_sources(
+                    removed +=
+                        self.walk_the_shadows_sources(&standing.db, &standing.name, owed, &stop)?;
+                }
+                if let Some(owed) =
+                    Self::unless_gone(self.get_collection(&standing.db, &standing.name))?
+                        .and_then(|shadow| shadow.sweep_owed)
+                {
+                    self.recheck_shadow_standing_after_disable(
                         &standing.db,
                         &standing.name,
                         owed,
                         &stop,
-                        false,
                     )?;
                 }
             } else if standing.sweep_owed.is_some() {
-                removed += self.finish_the_pass_over_the_shadow(
-                    &standing.db,
-                    &standing.name,
-                    &stop,
-                    false,
-                )?;
+                removed +=
+                    self.finish_the_pass_over_the_shadow(&standing.db, &standing.name, &stop)?;
             }
         }
         Ok(removed)
@@ -2359,21 +2406,30 @@ impl Engine {
     /// Decide inside a `disable_vectors_inner` write transaction (after `parent.vector` has been
     /// written as `None`) whether `shadow_name` still stands under Rule 2 at any finite drop floor
     /// covering it. Shadows with no drop floor are always left standing (`Keep`).
+    ///
+    /// When `shadow_page_created` is `Some(created)` (from a snapshot page whose shadow is dated
+    /// strictly above the parent's disable stamp), retirement is deferred only if `created > floor`
+    /// so a behind sender carrying an older unfloored shadow cannot suppress retirement.
     pub(crate) fn retire_shadow_on_disable_in_txn(
         &self,
         txn: &crate::engine::WriteTxn<'_>,
         parent: &CollectionMeta,
         shadow_name: &str,
+        shadow_page_created: Option<Hlc>,
     ) -> Result<ShadowDisableOutcome> {
-        let Some(shadow) = read_collection(txn, &parent.db, shadow_name)? else {
+        let Some(mut shadow) = read_collection(txn, &parent.db, shadow_name)? else {
             return Ok(ShadowDisableOutcome::Keep);
         };
         let Some(floor_stamp) = shadow_drop_floor_in_txn(txn, parent, &shadow)? else {
             return Ok(ShadowDisableOutcome::Keep);
         };
         let floor = floor_stamp.hlc;
+        if shadow_page_created.is_some_and(|created| created > floor) {
+            return Ok(ShadowDisableOutcome::Keep);
+        }
         match self.what_is_stamped_after(txn, &shadow, floor)? {
             Kept::Nothing => {
+                let cause = shadow_retire_cause_in_txn(txn, shadow.id)?;
                 let burial = self.bury_standing_in_txn(
                     txn,
                     &parent.db,
@@ -2381,7 +2437,7 @@ impl Engine {
                     shadow,
                     None,
                     Some(floor_stamp),
-                    crate::ended_marks::Cause::Register,
+                    cause,
                 )?;
                 Ok(ShadowDisableOutcome::Buried(burial))
             }
@@ -2397,6 +2453,13 @@ impl Engine {
                     .map_or(0, |count| count.value());
                 if live > 0 && !owes_a_sweep(&shadow, floor) && shadow.source_walk_owed.is_none() {
                     return Ok(ShadowDisableOutcome::Keep);
+                }
+                // Persist `sweep_owed` in this same transaction so a stop or crash before the
+                // bounded Rule 2 recheck finishes resumes on startup via `reconcile_late_drops`
+                // and keeps divergence probes waiting until the recheck settles.
+                if shadow.sweep_owed.is_none_or(|own| own < floor_stamp) {
+                    shadow.sweep_owed = Some(floor_stamp);
+                    Engine::put_collection_meta(txn, &shadow)?;
                 }
                 Ok(ShadowDisableOutcome::Recheck(floor_stamp))
             }
@@ -2513,6 +2576,26 @@ fn shadow_drop_floor_in_txn(
             Stamp::new(floor, kimmy_core::NodeId::from_bytes([0; 16]), kimmy_core::Epoch::ZERO),
         );
     Ok(Some(stamp))
+}
+
+/// Maximum full-shadow restarts allowed when concurrent writes land during a multi-chunk shadow
+/// walk or Rule 2 recheck. When capped, the durable walk/sweep marker remains on disk for a later
+/// pass instead of burying or livelocking.
+const MAX_SHADOW_WALK_RESTARTS: usize = 3;
+
+/// Cause for burying a vector shadow under an existing floor: when `shadow_id` already has a
+/// record in `DROP_FACTS` or `ENDED_MARKS`, `Cause::Register` leaves marks untouched; otherwise
+/// `Cause::Parent` writes a non-fact `by_parent` mark so `owed_purges()` still discovers any
+/// unpurged rows after a restart without adding a synthetic `DROP_FACTS` row.
+fn shadow_retire_cause_in_txn(
+    txn: &crate::engine::WriteTxn<'_>,
+    shadow_id: CollectionId,
+) -> Result<crate::ended_marks::Cause> {
+    Ok(if crate::ended_marks::ended_at(txn, shadow_id)?.is_some() {
+        crate::ended_marks::Cause::Register
+    } else {
+        crate::ended_marks::Cause::Parent
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
