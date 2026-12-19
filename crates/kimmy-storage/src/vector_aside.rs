@@ -288,7 +288,9 @@ fn forget_document_if_nothing_aside_in(
 ) -> Result<()> {
     if side_rows_of_in(txn, shadow, source)?.is_empty() {
         let key = crate::docs::doc_key(source)?;
-        txn.open_table(tables::VECTOR_ASIDE_DOCS)?.remove((parent, key.as_slice()))?;
+        if txn.open_table(tables::VECTOR_ASIDE_DOCS)?.remove((parent, key.as_slice()))?.is_some() {
+            txn.note_aside_docs_rows(-1);
+        }
     }
     Ok(())
 }
@@ -406,8 +408,13 @@ impl crate::Engine {
                 "db": shadow.db.as_str(),
                 "shadow": shadow.name.as_str(),
             })?;
-            txn.open_table(tables::VECTOR_ASIDE_DOCS)?
-                .insert((parent.id.0, key.as_slice()), value.as_slice())?;
+            let replaced = txn
+                .open_table(tables::VECTOR_ASIDE_DOCS)?
+                .insert((parent.id.0, key.as_slice()), value.as_slice())?
+                .is_some();
+            if !replaced {
+                txn.note_aside_docs_rows(1);
+            }
         }
         Ok(false)
     }
@@ -455,7 +462,13 @@ impl crate::Engine {
                 }
                 // Its vector collection is gone, and what it held aside with it.
                 None => {
-                    txn.open_table(tables::VECTOR_ASIDE_DOCS)?.remove((parent, key.as_slice()))?;
+                    if txn
+                        .open_table(tables::VECTOR_ASIDE_DOCS)?
+                        .remove((parent, key.as_slice()))?
+                        .is_some()
+                    {
+                        txn.note_aside_docs_rows(-1);
+                    }
                 }
             }
         }
@@ -964,7 +977,9 @@ pub(crate) fn remove_collection_chunk(txn: &WriteTxn<'_>, id: u64, limit: usize)
             keys
         };
         for key in &keys {
-            documents_aside.remove((id, key.as_slice()))?;
+            if documents_aside.remove((id, key.as_slice()))?.is_some() {
+                txn.note_aside_docs_rows(-1);
+            }
         }
         removed += keys.len();
     }
@@ -983,11 +998,12 @@ pub(crate) fn holds_rows_of(txn: &redb::ReadTransaction, id: u64) -> Result<bool
     Ok(first.is_some_and(|(key, _)| key.value().0 == id))
 }
 
-/// How many records the side holds, read at open: the gauge starts from it.
-pub(crate) fn rows_at_open(db: &redb::Database) -> Result<u64> {
+/// How many records `VECTOR_ASIDE` and `VECTOR_ASIDE_DOCS` hold, read at open.
+pub(crate) fn rows_at_open(db: &redb::Database) -> Result<(u64, u64)> {
     let txn = db.begin_read()?;
     let side = txn.open_table(tables::VECTOR_ASIDE)?;
-    Ok(side.len()?)
+    let documents_aside = txn.open_table(tables::VECTOR_ASIDE_DOCS)?;
+    Ok((side.len()?, documents_aside.len()?))
 }
 
 fn note_refused(

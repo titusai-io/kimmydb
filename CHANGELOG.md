@@ -18,7 +18,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Changed
 
-- **Drop purger hardening and structured hold logging.** `prioritise_purge` no longer jumps or re-enqueues the collection id that the drop purger is already actively purging, avoiding pointless segment restarts under create retries; `collection_range_is_empty` skips opening the vector-aside tables when no records are held aside. The purger now emits a once-a-minute blocked-chunk watchdog `INFO` line (`the drop purger is still waiting inside one chunk`), reports held-back ids on cadence mid-turn during long purges, caps per-id held-back lines at 10 per pass with a flood summary line, and logs `hold_state` (`none`, `deferred`, `indefinite`, `unknown`) alongside numeric `ahead_ms` instead of a mixed string field.
+- **Drop purger hardening and structured hold logging.** `prioritise_purge` no longer jumps or re-enqueues the collection id that the drop purger is already actively purging, avoiding pointless segment restarts under create retries; `collection_range_is_empty` skips opening the vector-aside tables when neither side table holds rows. The purger now emits a once-a-minute blocked-chunk watchdog `INFO` line (`the drop purger is still waiting inside one chunk`), reports held-back ids on cadence between collections during long turns, caps per-id held-back lines at 10 per pass with a flood summary line, and logs `hold_state` (`none`, `deferred`, `indefinite`, `unknown`) alongside numeric `ahead_ms` instead of a mixed string field.
 
 ## 0.65.1 - 2026-12-18
 
