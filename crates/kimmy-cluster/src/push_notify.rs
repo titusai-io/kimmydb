@@ -161,6 +161,17 @@ pub(crate) fn filter_ahead_of_witnessed(
         .collect()
 }
 
+/// Whether a committed oplog entry represents a local replicated mutation that
+/// peers should be notified about.
+///
+/// Member-local observations (`UniqueViolation`, `UnkeyedDocument`,
+/// `OutReplaced`, `CollectionReplaced`) are never replicated and do not
+/// advance `OPLOG_FIGURE`, so notifying peers for them would cause spurious
+/// wake-ups and redundant pulls.
+pub(crate) fn entry_notifies_peers(entry: &kimmy_core::OplogEntry, local_node: NodeId) -> bool {
+    entry.stamp.node == local_node && !entry.kind.is_local_observation()
+}
+
 /// Send one best-effort authenticated `Notify` frame to `peer`.
 pub(crate) async fn send_notify(
     engine: &Engine,
@@ -172,7 +183,11 @@ pub(crate) async fn send_notify(
     timeout: Duration,
 ) -> Result<(), ProtocolError> {
     tokio::time::timeout(timeout, async {
-        let (mut stream, _their_node) = dial(engine, peer, secret, members).await?;
+        let (mut stream, their_node) = dial(engine, peer, secret, members).await?;
+        if their_node == engine.node_id() {
+            close(&mut stream).await;
+            return Err(ProtocolError::SelfContact);
+        }
         write_frame(&mut stream, &Message::Notify { origin, hlc }).await?;
         close(&mut stream).await;
         Ok(())
@@ -246,12 +261,14 @@ fn target_peers(
     members: Option<&Members>,
     discovered: &parking_lot::Mutex<BTreeSet<SocketAddr>>,
     local: SocketAddr,
+    self_addresses: &BTreeMap<SocketAddr, Instant>,
 ) -> BTreeSet<SocketAddr> {
     let mut peers = match members {
         Some(members) if !members.is_empty() => members.snapshot(),
         _ => discovered.lock().clone(),
     };
     peers.remove(&local);
+    peers.retain(|peer| !self_addresses.contains_key(peer));
     peers
 }
 
@@ -272,6 +289,13 @@ impl Driver {
         on_sent: Option<PushNotifyCountHook>,
         on_coalesced: Option<PushNotifyCountHook>,
     ) -> Self {
+        // Snapshot the current local watermark BEFORE subscribing so any commit
+        // after `subscribe()` advances strictly beyond `initial_local_hlc` even
+        // if the broadcast ring lags immediately.
+        let initial_local_hlc = engine
+            .witnessed_figure()
+            .ok()
+            .map_or(Hlc::ZERO, |v| max_hlc_for_node(&v, engine.node_id()));
         // Subscribe ahead of spawning so commits immediately after start are
         // observed without a startup race.
         let events = engine.subscribe();
@@ -281,6 +305,7 @@ impl Driver {
         Self(tokio::spawn(run(
             engine,
             events,
+            initial_local_hlc,
             secret,
             local,
             members,
@@ -302,6 +327,7 @@ impl Drop for Driver {
 async fn run(
     engine: Arc<Engine>,
     mut events: tokio::sync::broadcast::Receiver<Arc<kimmy_core::OplogEntry>>,
+    initial_local_hlc: Hlc,
     secret: String,
     local: SocketAddr,
     members: Option<Members>,
@@ -311,11 +337,14 @@ async fn run(
     on_coalesced: Option<PushNotifyCountHook>,
 ) {
     let local_node = engine.node_id();
+    let mut last_observed_local_hlc = initial_local_hlc;
     let mut pending_hlc: Option<Hlc> = None;
     let mut debounce_until: Option<tokio::time::Instant> = None;
     let mut peer_states: HashMap<SocketAddr, PeerNotifyState> = HashMap::new();
+    let mut self_addresses: BTreeMap<SocketAddr, Instant> = BTreeMap::new();
     let mut in_flight: tokio::task::JoinSet<(SocketAddr, Hlc, Result<(), ProtocolError>)> =
         tokio::task::JoinSet::new();
+    let mut task_peers: HashMap<tokio::task::Id, SocketAddr> = HashMap::new();
 
     let note_local_hlc =
         |hlc: Hlc,
@@ -336,6 +365,23 @@ async fn run(
             record_count(&on_coalesced, coalesced);
         };
 
+    let handle_lagged =
+        |skipped: u64,
+         last_observed_local_hlc: &mut Hlc,
+         pending_hlc: &mut Option<Hlc>,
+         debounce_until: &mut Option<tokio::time::Instant>| {
+            // Only notify/coalesce on ring lag if our own local watermark actually
+            // advanced; a burst of replicated peer entries can overflow the shared
+            // broadcast ring without any local commit having occurred.
+            if let Ok(witnessed) = engine.witnessed_figure() {
+                let hlc = max_hlc_for_node(&witnessed, local_node);
+                if hlc > *last_observed_local_hlc {
+                    *last_observed_local_hlc = hlc;
+                    note_local_hlc(hlc, skipped.saturating_sub(1), pending_hlc, debounce_until);
+                }
+            }
+        };
+
     loop {
         let debounce_sleep = async {
             match debounce_until {
@@ -348,23 +394,18 @@ async fn run(
             received = events.recv() => {
                 match received {
                     Ok(entry) => {
-                        if entry.stamp.node == local_node {
+                        if entry_notifies_peers(&entry, local_node) {
+                            last_observed_local_hlc = last_observed_local_hlc.max(entry.stamp.hlc);
                             note_local_hlc(entry.stamp.hlc, 0, &mut pending_hlc, &mut debounce_until);
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => {
-                        // A write burst overflowed the broadcast ring: recover our
-                        // latest local HLC from storage and coalesce the entire
-                        // skipped stretch into one pending hint.
-                        if let Ok(witnessed) = engine.witnessed_figure() {
-                            let hlc = max_hlc_for_node(&witnessed, local_node);
-                            note_local_hlc(
-                                hlc,
-                                skipped.saturating_sub(1),
-                                &mut pending_hlc,
-                                &mut debounce_until,
-                            );
-                        }
+                        handle_lagged(
+                            skipped,
+                            &mut last_observed_local_hlc,
+                            &mut pending_hlc,
+                            &mut debounce_until,
+                        );
                     }
                     Err(RecvError::Closed) => return,
                 }
@@ -373,7 +414,9 @@ async fn run(
                 for _ in 0..MAX_DRAIN_PER_WAKE {
                     match events.try_recv() {
                         Ok(entry) => {
-                            if entry.stamp.node == local_node {
+                            if entry_notifies_peers(&entry, local_node) {
+                                last_observed_local_hlc =
+                                    last_observed_local_hlc.max(entry.stamp.hlc);
                                 note_local_hlc(
                                     entry.stamp.hlc,
                                     0,
@@ -383,15 +426,12 @@ async fn run(
                             }
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
-                            if let Ok(witnessed) = engine.witnessed_figure() {
-                                let hlc = max_hlc_for_node(&witnessed, local_node);
-                                note_local_hlc(
-                                    hlc,
-                                    skipped.saturating_sub(1),
-                                    &mut pending_hlc,
-                                    &mut debounce_until,
-                                );
-                            }
+                            handle_lagged(
+                                skipped,
+                                &mut last_observed_local_hlc,
+                                &mut pending_hlc,
+                                &mut debounce_until,
+                            );
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
@@ -401,7 +441,8 @@ async fn run(
             () = debounce_sleep => {
                 debounce_until = None;
                 let Some(hlc) = pending_hlc.take() else { continue };
-                let peers = target_peers(members.as_ref(), &discovered, local);
+                self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
+                let peers = target_peers(members.as_ref(), &discovered, local, &self_addresses);
                 peer_states.retain(|peer, state| state.in_flight || peers.contains(peer));
                 let now = Instant::now();
                 for peer in peers {
@@ -417,7 +458,7 @@ async fn run(
                             let members = members.clone();
                             // UNSUPERVISED: one best-effort notify send owned by this
                             // driver's JoinSet and aborted when the driver drops.
-                            in_flight.spawn(async move {
+                            let handle = in_flight.spawn(async move {
                                 let res = send_notify(
                                     &engine,
                                     peer,
@@ -430,21 +471,32 @@ async fn run(
                                 .await;
                                 (peer, send_hlc, res)
                             });
+                            task_peers.insert(handle.id(), peer);
                         }
                     }
                 }
             }
-            Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+            Some(joined) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
                 let (peer, sent_hlc, res) = match joined {
-                    Ok(done) => done,
+                    Ok((id, done)) => {
+                        task_peers.remove(&id);
+                        done
+                    }
                     Err(e) => {
+                        if let Some(peer) = task_peers.remove(&e.id())
+                            && let Some(state) = peer_states.get_mut(&peer)
+                        {
+                            state.finish_err(Instant::now(), PEER_FAILURE_COOLDOWN);
+                        }
                         if e.is_panic() {
                             error!(error = %e, "a push-notify send task panicked");
                         }
                         continue;
                     }
                 };
-                let live_peers = target_peers(members.as_ref(), &discovered, local);
+                self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
+                let live_peers =
+                    target_peers(members.as_ref(), &discovered, local, &self_addresses);
                 let Some(state) = peer_states.get_mut(&peer) else { continue };
                 match res {
                     Ok(()) => {
@@ -458,7 +510,7 @@ async fn run(
                             let members = members.clone();
                             // UNSUPERVISED: follow-up coalesced notify owned by this
                             // driver's JoinSet and aborted when the driver drops.
-                            in_flight.spawn(async move {
+                            let handle = in_flight.spawn(async move {
                                 let res = send_notify(
                                     &engine,
                                     peer,
@@ -471,7 +523,13 @@ async fn run(
                                 .await;
                                 (peer, next_hlc, res)
                             });
+                            task_peers.insert(handle.id(), peer);
                         }
+                    }
+                    Err(ProtocolError::SelfContact) => {
+                        self_addresses.insert(peer, Instant::now());
+                        peer_states.remove(&peer);
+                        continue;
                     }
                     Err(e) => {
                         debug!(
@@ -702,5 +760,247 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(sent.load(Ordering::Relaxed), 0, "dead peer receives no sent count");
+    }
+
+    #[tokio::test]
+    async fn local_observation_entry_never_notifies_peers() {
+        use kimmy_core::{CollectionId, OpKind, OplogEntry, Stamp};
+
+        let local = NodeId::from_bytes([1; 16]);
+        let remote = NodeId::from_bytes([2; 16]);
+        let make = |node, kind| OplogEntry {
+            stamp: Stamp { hlc: Hlc::new(10, 0), node, epoch: Epoch::from_u64(1) },
+            kind,
+            collection: CollectionId(1),
+            doc_id: None,
+            body: None,
+            meta: None,
+        };
+        assert!(entry_notifies_peers(&make(local, OpKind::Insert), local));
+        assert!(!entry_notifies_peers(&make(remote, OpKind::Insert), local));
+        for local_only in [
+            OpKind::UniqueViolation,
+            OpKind::UnkeyedDocument,
+            OpKind::OutReplaced,
+            OpKind::CollectionReplaced,
+        ] {
+            assert!(
+                !entry_notifies_peers(&make(local, local_only), local),
+                "{local_only:?} must not trigger peer notify"
+            );
+        }
+
+        // End-to-end: trigger a real UniqueViolation observation on B during replicated apply
+        // and verify B emits 0 Notify hints and never wakes A.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+        let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let wake_a = PullWake::new();
+        let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+            Arc::clone(&engine_a),
+            listener_a,
+            SECRET.into(),
+            None,
+            None,
+            None,
+            Arc::new(crate::tls::ClusterTls::new().unwrap()),
+            None,
+            Some(wake_a.clone()),
+        ));
+
+        // Create collection + unique index on A and sync it to B.
+        let coll_a = engine_a.create_collection("app", "users").unwrap();
+        engine_a
+            .create_index(
+                "app",
+                "users",
+                vec![kimmy_storage::IndexField::ascending("email")],
+                true,
+                Some("email_unique".into()),
+            )
+            .unwrap();
+        crate::transport::sync_once(&engine_b, addr_a, SECRET, None).await.unwrap();
+        let coll_b = engine_b.get_collection("app", "users").unwrap();
+
+        // Insert a local document on B BEFORE starting B's push-notify driver.
+        engine_b.insert(&coll_b, bson::doc! { "email": "dup@example.com", "from": "b" }).unwrap();
+
+        let members_b = Members::default();
+        members_b.insert_for_test(addr_a, engine_a.node_id());
+        let discovered_b = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
+        let sent_b = Arc::new(AtomicU64::new(0));
+        let coalesced_b = Arc::new(AtomicU64::new(0));
+        let _driver_b = Driver::start(
+            Arc::clone(&engine_b),
+            SECRET.into(),
+            "127.0.0.1:2".parse().unwrap(),
+            Some(members_b),
+            discovered_b,
+            Duration::from_millis(5),
+            Some(Arc::new({
+                let sent_b = Arc::clone(&sent_b);
+                move |n| {
+                    sent_b.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+            Some(Arc::new({
+                let coalesced_b = Arc::clone(&coalesced_b);
+                move |n| {
+                    coalesced_b.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        );
+
+        // Insert a conflicting email on A and pull it into B, publishing a UniqueViolation
+        // observation stamped with B's own node id.
+        let mut observe_b = engine_b.subscribe();
+        engine_a.insert(&coll_a, bson::doc! { "email": "dup@example.com", "from": "a" }).unwrap();
+        crate::transport::sync_once(&engine_b, addr_a, SECRET, None).await.unwrap();
+
+        let mut saw_violation = false;
+        while let Ok(entry) = observe_b.try_recv() {
+            if entry.kind == OpKind::UniqueViolation && entry.stamp.node == engine_b.node_id() {
+                saw_violation = true;
+            }
+        }
+        assert!(saw_violation, "premise: replicated conflict emitted a local UniqueViolation");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sent_b.load(Ordering::Relaxed), 0, "local observation must not send Notify");
+        assert_eq!(
+            coalesced_b.load(Ordering::Relaxed),
+            0,
+            "local observation must not count as coalesced"
+        );
+        assert!(!wake_a.has_pending(), "peer A must not be woken by B's local observation");
+        serve_a.abort();
+    }
+
+    #[tokio::test]
+    async fn broadcast_lag_from_replicated_entries_does_not_inflate_coalesced_or_notify() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+        let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let wake_a = PullWake::new();
+        let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+            Arc::clone(&engine_a),
+            listener_a,
+            SECRET.into(),
+            None,
+            None,
+            None,
+            Arc::new(crate::tls::ClusterTls::new().unwrap()),
+            None,
+            Some(wake_a.clone()),
+        ));
+
+        // Seed one local commit on B before starting B's driver so B already has a non-zero
+        // local watermark (`initial_local_hlc > Hlc::ZERO`).
+        let coll_b = engine_b.create_collection("app", "local_seed").unwrap();
+        engine_b.insert(&coll_b, bson::doc! { "seed": 1 }).unwrap();
+
+        // Write 1,100 documents on A (> 1,024 broadcast ring capacity) using bulk insert.
+        let coll_a = engine_a.create_collection("app", "bulk").unwrap();
+        let docs: Vec<bson::Document> = (0..1_100).map(|i| bson::doc! { "seq": i }).collect();
+        engine_a.insert_many(&coll_a, docs).unwrap();
+
+        let members_b = Members::default();
+        members_b.insert_for_test(addr_a, engine_a.node_id());
+        let discovered_b = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
+        let sent_b = Arc::new(AtomicU64::new(0));
+        let coalesced_b = Arc::new(AtomicU64::new(0));
+        let _driver_b = Driver::start(
+            Arc::clone(&engine_b),
+            SECRET.into(),
+            "127.0.0.1:2".parse().unwrap(),
+            Some(members_b),
+            discovered_b,
+            Duration::from_millis(5),
+            Some(Arc::new({
+                let sent_b = Arc::clone(&sent_b);
+                move |n| {
+                    sent_b.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+            Some(Arc::new({
+                let coalesced_b = Arc::clone(&coalesced_b);
+                move |n| {
+                    coalesced_b.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        );
+
+        // Pull both batches from A -> B, overflowing B's 1,024-slot broadcast ring with
+        // remote-origin entries while B makes zero new local commits.
+        crate::transport::sync_once(&engine_b, addr_a, SECRET, None).await.unwrap();
+        crate::transport::sync_once(&engine_b, addr_a, SECRET, None).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(sent_b.load(Ordering::Relaxed), 0, "replicated lag must not send Notify");
+        assert_eq!(
+            coalesced_b.load(Ordering::Relaxed),
+            0,
+            "replicated lag must not inflate coalesced counter"
+        );
+        assert!(!wake_a.has_pending(), "peer A must not be woken by B's replicated-entry lag");
+        serve_a.abort();
+    }
+
+    #[tokio::test]
+    async fn wildcard_local_self_dial_is_cached_and_not_counted_as_sent() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+            Arc::clone(&engine_a),
+            listener_a,
+            SECRET.into(),
+            None,
+            None,
+            None,
+            Arc::new(crate::tls::ClusterTls::new().unwrap()),
+            None,
+            None,
+        ));
+
+        // Discovery-only mode with wildcard bind `0.0.0.0:<port>` and `discovered` containing
+        // our own concrete `127.0.0.1:<port>` address.
+        let wildcard_local: SocketAddr = format!("0.0.0.0:{}", addr_a.port()).parse().unwrap();
+        let discovered = Arc::new(parking_lot::Mutex::new(BTreeSet::from([addr_a])));
+        let sent = Arc::new(AtomicU64::new(0));
+        let _driver = Driver::start(
+            Arc::clone(&engine_a),
+            SECRET.into(),
+            wildcard_local,
+            None,
+            discovered,
+            Duration::from_millis(10),
+            Some(Arc::new({
+                let sent = Arc::clone(&sent);
+                move |n| {
+                    sent.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+            None,
+        );
+
+        let coll = engine_a.create_collection("app", "selfcheck").unwrap();
+        engine_a.insert(&coll, bson::doc! { "seq": 1 }).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        engine_a.insert(&coll, bson::doc! { "seq": 2 }).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(sent.load(Ordering::Relaxed), 0, "self-contact must never count as sent");
+        serve_a.abort();
     }
 }

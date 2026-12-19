@@ -115,10 +115,11 @@ impl ClusterTls {
                 let algs = CryptoProvider::get_default()
                     .expect("install_provider installed the process crypto provider")
                     .signature_verification_algorithms;
-                let client = ClientConfig::builder()
+                let mut client = ClientConfig::builder()
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { algs }))
                     .with_no_client_auth();
+                client.resumption = rustls::client::Resumption::disabled();
                 TlsConnector::from(Arc::new(client))
             })
             .clone()
