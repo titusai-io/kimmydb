@@ -1910,6 +1910,17 @@ impl Engine {
         Ok(found)
     }
 
+    /// Whether `OUT_LATE_FROM` holds a row for `id`, cached per batch or page.
+    pub(crate) fn memo_late_from(&self, memo: &mut Memo, id: CollectionId) -> Result<bool> {
+        if let Some(found) = memo.late_from.get(&id) {
+            return Ok(*found);
+        }
+        let txn = self.db().begin_read()?;
+        let found = crate::out_loss::has_late_from_read(&txn, id)?;
+        memo.late_from.insert(id, found);
+        Ok(found)
+    }
+
     /// Whether the register has put a mark under `id`, cached per batch or page.
     pub(crate) fn memo_register_marks(&self, memo: &mut Memo, id: CollectionId) -> Result<bool> {
         if let Some(found) = memo.register_marked.get(&id) {
@@ -1985,8 +1996,12 @@ impl Engine {
         stamp: Stamp,
     ) -> Result<bool> {
         // Presence-first for register-marked ids: an id ended by the register is permanently history at any stamp, with no
-        // comparison against the mark's value.
+        // comparison against the mark's value. A non-standing physical whose register history was compacted stays in
+        // `OUT_LATE_FROM` and is likewise permanently history.
         if self.memo_register_marks(memo, id)? {
+            return Ok(true);
+        }
+        if collection.is_none() && self.memo_late_from(memo, id)? {
             return Ok(true);
         }
         if let Some(dropped_at) = self.memo_dropped_at(memo, id)?
@@ -2255,6 +2270,7 @@ pub(crate) struct Memo {
     collections: HashMap<CollectionId, Option<Arc<CollectionMeta>>>,
     dropped: HashMap<CollectionId, Option<Stamp>>,
     register_marked: HashMap<CollectionId, bool>,
+    late_from: HashMap<CollectionId, bool>,
     /// The drop of a database, by name (a standing collection's writes are judged by it too: B5).
     databases: HashMap<String, Option<Stamp>>,
     /// What is known of the collections that are not held here, read once each.

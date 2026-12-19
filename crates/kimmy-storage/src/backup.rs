@@ -125,6 +125,7 @@ const T_VECTOR_ASIDE_DOCS: u8 = 27;
 const T_OUT_LOSS_RECORDS: u8 = 28;
 const T_OUT_LOSS_PENDING: u8 = 29;
 const T_OUT_RETAINED_VERSIONS: u8 = 30;
+const T_OUT_LATE_FROM: u8 = 31;
 
 /// What a backup or restore moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -294,6 +295,11 @@ impl Engine {
 
         for (key, value) in crate::out_retained::carried_rows(&txn)? {
             bytes += write_record(out, T_OUT_RETAINED_VERSIONS, &key, &value)?;
+            records += 1;
+        }
+
+        for (key, value) in crate::out_loss::backup_late_from_rows(&txn)? {
+            bytes += write_record(out, T_OUT_LATE_FROM, &key, &value)?;
             records += 1;
         }
 
@@ -756,6 +762,7 @@ fn restore_to_temp(
                     T_OUT_RETAINED_VERSIONS => {
                         crate::out_retained::restore_row(&txn, &key, &value)?
                     }
+                    T_OUT_LATE_FROM => crate::out_loss::restore_late_from_row(&txn, &key, &value)?,
                     T_REGISTER_REPAIR_RECORDS => crate::register_repair::restore_repair_record_row(
                         &mut repair_records,
                         &mut meta,
@@ -955,6 +962,7 @@ mod tests {
         "OUT_LOSS_RECORDS",
         "OUT_LOSS_PENDING",
         "OUT_RETAINED_VERSIONS",
+        "OUT_LATE_FROM",
     ];
 
     /// The tables it does not, and why. Each is node-local or derived; the doc
@@ -992,10 +1000,6 @@ mod tests {
         (
             "VECTOR_VERIFIED",
             "the record that the vector covers the oplog, which a restore can break",
-        ),
-        (
-            "OUT_LATE_FROM",
-            "this member's own judgement of its late writes (ADR-272, decision 8): a restored member judges every buried physical it holds again",
         ),
         (
             "SNAPSHOT_PROGRESS",
@@ -1084,6 +1088,13 @@ mod tests {
                 "backup_to does not write the loss records' Carried::{variant}"
             );
         }
+        let late_from_start = losses.find("pub(crate) fn backup_late_from_rows(").unwrap();
+        let late_from_reads = &losses
+            [late_from_start..late_from_start + losses[late_from_start..].find("\n}\n").unwrap()];
+        assert!(
+            write_side.contains("out_loss::backup_late_from_rows("),
+            "backup_to does not write OUT_LATE_FROM"
+        );
         // The table of page versions kept for a buried collection is read by `out_retained::carried_rows`, the one module that opens it:
         // the write side must call it, and the table that function opens is counted as read.
         let retained = include_str!("out_retained.rs");
@@ -1106,6 +1117,7 @@ mod tests {
                 write_side.contains(&format!("tables::{name},"))
                     || carried_reads.contains(&format!("tables::{name},"))
                     || loss_reads.contains(&format!("tables::{name},"))
+                    || opened(late_from_reads, name)
                     || opened(ended_reads, name)
                     || opened(retained_reads, name)
             })

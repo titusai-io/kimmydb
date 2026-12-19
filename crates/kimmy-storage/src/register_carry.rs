@@ -47,7 +47,8 @@ pub(crate) fn warning_message(band: WarningBand, bytes: usize) -> String {
     };
     format!(
         "the swap register is {bytes} bytes, {fraction} of what a joining member takes in five \
-         minutes; a join still works and takes longer; compaction is due in a later release"
+         minutes; a join still works and takes longer; retention compacts superseded history past \
+         tombstone_retention_secs"
     )
 }
 
@@ -287,6 +288,10 @@ pub(crate) fn measure_register_carry_in(
             let (key, value) = row?;
             bytes += key.value().len() + value.value().len() + CARRY_ROW_FRAME;
         }
+    }
+
+    for (key, value) in crate::out_loss::carry_late_from_rows(txn)? {
+        bytes += key.len() + value.len() + CARRY_ROW_FRAME;
     }
 
     Ok(RegisterCarryMeasure { bytes, stage_rows, events })

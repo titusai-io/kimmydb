@@ -7803,3 +7803,206 @@ async fn a_replacing_out_of_a_member_whose_clock_is_ahead_is_refused_and_binds_o
         );
     }
 }
+
+/// A member whose swap register history has been compacted by retention syncs and runs the
+/// register detector against an uncompacted peer with zero false findings and identical applied
+/// state hashes, and serves a whole-database snapshot join to a fresh third member.
+#[tokio::test]
+#[ignore = "boots a real cluster; run with --ignored"]
+async fn compacted_member_syncs_and_compares_with_uncompacted_peer_and_serves_snapshot_join() {
+    let client = reqwest::Client::new();
+    let pa = ports::choose();
+    let pb = ports::choose();
+    // Node A compacts quickly (4s oplog, 2s skew, 6s tombstone, 2s gc); node B also has a 4s
+    // oplog (so neither A nor B can serve an oplog window to a later fresh joiner) but keeps a
+    // long 600s tombstone retention so B stays completely uncompacted.
+    let a = Node::spawn_with(
+        "node-a",
+        pa,
+        &[pb],
+        "oplog_retention_secs = 4\nmax_clock_skew_secs = 2\ntombstone_retention_secs = 6\ngc_interval_secs = 2",
+    );
+    let b = Node::spawn_with(
+        "node-b",
+        pb,
+        &[pa],
+        "oplog_retention_secs = 4\nmax_clock_skew_secs = 2\ntombstone_retention_secs = 600\ngc_interval_secs = 2",
+    );
+    a.wait_ready(&client).await;
+    b.wait_ready(&client).await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b], 1)).await;
+
+    let token = a.login(&client).await;
+    let created = client
+        .post(a.url("/v1/db/shop/collections"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{:?}", created.status());
+    let stored = client
+        .post(a.url("/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "_id": 1, "v": "v0" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(stored.status().is_success(), "{:?}", stored.status());
+
+    // Run three replacing `$out` swaps so the first two bindings become compactable below `cur`.
+    for v in ["v1", "v2", "v3"] {
+        let res = client
+            .post(a.url("/v1/db/shop/coll/orders/aggregate"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "pipeline": [{ "$set": { "v": v } }, { "$out": "orders" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "$out {v} failed: {:?}", res.text().await);
+    }
+
+    eventually("B reads the latest swapped head v3", || {
+        let (client, b, token) = (&client, &b, &token);
+        async move {
+            orders_matching(client, b, token, serde_json::json!({ "v": "v3" })).await == Some(1)
+        }
+    })
+    .await;
+
+    // Write one ordinary document on each member after the swaps so each member's servable figure
+    // vector advances past its local `CollectionReplaced` observation before oplog GC runs.
+    let b_token = b.login(&client).await;
+    for (node, tok, id, tag) in [(&a, &token, 2, "post_a"), (&b, &b_token, 3, "post_b")] {
+        let res = client
+            .post(node.url("/v1/db/shop/coll/orders/docs"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "_id": id, "v": tag }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            res.status().is_success(),
+            "post-swap write on {} failed: {:?}",
+            node.name,
+            res.text().await
+        );
+    }
+    eventually("post-swap writes replicate across A and B", || {
+        let (client, a, b, token) = (&client, &a, &b, &token);
+        async move {
+            orders_matching(client, a, token, serde_json::json!({ "v": "post_b" })).await == Some(1)
+                && orders_matching(client, b, token, serde_json::json!({ "v": "post_a" })).await
+                    == Some(1)
+        }
+    })
+    .await;
+
+    // Wait for A to compact the two superseded bindings while B stays uncompacted.
+    eventually("A compacts superseded swap register events", || {
+        let (client, a) = (&client, &a);
+        async move {
+            a.gauge(client, r#"kimmy_register_compacted_total{table="events"}"#)
+                .await
+                .is_some_and(|n| n >= 2)
+        }
+    })
+    .await;
+    assert_eq!(
+        b.gauge(&client, r#"kimmy_register_compacted_total{table="events"}"#).await,
+        Some(0),
+        "B must stay uncompacted for the compacted-vs-uncompacted comparison"
+    );
+
+    // Confirm a post-compaction register detector pass runs on both A and B with zero false diffs.
+    let a_compared_before =
+        a.gauge(&client, "kimmy_register_state_compared_total").await.unwrap_or(0);
+    let b_compared_before =
+        b.gauge(&client, "kimmy_register_state_compared_total").await.unwrap_or(0);
+    eventually("post-compaction register detector compares on A and B", || {
+        let (client, a, b) = (&client, &a, &b);
+        async move {
+            let ac = a.gauge(client, "kimmy_register_state_compared_total").await.unwrap_or(0);
+            let bc = b.gauge(client, "kimmy_register_state_compared_total").await.unwrap_or(0);
+            ac > a_compared_before && bc > b_compared_before
+        }
+    })
+    .await;
+    for node in [&a, &b] {
+        assert_eq!(
+            node.gauge(&client, "kimmy_register_findings_total").await,
+            Some(0),
+            "{} reported a false register finding across compacted/uncompacted peers\nlog:\n{}",
+            node.name,
+            node.log()
+        );
+        assert_eq!(
+            node.gauge(&client, "kimmy_register_state_differs_total").await,
+            Some(0),
+            "{} reported a false register state diff across compacted/uncompacted peers\nlog:\n{}",
+            node.name,
+            node.log()
+        );
+    }
+
+    // Stop uncompacted B and wait for A's membership to drop B so fresh member C joins strictly
+    // from compacted A via whole-database snapshot (A's 4s oplog window has already elapsed).
+    // Shorten C's `catch_up_wait_secs` so C does not wait 120s for stopped B's absent origin.
+    drop(b);
+    eventually("A marks B down before C joins", || {
+        let (client, a) = (&client, &a);
+        async move { a.members_gauge(client).await == Some(0) }
+    })
+    .await;
+
+    let c = Node::spawn_configured(
+        "node-c",
+        ports::choose(),
+        &[a.cluster],
+        "",
+        1,
+        "catch_up_wait_secs = 2",
+    );
+    c.wait_ready(&client).await;
+    let c_token = c.login(&client).await;
+    eventually("C reads v3 after snapshot join from compacted A", || {
+        let (client, c, c_token) = (&client, &c, &c_token);
+        async move {
+            orders_matching(client, c, c_token, serde_json::json!({ "v": "v3" })).await == Some(1)
+        }
+    })
+    .await;
+    let c_log =
+        std::fs::read_to_string(c.dir.path().join("stderr.log")).unwrap_or_default() + &c.log();
+    assert!(
+        c_log.contains("falling back to a snapshot"),
+        "C joined via oplog instead of snapshot from compacted A:\n{c_log}"
+    );
+    assert_eq!(
+        c.gauge(&client, "kimmy_snapshot_listed_stages_left_total").await,
+        Some(0),
+        "compacted stages carried via OUT_LATE_FROM must not count as unexplained listed stages\nlog:\n{}",
+        c.log()
+    );
+    eventually("C runs register detector with zero findings and zero state diffs", || {
+        let (client, c) = (&client, &c);
+        async move {
+            c.gauge(client, "kimmy_register_state_compared_total").await.is_some_and(|n| n > 0)
+        }
+    })
+    .await;
+    assert_eq!(
+        c.gauge(&client, "kimmy_register_findings_total").await,
+        Some(0),
+        "C reported a false register finding after joining from compacted A\nlog:\n{}",
+        c.log()
+    );
+    assert_eq!(
+        c.gauge(&client, "kimmy_register_state_differs_total").await,
+        Some(0),
+        "C reported a false register state diff after joining from compacted A\nlog:\n{}",
+        c.log()
+    );
+}

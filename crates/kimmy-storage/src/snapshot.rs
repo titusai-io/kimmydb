@@ -840,6 +840,11 @@ pub struct RegisterCarry {
     /// the receiver can still detect a stage buried above page 1's grant after the carry walk.
     #[serde(default)]
     pub not_alive_events: Vec<(CollectionId, Stamp)>,
+    /// `OUT_LATE_FROM` rows read in the same single read transaction as the last-page register
+    /// carry and `tombstone_horizon`: `(physical_id_be_bytes, encoded LateFrom with walk cleared)`.
+    /// Optional on the wire so cluster protocol 7 stays unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_from: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>,
 }
 
 /// What a row of the carry costs on the wire besides its key and value: the array that holds the pair and the two binary headers. A bound,
@@ -863,7 +868,13 @@ impl RegisterCarry {
         };
         let ids: usize = self.not_alive.iter().map(|id| id.len() + CARRY_ROW_FRAME).sum();
         let newest: usize = self.not_alive_events.len() * (8 + Stamp::KEY_LEN + CARRY_ROW_FRAME);
-        CARRY_FRAME + rows(&self.events) + rows(&self.stages) + rows(&self.posts) + ids + newest
+        CARRY_FRAME
+            + rows(&self.events)
+            + rows(&self.stages)
+            + rows(&self.posts)
+            + rows(&self.late_from)
+            + ids
+            + newest
     }
 }
 
@@ -2179,8 +2190,11 @@ impl Engine {
         let (documents, deleted_documents, mut next, walk) =
             self.snapshot_rows(after, scope, docs_room, first)?;
         // After the walk: monotone, so a value read later is at least what the rows
-        // above were collected under (design 13.1, "where it is read").
-        let tombstone_horizon = self.tombstone_horizon()?;
+        // above were collected under (design 13.1, "where it is read"). On the last page of a
+        // whole-database snapshot this is replaced by the horizon read atomically inside
+        // `register_carry()`'s single read transaction alongside the register carry and
+        // `OUT_LATE_FROM`.
+        let mut tombstone_horizon = self.tombstone_horizon()?;
         // The register rides the LAST page of a whole-database snapshot, read after `versions` (the order is what makes the carry safe: an
         // event applied between the two reads has a stamp above `versions`, which the receiver drops)
         // It is measured once, here, on the page that exhausts the walk. With the rows it fits one page, and nothing changes. If it does not,
@@ -2188,7 +2202,7 @@ impl Engine {
         // one that does not fit even that is refused by name, never cut (a truncated register is a silently wrong one).
         let mut register = None;
         if scope.is_none() && next.is_none() {
-            let (carry, names) = self.register_carry()?;
+            let (carry, names, atomic_horizon) = self.register_carry()?;
             // counted with the register, as the page's rows are: the names of its events ride it
             let bytes = carry.encoded_len()
                 + names
@@ -2200,6 +2214,7 @@ impl Engine {
             if walk.used + carry_used + bytes <= rows_room {
                 register = Some(carry);
                 carried.extend(names);
+                tombstone_horizon = atomic_horizon;
             } else if bytes <= rows_room && has_rows {
                 // after the last row the page sent, or at the start of the document walk when it sent none
                 next = walk.end.or_else(|| Some(doc_start()));
@@ -2228,10 +2243,12 @@ impl Engine {
     }
 
     /// The sender's last-page register unit: post-drop rows (`REGISTER_POST`), stages not alive on
-    /// the sender (`not_alive`), and the newest in-effect event stamp for each not-alive stage's
-    /// logical name (`not_alive_events`). Register events and stage rows are paged earlier on the
-    /// carry cursor (`CARRY_REGISTER_STAGES`, `CARRY_REGISTER_EVENTS`, `CARRY_REGISTER_PARKED`).
-    fn register_carry(&self) -> Result<(RegisterCarry, Vec<CarriedRow>)> {
+    /// the sender (`not_alive`), the newest in-effect event stamp for each not-alive stage's
+    /// logical name (`not_alive_events`), `OUT_LATE_FROM` rows, and `META_TOMBSTONE_HORIZON`, ALL
+    /// read in one single read transaction so sender compaction can never pair a stale horizon
+    /// with post-compaction register state. Register events and stage rows are paged earlier on
+    /// the carry cursor (`CARRY_REGISTER_STAGES`, `CARRY_REGISTER_EVENTS`, `CARRY_REGISTER_PARKED`).
+    fn register_carry(&self) -> Result<(RegisterCarry, Vec<CarriedRow>, Option<Hlc>)> {
         use crate::register::Carried;
         let txn = self.db().begin_read()?;
         let posts: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> =
@@ -2244,12 +2261,21 @@ impl Engine {
         let not_alive_raw = crate::register::not_alive_stage_ids(&txn)?;
         let not_alive_events =
             crate::register::not_alive_stage_newest_events(&txn, &not_alive_raw)?;
+        let late_from: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> =
+            crate::out_loss::carry_late_from_rows(&txn)?
+                .into_iter()
+                .map(|(key, value)| {
+                    (serde_bytes::ByteBuf::from(key), serde_bytes::ByteBuf::from(value))
+                })
+                .collect();
+        let tombstone_horizon = crate::tombstone_horizon::read_in_read_txn(&txn)?;
         let carry = RegisterCarry {
             events: Vec::new(),
             stages: Vec::new(),
             posts,
             not_alive: not_alive_raw.into_iter().map(serde_bytes::ByteBuf::from).collect(),
             not_alive_events,
+            late_from,
         };
         // Refresh the register carry size gauge against the full register so the gauge and quarter/
         // half warnings reflect total register size across paged carry and last-page unit.
@@ -2261,7 +2287,7 @@ impl Engine {
             self.register_carry_limit(),
             crate::physical_now_ms(),
         );
-        Ok((carry, Vec::new()))
+        Ok((carry, Vec::new(), tombstone_horizon))
     }
 
     /// What a page can hold: [`SNAPSHOT_PAGE_BYTES`], or a test's own budget.
@@ -3539,6 +3565,18 @@ impl Engine {
                     crate::ended_marks::note_name(db, logical);
                 }
                 wrote |= self.settle_noted_names_in_txn(&txn)?;
+                // Merge carried `OUT_LATE_FROM` rows (keeping the minimum superseding stamp per
+                // physical) and bury any local non-served physical whose birth was compacted on
+                // the sender through the normal burial path (running the D11 state scan, never
+                // misclassifying it as an orphan).
+                if let Some(carry) = &page.register
+                    && !carry.late_from.is_empty()
+                {
+                    let (merged_wrote, covered_late_from) =
+                        self.merge_carried_late_from_in(&txn, &carry.late_from, granted)?;
+                    wrote |= merged_wrote;
+                    wrote |= self.bury_compacted_physicals_in_txn(&txn, &covered_late_from)?;
+                }
                 // The swap's loss records the pull carried, once the grant's register work is settled: those whose entry it covers
                 if let Some(work) = &final_register_work {
                     wrote |= crate::out_loss::merge_granted(&txn, &work.out_loss, granted)?;

@@ -57,6 +57,9 @@ pub struct RepairsAtOpen {
 /// became visible and the loser rule buried it), `doomed` (a stage that can never be visible, buried with the event that proves it),
 /// `orphan` (a stage its creator abandoned, `AbandonStage`) and `drop` (a drop of the name or of its database).
 pub const OUT_BURIAL_CAUSES: [&str; 4] = ["bound_out", "doomed", "orphan", "drop"];
+/// The values of the `table` label of `kimmy_register_compacted_total`, in the order it renders them:
+/// `events` (`REGISTER`), `stages` (`REGISTER_STAGES`), and `names` (`REGISTER_NAMES`).
+pub const REGISTER_COMPACTED_TABLES: [&str; 3] = ["events", "stages", "names"];
 /// The values of the `within_grant` label of `kimmy_snapshot_documents_skipped_total`, in the order it
 /// renders them: whether the stamp of a document a snapshot page carried and this member skipped is at
 /// or below the snapshot's grant.
@@ -424,6 +427,9 @@ pub struct Engine {
     /// Burials of a swap's physicals by cause (`kimmy_out_buried_total{cause}`, [`OUT_BURIAL_CAUSES`]): added by the commit that
     /// finished them, never by the settle pass, which can still abort. Per member, since start, in no state and no digest.
     out_buried: [std::sync::atomic::AtomicU64; 4],
+    /// Swap register rows compacted by table (`kimmy_register_compacted_total{table}`, [`REGISTER_COMPACTED_TABLES`]):
+    /// `events`, `stages`, `names`. Per member, since start, in no state and no digest.
+    register_compacted: [std::sync::atomic::AtomicU64; 3],
     /// How many times the abandon's mint has asked, under the writer, whether it may abandon a stage
     /// ([`Engine::abandon_rechecks`]).
     abandon_rechecks: std::sync::atomic::AtomicU64,
@@ -2676,6 +2682,7 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             index_builds: std::sync::atomic::AtomicU64::new(0),
             out_buried: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            register_compacted: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             abandon_rechecks: std::sync::atomic::AtomicU64::new(0),
             stage_book: Arc::new(StageBook::new()),
             out_loss_records: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -3745,6 +3752,25 @@ impl Engine {
             .enumerate()
             .map(|(slot, cause)| {
                 (*cause, self.out_buried[slot].load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// Record swap register rows compacted in a committed retention pass (`events`, `stages`, `names`).
+    pub(crate) fn record_register_compacted(&self, events: usize, stages: usize, names: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.register_compacted[0].fetch_add(events as u64, Relaxed);
+        self.register_compacted[1].fetch_add(stages as u64, Relaxed);
+        self.register_compacted[2].fetch_add(names as u64, Relaxed);
+    }
+
+    /// Swap register rows compacted since start, by table, in the order of [`REGISTER_COMPACTED_TABLES`].
+    pub fn register_compacted(&self) -> Vec<(&'static str, u64)> {
+        REGISTER_COMPACTED_TABLES
+            .iter()
+            .enumerate()
+            .map(|(slot, table)| {
+                (*table, self.register_compacted[slot].load(std::sync::atomic::Ordering::Relaxed))
             })
             .collect()
     }
@@ -8579,6 +8605,101 @@ impl Engine {
         Ok(changed)
     }
 
+    /// Bury any local non-served physical collection whose birth was compacted on the snapshot
+    /// sender (identified via the carried `OUT_LATE_FROM` rows merged at the grant) through the
+    /// normal burial path (`BuryCause::BoundOut`, never `Orphan`), and promote any waiting loss
+    /// records in `OUT_LOSS_PENDING` for compacted physicals that are already absent locally.
+    pub(crate) fn bury_compacted_physicals_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        covered: &[(CollectionId, Stamp, String, String)],
+    ) -> Result<bool> {
+        use kimmy_core::register_state::Ready;
+        let hold_purge = txn.hold_purge.load(std::sync::atomic::Ordering::Relaxed);
+        let mut wrote = false;
+        for (phys_id, superseded, db, logical) in covered {
+            let found = {
+                let collections = txn.open_table(tables::COLLECTIONS)?;
+                let mut hit: Option<(CollectionMeta, Option<CollectionMeta>)> = None;
+                for row in collections.iter()? {
+                    let (_, value) = row?;
+                    let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+                    if meta.id == *phys_id {
+                        let shadow = if vector_meta::is_shadow(&meta.name) {
+                            None
+                        } else {
+                            collections
+                                .get((
+                                    meta.db.as_str(),
+                                    vector_meta::shadow_name(&meta.name).as_str(),
+                                ))?
+                                .map(|v| serde_json::from_slice(v.value()))
+                                .transpose()?
+                        };
+                        hit = Some((meta, shadow));
+                        break;
+                    }
+                }
+                hit
+            };
+            let Some((meta, shadow)) = found else {
+                crate::out_loss::promote_buried_in(txn, *phys_id)?;
+                continue;
+            };
+            let is_served = {
+                let timeline = crate::register::timeline(txn, db, logical)?;
+                let collections = txn.open_table(tables::COLLECTIONS)?;
+                let visible = timeline.visible(|p| {
+                    if collections.get((db.as_str(), p)).ok().flatten().is_some() {
+                        Ready::Alive
+                    } else {
+                        Ready::Buried
+                    }
+                });
+                visible.physical(logical) == Some(meta.name.as_str())
+            };
+            if is_served {
+                continue;
+            }
+            let physical = meta.name.clone();
+            let buried = self.bury_standing_in_txn(
+                txn,
+                db,
+                &physical,
+                meta,
+                shadow,
+                Some(*superseded),
+                crate::ended_marks::Cause::Register,
+            )?;
+            let deferral = self.purge_deferral_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if hold_purge || deferral > 0 {
+                let not_before = if hold_purge {
+                    u64::MAX
+                } else {
+                    self.clock_bound_now_ms().saturating_add(deferral)
+                };
+                let mut rows = txn.open_table(tables::PURGE_NOT_BEFORE)?;
+                for id in &buried.buried {
+                    let later = rows.get(id.0)?.is_none_or(|held| held.value() < not_before);
+                    if later {
+                        rows.insert(id.0, not_before)?;
+                    }
+                }
+            }
+            txn.burials.lock().push((
+                db.clone(),
+                physical,
+                buried,
+                BuryCause::BoundOut,
+                BuryCause::BoundOut,
+                true,
+            ));
+            txn.settled_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrote = true;
+        }
+        Ok(wrote)
+    }
+
     /// Apply the register function's settled `answer` for `(db, logical)` in `txn`: buries every standing physical ended by
     /// `answer.dead` or `answer.superseded`, joins definitions into the visible physical or writes/floors the post-drop row,
     /// raises `definition_floor` to `definition_floor` (`L*`) and floors held definitions, and writes `REGISTER_VISIBLE`.
@@ -9086,6 +9207,11 @@ impl Engine {
             // held here: the pass's, which keeps it (its events say so) or buries it; what is left standing is the join's to judge
             if held {
                 out.held.push(id);
+                continue;
+            }
+            // A stage whose superseding event was already compacted on the sender is permanently
+            // buried via `OUT_LATE_FROM` (any standing local copy was buried before this check).
+            if crate::out_loss::has_late_from_write(txn, id)? {
                 continue;
             }
             // a creation this member's database drop refuses is history here, as the creation arm of a page judges it (record the

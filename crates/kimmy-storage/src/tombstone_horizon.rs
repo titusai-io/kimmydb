@@ -35,6 +35,17 @@ fn decode(raw: &[u8]) -> Option<Hlc> {
     Some(Hlc::from_bytes(bytes))
 }
 
+/// The horizon, read through a read transaction the caller holds (for atomic reads beside the
+/// last-page register carry and `OUT_LATE_FROM`).
+pub(crate) fn read_in_read_txn(txn: &redb::ReadTransaction) -> Result<Option<Hlc>> {
+    let meta = match txn.open_table(tables::META) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(meta.get(tables::META_TOMBSTONE_HORIZON)?.and_then(|raw| decode(raw.value())))
+}
+
 /// The horizon, read through a write transaction the caller holds. A caller that decides
 /// on it (the young-stamp rule) reads it here, in its own write transaction, so a
 /// collection that commits between a plan and the page cannot leave it judging with a
