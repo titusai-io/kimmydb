@@ -13750,9 +13750,13 @@ pub(crate) mod tests {
         let highest_author =
             prior_author_entries.iter().map(|e| e.stamp.hlc).max().unwrap_or(Hlc::ZERO);
         let highest = highest_target.max(highest_author);
-        let bind_hlc = Hlc::new(highest.wall_ms.saturating_add(50), 0);
+        let bind_hlc = highest.successor();
+        let bind_stamp = Stamp::new(bind_hlc, author.engine.node_id(), author.engine.epoch());
+        // A writer's own clock stamps its binding, so whatever it writes next is above it: advance
+        // the author's clock past the binding so a later stage cannot collide with its stamp.
+        author.engine.advance_clock_past(&bind_stamp);
         let bind = OplogEntry {
-            stamp: Stamp::new(bind_hlc, author.engine.node_id(), author.engine.epoch()),
+            stamp: bind_stamp,
             kind: OpKind::BindCollection,
             collection: kimmy_core::CollectionId::derive("shop", "orders"),
             doc_id: None,

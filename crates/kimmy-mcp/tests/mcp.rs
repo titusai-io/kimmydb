@@ -2491,7 +2491,7 @@ async fn a_tool_call_refused_swap_in_progress_moves_the_refused_series_by_exactl
     engine.apply_batch(std::slice::from_ref(&creation)).expect("premise: the stage arrives here");
     let bind = kimmy_core::OplogEntry {
         stamp: kimmy_core::Stamp::new(
-            kimmy_core::Hlc::new(creation.stamp.hlc.wall_ms + 1, 0),
+            creation.stamp.hlc.successor(),
             writer.node_id(),
             writer.epoch(),
         ),
@@ -2508,6 +2508,7 @@ async fn a_tool_call_refused_swap_in_progress_moves_the_refused_series_by_exactl
         ),
         meta: None,
     };
+    writer.advance_clock_past(&bind.stamp);
     engine.apply_batch(std::slice::from_ref(&bind)).expect("premise: the binding is known here");
 
     let before = server.refused().await;
