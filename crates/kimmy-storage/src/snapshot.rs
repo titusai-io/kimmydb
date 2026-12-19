@@ -6473,11 +6473,17 @@ impl Engine {
 
     /// [`Self::serve_verdict`] in a read transaction the caller holds, so that a
     /// reader which also reads rows and keys reads this beside them (B3).
+    ///
+    /// Compares against the member's figure ([`Self::figure_vector_in`], ADR-282)
+    /// rather than raw `OPLOG_VERSIONS`: member-local observations above the figure
+    /// are never shipped to peers and are excluded from snapshot grants, so
+    /// collecting one must not answer `Collected` against a peer already at the
+    /// figure.
     pub(crate) fn serve_verdict_in(
         txn: &redb::ReadTransaction,
         held: &VersionVector,
     ) -> Result<ServeVerdict> {
-        let mine = Self::read_versions_in(txn, crate::tables::OPLOG_VERSIONS)?;
+        let mine = Self::figure_vector_in(txn)?;
         let collected = Self::read_versions_in(txn, crate::tables::OPLOG_COLLECTED)?;
         if crate::sync::lacks_collected(held, &mine, &collected) {
             return Ok(ServeVerdict::Collected);
@@ -11684,6 +11690,208 @@ mod tests {
         let first = b.state_held().unwrap();
         transfer(&b, &a);
         assert_eq!(b.state_held().unwrap(), first, "the same grant raises nothing");
+    }
+
+    #[test]
+    fn a_collected_local_observation_above_figure_does_not_refuse_a_peer_holding_the_figure() {
+        // Applying a replacing `$out` swap mints a member-local `CollectionReplaced`
+        // observation under this member's origin at `t_obs > t_fig`. Retention collecting
+        // that observation raises `OPLOG_COLLECTED` to `t_obs` while `OPLOG_FIGURE` stays
+        // at `t_fig`. A joiner whose snapshot grant reaches `t_fig` must get `Serve`, not
+        // `Collected` (which otherwise loops `BeyondHorizon` -> full snapshot forever).
+        let (a, _da) = engine();
+        let target = a.create_collection("shop", "orders").unwrap();
+        a.insert(&target, doc! { "_id": 1, "k": 1 }).unwrap();
+        let before_swap = a.version_vector().unwrap();
+        let deadline = Hlc { wall_ms: crate::physical_now_ms() + 60_000, counter: 0 };
+        let pending = a
+            .begin_out_stage("shop", "orders", kimmy_core::MergePolicy::Document, deadline, true)
+            .unwrap();
+        a.insert(pending.stage_meta(), doc! { "_id": 2, "k": 2 }).unwrap();
+        a.bind_out_stage(pending).unwrap();
+
+        let fig = a.figure_vector().unwrap().get(a.origin());
+        let ver = a.version_vector().unwrap().get(a.origin());
+        assert!(fig > Hlc::ZERO, "premise: replicated swap entries moved the figure");
+        assert!(
+            fig < ver,
+            "premise: member-local CollectionReplaced raised OPLOG_VERSIONS ({ver}) above OPLOG_FIGURE ({fig})"
+        );
+
+        // Also prepare a replica `r` that wrote nothing under its own origin, only applied
+        // `a`'s replicated swap and minted its own member-local `CollectionReplaced` (`figure == ZERO`).
+        let (r, _dr) = engine();
+        let window = a.entries_for_peer(Hlc::ZERO, 1_000, crate::WalkScope::Request).unwrap();
+        let mut outcome = crate::SyncOutcome::default();
+        r.apply_peer_window_into(
+            &a.figure_vector().unwrap(),
+            Some(&VersionVector::new()),
+            &window.entries,
+            crate::PeerWindow {
+                scanned_to: window.scanned_to,
+                exhausted: window.exhausted,
+                passed_through: None,
+                asked_partial: false,
+            },
+            &mut outcome,
+        )
+        .unwrap();
+        assert_eq!(
+            r.figure_vector().unwrap().get(r.origin()),
+            Hlc::ZERO,
+            "premise: replica has no real writes of its own"
+        );
+        assert!(
+            r.version_vector().unwrap().get(r.origin()) > Hlc::ZERO,
+            "premise: replica minted its own member-local CollectionReplaced"
+        );
+
+        // A second peer writes after the swap and replicates to `a` and `r`, moving the
+        // oplog's global tail past `a`'s and `r`'s local observations (just as another
+        // member's write does in a cluster), so retention collects both observations.
+        let (p, _dp) = engine();
+        let p_coll = p.create_collection("shop", "other").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p.insert(&p_coll, doc! { "_id": 1 }).unwrap();
+        let p_window = p.entries_for_peer(Hlc::ZERO, 1_000, crate::WalkScope::Request).unwrap();
+        let p_ver = p.figure_vector().unwrap();
+        for member in [&a, &r] {
+            let mut out = crate::SyncOutcome::default();
+            member
+                .apply_peer_window_into(
+                    &p_ver,
+                    Some(&member.witnessed_vector().unwrap()),
+                    &p_window.entries,
+                    crate::PeerWindow {
+                        scanned_to: p_window.scanned_to,
+                        exhausted: p_window.exhausted,
+                        passed_through: None,
+                        asked_partial: false,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+        }
+
+        // Collect all oplog entries before the tail (including both local observations).
+        let future_ms = crate::physical_now_ms() + 1_000_000_000;
+        let policy = crate::RetentionPolicy::new(0, u64::MAX);
+        a.collect_garbage_at(future_ms, policy).unwrap();
+        r.collect_garbage_at(future_ms, policy).unwrap();
+        assert_eq!(
+            a.oplog_collected().unwrap().get(a.origin()),
+            ver,
+            "premise: retention collected up through the local observation on `a`"
+        );
+        assert_eq!(
+            r.oplog_collected().unwrap().get(r.origin()),
+            r.version_vector().unwrap().get(r.origin()),
+            "premise: retention collected up through the local observation on `r`"
+        );
+
+        // Control: a peer genuinely missing replicated entries below `t_fig` is still refused.
+        assert_eq!(
+            a.serve_verdict(&VersionVector::new()).unwrap(),
+            ServeVerdict::Collected,
+            "empty peer must still get Collected"
+        );
+        assert_eq!(
+            a.serve_verdict(&before_swap).unwrap(),
+            ServeVerdict::Collected,
+            "peer behind the collected swap bind must still get Collected"
+        );
+
+        // Fresh joiner `b` completes ONE snapshot from `a` and gets `a.figure_vector()` (`t_fig`).
+        let (b, _db) = engine();
+        transfer(&b, &a);
+        assert_eq!(
+            b.witnessed_vector().unwrap().get(a.origin()),
+            fig,
+            "premise: snapshot granted the figure, not the observation"
+        );
+        assert_eq!(
+            a.serve_verdict(&b.witnessed_vector().unwrap()).unwrap(),
+            ServeVerdict::Serve,
+            "peer holding `a`'s figure must get Serve even after `a` collected the observation"
+        );
+
+        // Fresh joiner `c` completes ONE snapshot from replica `r` (`figure[r.origin()] == ZERO`).
+        let (c, _dc) = engine();
+        transfer(&c, &r);
+        assert_eq!(
+            c.witnessed_vector().unwrap().get(r.origin()),
+            Hlc::ZERO,
+            "premise: snapshot granted no position for `r`'s observation-only origin"
+        );
+        assert_eq!(
+            r.serve_verdict(&c.witnessed_vector().unwrap()).unwrap(),
+            ServeVerdict::Serve,
+            "peer holding `r`'s figure must get Serve even after `r` collected its observation"
+        );
+
+        // `witnessed_figure` excludes local observations while remaining at or above `figure_vector`.
+        assert_eq!(
+            a.witnessed_figure().unwrap(),
+            a.figure_vector().unwrap(),
+            "`a`'s witnessed_figure must stand on the figure, not the local observation"
+        );
+        assert_eq!(
+            r.witnessed_figure().unwrap().get(r.origin()),
+            Hlc::ZERO,
+            "`r`'s observation-only origin must be omitted from witnessed_figure"
+        );
+
+        // Register detector compares applied state cleanly at equal cut right after 1 snapshot.
+        let ask = b
+            .register_detector_ask(
+                &a.witnessed_figure().unwrap(),
+                a.tombstone_horizon().unwrap(),
+                &crate::register_detector::PassedMarks::default(),
+            )
+            .unwrap();
+        assert!(
+            ask.witnessed_equals_cut,
+            "joiner and sender must be at equal cut after 1 snapshot"
+        );
+        let reply = a
+            .register_detector_reply_with_state(
+                &ask.cut,
+                ask.drop_bound,
+                &ask.hashes,
+                &[],
+                ask.witnessed_equals_cut,
+                ask.state_by_db.as_ref(),
+            )
+            .unwrap();
+        match reply.state {
+            crate::register_detector::RegisterStateReply::Compared(cmp) => {
+                assert!(cmp.compared >= 1, "expected shop db state compared: {cmp:?}");
+                assert!(cmp.differs.is_empty(), "expected no state diff: {cmp:?}");
+            }
+            other => panic!("expected Compared, got {other:?}"),
+        }
+
+        // Boundary: if `OPLOG_WITNESSED` advances strictly above `OPLOG_VERSIONS` while a figure
+        // row still exists (e.g. a non-appended real write witnessed above an observation),
+        // `witnessed_figure` must preserve that higher witnessed position instead of clamping it
+        // down to the figure.
+        let above = Hlc::new(ver.wall_ms + 1, 0);
+        {
+            let txn = a.db().begin_write().unwrap();
+            crate::engine::raise_origin_version(
+                &txn,
+                crate::tables::OPLOG_WITNESSED,
+                a.origin(),
+                above,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        assert_eq!(
+            a.witnessed_figure().unwrap().get(a.origin()),
+            above,
+            "witnessed_figure must preserve witnessed positions strictly above OPLOG_VERSIONS"
+        );
     }
 
     // -----------------------------------------------------------------------

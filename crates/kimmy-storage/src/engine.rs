@@ -5047,6 +5047,43 @@ impl Engine {
         Self::figure_vector_in(&txn)
     }
 
+    /// **The witnessed figure** (ADR-282): the witnessed vector with each of this member's
+    /// origins at the figure where [`tables::OPLOG_FIGURE`] holds one and nothing above
+    /// [`tables::OPLOG_VERSIONS`] was witnessed, so that it stands on no local observation.
+    ///
+    /// Always at or above [`Self::figure_vector_in`]: every origin with no figure row has
+    /// `witnessed >= versions` (ADR-054), and every origin with a figure row has either
+    /// `witnessed == versions` (yielding `figure`) or `witnessed > versions >= figure`
+    /// (yielding `witnessed`).
+    pub(crate) fn witnessed_figure_in(
+        txn: &redb::ReadTransaction,
+    ) -> Result<kimmy_core::VersionVector> {
+        let witnessed = Self::read_versions_in(txn, tables::OPLOG_WITNESSED)?;
+        let rows = Self::figure_rows_in(txn)?;
+        if rows.is_empty() {
+            return Ok(witnessed);
+        }
+        let versions = Self::read_versions_in(txn, tables::OPLOG_VERSIONS)?;
+        Ok(witnessed
+            .iter()
+            .filter_map(|(origin, hlc)| {
+                let at = match rows.get(&origin) {
+                    Some(&fig) if hlc <= versions.get(origin) => fig.min(hlc),
+                    _ => hlc,
+                };
+                (at > Hlc::ZERO).then_some((origin, at))
+            })
+            .collect())
+    }
+
+    /// [`Self::witnessed_figure_in`] in a read of its own.
+    pub fn witnessed_figure(&self) -> Result<kimmy_core::VersionVector> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.fail_if_armed(FailPoint::WitnessedRead)?;
+        let txn = self.db.begin_read()?;
+        Self::witnessed_figure_in(&txn)
+    }
+
     /// The rows of [`tables::OPLOG_FIGURE`]: none where the table is not there yet.
     fn figure_rows_in(
         txn: &redb::ReadTransaction,

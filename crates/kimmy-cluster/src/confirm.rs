@@ -643,7 +643,7 @@ impl Confirmer {
             return PushResult::NothingSent { their_node, unreached: None };
         }
 
-        let mine = match self.engine.version_vector() {
+        let mine = match self.engine.figure_vector() {
             Ok(mine) => mine,
             Err(e) => return failed(ProtocolError::Malformed(e.to_string())),
         };

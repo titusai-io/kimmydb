@@ -1274,16 +1274,19 @@ where
                     // because a frame was written.
                     members.note_echo(peer, echo.as_ref());
                 }
+                // Advertise the figure vectors (ADR-282) rather than raw `OPLOG_VERSIONS` /
+                // `OPLOG_WITNESSED`: member-local observations are never shipped to peers and are
+                // excluded from snapshot grants, so advertising them here would leave a peer at
+                // the figure appearing behind (and looping `BeyondHorizon` once retention collects
+                // the observation).
                 let servable =
-                    engine.version_vector().map_err(|e| ProtocolError::Local(e.to_string()))?;
-                // Read after the servable vector, never before: the
-                // witnessed vector stays at or above the servable one by
-                // construction (ADR-054), and reading it second keeps that
-                // true of the pair on the wire, so the requester's gate can
-                // only ever read this node as further along, never as short
-                // of what it can serve.
+                    engine.figure_vector().map_err(|e| ProtocolError::Local(e.to_string()))?;
+                // Read after the servable vector, never before: the witnessed figure stays at or
+                // above the servable figure by construction (ADR-054, ADR-282), and reading it
+                // second keeps that true of the pair on the wire, so the requester's gate can
+                // only ever read this node as further along, never as short of what it can serve.
                 let witnessed =
-                    engine.witnessed_vector().map_err(|e| ProtocolError::Local(e.to_string()))?;
+                    engine.witnessed_figure().map_err(|e| ProtocolError::Local(e.to_string()))?;
                 let ours = members.and_then(Members::local_facts);
                 let facts_gen = ours.as_ref().map(|(_, generation)| *generation);
                 let facts = ours.map(|(block, _)| block);
@@ -1405,7 +1408,7 @@ where
             }
             Message::AskWitnessed {} => {
                 let witnessed =
-                    engine.witnessed_vector().map_err(|e| ProtocolError::Local(e.to_string()))?;
+                    engine.witnessed_figure().map_err(|e| ProtocolError::Local(e.to_string()))?;
                 write_frame(&mut stream, &Message::Witnessed(witnessed)).await?;
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
@@ -3421,7 +3424,7 @@ where
         // the rest unread and uncounted, and the horizon is judged for that origin
         // alone (a peer that lacks another origin's collected entries must not be
         // told the replay is out of reach).
-        let ours = engine.version_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
+        let ours = engine.figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
         let mut held = theirs.clone();
         for (origin, _) in ours.iter() {
             // by node across epochs: the peer's lost writes sit in its earlier epochs,
@@ -3769,7 +3772,7 @@ where
     // never sent, such as a withheld `UniqueViolation` — on every round,
     // forever (ADR-054). Replicated DDL that applies is *not* among them:
     // `apply_ddl` appends the originating entry.
-    let mine = engine.witnessed_vector().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+    let mine = engine.witnessed_figure().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
 
     // A repair planned against this peer (ADR-148) asks from below
     // this node's position — from the earlier of the divergent collection's
@@ -4696,7 +4699,7 @@ where
     // stamps all lay within a second (ADR-122). `theirs` is a round old
     // by now, so this is a floor — a peer that raced ahead during the
     // round shows up next round.
-    let after = engine.witnessed_vector().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+    let after = engine.witnessed_figure().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     // What ADR-157's ceiling counts: a pull that moved the position, which a
     // partial window can do without applying anything (ADR-194).
     //
@@ -18672,5 +18675,195 @@ mod partial_windows_never_skip {
                  (pulled: {pulled}, capable: {capable})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ask_versions_and_sync_do_not_loop_snapshots_after_local_observation_gc() {
+        const SECRET: &str = "obs-gc-livelock-secret";
+        const BINDING: &[u8] = b"obs-gc-livelock-binding";
+
+        let sender_dir = tempfile::tempdir().unwrap();
+        let sender = Engine::open(&sender_dir.path().join("kimmy.redb")).unwrap();
+        let orders = sender.create_collection("shop", "orders").unwrap();
+        sender.insert(&orders, bson::doc! { "_id": 1, "v": "old" }).unwrap();
+        let deadline = Hlc::new(kimmy_storage::physical_now_ms() + 60_000, 0);
+        let pending = sender
+            .begin_out_stage("shop", "orders", kimmy_core::MergePolicy::Document, deadline, true)
+            .unwrap();
+        sender.insert(pending.stage_meta(), bson::doc! { "_id": 2, "v": "new" }).unwrap();
+        sender.bind_out_stage(pending).unwrap();
+
+        // Another peer writes later so retention collects `sender`'s `CollectionReplaced` entry.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = Engine::open(&other_dir.path().join("kimmy.redb")).unwrap();
+        let other_coll = other.create_collection("shop", "other").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        other.insert(&other_coll, bson::doc! { "_id": 1 }).unwrap();
+        let other_window =
+            other.entries_for_peer(Hlc::ZERO, 1_000, kimmy_storage::WalkScope::Request).unwrap();
+        let mut applied_other = kimmy_storage::SyncOutcome::default();
+        sender
+            .apply_peer_window_into(
+                &other.figure_vector().unwrap(),
+                Some(&sender.witnessed_figure().unwrap()),
+                &other_window.entries,
+                kimmy_storage::PeerWindow {
+                    scanned_to: other_window.scanned_to,
+                    exhausted: other_window.exhausted,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut applied_other,
+            )
+            .unwrap();
+
+        sender
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms() + 1_000_000_000,
+                kimmy_storage::RetentionPolicy::new(0, u64::MAX),
+            )
+            .unwrap();
+        let sender_fig = sender.figure_vector().unwrap();
+        let sender_ver = sender.version_vector().unwrap();
+        assert!(
+            sender_fig.get(sender.origin()) < sender_ver.get(sender.origin()),
+            "premise: OPLOG_FIGURE < OPLOG_VERSIONS"
+        );
+        assert_eq!(
+            sender.oplog_collected().unwrap().get(sender.origin()),
+            sender_ver.get(sender.origin()),
+            "premise: retention collected the local observation"
+        );
+
+        let joiner_dir = tempfile::tempdir().unwrap();
+        let joiner = Engine::open(&joiner_dir.path().join("kimmy.redb")).unwrap();
+
+        // 1. `AskVersions` must advertise `figure_vector` and `witnessed_figure`, not raw `OPLOG_VERSIONS`.
+        let (mut ours, theirs) = tokio::io::duplex(MAX_FRAME);
+        let serving = serve_connection(
+            &sender,
+            theirs,
+            SECRET,
+            BINDING,
+            None,
+            None,
+            "joiner",
+            ServeBudgets::serving(),
+            None,
+        );
+        let asking = async {
+            open_handshake(&joiner, &mut ours, SECRET, BINDING).await.unwrap();
+            write_frame(
+                &mut ours,
+                &Message::AskVersions { facts: None, facts_gen: None, echo: None },
+            )
+            .await
+            .unwrap();
+            let reply = read_frame(&mut ours).await.unwrap();
+            drop(ours);
+            reply
+        };
+        let ((), reply) = tokio::join!(serving, asking);
+        match reply {
+            Message::Vectors { servable, witnessed, .. } => {
+                assert_eq!(
+                    servable, sender_fig,
+                    "AskVersions servable must match figure_vector (not raw OPLOG_VERSIONS)"
+                );
+                assert_eq!(
+                    witnessed,
+                    sender.witnessed_figure().unwrap(),
+                    "AskVersions witnessed must match witnessed_figure"
+                );
+            }
+            other => panic!("expected Vectors, got {other:?}"),
+        }
+
+        // 2. Round 1 from empty joiner hits BeyondHorizon once and completes a snapshot.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut stalls = PeerStalls::new();
+        async fn run_round(
+            sender: &Engine,
+            joiner: &Engine,
+            addr: SocketAddr,
+            stalls: &mut PeerStalls,
+        ) -> SyncOutcome {
+            let (mut ours, theirs) = tokio::io::duplex(MAX_FRAME);
+            let serving = serve_connection(
+                sender,
+                theirs,
+                SECRET,
+                BINDING,
+                None,
+                None,
+                "joiner",
+                ServeBudgets::serving(),
+                None,
+            );
+            let syncing = async {
+                open_handshake(joiner, &mut ours, SECRET, BINDING).await.unwrap();
+                sync_over_within(
+                    joiner,
+                    ours,
+                    addr,
+                    sender.node_id(),
+                    None,
+                    stalls,
+                    Duration::from_secs(10),
+                )
+                .await
+            };
+            let ((), outcome) = tokio::join!(serving, syncing);
+            outcome.expect("sync round succeeds")
+        }
+
+        let round1 = run_round(&sender, &joiner, addr, &mut stalls).await;
+        assert!(round1.applied > 0, "round 1 should apply snapshot documents: {round1:?}");
+        assert_eq!(
+            joiner.witnessed_figure().unwrap(),
+            sender_fig,
+            "joiner reaches sender's figure in 1 snapshot"
+        );
+
+        // 3. Round 2 right after must pull nothing and NOT re-trigger BeyondHorizon / snapshot.
+        let round2 = run_round(&sender, &joiner, addr, &mut stalls).await;
+        assert_eq!(round2.applied, 0, "round 2 must not re-snapshot: {round2:?}");
+        assert!(round2.exhausted, "round 2 must see nothing to pull: {round2:?}");
+        assert_eq!(round2.behind_ms, 0, "round 2 must report zero beyond-horizon lag: {round2:?}");
+
+        // 4. Reverse round from sender to joiner must also report zero beyond-horizon lag
+        //    (sender must not falsely flag joiner as stale because of its collected observation).
+        let mut sender_stalls = PeerStalls::new();
+        let (mut ours, theirs) = tokio::io::duplex(MAX_FRAME);
+        let serving = serve_connection(
+            &joiner,
+            theirs,
+            SECRET,
+            BINDING,
+            None,
+            None,
+            "sender",
+            ServeBudgets::serving(),
+            None,
+        );
+        let syncing = async {
+            open_handshake(&sender, &mut ours, SECRET, BINDING).await.unwrap();
+            sync_over_within(
+                &sender,
+                ours,
+                addr,
+                joiner.node_id(),
+                None,
+                &mut sender_stalls,
+                Duration::from_secs(10),
+            )
+            .await
+        };
+        let ((), reverse) = tokio::join!(serving, syncing);
+        let reverse = reverse.expect("reverse sync round succeeds");
+        assert_eq!(
+            reverse.behind_ms, 0,
+            "sender must not report beyond-horizon lag for its own collected observation: {reverse:?}"
+        );
     }
 }

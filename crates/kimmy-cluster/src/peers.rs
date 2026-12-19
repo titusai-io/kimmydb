@@ -3575,7 +3575,7 @@ pub(crate) fn judge_catch_up_since(
         Some(reached_lately)
     });
     let vectors = kimmy_storage::blocking(|| {
-        Ok::<_, kimmy_storage::StorageError>((engine.witnessed_vector()?, engine.version_vector()?))
+        Ok::<_, kimmy_storage::StorageError>((engine.witnessed_figure()?, engine.figure_vector()?))
     });
     // The pulls that can hold this member, and whether any of them is still moving.
     let (moving, stalled) = stalls.held_pulls(snapshot_from.as_ref(), catch_up.wait(), now);
