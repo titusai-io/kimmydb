@@ -920,6 +920,9 @@ pub(crate) fn release(
         RegisterEvent::decode(raw.value()).map_err(|e| corrupt(&e.to_string()))?
     };
     let is_a_drop = matches!(event, RegisterEvent::LogicalDrop);
+    // Removing a parked row from REGISTER_INFO can change whether a stage is bound even if `store` below is a no-op,
+    // so note the logical name unconditionally.
+    crate::ended_marks::note_name(db, logical);
     let put = store(txn, tables::REGISTER, db, logical, *stamp, event)?;
     // A drop that was only information takes effect: over a life made after it, it buries it, and that is the loss of the decision
     if is_a_drop && put == Put::Stored {
