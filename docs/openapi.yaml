@@ -146,23 +146,33 @@ info:
 
     What a client may rely on:
 
-    - **The token is opaque.** Do not parse, compare or construct one. It
-      encodes a document key, and that encoding may change.
+    - **The token is opaque.** Do not parse, compare or construct one. For
+      `_id`-ordered walks it encodes the document key; for index-ordered sorted
+      walks it encodes the sort/index fingerprint, the index key and the
+      document key. That encoding may change.
     - **It is portable across nodes.** It holds nothing on the server and names
       no node, so a client may send it to any node in the cluster. Verified on
       a real cluster, not only argued from the design. On a name a replacing
       `$out` has replaced, it also carries the stamp of the replacement it was
       issued on, which every member serving that replacement agrees on, and a
-      token is refused with `400` once the name is served by another one.
+      token is refused with `400` once the name is served by another one (or
+      `503 swap_in_progress` on a member that has not yet made the replacement
+      visible).
+    - **Index-backed sorted paging.** A `find` with a `sort` other than
+      `{"_id": 1}` emits `nextCursor` whenever a non-multikey index with no
+      unkeyed documents satisfies the sort (including its `_id` tie-break) and
+      `skip` is `0`. Passing a sorted cursor with a different `sort`, or after
+      the backing index is dropped, changed, becomes multikey, or holds
+      unkeyed documents, is refused with `400`.
     - **Paging never repeats a document, and never misses one that was present
       and unchanged for the whole walk.** That is stronger than `skip`, where a
       delete behind the offset shifts every later page.
-    - **It is not a snapshot.** A document inserted with an `_id` *after* the
-      cursor appears on a later page; one inserted *before* it does not. Both
-      follow from the token being a position in `_id` order.
-    - **The token belongs to a position, not to a query.** Sending it with a
-      different filter resumes that filter after the same key; the server does
-      not check that it came from the query it is being used with.
+    - **It is not a snapshot.** A document inserted ahead of the cursor in the
+      walk's order appears on a later page; one inserted behind it does not.
+    - **The token belongs to a position in its walk order, not to a filter.**
+      For `_id` cursors, sending it with a different filter resumes that filter
+      after the same key. For sorted cursors, the server checks that the `sort`
+      and backing index still match the token and refuses mismatches with `400`.
     - **A token does not expire**, and nothing on the server holds it. There is
       no session to keep alive and none to lose.
 
@@ -4728,8 +4738,9 @@ components:
             exceed 10,000 — that is what the server holds while it sorts — and
             a larger window is refused with `400` rather than clamped, because
             a clamped skip would return a different page and say nothing. To
-            page deeper, sort by `_id` and follow `nextCursor`, or narrow the
-            filter on the sort field to where the last page ended.
+            page deeper, create a non-multikey index matching the `sort` and
+            follow `nextCursor`, sort by `_id` and follow `nextCursor`, or
+            narrow the filter on the sort field to where the last page ended.
         explain:
           type: boolean
           default: false
@@ -4738,17 +4749,21 @@ components:
           type: string
           description: |
             A `nextCursor` from a previous page. Opaque and node-portable, and
-            holding nothing on the server. On a name a replacing `$out` has
-            replaced it carries the stamp of the replacement it was issued on,
-            and is refused with `400` once the name is served by another one:
-            the message names the collection, and the walk restarts without a
-            cursor.
+            holding nothing on the server. Supports both `_id`-ordered paging
+            (no `sort` or `{"_id": 1}`) and index-backed sorted paging (when a
+            non-multikey index with no unkeyed documents satisfies the `sort`
+            and its `_id` tie-break). On a name a replacing `$out` has replaced
+            it carries the stamp of the replacement it was issued on, and is
+            refused with `400` once the name is served by another one (or `503
+            swap_in_progress` on a member that has not yet made the replacement
+            visible): the message names the collection, and the walk restarts
+            without a cursor.
 
-            Refused with `400` when combined with `skip`, or with any `sort`
-            other than `{"_id": 1}` — both would mean the page is not the one
-            the cursor describes, and silently honouring one of the two is how a
-            client ends up reading a different set than it asked for. A token
-            that is not one is also a `400`.
+            Refused with `400` when combined with `skip`, when an `_id` cursor
+            is sent with a non-`_id` `sort` (or a sorted cursor without its
+            matching `sort`), when the `sort` or backing index changed, or when
+            the backing index is missing, multikey, or holds unkeyed documents.
+            A malformed token is also a `400`.
         stamps:
           type: boolean
           default: false
@@ -4799,11 +4814,13 @@ components:
           type: string
           description: |
             Present when the page filled, `skip` was `0`, and the query is one
-            a cursor can continue. Absent means the end of the results, a
-            query whose order a cursor cannot express, or a page reached by a
-            non-zero `skip` — never a token that would page in a different
-            order than the one asked for, or from a position the caller did
-            not choose.
+            a cursor can continue — either `_id`-ordered (no `sort` or
+            `{"_id": 1}`) or an index-ordered sort backed by a non-multikey
+            index with no unkeyed documents. Absent means the end of the
+            results, an unindexed or multikey/unkeyed sort that fell back to
+            in-memory sorting, or a page reached by a non-zero `skip` — never a
+            token that would page in a different order than the one asked for,
+            or from a position the caller did not choose.
 
             **A full page is not proof there is more.** A collection of exactly
             100 documents read 100 at a time offers a token whose next page is

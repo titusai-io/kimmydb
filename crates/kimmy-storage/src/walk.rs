@@ -909,7 +909,11 @@ mod tests {
                     e,
                     c,
                     doc! { "_id": { "$gte": 2 } },
-                    crate::CandidateOrder::IndexOrder { reverse: true, tie_descending: true },
+                    crate::CandidateOrder::IndexOrder {
+                        reverse: true,
+                        tie_descending: true,
+                        after: None,
+                    },
                 )
             }),
             // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
@@ -918,7 +922,11 @@ mod tests {
                     e,
                     c,
                     doc! { "_id": { "$gte": 2 } },
-                    crate::CandidateOrder::IndexOrder { reverse: true, tie_descending: false },
+                    crate::CandidateOrder::IndexOrder {
+                        reverse: true,
+                        tie_descending: false,
+                        after: None,
+                    },
                 )
             }),
             // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
@@ -927,7 +935,39 @@ mod tests {
                     e,
                     c,
                     doc! { "_id": { "$gte": 2 } },
-                    crate::CandidateOrder::IndexOrder { reverse: false, tie_descending: true },
+                    crate::CandidateOrder::IndexOrder {
+                        reverse: false,
+                        tie_descending: true,
+                        after: None,
+                    },
+                )
+            }),
+            // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
+            ("in_index_order_flip_ties_reverse_resumed", |e, c| {
+                let k = kimmy_core::keyenc::encode(&bson::Bson::Int64(6)).unwrap();
+                candidates(
+                    e,
+                    c,
+                    doc! { "_id": { "$gte": 2 } },
+                    crate::CandidateOrder::IndexOrder {
+                        reverse: true,
+                        tie_descending: false,
+                        after: Some((&k, &k)),
+                    },
+                )
+            }),
+            // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
+            ("in_index_order_flip_ties_forward_resumed", |e, c| {
+                let k = kimmy_core::keyenc::encode(&bson::Bson::Int64(4)).unwrap();
+                candidates(
+                    e,
+                    c,
+                    doc! { "_id": { "$gte": 2 } },
+                    crate::CandidateOrder::IndexOrder {
+                        reverse: false,
+                        tie_descending: true,
+                        after: Some((&k, &k)),
+                    },
                 )
             }),
             // covers: index::has_entries_at, index::Walk::one_run

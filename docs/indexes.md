@@ -135,7 +135,13 @@ walk early without materializing the source collection). `explain` reports
 `aggregate`) when that path is planned or runs; multikey indexes, indexes
 holding unkeyed documents, partial indexes not implied by the filter, and sorts
 whose directions cannot be read uniformly forward or backward fall back
-automatically to in-memory sorting.
+automatically to in-memory sorting. When a sorted `find` takes that
+index-ordered path with `skip: 0` and fills its page, it also returns a
+stateless, node-portable `nextCursor` that resumes strictly past the last
+returned `(index_key, doc_key)` with deterministic `_id` tie-breaking. Passing
+a sorted cursor after changing `sort`, or after the backing index is dropped,
+recreated with a different definition, becomes multikey, or holds unkeyed
+documents, is refused with `400`.
 
 A **write over an inexact range** is the exception to "streamed": an `update`,
 `delete` or `find_and_modify` whose filter an index serves with an inexact range

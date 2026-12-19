@@ -828,7 +828,7 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-pub(super) fn hash128(data: &[u8]) -> [u8; 16] {
+pub(crate) fn hash128(data: &[u8]) -> [u8; 16] {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     let mut a: u64 = 0x243F_6A88_85A3_08D3;

@@ -359,10 +359,15 @@ To read everything, walk with a cursor:
 The token is opaque, holds nothing on the server, and is **portable across
 nodes** — a page fetched from one node continues on another, which is what
 makes the node list from [Topology](#topology) usable for reads as well as
-failover. On a name a replacing `$out` has replaced, the token also carries the
-stamp of the replacement it was issued on, which every member serving that
-replacement agrees on; once the name is served by another one the token is
-refused with `400`, and the walk restarts without a cursor. End the walk on a short or empty page, not on a missing token.
+failover. Cursors work both for `_id`-ordered `find` (no `sort` or
+`{"_id": 1}`) and for sorted `find` backed by a non-multikey index with no
+unkeyed documents; changing `sort` or dropping/changing the backing index
+refuses the cursor with `400`. On a name a replacing `$out` has replaced, the
+token also carries the stamp of the replacement it was issued on, which every
+member serving that replacement agrees on; once the name is served by another
+one the token is refused with `400` (or `503 swap_in_progress` on a lagging
+member), and the walk restarts without a cursor. End the walk on a short or
+empty page, not on a missing token.
 [Cursors](query-language.md#cursors) has the full contract.
 
 **A sorted `find` holds `skip + limit` documents, and that window stops at
@@ -370,7 +375,8 @@ refused with `400`, and the walk restarts without a cursor. End the walk on a sh
 `skip` would return a different page and say nothing. An unsorted `find`, or
 one sorted by `{"_id": 1}`, holds only its page and has no such ceiling,
 though `skip` still visits everything it steps over. To page deeper through
-another order, narrow the filter on the sort field to where the last page
+another order, create a non-multikey index matching the `sort` and follow
+`nextCursor`, or narrow the filter on the sort field to where the last page
 ended — `{"score": {"$lt": <last score seen>}}` — which costs a page rather
 than everything before it ([ADR-098](decisions.md)).
 

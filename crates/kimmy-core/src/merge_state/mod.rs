@@ -65,6 +65,7 @@
 
 pub mod bridge;
 mod codec;
+pub(crate) use codec::hash128;
 mod compact;
 mod counter;
 mod floor;

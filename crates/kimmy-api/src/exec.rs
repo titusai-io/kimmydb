@@ -142,14 +142,28 @@ pub(crate) fn check_cursor_binding(
     db: &str,
     coll: &str,
 ) -> Result<(), ApiError> {
+    check_cursor_standing(state, cursor.bound_at(), resolved, db, coll)
+}
+
+/// Shared swap-register standing check for both `_id` cursors (`[0xFF, 0x01]` / raw) and sorted
+/// cursors (`[0xFF, 0x02]`).
+pub(crate) fn check_cursor_standing(
+    state: &SharedState,
+    bound_at: Option<kimmy_core::Stamp>,
+    resolved: &kimmy_storage::Resolved,
+    db: &str,
+    coll: &str,
+) -> Result<(), ApiError> {
     // The register is read only where the answer needs it: a bound cursor on a name that shows no
     // visible replacement.
-    let newest = if cursor.bound_at().is_some() && resolved.visible.is_none() {
+    let newest = if bound_at.is_some() && resolved.visible.is_none() {
         state.engine.newest_register_event(db, coll)?
     } else {
         None
     };
-    match cursor.standing(resolved.visible, newest) {
+    let standing =
+        kimmy_core::Cursor::from_key_bound(Vec::new(), bound_at).standing(resolved.visible, newest);
+    match standing {
         kimmy_core::CursorStanding::Current => Ok(()),
         kimmy_core::CursorStanding::Replaced => Err(ApiError::bad_request(format!(
             "collection \"{db}\".\"{coll}\" was replaced since this cursor was issued; \
@@ -458,12 +472,17 @@ pub fn find(
         Some(raw) => parse_covers(raw)?,
     };
 
-    // A cursor pages in `_id` order, which is the order both access paths
-    // already produce. Combining it with anything that reorders or re-offsets
-    // the result is refused rather than silently ignored: a page that quietly
-    // dropped the sort it was given would be wrong in a way the caller would
-    // read as data.
-    let cursor = match &params.cursor {
+    let is_id_order = sort.is_empty() || sort_is_id_ascending(&sort);
+
+    // Cursors resume either in `_id` order (raw keyenc or `[0xFF, 0x01]`) or in an index-backed
+    // sort order (`[0xFF, 0x02]`). Combining `cursor` with `skip`, or mixing an `_id` cursor with
+    // a sorted query (or vice versa), is refused rather than silently honoured in the wrong order.
+    enum ResumeCursor {
+        None,
+        Id(kimmy_core::Cursor),
+        Sorted(kimmy_core::SortedCursor),
+    }
+    let resume_cursor = match &params.cursor {
         Some(raw) => {
             if skip > 0 {
                 return Err(ApiError::bad_request(
@@ -471,17 +490,31 @@ pub fn find(
                      resume",
                 ));
             }
-            if !sort.is_empty() && !sort_is_id_ascending(&sort) {
-                return Err(ApiError::bad_request(
-                    "`cursor` pages in _id order, so it takes no `sort` other than {\"_id\": 1}. \
-                     Sorting by another field still uses `skip`",
-                ));
+            let decoded = kimmy_core::CursorToken::decode(raw)?;
+            match (is_id_order, decoded) {
+                (true, kimmy_core::CursorToken::Id(id_cursor)) => {
+                    check_cursor_binding(state, &id_cursor, &resolved, db, coll)?;
+                    ResumeCursor::Id(id_cursor)
+                }
+                (true, kimmy_core::CursorToken::Sorted(_)) => {
+                    return Err(ApiError::bad_request(
+                        "this cursor was issued for a sorted query and cannot be used without its \
+                         matching `sort`; restart paging without a cursor",
+                    ));
+                }
+                (false, kimmy_core::CursorToken::Id(_)) => {
+                    return Err(ApiError::bad_request(
+                        "this cursor pages in _id order and cannot be used with a `sort` other \
+                         than {\"_id\": 1}; restart paging without a cursor",
+                    ));
+                }
+                (false, kimmy_core::CursorToken::Sorted(sorted_cursor)) => {
+                    check_cursor_standing(state, sorted_cursor.bound_at(), &resolved, db, coll)?;
+                    ResumeCursor::Sorted(sorted_cursor)
+                }
             }
-            let decoded = kimmy_core::Cursor::decode(raw)?;
-            check_cursor_binding(state, &decoded, &resolved, db, coll)?;
-            Some(decoded)
         }
-        None => None,
+        None => ResumeCursor::None,
     };
 
     // `_id` ascending is the order every access path already delivers, so it
@@ -495,7 +528,7 @@ pub fn find(
         .as_ref()
         .and_then(|f| json_to_document(f).ok())
         .is_some_and(|f| shape::is_one_by_id(&f));
-    let sorted = !sort.is_empty() && !sort_is_id_ascending(&sort) && !one_by_id;
+    let sorted = !is_id_order && (!one_by_id || matches!(resume_cursor, ResumeCursor::Sorted(_)));
     let window = skip.saturating_add(limit);
 
     // Offered whenever this query *could* be continued, so a caller's first
@@ -503,19 +536,19 @@ pub fn find(
     // says how to get the next one. Requiring a cursor to receive a cursor
     // would leave a client with no way to start except a magic constant.
     //
-    // Three conditions, and each of them is a way of being wrong otherwise:
-    // a short page is the end; a `skip` means the caller is offsetting rather
-    // than paging; and a sort other than `_id` ascending would hand back a
-    // token that silently pages in a different order from the one asked for.
-    // Decided here, before the scan, because it says whether the scan has to
-    // keep the last `_id` it visited — a projection may drop `_id` from the
-    // page, and a cursor read out of the projected document would then be a
-    // walk that stopped after one page.
-    let continuable = skip == 0 && (sort.is_empty() || sort_is_id_ascending(&sort));
+    // A page reached by a non-zero `skip` carries no `nextCursor`, and an
+    // unindexed or multikey/unkeyed sort that falls back to `TopK` emits no
+    // `nextCursor` rather than handing back a token that cannot continue in
+    // the requested order. Decided here, before the scan, because it says
+    // whether the scan has to keep the last key(s) it visited — a projection
+    // may drop `_id` or sort fields from the page (ADR-150).
+    let continuable = skip == 0 && (is_id_order || sorted);
 
-    // The `_id` of the last document put into the page, kept beside it rather
-    // than read back out of it (ADR-150).
+    // The `_id` of the last document put into an `_id`-ordered page, kept
+    // beside it rather than read back out of it (ADR-150).
     let mut last_id: Option<bson::Bson> = None;
+    // The sorted cursor for the last document put into an index-ordered page.
+    let mut sorted_next: Option<kimmy_core::SortedCursor> = None;
 
     // What a page holds is what it returns: the projection is applied where a
     // document is visited, so the vector below never holds a stored document
@@ -523,6 +556,10 @@ pub fn find(
     // each branch says which.
     let (page_stamps, page_docs, stats): (Vec<kimmy_storage::Seen>, Vec<bson::Document>, _) =
         if sorted {
+            let sorted_cursor = match &resume_cursor {
+                ResumeCursor::Sorted(c) => Some(c),
+                _ => None,
+            };
             // A sort has to see every match before it can page, but it need
             // not *hold* every match: the `skip + limit` least are all it can
             // return, so that is all it keeps (ADR-098). The window has a
@@ -539,39 +576,44 @@ pub fn find(
             }
             // Stream directly in index order when no primary-key lookup applies and a
             // non-multikey index satisfies the exact sort order (including its `_id`
-            // tie-break). The storage scan re-checks `multikey` and that the unkeyed
-            // run is empty inside its read snapshot; `None` falls through to `TopK`.
+            // tie-break). The storage scan re-checks `multikey`, index definition, and
+            // that the unkeyed run is empty inside its read snapshot; `None` falls
+            // through to `TopK` on page 1 (no `nextCursor`) or refuses with `400` when
+            // continuing a sorted cursor.
             let index_ordered = plan_sort_access(&filter, &sort, &meta.indexes);
             let streamed = if let Some((p, sort_order)) = index_ordered {
+                let expected_fp = meta
+                    .index_by_id(p.index_id)
+                    .zip(plan::normalize_sort(&sort))
+                    .map(|(idx, norm)| {
+                        kimmy_core::sort_fingerprint(
+                            idx,
+                            &norm,
+                            sort_order.reverse,
+                            sort_order.tie_descending,
+                        )
+                    });
+                if let Some(sc) = sorted_cursor {
+                    let Some(fp) = expected_fp else {
+                        return Err(ApiError::bad_request(
+                            "this sorted cursor cannot be continued for the requested `sort`; \
+                             restart paging without a cursor",
+                        ));
+                    };
+                    if sc.sort_fingerprint() != fp {
+                        return Err(ApiError::bad_request(
+                            "this cursor does not match the requested `sort` or backing index; \
+                             restart paging without a cursor",
+                        ));
+                    }
+                }
                 let _deadline = crate::limits::deadline_scope();
+                let mut examined = 0usize;
+                let mut matched = 0usize;
                 let mut seen = 0usize;
                 let mut refused: Option<ApiError> = None;
                 let (mut stamps, mut docs) = (Vec::new(), Vec::new());
-                let mut recheck = Recheck {
-                    filter: &filter,
-                    stop_after: Some(window),
-                    examined: 0,
-                    matched: 0,
-                    visit: |found, doc| {
-                        seen += 1;
-                        if seen > skip {
-                            let shaped = match projection.as_ref() {
-                                None => Ok(doc),
-                                Some(projection) => projection.project(&filter, &doc),
-                            };
-                            match shaped {
-                                Ok(shaped) => {
-                                    stamps.push(found);
-                                    docs.push(shaped);
-                                }
-                                Err(e) => {
-                                    refused.get_or_insert(e.into());
-                                }
-                            }
-                        }
-                        Ok(true)
-                    },
-                };
+                let mut last_pos: Option<(Vec<u8>, Vec<u8>)> = None;
                 let scan = kimmy_storage::IndexScan {
                     index_id: p.index_id,
                     ranges: &p.ranges,
@@ -581,21 +623,59 @@ pub fn find(
                 let delivery = kimmy_storage::CandidateOrder::IndexOrder {
                     reverse: sort_order.reverse,
                     tie_descending: sort_order.tie_descending,
+                    after: sorted_cursor.map(|c| (c.index_key(), c.doc_key())),
                 };
                 let outcome = kimmy_storage::blocking(|| {
-                    state.engine.visit_index_candidates_versioned_held(
+                    state.engine.visit_index_candidates_keyed_versioned_held(
                         meta,
                         &scan,
                         delivery,
                         kimmy_storage::WalkScope::Request,
                         kimmy_storage::ScanExtras { hold: None, asked: &asked },
-                        |_, version, doc| Ok(recheck.take(version, doc)?),
+                        |index_key, doc_key, version, doc| {
+                            if matched == window {
+                                return Ok(false);
+                            }
+                            examined += 1;
+                            if filter::matches(&filter, &doc)? {
+                                matched += 1;
+                                seen += 1;
+                                if seen > skip {
+                                    if continuable {
+                                        last_pos = Some((index_key.to_vec(), doc_key.to_vec()));
+                                    }
+                                    let shaped = match projection.as_ref() {
+                                        None => Ok(doc),
+                                        Some(projection) => projection.project(&filter, &doc),
+                                    };
+                                    match shaped {
+                                        Ok(shaped) => {
+                                            stamps.push(version);
+                                            docs.push(shaped);
+                                        }
+                                        Err(e) => {
+                                            refused.get_or_insert(e.into());
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(matched < window)
+                        },
                     )
                 })?;
-                let (examined, matched) = (recheck.examined, recheck.matched);
                 if let Some(outcome) = outcome {
                     if let Some(e) = refused {
                         return Err(e);
+                    }
+                    if continuable
+                        && let Some((fp, (index_key, doc_key))) = expected_fp.zip(last_pos)
+                    {
+                        sorted_next = Some(kimmy_core::SortedCursor::new(
+                            fp,
+                            resolved.visible,
+                            index_key,
+                            doc_key,
+                        ));
                     }
                     let stats = QueryStats {
                         index: Some(p.index_name),
@@ -609,9 +689,20 @@ pub fn find(
                         sort_by_index: true,
                     };
                     Some((stamps, docs, stats))
+                } else if sorted_cursor.is_some() {
+                    return Err(ApiError::bad_request(
+                        "this sorted cursor cannot be continued because the backing index was \
+                         changed, became multikey, or contains unkeyed documents; restart paging \
+                         without a cursor",
+                    ));
                 } else {
                     None
                 }
+            } else if sorted_cursor.is_some() {
+                return Err(ApiError::bad_request(
+                    "this sorted cursor cannot be continued because no eligible non-multikey \
+                     index matches the requested `sort`; restart paging without a cursor",
+                ));
             } else {
                 None
             };
@@ -668,11 +759,15 @@ pub fn find(
                 hold: Some(&keys),
                 asked: &asked,
             };
+            let id_after = match &resume_cursor {
+                ResumeCursor::Id(c) => Some(c.key()),
+                _ => None,
+            };
             let stats = visit_matching_bounded(
                 state,
                 meta,
                 &filter,
-                Order::ById { after: cursor.as_ref().map(|c| c.key()) },
+                Order::ById { after: id_after },
                 bounds,
                 |found, doc| {
                     seen += 1;
@@ -707,9 +802,16 @@ pub fn find(
             (stamps, docs, stats)
         };
 
-    let next = (continuable && page_docs.len() == limit)
-        .then(|| next_cursor(last_id.as_ref(), resolved.visible))
-        .flatten();
+    let next = if continuable && page_docs.len() == limit {
+        match sorted_next {
+            Some(sc) => Some(kimmy_core::CursorToken::Sorted(sc)),
+            None => {
+                next_cursor(last_id.as_ref(), resolved.visible).map(kimmy_core::CursorToken::Id)
+            }
+        }
+    } else {
+        None
+    };
 
     let page: Vec<Value> = page_docs.iter().map(document_to_json).collect();
 
@@ -3561,6 +3663,7 @@ fn try_index_ordered_pipeline(
     let delivery = kimmy_storage::CandidateOrder::IndexOrder {
         reverse: sort_order.reverse,
         tie_descending: sort_order.tie_descending,
+        after: None,
     };
 
     if pipeline::streams_source(rest) {

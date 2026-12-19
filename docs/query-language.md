@@ -1920,23 +1920,28 @@ rather than quadratic in it.
   state, so a page fetched from one node continues correctly on another — which
   matters because [`/v1/topology`](http-api.md#topology) exists to give a client
   somewhere else to go when a node stops answering mid-walk.
-- **`_id` order, always.** `sort` other than `{"_id": 1}` is refused with a
-  cursor, and a query carrying one gets **no `nextCursor`** rather than a token
-  that would silently page in a different order from the one asked for. Sorting
-  by another field still uses `skip`.
-- **Not a snapshot.** A document inserted ahead of the cursor is seen; one
-  inserted behind it is not. What is guaranteed is that a document present for
-  the whole walk is returned exactly once — never skipped, never repeated.
+- **`_id` order or an index-backed sort.** With no `sort` or `{"_id": 1}`, a
+  cursor pages in `_id` order. With any other `sort`, a cursor pages in that
+  sort's order (with deterministic `_id` tie-breaking) whenever a non-multikey
+  index with no unkeyed documents satisfies the sort. An unindexed, multikey,
+  or unkeyed sort gets **no `nextCursor`** on page 1 (falling back to
+  in-memory sorting) and refuses a passed `cursor` with `400`. Changing `sort`,
+  mixing an `_id` cursor with a sorted query (or vice versa), or dropping or
+  altering the backing index also refuses the cursor with `400`.
+- **Not a snapshot.** A document inserted ahead of the cursor in the walk's
+  order is seen; one inserted behind it is not. What is guaranteed is that a
+  document present and unchanged for the whole walk is returned exactly once —
+  never skipped, never repeated.
 - **`skip` and `cursor` cannot be combined**; both claim to say where to
   resume. A page reached by a non-zero `skip` also carries **no
   `nextCursor`**, full or not: `skip` is for jumping to an offset and a
   cursor is for walking, and a client that mixed the two would be paging
   from a position it did not choose. Start a walk at `skip: 0`, or jump with
   `skip` and treat that page as a one-off.
-- **A position, not a query.** The token encodes a key, so sending it with a
-  *different* filter resumes that filter after the same key. The server does
-  not check that a token came from the query it is used with, and a client
-  should not expect it to.
+- **A position in its walk order, not a filter.** For `_id` cursors, sending
+  the token with a *different* filter resumes that filter after the same key.
+  For sorted cursors, the token carries a fingerprint of the normalized sort
+  and backing index, so changing the sort or index is refused with `400`.
 - **It does not expire**, and nothing on the server holds it. There is no
   session to keep alive and none to lose.
 - **Bound to the collection's visible replacement.** On a name a replacing
@@ -1957,8 +1962,9 @@ rather than quadratic in it.
   continues it: the walk then reads the new collection from that key on.
 
 `nextCursor` appears when the page filled, `skip` is `0`, *and* the query is
-one a cursor can continue — no sort, or `{"_id": 1}`. All three: a full page
-in `_id` order asked for with `skip: 5` carries no token.
+one a cursor can continue — no sort, `{"_id": 1}`, or a sort served directly by
+a non-multikey index with no unkeyed documents. All three: a full page in
+`_id` or index order asked for with `skip: 5` carries no token.
 
 > **End the walk on a short or empty page, not on a missing token.** A
 > collection of exactly 200 documents read 100 at a time hands back a token on
