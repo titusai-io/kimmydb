@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## [Unreleased]
+
+### Added
+
+- **Swap register compaction under `storage.tombstone_retention_secs` ([ADR-272](docs/decisions.md)).** Retention passes now compact buried, superseded swap register history (`REGISTER`, `REGISTER_STAGES`, `REGISTER_DROPS`, and unreferenced `REGISTER_NAMES` rows) strictly older than `storage.tombstone_retention_secs` without adding new configuration knobs or bumping cluster protocol 7 or storage schema 15. Compaction skips while an inbound snapshot pull is in flight, always preserves the currently visible event, its floor event below the tombstone cutoff, any parked events, any physical still owed by the drop purger or with pending loss records, and any live or within-deadline-plus-skew stage row, preserves `OUT_LATE_FROM` before deleting superseded events (and carries `OUT_LATE_FROM` atomically on whole-database snapshots and online backups), advances `kimmy_gc_tombstone_horizon_seconds` in the same commit, and immediately refreshes `kimmy_snapshot_register_carry_bytes`. The register divergence detector gates compactable register facts strictly above the shared tombstone horizon bound while comparing applied visible heads at equal coverage at any age. New counter `kimmy_register_compacted_total{table}` (`events`, `stages`, `names`; OTLP `kimmy.register_compacted.{events,stages,names}`) reports rows compacted per member.
+
 ## 0.65.1 - 2026-12-18
 
 A no-wipe patch: the storage schema stays **15**, the cluster protocol stays **7**, and the storage engine stays **redb 5.0**. Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).

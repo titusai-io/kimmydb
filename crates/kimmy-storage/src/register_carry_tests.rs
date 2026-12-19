@@ -379,12 +379,14 @@ fn the_warning_messages_match_the_ruled_wording_and_never_say_cannot_be_served()
     assert_eq!(
         q,
         "the swap register is 16777216 bytes, a quarter of what a joining member takes in five \
-         minutes; a join still works and takes longer; compaction is due in a later release"
+         minutes; a join still works and takes longer; retention compacts superseded history past \
+         tombstone_retention_secs"
     );
     assert_eq!(
         h,
         "the swap register is 33554432 bytes, half of what a joining member takes in five \
-         minutes; a join still works and takes longer; compaction is due in a later release"
+         minutes; a join still works and takes longer; retention compacts superseded history past \
+         tombstone_retention_secs"
     );
     assert!(!q.contains("cannot be served"));
     assert!(!h.contains("cannot be served"));

@@ -445,7 +445,8 @@ impl StoreSnapshot {
         self.db_drop_fact_stamps.contains(&(database_drop_id(db), stamp))
     }
 
-    /// Collect all uncollected facts at or below `cut`, grouped by database and sorted.
+    /// Collect all compactable register facts strictly above `drop_bound` and at or below `cut`,
+    /// grouped by database and sorted.
     ///
     /// When `passed_marks` is `Some` (asker side), parked-only facts whose bounded parked excuse
     /// has ended (`pm.excuse_ended(&stamp)`) are omitted so the asker's hash differs from a peer
@@ -454,8 +455,11 @@ impl StoreSnapshot {
     fn uncollected_at_cut(
         &self,
         cut: &VersionVector,
+        drop_bound: Option<Hlc>,
         passed_marks: Option<&PassedMarks>,
     ) -> BTreeMap<String, Vec<ListedRegisterFact>> {
+        let in_range =
+            |stamp: &Stamp| covered_by_cut(stamp, cut) && drop_bound.is_none_or(|b| stamp.hlc > b);
         // Keyed by `(db, fact)` -> `(parked, stage_created)` so unparked wins over parked.
         let mut by_key: BTreeMap<(String, RegisterFact), (bool, Option<Stamp>)> = BTreeMap::new();
         let mut insert_fact =
@@ -482,7 +486,7 @@ impl StoreSnapshot {
         //    clears. A stage buried on one member and served on another is the effect that matters; the applied-state hash counts
         //    it (`kimmy_register_state_differs_total`).
         for stage in &self.register.stages {
-            if !covered_by_cut(&stage.meta.created, cut) {
+            if !in_range(&stage.meta.created) {
                 continue;
             }
             let fact = RegisterFact {
@@ -494,14 +498,23 @@ impl StoreSnapshot {
         }
 
         // 2. Bindings and recreations (`REGISTER` unparked + `REGISTER_INFO` parked).
-        //    Also gather parked `LogicalDrop` rows as parked `RegisterDrop` candidates.
+        //    Also gather parked `LogicalDrop` rows as parked `RegisterDrop` candidates and
+        //    track in-effect event stamps per logical id so compacted stages below `drop_bound`
+        //    do not mask a qualifying `RegisterDrop` above `drop_bound`.
         let mut reg_drops: BTreeMap<(CollectionId, Stamp, RegisterDropKind), (String, bool)> =
             BTreeMap::new();
+        let mut in_effect_stamps_by_logical: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
         for (logical_id, stamp, event, parked) in &self.register.events {
+            if !*parked
+                && !matches!(event, RegisterEvent::LogicalDrop)
+                && covered_by_cut(stamp, cut)
+            {
+                in_effect_stamps_by_logical.entry(*logical_id).or_default().push(*stamp);
+            }
             let db = self.db_for(*logical_id);
             match event {
                 RegisterEvent::Bind { physical } => {
-                    if !covered_by_cut(stamp, cut) {
+                    if !in_range(stamp) {
                         continue;
                     }
                     let stage_created = self
@@ -516,7 +529,7 @@ impl StoreSnapshot {
                     insert_fact(db, fact, *parked, stage_created);
                 }
                 RegisterEvent::Create { .. } => {
-                    if !covered_by_cut(stamp, cut) {
+                    if !in_range(stamp) {
                         continue;
                     }
                     let fact = RegisterFact {
@@ -550,29 +563,43 @@ impl StoreSnapshot {
             reg_drops.insert((*logical_id, *stamp, drop_kind), (db, false));
         }
 
-        // 4. Filter register drop rows at `cut`:
-        //    - `DatabaseDrop` at `d`: `d <= cut` AND some stage of `logical_id` has
-        //      `stage.created <= cut` AND `stage.created.hlc <= d.hlc`.
-        //    - `Drop` at `d`: `d <= cut` AND EITHER:
-        //      (a) some stage of `logical_id` has `stage.created <= cut` AND `stage.created < d`,
-        //      OR
-        //      (b) a qualifying `DatabaseDrop` of `logical_id` at `db_d <= cut` has `db_d < d`
-        //          (the same-HLC tie where a database drop at `d.hlc` made `d` a register event).
+        // 4. Filter register drop rows strictly above `drop_bound` and at or below `cut`:
+        //    - `DatabaseDrop` at `d`: `in_range(d)` AND either some stage of `logical_id` has
+        //      `stage.created <= cut && stage.created.hlc <= d.hlc`, OR an earlier in-effect
+        //      register event exists `<= cut`, OR (`!parked` and `drop_bound.is_some()` and no
+        //      stage of `logical_id` sits above `cut`, covering stages already compacted below
+        //      `drop_bound`).
+        //    - `Drop` at `d`: `in_range(d)` AND EITHER:
+        //      (a) some stage of `logical_id` has `stage.created <= cut && stage.created < d`,
+        //      (b) a qualifying `DatabaseDrop` of `logical_id` at `db_d` has `db_d < d`,
+        //      (c) an earlier in-effect register event exists `< d` and `<= cut`, OR
+        //      (d) `!parked` and `drop_bound.is_some()` and no stage of `logical_id` sits above
+        //          `cut` (covering stages already compacted below `drop_bound`).
+        let has_stage_above_cut = |logical_id: &CollectionId| -> bool {
+            self.stages_by_logical
+                .get(logical_id)
+                .is_some_and(|stamps| stamps.iter().any(|s| !covered_by_cut(s, cut)))
+        };
         let mut qualified_db_drops: BTreeMap<CollectionId, Vec<Stamp>> = BTreeMap::new();
-        for (logical_id, stamp, drop_kind) in reg_drops.keys() {
-            if *drop_kind != RegisterDropKind::DatabaseDrop || !covered_by_cut(stamp, cut) {
+        for ((logical_id, stamp, drop_kind), (_, parked)) in &reg_drops {
+            if *drop_kind != RegisterDropKind::DatabaseDrop || !in_range(stamp) {
                 continue;
             }
             let has_stage = self.stages_by_logical.get(logical_id).is_some_and(|stamps| {
                 stamps.iter().any(|s| covered_by_cut(s, cut) && s.hlc <= stamp.hlc)
             });
-            if has_stage {
+            let has_earlier_event = in_effect_stamps_by_logical
+                .get(logical_id)
+                .is_some_and(|stamps| stamps.iter().any(|e| *e < *stamp));
+            let compacted_stage =
+                !*parked && drop_bound.is_some() && !has_stage_above_cut(logical_id);
+            if has_stage || has_earlier_event || compacted_stage {
                 qualified_db_drops.entry(*logical_id).or_default().push(*stamp);
             }
         }
 
         for ((logical_id, stamp, drop_kind), (db, parked)) in reg_drops {
-            if !covered_by_cut(&stamp, cut) {
+            if !in_range(&stamp) {
                 continue;
             }
             let qualifies = match drop_kind {
@@ -586,7 +613,12 @@ impl StoreSnapshot {
                     let by_tie = qualified_db_drops
                         .get(&logical_id)
                         .is_some_and(|list| list.iter().any(|db_d| *db_d < stamp));
-                    by_stage || by_tie
+                    let by_event = in_effect_stamps_by_logical
+                        .get(&logical_id)
+                        .is_some_and(|stamps| stamps.iter().any(|e| *e < stamp));
+                    let compacted_stage =
+                        !parked && drop_bound.is_some() && !has_stage_above_cut(&logical_id);
+                    by_stage || by_tie || by_event || compacted_stage
                 }
             };
             if qualifies {
@@ -930,10 +962,12 @@ fn hash_db_state(
         hasher.update(&0u32.to_be_bytes());
     }
 
-    // 2. Logical names known in `db` from permanent, uncollected state (`COLLECTIONS`,
-    //    `REGISTER_NAMES`, `REGISTER_STAGES` — never retention-collected `DROP_FACTS`):
-    //    resolution (`Serves`), in-effect register timeline, and permanent register-ended state
-    //    (`register_mark_present` + max HLC in `REGISTER_DROPS` when owned).
+    // 2. Active logical names in `db` from compaction-invariant state: standing collections in
+    //    `COLLECTIONS` and logical names with at least one in-effect `REGISTER` event (the
+    //    visible head `cur` is never compacted). Never reads superseded historical events, buried
+    //    compacted stages, or `REGISTER_DROPS`, so a compacted peer and an uncompacted peer at
+    //    equal coverage always produce identical applied state hashes while still catching any
+    //    visible-head divergence at any age.
     let mut logical_names: BTreeSet<String> = BTreeSet::new();
     let is_plain_logical = |name: &str| {
         !name.is_empty()
@@ -953,14 +987,22 @@ fn hash_db_state(
             }
         }
     }
-    for (_, name_db, logical) in &snap.register.names {
-        if name_db == db && is_plain_logical(logical) {
+    let in_effect_ids: BTreeSet<CollectionId> = snap
+        .register
+        .events
+        .iter()
+        .filter(|(_, _, _, parked)| !*parked)
+        .map(|(id, _, _, _)| *id)
+        .collect();
+    for (id, name_db, logical) in &snap.register.names {
+        if name_db == db && in_effect_ids.contains(id) && is_plain_logical(logical) {
             logical_names.insert(logical.clone());
         }
     }
     for stage in &snap.register.stages {
         if stage.db == db
             && let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical)
+            && in_effect_ids.contains(&CollectionId::derive(&stage.db, logical))
         {
             logical_names.insert(logical.to_string());
         }
@@ -991,63 +1033,30 @@ fn hash_db_state(
             }
         }
 
-        // In-effect register timeline events.
-        let events = timeline.events();
-        hasher.update(&(events.len() as u32).to_be_bytes());
-        let mut physicals: BTreeSet<String> = BTreeSet::new();
-        for (stamp, event) in events {
-            hasher.update(&stamp.to_key_bytes());
-            match event {
-                RegisterEvent::Bind { physical } => {
-                    hasher.update(&[1]);
-                    hash_str(&mut hasher, physical);
-                    physicals.insert(physical.clone());
-                }
-                RegisterEvent::Create { physical } => {
-                    hasher.update(&[2]);
-                    hash_str(&mut hasher, physical);
-                    physicals.insert(physical.clone());
-                }
-                RegisterEvent::LogicalDrop => {
-                    hasher.update(&[3]);
-                }
-            }
-        }
-
-        // Include any stage physicals recorded for this logical name.
-        for stage in &snap.register.stages {
-            if stage.db == db
-                && kimmy_core::swap::logical_of_stage(&stage.physical) == Some(logical.as_str())
-            {
-                physicals.insert(stage.physical.clone());
-            }
-        }
-
-        // Permanent, uncollected register-ended state for logical name, physicals, and their
-        // vector shadows (`register_mark_present` + max HLC from `REGISTER_DROPS` alone).
-        let mut ended_labels: BTreeSet<String> = BTreeSet::new();
-        ended_labels.insert(logical.clone());
-        ended_labels.insert(kimmy_core::vector_meta::shadow_name(logical));
-        for phys in &physicals {
-            ended_labels.insert(phys.clone());
-            ended_labels.insert(kimmy_core::vector_meta::shadow_name(phys));
-        }
-        hasher.update(&(ended_labels.len() as u32).to_be_bytes());
-        for label in &ended_labels {
-            let id = CollectionId::derive(db, label);
-            let by_reg = ended_marks::register_mark_present(txn, id)?;
-            let reg_drop_floor = if by_reg {
-                snap.register_drops
-                    .iter()
-                    .filter(|(row_id, _, _)| *row_id == id)
-                    .map(|(_, stamp, _)| stamp.hlc)
-                    .max()
+        // Visible head event (`cur`) only — never superseded history that compaction may remove.
+        let visible = timeline.visible(|physical| {
+            if standing.is_some_and(|colls| colls.contains_key(physical)) {
+                kimmy_core::register_state::Ready::Alive
             } else {
-                None
-            };
-            hash_str(&mut hasher, label);
-            hasher.update(&[u8::from(by_reg)]);
-            hash_opt_hlc(&mut hasher, reg_drop_floor);
+                kimmy_core::register_state::Ready::Buried
+            }
+        });
+        match visible {
+            kimmy_core::register_state::Visible::Identity => hasher.update(&[0]),
+            kimmy_core::register_state::Visible::Bound { physical, stamp } => {
+                hasher.update(&[1]);
+                hasher.update(&stamp.to_key_bytes());
+                hash_str(&mut hasher, &physical);
+            }
+            kimmy_core::register_state::Visible::Created { physical, stamp } => {
+                hasher.update(&[2]);
+                hasher.update(&stamp.to_key_bytes());
+                hash_str(&mut hasher, &physical);
+            }
+            kimmy_core::register_state::Visible::Dropped { stamp } => {
+                hasher.update(&[3]);
+                hasher.update(&stamp.to_key_bytes());
+            }
         }
     }
 
@@ -1077,13 +1086,23 @@ fn compute_state_by_db(
     let standing_by_db = read_standing_collections_by_db(txn)?;
     let mut all_dbs: BTreeSet<String> = BTreeSet::new();
     all_dbs.extend(standing_by_db.keys().cloned());
-    for (_, db, _) in &snap.register.names {
-        if !db.is_empty() {
+    let in_effect_ids: BTreeSet<CollectionId> = snap
+        .register
+        .events
+        .iter()
+        .filter(|(_, _, _, parked)| !*parked)
+        .map(|(id, _, _, _)| *id)
+        .collect();
+    for (id, db, _) in &snap.register.names {
+        if !db.is_empty() && in_effect_ids.contains(id) {
             all_dbs.insert(db.clone());
         }
     }
     for stage in &snap.register.stages {
-        if !stage.db.is_empty() {
+        if !stage.db.is_empty()
+            && let Some(logical) = kimmy_core::swap::logical_of_stage(&stage.physical)
+            && in_effect_ids.contains(&CollectionId::derive(&stage.db, logical))
+        {
             all_dbs.insert(stage.db.clone());
         }
     }
@@ -1297,7 +1316,7 @@ impl Engine {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let uncollected = snap.uncollected_at_cut(&cut, Some(passed_marks));
+        let uncollected = snap.uncollected_at_cut(&cut, drop_bound, Some(passed_marks));
         let drops = snap.drops_in_range(&cut, drop_bound, Some(passed_marks));
         let hashes = StoreSnapshot::hashes_for(&uncollected, &drops);
         let state_by_db = if witnessed_equals_cut {
@@ -1360,33 +1379,40 @@ impl Engine {
         let txn = self.db().begin_read()?;
         let snap = read_store_snapshot(&txn)?;
 
-        // 1. Uncollected part: always compared at `cut`.
-        let own_uncollected = snap.uncollected_at_cut(cut, None);
-        let mut all_dbs: BTreeSet<String> = BTreeSet::new();
-        all_dbs.extend(asker_hashes.keys().cloned());
-        all_dbs.extend(own_uncollected.keys().cloned());
-
-        let mut uncollected_differing: BTreeMap<String, Vec<ListedRegisterFact>> = BTreeMap::new();
-        for db in &all_dbs {
-            let asker_hash = asker_hashes.get(db).map_or(EMPTY_FACT_HASH, |h| h.uncollected);
-            let own_facts = own_uncollected.get(db).map(Vec::as_slice).unwrap_or(&[]);
-            let own_hash = hash_fact_set(HASH_DOMAIN_UNCOLLECTED, own_facts);
-            if own_hash != asker_hash {
-                uncollected_differing.insert(db.clone(), own_facts.to_vec());
-            }
-        }
-
-        // 2. Drop part: compared only if peer's own horizon <= drop_bound.
+        // 1 & 2. Both compactable register facts (`uncollected`) and `drops` are gated strictly
+        // above `drop_bound = max(asker_horizon, peer_horizon)`. When this responder's own
+        // tombstone horizon lies strictly above the asker's `drop_bound`, skip both comparisons
+        // (returning empty `uncollected_differing` and `DropCompareReply::NotCompared`) so the
+        // asker learns our horizon and compares cleanly on the next contact with zero false diffs.
         let horizon_above_bound = match (snap.horizon, drop_bound) {
             (Some(peer_h), Some(bound)) => peer_h > bound,
             (Some(_), None) => true,
             (None, _) => false,
         };
-        let drops = if horizon_above_bound {
-            DropCompareReply::NotCompared {
-                peer_horizon: snap.horizon.expect("checked Some above"),
-            }
+        let (uncollected_differing, drops) = if horizon_above_bound {
+            (
+                BTreeMap::new(),
+                DropCompareReply::NotCompared {
+                    peer_horizon: snap.horizon.expect("checked Some above"),
+                },
+            )
         } else {
+            let own_uncollected = snap.uncollected_at_cut(cut, drop_bound, None);
+            let mut all_dbs: BTreeSet<String> = BTreeSet::new();
+            all_dbs.extend(asker_hashes.keys().cloned());
+            all_dbs.extend(own_uncollected.keys().cloned());
+
+            let mut uncollected_differing: BTreeMap<String, Vec<ListedRegisterFact>> =
+                BTreeMap::new();
+            for db in &all_dbs {
+                let asker_hash = asker_hashes.get(db).map_or(EMPTY_FACT_HASH, |h| h.uncollected);
+                let own_facts = own_uncollected.get(db).map(Vec::as_slice).unwrap_or(&[]);
+                let own_hash = hash_fact_set(HASH_DOMAIN_UNCOLLECTED, own_facts);
+                if own_hash != asker_hash {
+                    uncollected_differing.insert(db.clone(), own_facts.to_vec());
+                }
+            }
+
             let own_drops = snap.drops_in_range(cut, drop_bound, None);
             let mut drop_dbs: BTreeSet<String> = BTreeSet::new();
             drop_dbs.extend(asker_hashes.keys().cloned());
@@ -1400,7 +1426,7 @@ impl Engine {
                     differing.insert(db.clone(), own_facts.to_vec());
                 }
             }
-            DropCompareReply::Compared { differing }
+            (uncollected_differing, DropCompareReply::Compared { differing })
         };
 
         // 3. Per-fact answers from the same read transaction.
@@ -1453,7 +1479,7 @@ impl Engine {
 
         let mut finding = RegisterDetectorFinding::default();
 
-        // 1. Uncollected differing DBs.
+        // 1. Uncollected differing DBs (gated strictly above `drop_bound`).
         if !reply.uncollected_differing.is_empty() {
             let mut peer_uncollected: BTreeSet<RegisterFact> = BTreeSet::new();
             for peer_facts in reply.uncollected_differing.values() {
@@ -1462,6 +1488,9 @@ impl Engine {
                         continue;
                     }
                     peer_uncollected.insert(listed.fact);
+                    if drop_bound.is_some_and(|b| listed.fact.stamp.hlc <= b) {
+                        continue;
+                    }
                     match snap.local_recorded(&listed.fact) {
                         LocalRecorded::Unparked => {}
                         LocalRecorded::Parked => {
@@ -1485,7 +1514,7 @@ impl Engine {
                     }
                 }
             }
-            let own_uncollected = snap.uncollected_at_cut(cut, Some(passed_marks));
+            let own_uncollected = snap.uncollected_at_cut(cut, drop_bound, Some(passed_marks));
             finding.peer_lacks_uncollected = reply.uncollected_differing.keys().any(|db| {
                 own_uncollected.get(db).is_some_and(|list| {
                     list.iter().any(|item| !peer_uncollected.contains(&item.fact))

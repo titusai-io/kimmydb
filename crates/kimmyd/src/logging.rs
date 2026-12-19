@@ -307,6 +307,27 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.register_compacted.events",
+            "{row}",
+            "Superseded swap register event rows compacted from REGISTER by retention.",
+            |s| s.register_compacted[0]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register_compacted.stages",
+            "{row}",
+            "Buried swap register stage rows compacted from REGISTER_STAGES by retention.",
+            |s| s.register_compacted[1]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.register_compacted.names",
+            "{row}",
+            "Unreferenced swap register name rows compacted from REGISTER_NAMES by retention.",
+            |s| s.register_compacted[2]
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.out_loss_records.late_write",
             "{record}",
             "Loss records of a replacing $out that this member minted for a write that lost to a swap.",
@@ -3862,6 +3883,15 @@ mod tests {
             assert!(
                 call.ends_with(&want),
                 "{name} does not read slot {slot}, the slot of `{cause}`: {call}"
+            );
+        }
+        for (slot, table) in kimmy_storage::REGISTER_COMPACTED_TABLES.iter().enumerate() {
+            let name = format!("kimmy.register_compacted.{table}");
+            let call = instrument_call(&name);
+            let want = format!("|s|s.register_compacted[{slot}]");
+            assert!(
+                call.ends_with(&want),
+                "{name} does not read slot {slot}, the slot of `{table}`: {call}"
             );
         }
         for (slot, kind) in kimmy_storage::OUT_LOSS_KINDS.iter().enumerate() {
