@@ -559,6 +559,7 @@ impl Engine {
             chain_pass: opened.pass,
             batch_pass: opened.pass,
             last_delivered_pass: opened.pass,
+            last_filtered: None,
             issuer: self.origin(),
             delivered: opened.delivered,
             pending: None,
@@ -2131,6 +2132,12 @@ pub struct ChangeStream {
     batch_pass: u64,
     /// `batch_pass` as it was when `last_delivered` was handed out, for [`Self::resume_token`].
     last_delivered_pass: u64,
+    /// The newest entry this stream passed over without delivering (filtered out by `accept`
+    /// without ending the stream) since the last delivered event or taken checkpoint, along with
+    /// the `batch_pass` it was read in. Tracked only for the cluster `WakeUp` reader
+    /// (`embedding_worker`) so long runs of filtered-out entries still advance its persisted
+    /// consumer position past oplog retention without changing [`Self::resume_token`].
+    last_filtered: Option<(Stamp, u64)>,
     /// This member, which issues every token the stream hands out.
     issuer: Origin,
     /// Per origin, a stamp at or below which this stream has taken every entry
@@ -2460,6 +2467,15 @@ impl ChangeStream {
         }
     }
 
+    /// Record that `accept` passed over an entry cleanly (without ending the stream) on the
+    /// cluster `WakeUp` reader, so [`Self::take_filtered_checkpoint`] can advance its stored
+    /// consumer position past filtered-out entries.
+    fn note_filtered(&mut self, stamp: Stamp) {
+        if self.reader == Reader::WakeUp && matches!(self.scope, WatchScope::Cluster) {
+            self.last_filtered = Some((stamp, self.batch_pass));
+        }
+    }
+
     /// Decide whether an entry should be delivered.
     ///
     /// Only scope filtering: arrival positions are consumed strictly in order
@@ -2472,7 +2488,10 @@ impl ChangeStream {
     ) -> Option<ChangeEvent> {
         match self.in_scope(engine, &entry) {
             Ok(true) => {}
-            Ok(false) => return None,
+            Ok(false) => {
+                self.note_filtered(entry.stamp);
+                return None;
+            }
             Err(e) => {
                 debug!(error = %e, "the read of what a name answers from failed; ending stream");
                 self.finished = true;
@@ -2485,6 +2504,7 @@ impl ChangeStream {
         // stream: a bound-out collection stream ends with a single `CollectionReplaced`
         // invalidate from the burial notice.
         if matches!(entry.kind, OpKind::BindCollection | OpKind::AbandonStage) {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
@@ -2493,6 +2513,7 @@ impl ChangeStream {
         // here to be served onward; telling it too would repeat the own entry of a record that entered, and tell records that
         // were refused or parked here.
         if entry.kind.is_loss_record() && entry.stamp.node != engine.node_id() {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
@@ -2504,6 +2525,7 @@ impl ChangeStream {
             && (entry.stamp <= floor
                 || (entry.kind == OpKind::CreateCollection && entry.stamp.hlc <= floor.hlc))
         {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
@@ -2511,12 +2533,14 @@ impl ChangeStream {
         // entry's node. Set for a collection stream alone, and `in_scope` has already
         // dropped every other collection's entry.
         if self.floor_in_force.is_some_and(|floor| entry.stamp.hlc <= floor) {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
         // At or below the event that made the watched hidden physical the one its name answers from: a collection
         // stream alone, like the floor above.
         if self.bound_at.is_some_and(|at| entry.stamp <= at) {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
@@ -2545,6 +2569,7 @@ impl ChangeStream {
                 && entry.stamp.hlc <= skip.get(entry.stamp.origin())
         });
         if covered && !self.spares_a_field_document(engine, position, &entry) {
+            self.note_filtered(entry.stamp);
             return None;
         }
 
@@ -2561,6 +2586,7 @@ impl ChangeStream {
         {
             // A relayed drop of a life before the one this stream follows.
             if self.passes_drops_below.is_some_and(|below| entry.stamp.hlc < below) {
+                self.note_filtered(entry.stamp);
                 return None;
             }
             self.finished = true;
@@ -2648,6 +2674,7 @@ impl ChangeStream {
         }
         self.last_delivered = Some(entry.stamp);
         self.last_delivered_pass = self.batch_pass;
+        self.last_filtered = None;
         let token = ResumeToken::issued(entry.stamp, self.issuer, self.delivered.clone())
             .in_pass(self.batch_pass)
             .in_chain(
@@ -2805,6 +2832,30 @@ impl ChangeStream {
                 )
                 .in_h(self.h.clone())
         })
+    }
+
+    /// Take a resume token covering entries filtered out since the last delivered event or
+    /// previous checkpoint, if any.
+    ///
+    /// Returns `None` when no filtered entries were passed over since the last delivered event
+    /// or checkpoint, or while a replay batch is still draining (so `delivered` always reflects
+    /// everything up to the returned token). Only populated on the cluster `WakeUp` reader so
+    /// long stretches of filtered-out entries advance the persisted consumer position past oplog
+    /// retention without changing [`Self::resume_token`].
+    pub fn take_filtered_checkpoint(&mut self) -> Option<ResumeToken> {
+        if self.replay.len() != 0 || self.pending.is_some() {
+            return None;
+        }
+        let (stamp, pass) = self.last_filtered.take()?;
+        Some(
+            ResumeToken::issued(stamp, self.issuer, self.delivered.clone())
+                .in_pass(pass)
+                .in_chain(
+                    self.chain.as_ref().map(|chain| chain.opened),
+                    self.chain.as_ref().and_then(|chain| chain.lowest),
+                )
+                .in_h(self.h.clone()),
+        )
     }
 }
 
