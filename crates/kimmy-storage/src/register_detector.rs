@@ -265,8 +265,8 @@ pub struct RegisterDetectorFinding {
     pub peer_horizon_not_compared: Option<Hlc>,
 }
 
-/// Whether `serving` (a peer's serving vector `OPLOG_VERSIONS`, carried as `page.versions`)
-/// names `stamp`.
+/// Whether `serving` (a peer's servable figure vector `figure_vector()`, carried as
+/// `page.versions`) names `stamp`.
 ///
 /// One shared coverage-gate predicate used by the register detector's per-fact drop answer,
 /// peer repair-record eligibility check, and snapshot page drop gate.
@@ -278,7 +278,7 @@ pub fn drop_covered_by_serving_vector(stamp: &Stamp, serving: &VersionVector) ->
 /// against that peer.
 ///
 /// Requires the peer to hold the fact recorded and unparked, and for `CollectionDrop`, requires
-/// the peer's serving vector (`version_vector()`) to cover the drop's stamp.
+/// the peer's servable figure vector (`figure_vector()`) to cover the drop's stamp.
 pub fn fact_eligible_for_peer_record(
     fact: &RegisterFact,
     parked: bool,
@@ -787,7 +787,7 @@ impl StoreSnapshot {
     /// Answer a peer's per-fact query from this snapshot.
     ///
     /// For a `CollectionDrop`, answers `RecordedUnparked` only when recorded unparked AND named
-    /// by this member's serving vector (`version_vector()`, read in the same transaction);
+    /// by this member's servable figure vector (`figure_vector()`, read in the same transaction);
     /// otherwise `NotRecorded`.
     fn answer_fact(&self, fact: &RegisterFact) -> RegisterFactAnswer {
         match self.local_recorded(fact) {
@@ -1340,8 +1340,8 @@ impl Engine {
     ///   [`DropCompareReply::NotCompared`] with this member's horizon while still answering the
     ///   uncollected part.
     /// - Answers every fact in `asked_facts` from the same read transaction, ignoring `cut` and
-    ///   `drop_bound` and gating `CollectionDrop` by this member's serving vector
-    ///   (`OPLOG_VERSIONS`).
+    ///   `drop_bound` and gating `CollectionDrop` by this member's servable figure vector
+    ///   (`figure_vector()`).
     /// - Compares applied state hashes only when `asker_witnessed_equals_cut` is true AND this
     ///   member's own witnessed vector read in the same transaction equals `cut`; any database
     ///   where either side owes a sweep answers `OwedSweep` and is skipped. Not compared at all

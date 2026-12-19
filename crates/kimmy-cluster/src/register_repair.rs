@@ -971,7 +971,7 @@ impl RegisterDivergenceState {
             self.door_remembered.remove(&(peer, id));
             return DoorStopAction::AlreadyWaiting;
         }
-        let Ok(witnessed) = engine.witnessed_vector() else {
+        let Ok(witnessed) = engine.witnessed_figure() else {
             return DoorStopAction::AlreadyWaiting;
         };
         if remembered.created.hlc > witnessed.get(remembered.created.origin()) {
@@ -1047,7 +1047,7 @@ impl RegisterDivergenceState {
         if engine.has_record_of_physical(id, created).unwrap_or(false) {
             return false;
         }
-        let Ok(witnessed) = engine.witnessed_vector() else {
+        let Ok(witnessed) = engine.witnessed_figure() else {
             return false;
         };
         if created.hlc > witnessed.get(created.origin()) {

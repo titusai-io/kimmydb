@@ -4419,40 +4419,51 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
 /// what the peer has *processed*, a converged idle cluster defers nothing:
 /// `deferred` stays at 0 and `compared` rises on both members.
 ///
-/// **The entry processed and never appended is a `UniqueViolation`.** Two
-/// members write different documents with one key under a unique index;
-/// each, merging the other's write, mints its own violation entry (ADR-029),
-/// advertises its stamp, and never sends it (`entries_for_peer` withholds it
-/// from a pull and a push alike). The other member witnesses that stamp
-/// through the window's coverage and can never serve it, so on **both**
-/// members the servable vector stays below the witnessed one on the other's
-/// origin. This test used the loser of a concurrent write to one document
-/// (ADR-054) for that gap; since ADR-275 a member logs such a loser, marked
-/// as not applied, so it raises the servable vector as well and leaves no
-/// gap. A member's own observation is not one ADR-275 keeps.
-///
-/// The collection and the index are created on one member and replicated
-/// to the other; a replicated schema change is appended under its
-/// originating stamp, so on its own it leaves no gap between the two
-/// vectors. The withheld violations are what do.
+/// **The entry processed and never appended is a replicated `CreateIndex` judged
+/// history (`RemoteIndex::History`).** Each member creates an index under its own
+/// origin, a third helper member drops both indexes at newer stamps and replicates
+/// those drops to both members, and then `a` and `b` sync with each other. Each
+/// witnesses the other's older index creation as history without appending it to its
+/// oplog, leaving `servable < witnessed` on **both** members for the other's origin
+/// while both hold identical converged state.
 #[tokio::test]
 async fn a_converged_idle_cluster_defers_no_count_probe() {
     use kimmy_cluster::{ReplicationConfig, RoundReport, SeedSource, replicate};
 
     let a = node().await;
     let b = node().await;
+    let helper = node().await;
 
     let orders = a.engine.create_collection("shop", "orders").unwrap();
-    a.engine.create_index("shop", "orders", vec![field("email")], true, None).unwrap();
+    a.engine.insert(&orders, doc! { "_id": 1, "email": "one" }).unwrap();
+    a.engine.insert(&orders, doc! { "_id": 2, "email": "two" }).unwrap();
     sync(&a, &b).await;
+    sync(&a, &helper).await;
 
-    // Two documents sharing one unique key, one written on each member. Each
-    // member's merge of the other's write is a collision it records under its
-    // own origin and never ships (ADR-029).
-    a.engine.insert(&orders, doc! { "_id": 1, "email": "clash" }).unwrap();
-    let orders_b = b.engine.get_collection("shop", "orders").unwrap();
-    b.engine.insert(&orders_b, doc! { "_id": 2, "email": "clash" }).unwrap();
+    // Each member creates a distinct index under its own origin.
+    a.engine
+        .create_index("shop", "orders", vec![field("email")], false, Some("idx_a".into()))
+        .unwrap();
+    b.engine
+        .create_index("shop", "orders", vec![field("note")], false, Some("idx_b".into()))
+        .unwrap();
 
+    // `helper` creates and drops both indexes at strictly newer stamps and replicates
+    // those drops to both `a` and `b`, so each holds drop tombstones newer than the
+    // other's index creation without advancing `a` or `b`'s own origins.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for (name, f) in [("idx_a", "email"), ("idx_b", "note")] {
+        helper
+            .engine
+            .create_index("shop", "orders", vec![field(f)], false, Some(name.into()))
+            .unwrap();
+        helper.engine.drop_index("shop", "orders", name).unwrap();
+    }
+    sync(&helper, &a).await;
+    sync(&helper, &b).await;
+
+    // Now `a` and `b` exchange their older index creations: each judges the other's
+    // creation as history (`RemoteIndex::History`), witnessing it without appending it.
     sync(&a, &b).await;
     sync(&a, &b).await; // converged, and nothing else is ever written
     for (name, member) in [("a", &a), ("b", &b)] {
@@ -4460,13 +4471,18 @@ async fn a_converged_idle_cluster_defers_no_count_probe() {
         assert_eq!(
             member.engine.count(&orders, kimmy_storage::WalkScope::Request).unwrap(),
             2,
-            "{name}: a collision is reported, not refused, so both documents stand"
+            "{name}: both documents stand"
         );
-        assert_eq!(member.engine.unique_violations(), 1, "{name}: its own merge recorded one");
+        assert_ne!(
+            member.engine.witnessed_figure().unwrap(),
+            member.engine.figure_vector().unwrap(),
+            "{name}: the other member's history-judged DDL must leave this member's servable \
+             figure below its witnessed figure"
+        );
         assert_ne!(
             member.engine.witnessed_vector().unwrap(),
             member.engine.version_vector().unwrap(),
-            "{name}: the other member's withheld violation must leave this member's servable \
+            "{name}: the other member's history-judged DDL must leave this member's servable \
              vector below its witnessed one"
         );
     }

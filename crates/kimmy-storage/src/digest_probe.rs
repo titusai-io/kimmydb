@@ -515,7 +515,7 @@ impl Engine {
         self.fail_digest_probe_if_armed()?;
         let mut spend = Spend::new(budget);
         let txn = self.db().begin_read()?;
-        let witnessed = Self::read_versions_in(&txn, tables::OPLOG_WITNESSED)?;
+        let witnessed = Self::witnessed_figure_in(&txn)?;
         let plain = witnessed.meet(peer_witnessed);
         let mut cut = plain.clone();
         for origin in raise {
@@ -733,7 +733,7 @@ impl Engine {
             }
         }
         let mut version_above = VersionVector::new();
-        for (origin, hlc) in Self::read_versions_in(txn, tables::OPLOG_VERSIONS)?.iter() {
+        for (origin, hlc) in Self::figure_vector_in(txn)?.iter() {
             if hlc > plain.get(origin) {
                 version_above.insert(origin, hlc);
             }
@@ -2420,5 +2420,32 @@ mod tests {
             }
         }
         drop((da, db));
+    }
+
+    #[test]
+    fn digest_marks_reports_no_version_above_for_a_local_observation_above_figure() {
+        let (a, _da) = engine();
+        let orders = a.create_collection("shop", "orders").unwrap();
+        a.insert(&orders, doc! { "_id": 1, "v": "old" }).unwrap();
+        let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+        let pending = a
+            .begin_out_stage("shop", "orders", kimmy_core::MergePolicy::Document, deadline, true)
+            .unwrap();
+        a.insert(pending.stage_meta(), doc! { "_id": 2, "v": "new" }).unwrap();
+        a.bind_out_stage(pending).unwrap();
+
+        let fig = a.figure_vector().unwrap();
+        let ver = a.version_vector().unwrap();
+        assert!(
+            fig.get(a.origin()) < ver.get(a.origin()),
+            "premise: member-local CollectionReplaced stands above OPLOG_FIGURE"
+        );
+
+        let (above, version_above) = a.digest_marks(&fig).unwrap();
+        assert!(above.is_empty(), "no document stands above the figure: {above:?}");
+        assert!(
+            version_above.is_empty(),
+            "local observation above figure must not keep version_above non-empty: {version_above:?}"
+        );
     }
 }

@@ -3177,7 +3177,7 @@ async fn spawn_cluster(
     let lag_vectors = std::sync::Arc::new(kimmy_cluster::LagVectors::default());
     state.metrics.compute_replication_lag_with({
         let (lag, engine) = (std::sync::Arc::clone(&lag_vectors), std::sync::Arc::clone(&engine));
-        std::sync::Arc::new(move || match engine.witnessed_vector() {
+        std::sync::Arc::new(move || match engine.witnessed_figure() {
             Ok(witnessed) => lag.lag_ms(&witnessed, kimmy_storage::physical_now_ms()),
             // A scrape that cannot read the vector reads no lag rather than
             // failing; the storage failure has its own signals (ADR-188).

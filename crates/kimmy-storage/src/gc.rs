@@ -390,8 +390,12 @@ impl Engine {
             let mut highest_told: Option<u64> = None;
             // The same high-water mark per origin: the coarse horizon says a
             // peer below it may lack something collected, this says at which
-            // origins it actually does (ADR-097).
+            // origins it actually does (ADR-097). `per_origin_figure` tracks
+            // only non-observation (replicated) entries so collecting a local
+            // observation never causes a subsequent real write to trigger
+            // `BeyondHorizon` against a peer already at the figure.
             let mut per_origin = kimmy_core::VersionVector::new();
+            let mut per_origin_figure = kimmy_core::VersionVector::new();
             // This member's witnessed vector as this transaction found it, read at the first held entry removed and
             // not before: a pass that removes none reads nothing, and one that removes many reads it once.
             let mut witnessed: Option<kimmy_core::VersionVector> = None;
@@ -413,6 +417,10 @@ impl Engine {
                 // one and whose (ADR-200). The same header says whether it was a document change, and in which
                 // collection, for the mark below.
                 let header = codec::decode_oplog_kind_and_collection(old.value());
+                // Undecodable headers are treated conservatively as replicated so retention never
+                // masks a real gap.
+                let is_local_observation =
+                    matches!(header, Ok((kind, _)) if kind.is_local_observation());
                 let document_in = match header {
                     Ok((kind, collection)) if kind.is_document() => Some(collection),
                     _ => None,
@@ -446,6 +454,9 @@ impl Engine {
                 if let Ok(stamp) = codec::decode_oplog_key(key) {
                     highest = Some(highest.map_or(stamp.hlc, |h: Hlc| h.max(stamp.hlc)));
                     per_origin.observe(stamp);
+                    if !is_local_observation {
+                        per_origin_figure.observe(stamp);
+                    }
                 }
                 let seq = by_stamp.remove(key.as_slice())?.map(|seq| seq.value());
                 if let Some(seq) = seq {
@@ -503,6 +514,16 @@ impl Engine {
                         codec::oplog_key(&marker).as_slice(),
                     )?;
                 }
+
+                for (origin, hlc) in per_origin_figure.iter() {
+                    Engine::raise_collected_figure_in_meta(&mut meta, origin, hlc)?;
+                }
+                for (origin, _) in per_origin.iter() {
+                    if per_origin_figure.get(origin) == Hlc::ZERO {
+                        Engine::note_collected_observation_only_in_meta(&mut meta, origin)?;
+                    }
+                }
+                drop(meta);
 
                 for (origin, hlc) in per_origin.iter() {
                     crate::engine::raise_origin_version(

@@ -4816,7 +4816,7 @@ fn behind_beyond_horizon(
     mine: &kimmy_core::VersionVector,
 ) -> Result<u64, ProtocolError> {
     let collected =
-        engine.oplog_collected().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+        engine.oplog_collected_figure().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     Ok(kimmy_storage::lag_beyond_horizon_ms(theirs, mine, &collected))
 }
 
@@ -7628,7 +7628,7 @@ impl PeerStalls {
         else {
             return;
         };
-        let Ok(witnessed) = engine.witnessed_vector() else { return };
+        let Ok(witnessed) = engine.witnessed_figure() else { return };
         let now = self.hold_now();
         let listed = self.listed_live_members();
         match origin {
@@ -8994,7 +8994,7 @@ where
     let ask = match (&plan, &digest) {
         _ if failed => None,
         (Some(plan), _) => Some(plan.ask.clone()),
-        (None, Some(ctx)) => match degrade_digest("plan", engine.witnessed_vector())? {
+        (None, Some(ctx)) => match degrade_digest("plan", engine.witnessed_figure())? {
             Some(mine) => {
                 let cut = mine.meet(ctx.theirs_witnessed);
                 Some(kimmy_storage::DigestAsk {
@@ -9027,7 +9027,7 @@ where
         Some(ctx) => {
             let cut = match &ask {
                 Some(ask) => Some(ask.cut.clone()),
-                None => degrade_digest("plan", engine.witnessed_vector())?
+                None => degrade_digest("plan", engine.witnessed_figure())?
                     .map(|mine| mine.meet(ctx.theirs_witnessed)),
             };
             definitions_failed = cut.is_none();
@@ -18143,7 +18143,7 @@ mod partial_windows_never_skip {
         stalls: &PeerStalls,
         theirs: &VersionVector,
     ) -> Option<Hlc> {
-        let mine = requester.witnessed_vector().unwrap();
+        let mine = requester.witnessed_figure().unwrap();
         let named: Vec<kimmy_storage::MarkedRange> =
             requester
                 .held_marks_covered_by(&mine)
@@ -18166,7 +18166,7 @@ mod partial_windows_never_skip {
     /// Oracle (a): every insert the sender holds of an origin, at or below
     /// the requester's position on it, is a document the requester holds.
     fn nothing_skipped(requester: &Engine, sender: &Engine) -> Result<(), String> {
-        let mine = requester.witnessed_vector().unwrap();
+        let mine = requester.witnessed_figure().unwrap();
         let coll = requester.get_collection("db", "c").unwrap();
         for entry in oplog(sender).into_iter().filter(|e| e.kind == OpKind::Insert) {
             if entry.stamp.hlc <= mine.get(entry.stamp.origin()) {
@@ -18197,7 +18197,7 @@ mod partial_windows_never_skip {
         docs.sort();
         let me = requester.node_id();
         let position =
-            requester.witnessed_vector().unwrap().iter().filter(|(o, _)| o.node != me).collect();
+            requester.witnessed_figure().unwrap().iter().filter(|(o, _)| o.node != me).collect();
         let stamps =
             oplog(requester).into_iter().map(|e| e.stamp).filter(|s| s.node != me).collect();
         (docs, position, stamps)
@@ -18229,7 +18229,7 @@ mod partial_windows_never_skip {
         // with the sender, no span to name, asks nothing, and no walk runs.
         let mut asked_any = false;
         loop {
-            let theirs = sender.version_vector().unwrap();
+            let theirs = sender.figure_vector().unwrap();
             let rows = budget(case.budgets[pulls % case.budgets.len()]);
             let within: Vec<Write> =
                 case.within.iter().filter(|(n, _)| *n == pulls).map(|(_, w)| w.clone()).collect();
@@ -18292,7 +18292,7 @@ mod partial_windows_never_skip {
         // with the sender throughout, which it must still be.
         if !asked_any {
             let (mine, theirs) =
-                (requester.witnessed_vector().unwrap(), sender.version_vector().unwrap());
+                (requester.witnessed_figure().unwrap(), sender.figure_vector().unwrap());
             if let Some(behind) = mine.behind(&theirs) {
                 return Err(format!("no pull asked, yet the requester is behind at {behind:?}"));
             }
@@ -18320,7 +18320,7 @@ mod partial_windows_never_skip {
         // Every mark at or below where the requester now stands was served
         // in a span and released (ADR-169, ADR-172): a span the walk passed
         // over as held would leave its marks for ever.
-        let position = requester.witnessed_vector().unwrap();
+        let position = requester.witnessed_figure().unwrap();
         let unreleased = requester.held_marks_covered_by(&position).unwrap();
         if !unreleased.is_empty() {
             return Err(format!(
@@ -18434,8 +18434,8 @@ mod partial_windows_never_skip {
                 stamper.land(&sender, write);
             }
             let (requester, _rdir) = placed(&case, &sender);
-            let theirs = sender.version_vector().unwrap();
-            let mine = requester.witnessed_vector().unwrap();
+            let theirs = sender.figure_vector().unwrap();
+            let mine = requester.witnessed_figure().unwrap();
             assert!(!requester.held_marks_covered_by(&mine).unwrap().is_empty(), "premise: a span");
             // The sender collects origin 0's entries but its last, which its
             // vector still covers.

@@ -6394,7 +6394,7 @@ impl Engine {
         held: &VersionVector,
     ) -> Result<ServeVerdict> {
         let mine = Self::figure_vector_in(txn)?;
-        let collected = Self::read_versions_in(txn, crate::tables::OPLOG_COLLECTED)?;
+        let collected = Self::oplog_collected_figure_in(txn)?;
         if crate::sync::lacks_collected(held, &mine, &collected) {
             return Ok(ServeVerdict::Collected);
         }
@@ -11801,6 +11801,221 @@ mod tests {
             a.witnessed_figure().unwrap().get(a.origin()),
             above,
             "witnessed_figure must preserve witnessed positions strictly above OPLOG_VERSIONS"
+        );
+    }
+
+    #[test]
+    fn a_real_write_after_gc_of_a_local_observation_is_served_incrementally_without_beyond_horizon()
+    {
+        // After a replacing `$out` swap and oplog GC of the member-local `CollectionReplaced`
+        // observation (`OPLOG_COLLECTED[o] == t_obs > t_fig`), the next real write `t_new > t_obs`
+        // moves `figure_vector[o]` to `t_new`. A healthy peer at `t_fig` (or `Hlc::ZERO` on an
+        // observation-only replica) must still get `ServeVerdict::Serve`, not `Collected`, while
+        // a later GC of `t_new` must still return `Collected` and local change-stream resumes
+        // below `t_obs` must still see `t_obs` collected via `OPLOG_COLLECTED`.
+        let (a, _da) = engine();
+        let orders = a.create_collection("shop", "orders").unwrap();
+        a.insert(&orders, doc! { "_id": 1, "v": "old" }).unwrap();
+        let deadline = Hlc { wall_ms: crate::physical_now_ms() + 60_000, counter: 0 };
+        let pending = a
+            .begin_out_stage("shop", "orders", kimmy_core::MergePolicy::Document, deadline, true)
+            .unwrap();
+        a.insert(pending.stage_meta(), doc! { "_id": 2, "v": "new" }).unwrap();
+        a.bind_out_stage(pending).unwrap();
+
+        let fig_a = a.figure_vector().unwrap().get(a.origin());
+        let ver_a = a.version_vector().unwrap().get(a.origin());
+        assert!(
+            fig_a > Hlc::ZERO && fig_a < ver_a,
+            "premise: a has local observation above figure"
+        );
+
+        // Replica `r` applies `a`'s swap (writing nothing of its own, only minting its own
+        // member-local `CollectionReplaced` so `figure[r] == Hlc::ZERO < ver[r]`).
+        let (r, _dr) = engine();
+        let pull_from = |to: &Engine, from: &Engine| {
+            let mine = to.witnessed_figure().unwrap();
+            let theirs = from.figure_vector().unwrap();
+            let from_hlc = mine.behind(&theirs).unwrap_or(Hlc::ZERO);
+            let window = from
+                .entries_for_peer_holding(from_hlc, 1_000, Some(&mine), crate::WalkScope::Request)
+                .unwrap();
+            let mut out = crate::SyncOutcome::default();
+            to.apply_peer_window_into(
+                &theirs,
+                Some(&mine),
+                &window.entries,
+                crate::PeerWindow {
+                    scanned_to: window.scanned_to,
+                    exhausted: window.exhausted,
+                    passed_through: None,
+                    asked_partial: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+        pull_from(&r, &a);
+        assert_eq!(r.figure_vector().unwrap().get(r.origin()), Hlc::ZERO, "premise: r figure 0");
+        assert!(r.version_vector().unwrap().get(r.origin()) > Hlc::ZERO, "premise: r has obs");
+
+        // Save a local single-stamp resume token at `fig_a` on `a` before GC collects `ver_a`.
+        let token_before_obs = kimmy_core::ResumeToken::from_stamp(Stamp::new(
+            fig_a,
+            a.origin().node,
+            a.origin().epoch,
+        ));
+
+        // Peer `p` writes a tail entry replicated to both `a` and `r`, then GC collects both
+        // local observations (`ver_a` on `a` and `ver_r` on `r`).
+        let (p, _dp) = engine();
+        let p_other = p.create_collection("shop", "other").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p.insert(&p_other, doc! { "_id": 1 }).unwrap();
+        pull_from(&a, &p);
+        pull_from(&r, &p);
+
+        let future_ms = crate::physical_now_ms() + 1_000_000_000;
+        let policy = crate::RetentionPolicy::new(0, u64::MAX);
+        a.collect_garbage_at(future_ms, policy).unwrap();
+        r.collect_garbage_at(future_ms, policy).unwrap();
+        assert_eq!(a.oplog_collected().unwrap().get(a.origin()), ver_a);
+        assert_eq!(
+            r.oplog_collected().unwrap().get(r.origin()),
+            r.version_vector().unwrap().get(r.origin())
+        );
+
+        // (e) Local change stream resume at `fig_a` on `a` still sees `ver_a` collected via
+        // `OPLOG_COLLECTED` and refuses as expired.
+        let orders_id = kimmy_core::CollectionId::derive("shop", "orders");
+        assert!(
+            a.watch(
+                crate::WatchScope::Collection(orders_id),
+                crate::WatchOptions { resume_after: Some(token_before_obs), ..Default::default() },
+            )
+            .is_err(),
+            "local change stream resume before collected observation must still be refused"
+        );
+
+        // (a) `t_fig > 0`: `a` writes a new real document `t_new > ver_a`.
+        // Healthy caught-up peer `r` (at `fig_a`) must get `Serve` and pull 1 doc incrementally.
+        let orders_on_a = a.resolve("shop", "orders").unwrap();
+        a.insert(&orders_on_a.meta, doc! { "_id": 3, "v": "after-gc" }).unwrap();
+        let r_held = r.witnessed_figure().unwrap();
+        assert_eq!(r_held.get(a.origin()), fig_a, "premise: r holds a's figure");
+        assert_eq!(
+            a.serve_verdict(&r_held).unwrap(),
+            ServeVerdict::Serve,
+            "next real write on `a` after GC of observation must serve healthy peer at `t_fig`"
+        );
+        assert_eq!(
+            crate::sync::lag_beyond_horizon_ms(
+                &r_held,
+                &a.witnessed_figure().unwrap(),
+                &a.oplog_collected_figure().unwrap(),
+            ),
+            0,
+            "next real write on `a` after GC of observation must report zero beyond-horizon lag"
+        );
+        let pulled = pull_from(&r, &a);
+        assert_eq!(pulled.applied, 1, "r pulls the 1 new doc incrementally without snapshot");
+
+        // (b) `t_fig == 0`: observation-only replica `r` writes its FIRST real document.
+        // Healthy peer `a` (at `Hlc::ZERO` for `r.origin()`) must get `Serve`.
+        let other_on_r = r.get_collection("shop", "other").unwrap();
+        r.insert(&other_on_r, doc! { "_id": 2, "v": "r-first-real" }).unwrap();
+        let a_held_before_r_write = a.witnessed_figure().unwrap();
+        assert_eq!(a_held_before_r_write.get(r.origin()), Hlc::ZERO, "premise: a at ZERO for r");
+        assert_eq!(
+            r.serve_verdict(&a_held_before_r_write).unwrap(),
+            ServeVerdict::Serve,
+            "first real write on observation-only replica `r` must serve peer at ZERO"
+        );
+        assert_eq!(
+            crate::sync::lag_beyond_horizon_ms(
+                &a_held_before_r_write,
+                &r.witnessed_figure().unwrap(),
+                &r.oplog_collected_figure().unwrap(),
+            ),
+            0,
+            "first real write on observation-only replica must report zero beyond-horizon lag"
+        );
+
+        // (c) Control: if `r` later collects that real write, `a_held_before_r_write` MUST get
+        // `ServeVerdict::Collected` (never silently serve a gap).
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p.insert(&p_other, doc! { "_id": 99 }).unwrap();
+        pull_from(&r, &p);
+        r.collect_garbage_at(future_ms + 1_000_000, policy).unwrap();
+        assert_eq!(
+            r.serve_verdict(&a_held_before_r_write).unwrap(),
+            ServeVerdict::Collected,
+            "after GC collects the real write on `r`, peer lacking it must get Collected"
+        );
+
+        // (d) Upgrade seeding: a store upgraded from an earlier build (with `OPLOG_COLLECTED`
+        // standing on a collected local observation and no `oplog_collected_figure:` META rows)
+        // seeds `oplog_collected_figure:` from `min(OPLOG_COLLECTED, figure)` on open, so a
+        // subsequent real write still serves healthy peers at `t_fig` incrementally.
+        let upg_dir = tempfile::tempdir().unwrap();
+        let upg_path = upg_dir.path().join("kimmy.redb");
+        let (upg_origin, upg_fig, upg_held) = {
+            let u = Engine::open(&upg_path).unwrap();
+            let u_orders = u.create_collection("shop", "orders").unwrap();
+            u.insert(&u_orders, doc! { "_id": 1 }).unwrap();
+            let u_pending = u
+                .begin_out_stage(
+                    "shop",
+                    "orders",
+                    kimmy_core::MergePolicy::Document,
+                    deadline,
+                    true,
+                )
+                .unwrap();
+            u.insert(u_pending.stage_meta(), doc! { "_id": 2 }).unwrap();
+            u.bind_out_stage(u_pending).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            p.insert(&p_other, doc! { "_id": 100 }).unwrap();
+            pull_from(&u, &p);
+            let fig = u.figure_vector().unwrap().get(u.origin());
+            let held = u.figure_vector().unwrap();
+            u.collect_garbage_at(future_ms + 2_000_000, policy).unwrap();
+            assert!(
+                u.oplog_collected().unwrap().get(u.origin()) > fig,
+                "premise: collected observation above figure before upgrade"
+            );
+            // Strip `oplog_collected_figure:` rows to simulate a v0.65.1 store before upgrade.
+            let txn = u.db().begin_write().unwrap();
+            {
+                let mut meta = txn.open_table(crate::tables::META).unwrap();
+                let keys: Vec<String> = meta
+                    .range(
+                        crate::tables::META_OPLOG_COLLECTED_FIGURE_PREFIX
+                            ..crate::tables::META_OPLOG_COLLECTED_FIGURE_END,
+                    )
+                    .unwrap()
+                    .map(|row| row.unwrap().0.value().to_string())
+                    .collect();
+                for k in keys {
+                    meta.remove(k.as_str()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            (u.origin(), fig, held)
+        };
+        let reopened = Engine::open(&upg_path).unwrap();
+        assert_eq!(
+            reopened.oplog_collected_figure().unwrap().get(upg_origin),
+            upg_fig,
+            "open must seed oplog_collected_figure from min(OPLOG_COLLECTED, figure)"
+        );
+        let reopened_orders = reopened.resolve("shop", "orders").unwrap();
+        reopened.insert(&reopened_orders.meta, doc! { "_id": 3 }).unwrap();
+        assert_eq!(
+            reopened.serve_verdict(&upg_held).unwrap(),
+            ServeVerdict::Serve,
+            "upgraded store's next real write must still serve peer at `t_fig`"
         );
     }
 

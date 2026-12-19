@@ -5960,6 +5960,97 @@ impl Engine {
         Self::read_versions(&self.db, tables::OPLOG_COLLECTED)
     }
 
+    /// Raw rows of `META` under [`tables::META_OPLOG_COLLECTED_FIGURE_PREFIX`].
+    fn read_collected_figure_rows_in(
+        txn: &redb::ReadTransaction,
+    ) -> Result<std::collections::BTreeMap<Origin, Hlc>> {
+        let meta = txn.open_table(tables::META)?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in meta.range(
+            tables::META_OPLOG_COLLECTED_FIGURE_PREFIX..tables::META_OPLOG_COLLECTED_FIGURE_END,
+        )? {
+            let (key, value) = row?;
+            let origin = key
+                .value()
+                .strip_prefix(tables::META_OPLOG_COLLECTED_FIGURE_PREFIX)
+                .and_then(|origin| origin.parse::<Origin>().ok())
+                .ok_or_else(|| {
+                    StorageError::Corrupt("an oplog_collected_figure key is not an origin".into())
+                })?;
+            out.insert(origin, decode_hlc(value.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Per origin, the highest **non-observation (replicated)** `Hlc` retention has removed from
+    /// the oplog, read inside `txn`.
+    ///
+    /// Uses `META`'s `oplog_collected_figure:<origin>` rows (maintained by `gc::remove_oplog_entries`
+    /// and seeded at open by `seed_collected_if_untracked`). Any origin present in `OPLOG_COLLECTED`
+    /// without a recorded row falls back conservatively to `min(OPLOG_COLLECTED[origin], figure[origin])`.
+    pub(crate) fn oplog_collected_figure_in(
+        txn: &redb::ReadTransaction,
+    ) -> Result<kimmy_core::VersionVector> {
+        let recorded = Self::read_collected_figure_rows_in(txn)?;
+        let collected = Self::read_versions_in(txn, tables::OPLOG_COLLECTED)?;
+        let mut out = kimmy_core::VersionVector::new();
+        for (origin, hlc) in &recorded {
+            if *hlc > Hlc::ZERO {
+                out.insert(*origin, *hlc);
+            }
+        }
+        let mut figure: Option<kimmy_core::VersionVector> = None;
+        for (origin, coll_hlc) in collected.iter() {
+            if !recorded.contains_key(&origin) {
+                let fig = match &figure {
+                    Some(fig) => fig,
+                    None => figure.insert(Self::figure_vector_in(txn)?),
+                };
+                let at = coll_hlc.min(fig.get(origin));
+                if at > Hlc::ZERO {
+                    out.insert(origin, at);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::oplog_collected_figure_in`] in a read of its own.
+    pub fn oplog_collected_figure(&self) -> Result<kimmy_core::VersionVector> {
+        let txn = self.db.begin_read()?;
+        Self::oplog_collected_figure_in(&txn)
+    }
+
+    /// Raise `oplog_collected_figure:<origin>` in `meta` to `hlc` (never lowering it).
+    pub(crate) fn raise_collected_figure_in_meta(
+        meta: &mut redb::Table<&str, &[u8]>,
+        origin: Origin,
+        hlc: Hlc,
+    ) -> Result<()> {
+        let key = format!("{}{}", tables::META_OPLOG_COLLECTED_FIGURE_PREFIX, origin);
+        let higher = match meta.get(key.as_str())? {
+            Some(current) => hlc > decode_hlc(current.value())?,
+            None => true,
+        };
+        if higher {
+            meta.insert(key.as_str(), hlc.to_bytes().as_slice())?;
+        }
+        Ok(())
+    }
+
+    /// Record `oplog_collected_figure:<origin> = Hlc::ZERO` when absent, marking that retention
+    /// has collected only local observations (no replicated entries) for `origin`.
+    pub(crate) fn note_collected_observation_only_in_meta(
+        meta: &mut redb::Table<&str, &[u8]>,
+        origin: Origin,
+    ) -> Result<()> {
+        let key = format!("{}{}", tables::META_OPLOG_COLLECTED_FIGURE_PREFIX, origin);
+        if meta.get(key.as_str())?.is_none() {
+            meta.insert(key.as_str(), Hlc::ZERO.to_bytes().as_slice())?;
+        }
+        Ok(())
+    }
+
     /// Give every held origin the coarse horizon when the per-origin record
     /// cannot vouch for what was collected.
     ///
@@ -5981,23 +6072,60 @@ impl Engine {
     /// here to collect before they were known.
     pub(crate) fn seed_collected_if_untracked(db: &Database) -> Result<()> {
         let horizon = Self::read_collected_through(db)?;
-        if horizon == Hlc::ZERO {
-            return Ok(());
+        let mut collected = Self::read_versions(db, tables::OPLOG_COLLECTED)?;
+        let needs_collected_seed = horizon > Hlc::ZERO
+            && !collected.iter().map(|(_, hlc)| hlc).max().is_some_and(|max| max >= horizon);
+
+        let (recorded_figure, figure) = {
+            let rtxn = db.begin_read()?;
+            (Self::read_collected_figure_rows_in(&rtxn)?, Self::figure_vector_in(&rtxn)?)
+        };
+
+        let held = if needs_collected_seed {
+            Self::read_versions(db, tables::OPLOG_VERSIONS)?
+        } else {
+            kimmy_core::VersionVector::new()
+        };
+        if needs_collected_seed {
+            for (node, _) in held.iter() {
+                if collected.get(node) < horizon {
+                    collected.insert(node, horizon);
+                }
+            }
         }
-        let collected = Self::read_versions(db, tables::OPLOG_COLLECTED)?;
-        if collected.iter().map(|(_, hlc)| hlc).max().is_some_and(|max| max >= horizon) {
+        let missing_figure: Vec<(Origin, Hlc)> = collected
+            .iter()
+            .filter(|(origin, _)| !recorded_figure.contains_key(origin))
+            .map(|(origin, coll_hlc)| (origin, coll_hlc.min(figure.get(origin))))
+            .collect();
+
+        if !needs_collected_seed && missing_figure.is_empty() {
             return Ok(());
         }
 
-        let held = Self::read_versions(db, tables::OPLOG_VERSIONS)?;
         let txn = db.begin_write()?;
         let mut seeded = 0usize;
         {
-            let mut table = txn.open_table(tables::OPLOG_COLLECTED)?;
-            for (node, _) in held.iter() {
-                if collected.get(node) < horizon {
-                    table.insert(node.to_bytes().as_slice(), horizon.to_bytes().as_slice())?;
-                    seeded += 1;
+            if needs_collected_seed {
+                let mut table = txn.open_table(tables::OPLOG_COLLECTED)?;
+                for (node, _) in held.iter() {
+                    let current = match table.get(node.to_bytes().as_slice())? {
+                        Some(raw) => decode_hlc(raw.value())?,
+                        None => Hlc::ZERO,
+                    };
+                    if current < horizon {
+                        table.insert(node.to_bytes().as_slice(), horizon.to_bytes().as_slice())?;
+                        seeded += 1;
+                    }
+                }
+            }
+            if !missing_figure.is_empty() {
+                let mut meta = txn.open_table(tables::META)?;
+                for (origin, hlc) in &missing_figure {
+                    let key = format!("{}{}", tables::META_OPLOG_COLLECTED_FIGURE_PREFIX, origin);
+                    if meta.get(key.as_str())?.is_none() {
+                        meta.insert(key.as_str(), hlc.to_bytes().as_slice())?;
+                    }
                 }
             }
         }
