@@ -66,8 +66,8 @@ fn apply_window(member: &Engine, entries: &[OplogEntry]) {
 
 fn sync_pair(a: &Engine, b: &Engine) {
     for (to, from) in [(a, b), (b, a)] {
-        let mine = to.witnessed_vector().unwrap();
-        let theirs = from.version_vector().unwrap();
+        let mine = to.witnessed_figure().unwrap();
+        let theirs = from.figure_vector().unwrap();
         let window = from
             .entries_for_peer_holding(Hlc::ZERO, 100_000, Some(&mine), WalkScope::Background)
             .unwrap();
@@ -194,7 +194,7 @@ fn exchange_detector(
     responder: &Engine,
     known_peer_horizon: Option<Hlc>,
 ) -> (RegisterDetectorAsk, RegisterDetectorReply, RegisterDetectorFinding) {
-    let peer_vv = responder.witnessed_vector().unwrap();
+    let peer_vv = responder.witnessed_figure().unwrap();
     let ask =
         asker.register_detector_ask(&peer_vv, known_peer_horizon, &PassedMarks::default()).unwrap();
     let reply =
@@ -210,7 +210,7 @@ fn exchange_detector_with_state(
     responder: &Engine,
     known_peer_horizon: Option<Hlc>,
 ) -> (RegisterDetectorAsk, RegisterDetectorReplyWithState) {
-    let peer_vv = responder.witnessed_vector().unwrap();
+    let peer_vv = responder.witnessed_figure().unwrap();
     let ask =
         asker.register_detector_ask(&peer_vv, known_peer_horizon, &PassedMarks::default()).unwrap();
     let reply = responder
@@ -902,7 +902,7 @@ fn register_detector_compacted_vs_uncompacted_and_lagging_peer_zero_false_diffs(
         make_stage_and_bind(&compacted, COLL, &s1, MergePolicy::Document, t1, t1 + 1_000, "v1");
     // Lagging peer only replicates through b1.
     let entries_b1 = all_entries(&compacted);
-    let vv_b1 = compacted.version_vector().unwrap();
+    let vv_b1 = compacted.figure_vector().unwrap();
     apply_window_with_vv(&lagging, &entries_b1, &vv_b1);
 
     let _b2 =
@@ -912,7 +912,7 @@ fn register_detector_compacted_vs_uncompacted_and_lagging_peer_zero_false_diffs(
     drain_purges(&compacted);
 
     let all = all_entries(&compacted);
-    let full_vv = compacted.version_vector().unwrap();
+    let full_vv = compacted.figure_vector().unwrap();
     apply_window_with_vv(&uncompacted, &all, &full_vv);
     sync_pair(&compacted, &uncompacted);
     drain_purges(&uncompacted);
@@ -976,16 +976,16 @@ fn register_detector_compacted_vs_uncompacted_and_lagging_peer_zero_false_diffs(
         make_stage_and_bind(&author2, COLL, &s2, MergePolicy::Document, t2, t2 + 1_000, "v2");
     drain_purges(&author2);
     let a2_entries = all_entries(&author2);
-    let a2_vv = author2.witnessed_vector().unwrap();
+    let a2_vv = author2.figure_vector().unwrap();
     let (poisoned2, _dp2) = new_engine();
     let a2_without_b2: Vec<OplogEntry> =
         a2_entries.iter().filter(|e| e.stamp != a_b2).cloned().collect();
     apply_window_with_vv(&poisoned2, &a2_without_b2, &a2_vv);
-    // Pull poisoned2's own local observations (e.g. CollectionReplaced minted on a_b1) one-way
-    // into author2 so both share the exact same witnessed vector while poisoned2 still lacks a_b2.
+    // Sync poisoned2's servable figure back into author2 so both share the exact same
+    // witnessed_figure while poisoned2 still lacks a_b2.
     {
         let p_entries = all_entries(&poisoned2);
-        let p_vv = poisoned2.witnessed_vector().unwrap();
+        let p_vv = poisoned2.figure_vector().unwrap();
         apply_window_with_vv(&author2, &p_entries, &p_vv);
     }
     author2.collect_garbage_at(far_ms + ret.tombstone_secs * 1000, ret).unwrap();

@@ -982,7 +982,7 @@ mod tests {
             author.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
         let bind_stamp = bind_stage(&author, DB, ORDERS, STAGE);
         let entries = all_entries(&author);
-        let author_vv = author.version_vector().unwrap();
+        let author_vv = author.figure_vector().unwrap();
 
         apply_in_window(&holder, &entries, &author_vv);
         let without_bind: Vec<OplogEntry> =
@@ -1095,7 +1095,7 @@ mod tests {
             author.create_stage(DB, STAGE, MergePolicy::Document, future_deadline()).unwrap();
         let bind_stamp = bind_stage(&author, DB, ORDERS, STAGE);
         let entries = all_entries(&author);
-        let author_vv = author.version_vector().unwrap();
+        let author_vv = author.figure_vector().unwrap();
 
         apply_in_window(&holder, &entries, &author_vv);
         let without_bind: Vec<OplogEntry> =
