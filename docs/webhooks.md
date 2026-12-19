@@ -20,6 +20,32 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
 operations that are never implied: name one to be told of [lost writes](#lost-writes-conflictresolved) or of [writes a replacing `$out`
 made late](#lost-writes-outreplaced).
 
+`filter` is optional: an ordinary KimmyDB filter object evaluated server-side
+before delivery, using the exact same predicate rules and `$expr` depth and
+complexity bounds as WebSocket [change streams](change-streams.md#server-side-filtering-filter-and-operations).
+On `insert`, `update`, and `replace`, the filter is evaluated against the
+event's document (member-held state under `field` merge; post-image under
+`document` merge). On `delete` and other events without a document, there is no
+pre-image: a filter reading `_id` only is evaluated against `documentKey`; any
+other filter passes the event through whenever its operation is included in
+`operations` (omit `delete` from `operations` if you do not want deletes).
+Filtered-out events are not delivered, while delivery progress still advances
+past them without sending empty batches. A filtered webhook is a notification
+feed, not a materialized view: an update that causes a document to stop matching
+is simply skipped.
+
+An existing subscription's `url`, `operations`, or `filter` can be updated in
+place without rotating its signing secret or resetting delivery progress:
+
+```bash
+curl -X PATCH https://node:7878/v1/db/shop/coll/orders/webhooks/$ID \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"filter":{"status":"paid"}}'
+```
+
+Pass `"filter": null` on `PATCH` to clear an existing filter. Invalid filters
+are refused `400 bad_request`.
+
 `receiverToken` is optional. `true` registers a receiver that keeps a token: every
 delivery names where the receiver stands ([Keeping a token](#keeping-a-token)), and it
 is sent documents and the values of a lost write ([What an event

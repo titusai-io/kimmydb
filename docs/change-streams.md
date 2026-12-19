@@ -113,10 +113,55 @@ Each event is one JSON text frame:
 | `resume_after=<token>` | Resume immediately **after** that event |
 | `from_start=true` | Replay the whole retained oplog |
 | `full_document=true` | Include the post-image on every event |
+| `filter=<json>` | Optional URL-encoded JSON filter evaluated server-side |
+| `operations=<csv>` | Optional comma-separated list of operation names to deliver |
 
 `operationType` is `insert`, `update`, `replace`, `delete`, `uniqueViolation`,
-`unkeyedDocument`, `conflictResolved`, `outReplaced`, `collectionReplaced`, or `invalidate`. Requires the `watch` action on the collection — which is
-**not** implied by `read`. See [Security](security.md).
+`unkeyedDocument`, `conflictResolved`, `outReplaced`, `collectionReplaced`,
+`checkpoint`, or `invalidate`. Requires the `watch` action on the collection —
+which is **not** implied by `read`. See [Security](security.md).
+
+### Server-side filtering (`filter` and `operations`)
+
+Collection, database, and cluster `watch` streams accept optional `filter` and
+`operations` query parameters, validated upfront at handshake (`400 bad_request`
+on malformed JSON, unsupported operators, `$expr` depth/complexity violations,
+or unknown operation names).
+
+- **`operations`** is a comma-separated list of operation names: `insert`,
+  `update`, `replace`, `delete`, `conflictResolved`, `outReplaced`,
+  `uniqueViolation`, `unkeyedDocument`, or `collectionReplaced`. `invalidate` is
+  always delivered regardless of `operations` and cannot be listed (`400`).
+- **`filter`** is an ordinary KimmyDB filter (JSON-encoded and URL-escaped),
+  subject to depth and node-count bounds (including `$expr`).
+  - On `insert`, `update`, and `replace`, the filter is evaluated against the
+    event's document (what the member holds under `field` merge; the write's
+    post-image under `document` merge), even when `full_document=false`.
+  - On `delete` and other events without a document (such as ended-life bare
+    events or `outReplaced`), KimmyDB never fabricates a pre-image (pre-images
+    are member-local and disagree under concurrent replication orders). If the
+    filter reads `_id` only, it is evaluated against `documentKey`; otherwise
+    the event passes through whenever its operation is included in `operations`.
+    Subscribers that do not want deletes omit `delete` from `operations`.
+  - **Notification feed, not a materialized view:** a filtered stream announces
+    matching events as they arrive. Updating a document so that it stops
+    matching the filter does not emit a synthetic leave/delete event.
+- **Resume tokens and `checkpoint` frames:** skipping non-matching events still
+  advances the stream's resume token. Across long stretches of skipped events
+  (every 100 skipped events, or after 60 seconds without sending a frame when
+  another skipped event arrives), a filtered stream emits a lightweight
+  `checkpoint` frame carrying the latest `resumeToken` and `clusterTime` so a
+  quiet filtered consumer does not fall behind oplog retention:
+
+```json
+{
+  "operationType": "checkpoint",
+  "resumeToken": "…",
+  "clusterTime": "1762300000000.0"
+}
+```
+
+Unfiltered streams never emit `checkpoint` frames.
 
 **On a `field` collection an event is what the member holds, not the write**
 ([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare)). The

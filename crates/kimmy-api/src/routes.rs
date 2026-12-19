@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use opentelemetry_semantic_conventions::attribute as semconv;
 use serde::Deserialize;
@@ -268,7 +268,10 @@ fn timed_routes() -> Router<SharedState> {
         .route("/v1/db/{db}/coll/{coll}/count", post(count_docs))
         .route("/v1/db/{db}/coll/{coll}/aggregate", post(aggregate_docs))
         .route("/v1/db/{db}/coll/{coll}/webhooks", get(list_webhooks).post(register_webhook))
-        .route("/v1/db/{db}/coll/{coll}/webhooks/{id}", delete(remove_webhook))
+        .route(
+            "/v1/db/{db}/coll/{coll}/webhooks/{id}",
+            patch(update_webhook).delete(remove_webhook),
+        )
         .route("/v1/db/{db}/coll/{coll}/update", post(update_docs))
         .route("/v1/db/{db}/coll/{coll}/find_and_modify", post(find_and_modify))
         .route("/v1/db/{db}/coll/{coll}/delete", post(delete_docs))
@@ -1357,6 +1360,15 @@ async fn list_webhooks(
     Path((db, coll)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(crate::webhooks::list(&state, &auth, &db, &coll)?))
+}
+
+async fn update_webhook(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll, id)): Path<(String, String, String)>,
+    JsonBody(body): JsonBody<crate::webhooks::UpdateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::webhooks::update(&state, &auth, &db, &coll, &id, &body, &state.egress).await?))
 }
 
 async fn remove_webhook(

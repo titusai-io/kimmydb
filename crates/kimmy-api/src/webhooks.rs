@@ -93,6 +93,8 @@ pub struct Subscription {
     pub url: String,
     /// Empty means every operation.
     pub operations: Vec<WebhookOperation>,
+    /// Optional server-side filter predicate evaluated before delivery.
+    pub filter: Option<Document>,
     /// HMAC key for signing deliveries. Never returned after registration.
     pub secret: String,
     /// The receiver keeps a token (`receiverToken: true`): every delivery names where it stands, and it is sent the
@@ -106,7 +108,7 @@ pub struct Subscription {
 
 impl Subscription {
     fn to_document(&self) -> Document {
-        doc! {
+        let mut doc = doc! {
             "_id": self.id.clone(),
             "database": self.database.clone(),
             "collection": self.collection.clone(),
@@ -116,12 +118,16 @@ impl Subscription {
             "receiverToken": self.receiver_token,
             "createdBy": self.created_by.clone(),
             "createdMs": self.created_ms as i64,
+        };
+        if let Some(filter) = &self.filter {
+            doc.insert("filter", filter.clone());
         }
+        doc
     }
 
     /// The public view: everything except the secret.
     fn to_json(doc: &Document) -> Value {
-        json!({
+        let mut out = json!({
             "id": doc.get_str("_id").unwrap_or_default(),
             "database": doc.get_str("database").unwrap_or_default(),
             "collection": doc.get_str("collection").unwrap_or_default(),
@@ -134,7 +140,11 @@ impl Subscription {
             "receiverToken": doc.get_bool("receiverToken").unwrap_or(false),
             "createdBy": doc.get_str("createdBy").unwrap_or_default(),
             "createdMs": doc.get_i64("createdMs").unwrap_or_default(),
-        })
+        });
+        if let Ok(filter) = doc.get_document("filter") {
+            out["filter"] = crate::json::document_to_json(filter);
+        }
+        out
     }
 }
 
@@ -149,6 +159,43 @@ pub struct RegisterRequest {
     /// write; without it (or `false`) a receiver is sent neither. `null` is refused, as a missing value is not.
     #[serde(default, rename = "receiverToken")]
     pub receiver_token: bool,
+    /// Optional KimmyDB filter predicate evaluated server-side before delivery.
+    #[serde(default, deserialize_with = "crate::json::non_null_field")]
+    pub filter: Option<Value>,
+}
+
+/// A nullable patch field distinguishing absent (keep existing), explicit `null`
+/// (clear existing), and a present value (replace existing).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PatchField<T> {
+    #[default]
+    Absent,
+    Clear,
+    Set(T),
+}
+
+fn deserialize_patch_field<'de, D, T>(deserializer: D) -> Result<PatchField<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(v) => Ok(PatchField::Set(v)),
+        None => Ok(PatchField::Clear),
+    }
+}
+
+/// What a caller sends to update an existing subscription (`PATCH`).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRequest {
+    #[serde(default, deserialize_with = "crate::json::non_null_field")]
+    pub url: Option<String>,
+    #[serde(default, deserialize_with = "crate::json::non_null_field")]
+    pub operations: Option<Vec<String>>,
+    /// Set or replace the server-side filter, or pass `null` to clear it.
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub filter: PatchField<Value>,
 }
 
 /// Ensure the registry collection exists, and hand back its metadata.
@@ -220,12 +267,18 @@ pub async fn register(
         )));
     }
 
+    let filter = match &request.filter {
+        Some(value) => Some(crate::event_filter::EventFilter::from_json(value)?.0),
+        None => None,
+    };
+
     let subscription = Subscription {
         id: new_id(),
         database: db.to_string(),
         collection: coll.to_string(),
         url: request.url.clone(),
         operations,
+        filter,
         secret: new_secret(),
         receiver_token: request.receiver_token,
         created_by: auth.principal().user.clone(),
@@ -295,6 +348,25 @@ pub async fn register(
     }))
 }
 
+/// Build the public view of a stored subscription document with live delivery status.
+fn listed_json(state: &SharedState, document: &Document) -> Value {
+    let mut listed = Subscription::to_json(document);
+    // N1's wait: the nodes this member waits for, since when, and whether the member list holds
+    // them. Empty where it waits for nothing.
+    listed["waitingOn"] = crate::dispatch::waiting_on(state, &listed["id"]);
+    // Why a subscription whose receiver this member cannot reach now is waiting, present only while it is:
+    // since when, the last answer, and what it owes.
+    if let Some(unreachable) = crate::dispatch::unreachable_of(state, &listed["id"]) {
+        listed["unreachable"] = unreachable;
+    }
+    // Hold (a): why a drop's `invalidate` waits, present only while it does: the change held above this
+    // member's cap that it waits for, and since when.
+    if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
+        listed["dropNoticeHeld"] = held;
+    }
+    listed
+}
+
 /// List the subscriptions on a collection. Secrets are never included.
 pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Value, ApiError> {
     auth.require(Action::Webhook, db, Some(coll))?;
@@ -308,27 +380,95 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
             let matches = document.get_str("database").is_ok_and(|d| d == db)
                 && document.get_str("collection").is_ok_and(|c| c == coll);
             if matches {
-                let mut listed = Subscription::to_json(&document);
-                // N1's wait: the nodes this member waits for, since when, and whether the member list holds
-                // them. Empty where it waits for nothing.
-                listed["waitingOn"] = crate::dispatch::waiting_on(state, &listed["id"]);
-                // Why a subscription whose receiver this member cannot reach now is waiting, present only while it is:
-                // since when, the last answer, and what it owes.
-                if let Some(unreachable) = crate::dispatch::unreachable_of(state, &listed["id"]) {
-                    listed["unreachable"] = unreachable;
-                }
-                // Hold (a): why a drop's `invalidate` waits, present only while it does: the change held above this
-                // member's cap that it waits for, and since when.
-                if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
-                    listed["dropNoticeHeld"] = held;
-                }
-                out.push(listed);
+                out.push(listed_json(state, &document));
             }
             Ok(true)
         })
     })?;
 
     Ok(json!({ "webhooks": out, "count": out.len() }))
+}
+
+/// Update an existing subscription's URL, operations, or filter.
+///
+/// Preserves the subscription id, signing secret, `receiverToken`, audit fields, and
+/// delivery progress. Secrets are never included in the response.
+pub async fn update(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    id: &str,
+    request: &UpdateRequest,
+    policy: &EgressPolicy,
+) -> Result<Value, ApiError> {
+    auth.require(Action::Webhook, db, Some(coll))?;
+
+    if request.url.is_none()
+        && request.operations.is_none()
+        && matches!(request.filter, PatchField::Absent)
+    {
+        return Err(ApiError::bad_request(
+            "at least one of url, operations, or filter must be provided",
+        ));
+    }
+
+    let meta = registry(state)?;
+    let key = kimmy_core::DocId::String(id.to_string());
+    let existing = state.engine.get(&meta, &key)?;
+    let Some(mut updated) = existing.filter(|d| {
+        d.get_str("database").is_ok_and(|x| x == db)
+            && d.get_str("collection").is_ok_and(|x| x == coll)
+    }) else {
+        return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+    };
+
+    if let Some(url) = &request.url {
+        policy.check_for_request(url).await.map_err(ApiError::egress)?;
+        updated.insert("url", url.clone());
+    }
+
+    if let Some(names) = &request.operations {
+        let operations =
+            names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?;
+        if operations.contains(&WebhookOperation::ConflictResolved) {
+            let collection = crate::exec::collection(state, db, coll)?;
+            if collection.merge_policy != kimmy_core::MergePolicy::Field {
+                return Err(ApiError::bad_request(format!(
+                    "conflictResolved needs a collection whose mergePolicy is \"field\"; \
+                     \"{db}\".\"{coll}\" is \"document\", so it never loses a write to a merge \
+                     and the subscription could not deliver"
+                )));
+            }
+        }
+        updated.insert("operations", operations.iter().map(|o| o.name()).collect::<Vec<_>>());
+    }
+
+    match &request.filter {
+        PatchField::Absent => {}
+        PatchField::Clear => {
+            updated.remove("filter");
+        }
+        PatchField::Set(value) => {
+            let (filter_doc, _) = crate::event_filter::EventFilter::from_json(value)?;
+            updated.insert("filter", filter_doc);
+        }
+    }
+
+    state.engine.replace(&meta, &key, updated.clone(), false)?;
+
+    tracing::warn!(
+        target: "kimmy::audit",
+        user = %auth.principal().user,
+        action = "UpdateWebhook",
+        db = %db,
+        collection = %coll,
+        subscription = %id,
+        decision = "allow",
+        "webhook updated"
+    );
+
+    Ok(listed_json(state, &updated))
 }
 
 /// Remove a subscription.
@@ -398,6 +538,7 @@ mod tests {
             url: "http://hangs.example/hook".into(),
             operations: None,
             receiver_token: false,
+            filter: None,
         };
 
         let turns_while_held = std::sync::Arc::new(AtomicUsize::new(0));
@@ -456,6 +597,7 @@ mod tests {
             url: "http://new.example/hook".into(),
             operations: None,
             receiver_token: false,
+            filter: None,
         };
         let err = register(&state, &auth, "shop", "orders", &request, &policy).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
@@ -480,6 +622,7 @@ mod tests {
             collection: "orders".into(),
             url: "https://example.com/hook".into(),
             operations: vec![WebhookOperation::Insert],
+            filter: Some(doc! { "status": "paid" }),
             secret: "SUPERSECRETVALUE".into(),
             receiver_token: true,
             created_by: "root".into(),
@@ -490,6 +633,7 @@ mod tests {
         assert!(!rendered.contains("SUPERSECRETVALUE"), "the secret leaked: {rendered}");
         assert!(!rendered.contains("secret"), "not even the field name: {rendered}");
         assert!(rendered.contains("wh_1") && rendered.contains("example.com"));
+        assert!(rendered.contains("\"filter\""), "filter should be included: {rendered}");
     }
 
     #[test]

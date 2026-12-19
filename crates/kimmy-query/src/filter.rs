@@ -73,6 +73,153 @@ impl Filter {
             Filter::Expr(e) => e.draws_random(),
         }
     }
+
+    /// Whether every document reference in this filter reads only `_id` (or
+    /// constants). Used by change-stream and webhook filtering so delete events
+    /// (which carry only `documentKey` and no pre-image) are filtered when the
+    /// predicate depends only on `_id`, and passed through otherwise.
+    pub fn reads_only_id(&self) -> bool {
+        match self {
+            Filter::AlwaysTrue => true,
+            Filter::And(branches) | Filter::Or(branches) => {
+                branches.iter().all(Filter::reads_only_id)
+            }
+            Filter::Nor(branches) => branches.iter().all(Filter::reads_only_id),
+            Filter::Field { path, conditions } => {
+                (path == "_id" || path.starts_with("_id."))
+                    && conditions.iter().all(condition_reads_only_id)
+            }
+            Filter::Expr(e) => e.reads_only_id(),
+            Filter::JsonSchema(_) | Filter::SampleRate(_) => false,
+        }
+    }
+
+    /// Verify that this filter AST (including any embedded `$expr` trees) stays
+    /// within `max_depth` nesting levels and `max_nodes` total AST nodes.
+    pub fn check_complexity(&self, max_depth: usize, max_nodes: usize) -> Result<()> {
+        let mut nodes = 0usize;
+        self.check_complexity_in(max_depth, max_nodes, 1, &mut nodes)
+    }
+
+    fn check_complexity_in(
+        &self,
+        max_depth: usize,
+        max_nodes: usize,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Result<()> {
+        if depth > max_depth {
+            return Err(Error::InvalidQuery(format!(
+                "filter exceeds maximum nesting depth of {max_depth}"
+            )));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > max_nodes {
+            return Err(Error::InvalidQuery(format!(
+                "filter exceeds maximum complexity of {max_nodes} nodes"
+            )));
+        }
+        let next = depth + 1;
+        match self {
+            Filter::AlwaysTrue | Filter::JsonSchema(_) | Filter::SampleRate(_) => Ok(()),
+            Filter::And(branches) | Filter::Or(branches) => {
+                for branch in branches {
+                    branch.check_complexity_in(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Filter::Nor(branches) => {
+                for branch in branches {
+                    branch.check_complexity_in(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Filter::Field { conditions, .. } => {
+                for cond in conditions {
+                    check_condition_complexity(cond, max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Filter::Expr(e) => e.check_complexity(max_depth, max_nodes, next, nodes),
+        }
+    }
+}
+
+fn condition_reads_only_id(condition: &Condition) -> bool {
+    match condition {
+        // `$elemMatch` may contain an `$expr` referencing fields other than `_id`.
+        Condition::ElemMatch(inner) => !filter_has_expr(inner),
+        Condition::Not(inner) => condition_reads_only_id(inner),
+        Condition::Both(a, b) => condition_reads_only_id(a) && condition_reads_only_id(b),
+        Condition::AlwaysTrue
+        | Condition::Eq(_)
+        | Condition::Ne(_)
+        | Condition::Gt(_)
+        | Condition::Gte(_)
+        | Condition::Lt(_)
+        | Condition::Lte(_)
+        | Condition::In(_)
+        | Condition::Nin(_)
+        | Condition::InPatterns(_)
+        | Condition::Exists(_)
+        | Condition::Type(_)
+        | Condition::Regex(_)
+        | Condition::All(_)
+        | Condition::AllPatterns(_)
+        | Condition::Size(_)
+        | Condition::Mod { .. }
+        | Condition::Bits { .. } => true,
+    }
+}
+
+fn check_condition_complexity(
+    condition: &Condition,
+    max_depth: usize,
+    max_nodes: usize,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<()> {
+    if depth > max_depth {
+        return Err(Error::InvalidQuery(format!(
+            "filter exceeds maximum nesting depth of {max_depth}"
+        )));
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > max_nodes {
+        return Err(Error::InvalidQuery(format!(
+            "filter exceeds maximum complexity of {max_nodes} nodes"
+        )));
+    }
+    match condition {
+        Condition::ElemMatch(inner) => {
+            inner.check_complexity_in(max_depth, max_nodes, depth + 1, nodes)
+        }
+        Condition::Not(inner) => {
+            check_condition_complexity(inner, max_depth, max_nodes, depth + 1, nodes)
+        }
+        Condition::Both(a, b) => {
+            check_condition_complexity(a, max_depth, max_nodes, depth + 1, nodes)?;
+            check_condition_complexity(b, max_depth, max_nodes, depth + 1, nodes)
+        }
+        Condition::AlwaysTrue
+        | Condition::Eq(_)
+        | Condition::Ne(_)
+        | Condition::Gt(_)
+        | Condition::Gte(_)
+        | Condition::Lt(_)
+        | Condition::Lte(_)
+        | Condition::In(_)
+        | Condition::Nin(_)
+        | Condition::InPatterns(_)
+        | Condition::Exists(_)
+        | Condition::Type(_)
+        | Condition::Regex(_)
+        | Condition::All(_)
+        | Condition::AllPatterns(_)
+        | Condition::Size(_)
+        | Condition::Mod { .. }
+        | Condition::Bits { .. } => Ok(()),
+    }
 }
 
 fn condition_draws_random(condition: &Condition) -> bool {
@@ -260,6 +407,93 @@ impl BitTest {
 // ---------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------
+
+/// Maximum raw BSON nesting depth for a subscription filter (change stream or webhook).
+pub const MAX_SUBSCRIPTION_FILTER_BSON_DEPTH: usize = 32;
+
+/// Maximum AST nesting depth for a subscription filter (including embedded `$expr` trees).
+pub const MAX_SUBSCRIPTION_FILTER_DEPTH: usize = 16;
+
+/// Maximum raw BSON nesting depth inside a `$expr` clause of a subscription filter.
+/// Checked before parsing so constant folding cannot hide deep nesting.
+pub const MAX_SUBSCRIPTION_EXPR_DEPTH: usize = 16;
+
+/// Maximum total AST nodes in a subscription filter (and raw BSON nodes in any `$expr`).
+pub const MAX_SUBSCRIPTION_FILTER_NODES: usize = 256;
+
+/// Parse and validate a subscription filter for change streams and webhooks,
+/// enforcing depth and complexity bounds upfront on both the filter structure
+/// and any embedded `$expr` expressions.
+pub fn parse_subscription_filter(doc: &Document) -> Result<Filter> {
+    check_raw_filter_bounds(doc, 1)?;
+    let parsed = parse(doc)?;
+    parsed.check_complexity(MAX_SUBSCRIPTION_FILTER_DEPTH, MAX_SUBSCRIPTION_FILTER_NODES)?;
+    Ok(parsed)
+}
+
+fn check_raw_filter_bounds(doc: &Document, depth: usize) -> Result<()> {
+    if depth > MAX_SUBSCRIPTION_FILTER_BSON_DEPTH {
+        return Err(Error::InvalidQuery(format!(
+            "filter exceeds maximum nesting depth of {MAX_SUBSCRIPTION_FILTER_BSON_DEPTH}"
+        )));
+    }
+    for (key, value) in doc {
+        if key == "$expr" {
+            let mut nodes = 0usize;
+            check_raw_expr_bounds(value, 1, &mut nodes)?;
+        } else {
+            check_raw_bson_value_depth(value, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_raw_bson_value_depth(value: &Bson, depth: usize) -> Result<()> {
+    if depth > MAX_SUBSCRIPTION_FILTER_BSON_DEPTH {
+        return Err(Error::InvalidQuery(format!(
+            "filter exceeds maximum nesting depth of {MAX_SUBSCRIPTION_FILTER_BSON_DEPTH}"
+        )));
+    }
+    match value {
+        Bson::Document(d) => check_raw_filter_bounds(d, depth),
+        Bson::Array(items) => {
+            for item in items {
+                check_raw_bson_value_depth(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_raw_expr_bounds(value: &Bson, depth: usize, nodes: &mut usize) -> Result<()> {
+    if depth > MAX_SUBSCRIPTION_EXPR_DEPTH {
+        return Err(Error::InvalidQuery(format!(
+            "$expr exceeds maximum nesting depth of {MAX_SUBSCRIPTION_EXPR_DEPTH}"
+        )));
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_SUBSCRIPTION_FILTER_NODES {
+        return Err(Error::InvalidQuery(format!(
+            "$expr exceeds maximum complexity of {MAX_SUBSCRIPTION_FILTER_NODES} nodes"
+        )));
+    }
+    match value {
+        Bson::Document(d) => {
+            for v in d.values() {
+                check_raw_expr_bounds(v, depth + 1, nodes)?;
+            }
+            Ok(())
+        }
+        Bson::Array(items) => {
+            for item in items {
+                check_raw_expr_bounds(item, depth + 1, nodes)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Parse a filter document into a [`Filter`].
 ///
@@ -4199,5 +4433,81 @@ mod draws_random_and_branch_equality_tests {
         assert!(one != different);
         assert!(one != shorter);
         assert!(shorter != one);
+    }
+
+    #[test]
+    fn reads_only_id_distinguishes_id_predicates_from_document_predicates() {
+        assert!(parse(&doc! {}).unwrap().reads_only_id());
+        assert!(parse(&doc! { "_id": 42 }).unwrap().reads_only_id());
+        assert!(parse(&doc! { "_id": { "$in": [1, 2, 3] } }).unwrap().reads_only_id());
+        assert!(parse(&doc! { "$or": [{ "_id": 1 }, { "_id": 2 }] }).unwrap().reads_only_id());
+        assert!(parse(&doc! { "$nor": [{ "_id": 1 }, { "_id": 2 }] }).unwrap().reads_only_id());
+        assert!(parse(&doc! { "$expr": { "$eq": ["$_id", 42] } }).unwrap().reads_only_id());
+        assert!(parse(&doc! { "$expr": { "$eq": ["$$ROOT._id", 42] } }).unwrap().reads_only_id());
+
+        assert!(!parse(&doc! { "status": "paid" }).unwrap().reads_only_id());
+        assert!(!parse(&doc! { "status": { "$exists": false } }).unwrap().reads_only_id());
+        assert!(
+            !parse(&doc! { "$and": [{ "_id": 1 }, { "status": "paid" }] }).unwrap().reads_only_id()
+        );
+        assert!(
+            !parse(&doc! { "$or": [{ "_id": 1 }, { "status": "paid" }] }).unwrap().reads_only_id()
+        );
+        assert!(!parse(&doc! { "$expr": { "$eq": ["$status", "paid"] } }).unwrap().reads_only_id());
+        assert!(
+            !parse(&doc! { "$expr": { "$eq": ["$$ROOT.status", "paid"] } })
+                .unwrap()
+                .reads_only_id()
+        );
+        assert!(
+            !parse(&doc! { "$expr": { "$eq": ["$$CURRENT", { "_id": 1 }] } })
+                .unwrap()
+                .reads_only_id()
+        );
+        assert!(!parse(&doc! { "$jsonSchema": { "required": ["_id"] } }).unwrap().reads_only_id());
+        assert!(!parse(&doc! { "$sampleRate": 0.5 }).unwrap().reads_only_id());
+    }
+
+    #[test]
+    fn subscription_filter_rejects_excessive_nesting_and_complexity() {
+        // Simple valid filter + $expr passes.
+        assert!(
+            parse_subscription_filter(&doc! {
+                "status": "paid",
+                "$expr": { "$gt": [{ "$add": ["$qty", 1] }, 5] }
+            })
+            .is_ok()
+        );
+
+        // Deeply nested $and exceeds AST depth limit.
+        let mut deep_and = doc! { "a": 1 };
+        for _ in 0..=MAX_SUBSCRIPTION_FILTER_DEPTH {
+            deep_and = doc! { "$and": [deep_and] };
+        }
+        let err = parse_subscription_filter(&deep_and).unwrap_err();
+        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+
+        // Deeply nested constant $expr (would constant-fold during parse) is still caught.
+        let mut deep_const_expr = Bson::Int32(1);
+        for _ in 0..=MAX_SUBSCRIPTION_EXPR_DEPTH {
+            deep_const_expr = Bson::Document(doc! { "$add": [1, deep_const_expr] });
+        }
+        let err = parse_subscription_filter(&doc! { "$expr": deep_const_expr }).unwrap_err();
+        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+
+        // Deeply nested dynamic $expr exceeds depth limit.
+        let mut deep_dyn_expr = Bson::String("$x".into());
+        for _ in 0..=MAX_SUBSCRIPTION_EXPR_DEPTH {
+            deep_dyn_expr = Bson::Document(doc! { "$add": [1, deep_dyn_expr] });
+        }
+        let err = parse_subscription_filter(&doc! { "$expr": deep_dyn_expr }).unwrap_err();
+        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+
+        // Wide $or exceeding node complexity limit is rejected.
+        let clauses: Vec<Bson> = (0..=MAX_SUBSCRIPTION_FILTER_NODES)
+            .map(|i| Bson::Document(doc! { "k": i as i64 }))
+            .collect();
+        let err = parse_subscription_filter(&doc! { "$or": clauses }).unwrap_err();
+        assert!(err.to_string().contains("complexity"), "unexpected error: {err}");
     }
 }

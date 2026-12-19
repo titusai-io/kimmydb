@@ -1296,6 +1296,174 @@ impl Expr {
         }
     }
 
+    /// Whether every document reference in this expression reads only `_id` (or
+    /// constants / locally bound variables derived from `_id` and constants).
+    /// Exhaustive on purpose, with no catch-all arm.
+    pub fn reads_only_id(&self) -> bool {
+        let all = |exprs: &[Expr]| exprs.iter().all(Expr::reads_only_id);
+        match self {
+            Expr::Field(path) => path == "_id" || path.starts_with("_id."),
+            Expr::Var { name, path } => {
+                if SYSTEM_VARIABLES.contains(&name.as_str()) {
+                    path.as_deref().is_some_and(|p| p == "_id" || p.starts_with("_id."))
+                } else {
+                    true
+                }
+            }
+            Expr::Literal(_) => true,
+            Expr::Op(_, args) => all(args),
+            Expr::Switch { branches, default } => {
+                branches.iter().all(|(case, then)| case.reads_only_id() && then.reads_only_id())
+                    && default.as_ref().is_none_or(|d| d.reads_only_id())
+            }
+            Expr::Date(d) => d.children().all(Expr::reads_only_id),
+            Expr::Convert { input, on_error, on_null, .. } => {
+                input.reads_only_id()
+                    && on_error.as_ref().is_none_or(|e| e.reads_only_id())
+                    && on_null.as_ref().is_none_or(|e| e.reads_only_id())
+            }
+            Expr::Let { vars, body } => {
+                vars.iter().all(|(_, e)| e.reads_only_id()) && body.reads_only_id()
+            }
+            Expr::Filter { input, cond, limit, .. } => {
+                input.reads_only_id()
+                    && cond.reads_only_id()
+                    && limit.as_ref().is_none_or(|l| l.reads_only_id())
+            }
+            Expr::Map { input, body, .. } => input.reads_only_id() && body.reads_only_id(),
+            Expr::Reduce { input, initial, body } => {
+                input.reads_only_id() && initial.reads_only_id() && body.reads_only_id()
+            }
+            Expr::SortArray { input, .. } => input.reads_only_id(),
+            Expr::Zip { inputs, defaults, .. } => {
+                all(inputs) && defaults.as_deref().is_none_or(all)
+            }
+            Expr::Str(s) => s.children().into_iter().all(Expr::reads_only_id),
+            Expr::Doc(d) => !d.reads_current() && d.children().into_iter().all(Expr::reads_only_id),
+            Expr::ArrayAcc(a) => a.children().into_iter().all(Expr::reads_only_id),
+            Expr::Object(fields) => fields.iter().all(|(_, e)| e.reads_only_id()),
+            Expr::Array(items) => all(items),
+        }
+    }
+
+    /// Verify that this expression tree stays within `max_depth` and `max_nodes`
+    /// (adding to the running `nodes` counter from `depth`). Exhaustive on purpose,
+    /// with no catch-all arm.
+    pub fn check_complexity(
+        &self,
+        max_depth: usize,
+        max_nodes: usize,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Result<()> {
+        if depth > max_depth {
+            return Err(Error::InvalidQuery(format!(
+                "$expr exceeds maximum nesting depth of {max_depth}"
+            )));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > max_nodes {
+            return Err(Error::InvalidQuery(format!(
+                "filter exceeds maximum complexity of {max_nodes} nodes"
+            )));
+        }
+        let next = depth + 1;
+        let check_slice = |exprs: &[Expr], nodes: &mut usize| -> Result<()> {
+            for e in exprs {
+                e.check_complexity(max_depth, max_nodes, next, nodes)?;
+            }
+            Ok(())
+        };
+        match self {
+            Expr::Field(_) | Expr::Var { .. } | Expr::Literal(_) => Ok(()),
+            Expr::Op(_, args) => check_slice(args, nodes),
+            Expr::Switch { branches, default } => {
+                for (case, then) in branches {
+                    case.check_complexity(max_depth, max_nodes, next, nodes)?;
+                    then.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                if let Some(d) = default {
+                    d.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Date(d) => {
+                for child in d.children() {
+                    child.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Convert { input, on_error, on_null, .. } => {
+                input.check_complexity(max_depth, max_nodes, next, nodes)?;
+                if let Some(e) = on_error {
+                    e.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                if let Some(e) = on_null {
+                    e.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Let { vars, body } => {
+                for (_, e) in vars {
+                    e.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                body.check_complexity(max_depth, max_nodes, next, nodes)
+            }
+            Expr::Filter { input, cond, limit, .. } => {
+                input.check_complexity(max_depth, max_nodes, next, nodes)?;
+                cond.check_complexity(max_depth, max_nodes, next, nodes)?;
+                if let Some(l) = limit {
+                    l.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Map { input, body, .. } => {
+                input.check_complexity(max_depth, max_nodes, next, nodes)?;
+                body.check_complexity(max_depth, max_nodes, next, nodes)
+            }
+            Expr::Reduce { input, initial, body } => {
+                input.check_complexity(max_depth, max_nodes, next, nodes)?;
+                initial.check_complexity(max_depth, max_nodes, next, nodes)?;
+                body.check_complexity(max_depth, max_nodes, next, nodes)
+            }
+            Expr::SortArray { input, .. } => {
+                input.check_complexity(max_depth, max_nodes, next, nodes)
+            }
+            Expr::Zip { inputs, defaults, .. } => {
+                check_slice(inputs, nodes)?;
+                if let Some(defs) = defaults {
+                    check_slice(defs, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Str(s) => {
+                for child in s.children() {
+                    child.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Doc(d) => {
+                for child in d.children() {
+                    child.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::ArrayAcc(a) => {
+                for child in a.children() {
+                    child.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Object(fields) => {
+                for (_, e) in fields {
+                    e.check_complexity(max_depth, max_nodes, next, nodes)?;
+                }
+                Ok(())
+            }
+            Expr::Array(items) => check_slice(items, nodes),
+        }
+    }
+
     /// `{name: <expr>, ...}` — the `vars` of `$let` and the `let` of `$lookup`.
     ///
     /// The values are parsed against `vars`, the enclosing scope: one binding

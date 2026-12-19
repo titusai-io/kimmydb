@@ -2050,6 +2050,17 @@ async fn every_documented_operation_answers_as_the_specification_says() {
         )
         .await;
     let hook_id = registered["id"].as_str().expect("a subscription id").to_string();
+    let updated_hook = c
+        .check(
+            "PATCH",
+            "/v1/db/{db}/coll/{coll}/webhooks/{id}",
+            &format!("{hooks}/{hook_id}"),
+            Some(&root),
+            Some(json!({ "filter": { "status": "paid" } })),
+            200,
+        )
+        .await;
+    assert_eq!(updated_hook["filter"], json!({ "status": "paid" }));
     let listing = c.check("GET", hooks_t, hooks, Some(&root), None, 200).await;
     // A response schema is open (above), so a listed field the spec never declared passes the
     // validation; this says every one is declared.

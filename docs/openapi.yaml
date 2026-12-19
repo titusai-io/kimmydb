@@ -3528,6 +3528,19 @@ paths:
                     event's values. Absent or `false`, the receiver keeps no
                     token and is sent neither (`documentOmitted:
                     "noReceiverToken"`). See docs/webhooks.md. New in 0.62.0.
+                filter:
+                  type: object
+                  description: |
+                    Optional KimmyDB filter predicate evaluated server-side
+                    before delivery (including `$expr` depth and complexity
+                    bounds). Evaluated against the event's document on
+                    `insert`, `update` and `replace`. For `delete` and other
+                    events without a document, a filter that reads `_id` only
+                    is evaluated against `documentKey`; any other filter passes
+                    the event through when its operation is included in
+                    `operations`. Progress still advances past filtered-out
+                    events. `null` is refused (`422`); invalid filters are
+                    refused `400`.
       responses:
         "200":
           description: Registered. The secret appears here and nowhere else.
@@ -3544,7 +3557,7 @@ paths:
                     description: HMAC key for verifying deliveries. Shown once.
                   note: { type: string }
         "400":
-          description: A malformed URL, an unknown operation, or a destination the egress policy refuses.
+          description: A malformed URL, an unknown operation, an invalid filter, or a destination the egress policy refuses.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3559,6 +3572,55 @@ paths:
       - $ref: "#/components/parameters/Db"
       - $ref: "#/components/parameters/Coll"
       - $ref: "#/components/parameters/WebhookId"
+    patch:
+      tags: [webhooks]
+      operationId: updateWebhook
+      summary: Update a webhook subscription.
+      description: |
+        Updates `url`, `operations`, and/or `filter` on an existing subscription
+        while preserving its id, signing secret, `receiverToken` mode, and
+        delivery progress. Pass `"filter": null` to clear an existing filter.
+        Secrets are never included in the response.
+      x-kimmy-action: webhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                url:
+                  type: string
+                  description: Replacement delivery URL, checked against the egress policy.
+                operations:
+                  type: array
+                  description: Replacement operation list (empty array means every document operation).
+                  items:
+                    type: string
+                    enum: [insert, update, replace, delete, conflictResolved, outReplaced]
+                filter:
+                  type: [object, "null"]
+                  description: |
+                    Replacement server-side filter predicate (subject to the
+                    same validation and `$expr` depth/complexity bounds as
+                    registration), or `null` to clear the filter.
+      responses:
+        "200":
+          description: Updated subscription (without its secret).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Webhook" }
+        "400":
+          description: Empty update, malformed URL, unknown operation, invalid filter, or destination refused by egress policy.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/WrongShape" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/ResolverBusy" }
     delete:
       tags: [webhooks]
       operationId: removeWebhook
@@ -3649,6 +3711,29 @@ paths:
           required: false
           schema: { type: boolean, default: false }
           description: Include the full post-image on every event.
+        - name: filter
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Optional URL-encoded JSON KimmyDB filter predicate evaluated
+            server-side (enforcing `$expr` depth and complexity bounds at
+            handshake). Evaluated against the event's document on `insert`,
+            `update` and `replace`. On `delete` and other events without a
+            document, a filter reading `_id` only is evaluated against
+            `documentKey`; any other filter passes the event through whenever
+            the operation is included. Periodic `checkpoint` frames advance
+            `resumeToken` across long stretches of skipped events.
+        - name: operations
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Optional comma-separated list of operation names to deliver:
+            `insert`, `update`, `replace`, `delete`, `conflictResolved`,
+            `outReplaced`, `uniqueViolation`, `unkeyedDocument`, or
+            `collectionReplaced`. `invalidate` is always delivered and cannot
+            be listed (`400`).
       responses:
         "101":
           description: |
@@ -3656,9 +3741,10 @@ paths:
             text.
         "400":
           description: |
-            A malformed resume token, or a request that is not a WebSocket
-            upgrade — a missing or wrong `Connection`, `Upgrade`,
-            `Sec-WebSocket-Version` or `Sec-WebSocket-Key` header.
+            A malformed resume token, an invalid `filter` or `operations`
+            parameter, or a request that is not a WebSocket upgrade — a missing
+            or wrong `Connection`, `Upgrade`, `Sec-WebSocket-Version` or
+            `Sec-WebSocket-Key` header.
 
             The second kind is refused by the framework, and is mapped onto
             this envelope deliberately: left alone it renders as bare text with
@@ -3756,11 +3842,25 @@ paths:
           required: false
           schema: { type: boolean, default: false }
           description: Include the full post-image on every event.
+        - name: filter
+          in: query
+          required: false
+          schema: { type: string }
+          description: Optional URL-encoded JSON KimmyDB filter predicate evaluated server-side.
+        - name: operations
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Optional comma-separated list of operation names to deliver
+            (`insert`, `update`, `replace`, `delete`, `conflictResolved`,
+            `outReplaced`, `uniqueViolation`, `unkeyedDocument`,
+            `collectionReplaced`).
       responses:
         "101":
           description: Upgraded. Frames from here on are `ChangeEvent` objects as JSON text.
         "400":
-          description: A malformed resume token, unknown query parameter, or a request that is not a WebSocket upgrade.
+          description: A malformed resume token, invalid `filter` or `operations`, unknown query parameter, or a request that is not a WebSocket upgrade.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3834,11 +3934,25 @@ paths:
           required: false
           schema: { type: boolean, default: false }
           description: Include the full post-image on every event.
+        - name: filter
+          in: query
+          required: false
+          schema: { type: string }
+          description: Optional URL-encoded JSON KimmyDB filter predicate evaluated server-side.
+        - name: operations
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Optional comma-separated list of operation names to deliver
+            (`insert`, `update`, `replace`, `delete`, `conflictResolved`,
+            `outReplaced`, `uniqueViolation`, `unkeyedDocument`,
+            `collectionReplaced`).
       responses:
         "101":
           description: Upgraded. Frames from here on are `ChangeEvent` objects as JSON text.
         "400":
-          description: A malformed resume token, unknown query parameter, or a request that is not a WebSocket upgrade.
+          description: A malformed resume token, invalid `filter` or `operations`, unknown query parameter, or a request that is not a WebSocket upgrade.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -5400,6 +5514,11 @@ components:
           description: |
             Whether the receiver keeps a token, as registered: `false` for a
             subscription registered without it.
+        filter:
+          type: object
+          description: |
+            Server-side filter predicate evaluated before delivery, present
+            only when configured.
         createdBy:
           type: string
           description: |
@@ -5729,6 +5848,19 @@ components:
               type: string
               description: |
                 The stamp of the binding that became visible, formatted as `<hlc>-<node>-<epoch>`.
+        - type: object
+          title: checkpoint
+          description: |
+            Emitted periodically on a filtered change stream (`filter` or
+            `operations` set) across long stretches of skipped events so the
+            client can advance its stored `resumeToken` without stalling behind
+            retention. Never emitted on an unfiltered stream.
+          required: [operationType, resumeToken, clusterTime]
+          properties:
+            operationType:
+              const: checkpoint
+            resumeToken: { type: string }
+            clusterTime: { type: string }
         - type: object
           title: invalidate
           description: |

@@ -24,6 +24,7 @@ pub mod egress {
 }
 pub mod conflict_event;
 pub mod error;
+pub mod event_filter;
 pub mod exec;
 pub mod expiry;
 pub mod explain;

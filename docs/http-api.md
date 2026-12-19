@@ -70,7 +70,7 @@ has been incomplete before.
 | `POST` | `/v1/db/{db}/coll/{coll}/vector_search` | `search` ([Vectors](vectors.md)) |
 | `POST` | `/v1/db/{db}/coll/{coll}/hybrid_search` | `search` ([Vectors](vectors.md)) |
 | `GET` `POST` | `/v1/db/{db}/coll/{coll}/webhooks` | `webhook` ([Webhooks](webhooks.md)) |
-| `DELETE` | `/v1/db/{db}/coll/{coll}/webhooks/{id}` | `webhook` ([Webhooks](webhooks.md)) |
+| `PATCH` `DELETE` | `/v1/db/{db}/coll/{coll}/webhooks/{id}` | `webhook` ([Webhooks](webhooks.md)) |
 | `GET` `POST` | `/v1/db/{db}/coll/{coll}/indexes` | `read` / `ddl` |
 | `DELETE` | `/v1/db/{db}/coll/{coll}/indexes/{name}` | `ddl` |
 | `GET` | `/v1/db/{db}/coll/{coll}/indexes/{name}/unkeyed` | `read` — the documents the index files unkeyed and why, paged ([Indexes](indexes.md#documents-an-index-cannot-key)) |
@@ -1044,6 +1044,8 @@ GET /v1/watch                          (WebSocket upgrade, cluster scope)
     ?resume_after=<token>
     &from_start=true
     &full_document=true
+    &filter=<url-encoded json>
+    &operations=insert,update
 ```
 
 Full detail in [Change Streams](change-streams.md).

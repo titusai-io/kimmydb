@@ -1,20 +1,32 @@
 //! The change-stream WebSocket endpoint.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use kimmy_auth::{Action, Principal};
-use kimmy_core::{CollectionId, Hlc, ResumeToken};
+use kimmy_core::{CollectionId, DocId, Hlc, ResumeToken};
 use kimmy_storage::{ChangeEvent, WatchOptions, WatchScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::debug;
 
 use crate::error::ApiError;
+use crate::event_filter::{EventFilter, EventTarget, WatchOperations};
 use crate::json::{QueryParams, document_to_json};
 use crate::state::{Auth, SharedState};
+
+/// How many consecutive filtered-out events trigger a `checkpoint` frame on a filtered
+/// stream so the client's resume token advances past long skipped stretches without
+/// polling any timer.
+pub const CHECKPOINT_SKIP_INTERVAL: usize = 100;
+
+/// Maximum elapsed time since the last delivered frame before the next skipped event
+/// emits a `checkpoint` frame on a filtered stream (checked passively on event arrival).
+const CHECKPOINT_SKIP_MAX_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -25,6 +37,10 @@ pub struct WatchQuery {
     pub from_start: bool,
     /// Include the full post-image on every event.
     pub full_document: bool,
+    /// Optional JSON-encoded filter predicate evaluated server-side.
+    pub filter: Option<String>,
+    /// Optional comma-separated list of operation names to deliver.
+    pub operations: Option<String>,
 }
 
 /// How an open change stream attaches namespace metadata and filters system collections.
@@ -100,6 +116,15 @@ fn open_watch(
     q: WatchQuery,
     stream_scope: StreamScope,
 ) -> Result<Response, ApiError> {
+    let filter = match &q.filter {
+        Some(raw) => Some(EventFilter::from_json_str(raw)?),
+        None => None,
+    };
+    let operations = match &q.operations {
+        Some(raw) => Some(WatchOperations::parse_csv(raw)?),
+        None => None,
+    };
+
     let options = WatchOptions {
         resume_after: match &q.resume_after {
             Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
@@ -133,7 +158,9 @@ fn open_watch(
     // The pump's task is not waited for at the stop: after its storage step,
     // `ChangeStream::next`'s read, it receives and sends and never polls a
     // timer, so none can outlive the runtime's shutdown (0.40.2).
-    Ok(upgrade.on_upgrade(move |socket| pump(socket, state, stream, q.full_document, stream_scope)))
+    Ok(upgrade.on_upgrade(move |socket| {
+        pump(socket, state, stream, q.full_document, stream_scope, filter, operations)
+    }))
 }
 
 async fn pump(
@@ -142,8 +169,12 @@ async fn pump(
     mut stream: kimmy_storage::ChangeStream,
     full_document: bool,
     stream_scope: StreamScope,
+    filter: Option<EventFilter>,
+    operations: Option<WatchOperations>,
 ) {
     let mut namespaces: HashMap<CollectionId, (String, String)> = HashMap::new();
+    let mut skipped_since_send = 0usize;
+    let mut last_sent = Instant::now();
     // Woken when this member may have started refusing requests (ADR-202): a
     // stream that stayed open would go on delivering from a store that is now
     // known to be behind. No timer: the pump polls none (0.40.2).
@@ -290,6 +321,47 @@ async fn pump(
                         }
                     }
                 };
+                if (operations.is_some() || filter.is_some())
+                    && let ChangeEvent::Change { entry, token, shown, report } = &event
+                {
+                    let Some(classified) = classify_change(entry, shown.as_ref(), report.is_some())
+                    else {
+                        continue;
+                    };
+                    let op_ok = operations
+                        .as_ref()
+                        .is_none_or(|ops| ops.contains(classified.operation));
+                    let filter_ok = op_ok
+                        && filter.as_ref().is_none_or(|f| {
+                            f.matches_event(&EventTarget {
+                                operation: classified.operation,
+                                doc_id: classified.doc_id.as_deref(),
+                                document: classified.document,
+                            })
+                        });
+                    if !filter_ok {
+                        skipped_since_send += 1;
+                        if skipped_since_send >= CHECKPOINT_SKIP_INTERVAL
+                            || last_sent.elapsed() >= CHECKPOINT_SKIP_MAX_AGE
+                        {
+                            let checkpoint = json!({
+                                "operationType": "checkpoint",
+                                "resumeToken": token.encode(),
+                                "clusterTime": entry.stamp.hlc.to_string(),
+                            });
+                            if socket
+                                .send(Message::Text(checkpoint.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            skipped_since_send = 0;
+                            last_sent = Instant::now();
+                        }
+                        continue;
+                    }
+                }
                 // A loss entry of this member's own is an event of its own kind: the stream read what it reports with it
                 // and the render prints that.
                 let rendered = match &event {
@@ -320,6 +392,8 @@ async fn pump(
                 if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
                     break;
                 }
+                skipped_since_send = 0;
+                last_sent = Instant::now();
                 if matches!(event, ChangeEvent::Invalidate { .. }) {
                     break;
                 }
@@ -547,6 +621,64 @@ fn collection_replaced_detail(
         return None;
     }
     bson::deserialize_from_slice(entry.body.as_deref()?).ok()
+}
+
+/// Filterable classification of a client-visible change event, extracted before JSON rendering.
+struct Classified<'a> {
+    operation: &'a str,
+    doc_id: Option<Cow<'a, DocId>>,
+    document: Option<&'a bson::Document>,
+}
+
+fn classify_change<'a>(
+    entry: &'a kimmy_core::OplogEntry,
+    shown: Option<&'a kimmy_storage::Shown>,
+    has_report: bool,
+) -> Option<Classified<'a>> {
+    if entry.kind.is_loss_record() {
+        return (has_report && crate::conflict_event::is_renderable(entry)).then(|| Classified {
+            operation: "conflictResolved",
+            doc_id: entry.doc_id.as_ref().map(Cow::Borrowed),
+            document: None,
+        });
+    }
+    if entry.kind == kimmy_core::OpKind::OutReplaced {
+        return crate::out_replaced_event::is_renderable(entry).then(|| Classified {
+            operation: "outReplaced",
+            doc_id: entry.doc_id.as_ref().map(Cow::Borrowed),
+            document: None,
+        });
+    }
+    if entry.kind == kimmy_core::OpKind::CollectionReplaced {
+        return collection_replaced_detail(entry).map(|_| Classified {
+            operation: "collectionReplaced",
+            doc_id: None,
+            document: None,
+        });
+    }
+    if entry.kind == kimmy_core::OpKind::UnkeyedDocument {
+        let detail: kimmy_core::UnkeyedDocumentDetail =
+            bson::deserialize_from_slice(entry.body.as_deref()?).ok()?;
+        return Some(Classified {
+            operation: "unkeyedDocument",
+            doc_id: Some(Cow::Owned(detail.id)),
+            document: None,
+        });
+    }
+    if entry.kind == kimmy_core::OpKind::UniqueViolation {
+        let _detail: kimmy_core::UniqueViolationDetail =
+            bson::deserialize_from_slice(entry.body.as_deref()?).ok()?;
+        return Some(Classified { operation: "uniqueViolation", doc_id: None, document: None });
+    }
+    if !entry.kind.is_document() {
+        return None;
+    }
+    let operation = shown.map_or_else(|| operation_name(entry.kind), |s| s.operation);
+    Some(Classified {
+        operation,
+        doc_id: entry.doc_id.as_ref().map(Cow::Borrowed),
+        document: shown.and_then(|s| s.document.as_ref()),
+    })
 }
 
 #[cfg(test)]

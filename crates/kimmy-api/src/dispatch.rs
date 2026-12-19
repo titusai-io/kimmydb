@@ -2721,6 +2721,11 @@ fn assemble(
             engine.shown_for_delivery(entry, frame.boundary)?
         } else if entry.kind.is_loss_record() {
             engine.shown_for_delivery(entry, None).unwrap_or_default()
+        } else if entry.kind.is_document()
+            && entry.kind != OpKind::Delete
+            && job.filter.as_ref().is_some_and(|f| !f.reads_only_id())
+        {
+            engine.shown_for_delivery(entry, None)?
         } else {
             ShownForDelivery::default()
         };
@@ -2739,6 +2744,39 @@ fn assemble(
             let sent =
                 shown.shown.as_ref().map_or_else(|| own_operation(entry.kind), |s| s.operation);
             if !listed(&job.operations, sent) {
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            }
+        }
+        // Server-side `filter`: shared predicate with WebSocket `watch` so evaluation semantics
+        // never diverge. Filtered-out entries still join `out.stamps` so progress/coverage
+        // advances past them without sending an event (and without adding to H or `lowest`).
+        if let Some(filter) = &job.filter {
+            let (operation, document) = if entry.kind.is_document() {
+                let op = if keeping.is_some() {
+                    shown.shown.as_ref().map_or_else(|| own_operation(entry.kind), |s| s.operation)
+                } else {
+                    own_operation(entry.kind)
+                };
+                let doc = if entry.kind == OpKind::Delete && keeping.is_none() {
+                    None
+                } else {
+                    shown.shown.as_ref().and_then(|s| s.document.as_ref())
+                };
+                (op, doc)
+            } else if entry.kind.is_loss_record() {
+                (CONFLICT_RESOLVED, None)
+            } else if entry.kind == OpKind::OutReplaced {
+                (crate::out_replaced_event::OUT_REPLACED, None)
+            } else {
+                (own_operation(entry.kind), None)
+            };
+            if !filter.matches_event(&crate::event_filter::EventTarget {
+                operation,
+                doc_id: entry.doc_id.as_ref(),
+                document,
+            }) {
                 out.stamps.push(entry.stamp);
                 out.filtered += 1;
                 continue;
@@ -2981,6 +3019,8 @@ struct Job {
     collection: String,
     collection_id: u64,
     operations: Vec<String>,
+    /// Optional server-side filter predicate evaluated before delivery.
+    filter: Option<crate::event_filter::EventFilter>,
     /// `receiverToken: true`: the receiver keeps a token, and N2 holds.
     keeps_token: bool,
 }
@@ -3106,6 +3146,29 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 .get_array("operations")
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
+            let filter = match document.get("filter") {
+                Some(bson::Bson::Document(raw)) => {
+                    match crate::event_filter::EventFilter::from_document(raw) {
+                        Ok(parsed) => Some(parsed),
+                        Err(err) => {
+                            warn!(
+                                subscription = %id,
+                                error = %err.message,
+                                "a webhook registry record has an invalid filter; it is skipped"
+                            );
+                            return Ok(true);
+                        }
+                    }
+                }
+                None => None,
+                Some(_) => {
+                    warn!(
+                        subscription = %id,
+                        "a webhook registry record has a non-document filter; it is skipped"
+                    );
+                    return Ok(true);
+                }
+            };
             jobs.push(Job {
                 id: id.to_string(),
                 url: url.to_string(),
@@ -3114,6 +3177,7 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 collection: coll.to_string(),
                 collection_id,
                 operations,
+                filter,
                 keeps_token: document.get_bool("receiverToken").unwrap_or(false),
             });
             Ok(true)
@@ -4331,15 +4395,6 @@ pub async fn dispatch_once_owned(
                 continue;
             }
 
-            // Backlog is the age of the oldest event this subscription has **not
-            // delivered**, and it is only measured here — where there demonstrably
-            // is one. Deriving it from the resume point instead would have an idle,
-            // fully caught-up subscription report a backlog that grows with the
-            // clock, which is an alert firing for a webhook that is working.
-            if let Some(oldest) = batch.first() {
-                backlog_ms = backlog_ms.max(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms));
-            }
-
             // **An `invalidate` in front of the batch,** for either kind of receiver: the read-again a receiver that holds
             // none is owed, or the span's notice. It pays the span (`pays`), and the delivery's `to` carries what it told.
             // It is a read-again, so the fresh arrival boundary is taken before the batch is judged by it.
@@ -4384,8 +4439,7 @@ pub async fn dispatch_once_owned(
                 }
             };
             let taken = assembled.stamps.len();
-            // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list left out by
-            // the name sent.
+            // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list or filter left out.
             let events = taken - assembled.passed_over - assembled.filtered;
             // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
             // so the next pass does not take the same entries again.
@@ -4396,6 +4450,69 @@ pub async fn dispatch_once_owned(
                 Some(last) if taken < undelivered_wanted => WindowEnd::Through(*last),
                 _ => end,
             };
+            // When every entry in the batch was filtered out (and no leading `invalidate` is owed),
+            // advance progress/coverage without sending an empty HTTP request.
+            if assembled.events.is_empty() {
+                if let Some(from) = keeping.as_mut() {
+                    if assembled.passed_over == 0 && job.filter.is_some() {
+                        let mut scan = progress.clone();
+                        for stamp in &assembled.stamps {
+                            scan.observe(*stamp);
+                        }
+                        carry_forward(&mut scan, &cap, through);
+                        if sends_empty_delivery(from, &scan, &job, backoff, limits, now_ms) {
+                            planned.push(empty_delivery(state, job, from, &scan));
+                        } else {
+                            match record_keeping_with(
+                                state,
+                                &job.id,
+                                &from.belief,
+                                &from.delivered,
+                                from.boundary,
+                                Some((from.belief.place.as_str(), &scan)),
+                                from.place.is_none().then_some(from.told).flatten(),
+                            ) {
+                                Ok(()) => {
+                                    local_oks += 1;
+                                    class_step::ok();
+                                }
+                                Err(e) => {
+                                    warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
+                                    local_faults += 1;
+                                    class_step::local_fault();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                } else {
+                    for stamp in &assembled.stamps {
+                        progress.observe(*stamp);
+                    }
+                    carry_forward(&mut progress, &cap, through);
+                    match record_progress(state, &job.id, &progress, told, &span) {
+                        Ok(()) => {
+                            backoff.note_wrote(&job.id);
+                            local_oks += 1;
+                            class_step::ok();
+                        }
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e, "could not record webhook progress");
+                            local_faults += 1;
+                            class_step::local_fault();
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Backlog is the age of the oldest event this subscription has **not
+            // delivered**, and it is only measured here — where there demonstrably
+            // is one. Deriving it from the resume point instead would have an idle,
+            // fully caught-up subscription report a backlog that grows with the
+            // clock, which is an alert firing for a webhook that is working.
+            if let Some(oldest) = batch.first() {
+                backlog_ms = backlog_ms.max(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms));
+            }
             if leads {
                 assembled.told = Some(pays.told.clone());
             }
@@ -5455,6 +5572,7 @@ pub(crate) mod tests {
             collection: "orders".into(),
             collection_id: 1,
             operations: Vec::new(),
+            filter: None,
             keeps_token: false,
         };
         (
@@ -6299,6 +6417,7 @@ pub(crate) mod tests {
             collection: "orders".into(),
             collection_id: told.collection.0,
             operations: vec!["outReplaced".into()],
+            filter: None,
             keeps_token: true,
         };
         let cap = envelope_overhead("wh_test") + 1_000;
@@ -8879,6 +8998,7 @@ pub(crate) mod tests {
             url: format!("http://{addr}/hook"),
             operations: None,
             receiver_token: true,
+            filter: None,
         };
         let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
         let registered = crate::webhooks::register(&b, &root, "shop", "orders", &request, &policy)
@@ -14235,6 +14355,7 @@ pub(crate) mod tests {
             collection: "orders".to_string(),
             collection_id: kimmy_core::CollectionId::derive("shop", "orders").0,
             operations: Vec::new(),
+            filter: None,
             keeps_token: false,
         };
         let pays = |s: &SharedState| {
