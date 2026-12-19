@@ -2629,7 +2629,7 @@ fn a_stop_part_way_through_the_walk_leaves_the_rest_to_a_start() {
             _ => Err(crate::StorageError::Stopping(crate::StopReason::Shutdown)),
         }
     };
-    let walked = m.walk_the_shadows_sources("shop", &vectors, owed, &ask);
+    let walked = m.walk_the_shadows_sources("shop", &vectors, owed, &ask, false);
     assert!(walked.is_err(), "premise: stopped after one commit's worth: {walked:?}");
     let (m, _dir) = started_again(m, dir);
     claim_the_walk_has_run(&m);

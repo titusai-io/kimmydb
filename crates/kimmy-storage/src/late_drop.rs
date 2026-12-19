@@ -736,20 +736,21 @@ impl Engine {
         dropped: Stamp,
         stop: StopCheck<'_>,
     ) -> Result<SweepEnd> {
-        self.sweep_until_with(db, name, dropped, stop, false)
+        self.sweep_until_with(db, name, dropped, stop, PageHold::none())
     }
 
-    /// [`Self::sweep_until`] for a life a page keeps (P10b: `kept_by_the_page`): the sweep's last chunk, which buries a re-dated life it
-    /// leaves empty, does not bury it: the page shows the life stands above the floor, and what it brings is applied into it.
+    /// [`Self::sweep_until`] for a life a page keeps (P10b: `hold`): the sweep's last chunk, which buries a re-dated life it
+    /// leaves empty, does not bury it when `hold.self_kept` is true; a parent's sweep forwards only `hold.shadow_kept`
+    /// into its shadow's sweep and source walk.
     fn sweep_until_with(
         &self,
         db: &str,
         name: &str,
         dropped: Stamp,
         stop: StopCheck<'_>,
-        kept_by_the_page: bool,
+        hold: PageHold,
     ) -> Result<SweepEnd> {
-        self.sweep_until_mode(db, name, dropped, stop, SweepMode::Normal { kept_by_the_page })
+        self.sweep_until_mode(db, name, dropped, stop, SweepMode::Normal { hold })
     }
 
     /// Re-evaluate Rule 2 for a vector shadow whose parent's vector configuration just turned off
@@ -764,7 +765,7 @@ impl Engine {
         if Self::unless_gone(self.get_collection(db, shadow_name))?
             .is_some_and(|standing| owes_a_sweep(&standing, floor.hlc))
         {
-            let _ = self.sweep_until_with(db, shadow_name, floor, stop, false)?;
+            let _ = self.sweep_until_with(db, shadow_name, floor, stop, PageHold::none())?;
             return Ok(());
         }
         let _ = self.sweep_until_mode(db, shadow_name, floor, stop, SweepMode::RecheckShadow)?;
@@ -780,9 +781,9 @@ impl Engine {
         mode: SweepMode,
     ) -> Result<SweepEnd> {
         let recheck_shadow = matches!(mode, SweepMode::RecheckShadow);
-        let kept_by_the_page = match mode {
-            SweepMode::Normal { kept_by_the_page } => kept_by_the_page,
-            SweepMode::RecheckShadow => false,
+        let (kept_by_the_page, shadow_kept_by_the_page) = match mode {
+            SweepMode::Normal { hold } => (hold.self_kept, hold.shadow_kept),
+            SweepMode::RecheckShadow => (false, false),
         };
         // What the row already owes is run with what is asked, at the greater of the two.
         let dropped = Self::unless_gone(self.get_collection(db, name))?
@@ -802,7 +803,7 @@ impl Engine {
             && self.the_parents_life_is_ended_at(&standing, dropped.hlc)?
         {
             // A page's hold for the shadow says nothing about whether the parent stands.
-            self.sweep_until_with(db, parent, dropped, stop, false)?;
+            self.sweep_until_with(db, parent, dropped, stop, PageHold::none())?;
         }
         let mut survived = true;
         let mut removed = 0usize;
@@ -1072,12 +1073,21 @@ impl Engine {
             if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow))?
                 .and_then(|standing| standing.sweep_owed)
             {
-                // A page's hold for the parent says nothing about whether the shadow stands.
-                removed += self.sweep_until_with(db, &shadow, owed, stop, false)?.removed;
+                // Forward only the shadow's own page hold, never the parent's.
+                removed += self
+                    .sweep_until_with(
+                        db,
+                        &shadow,
+                        owed,
+                        stop,
+                        PageHold::self_only(shadow_kept_by_the_page),
+                    )?
+                    .removed;
             }
             // And whether or not the shadow owed a sweep of its own: the pass over its rows by what they were made
             // from, after which the collection's record is cleared.
-            removed += self.finish_the_pass_over_the_shadow(db, name, stop)?;
+            removed +=
+                self.finish_the_pass_over_the_shadow(db, name, stop, shadow_kept_by_the_page)?;
         }
         if skipped > 0 {
             warn!(
@@ -1647,14 +1657,22 @@ impl Engine {
         notify: crate::database_tombstone::Notify<'_>,
         cause: crate::ended_marks::Cause,
     ) -> Result<Dropped> {
-        self.drop_keeping_later_writes_with(db, name, dropped, stop, notify, false, cause)
+        self.drop_keeping_later_writes_with(
+            db,
+            name,
+            dropped,
+            stop,
+            notify,
+            PageHold::none(),
+            cause,
+        )
     }
 
-    /// [`Self::drop_keeping_later_writes`] with the decision of a page (P10b): `kept_by_the_page` says the page that carried the drop's floor
+    /// [`Self::drop_keeping_later_writes`] with the decision of a page (P10b): `hold.self_kept` says the page that carried the drop's floor
     /// shows the life stands above it (its own life is dated above the floor), so a standing life the keep test would bury because nothing of
-    /// it is above the drop is KEPT instead: re-dated to the drop's successor with the marker, its rows at or below the floor swept in place. The
-    /// end state is the burial's and the page's restore, but the member is never without the collection and owes no purge. The options row still
-    /// decides first (a creation above the drop is the creation's life), and a stage is always buried.
+    /// it is above the drop is KEPT instead: re-dated to the drop's successor with the marker, its rows at or below the floor swept in place.
+    /// `hold.shadow_kept` separately tracks whether the same page also carries a non-superseded life of the collection's vector shadow.
+    /// The options row still decides first (a creation above the drop is the creation's life), and a stage is always buried.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn drop_keeping_later_writes_with(
         &self,
@@ -1663,7 +1681,7 @@ impl Engine {
         dropped: Stamp,
         stop: StopCheck<'_>,
         notify: crate::database_tombstone::Notify<'_>,
-        kept_by_the_page: bool,
+        hold: PageHold,
         cause: crate::ended_marks::Cause,
     ) -> Result<Dropped> {
         let is_shadow = kimmy_core::vector_meta::is_shadow(name);
@@ -1703,7 +1721,7 @@ impl Engine {
         } else {
             self.what_is_stamped_after(&txn, &meta, dropped.hlc)?
         };
-        let kept = if kept_by_the_page && meta.stage.is_none() && kept == Kept::Nothing {
+        let kept = if hold.self_kept && meta.stage.is_none() && kept == Kept::Nothing {
             Kept::Fact
         } else {
             kept
@@ -1775,13 +1793,19 @@ impl Engine {
         #[cfg(test)]
         hooks::took_the_survivors_path();
         notify.buried(self, db, name, &ids);
-        let end = self.sweep_until_with(db, name, dropped, stop, kept_by_the_page)?;
+        let end = self.sweep_until_with(db, name, dropped, stop, hold)?;
         if end.survived
             && let Some(shadow_name) = shadow_name.as_deref()
             && self.get_collection(db, shadow_name).is_ok()
         {
-            // A page's hold for the parent says nothing about whether the shadow stands.
-            self.sweep_until_with(db, shadow_name, dropped, stop, false)?;
+            // Forward only the shadow's own page hold, never the parent's.
+            self.sweep_until_with(
+                db,
+                shadow_name,
+                dropped,
+                stop,
+                PageHold::self_only(hold.shadow_kept),
+            )?;
         }
         // Two lines, because the survivors path is taken whenever the collection might
         // hold something stamped after the drop (its digest row is above it, or absent),
@@ -2066,9 +2090,13 @@ impl Engine {
         if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow_name))?
             .and_then(|shadow| shadow.source_walk_owed)
         {
-            self.walk_the_shadows_sources(db, &shadow_name, owed, &|| {
-                self.check_walk(crate::WalkScope::Background)
-            })?;
+            self.walk_the_shadows_sources(
+                db,
+                &shadow_name,
+                owed,
+                &|| self.check_walk(crate::WalkScope::Background),
+                false,
+            )?;
         }
         Ok(())
     }
@@ -2083,6 +2111,7 @@ impl Engine {
         db: &str,
         name: &str,
         stop: StopCheck<'_>,
+        shadow_kept_by_the_page: bool,
     ) -> Result<usize> {
         let Some(standing) = Self::unless_gone(self.get_collection(db, name))? else {
             return Ok(0);
@@ -2091,7 +2120,8 @@ impl Engine {
             return Ok(0);
         };
         let shadow_name = kimmy_core::vector_meta::shadow_name(name);
-        let removed = self.walk_the_shadows_sources(db, &shadow_name, owed, stop)?;
+        let removed =
+            self.walk_the_shadows_sources(db, &shadow_name, owed, stop, shadow_kept_by_the_page)?;
         // S-shadow: a stop a test armed lands here, the rows walked and the record not yet cleared.
         #[cfg(any(test, feature = "test-hooks"))]
         crate::drop_seams::stop_the_shadow_pass_if_armed()?;
@@ -2114,13 +2144,14 @@ impl Engine {
     /// ([`kimmy_core::VectorRecord::source_oldest`] at or below its time), a chunk of rows a commit. The removal is the
     /// sweep's kind: a tombstone at `owed` with no entry behind it. The same chunk arriving again is refused by what it
     /// was made from. The last commit clears the shadow's own record of the walk, where it covers it, and buries the
-    /// shadow if Rule 2 (`shadow_stands`) no longer holds at its floor.
+    /// shadow if Rule 2 (`shadow_stands`) no longer holds at its floor (unless `kept_by_the_page` holds the shadow).
     pub(crate) fn walk_the_shadows_sources(
         &self,
         db: &str,
         name: &str,
         owed: Stamp,
         stop: StopCheck<'_>,
+        kept_by_the_page: bool,
     ) -> Result<usize> {
         let mut after: Option<Vec<u8>> = None;
         let mut removed = 0usize;
@@ -2264,6 +2295,7 @@ impl Engine {
             let mut restart = false;
             let mut capped = false;
             if exhausted
+                && !kept_by_the_page
                 && parents_bound != Some(crate::ended_marks::Floor::Ended)
                 && !owes_a_sweep(&shadow, floor_hlc)
             {
@@ -2381,8 +2413,13 @@ impl Engine {
         for standing in self.all_collections()? {
             if kimmy_core::vector_meta::is_shadow(&standing.name) {
                 if let Some(owed) = standing.source_walk_owed {
-                    removed +=
-                        self.walk_the_shadows_sources(&standing.db, &standing.name, owed, &stop)?;
+                    removed += self.walk_the_shadows_sources(
+                        &standing.db,
+                        &standing.name,
+                        owed,
+                        &stop,
+                        false,
+                    )?;
                 }
                 if let Some(owed) =
                     Self::unless_gone(self.get_collection(&standing.db, &standing.name))?
@@ -2396,8 +2433,12 @@ impl Engine {
                     )?;
                 }
             } else if standing.sweep_owed.is_some() {
-                removed +=
-                    self.finish_the_pass_over_the_shadow(&standing.db, &standing.name, &stop)?;
+                removed += self.finish_the_pass_over_the_shadow(
+                    &standing.db,
+                    &standing.name,
+                    &stop,
+                    false,
+                )?;
             }
         }
         Ok(removed)
@@ -2598,9 +2639,28 @@ fn shadow_retire_cause_in_txn(
     })
 }
 
+/// Whether the snapshot page carrying a drop holds the collection itself and/or its vector shadow
+/// in place above the drop, so pre-floor rows are swept in place without burying a life the page
+/// carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageHold {
+    pub self_kept: bool,
+    pub shadow_kept: bool,
+}
+
+impl PageHold {
+    pub(crate) const fn none() -> Self {
+        Self { self_kept: false, shadow_kept: false }
+    }
+
+    pub(crate) const fn self_only(kept: bool) -> Self {
+        Self { self_kept: kept, shadow_kept: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SweepMode {
-    Normal { kept_by_the_page: bool },
+    Normal { hold: PageHold },
     RecheckShadow,
 }
 
