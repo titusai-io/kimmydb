@@ -2388,10 +2388,10 @@ shape holds, written out apart from that function. The field names that were the
   to the remaining stages; a `note` says the scan re-checks multikey and unkeyed
   status at run time and falls back to sorting in memory if needed. What a run
   holds of the source is said by:
-  - `streams` (new): `true` when the first stage after the leading `$match` streams or keeps a
-    state, so the source is read a document at a time and none of it is held, with no ceiling of
-    its own on how many documents it has; `false` when that stage blocks (or there is none), when
-    the source is read whole.
+  - `streams` (new): `true` when the first stage after the leading `$match` (and any index-ordered
+    `$sort`) streams or keeps a state, so the source is read a document at a time and none of it is
+    held, with no ceiling of its own on how many documents it has; `false` when that stage blocks
+    (or there is none), when the source is read whole.
   - `maxDocuments` (unchanged): the pipeline's ceiling, 100,000 documents. A source read whole
     (`streams: false`) is held to it, as `the source read`, and over it a run is refused `400`.
     A source that streams has no such read, but the ceiling still holds what a stage that blocks

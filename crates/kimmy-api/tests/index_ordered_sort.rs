@@ -790,3 +790,138 @@ async fn aggregate_multikey_unkeyed_and_partial_indexes_fall_back_safely() {
         assert_eq!(ids_of(&fallback_out), vec![json!(3), json!(1)], "{pipeline}");
     }
 }
+
+#[tokio::test]
+async fn post_id_sort_keys_fall_back_and_preserve_parallel_array_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, auth) = open_state(&dir);
+
+    // 1) Parallel arrays in two sort keys after `_id`: both `find` and `aggregate` must
+    // refuse with 400 identically to an unindexed collection.
+    state.engine.create_collection("app", "post_id_idx").unwrap();
+    state.engine.create_collection("app", "post_id_raw").unwrap();
+    state
+        .engine
+        .create_index("app", "post_id_idx", vec![IndexField::ascending("ts")], false, None)
+        .unwrap();
+    for coll in ["post_id_idx", "post_id_raw"] {
+        let meta = state.engine.get_collection("app", coll).unwrap();
+        state
+            .engine
+            .insert(&meta, doc! { "_id": 1i64, "ts": 10i64, "p": [1i64, 2i64], "q": [3i64, 4i64] })
+            .unwrap();
+    }
+
+    let sort_after_id = json!({ "ts": 1, "_id": 1, "p": 1, "q": 1 });
+    for coll in ["post_id_idx", "post_id_raw"] {
+        let err = exec::find(
+            &state,
+            &auth,
+            "app",
+            coll,
+            FindParams { sort: Some(sort_after_id.clone()), ..Default::default() },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "find on {coll}");
+        assert!(err.message.contains("parallel arrays"), "find on {coll}: {}", err.message);
+
+        let pipeline = json!([{ "$sort": sort_after_id.clone() }, { "$limit": 5 }]);
+        let agg_err = exec::aggregate(&state, &auth, "app", coll, &pipeline).await.unwrap_err();
+        assert_eq!(agg_err.status, axum::http::StatusCode::BAD_REQUEST, "agg on {coll}");
+        assert!(agg_err.message.contains("parallel arrays"), "agg on {coll}: {}", agg_err.message);
+    }
+    let exp = kimmy_api::explain::aggregate_explain(
+        &state,
+        &auth,
+        "app",
+        "post_id_idx",
+        &json!([{ "$sort": sort_after_id }]),
+    )
+    .unwrap();
+    assert!(exp["explain"]["source"].get("sortByIndex").is_none());
+
+    // 2) Equality filter on `ts` with `sort: { _id: 1, p: 1, q: 1 }`: must refuse with 400
+    // on both `find` and `aggregate`.
+    let filter_eq = json!({ "ts": 10 });
+    let sort_id_pq = json!({ "_id": 1, "p": 1, "q": 1 });
+    for coll in ["post_id_idx", "post_id_raw"] {
+        let err = exec::find(
+            &state,
+            &auth,
+            "app",
+            coll,
+            FindParams {
+                filter: Some(filter_eq.clone()),
+                sort: Some(sort_id_pq.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "filtered find on {coll}");
+        assert!(
+            err.message.contains("parallel arrays"),
+            "filtered find on {coll}: {}",
+            err.message
+        );
+
+        let pipeline = json!([{ "$match": filter_eq.clone() }, { "$sort": sort_id_pq.clone() }]);
+        let agg_err = exec::aggregate(&state, &auth, "app", coll, &pipeline).await.unwrap_err();
+        assert_eq!(agg_err.status, axum::http::StatusCode::BAD_REQUEST, "filtered agg on {coll}");
+        assert!(
+            agg_err.message.contains("parallel arrays"),
+            "filtered agg on {coll}: {}",
+            agg_err.message
+        );
+    }
+
+    // 3) Single-element array on an indexed field paired with a single key after `_id`:
+    // `{ a: [{ x: 1 }], p: [1, 2] }` with index `{ "a.x": 1 }` (non-multikey because `a` has
+    // only one element) and `sort: { "a.x": 1, _id: 1, p: 1 }` must refuse with 400 on both
+    // `find` and `aggregate`, matching unindexed execution.
+    state.engine.create_collection("app", "single_elem_idx").unwrap();
+    state.engine.create_collection("app", "single_elem_raw").unwrap();
+    state
+        .engine
+        .create_index("app", "single_elem_idx", vec![IndexField::ascending("a.x")], false, None)
+        .unwrap();
+    for coll in ["single_elem_idx", "single_elem_raw"] {
+        let meta = state.engine.get_collection("app", coll).unwrap();
+        state
+            .engine
+            .insert(&meta, doc! { "_id": 1i64, "a": [{ "x": 1i64 }], "p": [1i64, 2i64] })
+            .unwrap();
+    }
+    let idx_meta = state.engine.get_collection("app", "single_elem_idx").unwrap();
+    assert!(!idx_meta.indexes[0].multikey, "single-element array leaves index non-multikey");
+
+    let sort_ax_id_p = json!({ "a.x": 1, "_id": 1, "p": 1 });
+    for coll in ["single_elem_idx", "single_elem_raw"] {
+        let err = exec::find(
+            &state,
+            &auth,
+            "app",
+            coll,
+            FindParams { sort: Some(sort_ax_id_p.clone()), ..Default::default() },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "single-elem find on {coll}");
+        assert!(
+            err.message.contains("parallel arrays"),
+            "single-elem find on {coll}: {}",
+            err.message
+        );
+
+        let pipeline = json!([{ "$sort": sort_ax_id_p.clone() }]);
+        let agg_err = exec::aggregate(&state, &auth, "app", coll, &pipeline).await.unwrap_err();
+        assert_eq!(
+            agg_err.status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "single-elem agg on {coll}"
+        );
+        assert!(
+            agg_err.message.contains("parallel arrays"),
+            "single-elem agg on {coll}: {}",
+            agg_err.message
+        );
+    }
+}

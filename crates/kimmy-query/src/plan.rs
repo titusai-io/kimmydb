@@ -165,12 +165,18 @@ fn tighten(held: &mut Option<Bson>, value: &Bson, tighter: Ordering) {
 ///   predicate).
 /// - **Sort paths reading an array position (`a.0`) are not index-ordered**,
 ///   preserving the ambiguous-position refusal in `shape::sort_keys`.
+/// - **Sort keys after `_id` are not index-ordered.** Unindexed sorting still
+///   evaluates post-`_id` sort keys on every document (and refuses parallel
+///   arrays with `400`), so dropping keys after `_id` would break index
+///   invariance.
 /// - **Tie-breaking matches `with_id_tiebreak` exactly.** Every index field
 ///   after the equality prefix must be covered by the sort (or `_id` must
 ///   appear immediately after the sort keys in the index), so an uncovered
 ///   trailing index field never breaks ties ahead of `_id`.
 /// - **Selective filter indexes are never traded for an unfiltered sort scan.**
-///   Candidates rank by `(fields_used > 0, fields_used, sort_order.is_some())`.
+///   Candidates rank by `(fields_used > 0, fields_used, sort_order.is_some(),
+///   native_tie_direction)`, preferring single-pass forward/reverse scans over
+///   opposite-tie-direction scans when otherwise tied.
 pub fn choose_for_sort(
     filter: &Filter,
     sort: &[crate::shape::SortKey],
@@ -186,7 +192,7 @@ pub fn choose_for_sort(
     let predicates = extract(filter);
     let proven = containment_predicates(filter);
     let effective_sort = normalize_sort(sort);
-    let sort_eligible = !sort.iter().any(|k| reads_a_position(&k.path));
+    let sort_eligible = effective_sort.is_some() && !sort.iter().any(|k| reads_a_position(&k.path));
 
     let mut best: Option<IndexPlan> = None;
     for index in indexes {
@@ -194,10 +200,11 @@ pub fn choose_for_sort(
             continue;
         }
         let eq_prefix_len = equality_prefix_len(index, &predicates);
-        let sort_order = if sort_eligible && !index.multikey {
-            match_sort_order(index, eq_prefix_len, &effective_sort)
-        } else {
-            None
+        let sort_order = match effective_sort.as_deref() {
+            Some(effective_sort) if sort_eligible && !index.multikey => {
+                match_sort_order(index, eq_prefix_len, effective_sort)
+            }
+            _ => None,
         };
         let plan = match plan_for(index, &predicates) {
             Some(mut plan) => {
@@ -215,7 +222,14 @@ pub fn choose_for_sort(
             },
             None => continue,
         };
-        let rank = |p: &IndexPlan| (p.fields_used > 0, p.fields_used, p.sort_order.is_some());
+        let rank = |p: &IndexPlan| {
+            (
+                p.fields_used > 0,
+                p.fields_used,
+                p.sort_order.is_some(),
+                p.sort_order.is_some_and(|s| s.reverse == s.tie_descending),
+            )
+        };
         if best.as_ref().is_none_or(|b| rank(&plan) > rank(b)) {
             best = Some(plan);
         }
@@ -224,25 +238,29 @@ pub fn choose_for_sort(
 }
 
 /// Normalize a sort specification to the total order `find` delivers:
-/// append `_id` ascending if `_id` is not present, drop duplicate paths
-/// keeping the first, and drop unreachable keys after `_id`.
-fn normalize_sort(sort: &[crate::shape::SortKey]) -> Vec<(&str, bool)> {
+/// append `_id` ascending if `_id` is not present and drop duplicate paths
+/// keeping the first. Returns `None` if any sort key appears after `_id`,
+/// because unindexed sorting still evaluates post-`_id` keys (and may refuse
+/// parallel arrays with `400`).
+fn normalize_sort(sort: &[crate::shape::SortKey]) -> Option<Vec<(&str, bool)>> {
     let mut out: Vec<(&str, bool)> = Vec::with_capacity(sort.len() + 1);
     let mut has_id = false;
     for key in sort {
+        if has_id {
+            return None;
+        }
         if out.iter().any(|(path, _)| *path == key.path.as_str()) {
             continue;
         }
         out.push((key.path.as_str(), key.descending));
         if key.path == crate::shape::ID_FIELD {
             has_id = true;
-            break;
         }
     }
     if !has_id {
         out.push((crate::shape::ID_FIELD, false));
     }
-    out
+    Some(out)
 }
 
 /// How many leading fields of `index` have an equality predicate usable by
@@ -1962,5 +1980,62 @@ mod sort_plan_tests {
         assert_eq!(fallback_sort.index_id, 3);
         assert_eq!(fallback_sort.fields_used, 0);
         assert!(fallback_sort.sort_order.is_some());
+    }
+
+    #[test]
+    fn sort_plan_rejects_sort_keys_after_id() {
+        let ts_idx = [index(1, vec![field("ts", false)])];
+        let ax_idx = [index(2, vec![field("a.x", false)])];
+
+        // Unfiltered sort with keys after `_id`: must not index-order.
+        assert_eq!(sort_plan(doc! {}, doc! { "ts": 1, "_id": 1, "p": 1, "q": 1 }, &ts_idx), None);
+
+        // Filtered equality prefix with keys after `_id`: filter index may be kept,
+        // but `sort_order` must be `None` so in-memory sorting checks post-`_id` keys.
+        let filtered = sort_plan(doc! { "ts": 10i64 }, doc! { "_id": 1, "p": 1, "q": 1 }, &ts_idx)
+            .expect("filter index still usable");
+        assert_eq!(filtered.sort_order, None);
+
+        // Even a single key after `_id` (e.g., paired with an earlier single-element array field)
+        // must disable index-ordered sorting.
+        assert_eq!(sort_plan(doc! {}, doc! { "a.x": 1, "_id": 1, "p": 1 }, &ax_idx), None);
+
+        // Duplicate key after `_id` (passed directly as `SortKey`s) also disables index-ordered
+        // sorting.
+        let dup_after_id = [
+            crate::shape::SortKey::new("ts", false),
+            crate::shape::SortKey::new("_id", false),
+            crate::shape::SortKey::new("ts", false),
+        ];
+        assert_eq!(choose_for_sort(&Filter::AlwaysTrue, &dup_after_id, &ts_idx), None);
+    }
+
+    #[test]
+    fn sort_plan_prefers_native_tie_direction_over_flip_ties() {
+        let ts_asc = index(1, vec![field("ts", false)]);
+        let ts_desc = index(2, vec![field("ts", true)]);
+
+        // For `sort: { ts: -1 }` (implicit `_id: 1`):
+        // - `{ ts: 1 }` requires `reverse: true, tie_descending: false` (flip_ties).
+        // - `{ ts: -1 }` runs `reverse: false, tie_descending: false` (single-pass forward).
+        // Even when `{ ts: 1 }` is listed first, `{ ts: -1 }` must win.
+        let chosen = sort_plan(doc! {}, doc! { "ts": -1 }, &[ts_asc.clone(), ts_desc.clone()])
+            .expect("native direction wins");
+        assert_eq!(chosen.index_id, ts_desc.id);
+        assert_eq!(
+            chosen.sort_order,
+            Some(IndexSortOrder { reverse: false, tie_descending: false })
+        );
+
+        // Symmetric check for `sort: { ts: 1, _id: -1 }`:
+        // - `{ ts: 1 }` requires `reverse: false, tie_descending: true` (flip_ties).
+        // - `{ ts: -1 }` runs `reverse: true, tie_descending: true` (single-pass reverse).
+        let chosen_rev = sort_plan(doc! {}, doc! { "ts": 1, "_id": -1 }, &[ts_asc, ts_desc])
+            .expect("native reverse direction wins");
+        assert_eq!(chosen_rev.index_id, 2);
+        assert_eq!(
+            chosen_rev.sort_order,
+            Some(IndexSortOrder { reverse: true, tie_descending: true })
+        );
     }
 }

@@ -879,12 +879,21 @@ mod tests {
                 )
             }),
             // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
-            ("in_index_order_flip_ties", |e, c| {
+            ("in_index_order_flip_ties_reverse", |e, c| {
                 candidates(
                     e,
                     c,
                     doc! { "_id": { "$gte": 2 } },
                     crate::CandidateOrder::IndexOrder { reverse: true, tie_descending: false },
+                )
+            }),
+            // covers: index::has_entries_at, index::Walk::in_index_order_flip_ties
+            ("in_index_order_flip_ties_forward", |e, c| {
+                candidates(
+                    e,
+                    c,
+                    doc! { "_id": { "$gte": 2 } },
+                    crate::CandidateOrder::IndexOrder { reverse: false, tie_descending: true },
                 )
             }),
             // covers: index::has_entries_at, index::Walk::one_run

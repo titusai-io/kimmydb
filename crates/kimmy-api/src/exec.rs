@@ -5527,23 +5527,30 @@ mod tests {
         let limits = aggregate::Limits { max_documents: 10, ..Default::default() };
         let auth = superuser();
 
-        // A `$sort` first needs the source whole (a `$count` first would stream it).
-        let whole = json!([{ "$sort": { "n": 1 } }, { "$count": "c" }]);
+        // An unindexed `$sort` first needs the source whole (an indexed `$sort` or a
+        // `$count` first streams it).
+        let whole = json!([{ "$sort": { "k": 1 } }, { "$count": "c" }]);
         let err = agg_limits(&state, &auth, "app", "docs", &whole, limits.clone())
             .expect_err("the whole collection is over the ceiling");
         assert!(format!("{err:?}").contains("source collection"), "{err:?}");
 
         let narrowed =
-            json!([{ "$match": { "n": 3 } }, { "$sort": { "n": 1 } }, { "$count": "c" }]);
+            json!([{ "$match": { "n": 3 } }, { "$sort": { "k": 1 } }, { "$count": "c" }]);
         let out = agg_limits(&state, &auth, "app", "docs", &narrowed, limits.clone()).unwrap();
         assert_eq!(out["documents"][0]["c"], 6);
 
         // A leading `$match` that admits too many is refused too, and the
         // refusal names it rather than the collection.
-        let wide = json!([{ "$match": { "n": { "$gte": 0 } } }, { "$sort": { "n": 1 } }, { "$count": "c" }]);
-        let err = agg_limits(&state, &auth, "app", "docs", &wide, limits)
+        let wide = json!([{ "$match": { "n": { "$gte": 0 } } }, { "$sort": { "k": 1 } }, { "$count": "c" }]);
+        let err = agg_limits(&state, &auth, "app", "docs", &wide, limits.clone())
             .expect_err("the match admits thirty");
         assert!(format!("{err:?}").contains("leading $match"), "{err:?}");
+
+        // Sorting by indexed `n` streams directly into `$count` without holding the
+        // source, so it answers all 30 documents even under the ceiling of 10.
+        let indexed_sort = json!([{ "$sort": { "n": 1 } }, { "$count": "c" }]);
+        let streamed = agg_limits(&state, &auth, "app", "docs", &indexed_sort, limits).unwrap();
+        assert_eq!(streamed["documents"][0]["c"], 30);
     }
 
     /// `app.<coll>` holding `docs`, for the join tests.
