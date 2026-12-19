@@ -1180,7 +1180,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 config.pull_wake.as_ref(),
                 last_wake_at,
                 config.push_notify_debounce,
-            ), if config.push_notify_enabled && config.pull_wake.is_some() => {
+            ), if config.push_notify_enabled
+                && config.pull_wake.is_some()
+                && !tick_is_a_wake
+                && !tick_is_a_reset =>
+            {
                 if let Some(wake) = &config.pull_wake {
                     let hints = wake.drain();
                     if !hints.is_empty() {
@@ -1214,7 +1218,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                                 if let Some(hook) = &config.on_push_notify_woke_pull {
                                     hook(1);
                                 }
-                                woken_peers = ready_targets;
+                                woken_peers.extend(ready_targets);
                                 tick_is_a_wake = true;
                                 last_wake_at = Some(now);
                                 sync.reset_immediately();
@@ -8171,6 +8175,97 @@ mod definition_fold_tests {
                 engine_b.get_collection("app", "orders").is_err(),
                 "without push-notify, B waits for its 60s timer pull"
             );
+
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
+        }
+
+        #[tokio::test]
+        async fn push_notify_zero_debounce_delivers_without_overwriting_woken_peers() {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let wake_a = crate::push_notify::PullWake::new();
+            let wake_b = crate::push_notify::PullWake::new();
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+                Some(wake_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+                Some(wake_b.clone()),
+            ));
+
+            let woke_b = Arc::new(AtomicU64::new(0));
+
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = true;
+            cfg_a.push_notify_debounce = Duration::ZERO;
+            cfg_a.pull_wake = Some(wake_a);
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_secs(60);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = true;
+            cfg_b.push_notify_debounce = Duration::ZERO;
+            cfg_b.pull_wake = Some(wake_b.clone());
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let coll_a = engine_a.create_collection("app", "fast").unwrap();
+            for i in 0..5 {
+                engine_a.insert(&coll_a, bson::doc! { "seq": i }).unwrap();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(coll_b) = engine_b.get_collection("app", "fast")
+                    && engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) == 5
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "zero-debounce writes did not converge on B");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(woke_b.load(Ordering::Relaxed) >= 1, "B woke on zero-debounce Notify");
 
             loop_a.abort();
             loop_b.abort();

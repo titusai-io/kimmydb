@@ -955,10 +955,16 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         return Err(ProtocolError::TooLarge { size: body.len() });
     }
 
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&body);
-    writer.write_all(&frame).await?;
+    const COALESCE_FRAME_LIMIT: usize = 16 * 1024;
+    if body.len() <= COALESCE_FRAME_LIMIT {
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        writer.write_all(&frame).await?;
+    } else {
+        writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+        writer.write_all(&body).await?;
+    }
     writer.flush().await?;
     Ok(())
 }
@@ -2995,5 +3001,12 @@ mod tests {
         write_frame(&mut buf, &msg).await.unwrap();
         let decoded = read_frame(&mut buf.as_slice()).await.unwrap();
         assert_eq!(decoded, msg);
+
+        // Large frames (> 16 KiB) bypass the small-frame coalescing copy and still round-trip.
+        let large = Message::Fault("x".repeat(20 * 1024));
+        let mut large_buf = Vec::new();
+        write_frame(&mut large_buf, &large).await.unwrap();
+        let large_decoded = read_frame(&mut large_buf.as_slice()).await.unwrap();
+        assert_eq!(large_decoded, large);
     }
 }
