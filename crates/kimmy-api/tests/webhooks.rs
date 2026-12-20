@@ -1767,3 +1767,51 @@ async fn a_registration_naming_invalidate_is_refused() {
     });
     assert_eq!(stored, 0, "CLAIM: no subscription is stored");
 }
+
+/// `dispatch::run` drains a deep backlog across multiple batches within a single tick rather than
+/// sleeping 2 s after every 64-event batch (the old ~32 events/s / ~128 rows/s ceiling).
+#[tokio::test]
+async fn the_dispatcher_loop_drains_over_a_thousand_events_without_sleeping_per_batch() {
+    const TOTAL: i64 = 1_200;
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let (addr, seen, _hits) = receiver(200).await;
+    register(&state, &format!("http://{addr}/hook"), vec!["insert"]);
+
+    let coll = state.engine.create_collection("shop", "orders").unwrap();
+    for i in 0..TOTAL {
+        state.engine.insert(&coll, doc! { "_id": i, "v": i }).unwrap();
+    }
+
+    let handle = tokio::spawn(dispatch::run(
+        state.clone(),
+        EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]),
+        me(),
+        None,
+        dispatch::Limits::default(),
+        dispatch::client(&EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()])).unwrap(),
+        kimmy_task::Shutdown::new(),
+    ));
+
+    // At the old 64 events per 2 s tick, 1,200 events took ~38 s. With bounded multi-batch
+    // draining, a single tick finishes in well under 4 s even on a loaded CI runner.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut delivered = 0usize;
+    while tokio::time::Instant::now() < deadline {
+        delivered = seen
+            .lock()
+            .iter()
+            .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
+            .filter_map(|b| b.get("events").and_then(|e| e.as_array()).map(Vec::len))
+            .sum();
+        if delivered >= TOTAL as usize {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    handle.abort();
+    assert_eq!(
+        delivered, TOTAL as usize,
+        "dispatch::run must drain {TOTAL} events well under 4 s, got {delivered}"
+    );
+}
