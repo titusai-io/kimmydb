@@ -497,8 +497,11 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
 - **With `deadLetterCollection`.** After `maxAttempts` consecutive delivery
   failures on a batch of change events (excluding local DNS resolver saturation),
   the dispatcher inserts one dead-letter document per event under a
-  deterministic `_id` (`dlq:{subscriptionId}:{eventStamp}`) so two concurrent
-  owners during failover deduplicate cleanly to a single document:
+  deterministic `_id` (`dlq:{subscriptionId}:{eventId}`, which equals
+  `dlq:{subscriptionId}:{eventStamp}` for document operations and uses the
+  canonical `cr1-…` or `or1-…` `eventId` for `conflictResolved` and
+  `outReplaced`) so concurrent owners during failover and replicated
+  conflict/swap-loss entries deduplicate cleanly to a single document:
   ```json
   {
     "_id": "dlq:wh_…:1794482424658.0-92182685-…",
@@ -515,12 +518,20 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
   }
   ```
   `document` is `null` for deletes and other events without a document;
-  `lastStatus` is `null` for transport, timeout, or egress failures. Only after
-  all dead-letter writes succeed does the dispatcher advance progress, clear
-  backoff, increment `kimmy_webhook_dead_lettered_total`, and move on to the
-  next events. If writing to `deadLetterCollection` fails (for example, if the
-  collection was dropped or a storage error occurs), progress does **not**
-  advance and the batch stays in backoff so events are never silently lost.
+  `lastStatus` is `null` for transport, timeout, or egress failures. If
+  embedding the source document would exceed the 16 MiB maximum document size,
+  `document` is stored as `null` alongside `"documentOmitted": true` and
+  `"omittedReason": "documentTooLarge"` so a large valid source document never
+  permanently stalls the subscription. Only after all dead-letter writes
+  succeed does the dispatcher advance progress, clear backoff, increment
+  `kimmy_webhook_dead_lettered_total`, and move on to the next events. If
+  writing to `deadLetterCollection` fails (for example, if the collection was
+  dropped or a storage error occurs), progress does **not** advance and the
+  batch stays in backoff so events are never silently lost.
+- **Updating `url` or `maxAttempts`.** Updating a subscription's `url` or
+  `maxAttempts` via `PATCH` resets its in-memory failure count and backoff
+  delay on the delivering member so a new endpoint starts with a fresh attempt
+  budget.
 - **Without `deadLetterCollection`.** After `maxAttempts` consecutive failures,
   the dispatcher advances progress, logs a `WARN` entry for each dropped event
   carrying the subscription, source collection, event stamp, operation type,

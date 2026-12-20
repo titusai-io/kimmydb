@@ -607,9 +607,23 @@ pub async fn update(
     }
 
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
-        // Re-check existence after any `.await` so a concurrent delete does not leave an orphaned DLQ collection.
-        if request.url.is_some() && !state.engine.get(&meta, &key)?.as_ref().is_some_and(belongs) {
-            return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+        // Re-check existence and effective `(maxAttempts, deadLetterCollection)` validity after
+        // any `.await` so a concurrent delete or `maxAttempts: null` patch does not leave an
+        // orphaned DLQ collection.
+        if request.url.is_some() {
+            let Some(current) = state.engine.get(&meta, &key)?.filter(belongs) else {
+                return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+            };
+            let current_max = match request.max_attempts {
+                PatchField::Absent => stored_max_attempts(&current),
+                PatchField::Clear => None,
+                PatchField::Set(n) => Some(n),
+            };
+            if current_max.is_none() {
+                return Err(ApiError::bad_request(
+                    "deadLetterCollection requires maxAttempts to be set",
+                ));
+            }
         }
         ensure_dlq_collection(state, auth, db, dlq)?;
     }
@@ -1105,5 +1119,72 @@ mod tests {
         let stored = &listed["webhooks"][0];
         assert_eq!(stored["url"], "http://updated.example/hook");
         assert_eq!(stored["filter"], json!({ "status": "paid" }));
+    }
+
+    /// A concurrent `PATCH {"maxAttempts": null}` that commits while `PATCH {"url": ...,
+    /// "deadLetterCollection": "orphan_dlq"}` is suspended on DNS must fail `400` without
+    /// creating `orphan_dlq`.
+    #[tokio::test]
+    async fn concurrent_clear_max_attempts_during_dns_does_not_create_orphan_dlq() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast_policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let created = register(
+            &state,
+            &auth,
+            "shop",
+            "orders",
+            &RegisterRequest {
+                url: "http://127.0.0.1:9/initial".into(),
+                operations: None,
+                receiver_token: false,
+                filter: None,
+                max_attempts: Some(3),
+                dead_letter_collection: None,
+            },
+            &fast_policy,
+        )
+        .await
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let gated = GatedLookup::new();
+        let gated_policy =
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(gated.lookup());
+        let patch_url_and_dlq = UpdateRequest {
+            url: Some("http://updated.example/hook".into()),
+            operations: None,
+            filter: PatchField::Absent,
+            max_attempts: PatchField::Absent,
+            dead_letter_collection: PatchField::Set("orphan_dlq".into()),
+        };
+        let clear_max = UpdateRequest {
+            url: None,
+            operations: None,
+            filter: PatchField::Absent,
+            max_attempts: PatchField::Clear,
+            dead_letter_collection: PatchField::Absent,
+        };
+
+        let (dlq_res, clear_res) = tokio::join!(
+            update(&state, &auth, "shop", "orders", &id, &patch_url_and_dlq, &gated_policy),
+            async {
+                gated.until_entered().await;
+                let res =
+                    update(&state, &auth, "shop", "orders", &id, &clear_max, &fast_policy).await;
+                gated.release();
+                res
+            }
+        );
+
+        clear_res.unwrap();
+        let err = dlq_res.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST, "{}", err.message);
+        assert!(
+            state.engine.get_collection("shop", "orphan_dlq").is_err(),
+            "post-await invariant check must fail before creating orphan_dlq"
+        );
     }
 }
