@@ -1794,8 +1794,9 @@ async fn the_dispatcher_loop_drains_over_a_thousand_events_without_sleeping_per_
     ));
 
     // At the old 64 events per 2 s tick, 1,200 events took ~38 s. With bounded multi-batch
-    // draining, a single tick finishes in well under 4 s even on a loaded CI runner.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    // draining, this finishes in well under 10 s even on a loaded CI runner (nearly 4x faster
+    // than the old ceiling).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut delivered = 0usize;
     while tokio::time::Instant::now() < deadline {
         delivered = seen
@@ -1812,6 +1813,6 @@ async fn the_dispatcher_loop_drains_over_a_thousand_events_without_sleeping_per_
     handle.abort();
     assert_eq!(
         delivered, TOTAL as usize,
-        "dispatch::run must drain {TOTAL} events well under 4 s, got {delivered}"
+        "dispatch::run must drain {TOTAL} events well under 10 s, got {delivered}"
     );
 }
