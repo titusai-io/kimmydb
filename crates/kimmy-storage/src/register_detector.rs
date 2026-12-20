@@ -982,6 +982,7 @@ fn hash_db_state(
                 None => hasher.update(&[0]),
             }
             hash_str(&mut hasher, meta.merge_policy.as_str());
+            hasher.update(&[u8::from(meta.append_only)]);
             hash_opt_hlc(&mut hasher, meta.definition_floor);
             hasher.update(&crate::definition_digest::definition_digest(meta).to_be_bytes());
         }

@@ -1853,7 +1853,22 @@ impl Engine {
                 ));
             }
             let key = doc_key(&id)?;
-            return self.apply_field_in_txn(txn, coll, entry, key, Some(id), position);
+            let applied = self.apply_field_in_txn(txn, coll, entry, key, Some(id), position)?;
+            if position != Position::Hold
+                && coll.append_only
+                && matches!(entry.kind, OpKind::Update | OpKind::Replace)
+                && matches!(applied, RemoteApplied::Applied { .. } | RemoteApplied::Written { .. })
+            {
+                tracing::warn!(
+                    db = %coll.db,
+                    collection = %coll.name,
+                    op = ?entry.kind,
+                    stamp = ?entry.stamp,
+                    "applied replicated mutation to append-only collection"
+                );
+                txn.note_append_only_replicated_mutation();
+            }
+            return Ok(applied);
         }
 
         let key = doc_key(&id)?;
@@ -2184,6 +2199,20 @@ impl Engine {
         // it, and in the same transaction: the report and the filing commit
         // together or not at all, and cost no commit of their own.
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
+
+        if position != Position::Hold
+            && coll.append_only
+            && matches!(entry.kind, OpKind::Update | OpKind::Replace)
+        {
+            tracing::warn!(
+                db = %coll.db,
+                collection = %coll.name,
+                op = ?entry.kind,
+                stamp = ?entry.stamp,
+                "applied replicated mutation to append-only collection"
+            );
+            txn.note_append_only_replicated_mutation();
+        }
 
         Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }

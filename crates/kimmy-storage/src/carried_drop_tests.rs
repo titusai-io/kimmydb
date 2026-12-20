@@ -3563,6 +3563,7 @@ fn a_creation_that_bypassed_the_check(by: &Engine, name: &str) -> OplogEntry {
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     let id = CollectionId::derive(DB, name);

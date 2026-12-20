@@ -1311,6 +1311,7 @@ fn pf4a_designed_red_a_backup_with_a_shadow_row_that_says_field_is_refused() {
         join_retention_ms: Some(86_400_000),
         loss_limits: Some(LossLimits::DEFAULT),
         stage: None,
+        append_only: false,
     }));
 }
 
@@ -1325,6 +1326,7 @@ fn pf4b_designed_red_a_backup_with_a_shadow_row_with_an_at_above_zero_is_refused
         join_retention_ms: None,
         loss_limits: None,
         stage: None,
+        append_only: false,
     }));
 }
 

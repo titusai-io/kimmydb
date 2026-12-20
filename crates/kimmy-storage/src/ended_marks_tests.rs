@@ -2149,6 +2149,7 @@ fn a_chunk_or_shadow_for_a_register_marked_parent_is_history_without_storing_max
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),

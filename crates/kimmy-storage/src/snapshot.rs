@@ -553,6 +553,9 @@ pub struct CollectionState {
     /// The collection's loss limits (`CollectionMeta::loss_limits`), carried with the creation as `R` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss_limits: Option<kimmy_core::LossLimits>,
+    /// Whether the collection is append-only (`CollectionMeta::append_only`), carried with the creation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_only: bool,
 }
 
 impl From<CollectionMeta> for CollectionState {
@@ -573,6 +576,7 @@ impl From<CollectionMeta> for CollectionState {
             merge_policy_at: meta.merge_policy_at,
             join_retention_ms: meta.join_retention_ms,
             loss_limits: meta.loss_limits,
+            append_only: meta.append_only,
         }
     }
 }
@@ -4757,6 +4761,7 @@ impl Engine {
                             state.join_retention_ms,
                             state.loss_limits,
                             None,
+                            state.append_only,
                         );
                         self.note_creation_seen(&creation_seen)?;
                     }
@@ -5630,12 +5635,14 @@ impl Engine {
             state.join_retention_ms,
             state.loss_limits,
             state.stage.map(|stage| stage.info),
+            state.append_only,
         );
         creation_seen.warn_if_asked_options_are_not_kept(
             "page",
             state.merge_policy,
             state.join_retention_ms,
             state.loss_limits,
+            state.append_only,
         );
         let creation_named = hlc_is_named(creation_at, versions);
         if creation_named {
@@ -5814,6 +5821,7 @@ impl Engine {
                     created: Some(stage.created),
                     indexes: Vec::new(),
                 }),
+                state.append_only,
             ) {
                 Ok(Some(_)) => {
                     #[cfg(test)]

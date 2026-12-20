@@ -271,6 +271,7 @@ impl Engine {
             row.join_retention_ms,
             row.loss_limits,
             None,
+            row.append_only,
         );
         match made {
             Ok(InTxn::Created(mut meta, _)) => {
@@ -486,6 +487,7 @@ impl Engine {
             None,
             None,
             None,
+            false,
         );
         match made {
             Ok(InTxn::Created(mut meta, _)) => {

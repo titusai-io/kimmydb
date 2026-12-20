@@ -84,6 +84,7 @@ fn creation_of_the_shadow(at: Stamp, field: bool) -> OplogEntry {
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .expect("the creation encodes"),
         ),
@@ -121,6 +122,7 @@ fn the_shadows_row() -> BaseOptions {
         join_retention_ms: None,
         loss_limits: None,
         stage: None,
+        append_only: false,
     }
 }
 
@@ -318,6 +320,7 @@ fn pf4a_designed_red_a_carried_row_for_a_shadow_that_says_field_refuses_the_page
         join_retention_ms: Some(R),
         loss_limits: Some(LossLimits::DEFAULT),
         stage: None,
+        append_only: false,
     });
 }
 

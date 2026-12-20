@@ -142,6 +142,7 @@ fn field_body(r: u64, k: LossLimits) -> CollectionCreate {
         stage: None,
         indexes: Vec::new(),
         validator_changed: None,
+        append_only: false,
     }
 }
 
@@ -227,6 +228,7 @@ fn tie_two_creations_at_one_hlc_with_another_r_k_or_stage_leave_the_greater_enco
         stage: Some(StageInfo { deadline: Hlc::new(deadline_ms, 0) }),
         indexes: Vec::new(),
         validator_changed: None,
+        append_only: false,
     };
     let k4 = LossLimits { cap: 4, cut_bytes: 64 };
     let k8 = LossLimits { cap: 8, cut_bytes: 128 };
@@ -253,6 +255,7 @@ fn tie_two_creations_at_one_hlc_with_another_r_k_or_stage_leave_the_greater_enco
                 body.join_retention_ms,
                 body.loss_limits,
                 body.stage,
+                body.append_only,
             ))
             .expect("the row encodes")
         };
@@ -745,6 +748,7 @@ fn row5_a_creation_redelivered_after_its_row_committed_and_its_adoption_did_not_
         Some(172_800_000),
         Some(k),
         None,
+        false,
     );
     {
         let txn = m.begin_write(WriterHolder::Ddl).expect("a writer");

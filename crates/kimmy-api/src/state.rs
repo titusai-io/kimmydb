@@ -346,6 +346,7 @@ impl AppState {
             out_loss_records: self.engine.out_loss_records(),
             out_loss_dropped: self.engine.out_loss_dropped(),
             out_vector_config_discarded: self.engine.out_vector_config_discarded(),
+            append_only_replicated_mutations: self.engine.append_only_replicated_mutations(),
             out_target_changed: self.engine.out_target_changed(),
             out_unbound_stages: unbound_stages.count,
             out_oldest_unbound_stage_age_seconds: unbound_stages.oldest_age_secs,

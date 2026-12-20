@@ -11983,6 +11983,7 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_register_compacted_total",
         "kimmy_register_compacted_total",
         "kimmy_out_vector_config_discarded_total",
+        "kimmy_append_only_replicated_mutation_total",
         "kimmy_out_target_changed_total",
         "kimmy_out_target_changed_total",
         "kimmy_out_target_changed_total",

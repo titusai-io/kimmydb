@@ -363,6 +363,14 @@ impl TelemetryGuard {
             "Replicated vector configurations and removals this member discarded because a replacing $out has swapped the name. One per delivery. This member's own count.",
             |s| s.out_vector_config_discarded
         );
+        // `kimmy_append_only_replicated_mutation_total`: replicated update/replace applied to an append-only collection.
+        observe!(
+            u64_observable_counter,
+            "kimmy.append_only.replicated_mutation",
+            "{entry}",
+            "Replicated non-insert mutations (update or replace) applied to an append-only collection. Never refused on replication. This member's own count.",
+            |s| s.append_only_replicated_mutations
+        );
         // `kimmy_out_target_changed_total{what}` (ADR-272): one instrument per cause, in the order of `OUT_TARGET_CHANGE_KINDS`.
         observe!(
             u64_observable_counter,
@@ -3939,6 +3947,11 @@ mod tests {
         assert!(
             discarded.ends_with("|s|s.out_vector_config_discarded"),
             "kimmy.out_vector_config_discarded reads the discard count: {discarded}"
+        );
+        let ao_mut = instrument_call("kimmy.append_only.replicated_mutation");
+        assert!(
+            ao_mut.ends_with("|s|s.append_only_replicated_mutations"),
+            "kimmy.append_only.replicated_mutation reads the append-only mutation count: {ao_mut}"
         );
         for (slot, what) in kimmy_storage::OUT_TARGET_CHANGE_KINDS.iter().enumerate() {
             let name = format!("kimmy.out_target_changed.{what}");

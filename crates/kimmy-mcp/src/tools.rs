@@ -419,6 +419,9 @@ pub struct CreateCollectionArgs {
     pub database: String,
     /// Name for the new collection.
     pub name: String,
+    /// When true, creates an append-only collection (defaults merge policy to `document`).
+    #[serde(default)]
+    pub append_only: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -805,7 +808,20 @@ impl KimmyMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let auth = principal(&ctx)?;
-        render(&self.state, exec::create_collection(&self.state, &auth, &args.database, &args.name))
+        let result = if args.append_only {
+            exec::create_collection_with_options(
+                &self.state,
+                &auth,
+                &args.database,
+                &args.name,
+                None,
+                kimmy_core::MergePolicy::Document,
+                true,
+            )
+        } else {
+            exec::create_collection(&self.state, &auth, &args.database, &args.name)
+        };
+        render(&self.state, result)
     }
 
     /// Create a secondary index.

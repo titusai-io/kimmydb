@@ -184,6 +184,7 @@ fn a_local_creation_writes_the_options_row_of_its_collection() {
             join_retention_ms: None,
             loss_limits: None,
             stage: None,
+            append_only: false,
         }),
         "the creation's own Hlc and options, with the names of the creation"
     );
@@ -200,6 +201,7 @@ fn options(at_ms: u64, policy: MergePolicy, r: Option<u64>) -> BaseOptions {
         join_retention_ms: r,
         loss_limits: None,
         stage: None,
+        append_only: false,
     }
 }
 
@@ -256,6 +258,7 @@ fn a_creation_keeps_r_and_k_only_for_a_field_collection() {
         Some(5),
         None,
         None,
+        false,
     );
     assert_eq!(document.join_retention_ms, None, "a document collection has none");
     let field = BaseOptions::of_creation(
@@ -266,6 +269,7 @@ fn a_creation_keeps_r_and_k_only_for_a_field_collection() {
         Some(5),
         None,
         None,
+        false,
     );
     assert_eq!(field.join_retention_ms, Some(5), "a field collection keeps the creator's R");
 }
@@ -290,6 +294,7 @@ fn creation(by: &Engine, wall_ms: u64) -> OplogEntry {
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .expect("the creation encodes"),
         ),
@@ -1077,6 +1082,7 @@ fn a_joiner_from_a_member_whose_definition_lags_its_row_holds_the_later_at() {
         None,
         None,
         None,
+        false,
     );
     assert!(
         in_txn(&source, |txn| crate::register::note_base_options(txn, &later_options).unwrap()),
@@ -1629,6 +1635,7 @@ fn a_scoped_pull_merges_its_rows_on_its_first_page_though_it_ends_on_a_page_of_n
         None,
         None,
         None,
+        false,
     );
     assert!(
         in_txn(&source, |txn| crate::register::note_base_options(txn, &later_options).unwrap()),
@@ -1866,6 +1873,7 @@ fn field_creation(
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .expect("the creation encodes")

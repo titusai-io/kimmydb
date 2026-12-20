@@ -130,6 +130,7 @@ fn recreate_of(by: &Engine, wall_ms: u64) -> OplogEntry {
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .unwrap()

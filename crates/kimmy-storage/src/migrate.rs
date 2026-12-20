@@ -158,11 +158,18 @@ use crate::tables;
 /// the same: made by their first row, none in a store of schema 14. A tombstone keeps the `_id` of its document, whatever its
 /// collection's merge policy, from this release on: the one a store of schema 14 holds for a `document` collection's deleted document
 /// has an empty body, keeps no `_id`, and is read as it always was; no row changes.
-pub const SCHEMA_VERSION: u8 = 15;
+/// **16 lets a collection carry an optional `append_only` flag in its definition and base options.** Existing collections
+/// from a store or backup of schema 15 omit the field and default to `append_only: false`, so the step to 16 changes no
+/// row. 0.66.x does not know about `append_only` and would allow local mutations on an append-only collection, so the step
+/// records that a build of 0.67.0 opened the store and 0.66.x refuses it, and a backup taken of it, as a newer build's.
+/// This build upgrades a store or backup of schema 15 only: one of schema 14 (0.64.x) is upgraded by starting 0.66.x on it
+/// first.
+pub const SCHEMA_VERSION: u8 = 16;
 
-/// The oldest schema this build upgrades: the schema of the previous release, 0.64.x (every patch of it). A store or backup of this schema, or of any
-/// between it and [`SCHEMA_VERSION`], is brought to [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
-pub const UPGRADES_FROM: u8 = 14;
+/// The oldest schema this build upgrades: the schema of the previous release, 0.66.x (every patch of it, and 0.65.x which
+/// wrote the same schema). A store or backup of this schema, or of any between it and [`SCHEMA_VERSION`], is brought to
+/// [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
+pub const UPGRADES_FROM: u8 = 15;
 
 // A build upgrades a schema older than its own.
 const _: () = assert!(UPGRADES_FROM < SCHEMA_VERSION);
@@ -182,10 +189,9 @@ pub(crate) struct Step {
 
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
-    to: 15,
-    what: "records that 0.65.0 opened the store, whose stage rows can hold an abandon and whose swap loss records have tables of \
-           their own, made by their first row, and an oplog kind that tells of one; no row changes, the vector records held aside \
-           included",
+    to: 16,
+    what: "records that 0.67.0 opened the store, whose collections may carry an optional append_only flag (existing \
+           collections default to append_only = false); no row changes",
     rewrites: false,
     run: |_| Ok(()),
 }];
@@ -335,7 +341,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
     }
     let line = |release: &'static str| release.rsplit_once('.').map_or(release, |(line, _)| line);
     let previous = line(kimmy_core::build::UPGRADES_FROM_RELEASE);
-    let before = line(kimmy_core::build::SCHEMA_13_RELEASE);
+    let before = line(kimmy_core::build::SCHEMA_14_RELEASE);
     format!(
         "This build upgrades a store or backup that {previous}.x wrote (storage schema {UPGRADES_FROM}), and none older. This one is \
          {before}.x's (storage schema {found}), which {previous}.x upgrades: stop every member, start each on {previous}.x until it \
@@ -345,7 +351,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
 }
 
 // The release that wrote the schema before the previous release's, named by `no_upgrade_of`.
-const _: () = assert!(UPGRADES_FROM - 1 == 13);
+const _: () = assert!(UPGRADES_FROM - 1 == 14);
 
 /// How many reserved names a refusal lists before it says how many more there are.
 const RESERVED_LISTED: usize = 20;
@@ -829,7 +835,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
     }
@@ -951,7 +957,7 @@ mod tests {
     fn a_store_one_release_too_old_is_sent_to_the_previous_release_and_an_older_one_to_the_wipe() {
         let one_back = no_upgrade_of(UPGRADES_FROM - 1);
         assert!(one_back.contains(&format!("storage schema {}", UPGRADES_FROM - 1)), "{one_back}");
-        assert!(one_back.contains("start each on 0.64.x"), "{one_back}");
+        assert!(one_back.contains("start each on 0.66.x"), "{one_back}");
         assert!(one_back.contains("Nothing is wiped"), "{one_back}");
         assert!(!one_back.contains("wipe this data directory"), "{one_back}");
         assert_eq!(
@@ -971,7 +977,7 @@ mod tests {
         let one_back = BuildVersions {
             schema: UPGRADES_FROM - 1,
             upgrades_from: UPGRADES_FROM - 1,
-            written_by: kimmy_core::build::SCHEMA_13_RELEASE.into(),
+            written_by: kimmy_core::build::SCHEMA_14_RELEASE.into(),
             ..BuildVersions::ours()
         };
         {
@@ -1070,8 +1076,8 @@ mod tests {
                 "premise: the stage's row, holding no abandon"
             );
         }
-        assert_eq!(meta_schema(&path), Some(14), "premise: a store of schema 14");
-        let engine = Engine::open(&path).expect("a store of schema 14 is upgraded");
+        assert_eq!(meta_schema(&path), Some(UPGRADES_FROM), "premise: a store of schema 15");
+        let engine = Engine::open(&path).expect("a store of schema 15 is upgraded");
         assert_eq!(
             stored_version(engine.db()).unwrap(),
             Some(SCHEMA_VERSION),
@@ -1110,7 +1116,7 @@ mod tests {
                 assert!(why.contains(&format!("storage schema {SCHEMA_VERSION}")), "{why}");
             }
             Err(other) => panic!("refused with the wrong error: {other}"),
-            Ok(_) => panic!("a build of schema 14 opened a store of schema 15"),
+            Ok(_) => panic!("a build of schema 15 opened a store of schema 16"),
         }
         assert!(snapshot(&path) == before, "the store or its sidecar changed");
     }

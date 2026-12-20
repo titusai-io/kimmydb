@@ -420,6 +420,10 @@ pub struct Engine {
     /// Replicated vector configurations (and removals of one) this member discarded because a replacing `$out` has swapped the name
     /// (`kimmy_out_vector_config_discarded_total`, ADR-272, decision 12): one per delivery. Per member, since start, in no state and no digest.
     out_vector_config_discarded: std::sync::atomic::AtomicU64,
+    /// Replicated non-insert mutations (`Update` or `Replace`) applied to an `append_only` collection
+    /// (`kimmy_append_only_replicated_mutation_total`): e.g. from a concurrent creation race before options converged.
+    /// Per member, since start, in no state and no digest.
+    append_only_replicated_mutations: std::sync::atomic::AtomicU64,
     /// The applies in flight that can change the applied register state the observe-only state check hashes
     /// ([`crate::register_detector::ApplyFence`]). In memory only.
     register_apply_fence: crate::register_detector::ApplyFence,
@@ -1494,6 +1498,9 @@ pub(crate) struct WriteTxn<'a> {
     /// (settled swapped names, created stages, buried stages): refreshed per name after commit
     /// instead of rescanning the whole catalogue.
     unbound_stages_touched: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// Replicated non-insert mutations applied to an `append_only` collection in this transaction;
+    /// flushed into `Engine::append_only_replicated_mutations` once the commit lands.
+    append_only_replicated_mutations: std::sync::atomic::AtomicU64,
 }
 
 impl WriteTxn<'_> {
@@ -1529,6 +1536,11 @@ impl WriteTxn<'_> {
     /// Record that `(db, logical)` may have gained, lost, bound, or buried an unbound stage in this transaction.
     pub(crate) fn note_unbound_stage_logical(&self, db: &str, logical: &str) {
         self.unbound_stages_touched.lock().insert((db.to_string(), logical.to_string()));
+    }
+
+    /// Record a replicated non-insert mutation applied to an `append_only` collection in this transaction.
+    pub(crate) fn note_append_only_replicated_mutation(&self) {
+        self.append_only_replicated_mutations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Hold every burial's purge in this transaction at `u64::MAX` in `PURGE_NOT_BEFORE` until the
@@ -1849,6 +1861,8 @@ impl WriteTxn<'_> {
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
             let aside_adding = aside_moved > 0 || aside_docs_moved > 0;
+            let append_only_mutations =
+                self.append_only_replicated_mutations.load(std::sync::atomic::Ordering::Relaxed);
             if aside_adding {
                 engine.aside_inserting.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1870,6 +1884,11 @@ impl WriteTxn<'_> {
                 });
             }
             engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if append_only_mutations != 0 {
+                engine
+                    .append_only_replicated_mutations
+                    .fetch_add(append_only_mutations, std::sync::atomic::Ordering::Relaxed);
+            }
             if !docs_touched.is_empty() {
                 let mut gens = engine.docs_generations.lock();
                 for id in docs_touched {
@@ -2727,6 +2746,7 @@ impl Engine {
             conflicts_resolved: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             out_swaps: std::sync::atomic::AtomicU64::new(0),
             out_vector_config_discarded: std::sync::atomic::AtomicU64::new(0),
+            append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             register_apply_fence: crate::register_detector::ApplyFence::default(),
             state_skipped_busy: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -3786,6 +3806,12 @@ impl Engine {
     /// (`kimmy_out_vector_config_discarded_total`): one for each delivery, a configuration and a removal alike. This member's own count.
     pub fn out_vector_config_discarded(&self) -> u64 {
         self.out_vector_config_discarded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Replicated non-insert mutations (`Update` or `Replace`) applied to an `append_only` collection since start
+    /// (`kimmy_append_only_replicated_mutation_total`). This member's own count.
+    pub fn append_only_replicated_mutations(&self) -> u64 {
+        self.append_only_replicated_mutations.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// State checks this member did not run because an apply that can change the applied register state was in flight while it
@@ -6773,6 +6799,7 @@ impl Engine {
             collection_ids_added: Default::default(),
             collection_ids_removed: Default::default(),
             unbound_stages_touched: Default::default(),
+            append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -7298,6 +7325,18 @@ impl Engine {
         policy: kimmy_core::MergePolicy,
         validator: Option<kimmy_core::ValidatorSpec>,
     ) -> Result<CollectionMeta> {
+        self.create_collection_with_options(db, name, policy, validator, false)
+    }
+
+    /// Create a collection with explicit merge policy, optional validator, and `append_only` mode.
+    pub fn create_collection_with_options(
+        &self,
+        db: &str,
+        name: &str,
+        policy: kimmy_core::MergePolicy,
+        validator: Option<kimmy_core::ValidatorSpec>,
+        append_only: bool,
+    ) -> Result<CollectionMeta> {
         CoreError::refuse_stage_name(name)?; // ADR-272, decision 15: first, on the name alone, before any lookup or state-dependent refusal
         self.refuse_ddl_if_own_stamps_would_be_refused()?; // U1 (b): a schema change fails closed when this member's stamps will be refused
         CoreError::validate_name(db)?;
@@ -7321,6 +7360,7 @@ impl Engine {
                 (policy.fixed_for(name) == kimmy_core::MergePolicy::Field)
                     .then(|| self.default_loss_limits()),
                 None,
+                append_only,
             )?
             .expect("a creation that judges nothing history always creates"))
     }
@@ -7403,6 +7443,7 @@ impl Engine {
             join_retention_ms,
             loss_limits,
             Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None, indexes }),
+            target.as_ref().is_some_and(|t| t.append_only),
         );
         if created.is_err() && fresh {
             self.stage_book.settle(&noted.0, &noted.1);
@@ -7475,9 +7516,19 @@ impl Engine {
                 return Ok(Some(meta));
             };
             let held = crate::register::BaseOptions::of_meta(&meta);
-            if (held.at, held.merge_policy, held.join_retention_ms, held.loss_limits)
-                == (row.at, row.merge_policy, row.join_retention_ms, row.loss_limits)
-            {
+            if (
+                held.at,
+                held.merge_policy,
+                held.join_retention_ms,
+                held.loss_limits,
+                held.append_only,
+            ) == (
+                row.at,
+                row.merge_policy,
+                row.join_retention_ms,
+                row.loss_limits,
+                row.append_only,
+            ) {
                 return Ok(Some(meta));
             }
             Self::require_join_retention(
@@ -7492,9 +7543,10 @@ impl Engine {
             if !vector_meta::is_shadow(name) {
                 meta.merge_policy_at = Some(row.at);
             }
-            // R and K follow the creation that wins, as the policy does: both belong to it, and the row keeps them for a `field` collection only.
+            // R, K, and append_only follow the creation that wins, as the policy does.
             meta.join_retention_ms = row.join_retention_ms;
             meta.loss_limits = row.loss_limits;
+            meta.append_only = row.append_only;
             let txn = self.begin_write(WriterHolder::Ddl)?;
             if !Self::definition_is(&txn, &read)? {
                 txn.abort()?;
@@ -7539,6 +7591,7 @@ impl Engine {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -7575,6 +7628,7 @@ impl Engine {
                 None,
                 None,
                 None,
+                false,
             )?
             .expect("a creation that judges nothing history always creates"))
     }
@@ -7596,6 +7650,7 @@ impl Engine {
         join_retention_ms: Option<u64>,
         loss_limits: Option<kimmy_core::LossLimits>,
         stage: Option<StageArg>,
+        append_only: bool,
     ) -> Result<Option<CollectionMeta>> {
         // A creation over a dropped life's rows is refused inside the
         // transaction, below: see `create_collection_in_txn` (ADR-189).
@@ -7630,6 +7685,7 @@ impl Engine {
                 policy,
                 join_retention_ms,
                 loss_limits,
+                append_only,
             );
         }
         // The stamp is minted *after* the writer is held, never before
@@ -7660,6 +7716,7 @@ impl Engine {
             join_retention_ms,
             loss_limits,
             stage,
+            append_only,
         ) {
             Ok(InTxn::Created(mut meta, logged)) => {
                 let stage_info = meta.stage.map(|kept| kept.info);
@@ -7698,6 +7755,7 @@ impl Engine {
                             join_retention_ms,
                             loss_limits,
                             stage_info,
+                            append_only,
                         ),
                     )?;
                 }
@@ -7774,9 +7832,11 @@ impl Engine {
         join_retention_ms: Option<u64>,
         loss_limits: Option<kimmy_core::LossLimits>,
         stage: Option<StageArg>,
+        append_only: bool,
     ) -> Result<InTxn> {
-        // System collections and vector shadows are `document`, whatever was asked.
+        // System collections and vector shadows are `document` and never append-only, whatever was asked.
         let policy = policy.fixed_for(name);
+        let append_only = kimmy_core::append_only_fixed_for(append_only, name);
         Self::require_join_retention(db, name, policy, join_retention_ms, loss_limits)?;
         let id = CollectionId::derive(db, name);
         let (meta, stamp) = {
@@ -7980,6 +8040,7 @@ impl Engine {
             let mut meta =
                 CollectionMeta::new(id, db, name, origin.unwrap_or(stamp.hlc), incarnation_floor);
             meta.merge_policy = policy;
+            meta.append_only = append_only;
             meta.merge_policy_at = Some(origin.unwrap_or(stamp.hlc));
             // R is the creator's, carried by the creation: a `field` collection created here takes this
             // member's default (its caller passed it), one created from an entry or a page takes the value
@@ -8098,6 +8159,7 @@ impl Engine {
                     // what they always were
                     indexes: if meta.stage.is_some() { meta.indexes.clone() } else { Vec::new() },
                     validator_changed: meta.stage.and(meta.validator_changed),
+                    append_only: meta.append_only,
                 },
             )?;
             append_oplog(txn, &entry)?;
@@ -8180,6 +8242,7 @@ impl Engine {
         policy: kimmy_core::MergePolicy,
         join_retention_ms: Option<u64>,
         loss_limits: Option<kimmy_core::LossLimits>,
+        append_only: bool,
     ) -> Result<Option<CollectionMeta>> {
         use kimmy_core::register_state::Ready;
         // a recreation is a swap's mint
@@ -8209,6 +8272,7 @@ impl Engine {
             join_retention_ms,
             loss_limits,
             None,
+            append_only,
         )? {
             InTxn::Created(meta, logged) => {
                 crate::register::put(
@@ -10767,6 +10831,7 @@ impl PendingBind {
 /// validator (schema, level, and action).
 fn target_options_equal(stage: &CollectionMeta, target: &CollectionMeta) -> bool {
     stage.merge_policy == target.merge_policy
+        && stage.append_only == target.append_only
         && stage.join_retention_ms == target.join_retention_ms
         && stage.loss_limits == target.loss_limits
         && match (&stage.validator, &target.validator) {

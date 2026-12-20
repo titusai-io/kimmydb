@@ -95,7 +95,7 @@ const MAY_DIFFER: &[(u8, &str)] = &[(T_META, "format_version"), (T_META, "gc:tom
 const RESTORE_MAY_DIFFER: &[(u8, &str)] = &[(T_META, "epoch"), (T_META, "founding_epoch")];
 
 /// The backup records the steps rewrite, by table tag and key prefix. Each is checked by [`check_steps`]. None: the step to
-/// schema 15 changes no row.
+/// schema 16 changes no row.
 const STEP_CHANGES: &[(u8, &[u8])] = &[];
 
 /// The tables the single node's seed must leave rows in, by backup tag, so that the comparison covers each (vectors are
@@ -143,10 +143,14 @@ const NOT_SEEDED: &[(u8, &str)] = &[
          the set of another life that stands, which a single node's own writes never do",
     ),
     (27, "the documents with vector records aside, as 26"),
+    (28, "swap loss records in effect: written only for a write lost to a replacing $out"),
+    (29, "swap loss records held pending burial, as 28"),
+    (30, "retained versions of a swap-buried physical, as 28"),
+    (31, "swap late-write evaluation watermarks, as 28"),
 ];
 
 /// Every tag a backup of the previous release can carry (backup.rs; 9 was never used).
-const BACKUP_TAGS: std::ops::RangeInclusive<u8> = 1..=27;
+const BACKUP_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
 
 #[test]
 fn every_backup_table_is_seeded_or_named_as_not() {
@@ -1080,31 +1084,35 @@ fn check_steps(before: &Backup, after: &Backup) {
     }
 }
 
-/// The checks of what a client reads or a store keeps where this build changes it on purpose: a delete keeps the `_id` of its
-/// document whatever its collection's merge policy, and the tombstone the previous release left of a deleted document, which
-/// keeps none, still hides it.
+/// The checks of what a client reads or a store keeps where this build changes it on purpose:
+/// existing collections from 0.66.x default to `appendOnly: false`, and new `appendOnly: true`
+/// collections refuse local mutations while accepting inserts.
 async fn check_step_answers(api: &Api) {
     let (status, _) = api.call("GET", "/v1/db/shop/coll/orders/docs/7", None).await;
     assert_eq!(status, 404, "the previous release's tombstone still hides its document");
-    let (_, before) = api.settled_backup().await;
-    api.ok("DELETE", "/v1/db/shop/coll/orders/docs/1", Value::Null).await;
-    let (_, after) = api.settled_backup().await;
-    let held = before.keyed();
-    let changed: Vec<Vec<u8>> = after
-        .keyed()
-        .into_iter()
-        .filter(|((tag, key), value)| {
-            *tag == T_DOCS && held.get(&(*tag, key.clone())) != Some(value)
-        })
-        .map(|(_, value)| value)
-        .collect();
-    let [tombstone] = changed.as_slice() else {
-        panic!("a delete changes one document row: {changed:?}")
-    };
-    assert!(
-        contains(tombstone, b"_id\x00") && !contains(tombstone, b"a-1"),
-        "this build's tombstone keeps the _id and nothing of the document: {tombstone:?}"
+    let (status, desc) = api.call("GET", "/v1/db/shop/coll/orders/describe", None).await;
+    assert_eq!(status, 200, "describe of upgraded collection: {desc}");
+    assert_eq!(
+        desc["appendOnly"],
+        json!(false),
+        "collections upgraded from schema 15 default to appendOnly: false: {desc}"
     );
+    let created = api
+        .ok("POST", "/v1/db/shop/collections", json!({ "name": "events_ao", "appendOnly": true }))
+        .await;
+    assert_eq!(created["appendOnly"], json!(true), "{created}");
+    assert_eq!(created["mergePolicy"], json!("document"), "{created}");
+    api.ok("POST", "/v1/db/shop/coll/events_ao/docs", json!({ "_id": "e1", "v": 1 })).await;
+    let (status, err) = api
+        .call(
+            "POST",
+            "/v1/db/shop/coll/events_ao/update",
+            Some(&json!({ "filter": { "_id": "e1" }, "update": { "$set": { "v": 2 } } })),
+        )
+        .await;
+    assert_eq!(status, 400, "appendOnly collection refuses update: {err}");
+    assert_eq!(err["error"], json!("append_only_collection"), "{err}");
+    api.ok("DELETE", "/v1/db/shop/coll/events_ao", Value::Null).await;
 }
 
 #[tokio::test]

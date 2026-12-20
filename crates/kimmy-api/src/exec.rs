@@ -128,6 +128,53 @@ pub(crate) fn authorize_resolved(
     collection_via(state, db, coll, action == Action::Write)
 }
 
+/// Authorize a document deletion (`delete_by_id` or `delete`).
+///
+/// On an ordinary collection, deletion requires `Action::Write`. On an `append_only` collection,
+/// `Action::Write` is insert-only and deletion requires `Action::Ddl` (for operational erasure /
+/// GDPR deletion). Checking `Write || Ddl` before resolving preserves non-existence privacy for
+/// callers holding neither grant, and resolving through `collection_via(..., true)` enforces the
+/// swap-register write guard uniformly.
+fn authorize_delete(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+) -> Result<CollectionMeta, ApiError> {
+    if !auth.0.can(Action::Write, db, Some(coll)) && !auth.0.can(Action::Ddl, db, Some(coll)) {
+        auth.require(Action::Write, db, Some(coll))?;
+    }
+    if kimmy_core::vector_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
+    let meta = collection_via(state, db, coll, true)?.meta;
+    if meta.append_only {
+        if !auth.0.can(Action::Ddl, db, Some(coll)) {
+            return Err(ApiError::append_only_collection(format!(
+                "collection `{db}`.`{coll}` is append-only; deleting documents requires the `ddl` action"
+            )));
+        }
+    } else {
+        auth.require(Action::Write, db, Some(coll))?;
+    }
+    Ok(meta)
+}
+
+/// Refuse a mutating local write targeting an `append_only` collection.
+fn refuse_if_append_only(
+    meta: &CollectionMeta,
+    db: &str,
+    coll: &str,
+    op: &str,
+) -> Result<(), ApiError> {
+    if meta.append_only {
+        return Err(ApiError::append_only_collection(format!(
+            "{op} is not allowed on append-only collection `{db}`.`{coll}`; only insert operations are permitted"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a paged cursor this member cannot continue (ADR-272, decision 10).
 ///
 /// A cursor issued on a replacement the name is no longer served by is a `400`, like every other
@@ -314,6 +361,19 @@ pub fn create_collection_validated(
     validator: Option<kimmy_core::ValidatorSpec>,
     policy: kimmy_core::MergePolicy,
 ) -> Result<Value, ApiError> {
+    create_collection_with_options(state, auth, db, name, validator, policy, false)
+}
+
+/// [`create_collection_validated`] with explicit `append_only` mode.
+pub fn create_collection_with_options(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    name: &str,
+    validator: Option<kimmy_core::ValidatorSpec>,
+    policy: kimmy_core::MergePolicy,
+    append_only: bool,
+) -> Result<Value, ApiError> {
     let _span = op_span("create_collection", db, Some(name)).entered();
     auth.require(Action::Ddl, db, Some(name))?;
     if let Some(spec) = &validator {
@@ -324,10 +384,15 @@ pub fn create_collection_validated(
     // the single writer for the whole of the request's budget. A handler that
     // holds a worker stalls every task queued on it (ADR-153).
     let meta = kimmy_storage::blocking(|| {
-        state.engine.create_collection_with_policy(db, name, policy, validator)
+        state.engine.create_collection_with_options(db, name, policy, validator, append_only)
     })?;
     // The name the client asked for: a recreate of a swapped name made a physical collection of another name, which no client sees
-    Ok(json!({ "created": name, "id": meta.id.0, "mergePolicy": meta.merge_policy.as_str() }))
+    Ok(json!({
+        "created": name,
+        "id": meta.id.0,
+        "mergePolicy": meta.merge_policy.as_str(),
+        "appendOnly": meta.append_only,
+    }))
 }
 
 /// The id a drop of `db.coll` strands a vector index under.
@@ -1714,6 +1779,7 @@ pub fn replace(
 ) -> Result<Value, ApiError> {
     let _span = op_span("replace", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
+    refuse_if_append_only(&meta, db, coll, "replace")?;
     let doc_id = parse_id(id)?;
     let doc = json_to_document(document)?;
     let expected = parse_if_version(&meta, params.if_stamp.as_deref())?;
@@ -1756,7 +1822,7 @@ pub fn delete_by_id(
     if_stamp: Option<&str>,
 ) -> Result<Value, ApiError> {
     let _span = op_span("delete_by_id", db, Some(coll)).entered();
-    let meta = authorize(state, auth, Action::Write, db, coll)?;
+    let meta = authorize_delete(state, auth, db, coll)?;
     let doc_id = parse_id(id)?;
     let expected = parse_if_version(&meta, if_stamp)?;
     // The tombstone's stamp, reported as every other write reports the
@@ -1834,6 +1900,7 @@ pub fn update(
     let _deadline = crate::limits::deadline_scope();
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
+    refuse_if_append_only(&meta, db, coll, "update")?;
     let filter = parse_filter(params.filter.as_ref())?;
     let update = parse_update(update_json, &params.array_filters)?;
     let expected = params.expected(&meta)?;
@@ -2204,6 +2271,7 @@ pub fn find_and_modify(
     // written, so a stop there writes nothing (ADR-266).
     let _deadline = crate::limits::deadline_scope();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
+    refuse_if_append_only(&meta, db, coll, "find_and_modify")?;
 
     // Mutually exclusive rather than silently preferring one: a request that
     // asks to both change and remove a document has no defensible reading.
@@ -2413,7 +2481,7 @@ pub fn delete(
     // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
     let _deadline = crate::limits::deadline_scope();
     let (multi, explain) = (params.multi, params.explain);
-    let meta = authorize(state, auth, Action::Write, db, coll)?;
+    let meta = authorize_delete(state, auth, db, coll)?;
     let filter = parse_filter(params.filter.as_ref())?;
     let expected = params.expected(&meta)?;
     let stop_after = if multi { None } else { Some(1) };
@@ -4149,6 +4217,9 @@ pub(crate) fn plan_sink(
         }
         Err(e) => return Err(e.into()),
     };
+    if let Some(meta) = &existing {
+        refuse_if_append_only(meta, target_db, target_coll, name)?;
+    }
     let replacing = match (is_out, &existing) {
         (true, Some(meta)) => collection_has_any_doc(state, meta)?,
         _ => false,
@@ -4345,6 +4416,7 @@ fn write_sink(
                 ..
             })) => {
                 let meta = collection(state, &db, &coll)?;
+                refuse_if_append_only(&meta, &db, &coll, stage.name())?;
                 if is_out {
                     not_empty(&meta)?;
                 }

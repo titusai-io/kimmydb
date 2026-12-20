@@ -351,6 +351,7 @@ impl crate::Engine {
                     None,
                     None,
                     None,
+                    false,
                 )),
                 Configured::FromEntry(stamp) => Some(self.create_collection_in_txn(
                     &txn,
@@ -365,6 +366,7 @@ impl crate::Engine {
                     None,
                     None,
                     None,
+                    false,
                 )),
                 // A sweep only turns a configuration off, and never configures.
                 Configured::FromSnapshot { .. } | Configured::Swept(_) => None,
@@ -385,6 +387,7 @@ impl crate::Engine {
                         None,
                         None,
                         None,
+                        false,
                     ),
                 )?;
             }
