@@ -1,6 +1,7 @@
 //! `kimmyd` — the KimmyDB server.
 
 mod aggmem;
+mod allocator;
 mod cli;
 mod config;
 mod facts;
@@ -26,6 +27,11 @@ use crate::cli::{Cli, Command};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    // On Linux this was already applied before mimalloc's own constructor via
+    // `.init_array.00100`; calling it again here is idempotent and covers
+    // non-Linux targets (ADR-288).
+    allocator::ensure_thp_default();
+
     let cli = Cli::parse();
 
     // Resolve and validate configuration before starting the runtime, so a

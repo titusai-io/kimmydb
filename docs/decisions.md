@@ -33136,3 +33136,59 @@ parent's, and a retention pass between the two pages took them.
   keeps the contributor rule ([Storage](storage.md#changing-what-is-stored-contributor-rule), `migrate.rs`): no stored
   row changes form or meaning, the old rule's outcomes are 0.63.0's documented limit with its client heal, and no step
   could derive them again, since the refusals were named and served to peers and the entries may be collected.
+
+## ADR-288 — `kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default
+
+**Status:** accepted, for 0.68.0. Amends [ADR-117](#adr-117--kimmyd-sets-mimalloc-as-its-global-allocator). What an
+operator sees is in [Operations](operations.md).
+
+**Context.** `kimmyd` links mimalloc 3.x as its `#[global_allocator]` (ADR-117). On Linux, mimalloc defaults
+`mi_option_allow_thp` to `1` and advises large arena mappings with `MADV_HUGEPAGE`. After traffic drops and mimalloc
+purges unused slices with `MADV_DONTNEED`, Linux's `khugepaged` scans those mappings and collapses sparse ranges back
+into 2 MiB anonymous huge pages, refilling purged holes and inflating idle RSS.
+
+Two rounds of controlled Linux measurements confirmed the mechanism and ruled out a throughput regression:
+- A drop-and-idle investigation (2026-10-02) confirmed no heap leak and reproduced the `khugepaged` refill (`255–320 MiB`
+  post-drop idle anonymous RSS ramp on 2 of 3 default runs vs `0.0 MiB` on every `MIMALLOC_ALLOW_THP=0` run).
+- An interleaved A/B/A/B/A/B benchmark on `0.67.0` (`n = 3` per arm, 2026-12-20) showed all 7 write and read workloads
+  within `±2%` measurement noise (bulk insert `+0.3%`, single insert `+2.0%`, bulk update `+2.4%`, cold-to-warm range
+  `find` `-2.05%`, 10k+`$group` aggregation `-1.56%`, point reads `+0.65%`, warm range `find` `+0.99%`), while lowering
+  RSS by `-81 MiB` during active reads and `-119.25 MiB` at steady-state post-drop (`269.65` vs `388.90 MiB`), completely
+  eliminating the `+89.4 MiB` idle `khugepaged` refill (`AnonHugePages = 0.00 MiB`).
+
+Separately, memory-sizing analysis established that each cached redb page is stored as an `Arc<[u8]>` whose 16-byte
+header places power-of-two pages into mimalloc's `1.25×` size class (so `storage.cache_bytes = 256 MiB` occupies
+`~320 MiB` resident when full). [Operations](operations.md) now documents that `~1.25×` envelope explicitly.
+
+**Decision.**
+1. `crates/kimmyd/src/allocator.rs` calls `mi_option_set_default(mi_option_allow_thp, 0)` before mimalloc's own process
+   initializer (`_mi_auto_process_init`) runs. On Linux ELF, the hook is registered in `.init_array.00100`, which
+   executes strictly before mimalloc's constructor under both GCC (plain `.init_array`) and Clang (`.init_array.00101`),
+   and runs under both glibc and static musl (which iterates `.init_array` and does not run `.preinit_array`).
+2. Because `mi_option_set_default` updates `mi_options[mi_option_allow_thp].value` to `0` while leaving
+   `desc->init == MI_OPTION_UNINIT`, mimalloc's `_mi_options_init` still reads `MIMALLOC_ALLOW_THP` from the environment:
+   - Unset: `allow_thp` stays `0`, mimalloc's `_mi_prim_mem_init` calls `prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)` before
+     creating the first OS mapping, and `unix_mmap` skips `madvise(..., MADV_HUGEPAGE)`.
+   - Set explicitly (e.g. `MIMALLOC_ALLOW_THP=1`, `true`, `yes`, `on`): mimalloc applies the operator's value and leaves
+     THP enabled.
+3. Non-Linux targets invoke the same idempotent `mi_option_set_default` at the start of `main()`.
+4. `MIMALLOC_PURGE_DELAY` stays at mimalloc's default: benchmarking `MIMALLOC_PURGE_DELAY=0` regressed range `find`
+   throughput by `-26%` to `-27%` for only `-11 MiB` of RSS savings.
+
+**Alternatives rejected.**
+- *Enabling `libmimalloc-sys`'s `no_thp` Cargo feature:* `libmimalloc-sys` 0.1.49 defines `-DMI_NO_THP=1` rather than
+  `-DMI_DEFAULT_ALLOW_THP=0`. That only compiles out `madvise(..., MADV_HUGEPAGE)` while leaving `mi_option_allow_thp`
+  defaulted to `1`, skipping `prctl(PR_SET_THP_DISABLE, 1, ...)` (allowing `khugepaged` to collapse anonymous mappings
+  on hosts with THP set to `always`) and preventing `MIMALLOC_ALLOW_THP=1` from opting back in.
+- *Calling `mi_option_set` / `mi_option_disable` inside `main()`:* too late. Rust's `#[global_allocator]` and mimalloc's
+  C constructor `_mi_auto_process_init` run before `main()`, so `_mi_prim_mem_init` would already have skipped
+  `PR_SET_THP_DISABLE`, initial OS mappings would already have received `MADV_HUGEPAGE`, and `MIMALLOC_VERBOSE=1`
+  would already have printed `option 'allow_thp': 1`.
+- *Setting `MIMALLOC_PURGE_DELAY=0`:* unacceptable `-26%` to `-27%` range-`find` throughput regression.
+
+**Costs.**
+- `crates/kimmyd/src/allocator.rs` carries the mimalloc 3.3.2 enum discriminant `MI_OPTION_ALLOW_THP = 43` because
+  `libmimalloc-sys` does not export a Rust constant for `mi_option_allow_thp` (even under its `extended` feature).
+  Mimalloc preserves `mi_option_t` indices across releases by keeping retired slots as `mi_option_deprecated_*`, and
+  `crates/kimmyd/tests/mimalloc_thp.rs` asserts the exact enum index against `MIMALLOC_VERBOSE=1` output so any future
+  ABI shift fails CI immediately.
