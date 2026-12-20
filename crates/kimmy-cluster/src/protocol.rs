@@ -2987,7 +2987,7 @@ mod tests {
     #[tokio::test]
     async fn notify_round_trips_and_protocol_8_refuses_protocol_7() {
         assert_eq!(PROTOCOL, 8);
-        assert_eq!(SCHEMA, 15, "protocol 8 keeps storage schema at 15");
+        assert_eq!(SCHEMA, 16, "0.67.0 pairs protocol 8 with storage schema 16");
 
         let fault = release_fault(Some(7));
         assert!(
