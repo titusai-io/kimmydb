@@ -117,6 +117,13 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// work so no single hot subscription can monopolise the dispatcher.
 const DEFAULT_MAX_ROUNDS_PER_TICK: usize = 64;
 
+/// Maximum consecutive quiet or filtered-out windows a single subscription may scan
+/// and coalesce into one progress or coverage write within a single round of a tick.
+///
+/// Bounds per-subscription Phase 1 scan time while avoiding replicated progress writes
+/// on every 256-row window during a long quiet or filtered drain burst.
+const MAX_SKIP_WINDOWS_PER_ROUND: usize = 16;
+
 /// Maximum wall-clock time a dispatcher tick spends starting follow-up drain rounds.
 ///
 /// Kept strictly below [`TICK`] so the dispatcher returns to its `Waiting` phase and
@@ -126,6 +133,7 @@ const DEFAULT_TICK_DRAIN_BUDGET: Duration = Duration::from_millis(1_500);
 const _: () = {
     assert!(DEFAULT_TICK_DRAIN_BUDGET.as_millis() < TICK.as_millis());
     assert!(DEFAULT_MAX_ROUNDS_PER_TICK >= 1);
+    assert!(MAX_SKIP_WINDOWS_PER_ROUND >= 1);
 };
 
 /// What one node will spend on delivery.
@@ -2291,6 +2299,7 @@ fn keeping_alone(
         ended_through: None,
         span: SpanTold::default(),
         may_continue: false,
+        rounds_used: 1,
         job,
     }
 }
@@ -2380,6 +2389,7 @@ fn empty_delivery(
         ended_through: None,
         span: SpanTold::default(),
         may_continue: false,
+        rounds_used: 1,
         job,
     }
 }
@@ -2474,6 +2484,7 @@ fn bare_alone(
         ended_through,
         span: span.clone(),
         may_continue: false,
+        rounds_used: 1,
         job,
     }
 }
@@ -3274,6 +3285,9 @@ struct Planned {
     /// Whether this subscription may drain another window within the same tick once this
     /// delivery is accepted and its progress recorded.
     may_continue: bool,
+    /// Number of windows scanned in Phase 1 (coalesced quiet/filtered windows plus this batch)
+    /// to charge against [`Limits::max_rounds_per_tick`].
+    rounds_used: usize,
 }
 
 /// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
@@ -3435,15 +3449,28 @@ pub async fn dispatch_tick(
     dispatch_tick_owned(state, client, policy, &owners, backoff, limits).await
 }
 
+/// Why a round stopped early, if it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    /// Round completed normally.
+    None,
+    /// Node is shutting down or test `stop_after_accept` hook stopped early: do not record a cycle.
+    Silent,
+    /// Round aborted early on a local fault (`load_jobs` or `write_the_rewind`): record a bad
+    /// cycle only if no local steps succeeded across the tick.
+    LocalFault,
+}
+
 /// Result of one single plan-deliver-apply round.
 struct RoundReport {
     outcome: DispatchOutcome,
     /// Subscriptions that made strict forward progress and still have more work
     /// ahead in the oplog, eligible for a follow-up round in the same tick.
     more_work: std::collections::HashSet<String>,
-    /// True when the round ended early (node stopping, unreadable registry,
-    /// unwritable rewind document, or test `stop_after_accept` hook triggered).
-    stopped: bool,
+    /// Number of windows scanned in this round per subscription that wants to continue.
+    rounds_consumed: std::collections::HashMap<String, usize>,
+    /// Whether the round ended early and how the caller should report `class_step::cycle`.
+    stop_reason: StopReason,
     local_faults: u64,
     local_oks: u64,
     read_failed: bool,
@@ -3466,20 +3493,31 @@ pub async fn dispatch_tick_owned(
 ) -> DispatchOutcome {
     use kimmy_storage::class_step;
     let max_rounds = limits.max_rounds_per_tick.max(1);
+    let max_skip_windows = max_rounds.min(MAX_SKIP_WINDOWS_PER_ROUND);
     let started = std::time::Instant::now();
+    let tick_deadline = started + limits.tick_drain_budget;
     let mut total = DispatchOutcome::default();
     let mut total_local_faults = 0u64;
     let mut total_local_oks = 0u64;
     let mut rounds_used: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    let mut eligible: Option<std::collections::HashSet<String>> = None;
+    let mut round_budgets: Option<std::collections::HashMap<String, usize>> = None;
     let mut carried_backlog_ms = 0u64;
     let mut any_read_failed = false;
 
     loop {
-        let round =
-            dispatch_round_owned(state, client, policy, owners, backoff, limits, eligible.as_ref())
-                .await;
+        let round = dispatch_round_owned(
+            state,
+            client,
+            policy,
+            owners,
+            backoff,
+            limits,
+            round_budgets.as_ref(),
+            max_skip_windows,
+            Some(tick_deadline),
+        )
+        .await;
         total.delivered += round.outcome.delivered;
         total.failed += round.outcome.failed;
         total.skipped_not_owner += round.outcome.skipped_not_owner;
@@ -3489,8 +3527,13 @@ pub async fn dispatch_tick_owned(
         total_local_oks += round.local_oks;
         any_read_failed |= round.read_failed;
 
-        if round.stopped {
-            return total;
+        match round.stop_reason {
+            StopReason::Silent => return total,
+            StopReason::LocalFault => {
+                class_step::cycle(total_local_faults > 0 && total_local_oks == 0);
+                return total;
+            }
+            StopReason::None => {}
         }
 
         carried_backlog_ms = carried_backlog_ms.max(round.stalled_backlog_ms);
@@ -3499,18 +3542,19 @@ pub async fn dispatch_tick_owned(
             state.metrics.set_webhook_backlog(effective_backlog_ms / 1_000);
         }
 
-        let mut next_eligible = std::collections::HashSet::new();
+        let mut next_budgets = std::collections::HashMap::new();
         for id in round.more_work {
+            let consumed = round.rounds_consumed.get(&id).copied().unwrap_or(1);
             let count = rounds_used.entry(id.clone()).or_insert(0);
-            *count += 1;
+            *count += consumed;
             if *count < max_rounds {
-                next_eligible.insert(id);
+                next_budgets.insert(id, max_rounds - *count);
             }
         }
-        if next_eligible.is_empty() || started.elapsed() >= limits.tick_drain_budget {
+        if next_budgets.is_empty() || std::time::Instant::now() >= tick_deadline {
             break;
         }
-        eligible = Some(next_eligible);
+        round_budgets = Some(next_budgets);
         tokio::task::yield_now().await;
     }
 
@@ -3552,9 +3596,15 @@ pub async fn dispatch_once_owned(
     backoff: &mut Backoff,
     limits: Limits,
 ) -> DispatchOutcome {
-    let round = dispatch_round_owned(state, client, policy, owners, backoff, limits, None).await;
-    if round.stopped {
-        return round.outcome;
+    let round =
+        dispatch_round_owned(state, client, policy, owners, backoff, limits, None, 1, None).await;
+    match round.stop_reason {
+        StopReason::Silent => return round.outcome,
+        StopReason::LocalFault => {
+            kimmy_storage::class_step::cycle(round.local_faults > 0 && round.local_oks == 0);
+            return round.outcome;
+        }
+        StopReason::None => {}
     }
     if !round.read_failed {
         state.metrics.set_webhook_backlog(round.backlog_ms / 1_000);
@@ -3563,8 +3613,10 @@ pub async fn dispatch_once_owned(
     round.outcome
 }
 
-/// One plan-deliver-apply round over either all owned subscriptions (`only_subscriptions == None`)
-/// or the subset eligible for a follow-up drain round within the same tick.
+/// One plan-deliver-apply round over either all owned subscriptions (`round_budgets == None`)
+/// or the subset eligible for a follow-up drain round within the same tick, coalescing up to
+/// `max_skip_windows` consecutive quiet/filtered windows into one progress or coverage write.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_round_owned(
     state: &SharedState,
     client: &reqwest::Client,
@@ -3572,12 +3624,16 @@ async fn dispatch_round_owned(
     owners: &crate::ownership::Owners,
     backoff: &mut Backoff,
     limits: Limits,
-    only_subscriptions: Option<&std::collections::HashSet<String>>,
+    round_budgets: Option<&std::collections::HashMap<String, usize>>,
+    max_skip_windows: usize,
+    tick_deadline: Option<std::time::Instant>,
 ) -> RoundReport {
     use kimmy_storage::class_step::{self, Phase};
     let mut outcome = DispatchOutcome::default();
     let mut planned: Vec<Planned> = Vec::new();
     let mut more_work: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rounds_consumed: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     // The class's heartbeat for this pass (ADR-213): what it did locally, so a
     // pass that failed locally and succeeded at nothing is a bad cycle, and how
     // many subscriptions it owns.
@@ -3600,8 +3656,8 @@ async fn dispatch_round_owned(
     // Off the async worker, whole (ADR-199): the registry, each
     // subscription's progress and its oplog window are walks, subscriptions
     // are a client's to add, and the plan awaits nothing, so one hand-off
-    // covers it. `true` when the pass ends here.
-    let ended = kimmy_storage::blocking(|| {
+    // covers it.
+    let stop_reason = kimmy_storage::blocking(|| {
         // The test switch fails this step **without calling the backend**.
         let loaded = if class_step::test_fail_step(class_step::Class::Webhooks) {
             Err(kimmy_storage::StorageError::Transaction("test fail step".into()))
@@ -3612,21 +3668,21 @@ async fn dispatch_round_owned(
             Ok(loaded) => loaded,
             Err(kimmy_storage::StorageError::Stopping(reason)) => {
                 debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                return true;
+                return StopReason::Silent;
             }
             Err(e) => {
                 // Nothing is written: no backlog and no progress, so the
                 // dispatcher's age goes on rising until a pass can read the
-                // registry again. A bad cycle: no owner check ran, so `owned`
-                // keeps its last value and the pass counts as a local failure
-                // with no success.
+                // registry again. No owner check ran, so `owned` keeps its last
+                // value; the caller reports a bad cycle if nothing succeeded in
+                // this tick.
                 warn!(
                     error = %e,
                     "could not read the webhook registry, or whether this database was rewound; nothing was dispatched"
                 );
+                local_faults += 1;
                 class_step::local_fault();
-                class_step::cycle(true);
-                return true;
+                return StopReason::LocalFault;
             }
         };
         // **The rewind's document**, before the loop over the subscriptions: so before the question who owns one, and
@@ -3637,16 +3693,16 @@ async fn dispatch_round_owned(
             Ok(()) => {}
             Err(kimmy_storage::StorageError::Stopping(reason)) => {
                 debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                return true;
+                return StopReason::Silent;
             }
             Err(e) => {
                 warn!(
                     error = %e,
                     "could not leave the other members the document of this database's rewind; nothing was dispatched"
                 );
+                local_faults += 1;
                 class_step::local_fault();
-                class_step::cycle(true);
-                return true;
+                return StopReason::LocalFault;
             }
         }
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
@@ -3655,28 +3711,30 @@ async fn dispatch_round_owned(
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_read_again_places.lock().retain(|id, _| live.contains(id.as_str()));
+        let progress_coll_id =
+            kimmy_core::ids::CollectionId::derive(WEBHOOKS_DB, PROGRESS_COLLECTION);
         let mut owned_jobs = 0u64;
         // A read or a record write that fails ends this subscription's pass with nothing sent for it: the node's stop
         // ends the whole pass quietly, any other error is a local fault, and the subscription is not measured.
         macro_rules! or_skip {
-            ($subscription:expr, $read:expr, $what:literal) => {
+            ($label:lifetime, $subscription:expr, $read:expr, $what:literal) => {
                 match $read {
                     Ok(read) => read,
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
                         debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                        return true;
+                        return StopReason::Silent;
                     }
                     Err(e) => {
                         warn!(subscription = %$subscription, error = %e, $what);
                         read_failed = true;
                         local_faults += 1;
                         class_step::local_fault();
-                        continue;
+                        continue $label;
                     }
                 }
             };
         }
-        for job in jobs {
+        'jobs: for job in jobs {
             // A beat per subscription planned: a plan over a great many is long
             // and must not read as stuck.
             class_step::beat();
@@ -3686,15 +3744,19 @@ async fn dispatch_round_owned(
                 state.webhook_unreachable.lock().remove(&job.id);
                 state.webhook_drop_holds.lock().remove(&job.id);
                 state.webhook_read_again_places.lock().remove(&job.id);
-                if only_subscriptions.is_none() {
+                if round_budgets.is_none() {
                     outcome.skipped_not_owner += 1;
                 }
-                continue;
+                continue 'jobs;
             }
             owned_jobs += 1;
-            if only_subscriptions.is_some_and(|only| !only.contains(&job.id)) {
-                continue;
-            }
+            let sub_window_budget = match round_budgets {
+                Some(budgets) => match budgets.get(&job.id) {
+                    Some(&remaining) => remaining.min(max_skip_windows).max(1),
+                    None => continue 'jobs,
+                },
+                None => max_skip_windows.max(1),
+            };
 
             // **T and visible physicals**: what this member holds of the collection's removals,
             // replacements, and served physical intervals, read FIRST in the subscription's pass,
@@ -3706,7 +3768,7 @@ async fn dispatch_round_owned(
                 Ok(view) => view,
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
                     debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                    return true;
+                    return StopReason::Silent;
                 }
                 Err(e) => {
                     warn!(subscription = %job.id, error = %e, "could not read a collection's removal time");
@@ -3749,7 +3811,7 @@ async fn dispatch_round_owned(
                 Ok(held) => held,
                 Err(kimmy_storage::StorageError::Stopping(reason)) => {
                     debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                    return true;
+                    return StopReason::Silent;
                 }
                 Err(e) => {
                     warn!(subscription = %job.id, error = %e, "could not read the changes held below a collection's removal");
@@ -3798,7 +3860,7 @@ async fn dispatch_round_owned(
                         debug!(subscription = %job.id, ?refused, reason, "a webhook's token is refused here; its receiver is told to read again");
                         // The read-again pays the span its pass reads, and takes the fresh arrival boundary, after the
                         // backoff check and before it is sent.
-                        let pays = or_skip!(
+                        let pays = or_skip!('jobs,
                             job.id,
                             pays_of(
                                 state,
@@ -3810,7 +3872,7 @@ async fn dispatch_round_owned(
                             ),
                             "could not read the state this member holds without its changes"
                         );
-                        or_skip!(
+                        or_skip!('jobs,
                             job.id,
                             take_boundary(state, &job, &mut from),
                             "could not record a webhook's arrival boundary"
@@ -3837,7 +3899,7 @@ async fn dispatch_round_owned(
                     }
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
                         debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                        return true;
+                        return StopReason::Silent;
                     }
                     Err(e) => {
                         warn!(
@@ -3901,7 +3963,7 @@ async fn dispatch_round_owned(
                         // finish reading.
                         Err(kimmy_storage::StorageError::Stopping(reason)) => {
                             debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                            return true;
+                            return StopReason::Silent;
                         }
                         // Not measured, and not planned: a lower place than the truth sends again what was sent.
                         Err(e) => {
@@ -3943,7 +4005,7 @@ async fn dispatch_round_owned(
                             Ok(registered) => registered,
                             Err(kimmy_storage::StorageError::Stopping(reason)) => {
                                 debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                                return true;
+                                return StopReason::Silent;
                             }
                             Err(e) => {
                                 warn!(subscription = %job.id, error = %e, "could not read when a subscription was registered");
@@ -3995,7 +4057,7 @@ async fn dispatch_round_owned(
                 place.merge(&covered_elsewhere_through);
                 place
             };
-            let pays = or_skip!(
+            let pays = or_skip!('jobs,
                 job.id,
                 pays_of(
                     state,
@@ -4055,7 +4117,7 @@ async fn dispatch_round_owned(
                         outcome.skipped_backoff += 1;
                         continue;
                     }
-                    or_skip!(
+                    or_skip!('jobs,
                         job.id,
                         take_boundary(state, &job, keeping),
                         "could not record a webhook's arrival boundary"
@@ -4073,7 +4135,7 @@ async fn dispatch_round_owned(
                     debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
                     planned.push(match keeping.as_mut() {
                         Some(keeping) => {
-                            or_skip!(
+                            or_skip!('jobs,
                                 job.id,
                                 take_boundary(state, &job, keeping),
                                 "could not record a webhook's arrival boundary"
@@ -4125,7 +4187,7 @@ async fn dispatch_round_owned(
                 debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
                 planned.push(match keeping.as_mut() {
                     Some(keeping) => {
-                        or_skip!(
+                        or_skip!('jobs,
                             job.id,
                             take_boundary(state, &job, keeping),
                             "could not record a webhook's arrival boundary"
@@ -4147,216 +4209,409 @@ async fn dispatch_round_owned(
                 continue;
             };
 
-            #[cfg(test)]
-            if let Some(hook) = &backoff.before_scan {
-                hook();
-            }
-            // What this node applied, and nothing its log keeps only for a peer.
-            //
-            // **A lowered pass passes what cannot be owed without counting it.** Where this member plans below another
-            // member's place at its own origins ([`FromToken::covered_elsewhere`]), the read starts at the first of its own
-            // entries, which can be the start of the retained log. An entry the place stands above, or a document entry of
-            // its own the others' account covers, is not owed whatever follows ([`owed`] asks both), so it is passed
-            // over, and the window holds 256 that are not: the log is read in one window, not a window a pass.
-            let read = if covered_elsewhere_through.is_empty() {
-                state.engine.entries_for_delivery(
-                    from,
-                    BATCH * 4,
-                    kimmy_storage::WalkScope::Background,
-                )
-            } else {
-                state.engine.entries_for_delivery_passing(
-                    from,
-                    BATCH * 4,
-                    kimmy_storage::WalkScope::Background,
-                    |stamp| progress.get(stamp.origin()) >= stamp.hlc,
-                    covered_elsewhere,
-                )
-            };
-            let window = match read {
-                Ok(window) => window,
-                // The node is stopping: the pass ends quietly, and the next
-                // start's delivers what this one did not.
-                Err(kimmy_storage::StorageError::Stopping(reason)) => {
-                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                    return true;
+            let mut current_from = from;
+            let mut skipped_windows: usize = 0;
+            let skip_progress_coll = (job.database != WEBHOOKS_DB).then_some(progress_coll_id);
+            'windows: loop {
+                let from = current_from;
+                #[cfg(test)]
+                if let Some(hook) = &backoff.before_scan {
+                    hook();
                 }
-                Err(e) => {
-                    warn!(subscription = %job.id, error = %e, "could not read the oplog for a subscription");
-                    read_failed = true;
-                    local_faults += 1;
-                    class_step::local_fault();
-                    continue;
-                }
-            };
-            #[cfg(test)]
-            if keeping.is_some()
-                && let Some(hook) = backoff.after_window.take()
-            {
-                hook();
-            }
-            // **E3's first test**: the events this subscription still needs may have been collected. No member stops
-            // a subscription for that (E1): where, at some origin, what retention has removed there, capped at the
-            // cap, is above the place planned from, the receiver is told to read again, and delivery goes on from
-            // the present place under the cap.
-            //
-            // - **Per origin, capped**: an entry held above the cap (under `Hold`) that retention removed is not owed
-            //   by this pass, whose place there is lowered to the cap; and an origin nothing was removed from owes
-            //   nothing. The coarse horizon (one stamp against the lowest behind component) answered neither.
-            // - **Read after the window, never before it** (fault 18, plan 4.2). A retention pass that committed
-            //   between a record read first and the window took what the window then never saw, and the place passed
-            //   it in silence. Read after, a pass made before the window is in the record, and one made after it took
-            //   nothing the window did not already hold.
-            // - **One read-again, alone.** A keeping receiver is sent ONE conditional `invalidate`,
-            //   `EventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
-            //   receiver with no token is sent one bare `invalidate`, and once it accepts it the record moves to the
-            //   place the event stands for: the cap of the pass that first planned it, kept for its retries, which its
-            //   id names ([`ReadAgainPlace`]). What lies at or below that place is covered by the receiver's read, not
-            //   sent. It counts as no event delivered, and stops nothing.
-            // - A store an earlier build collected has its record seeded once with the coarse horizon at every origin
-            //   it holds (`seed_collected_if_untracked`), which would cost one needless read-again here; 0.62.0 is a
-            //   wipe, so no such store reaches it.
-            let collected = match state.engine.oplog_collected() {
-                Ok(collected) => collected,
-                Err(e) => {
-                    warn!(subscription = %job.id, error = %e, "could not read what retention has collected");
-                    read_failed = true;
-                    local_faults += 1;
-                    class_step::local_fault();
-                    continue;
-                }
-            };
-            if collected.iter().any(|(origin, removed)| {
-                removed.min(cap.get(origin))
-                    > progress.get(origin).max(covered_elsewhere_through.get(origin))
-            }) {
-                debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
-                planned.push(match keeping.as_mut() {
-                    Some(from) => {
-                        or_skip!(
-                            job.id,
-                            take_boundary(state, &job, from),
-                            "could not record a webhook's arrival boundary"
-                        );
-                        read_again(state, job, from, cap, EVENTS_NOT_RETAINED, &pays)
-                    }
-                    None => {
-                        let place = read_again_place(state, &job.id, &union, cap);
-                        bare_collected_read_again(job, progress, place, &union, told, &pays)
-                    }
-                });
-                continue;
-            }
-            #[cfg(test)]
-            if let Some(hook) = &backoff.after_scan {
-                hook();
-            }
-            // Where the window ended: the oplog's end, or the last entry it examined.
-            // Every entry from `from` through there was looked at, wanted or not.
-            let mut end = window_end(&window);
-            let (exhausted, scanned_to) = (window.exhausted, window.scanned_to);
-            let mut scanned = window.entries;
-            // ONE predicate for the backlog count and the batch: wanted, not covered, and stamped at or below the
-            // cap at its origin. An entry above the cap arrived after the one read: a later pass, whose cap holds
-            // it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
-            //
-            // A keeping subscription's document entries are judged on the name SENT, after the read: they are taken
-            // here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its list is covered
-            // with the batch, so `taken` and this count stay one count.
-            //
-            // **Rule 1**: THE FILTER IS `told` ALONE, in this ONE predicate, for either kind of receiver. An entry
-            // stamped at or below the removal time the receiver was told of is never sent (the one exception to
-            // at-least-once: it would put a removed document back into a copy just read again). It is covered as an
-            // entry that is not wanted is.
-            let untold = |e: &OplogEntry| told.is_none_or(|told| e.stamp.hlc > told);
-            let owed = |e: &&OplogEntry| {
-                taken(e)
-                    && untold(e)
-                    && progress.get(e.stamp.origin()) < e.stamp.hlc
-                    && !covered_elsewhere(e)
-                    && e.stamp.hlc <= cap.get(e.stamp.origin())
-            };
-            // **A write into a stage that this member's view did not classify waits for the stage's binding.** The view
-            // matches an entry of a stage only once the binding of that stage is in effect here, so a write that was made
-            // where the name answers from the stage (above its binding), and that reached this member first, is not
-            // wanted by the view, and a place that passes it would cover it for good: the binding, when it comes, finds
-            // `told` at its own time and owes no `invalidate`. So the window is cut before such a write, and the place
-            // goes no further, until the binding reaches this member or the stage is gone.
-            //
-            // The stages are read AFTER the window, so a stage that landed between the view and the cap is in the list.
-            // A stage's own creator's writes below its binding (or with none in effect) are its staging writes and never
-            // wait: they are never the name's, and an `$out` in flight holds nothing back. A write the old owner's account covers
-            // is not waited for, as it is not owed ([`owed`]): the read passes it over before this sees it, and this keeps the
-            // two lists of what a pass holds the same.
-            let stages = if scanned.is_empty() {
-                Vec::new()
-            } else {
-                or_skip!(
-                    job.id,
-                    state.engine.webhook_standing_stages(&job.database, &job.collection),
-                    "could not read the stages of a subscription's collection"
-                )
-            };
-            let taken_if_bound = |e: &OplogEntry| {
-                if keeps {
-                    taken_for_keeping_matching(e, |_| true, &job.operations)
+                // What this node applied, and nothing its log keeps only for a peer.
+                //
+                // **A lowered pass passes what cannot be owed without counting it.** Where this member plans below another
+                // member's place at its own origins ([`FromToken::covered_elsewhere`]), the read starts at the first of its own
+                // entries, which can be the start of the retained log. An entry the place stands above, or a document entry of
+                // its own the others' account covers, is not owed whatever follows ([`owed`] asks both), so it is passed
+                // over, and the window holds 256 that are not: the log is read in one window, not a window a pass.
+                //
+                // **Internal progress records are also skipped without consuming window capacity** for non-system
+                // subscriptions: otherwise >= 256 quiet subscriptions writing to `__kimmy.__webhook_progress` would
+                // fill each other's 256-row windows and enter a self-amplifying write loop on idle ticks.
+                let read = if covered_elsewhere_through.is_empty() && skip_progress_coll.is_none() {
+                    state.engine.entries_for_delivery(
+                        from,
+                        BATCH * 4,
+                        kimmy_storage::WalkScope::Background,
+                    )
                 } else {
-                    wanted_matching(e, |_| true, &job.operations)
+                    let has_elsewhere = !covered_elsewhere_through.is_empty();
+                    state.engine.entries_for_delivery_passing(
+                        from,
+                        BATCH * 4,
+                        kimmy_storage::WalkScope::Background,
+                        |stamp| has_elsewhere && progress.get(stamp.origin()) >= stamp.hlc,
+                        |entry| {
+                            skip_progress_coll.is_some_and(|id| entry.collection == id)
+                                || covered_elsewhere(entry)
+                        },
+                    )
+                };
+                let window = match read {
+                    Ok(window) => window,
+                    // The node is stopping: the pass ends quietly, and the next
+                    // start's delivers what this one did not.
+                    Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                        debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                        return StopReason::Silent;
+                    }
+                    Err(e) => {
+                        warn!(subscription = %job.id, error = %e, "could not read the oplog for a subscription");
+                        read_failed = true;
+                        local_faults += 1;
+                        class_step::local_fault();
+                        continue 'jobs;
+                    }
+                };
+                #[cfg(test)]
+                if keeping.is_some()
+                    && let Some(hook) = backoff.after_window.take()
+                {
+                    hook();
                 }
-            };
-            let waiting = scanned.iter().position(|e| {
-                waits_for_a_binding(e, &stages, &physical_ids)
-                    && taken_if_bound(e)
-                    && untold(e)
-                    && progress.get(e.stamp.origin()) < e.stamp.hlc
-                    && !covered_elsewhere(e)
-                    && e.stamp.hlc <= cap.get(e.stamp.origin())
-            });
-            let held_at: Option<Hlc> = waiting.map(|at| {
+                // **E3's first test**: the events this subscription still needs may have been collected. No member stops
+                // a subscription for that (E1): where, at some origin, what retention has removed there, capped at the
+                // cap, is above the place planned from, the receiver is told to read again, and delivery goes on from
+                // the present place under the cap.
+                //
+                // - **Per origin, capped**: an entry held above the cap (under `Hold`) that retention removed is not owed
+                //   by this pass, whose place there is lowered to the cap; and an origin nothing was removed from owes
+                //   nothing. The coarse horizon (one stamp against the lowest behind component) answered neither.
+                // - **Read after the window, never before it** (fault 18, plan 4.2). A retention pass that committed
+                //   between a record read first and the window took what the window then never saw, and the place passed
+                //   it in silence. Read after, a pass made before the window is in the record, and one made after it took
+                //   nothing the window did not already hold.
+                // - **One read-again, alone.** A keeping receiver is sent ONE conditional `invalidate`,
+                //   `EventsNotRetained`, from the token it is believed to hold, `to` the present place under the cap. A
+                //   receiver with no token is sent one bare `invalidate`, and once it accepts it the record moves to the
+                //   place the event stands for: the cap of the pass that first planned it, kept for its retries, which its
+                //   id names ([`ReadAgainPlace`]). What lies at or below that place is covered by the receiver's read, not
+                //   sent. It counts as no event delivered, and stops nothing.
+                // - A store an earlier build collected has its record seeded once with the coarse horizon at every origin
+                //   it holds (`seed_collected_if_untracked`), which would cost one needless read-again here; 0.62.0 is a
+                //   wipe, so no such store reaches it.
+                let collected = match state.engine.oplog_collected() {
+                    Ok(collected) => collected,
+                    Err(e) => {
+                        warn!(subscription = %job.id, error = %e, "could not read what retention has collected");
+                        read_failed = true;
+                        local_faults += 1;
+                        class_step::local_fault();
+                        continue 'jobs;
+                    }
+                };
+                if collected.iter().any(|(origin, removed)| {
+                    removed.min(cap.get(origin))
+                        > progress.get(origin).max(covered_elsewhere_through.get(origin))
+                }) {
+                    debug!(subscription = %job.id, "a webhook's events were collected; its receiver is told to read again");
+                    planned.push(match keeping.as_mut() {
+                        Some(from) => {
+                            or_skip!('jobs,
+                                job.id,
+                                take_boundary(state, &job, from),
+                                "could not record a webhook's arrival boundary"
+                            );
+                            read_again(state, job, from, cap, EVENTS_NOT_RETAINED, &pays)
+                        }
+                        None => {
+                            let place = read_again_place(state, &job.id, &union, cap);
+                            bare_collected_read_again(job, progress, place, &union, told, &pays)
+                        }
+                    });
+                    continue 'jobs;
+                }
+                #[cfg(test)]
+                if let Some(hook) = &backoff.after_scan {
+                    hook();
+                }
+                // Where the window ended: the oplog's end, or the last entry it examined.
+                // Every entry from `from` through there was looked at, wanted or not.
+                let mut end = window_end(&window);
+                let (exhausted, scanned_to) = (window.exhausted, window.scanned_to);
+                let mut scanned = window.entries;
+                // ONE predicate for the backlog count and the batch: wanted, not covered, and stamped at or below the
+                // cap at its origin. An entry above the cap arrived after the one read: a later pass, whose cap holds
+                // it, sends it. (An entry another member's write superseded is skipped in storage, K1.)
+                //
+                // A keeping subscription's document entries are judged on the name SENT, after the read: they are taken
+                // here whatever their kind ([`taken_for_keeping`]), and what `assemble` leaves out by its list is covered
+                // with the batch, so `taken` and this count stay one count.
+                //
+                // **Rule 1**: THE FILTER IS `told` ALONE, in this ONE predicate, for either kind of receiver. An entry
+                // stamped at or below the removal time the receiver was told of is never sent (the one exception to
+                // at-least-once: it would put a removed document back into a copy just read again). It is covered as an
+                // entry that is not wanted is.
+                let untold = |e: &OplogEntry| told.is_none_or(|told| e.stamp.hlc > told);
+                let owed = |e: &&OplogEntry| {
+                    taken(e)
+                        && untold(e)
+                        && progress.get(e.stamp.origin()) < e.stamp.hlc
+                        && !covered_elsewhere(e)
+                        && e.stamp.hlc <= cap.get(e.stamp.origin())
+                };
+                // **A write into a stage that this member's view did not classify waits for the stage's binding.** The view
+                // matches an entry of a stage only once the binding of that stage is in effect here, so a write that was made
+                // where the name answers from the stage (above its binding), and that reached this member first, is not
+                // wanted by the view, and a place that passes it would cover it for good: the binding, when it comes, finds
+                // `told` at its own time and owes no `invalidate`. So the window is cut before such a write, and the place
+                // goes no further, until the binding reaches this member or the stage is gone.
+                //
+                // The stages are read AFTER the window, so a stage that landed between the view and the cap is in the list.
+                // A stage's own creator's writes below its binding (or with none in effect) are its staging writes and never
+                // wait: they are never the name's, and an `$out` in flight holds nothing back. A write the old owner's account covers
+                // is not waited for, as it is not owed ([`owed`]): the read passes it over before this sees it, and this keeps the
+                // two lists of what a pass holds the same.
+                let stages = if scanned.is_empty() {
+                    Vec::new()
+                } else {
+                    or_skip!('jobs,
+                        job.id,
+                        state.engine.webhook_standing_stages(&job.database, &job.collection),
+                        "could not read the stages of a subscription's collection"
+                    )
+                };
+                let taken_if_bound = |e: &OplogEntry| {
+                    if keeps {
+                        taken_for_keeping_matching(e, |_| true, &job.operations)
+                    } else {
+                        wanted_matching(e, |_| true, &job.operations)
+                    }
+                };
+                let waiting = scanned.iter().position(|e| {
+                    waits_for_a_binding(e, &stages, &physical_ids)
+                        && taken_if_bound(e)
+                        && untold(e)
+                        && progress.get(e.stamp.origin()) < e.stamp.hlc
+                        && !covered_elsewhere(e)
+                        && e.stamp.hlc <= cap.get(e.stamp.origin())
+                });
+                let held_at: Option<Hlc> = waiting.map(|at| {
                     let held = scanned[at].stamp;
                     debug!(subscription = %job.id, entry = %stamp_event_id(&held), "a write into a replacement collection waits for its binding to reach this member");
-                    sub_backlogs.push((job.id.clone(), now_ms.saturating_sub(held.hlc.wall_ms)));
+                    sub_backlogs
+                        .push((job.id.clone(), now_ms.saturating_sub(held.hlc.wall_ms)));
                     end = WindowEnd::Before(held);
                     scanned.truncate(at);
                     held.hlc
                 });
-            let undelivered_wanted = scanned.iter().filter(owed).count();
-            let mut batch: Vec<OplogEntry> = scanned.iter().filter(owed).cloned().collect();
-            let mut drop_held = false;
-            // **The drop's `invalidate`: ORDER, NOT OMISSION** (rules 2 and 3, hold (a); the ONE site of the cut, T).
-            // While it is owed:
-            // - every wanted, undelivered entry at or below T under the cap goes FIRST, in the window's order: the
-            //   batch is cut at T, so entries on both sides of it never share a delivery;
-            // - then the `invalidate`, ALONE, once the scan has gone past every stamp at T's `Hlc` (or reached the
-            //   log's end) and found no wanted, undelivered entry at or below T, asked WITHOUT the cap (hold (a)): an
-            //   entry held above the cap at or below T is waited for, since `told` would filter it for good once told;
-            // - then what is above T. While the event waits, nothing above T goes, and the place moves no further than
-            //   the first wanted entry above T.
-            if let Some(t) = owed_drop {
-                batch.retain(|e| e.stamp.hlc <= t);
-                if batch.is_empty() {
-                    let held = scanned
-                        .iter()
-                        .find(|e| {
-                            taken(e)
-                                && untold(e)
-                                && progress.get(e.stamp.origin()) < e.stamp.hlc
-                                && !covered_elsewhere(e)
-                                && e.stamp.hlc <= t
-                        })
-                        .map(|e| e.stamp);
-                    // A window cut at a write that waits for its binding was scanned only below that write.
-                    let past = held_at.map_or(exhausted || scanned_to > t, |at| at > t);
-                    if let Some(at) = scanned.iter().position(|e| owed(&e) && e.stamp.hlc > t) {
-                        end = WindowEnd::Before(scanned[at].stamp);
-                        scanned.truncate(at);
+                let undelivered_wanted = scanned.iter().filter(owed).count();
+                let mut batch: Vec<OplogEntry> = scanned.iter().filter(owed).cloned().collect();
+                let mut drop_held = false;
+                // **The drop's `invalidate`: ORDER, NOT OMISSION** (rules 2 and 3, hold (a); the ONE site of the cut, T).
+                // While it is owed:
+                // - every wanted, undelivered entry at or below T under the cap goes FIRST, in the window's order: the
+                //   batch is cut at T, so entries on both sides of it never share a delivery;
+                // - then the `invalidate`, ALONE, once the scan has gone past every stamp at T's `Hlc` (or reached the
+                //   log's end) and found no wanted, undelivered entry at or below T, asked WITHOUT the cap (hold (a)): an
+                //   entry held above the cap at or below T is waited for, since `told` would filter it for good once told;
+                // - then what is above T. While the event waits, nothing above T goes, and the place moves no further than
+                //   the first wanted entry above T.
+                if let Some(t) = owed_drop {
+                    batch.retain(|e| e.stamp.hlc <= t);
+                    if batch.is_empty() {
+                        let held = scanned
+                            .iter()
+                            .find(|e| {
+                                taken(e)
+                                    && untold(e)
+                                    && progress.get(e.stamp.origin()) < e.stamp.hlc
+                                    && !covered_elsewhere(e)
+                                    && e.stamp.hlc <= t
+                            })
+                            .map(|e| e.stamp);
+                        // A window cut at a write that waits for its binding was scanned only below that write.
+                        let past = held_at.map_or(exhausted || scanned_to > t, |at| at > t);
+                        if let Some(at) = scanned.iter().position(|e| owed(&e) && e.stamp.hlc > t) {
+                            end = WindowEnd::Before(scanned[at].stamp);
+                            scanned.truncate(at);
+                        }
+                        // The window's search sees only what the window scanned: the held list answers for what stands below
+                        // where it started.
+                        let held = held.or(waited_for);
+                        drop_held = held.is_some();
+                        if held.is_none() && past {
+                            // The place, carried over what this window scanned short of what still goes after the event.
+                            let mut place = progress.clone();
+                            for entry in &scanned {
+                                if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                                    place.observe(entry.stamp);
+                                }
+                            }
+                            carry_forward(&mut place, &cap, end);
+                            debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
+                            planned.push(match keeping.as_mut() {
+                                Some(keeping) => {
+                                    or_skip!('jobs,
+                                        job.id,
+                                        take_boundary(state, &job, keeping),
+                                        "could not record a webhook's arrival boundary"
+                                    );
+                                    drop_notice(
+                                        state,
+                                        job,
+                                        keeping,
+                                        place,
+                                        t,
+                                        removal_reason,
+                                        &pays,
+                                    )
+                                }
+                                None => bare_drop_notice(
+                                    job,
+                                    place.clone(),
+                                    place,
+                                    WindowEnd::Exhausted,
+                                    &union,
+                                    told,
+                                    t,
+                                    removal_reason,
+                                    &pays,
+                                ),
+                            });
+                            continue 'jobs;
+                        }
                     }
-                    // The window's search sees only what the window scanned: the held list answers for what stands below
-                    // where it started.
-                    let held = held.or(waited_for);
-                    drop_held = held.is_some();
-                    if held.is_none() && past {
-                        // The place, carried over what this window scanned short of what still goes after the event.
+                }
+
+                if batch.is_empty()
+                    && let Some(keeping) = keeping.as_mut()
+                {
+                    // A keeping receiver's place moves only with a delivery: no heartbeat writes it. A receiver that holds
+                    // none still gets its read-again.
+                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                    if keeping.lost() {
+                        or_skip!('jobs,
+                            job.id,
+                            take_boundary(state, &job, keeping),
+                            "could not record a webhook's arrival boundary"
+                        );
+                        planned.push(read_again(state, job, keeping, progress, reason, &pays));
+                        continue 'jobs;
+                    }
+                    // **The scan:** the place planned from (the token joined with its coverage, under the
+                    // cap), with every entry this window examined at or below the cap, carried forward as far as the
+                    // window went (as the tokenless heartbeat below carries its place).
+                    let mut scan = progress.clone();
+                    for entry in &scanned {
+                        if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                            scan.observe(entry.stamp);
+                        }
+                    }
+                    carry_forward(&mut scan, &cap, end);
+                    // **The notice, alone** (see [`SpanDue`]): the receiver is told, and its place is the scan, as far as the
+                    // pass looked. A first delivery is owed it too.
+                    if notice_owed {
+                        debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
+                        or_skip!('jobs,
+                            job.id,
+                            take_boundary(state, &job, keeping),
+                            "could not record a webhook's arrival boundary"
+                        );
+                        planned.push(read_again(state, job, keeping, scan, reason, &pays));
+                        continue 'jobs;
+                    }
+                    // **The empty delivery:** the token is moved by an empty delivery where it is old and the scan is not.
+                    if sends_empty_delivery(keeping, &scan, &job, backoff, limits, now_ms) {
+                        planned.push(empty_delivery(state, job, keeping, &scan));
+                        continue 'jobs;
+                    }
+                    let can_skip_more =
+                        !exhausted && held_at.is_none() && !drop_held && scan != progress;
+                    if can_skip_more
+                        && skipped_windows + 1 < sub_window_budget
+                        && tick_deadline.is_none_or(|d| std::time::Instant::now() < d)
+                        && let Some(next_from) = scan.behind(&cap)
+                    {
+                        progress = scan;
+                        current_from = next_from;
+                        skipped_windows += 1;
+                        class_step::beat();
+                        continue 'windows;
+                    }
+                    // **Coverage:** otherwise the scan is recorded as this token's coverage in this member's own record, with
+                    // the boundary in force, so the next pass, here or on another member, plans from it and does
+                    // not scan it again: at once where this window stopped short of the cap (or coalesced prior quiet
+                    // windows), else on the heartbeat.
+                    let reached_cap = cap.iter().all(|(origin, hlc)| scan.get(origin) >= hlc);
+                    let due = if skipped_windows > 0 {
+                        Ok(true)
+                    } else {
+                        coverage_due(
+                            state,
+                            &job.id,
+                            &keeping.belief.place,
+                            now_ms,
+                            limits.progress_heartbeat,
+                            keeping.rewrote_record,
+                            reached_cap,
+                        )
+                    };
+                    match due {
+                        Ok(false) => {}
+                        Ok(true) => match record_keeping_with(
+                            state,
+                            &job.id,
+                            &keeping.belief,
+                            &keeping.delivered,
+                            keeping.boundary,
+                            Some((keeping.belief.place.as_str(), &scan)),
+                            // A first delivery's rewrite keeps the registration's baseline, as `take_boundary` does
+                            keeping.place.is_none().then_some(keeping.told).flatten(),
+                        ) {
+                            Ok(()) => {
+                                local_oks += 1;
+                                class_step::ok();
+                                if can_skip_more {
+                                    more_work.insert(job.id.clone());
+                                    rounds_consumed.insert(job.id.clone(), skipped_windows + 1);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
+                                local_faults += 1;
+                                class_step::local_fault();
+                            }
+                        },
+                        Err(kimmy_storage::StorageError::Stopping(reason)) => {
+                            debug!(%reason, "webhook dispatch ended: this node is shutting down");
+                            return StopReason::Silent;
+                        }
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e, "could not read a webhook's own progress record");
+                            local_faults += 1;
+                            class_step::local_fault();
+                        }
+                    }
+                    continue 'jobs;
+                }
+                if batch.is_empty() {
+                    // Nothing here was this subscription's — every entry belonged to
+                    // another collection or another operation. Progress still advances
+                    // over them, because deciding an entry is not yours *is* the work,
+                    // and a position that never moves is one the retention horizon
+                    // eventually overtakes. A webhook on a quiet collection in a busy
+                    // database would otherwise be told to read again for events
+                    // it was never going to be sent.
+                    //
+                    // Safe by construction: `scanned` is contiguous from `from`, and
+                    // nothing in it matched `wanted`, so nothing deliverable is being
+                    // stepped over.
+                    //
+                    // **Idle/tail windows wait on the heartbeat; full unwanted windows
+                    // drain immediately.** Recording progress is itself a write, so an
+                    // idle subscription whose window reached the end of the oplog writes
+                    // at most once per `Limits::DEFAULT_PROGRESS_HEARTBEAT` (60 s) — and
+                    // never twice in a row — rather than chasing its own progress writes.
+                    // A full unwanted window that stops short of the tail (`!exhausted`)
+                    // cannot wait on the heartbeat without falling behind sustained write
+                    // traffic, so it advances immediately, coalescing consecutive quiet
+                    // windows per round and continuing across bounded rounds in a tick.
+                    //
+                    // **The notice, alone** (see [`SpanDue`]): the receiver is told, and the record moves as far as the
+                    // pass looked (what it scanned at or below the cap), as the heartbeat below carries it.
+                    if notice_owed {
                         let mut place = progress.clone();
                         for entry in &scanned {
                             if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
@@ -4364,382 +4619,262 @@ async fn dispatch_round_owned(
                             }
                         }
                         carry_forward(&mut place, &cap, end);
-                        debug!(subscription = %job.id, %t, "a collection's removal is told to a webhook's receiver");
-                        planned.push(match keeping.as_mut() {
-                            Some(keeping) => {
-                                or_skip!(
-                                    job.id,
-                                    take_boundary(state, &job, keeping),
-                                    "could not record a webhook's arrival boundary"
-                                );
-                                drop_notice(state, job, keeping, place, t, removal_reason, &pays)
-                            }
-                            None => bare_drop_notice(
-                                job,
-                                place.clone(),
-                                place,
-                                WindowEnd::Exhausted,
-                                &union,
-                                told,
-                                t,
-                                removal_reason,
-                                &pays,
-                            ),
-                        });
-                        continue;
+                        debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
+                        let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
+                        planned.push(bare_read_again(
+                            job,
+                            reason,
+                            place.clone(),
+                            place,
+                            &union,
+                            told,
+                            &pays,
+                        ));
+                        continue 'jobs;
                     }
+                    let full_unwanted_window = !exhausted && held_at.is_none() && !drop_held;
+                    let stale = skipped_windows > 0
+                        || full_unwanted_window
+                        || (now_ms.saturating_sub(from.wall_ms)
+                            >= limits.progress_heartbeat.as_millis() as u64
+                            && !(matches!(end, WindowEnd::Exhausted)
+                                && backoff.wrote_within(&job.id, limits.progress_heartbeat)));
+                    if stale {
+                        let before_progress = progress.clone();
+                        // Only what was scanned at or below the cap: above it, an entry this pass does not plan.
+                        for entry in &scanned {
+                            if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
+                                progress.observe(entry.stamp);
+                            }
+                        }
+                        // And every origin the window did not mention: the whole window
+                        // was looked at, so each is as far on as the window reached,
+                        // and not past the cap.
+                        carry_forward(&mut progress, &cap, end);
+                        let can_skip_more = full_unwanted_window && progress != before_progress;
+                        if can_skip_more
+                            && skipped_windows + 1 < sub_window_budget
+                            && tick_deadline.is_none_or(|d| std::time::Instant::now() < d)
+                            && let Some(next_from) = progress.behind(&cap)
+                        {
+                            current_from = next_from;
+                            skipped_windows += 1;
+                            class_step::beat();
+                            continue 'windows;
+                        }
+                        match record_progress(state, &job.id, &progress, told, &span) {
+                            Ok(()) => {
+                                backoff.note_wrote(&job.id);
+                                local_oks += 1;
+                                class_step::ok();
+                                if can_skip_more {
+                                    more_work.insert(job.id.clone());
+                                    rounds_consumed.insert(job.id.clone(), skipped_windows + 1);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(subscription = %job.id, error = %e, "could not record webhook progress");
+                                local_faults += 1;
+                                class_step::local_fault();
+                            }
+                        }
+                    }
+                    continue 'jobs;
                 }
-            }
 
-            if batch.is_empty()
-                && let Some(keeping) = keeping.as_mut()
-            {
-                // A keeping receiver's place moves only with a delivery: no heartbeat writes it. A receiver that holds
-                // none still gets its read-again.
+                // **An `invalidate` in front of the batch,** for either kind of receiver: the read-again a receiver that holds
+                // none is owed, or the span's notice. It pays the span (`pays`), and the delivery's `to` carries what it told.
+                // It is a read-again, so the fresh arrival boundary is taken before the batch is judged by it.
+                let leads = lost || notice_owed;
                 let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
-                if keeping.lost() {
-                    or_skip!(
+                let first = if !leads {
+                    Vec::new()
+                } else if let Some(from) = keeping.as_mut() {
+                    or_skip!('jobs,
                         job.id,
-                        take_boundary(state, &job, keeping),
+                        take_boundary(state, &job, from),
                         "could not record a webhook's arrival boundary"
                     );
-                    planned.push(read_again(state, job, keeping, progress, reason, &pays));
-                    continue;
-                }
-                // **The scan:** the place planned from (the token joined with its coverage, under the
-                // cap), with every entry this window examined at or below the cap, carried forward as far as the
-                // window went (as the tokenless heartbeat below carries its place).
-                let mut scan = progress.clone();
-                for entry in &scanned {
-                    if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
-                        scan.observe(entry.stamp);
-                    }
-                }
-                carry_forward(&mut scan, &cap, end);
-                // **The notice, alone** (see [`SpanDue`]): the receiver is told, and its place is the scan, as far as the
-                // pass looked. A first delivery is owed it too.
-                if notice_owed {
-                    debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
-                    or_skip!(
-                        job.id,
-                        take_boundary(state, &job, keeping),
-                        "could not record a webhook's arrival boundary"
-                    );
-                    planned.push(read_again(state, job, keeping, scan, reason, &pays));
-                    continue;
-                }
-                // **The empty delivery:** the token is moved by an empty delivery where it is old and the scan is not.
-                if sends_empty_delivery(keeping, &scan, &job, backoff, limits, now_ms) {
-                    planned.push(empty_delivery(state, job, keeping, &scan));
-                    continue;
-                }
-                // **Coverage:** otherwise the scan is recorded as this token's coverage in this member's own record, with
-                // the boundary in force, so the next pass, here or on another member, plans from it and does
-                // not scan it again: at once where this window stopped short of the cap, else on the heartbeat.
-                let reached_cap = cap.iter().all(|(origin, hlc)| scan.get(origin) >= hlc);
-                let due = coverage_due(
-                    state,
-                    &job.id,
-                    &keeping.belief.place,
-                    now_ms,
-                    limits.progress_heartbeat,
-                    keeping.rewrote_record,
-                    reached_cap,
-                );
-                match due {
-                    Ok(false) => {}
-                    Ok(true) => match record_keeping_with(
-                        state,
-                        &job.id,
-                        &keeping.belief,
-                        &keeping.delivered,
-                        keeping.boundary,
-                        Some((keeping.belief.place.as_str(), &scan)),
-                        // A first delivery's rewrite keeps the registration's baseline, as `take_boundary` does
-                        keeping.place.is_none().then_some(keeping.told).flatten(),
-                    ) {
-                        Ok(()) => {
-                            local_oks += 1;
-                            class_step::ok();
-                            if !exhausted && held_at.is_none() && !drop_held && scan != progress {
-                                more_work.insert(job.id.clone());
-                            }
-                        }
-                        Err(e) => {
-                            warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
-                            local_faults += 1;
-                            class_step::local_fault();
-                        }
-                    },
+                    vec![keeping_read_again_event(&job, from, reason, &pays)]
+                } else {
+                    vec![bare_read_again_event(&job, reason, &union, &pays)]
+                };
+                let frame = keeping.as_ref().map(|from| KeepingFrame {
+                    reserve: from.belief.holds.len()
+                        + estimated_to(state, &job, from, &progress, &cap, &pays.told),
+                    boundary: from.boundary,
+                });
+                let mut assembled = match assemble(
+                    &state.engine,
+                    &job,
+                    &batch,
+                    limits.max_payload_bytes,
+                    frame.as_ref(),
+                    first,
+                ) {
+                    Ok(assembled) => assembled,
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
                         debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                        return true;
+                        return StopReason::Silent;
                     }
                     Err(e) => {
-                        warn!(subscription = %job.id, error = %e, "could not read a webhook's own progress record");
+                        warn!(subscription = %job.id, error = %e, "could not read what a webhook's events show");
+                        read_failed = true;
                         local_faults += 1;
                         class_step::local_fault();
+                        continue 'jobs;
                     }
-                }
-                continue;
-            }
-            if batch.is_empty() {
-                // Nothing here was this subscription's — every entry belonged to
-                // another collection or another operation. Progress still advances
-                // over them, because deciding an entry is not yours *is* the work,
-                // and a position that never moves is one the retention horizon
-                // eventually overtakes. A webhook on a quiet collection in a busy
-                // database would otherwise be told to read again for events
-                // it was never going to be sent.
-                //
-                // Safe by construction: `scanned` is contiguous from `from`, and
-                // nothing in it matched `wanted`, so nothing deliverable is being
-                // stepped over.
-                //
-                // Written forward on a heartbeat rather than every pass. Recording
-                // progress is itself a write, so it appends the very entry the next
-                // pass reads; doing it every tick would have an idle node writing
-                // to the oplog — and replicating it — every two seconds forever.
-                // Once a minute is far more often than retention needs and rare
-                // enough to cost nothing. See `Limits::DEFAULT_PROGRESS_HEARTBEAT`.
-                //
-                // **Once per heartbeat, not twice.** The write is itself an entry of this
-                // node's that the progress it records cannot hold, so the next pass finds
-                // this node's own origin one entry behind with a resume point still old
-                // enough to be stale, and would write again to catch up, leaving one more
-                // entry behind. A subscription this node wrote for within the interval
-                // waits for the next one, **when this window reached the end of the
-                // oplog**: that is where nothing is left to walk and the write only
-                // chases itself. A window that stopped short leaves the next to the next
-                // pass, and what carries it there is the position this pass records, so
-                // a long run of entries that are not the subscription's is walked one
-                // window per pass and not one per interval.
-                //
-                // **The notice, alone** (see [`SpanDue`]): the receiver is told, and the record moves as far as the
-                // pass looked (what it scanned at or below the cap), as the heartbeat below carries it.
-                if notice_owed {
-                    let mut place = progress.clone();
-                    for entry in &scanned {
-                        if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
-                            place.observe(entry.stamp);
-                        }
-                    }
-                    carry_forward(&mut place, &cap, end);
-                    debug!(subscription = %job.id, "a webhook's receiver is told of state held without its changes");
-                    let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
-                    planned.push(bare_read_again(
-                        job,
-                        reason,
-                        place.clone(),
-                        place,
-                        &union,
-                        told,
-                        &pays,
-                    ));
-                    continue;
-                }
-                let full_unwanted_window = !exhausted && held_at.is_none() && !drop_held;
-                let stale = full_unwanted_window
-                    || (now_ms.saturating_sub(from.wall_ms)
-                        >= limits.progress_heartbeat.as_millis() as u64
-                        && !(matches!(end, WindowEnd::Exhausted)
-                            && backoff.wrote_within(&job.id, limits.progress_heartbeat)));
-                if stale {
-                    let before_progress = progress.clone();
-                    // Only what was scanned at or below the cap: above it, an entry this pass does not plan.
-                    for entry in &scanned {
-                        if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
-                            progress.observe(entry.stamp);
-                        }
-                    }
-                    // And every origin the window did not mention: the whole window
-                    // was looked at, so each is as far on as the window reached,
-                    // and not past the cap.
-                    carry_forward(&mut progress, &cap, end);
-                    match record_progress(state, &job.id, &progress, told, &span) {
-                        Ok(()) => {
-                            backoff.note_wrote(&job.id);
-                            local_oks += 1;
-                            class_step::ok();
-                            if full_unwanted_window && progress != before_progress {
-                                more_work.insert(job.id.clone());
+                };
+                let taken = assembled.stamps.len();
+                // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list or filter left out.
+                let events = taken - assembled.passed_over - assembled.filtered;
+                // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
+                // so the next pass does not take the same entries again.
+                // Through the whole window when this batch takes every wanted entry in it;
+                // otherwise (the batch cap, the payload cap) only through the last entry
+                // it takes, since the wanted ones after that are still to come.
+                let through = match assembled.stamps.last() {
+                    Some(last) if taken < undelivered_wanted => WindowEnd::Through(*last),
+                    _ => end,
+                };
+                // When every entry in the batch was filtered out (and no leading `invalidate` is owed),
+                // advance progress/coverage without sending an empty HTTP request.
+                if assembled.events.is_empty() {
+                    if let Some(from) = keeping.as_mut() {
+                        if assembled.passed_over == 0 && job.filter.is_some() {
+                            let mut scan = progress.clone();
+                            for stamp in &assembled.stamps {
+                                scan.observe(*stamp);
                             }
-                        }
-                        Err(e) => {
-                            warn!(subscription = %job.id, error = %e, "could not record webhook progress");
-                            local_faults += 1;
-                            class_step::local_fault();
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // **An `invalidate` in front of the batch,** for either kind of receiver: the read-again a receiver that holds
-            // none is owed, or the span's notice. It pays the span (`pays`), and the delivery's `to` carries what it told.
-            // It is a read-again, so the fresh arrival boundary is taken before the batch is judged by it.
-            let leads = lost || notice_owed;
-            let reason = kimmy_storage::InvalidateReason::StateApplied.as_str();
-            let first = if !leads {
-                Vec::new()
-            } else if let Some(from) = keeping.as_mut() {
-                or_skip!(
-                    job.id,
-                    take_boundary(state, &job, from),
-                    "could not record a webhook's arrival boundary"
-                );
-                vec![keeping_read_again_event(&job, from, reason, &pays)]
-            } else {
-                vec![bare_read_again_event(&job, reason, &union, &pays)]
-            };
-            let frame = keeping.as_ref().map(|from| KeepingFrame {
-                reserve: from.belief.holds.len()
-                    + estimated_to(state, &job, from, &progress, &cap, &pays.told),
-                boundary: from.boundary,
-            });
-            let mut assembled = match assemble(
-                &state.engine,
-                &job,
-                &batch,
-                limits.max_payload_bytes,
-                frame.as_ref(),
-                first,
-            ) {
-                Ok(assembled) => assembled,
-                Err(kimmy_storage::StorageError::Stopping(reason)) => {
-                    debug!(%reason, "webhook dispatch ended: this node is shutting down");
-                    return true;
-                }
-                Err(e) => {
-                    warn!(subscription = %job.id, error = %e, "could not read what a webhook's events show");
-                    read_failed = true;
-                    local_faults += 1;
-                    class_step::local_fault();
-                    continue;
-                }
-            };
-            let taken = assembled.stamps.len();
-            // Sent: what was taken, less what was passed over below the boundary (N2-D) and what the list or filter left out.
-            let events = taken - assembled.passed_over - assembled.filtered;
-            // A batch passed over whole still sends its request, with no events: its `to` covers what was passed over,
-            // so the next pass does not take the same entries again.
-            // Through the whole window when this batch takes every wanted entry in it;
-            // otherwise (the batch cap, the payload cap) only through the last entry
-            // it takes, since the wanted ones after that are still to come.
-            let through = match assembled.stamps.last() {
-                Some(last) if taken < undelivered_wanted => WindowEnd::Through(*last),
-                _ => end,
-            };
-            // When every entry in the batch was filtered out (and no leading `invalidate` is owed),
-            // advance progress/coverage without sending an empty HTTP request.
-            if assembled.events.is_empty() {
-                if let Some(from) = keeping.as_mut() {
-                    if assembled.passed_over == 0 && job.filter.is_some() {
-                        let mut scan = progress.clone();
-                        for stamp in &assembled.stamps {
-                            scan.observe(*stamp);
-                        }
-                        carry_forward(&mut scan, &cap, through);
-                        if sends_empty_delivery(from, &scan, &job, backoff, limits, now_ms) {
-                            planned.push(empty_delivery(state, job, from, &scan));
-                        } else {
-                            match record_keeping_with(
-                                state,
-                                &job.id,
-                                &from.belief,
-                                &from.delivered,
-                                from.boundary,
-                                Some((from.belief.place.as_str(), &scan)),
-                                from.place.is_none().then_some(from.told).flatten(),
-                            ) {
-                                Ok(()) => {
-                                    local_oks += 1;
-                                    class_step::ok();
-                                    if held_at.is_none()
-                                        && (!exhausted || taken < undelivered_wanted)
-                                        && scan != progress
-                                    {
-                                        more_work.insert(job.id.clone());
+                            carry_forward(&mut scan, &cap, through);
+                            if sends_empty_delivery(from, &scan, &job, backoff, limits, now_ms) {
+                                planned.push(empty_delivery(state, job, from, &scan));
+                            } else {
+                                let can_skip_more = held_at.is_none()
+                                    && (!exhausted || taken < undelivered_wanted)
+                                    && scan != progress;
+                                if can_skip_more
+                                    && skipped_windows + 1 < sub_window_budget
+                                    && tick_deadline.is_none_or(|d| std::time::Instant::now() < d)
+                                    && let Some(next_from) = scan.behind(&cap)
+                                {
+                                    progress = scan;
+                                    current_from = next_from;
+                                    skipped_windows += 1;
+                                    class_step::beat();
+                                    continue 'windows;
+                                }
+                                match record_keeping_with(
+                                    state,
+                                    &job.id,
+                                    &from.belief,
+                                    &from.delivered,
+                                    from.boundary,
+                                    Some((from.belief.place.as_str(), &scan)),
+                                    from.place.is_none().then_some(from.told).flatten(),
+                                ) {
+                                    Ok(()) => {
+                                        local_oks += 1;
+                                        class_step::ok();
+                                        if can_skip_more {
+                                            more_work.insert(job.id.clone());
+                                            rounds_consumed
+                                                .insert(job.id.clone(), skipped_windows + 1);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
+                                        local_faults += 1;
+                                        class_step::local_fault();
                                     }
                                 }
-                                Err(e) => {
-                                    warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
-                                    local_faults += 1;
-                                    class_step::local_fault();
+                            }
+                            continue 'jobs;
+                        }
+                    } else {
+                        let before_progress = progress.clone();
+                        for stamp in &assembled.stamps {
+                            progress.observe(*stamp);
+                        }
+                        carry_forward(&mut progress, &cap, through);
+                        let can_skip_more = held_at.is_none()
+                            && (!exhausted || taken < undelivered_wanted)
+                            && progress != before_progress;
+                        if can_skip_more
+                            && skipped_windows + 1 < sub_window_budget
+                            && tick_deadline.is_none_or(|d| std::time::Instant::now() < d)
+                            && let Some(next_from) = progress.behind(&cap)
+                        {
+                            current_from = next_from;
+                            skipped_windows += 1;
+                            class_step::beat();
+                            continue 'windows;
+                        }
+                        match record_progress(state, &job.id, &progress, told, &span) {
+                            Ok(()) => {
+                                backoff.note_wrote(&job.id);
+                                local_oks += 1;
+                                class_step::ok();
+                                if can_skip_more {
+                                    more_work.insert(job.id.clone());
+                                    rounds_consumed.insert(job.id.clone(), skipped_windows + 1);
                                 }
                             }
-                        }
-                        continue;
-                    }
-                } else {
-                    let before_progress = progress.clone();
-                    for stamp in &assembled.stamps {
-                        progress.observe(*stamp);
-                    }
-                    carry_forward(&mut progress, &cap, through);
-                    match record_progress(state, &job.id, &progress, told, &span) {
-                        Ok(()) => {
-                            backoff.note_wrote(&job.id);
-                            local_oks += 1;
-                            class_step::ok();
-                            if held_at.is_none()
-                                && (!exhausted || taken < undelivered_wanted)
-                                && progress != before_progress
-                            {
-                                more_work.insert(job.id.clone());
+                            Err(e) => {
+                                warn!(subscription = %job.id, error = %e, "could not record webhook progress");
+                                local_faults += 1;
+                                class_step::local_fault();
                             }
                         }
-                        Err(e) => {
-                            warn!(subscription = %job.id, error = %e, "could not record webhook progress");
-                            local_faults += 1;
-                            class_step::local_fault();
-                        }
+                        continue 'jobs;
                     }
-                    continue;
                 }
-            }
-            // Backlog is the age of the oldest event this subscription has **not
-            // delivered**, and it is only measured here — where there demonstrably
-            // is one. Deriving it from the resume point instead would have an idle,
-            // fully caught-up subscription report a backlog that grows with the
-            // clock, which is an alert firing for a webhook that is working.
-            if let Some(oldest) = batch.first() {
-                sub_backlogs
-                    .push((job.id.clone(), now_ms.saturating_sub(oldest.stamp.hlc.wall_ms)));
-            }
-            if leads {
-                assembled.told = Some(pays.told.clone());
-            }
-            let delivery = match &keeping {
-                None => assembled.into_delivery(&job.id),
-                Some(from) => {
-                    keeping_delivery(state, &job, from, assembled, &progress, &cap, through)
+                // Backlog is the age of the oldest event this subscription has **not
+                // delivered**, and it is only measured here — where there demonstrably
+                // is one. Deriving it from the resume point instead would have an idle,
+                // fully caught-up subscription report a backlog that grows with the
+                // clock, which is an alert firing for a webhook that is working.
+                if let Some(oldest) = batch.first() {
+                    sub_backlogs
+                        .push((job.id.clone(), now_ms.saturating_sub(oldest.stamp.hlc.wall_ms)));
                 }
-            };
-            let may_continue =
-                !leads && held_at.is_none() && (!exhausted || taken < undelivered_wanted);
-            planned.push(Planned {
-                job,
-                progress,
-                cap,
-                through,
-                delivery,
-                events,
-                ended_through: told,
-                span: if leads { pays.told } else { span },
-                may_continue,
-            });
+                if leads {
+                    assembled.told = Some(pays.told.clone());
+                }
+                let delivery = match &keeping {
+                    None => assembled.into_delivery(&job.id),
+                    Some(from) => {
+                        keeping_delivery(state, &job, from, assembled, &progress, &cap, through)
+                    }
+                };
+                let may_continue =
+                    !leads && held_at.is_none() && (!exhausted || taken < undelivered_wanted);
+                planned.push(Planned {
+                    job,
+                    progress,
+                    cap,
+                    through,
+                    delivery,
+                    events,
+                    ended_through: told,
+                    span: if leads { pays.told } else { span },
+                    may_continue,
+                    rounds_used: skipped_windows + 1,
+                });
+                break 'windows;
+            }
         }
         // The owner checks ran: what this member owns, and a plan that read what it
         // needed is a local success.
         class_step::with_cell(|cell| cell.set_owned(owned_jobs));
-        false
+        StopReason::None
     });
-    if ended {
+    if stop_reason != StopReason::None {
         return RoundReport {
             outcome,
             more_work,
-            stopped: true,
+            rounds_consumed,
+            stop_reason,
             local_faults,
             local_oks,
             read_failed,
@@ -4817,7 +4952,8 @@ async fn dispatch_round_owned(
                     return RoundReport {
                         outcome,
                         more_work,
-                        stopped: true,
+                        rounds_consumed,
+                        stop_reason: StopReason::Silent,
                         local_faults,
                         local_oks,
                         read_failed,
@@ -4869,6 +5005,7 @@ async fn dispatch_round_owned(
                         };
                         if plan.may_continue && advanced {
                             more_work.insert(plan.job.id.clone());
+                            rounds_consumed.insert(plan.job.id.clone(), plan.rounds_used);
                         }
                     }
                     // A `record_progress` error after a delivery that landed: this
@@ -4938,7 +5075,8 @@ async fn dispatch_round_owned(
     RoundReport {
         outcome,
         more_work,
-        stopped: false,
+        rounds_consumed,
+        stop_reason: StopReason::None,
         local_faults,
         local_oks,
         read_failed,
@@ -15317,6 +15455,10 @@ pub(crate) mod tests {
         dispatch_tick(state, &client, &policy, me, &BTreeSet::new(), backoff, limits).await
     }
 
+    fn throughput_limits() -> Limits {
+        Limits { tick_drain_budget: Duration::from_secs(30), ..Limits::default() }
+    }
+
     /// A single dispatcher tick drains more than 2,000 non-matching and filtered-out rows
     /// (far past one `BATCH * 4 = 256` window) for both tokenless and keeping subscriptions,
     /// without sending empty HTTP batches, and delivers the trailing matching event in the same tick.
@@ -15366,8 +15508,25 @@ pub(crate) mod tests {
         state.engine.insert(&orders, bson::doc! { "_id": 99_999i64, "tier": "vip" }).unwrap();
         state.engine.insert(&quiet_orders, bson::doc! { "_id": 77_777i64 }).unwrap();
 
+        let oplog_before = state
+            .engine
+            .entries_for_delivery(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .len();
         let mut backoff = Backoff::default();
-        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, Limits::default()).await;
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, throughput_limits()).await;
+        let oplog_growth = state
+            .engine
+            .entries_for_delivery(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+            .unwrap()
+            .entries
+            .len()
+            - oplog_before;
+        assert!(
+            oplog_growth <= 12,
+            "quiet/filtered drain bursts across 4,400+ rows must coalesce progress writes instead of writing every 256 rows: grew by {oplog_growth} entries"
+        );
         assert_eq!(outcome.failed, 0, "no delivery failures expected: {outcome:?}");
 
         // Keeping filtered webhook: 1 HTTP delivery carrying only the VIP order.
@@ -15431,7 +15590,7 @@ pub(crate) mod tests {
         }
 
         let mut backoff = Backoff::default();
-        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, Limits::default()).await;
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, throughput_limits()).await;
         assert_eq!(outcome.failed, 0, "no failures expected: {outcome:?}");
         assert_eq!(
             outcome.delivered,
@@ -15741,7 +15900,7 @@ pub(crate) mod tests {
             scans_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         let me = node(0x68);
-        a_tick_under(&s, me, &mut backoff, Limits::default()).await;
+        a_tick_under(&s, me, &mut backoff, throughput_limits()).await;
 
         let scan_count = scans.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -15765,7 +15924,7 @@ pub(crate) mod tests {
         // (stopping cleanly after the drop notice) and the next tick delivers the held write.
         apply_entries_to(&s.engine, std::slice::from_ref(&bind));
         let mut backoff2 = Backoff::default();
-        a_tick_under(&s, me, &mut backoff2, Limits::default()).await;
+        a_tick_under(&s, me, &mut backoff2, throughput_limits()).await;
         assert!(
             keep_rx
                 .applied()
@@ -15774,7 +15933,7 @@ pub(crate) mod tests {
             "first tick after binding must deliver CollectionReplaced invalidate: {:?}",
             keep_rx.applied()
         );
-        a_tick_under(&s, me, &mut backoff2, Limits::default()).await;
+        a_tick_under(&s, me, &mut backoff2, throughput_limits()).await;
         assert!(
             keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 77),
             "held write must be delivered once binding arrives: {:?}",
@@ -15837,7 +15996,7 @@ pub(crate) mod tests {
         let a_orders = a.engine.resolve("shop", "orders").unwrap().meta;
         a.engine.insert(&a_orders, bson::doc! { "_id": 99_001i64, "tier": "vip" }).unwrap();
         let mut backoff_a = Backoff::default();
-        a_tick_under(&a, node(0xAA), &mut backoff_a, Limits::default()).await;
+        a_tick_under(&a, node(0xAA), &mut backoff_a, throughput_limits()).await;
 
         // Now B takes over: tick 1 delivers the `CollectionReplaced` invalidate (stopping cleanly
         // after the drop notice), and tick 2 drains across the 700+ live `"standard"` docs,
@@ -15846,14 +16005,14 @@ pub(crate) mod tests {
         b.engine.apply_batch(&own_logged(&a)).unwrap();
         let mut backoff_b = Backoff::default();
         let heard_before_b = receiver.heard().len();
-        a_tick_under(&b, node(0xBB), &mut backoff_b, Limits::default()).await;
+        a_tick_under(&b, node(0xBB), &mut backoff_b, throughput_limits()).await;
         assert_eq!(
             receiver.heard().len(),
             heard_before_b + 1,
             "tick 1 on B must stop cleanly right after sending the CollectionReplaced invalidate: {:?}",
             summary(&receiver.heard()[heard_before_b..])
         );
-        a_tick_under(&b, node(0xBB), &mut backoff_b, Limits::default()).await;
+        a_tick_under(&b, node(0xBB), &mut backoff_b, throughput_limits()).await;
 
         let all_events: Vec<serde_json::Value> =
             receiver.heard().iter().flat_map(|h| h.events()).collect();
@@ -15891,6 +16050,91 @@ pub(crate) mod tests {
         assert!(
             vip_ids.contains(&88_001) && vip_ids.contains(&88_003) && vip_ids.contains(&99_001),
             "all VIP inserts must be delivered: {vip_ids:?}"
+        );
+    }
+
+    /// Regression test: `>= 256` quiet tokenless subscriptions after a burst of unwanted writes
+    /// must not feed on each other's `__kimmy.__webhook_progress` writes into an endless
+    /// self-amplifying write storm on subsequent idle ticks.
+    #[tokio::test]
+    async fn tick_drain_quiet_subscriptions_above_window_size_do_not_self_amplify() {
+        const SUBS: usize = 260;
+        const BURST: i64 = 260;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let _quiet = state.engine.create_collection("shop", "quiet").unwrap();
+        let clicks = state.engine.create_collection("shop", "clicks").unwrap();
+        let (addr, _rx) = a_telling_receiver().await;
+
+        let registry =
+            state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap_or_else(
+                |_| state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap(),
+            );
+        let progress = progress_collection(&state).unwrap();
+        let now = state.engine.version_vector().unwrap();
+        state
+            .engine
+            .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                for i in 0..SUBS {
+                    let id = format!("wh_quiet_{i:04}");
+                    let (seed_id, seed) = progress_seed(&state, &id, &now, None);
+                    scope.insert(
+                        &registry,
+                        bson::doc! {
+                            "_id": id,
+                            "url": format!("http://{addr}/hook"),
+                            "secret": "s",
+                            "database": "shop",
+                            "collection": "quiet",
+                            "operations": ["insert"],
+                            "receiverToken": false,
+                        },
+                    )?;
+                    scope.replace(&progress, &seed_id, seed, true)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Single burst of unwanted writes (`> BATCH * 4 = 256`).
+        for i in 0..BURST {
+            state.engine.insert(&clicks, bson::doc! { "_id": i }).unwrap();
+        }
+
+        let oplog_len = || {
+            state
+                .engine
+                .entries_for_delivery(Hlc::ZERO, 100_000, kimmy_storage::WalkScope::Background)
+                .unwrap()
+                .entries
+                .len()
+        };
+
+        let limits = Limits {
+            max_rounds_per_tick: 4,
+            tick_drain_budget: Duration::from_secs(30),
+            ..Limits::default()
+        };
+        let mut backoff = Backoff::default();
+        let me = node(0xAA);
+
+        // Tick 1: drains the 260-row unwanted burst.
+        a_tick_under(&state, me, &mut backoff, limits).await;
+        let len_after_t1 = oplog_len();
+
+        // Ticks 2 and 3 with ZERO user writes must converge: zero additional progress writes.
+        a_tick_under(&state, me, &mut backoff, limits).await;
+        let len_after_t2 = oplog_len();
+        a_tick_under(&state, me, &mut backoff, limits).await;
+        let len_after_t3 = oplog_len();
+
+        assert_eq!(
+            len_after_t2, len_after_t1,
+            "idle tick 2 must not sustain a progress write storm: t1={len_after_t1}, t2={len_after_t2}, t3={len_after_t3}"
+        );
+        assert_eq!(
+            len_after_t3, len_after_t1,
+            "idle tick 3 must not sustain a progress write storm: t1={len_after_t1}, t2={len_after_t2}, t3={len_after_t3}"
         );
     }
 }
