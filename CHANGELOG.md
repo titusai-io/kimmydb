@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **mimalloc Transparent Huge Pages (`allow_thp`) disabled by default in `kimmyd` ([ADR-288](docs/decisions.md)).** `kimmyd` now sets mimalloc's default for `mi_option_allow_thp` to `0` before mimalloc's own process initializer runs, calling `prctl(PR_SET_THP_DISABLE, 1, ...)` on Linux and preventing `khugepaged` from refilling purged allocator holes and inflating idle RSS after load drops (`-81 MiB` during active reads and `-119 MiB` lower steady-state post-drop RSS, with throughput across write and read workloads within `±2%` noise). Operators who want Transparent Huge Pages enabled can opt back in with `MIMALLOC_ALLOW_THP=1`.
+
 ## 0.67.0 - 2026-12-20
 
 **Read before upgrading**

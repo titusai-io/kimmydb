@@ -1,0 +1,104 @@
+//! Global allocator startup configuration for `kimmyd` ([ADR-288](../../../docs/decisions.md)).
+//!
+//! `kimmyd` uses mimalloc as its `#[global_allocator]` (ADR-117). In mimalloc 3.x,
+//! `mi_option_allow_thp` defaults to `1` on Linux, which leaves Transparent Huge Pages
+//! enabled for the process and issues `madvise(..., MADV_HUGEPAGE)` on large arena
+//! mappings. Under Linux's `khugepaged`, purged allocator holes inside those mappings
+//! are later collapsed back into 2 MiB anonymous huge pages, inflating idle RSS by
+//! 80–320 MiB with no measurable throughput benefit on KimmyDB workloads.
+//!
+//! This module sets mimalloc's default for `mi_option_allow_thp` to `0` **before**
+//! mimalloc's own process-init constructor (`_mi_auto_process_init`) runs, while
+//! leaving the option uninitialized so an explicit `MIMALLOC_ALLOW_THP` environment
+//! variable (`1`, `true`, `yes`, `on`, etc.) still overrides it.
+
+use core::ffi::{c_int, c_long};
+
+/// Enum discriminant of `mi_option_allow_thp` in mimalloc 3.3.2 (`include/mimalloc.h`).
+///
+/// `libmimalloc-sys` compiles `static.c` (exporting `mi_option_set_default`)
+/// unconditionally, but does not expose a Rust constant for `mi_option_allow_thp`.
+/// Mimalloc preserves `mi_option_t` indices across releases by keeping deprecated
+/// slots in place, and `tests/mimalloc_thp.rs` asserts this exact index against
+/// `MIMALLOC_VERBOSE=1` output so any future ABI shift fails CI immediately.
+pub(crate) const MI_OPTION_ALLOW_THP: c_int = 43;
+
+unsafe extern "C" {
+    fn mi_option_set_default(option: c_int, value: c_long);
+}
+
+/// Sets mimalloc's default for `mi_option_allow_thp` to `0` (disabled).
+///
+/// In mimalloc's `src/options.c`, `mi_option_set_default` only writes
+/// `mi_options[option].value = value` when `desc->init != MI_OPTION_INITIALIZED`:
+/// - Called before `_mi_auto_process_init`: `desc->init` remains `MI_OPTION_UNINIT`,
+///   so `_mi_options_init` still reads `MIMALLOC_ALLOW_THP` from the environment.
+///   When unset, the default stays `0` and `_mi_prim_mem_init` invokes
+///   `prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)` on Linux before the first OS mapping.
+///   When explicitly set (e.g. `MIMALLOC_ALLOW_THP=1`), mimalloc applies the
+///   operator's value and marks `desc->init = MI_OPTION_INITIALIZED`.
+/// - Called after `_mi_auto_process_init`: no-op if `MIMALLOC_ALLOW_THP` was set
+///   (`MI_OPTION_INITIALIZED`), and idempotent (`0`) otherwise.
+extern "C" fn disable_thp_by_default() {
+    // SAFETY: `MI_OPTION_ALLOW_THP` (43) is a valid `mi_option_t` index in the
+    // linked mimalloc 3.3.2 static library. `mi_option_set_default` performs only
+    // a bounds-checked write into mimalloc's static `mi_options` table — no
+    // allocations, no TLS, no locks, and no libc calls — so it is sound to invoke
+    // from an early `.init_array` constructor before `_mi_auto_process_init`.
+    unsafe {
+        mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
+    }
+}
+
+// On Linux ELF, mimalloc registers `_mi_auto_process_init` via
+// `__attribute__((constructor))` under GCC (plain `.init_array`, running after
+// every numbered priority) and `__attribute__((constructor(101)))` under Clang
+// (`.init_array.00101`). Placing this constructor in `.init_array.00100` orders
+// it strictly before mimalloc's constructor under both compilers and under both
+// glibc and static musl (which executes `.init_array` but not `.preinit_array`).
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array.00100")]
+static DISABLE_THP_DEFAULT_INIT: extern "C" fn() = disable_thp_by_default;
+
+/// Ensures `mi_option_allow_thp` defaults to `0` on targets without the Linux
+/// `.init_array.00100` constructor (and acts as an idempotent fallback on Linux).
+pub(crate) fn ensure_thp_default() {
+    disable_thp_by_default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn mi_option_get(option: c_int) -> c_long;
+    }
+
+    #[test]
+    fn allow_thp_defaults_to_disabled_in_kimmyd_binary() {
+        // Only assert the default when the caller did not explicitly override it.
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some()
+            || std::env::var_os("mimalloc_allow_thp").is_some()
+        {
+            return;
+        }
+
+        // SAFETY: `MI_OPTION_ALLOW_THP` is a valid `mi_option_t` index.
+        let value = unsafe { mi_option_get(MI_OPTION_ALLOW_THP) };
+        assert_eq!(value, 0, "mi_option_allow_thp must default to 0");
+
+        #[cfg(target_os = "linux")]
+        {
+            // Confirm mimalloc's `_mi_prim_mem_init` observed `allow_thp == 0`
+            // during pre-main initialization and disabled THP on this process.
+            // SAFETY: `prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0)` is a read-only
+            // query taking no pointers.
+            let thp_disable = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+            assert_eq!(
+                thp_disable, 1,
+                "expected PR_GET_THP_DISABLE == 1 after pre-main mimalloc init"
+            );
+        }
+    }
+}
