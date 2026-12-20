@@ -11,7 +11,7 @@ use kimmy_core::{
 
 use crate::Engine;
 use crate::gone_arm_guard_tests::{
-    World, bind_at, database_drop_at, engine, identity, stage_id, window, world,
+    World, bind_at, database_drop_at, engine, everything, identity, stage_id, window, world,
 };
 use crate::out_loss::Carried;
 use crate::out_loss_late_tests::{late_writes, records, the_record_of};
@@ -76,24 +76,32 @@ fn losses(m: &Engine) -> Vec<OutLoss> {
     all
 }
 
-/// A wall time above everything the member and the stage's author hold, and above whatever a test makes after it: ten seconds ahead, well
-/// within the clock bound and below the stage's deadline.
+/// A wall time above everything the member and the stage's author hold: one second ahead, well within the clock bound and below the
+/// stage's deadline.
 fn base_above(w: &World, m: &Engine) -> u64 {
     [
-        m.get_collection(DB, "orders").unwrap().created.wall_ms,
+        everything(m).iter().map(|entry| entry.stamp.hlc.wall_ms).max().unwrap_or(0),
         w.creation.stamp.hlc.wall_ms,
         crate::physical_now_ms(),
     ]
     .into_iter()
     .max()
     .unwrap()
-        + 10_000
+        + 1_000
 }
 
-/// `facts` applied to a member that holds `orders` and the stage's creation, each in a window of its own in `order`, and then every
-/// fact in one window, which is what releases what was held ahead of its position.
-fn member_given(w: &World, facts: &[&OplogEntry]) -> (Engine, tempfile::TempDir) {
-    let (m, d) = crate::gone_arm_guard_tests::unflipped(w);
+/// `facts` applied to a fresh member seeded with `initial` (`orders`, its initial document and the stage's creation at fixed stamps
+/// below `base_above`, so elapsed wall time across permutations cannot overtake `base`), each in a window of its own in `order`, and
+/// then every fact in one window, which is what releases what was held ahead of its position.
+fn member_given(initial: &[OplogEntry], facts: &[&OplogEntry]) -> (Engine, tempfile::TempDir) {
+    let (m, d) = engine();
+    let seeded = m.apply_batch(initial).unwrap();
+    assert_eq!(
+        (seeded.ddl, seeded.applied, seeded.unknown_collection),
+        (2, 1, 0),
+        "premise: member seeded with orders, its document and the stage's creation"
+    );
+    assert!(seeded.clock_refused_at.is_none(), "premise: seed accepted within the clock bound");
     for fact in facts {
         window(&m, std::slice::from_ref(*fact));
     }
@@ -109,6 +117,7 @@ fn member_given(w: &World, facts: &[&OplogEntry]) -> (Engine, tempfile::TempDir)
 fn a_write_above_a_database_drop_to_a_bound_stage_it_ended_is_reported_in_every_order() {
     let w = world();
     let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let initial = everything(&probe);
     let base = base_above(&w, &probe);
     let bind = bind_at(&w, base);
     let between = write_by(&w.a, stage_id(), 1, base + 10);
@@ -117,7 +126,7 @@ fn a_write_above_a_database_drop_to_a_bound_stage_it_ended_is_reported_in_every_
     let orders = orders_of(&[&bind, &between, &drop, &above]);
     assert_eq!(orders.len(), 24);
     for order in orders {
-        let (m, _d) = member_given(&w, &order);
+        let (m, _d) = member_given(&initial, &order);
         let named = || {
             order
                 .iter()
@@ -147,6 +156,7 @@ fn a_write_above_a_database_drop_to_a_bound_stage_it_ended_is_reported_in_every_
 fn only_a_write_above_the_binding_of_a_stage_a_database_drop_ended_is_reported_in_every_order() {
     let w = world();
     let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let initial = everything(&probe);
     let base = base_above(&w, &probe);
     let below = write_by(&w.a, stage_id(), 1, base - 5);
     let drop = database_drop_at(&w, base);
@@ -156,7 +166,7 @@ fn only_a_write_above_the_binding_of_a_stage_a_database_drop_ended_is_reported_i
     let orders = orders_of(&[&below, &drop, &between, &bind, &above]);
     assert_eq!(orders.len(), 120);
     for order in orders {
-        let (m, _d) = member_given(&w, &order);
+        let (m, _d) = member_given(&initial, &order);
         let named = || {
             order
                 .iter()
@@ -261,6 +271,7 @@ fn a_write_into_a_life_made_before_the_member_heard_of_the_swap_is_reported_when
 fn a_write_into_an_ordinary_creation_of_a_swapped_name_is_reported_in_every_order() {
     let w = world();
     let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let initial = everything(&probe);
     let (author, _da) = engine();
     let base = base_above(&w, &probe);
     let stamp = |wall_ms: u64| Stamp::new(Hlc::new(wall_ms, 0), author.node_id(), author.epoch());
@@ -295,7 +306,7 @@ fn a_write_into_an_ordinary_creation_of_a_swapped_name_is_reported_in_every_orde
     let orders = orders_of(&[&bind, &drop, &create, &written]);
     assert_eq!(orders.len(), 24);
     for order in orders {
-        let (m, _d) = member_given(&w, &order);
+        let (m, _d) = member_given(&initial, &order);
         let named = || {
             order
                 .iter()
@@ -370,6 +381,7 @@ fn plain_drop_by(by: &Engine, wall_ms: u64) -> OplogEntry {
 fn a_write_into_an_ordinary_creation_made_above_a_database_drop_is_reported_in_every_order() {
     let w = world();
     let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let initial = everything(&probe);
     let (author, _da) = engine();
     let base = base_above(&w, &probe);
     let bind = bind_at(&w, base);
@@ -379,7 +391,7 @@ fn a_write_into_an_ordinary_creation_made_above_a_database_drop_is_reported_in_e
     let orders = orders_of(&[&bind, &dbd, &create, &written]);
     assert_eq!(orders.len(), 24);
     for order in orders {
-        let (m, _d) = member_given(&w, &order);
+        let (m, _d) = member_given(&initial, &order);
         let named = || {
             order
                 .iter()
@@ -404,6 +416,7 @@ fn a_write_into_an_ordinary_creation_made_above_a_database_drop_is_reported_in_e
 fn a_write_into_a_recreation_made_before_a_database_drop_is_reported_in_every_order() {
     let w = world();
     let (probe, _d) = crate::gone_arm_guard_tests::unflipped(&w);
+    let initial = everything(&probe);
     let (author, _da) = engine();
     let base = base_above(&w, &probe);
     let bind = bind_at(&w, base);
@@ -417,7 +430,7 @@ fn a_write_into_a_recreation_made_before_a_database_drop_is_reported_in_every_or
     let orders = orders_of(&[&bind, &drop, &recreate, &dbd, &written]);
     assert_eq!(orders.len(), 120);
     for order in orders {
-        let (m, _d) = member_given(&w, &order);
+        let (m, _d) = member_given(&initial, &order);
         let named = || {
             order
                 .iter()
