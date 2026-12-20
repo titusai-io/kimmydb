@@ -75,6 +75,10 @@ use tracing::{debug, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::egress::EgressPolicy;
+use crate::semantic::{
+    BoundedSetCache, ResolvedSemantic, SEMANTIC_MATCH, VECTOR_CONFIG_CHANGED, VectorSetKey,
+    decode_vector_entry, render_webhook_semantic_match, score_chunks,
+};
 use crate::state::SharedState;
 use crate::webhooks::{WEBHOOKS_COLLECTION, WEBHOOKS_DB};
 
@@ -274,6 +278,9 @@ pub struct Backoff {
     /// Last-seen `(url, max_attempts)` per subscription so `PATCH`ing either resets stale backoff
     /// and failure counts on whichever member delivers the subscription.
     seen_config: std::collections::HashMap<String, (String, Option<u32>)>,
+    /// Bounded deduplication cache of emitted `(source, source_stamp, set)` keys per semantic
+    /// subscription so multi-chunk documents spanning adjacent oplog windows emit at most once.
+    semantic_emitted: std::collections::HashMap<String, BoundedSetCache>,
     /// Test seam: called right after a subscription's window has been scanned, so a
     /// test can land an entry at the one point where reading this node's position
     /// too late would cover an entry the scan never saw.
@@ -414,6 +421,7 @@ impl Backoff {
         self.wrote.retain(|id, _| live.contains(id.as_str()));
         self.empty_accepted.retain(|id, _| live.contains(id.as_str()));
         self.seen_config.retain(|id, _| live.contains(id.as_str()));
+        self.semantic_emitted.retain(|id, _| live.contains(id.as_str()));
     }
 
     /// Reset failure count and backoff delay when a subscription's `url` or `maxAttempts` changed
@@ -430,6 +438,20 @@ impl Backoff {
         } else {
             self.seen_config.insert(subscription.to_string(), (url.to_string(), max_attempts));
             false
+        }
+    }
+
+    fn semantic_cache(&self, subscription: &str) -> Option<&BoundedSetCache> {
+        self.semantic_emitted.get(subscription)
+    }
+
+    fn note_semantic_emitted(&mut self, subscription: &str, keys: Vec<VectorSetKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        let cache = self.semantic_emitted.entry(subscription.to_string()).or_default();
+        for key in keys {
+            cache.insert(key);
         }
     }
 
@@ -773,13 +795,14 @@ pub fn forget_progress(state: &SharedState, subscription: &str) {
     };
     let prefix = format!("{subscription}:");
     let registered_id = format!("{REGISTERED_ID_PREFIX}{subscription}");
+    let semantic_inv_id = format!("{SEMANTIC_INVALIDATED_PREFIX}{subscription}");
     let mut stale = Vec::new();
     // The walk is subscriptions times members, and subscriptions are a
     // client's to add: off the async worker (ADR-199).
     let listed = kimmy_storage::blocking(|| {
         state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_id, document| {
             if let Ok(id) = document.get_str("_id")
-                && (id.starts_with(&prefix) || id == registered_id)
+                && (id.starts_with(&prefix) || id == registered_id || id == semantic_inv_id)
             {
                 stale.push(id.to_string());
             }
@@ -898,6 +921,40 @@ pub(crate) fn progress_seed(
 
 /// The prefix of the id of the document that holds a subscription's registration: `registered:<subscription>`.
 const REGISTERED_ID_PREFIX: &str = "registered:";
+
+/// The prefix of the id of the document recording which semantic config fingerprint a
+/// `vectorConfigChanged` invalidate has already been delivered for.
+const SEMANTIC_INVALIDATED_PREFIX: &str = "semantic-invalidated:";
+
+fn semantic_invalidated_id(subscription: &str) -> kimmy_core::DocId {
+    kimmy_core::DocId::String(format!("{SEMANTIC_INVALIDATED_PREFIX}{subscription}"))
+}
+
+fn semantic_invalidated_for(
+    state: &SharedState,
+    subscription: &str,
+) -> kimmy_storage::Result<Option<u64>> {
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(None);
+    };
+    let id = semantic_invalidated_id(subscription);
+    let Some(doc) = state.engine.get(&meta, &id)? else {
+        return Ok(None);
+    };
+    Ok(doc.get_i64("fingerprint").ok().map(|bits| bits as u64))
+}
+
+fn record_semantic_invalidated(
+    state: &SharedState,
+    subscription: &str,
+    fingerprint: u64,
+) -> Result<(), String> {
+    let meta = progress_collection(state).map_err(|e| e.to_string())?;
+    let id = semantic_invalidated_id(subscription);
+    let doc_id_str = format!("{SEMANTIC_INVALIDATED_PREFIX}{subscription}");
+    let doc = doc! { "_id": doc_id_str, "fingerprint": fingerprint as i64 };
+    state.engine.replace(&meta, &id, doc, true).map(|_| ()).map_err(|e| e.to_string())
+}
 
 /// **The registration, as a document of its own**: the version vector the registering member read when it registered
 /// `subscription`, written in the same commit as the seed and never replaced. The seed is the registrar's progress record,
@@ -2336,8 +2393,52 @@ fn keeping_alone(
         prior_span: SpanTold::default(),
         may_continue: false,
         rounds_used: 1,
+        semantic_invalidated_fp: None,
+        emitted_semantic_sets: Vec::new(),
         job,
     }
+}
+
+/// Build an `invalidate` delivery (`vectorConfigChanged`) for a semantic webhook whose collection's
+/// `VectorConfig` changed or was removed.
+#[allow(clippy::too_many_arguments)]
+fn semantic_config_invalidate(
+    state: &SharedState,
+    job: Job,
+    fingerprint: u64,
+    keeping: Option<&FromToken>,
+    progress: VersionVector,
+    cap: VersionVector,
+    told: Option<Hlc>,
+    span: &SpanTold,
+) -> Planned {
+    let event = json!({
+        "eventId": format!("sci1-{}-{fingerprint:016x}", job.id),
+        "operationType": "invalidate",
+        "reason": VECTOR_CONFIG_CHANGED,
+        "database": job.database,
+        "collection": job.collection,
+    });
+    let mut plan = match keeping {
+        Some(from) => {
+            let delivered = progress.clone();
+            let stamp = stamp_for(state, from, &delivered);
+            let to = keeping_token(
+                state,
+                &job,
+                stamp,
+                delivered.clone(),
+                from.h.clone(),
+                from.lowest,
+                from.told,
+                &from.span,
+            );
+            keeping_alone(job, from, to, delivered, event)
+        }
+        None => bare_alone(job, progress, cap, WindowEnd::Exhausted, event, told, span),
+    };
+    plan.semantic_invalidated_fp = Some(fingerprint);
+    plan
 }
 
 /// **The empty delivery's due test at one origin:** the scan there, capped at
@@ -2429,6 +2530,8 @@ fn empty_delivery(
         prior_span: SpanTold::default(),
         may_continue: false,
         rounds_used: 1,
+        semantic_invalidated_fp: None,
+        emitted_semantic_sets: Vec::new(),
         job,
     }
 }
@@ -2526,6 +2629,8 @@ fn bare_alone(
         prior_span: span.clone(),
         may_continue: false,
         rounds_used: 1,
+        semantic_invalidated_fp: None,
+        emitted_semantic_sets: Vec::new(),
         job,
     }
 }
@@ -2775,6 +2880,14 @@ fn envelope_overhead(subscription: &str) -> usize {
 /// `first` are the `invalidate`s that go in front of the batch, for either kind of receiver: the read-again a receiver
 /// that holds none is owed, or the notice of the span. They are counted in the payload, and the first change is sent
 /// whatever they leave of it (rule 2 asks `len() == ahead`, never `is_empty()`).
+/// Optional context passed into [`assemble`] for evaluating semantic shadow oplog entries.
+struct SemanticAssemble<'a> {
+    parent_meta: &'a kimmy_storage::CollectionMeta,
+    shadow_meta: &'a kimmy_storage::CollectionMeta,
+    emitted_before: Option<&'a BoundedSetCache>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     engine: &kimmy_storage::Engine,
     job: &Job,
@@ -2782,6 +2895,7 @@ fn assemble(
     max_payload_bytes: usize,
     keeping: Option<&KeepingFrame>,
     first: Vec<Value>,
+    semantic_ctx: Option<SemanticAssemble<'_>>,
 ) -> kimmy_storage::Result<Assembled> {
     let subscription = job.id.as_str();
     let mut out = Assembled {
@@ -2793,7 +2907,30 @@ fn assemble(
         passed_over: 0,
         filtered: 0,
         told: None,
+        emitted_semantic_sets: Vec::new(),
     };
+    // Pre-group shadow vector records in this window by `(source, source_stamp, set)` so multi-chunk
+    // documents are always scored across every chunk present in the window (and merged with stored
+    // chunks of the same set).
+    let mut window_vector_groups: std::collections::HashMap<
+        VectorSetKey,
+        Vec<kimmy_core::VectorRecord>,
+    > = std::collections::HashMap::new();
+    if let Some(shadow_id) = job.shadow_id {
+        for entry in entries {
+            if entry.collection == shadow_id
+                && let Some(rec) = decode_vector_entry(entry)
+            {
+                let key = VectorSetKey::of(&rec);
+                let bucket = window_vector_groups.entry(key).or_default();
+                if !bucket.iter().any(|r| r.chunk == rec.chunk) {
+                    bucket.push(rec);
+                }
+            }
+        }
+    }
+    let mut in_batch_seen: std::collections::HashSet<VectorSetKey> =
+        std::collections::HashSet::new();
     // Accumulated rather than re-serialising the whole batch per candidate,
     // which would be quadratic in the batch size. Compact JSON adds exactly the
     // event's own text plus a comma once there is something to separate it
@@ -2805,6 +2942,117 @@ fn assemble(
 
     for entry in entries {
         if out.events.len() - ahead >= BATCH {
+            break;
+        }
+        if job.shadow_id == Some(entry.collection) {
+            let (Some(sem), Some(sem_ctx)) = (&job.semantic, semantic_ctx.as_ref()) else {
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            };
+            let Some(record) = decode_vector_entry(entry) else {
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            };
+            let set_key = VectorSetKey::of(&record);
+            if in_batch_seen.contains(&set_key)
+                || sem_ctx.emitted_before.is_some_and(|c| c.contains(&set_key))
+            {
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            }
+            let mut chunks = window_vector_groups.get(&set_key).cloned().unwrap_or_default();
+            if let Ok(stored) = engine.get_vectors(sem_ctx.shadow_meta, &record.source) {
+                for s in stored {
+                    if VectorSetKey::of(&s) == set_key && !chunks.iter().any(|r| r.chunk == s.chunk)
+                    {
+                        chunks.push(s);
+                    }
+                }
+            }
+            if !chunks.iter().any(|r| r.chunk == record.chunk) {
+                chunks.push(record);
+            }
+            let Some(matched) = score_chunks(sem, &chunks) else {
+                in_batch_seen.insert(set_key);
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            };
+            let Some(parent_doc) = engine.get(sem_ctx.parent_meta, &matched.source)? else {
+                in_batch_seen.insert(set_key);
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            };
+            if let Some(filter) = &job.filter
+                && !filter.matches_event(&crate::event_filter::EventTarget {
+                    operation: SEMANTIC_MATCH,
+                    doc_id: Some(&matched.source),
+                    document: Some(&parent_doc),
+                })
+            {
+                in_batch_seen.insert(set_key);
+                out.stamps.push(entry.stamp);
+                out.filtered += 1;
+                continue;
+            }
+            let candidate = render_webhook_semantic_match(
+                &event_id(entry),
+                &job.database,
+                &job.collection,
+                &matched,
+                Some(&parent_doc),
+                entry.stamp.hlc,
+                None,
+            );
+            let cost = candidate.to_string().len() + usize::from(!out.events.is_empty());
+            if used + cost <= max_payload_bytes {
+                used += cost;
+                if job.max_attempts.is_some() {
+                    out.dead_letter_events.push(DeadLetterEvent::from_semantic(
+                        entry,
+                        &matched.source,
+                        &parent_doc,
+                        job.dead_letter_collection.is_some(),
+                    ));
+                }
+                in_batch_seen.insert(set_key.clone());
+                out.emitted_semantic_sets.push(set_key);
+                out.events.push(candidate);
+                out.take(entry, &ShownForDelivery::default());
+                continue;
+            }
+            if out.events.len() == ahead {
+                let stripped = render_webhook_semantic_match(
+                    &event_id(entry),
+                    &job.database,
+                    &job.collection,
+                    &matched,
+                    None,
+                    entry.stamp.hlc,
+                    Some(crate::conflict_event::PAYLOAD_TOO_LARGE),
+                );
+                if job.max_attempts.is_some() {
+                    out.dead_letter_events.push(DeadLetterEvent::from_semantic(
+                        entry,
+                        &matched.source,
+                        &parent_doc,
+                        job.dead_letter_collection.is_some(),
+                    ));
+                }
+                in_batch_seen.insert(set_key.clone());
+                out.emitted_semantic_sets.push(set_key);
+                out.events.push(stripped);
+                out.take(entry, &ShownForDelivery::default());
+                warn!(
+                    subscription,
+                    event = %event_id(entry),
+                    "semantic webhook event exceeds the payload cap; delivering it without document"
+                );
+            }
             break;
         }
         let shown = if let Some(frame) = keeping {
@@ -3024,6 +3272,21 @@ impl DeadLetterEvent {
             document,
         }
     }
+
+    fn from_semantic(
+        entry: &OplogEntry,
+        parent_id: &kimmy_core::DocId,
+        parent_doc: &Document,
+        capture_document: bool,
+    ) -> Self {
+        Self {
+            stamp: entry.stamp,
+            event_id: event_id(entry),
+            operation_type: SEMANTIC_MATCH.to_string(),
+            doc_id: Some(parent_id.clone()),
+            document: capture_document.then(|| parent_doc.clone()),
+        }
+    }
 }
 
 /// Deterministic `_id` for a dead-letter document, derived from `(subscription_id, event_id)`
@@ -3050,6 +3313,9 @@ struct Assembled {
     /// front (set by the caller): a keeping delivery's token carries it, and is made as a read-again's is. `None`: none
     /// is in front, and the token carries what the receiver was told.
     told: Option<SpanTold>,
+    /// Semantic vector sets emitted in this batch, recorded in [`Backoff`] only once the delivery is
+    /// accepted so a failed delivery retries cleanly.
+    emitted_semantic_sets: Vec<VectorSetKey>,
 }
 
 impl Assembled {
@@ -3200,6 +3466,11 @@ struct Job {
     max_attempts: Option<u32>,
     /// Optional collection in `database` where dead-lettered events are written.
     dead_letter_collection: Option<String>,
+    /// Optional resolved semantic subscription specification.
+    semantic: Option<ResolvedSemantic>,
+    /// Derived shadow collection id (`{coll}.__vectors`) when `semantic` is active and
+    /// `operations` includes `semanticMatch`.
+    shadow_id: Option<kimmy_core::CollectionId>,
     /// `receiverToken: true`: the receiver keeps a token, and N2 holds.
     keeps_token: bool,
 }
@@ -3321,7 +3592,7 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
             // Derived rather than stored, so a collection dropped and recreated
             // under the same name keeps working — ids come from the name (ADR-031).
             let collection_id = kimmy_core::ids::CollectionId::derive(db, coll).0;
-            let operations = document
+            let operations: Vec<String> = document
                 .get_array("operations")
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
@@ -3372,6 +3643,34 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                     return Ok(true);
                 }
             };
+            let semantic = match document.get("semantic") {
+                Some(bson::Bson::Document(raw)) => match ResolvedSemantic::from_bson_doc(raw) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        warn!(
+                            subscription = %id,
+                            error = %err.message,
+                            "a webhook registry record has an invalid semantic spec; it is skipped"
+                        );
+                        return Ok(true);
+                    }
+                },
+                None => None,
+                Some(_) => {
+                    warn!(
+                        subscription = %id,
+                        "a webhook registry record has a non-document semantic spec; it is skipped"
+                    );
+                    return Ok(true);
+                }
+            };
+            let shadow_id = (semantic.is_some() && operations.iter().any(|o| o == SEMANTIC_MATCH))
+                .then(|| {
+                    kimmy_core::ids::CollectionId::derive(
+                        db,
+                        &kimmy_core::vector_meta::shadow_name(coll),
+                    )
+                });
             jobs.push(Job {
                 id: id.to_string(),
                 url: url.to_string(),
@@ -3383,6 +3682,8 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 filter,
                 max_attempts,
                 dead_letter_collection,
+                semantic,
+                shadow_id,
                 keeps_token: document.get_bool("receiverToken").unwrap_or(false),
             });
             Ok(true)
@@ -3450,6 +3751,12 @@ struct Planned {
     /// Number of windows scanned in Phase 1 (coalesced quiet/filtered windows plus this batch)
     /// to charge against [`Limits::max_rounds_per_tick`].
     rounds_used: usize,
+    /// When set, this delivery is a `vectorConfigChanged` invalidate for a semantic webhook;
+    /// once accepted, record this fingerprint in `__webhook_progress` so the invalidate is not
+    /// re-sent on subsequent ticks until the subscription is updated.
+    semantic_invalidated_fp: Option<u64>,
+    /// Semantic vector sets included in this delivery, recorded in [`Backoff`] once accepted.
+    emitted_semantic_sets: Vec<VectorSetKey>,
 }
 
 /// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
@@ -3882,6 +4189,7 @@ async fn dispatch_round_owned(
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_read_again_places.lock().retain(|id, _| live.contains(id.as_str()));
+        state.webhook_semantic_invalidated.lock().retain(|id, _| live.contains(id.as_str()));
         let progress_coll_id =
             kimmy_core::ids::CollectionId::derive(WEBHOOKS_DB, PROGRESS_COLLECTION);
         let mut owned_jobs = 0u64;
@@ -3915,6 +4223,7 @@ async fn dispatch_round_owned(
                 state.webhook_unreachable.lock().remove(&job.id);
                 state.webhook_drop_holds.lock().remove(&job.id);
                 state.webhook_read_again_places.lock().remove(&job.id);
+                state.webhook_semantic_invalidated.lock().remove(&job.id);
                 if round_budgets.is_none() {
                     outcome.skipped_not_owner += 1;
                 }
@@ -3963,7 +4272,13 @@ async fn dispatch_round_owned(
             // takes of the log is the job's alone, so it is asked here, for either kind of receiver, and only the
             // stamps are kept.
             let keeps = job.keeps_token;
+            let shadow_id = job.shadow_id;
             let taken = |e: &OplogEntry| {
+                if shadow_id.is_some_and(|sid| {
+                    e.collection == sid && matches!(e.kind, OpKind::Insert | OpKind::Replace)
+                }) {
+                    return true;
+                }
                 if keeps {
                     taken_for_keeping_matching(e, |e| view.matches_entry(e), &job.operations)
                 } else {
@@ -4205,6 +4520,44 @@ async fn dispatch_round_owned(
                     (place, cap, told, records.union, records.span, records.rewinds)
                 }
             };
+            // **Semantic vector-config / model change invalidation:**
+            // Never score incompatible vectors across a provider/model/metric/dimension change or
+            // vector removal. Emit one `invalidate` (`vectorConfigChanged`) and pause delivery
+            // until the caller updates the subscription with a fresh `semantic` spec.
+            if let Some(config_fp) = job.semantic.as_ref().map(|s| s.config_fingerprint) {
+                if view.vector_fingerprint != Some(config_fp) {
+                    state.webhook_semantic_invalidated.lock().insert(job.id.clone(), config_fp);
+                    let already_notified = or_skip!('jobs,
+                        job.id,
+                        semantic_invalidated_for(state, &job.id),
+                        "could not read semantic webhook invalidation status"
+                    );
+                    if already_notified == Some(config_fp) {
+                        continue 'jobs;
+                    }
+                    if !backoff.ready(&job.id) {
+                        outcome.skipped_backoff += 1;
+                        continue 'jobs;
+                    }
+                    debug!(
+                        subscription = %job.id,
+                        "a collection's vector configuration changed; invalidating semantic webhook"
+                    );
+                    planned.push(semantic_config_invalidate(
+                        state,
+                        job,
+                        config_fp,
+                        keeping.as_ref(),
+                        progress,
+                        cap,
+                        told,
+                        &span,
+                    ));
+                    continue 'jobs;
+                } else {
+                    state.webhook_semantic_invalidated.lock().remove(&job.id);
+                }
+            }
             // **What the place covers by another member's account** ([`FromToken::covered_elsewhere`]): a document entry at or below
             // it is delivered, whatever this member's own place says, and a write lost to a swap is not.
             let covered_elsewhere_through = match keeping.as_ref() {
@@ -4875,6 +5228,23 @@ async fn dispatch_round_owned(
                         + estimated_to(state, &job, from, &progress, &cap, &pays.told),
                     boundary: from.boundary,
                 });
+                let semantic_metas = if job.semantic.is_some() && job.shadow_id.is_some() {
+                    let parent =
+                        crate::exec::collection(state, &job.database, &job.collection).ok();
+                    let shadow =
+                        crate::vectors::shadow_collection(state, &job.database, &job.collection)
+                            .ok()
+                            .flatten();
+                    parent.zip(shadow)
+                } else {
+                    None
+                };
+                let semantic_ctx =
+                    semantic_metas.as_ref().map(|(parent_meta, shadow_meta)| SemanticAssemble {
+                        parent_meta,
+                        shadow_meta,
+                        emitted_before: backoff.semantic_cache(&job.id),
+                    });
                 let mut assembled = match assemble(
                     &state.engine,
                     &job,
@@ -4882,6 +5252,7 @@ async fn dispatch_round_owned(
                     limits.max_payload_bytes,
                     frame.as_ref(),
                     first,
+                    semantic_ctx,
                 ) {
                     Ok(assembled) => assembled,
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -4912,7 +5283,9 @@ async fn dispatch_round_owned(
                 // advance progress/coverage without sending an empty HTTP request.
                 if assembled.events.is_empty() {
                     if let Some(from) = keeping.as_mut() {
-                        if assembled.passed_over == 0 && job.filter.is_some() {
+                        if assembled.passed_over == 0
+                            && (job.filter.is_some() || job.semantic.is_some())
+                        {
                             let mut scan = progress.clone();
                             for stamp in &assembled.stamps {
                                 scan.observe(*stamp);
@@ -5012,6 +5385,7 @@ async fn dispatch_round_owned(
                 if leads {
                     assembled.told = Some(pays.told.clone());
                 }
+                let emitted_semantic_sets = std::mem::take(&mut assembled.emitted_semantic_sets);
                 let delivery = match &keeping {
                     None => assembled.into_delivery(&job.id),
                     Some(from) => {
@@ -5033,6 +5407,8 @@ async fn dispatch_round_owned(
                     prior_span,
                     may_continue,
                     rounds_used: skipped_windows + 1,
+                    semantic_invalidated_fp: None,
+                    emitted_semantic_sets,
                 });
                 break 'windows;
             }
@@ -5137,31 +5513,53 @@ async fn dispatch_round_owned(
                 // Recorded only after the endpoint accepted it. Recording first
                 // would turn a failed delivery into a silently skipped event. A keeping receiver's record keeps the
                 // token it now holds, heard now.
-                let recorded = match &plan.delivery.keeping {
-                    Some(keeping) => {
-                        let belief = Belief {
-                            holds: keeping.to.clone(),
-                            place: keeping.to.clone(),
-                            heard_ms: kimmy_storage::physical_now_ms() as i64,
-                        };
-                        record_keeping(
+                let recorded = if let Some(fp) = plan.semantic_invalidated_fp {
+                    let base = match &plan.delivery.keeping {
+                        Some(keeping) => {
+                            let belief = Belief {
+                                holds: keeping.to.clone(),
+                                place: keeping.to.clone(),
+                                heard_ms: kimmy_storage::physical_now_ms() as i64,
+                            };
+                            record_keeping(
+                                state,
+                                &plan.job.id,
+                                &belief,
+                                &keeping.delivered,
+                                keeping.boundary,
+                            )
+                        }
+                        None => Ok(()),
+                    };
+                    base.and_then(|()| record_semantic_invalidated(state, &plan.job.id, fp))
+                } else {
+                    match &plan.delivery.keeping {
+                        Some(keeping) => {
+                            let belief = Belief {
+                                holds: keeping.to.clone(),
+                                place: keeping.to.clone(),
+                                heard_ms: kimmy_storage::physical_now_ms() as i64,
+                            };
+                            record_keeping(
+                                state,
+                                &plan.job.id,
+                                &belief,
+                                &keeping.delivered,
+                                keeping.boundary,
+                            )
+                        }
+                        None => record_progress(
                             state,
                             &plan.job.id,
-                            &belief,
-                            &keeping.delivered,
-                            keeping.boundary,
-                        )
+                            &plan.progress,
+                            plan.ended_through,
+                            &plan.span,
+                        ),
                     }
-                    None => record_progress(
-                        state,
-                        &plan.job.id,
-                        &plan.progress,
-                        plan.ended_through,
-                        &plan.span,
-                    ),
                 };
                 match recorded {
                     Ok(()) => {
+                        backoff.note_semantic_emitted(&plan.job.id, plan.emitted_semantic_sets);
                         // The record holds the place a read-again stood for, so a next one is another event
                         // ([`ReadAgainPlace`]). Ended here, and not left to the union's having moved: where another
                         // member's record came by a snapshot page, ahead of its own entry, the union can already be
@@ -6399,6 +6797,8 @@ pub(crate) mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
+            shadow_id: None,
             keeps_token: false,
         };
         (
@@ -7247,6 +7647,8 @@ pub(crate) mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
+            shadow_id: None,
             keeps_token: true,
         };
         let cap = envelope_overhead("wh_test") + 1_000;
@@ -7258,7 +7660,8 @@ pub(crate) mod tests {
         );
 
         let assembled =
-            assemble(&engine, &job, std::slice::from_ref(&told), cap, None, Vec::new()).unwrap();
+            assemble(&engine, &job, std::slice::from_ref(&told), cap, None, Vec::new(), None)
+                .unwrap();
 
         assert_eq!(assembled.events.len(), 1, "the event is sent, not skipped");
         assert_eq!(assembled.events[0]["imageOmitted"], true, "{}", assembled.events[0]);
@@ -9830,6 +10233,7 @@ pub(crate) mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
         };
         let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
         let registered = crate::webhooks::register(&b, &root, "shop", "orders", &request, &policy)
@@ -15189,6 +15593,8 @@ pub(crate) mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
+            shadow_id: None,
             keeps_token: false,
         };
         let pays = |s: &SharedState| {

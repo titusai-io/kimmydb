@@ -42,6 +42,7 @@ pub mod routes;
 pub mod schema;
 #[cfg(test)]
 mod second_dispatcher;
+pub mod semantic;
 pub mod sessions;
 pub mod state;
 pub mod telemetry;
@@ -159,6 +160,9 @@ pub fn state_with_policies(
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),
+        max_semantic_subscriptions: std::sync::OnceLock::new(),
+        semantic_watches: Default::default(),
+        webhook_semantic_invalidated: Default::default(),
     }))
 }
 

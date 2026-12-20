@@ -17,6 +17,11 @@ use tracing::debug;
 use crate::error::ApiError;
 use crate::event_filter::{EventFilter, EventTarget, WatchOperations};
 use crate::json::{QueryParams, document_to_json};
+use crate::semantic::{
+    BoundedSetCache, ResolvedSemantic, SEMANTIC_MATCH, SemanticInput, SemanticWatchGuard,
+    VECTOR_CONFIG_CHANGED, VectorSetKey, decode_vector_entry, render_ws_semantic_match,
+    score_chunks,
+};
 use crate::state::{Auth, SharedState};
 
 /// How many consecutive filtered-out events trigger a `checkpoint` frame on a filtered
@@ -41,6 +46,29 @@ pub struct WatchQuery {
     pub filter: Option<String>,
     /// Optional comma-separated list of operation names to deliver.
     pub operations: Option<String>,
+    /// Optional JSON-encoded semantic subscription specification (`{ query | vector, minScore }`).
+    /// Supported on collection-scoped watch only.
+    pub semantic: Option<String>,
+}
+
+/// Active semantic subscription state held for the lifetime of one collection WebSocket watch.
+struct SemanticWatchContext {
+    db: String,
+    coll: String,
+    parent_meta: kimmy_storage::CollectionMeta,
+    shadow_meta: kimmy_storage::CollectionMeta,
+    semantic: ResolvedSemantic,
+    opened_config_stamp: Option<kimmy_core::Stamp>,
+    _guard: SemanticWatchGuard,
+}
+
+/// Buffered chunks of a historical vector set encountered during replay after the shadow
+/// collection moved on to a newer embedding for the same document.
+struct PendingHistorical {
+    key: VectorSetKey,
+    records: Vec<kimmy_core::VectorRecord>,
+    token: ResumeToken,
+    cluster_time: Hlc,
 }
 
 /// Query parameters for collection-scoped change streams (`/v1/db/{db}/coll/{coll}/watch`).
@@ -60,6 +88,9 @@ pub struct CollectionWatchQuery {
     pub filter: Option<String>,
     /// Optional comma-separated list of operation names to deliver.
     pub operations: Option<String>,
+    /// Optional JSON-encoded semantic subscription specification (`{ query | vector, minScore }`).
+    /// Supported on collection-scoped watch only.
+    pub semantic: Option<String>,
 }
 
 /// How an open change stream attaches namespace metadata and filters system collections.
@@ -94,15 +125,40 @@ pub async fn watch_collection(
             "`resume_after` and `cursor_name` are mutually exclusive",
         ));
     }
-    let meta = crate::exec::collection(&state, &db, &coll)?;
     let filter = match &q.filter {
         Some(raw) => Some(EventFilter::from_json_str(raw)?),
         None => None,
     };
-    let operations = match &q.operations {
+    let mut operations = match &q.operations {
         Some(raw) => Some(WatchOperations::parse_csv(raw)?),
         None => None,
     };
+    let semantic_input = match &q.semantic {
+        Some(raw) => {
+            auth.require(Action::Search, &db, Some(&coll))?;
+            match &operations {
+                Some(ops) if !ops.contains(SEMANTIC_MATCH) => {
+                    return Err(ApiError::bad_request(
+                        "semantic parameter requires operations to include semanticMatch",
+                    ));
+                }
+                None => {
+                    operations = Some(WatchOperations::single(SEMANTIC_MATCH));
+                }
+                Some(_) => {}
+            }
+            Some(SemanticInput::from_json_str(raw)?)
+        }
+        None => {
+            if operations.as_ref().is_some_and(|ops| ops.contains(SEMANTIC_MATCH)) {
+                return Err(ApiError::bad_request(
+                    "operations includes semanticMatch, which requires the semantic query parameter",
+                ));
+            }
+            None
+        }
+    };
+    let meta = crate::exec::collection(&state, &db, &coll)?;
 
     let resume_after = match (&q.resume_after, &q.cursor_name) {
         (Some(raw), None) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
@@ -131,16 +187,47 @@ pub async fn watch_collection(
         (Some(_), Some(_)) => unreachable!("checked above"),
     };
 
+    let (scope, semantic_ctx) = if let Some(input) = semantic_input {
+        let Some(vec_config) = meta.vector.clone() else {
+            return Err(ApiError::bad_request(format!(
+                "collection {coll:?} has no vector configuration; configure vectors before \
+                 creating a semantic subscription"
+            )));
+        };
+        let Some(shadow) = crate::vectors::shadow_collection(&state, &db, &coll)? else {
+            return Err(ApiError::bad_request(format!(
+                "collection {coll:?} has no vector shadow collection"
+            )));
+        };
+        let resolved = ResolvedSemantic::resolve(&state, &vec_config, input).await?;
+        let guard = crate::semantic::acquire_ws_slot(&state, &db, &coll)?;
+        let opened_config_stamp = meta.vector_changed;
+        let scope = WatchScope::CollectionWithVectors { collection: meta.id, shadow: shadow.id };
+        let ctx = SemanticWatchContext {
+            db,
+            coll,
+            parent_meta: meta,
+            shadow_meta: shadow,
+            semantic: resolved,
+            opened_config_stamp,
+            _guard: guard,
+        };
+        (scope, Some(ctx))
+    } else {
+        (WatchScope::Collection(meta.id), None)
+    };
+
     open_watch_with(
         state,
         upgrade,
-        WatchScope::Collection(meta.id),
+        scope,
         resume_after,
         q.from_start,
         q.full_document,
         StreamScope::Collection,
         filter,
         operations,
+        semantic_ctx,
     )
 }
 
@@ -155,9 +242,18 @@ pub async fn watch_database(
     // Database-wide watch requires a grant covering `db.*` (`collection: None` in RBAC),
     // and `__kimmy` never matches a wildcard (ADR-079).
     auth.require(Action::Watch, &db, None)?;
+    let operations = match &q.operations {
+        Some(raw) => Some(WatchOperations::parse_csv(raw)?),
+        None => None,
+    };
+    if q.semantic.is_some() || operations.as_ref().is_some_and(|ops| ops.contains(SEMANTIC_MATCH)) {
+        return Err(ApiError::bad_request(
+            "semantic subscriptions are only supported at collection scope",
+        ));
+    }
     // A database that does not exist yet is not refused, deliberately: a stream opened before
     // the database is created delivers its first collection's writes once there are any.
-    open_watch(state, upgrade, WatchScope::Database(db), q, StreamScope::Database)
+    open_watch(state, upgrade, WatchScope::Database(db), q, StreamScope::Database, operations, None)
 }
 
 pub async fn watch_cluster(
@@ -170,12 +266,23 @@ pub async fn watch_cluster(
     // Cluster-wide watch requires `watch` over `*.*` (or `admin`). Events from the
     // system database (`__kimmy`) are additionally gated per ADR-079 inside `pump`.
     auth.require(Action::Watch, "*", None)?;
+    let operations = match &q.operations {
+        Some(raw) => Some(WatchOperations::parse_csv(raw)?),
+        None => None,
+    };
+    if q.semantic.is_some() || operations.as_ref().is_some_and(|ops| ops.contains(SEMANTIC_MATCH)) {
+        return Err(ApiError::bad_request(
+            "semantic subscriptions are only supported at collection scope",
+        ));
+    }
     open_watch(
         state,
         upgrade,
         WatchScope::Cluster,
         q,
         StreamScope::Cluster { principal: auth.principal().clone() },
+        operations,
+        None,
     )
 }
 
@@ -185,13 +292,11 @@ fn open_watch(
     scope: WatchScope,
     q: WatchQuery,
     stream_scope: StreamScope,
+    operations: Option<WatchOperations>,
+    semantic: Option<SemanticWatchContext>,
 ) -> Result<Response, ApiError> {
     let filter = match &q.filter {
         Some(raw) => Some(EventFilter::from_json_str(raw)?),
-        None => None,
-    };
-    let operations = match &q.operations {
-        Some(raw) => Some(WatchOperations::parse_csv(raw)?),
         None => None,
     };
     let resume_after = match &q.resume_after {
@@ -211,6 +316,7 @@ fn open_watch(
         stream_scope,
         filter,
         operations,
+        semantic,
     )
 }
 
@@ -225,6 +331,7 @@ fn open_watch_with(
     stream_scope: StreamScope,
     filter: Option<EventFilter>,
     operations: Option<WatchOperations>,
+    semantic: Option<SemanticWatchContext>,
 ) -> Result<Response, ApiError> {
     let options = WatchOptions {
         resume_after,
@@ -254,10 +361,11 @@ fn open_watch_with(
     // `ChangeStream::next`'s read, it receives and sends and never polls a
     // timer, so none can outlive the runtime's shutdown (0.40.2).
     Ok(upgrade.on_upgrade(move |socket| {
-        pump(socket, state, stream, full_document, stream_scope, filter, operations)
+        pump(socket, state, stream, full_document, stream_scope, filter, operations, semantic)
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     mut socket: WebSocket,
     state: SharedState,
@@ -266,10 +374,13 @@ async fn pump(
     stream_scope: StreamScope,
     filter: Option<EventFilter>,
     operations: Option<WatchOperations>,
+    semantic: Option<SemanticWatchContext>,
 ) {
     let mut namespaces: HashMap<CollectionId, (String, String)> = HashMap::new();
     let mut skipped_since_send = 0usize;
     let mut last_sent = Instant::now();
+    let mut emitted_sets = BoundedSetCache::default();
+    let mut pending_historical: Option<PendingHistorical> = None;
     // Woken when this member may have started refusing requests (ADR-202): a
     // stream that stayed open would go on delivering from a store that is now
     // known to be behind. No timer: the pump polls none (0.40.2).
@@ -292,6 +403,7 @@ async fn pump(
     }
     loop {
         tokio::select! {
+            biased;
             () = async {
                 if halt.changed().await.is_err() {
                     std::future::pending::<()>().await;
@@ -325,7 +437,190 @@ async fn pump(
                 }
             }
             event = stream.next(&state.engine) => {
-                let Some(event) = event else { break };
+                let Some(event) = event else {
+                    if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take()) {
+                        let _ = flush_pending_historical(
+                            &mut socket,
+                            &state,
+                            ctx,
+                            filter.as_ref(),
+                            &mut emitted_sets,
+                            &mut skipped_since_send,
+                            &mut last_sent,
+                            pending,
+                        )
+                        .await;
+                    }
+                    break;
+                };
+                if let Some(ctx) = semantic.as_ref() {
+                    match &event {
+                        ChangeEvent::Change { entry, .. }
+                            if entry.collection == ctx.parent_meta.id
+                                && entry.kind == kimmy_core::OpKind::ConfigureVectors =>
+                        {
+                            if let Some(pending) = pending_historical.take()
+                                && !flush_pending_historical(
+                                    &mut socket,
+                                    &state,
+                                    ctx,
+                                    filter.as_ref(),
+                                    &mut emitted_sets,
+                                    &mut skipped_since_send,
+                                    &mut last_sent,
+                                    pending,
+                                )
+                                .await
+                            {
+                                break;
+                            }
+                            if ctx.opened_config_stamp.is_none_or(|s| entry.stamp > s)
+                                && vector_config_changed(&state, ctx)
+                            {
+                                let _ = send_vector_config_invalidate(&mut socket).await;
+                                break;
+                            }
+                            continue;
+                        }
+                        ChangeEvent::Change { entry, token, .. }
+                            if entry.collection == ctx.shadow_meta.id =>
+                        {
+                            if vector_config_changed(&state, ctx) {
+                                let _ = send_vector_config_invalidate(&mut socket).await;
+                                break;
+                            }
+                            let Some(record) = decode_vector_entry(entry) else {
+                                if !record_skipped_or_checkpoint(
+                                    &mut socket,
+                                    token,
+                                    entry.stamp.hlc,
+                                    &mut skipped_since_send,
+                                    &mut last_sent,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let set_key = VectorSetKey::of(&record);
+                            if emitted_sets.contains(&set_key) {
+                                if !record_skipped_or_checkpoint(
+                                    &mut socket,
+                                    token,
+                                    entry.stamp.hlc,
+                                    &mut skipped_since_send,
+                                    &mut last_sent,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            // Prefer the complete set stored in the shadow collection when it
+                            // matches `(source_stamp, set)` so multi-chunk documents are scored
+                            // across all chunks immediately without buffering.
+                            let stored_same_set: Vec<kimmy_core::VectorRecord> = state
+                                .engine
+                                .get_vectors(&ctx.shadow_meta, &record.source)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|r| VectorSetKey::of(r) == set_key)
+                                .collect();
+                            if !stored_same_set.is_empty() {
+                                if let Some(pending) = pending_historical.take()
+                                    && !flush_pending_historical(
+                                        &mut socket,
+                                        &state,
+                                        ctx,
+                                        filter.as_ref(),
+                                        &mut emitted_sets,
+                                        &mut skipped_since_send,
+                                        &mut last_sent,
+                                        pending,
+                                    )
+                                    .await
+                                {
+                                    break;
+                                }
+                                let mut chunks = stored_same_set;
+                                if !chunks.iter().any(|r| r.chunk == record.chunk) {
+                                    chunks.push(record);
+                                }
+                                if !evaluate_and_emit_semantic(
+                                    &mut socket,
+                                    &state,
+                                    ctx,
+                                    filter.as_ref(),
+                                    &mut emitted_sets,
+                                    &mut skipped_since_send,
+                                    &mut last_sent,
+                                    &set_key,
+                                    &chunks,
+                                    token,
+                                    entry.stamp.hlc,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            } else {
+                                // Historical vector set already superseded in storage during
+                                // replay: coalesce consecutive chunks of this set before scoring.
+                                if let Some(existing) = pending_historical.as_mut()
+                                    && existing.key == set_key
+                                {
+                                    if !existing.records.iter().any(|r| r.chunk == record.chunk) {
+                                        existing.records.push(record);
+                                    }
+                                    existing.token = token.clone();
+                                    existing.cluster_time = entry.stamp.hlc;
+                                } else {
+                                    if let Some(prev) = pending_historical.take()
+                                        && !flush_pending_historical(
+                                            &mut socket,
+                                            &state,
+                                            ctx,
+                                            filter.as_ref(),
+                                            &mut emitted_sets,
+                                            &mut skipped_since_send,
+                                            &mut last_sent,
+                                            prev,
+                                        )
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                    pending_historical = Some(PendingHistorical {
+                                        key: set_key,
+                                        records: vec![record],
+                                        token: token.clone(),
+                                        cluster_time: entry.stamp.hlc,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {
+                            if let Some(pending) = pending_historical.take()
+                                && !flush_pending_historical(
+                                    &mut socket,
+                                    &state,
+                                    ctx,
+                                    filter.as_ref(),
+                                    &mut emitted_sets,
+                                    &mut skipped_since_send,
+                                    &mut last_sent,
+                                    pending,
+                                )
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
                 // Name the collection on the scopes that span several, before rendering, and
                 // enforce ADR-079 system-database isolation on the cluster scope.
                 let namespace = match (&stream_scope, &event) {
@@ -493,9 +788,161 @@ async fn pump(
                     break;
                 }
             }
+            () = tokio::task::yield_now(), if pending_historical.is_some() => {
+                if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take())
+                    && !flush_pending_historical(
+                        &mut socket,
+                        &state,
+                        ctx,
+                        filter.as_ref(),
+                        &mut emitted_sets,
+                        &mut skipped_since_send,
+                        &mut last_sent,
+                        pending,
+                    )
+                    .await
+                {
+                    break;
+                }
+            }
         }
     }
     debug!("change stream socket closed");
+}
+
+fn vector_config_changed(state: &SharedState, ctx: &SemanticWatchContext) -> bool {
+    match crate::exec::collection(state, &ctx.db, &ctx.coll) {
+        Ok(meta) => {
+            meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
+                != Some(ctx.semantic.config_fingerprint)
+        }
+        Err(_) => false,
+    }
+}
+
+async fn send_vector_config_invalidate(socket: &mut WebSocket) -> bool {
+    let payload = json!({
+        "operationType": "invalidate",
+        "reason": VECTOR_CONFIG_CHANGED,
+    });
+    socket.send(Message::Text(payload.to_string().into())).await.is_ok()
+}
+
+async fn record_skipped_or_checkpoint(
+    socket: &mut WebSocket,
+    token: &ResumeToken,
+    cluster_time: Hlc,
+    skipped_since_send: &mut usize,
+    last_sent: &mut Instant,
+) -> bool {
+    *skipped_since_send += 1;
+    if *skipped_since_send >= CHECKPOINT_SKIP_INTERVAL
+        || last_sent.elapsed() >= CHECKPOINT_SKIP_MAX_AGE
+    {
+        let checkpoint = json!({
+            "operationType": "checkpoint",
+            "resumeToken": token.encode(),
+            "clusterTime": cluster_time.to_string(),
+        });
+        if socket.send(Message::Text(checkpoint.to_string().into())).await.is_err() {
+            return false;
+        }
+        *skipped_since_send = 0;
+        *last_sent = Instant::now();
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_historical(
+    socket: &mut WebSocket,
+    state: &SharedState,
+    ctx: &SemanticWatchContext,
+    filter: Option<&EventFilter>,
+    emitted_sets: &mut BoundedSetCache,
+    skipped_since_send: &mut usize,
+    last_sent: &mut Instant,
+    pending: PendingHistorical,
+) -> bool {
+    evaluate_and_emit_semantic(
+        socket,
+        state,
+        ctx,
+        filter,
+        emitted_sets,
+        skipped_since_send,
+        last_sent,
+        &pending.key,
+        &pending.records,
+        &pending.token,
+        pending.cluster_time,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_and_emit_semantic(
+    socket: &mut WebSocket,
+    state: &SharedState,
+    ctx: &SemanticWatchContext,
+    filter: Option<&EventFilter>,
+    emitted_sets: &mut BoundedSetCache,
+    skipped_since_send: &mut usize,
+    last_sent: &mut Instant,
+    set_key: &VectorSetKey,
+    chunks: &[kimmy_core::VectorRecord],
+    token: &ResumeToken,
+    cluster_time: Hlc,
+) -> bool {
+    let Some(matched) = score_chunks(&ctx.semantic, chunks) else {
+        return record_skipped_or_checkpoint(
+            socket,
+            token,
+            cluster_time,
+            skipped_since_send,
+            last_sent,
+        )
+        .await;
+    };
+    let parent_doc = match state.engine.get(&ctx.parent_meta, &matched.source) {
+        Ok(Some(doc)) => doc,
+        _ => {
+            return record_skipped_or_checkpoint(
+                socket,
+                token,
+                cluster_time,
+                skipped_since_send,
+                last_sent,
+            )
+            .await;
+        }
+    };
+    if let Some(filter) = filter
+        && !filter.matches_event(&EventTarget {
+            operation: SEMANTIC_MATCH,
+            doc_id: Some(&matched.source),
+            document: Some(&parent_doc),
+        })
+    {
+        emitted_sets.insert(set_key.clone());
+        return record_skipped_or_checkpoint(
+            socket,
+            token,
+            cluster_time,
+            skipped_since_send,
+            last_sent,
+        )
+        .await;
+    }
+    emitted_sets.insert(set_key.clone());
+    let payload =
+        render_ws_semantic_match(&ctx.db, &ctx.coll, &matched, &parent_doc, token, cluster_time);
+    if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
+        return false;
+    }
+    *skipped_since_send = 0;
+    *last_sent = Instant::now();
+    true
 }
 
 /// What a database- or cluster-scoped stream names an event's collection by.

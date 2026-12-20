@@ -1271,6 +1271,7 @@ async fn start_and_serve(
         resolved.describe()
     );
     state.set_aggregate_memory(aggregate_memory);
+    state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here
     // rather than in `logging::init` because the counters live in this state

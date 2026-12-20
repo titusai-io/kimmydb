@@ -374,6 +374,8 @@ pub struct WebhookCollectionView {
     pub cause: RemovalCause,
     pub visible_id: Option<CollectionId>,
     pub physicals: Vec<ServedPhysical>,
+    /// Fingerprint of the visible collection's `VectorConfig`, if vectors are currently configured.
+    pub vector_fingerprint: Option<u64>,
 }
 
 /// A stage of a logical name whose collection stands on this member, as a webhook pass judges a write into it that its view did not
@@ -457,8 +459,10 @@ impl Engine {
                     cause: RemovalCause::Dropped,
                     visible_id: None,
                     physicals,
+                    vector_fingerprint: None,
                 });
             };
+            let vector_fingerprint = row.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint);
             for at in [record(row.id)?, database].into_iter().flatten() {
                 if row.created <= at {
                     return Ok(WebhookCollectionView {
@@ -466,6 +470,7 @@ impl Engine {
                         cause: RemovalCause::Dropped,
                         visible_id: Some(row.id),
                         physicals,
+                        vector_fingerprint,
                     });
                 }
                 if owes_a_sweep(&row, at) {
@@ -474,6 +479,7 @@ impl Engine {
                         cause: RemovalCause::Dropped,
                         visible_id: Some(row.id),
                         physicals,
+                        vector_fingerprint,
                     });
                 }
             }
@@ -483,6 +489,7 @@ impl Engine {
                     cause: RemovalCause::Dropped,
                     visible_id: Some(row.id),
                     physicals,
+                    vector_fingerprint,
                 });
             }
             let removal = crate::ended_marks::removal_floor_for(&txn, &row)?
@@ -492,6 +499,7 @@ impl Engine {
                 cause: RemovalCause::Dropped,
                 visible_id: Some(row.id),
                 physicals,
+                vector_fingerprint,
             })
         };
 
@@ -583,10 +591,12 @@ impl Engine {
         }
 
         // Check whether a database drop or sweep is still in progress on the visible physical row.
+        let mut vector_fingerprint = None;
         if let Visible::Bound { physical, .. } | Visible::Created { physical, .. } = &visible
             && let Some(raw) = collections.get((db, physical.as_str()))?
         {
             let row: CollectionMeta = serde_json::from_slice(raw.value())?;
+            vector_fingerprint = row.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint);
             for at in [record(row.id)?, database].into_iter().flatten() {
                 if row.created <= at {
                     return Ok(WebhookCollectionView {
@@ -594,6 +604,7 @@ impl Engine {
                         cause: RemovalCause::Dropped,
                         visible_id,
                         physicals,
+                        vector_fingerprint,
                     });
                 }
                 if owes_a_sweep(&row, at) {
@@ -602,6 +613,7 @@ impl Engine {
                         cause: RemovalCause::Dropped,
                         visible_id,
                         physicals,
+                        vector_fingerprint,
                     });
                 }
             }
@@ -611,6 +623,7 @@ impl Engine {
                     cause: RemovalCause::Dropped,
                     visible_id,
                     physicals,
+                    vector_fingerprint,
                 });
             }
         }
@@ -632,7 +645,13 @@ impl Engine {
         }
 
         let removal = latest_t.map_or(RemovalTime::Nothing, RemovalTime::Complete);
-        Ok(WebhookCollectionView { removal, cause: latest_cause, visible_id, physicals })
+        Ok(WebhookCollectionView {
+            removal,
+            cause: latest_cause,
+            visible_id,
+            physicals,
+            vector_fingerprint,
+        })
     }
 
     /// The stages of the logical name `name` whose collection stands on this member, each with the origin of its creation and the

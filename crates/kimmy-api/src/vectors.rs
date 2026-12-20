@@ -1313,6 +1313,27 @@ async fn resolve_query_vector(
     let Some(text) = &body.query else {
         return Err(ApiError::bad_request("provide either `query` text or a `vector`"));
     };
+    embed_query_text(state, config, text).await
+}
+
+/// Look up a collection's vector shadow metadata (`{coll}.__vectors`), reusing the sanctioned
+/// vector-shadow lookup door in this module.
+pub(crate) fn shadow_collection(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
+    Ok(state.engine.vector_collection(db, coll)?)
+}
+
+/// Embed query text once against `config`'s server-side provider, applying `query_prefix` and
+/// enforcing provider policy and vector searchability. Shared by vector search and semantic
+/// subscriptions.
+pub(crate) async fn embed_query_text(
+    state: &SharedState,
+    config: &VectorConfig,
+    text: &str,
+) -> Result<Vec<f32>, ApiError> {
     if !config.provider.embeds_server_side() {
         return Err(ApiError::bad_request(
             "this collection uses client-supplied vectors, so the server cannot embed \
@@ -1328,7 +1349,7 @@ async fn resolve_query_vector(
     // vector was embedded by the caller, prefix and all, or not at all.
     let text = match &config.query_prefix {
         Some(prefix) => format!("{prefix}{text}"),
-        None => text.clone(),
+        None => text.to_string(),
     };
     let mut vectors = provider.embed(std::slice::from_ref(&text)).await.map_err(vector_error)?;
     let vector = vectors.pop().ok_or_else(|| {

@@ -118,7 +118,7 @@ impl EventFilter {
 ///
 /// `invalidate` and `checkpoint` are control/maintenance frames rather than selectable
 /// operations: `invalidate` is always delivered, and listing either is refused `400`.
-pub const WATCH_OPERATIONS: [&str; 9] = [
+pub const WATCH_OPERATIONS: [&str; 10] = [
     "insert",
     "update",
     "replace",
@@ -128,6 +128,7 @@ pub const WATCH_OPERATIONS: [&str; 9] = [
     "uniqueViolation",
     "unkeyedDocument",
     "collectionReplaced",
+    "semanticMatch",
 ];
 
 /// A validated set of operation names selected on a WebSocket `watch` stream.
@@ -159,6 +160,14 @@ impl WatchOperations {
     /// Whether `operation` is selected by this set.
     pub fn contains(&self, operation: &str) -> bool {
         self.0.contains(operation)
+    }
+
+    /// Build a [`WatchOperations`] selecting a single known operation (used as the default
+    /// when a WebSocket `watch` specifies `semantic` without an explicit `operations` list).
+    pub fn single(operation: &'static str) -> Self {
+        let mut set = BTreeSet::new();
+        set.insert(operation);
+        Self(set)
     }
 }
 

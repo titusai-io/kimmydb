@@ -46,6 +46,30 @@ pub enum WatchScope {
     /// Every change in one database.
     Database(String),
     Collection(CollectionId),
+    /// A single collection together with its vector shadow collection (`{coll}.__vectors`),
+    /// used by collection-scoped semantic subscriptions. Collection lifecycle (chain, mark,
+    /// drop/replace invalidation, incarnation floor) follows `collection`, while oplog filtering
+    /// admits entries of both `collection` and `shadow`.
+    CollectionWithVectors {
+        collection: CollectionId,
+        shadow: CollectionId,
+    },
+}
+
+impl WatchScope {
+    /// The primary collection id for collection-scoped watches (`Collection` or
+    /// `CollectionWithVectors`).
+    fn primary_collection(&self) -> Option<CollectionId> {
+        match self {
+            Self::Collection(id) | Self::CollectionWithVectors { collection: id, .. } => Some(*id),
+            Self::Cluster | Self::Database(_) => None,
+        }
+    }
+
+    /// Whether `id` is the vector shadow collection watched alongside the primary collection.
+    fn is_shadow(&self, id: CollectionId) -> bool {
+        matches!(self, Self::CollectionWithVectors { shadow, .. } if *shadow == id)
+    }
 }
 
 /// Where a stream starts.
@@ -491,15 +515,9 @@ impl Engine {
         // a stream of one collection: the sweep under a database's tombstone, a
         // snapshot page's drop. Before the resolve below for the same reason as
         // the line above: one sent between the two is lost.
-        let buried = match &scope {
-            WatchScope::Collection(id) => Some((*id, self.subscribe_buried())),
-            _ => None,
-        };
+        let buried = scope.primary_collection().map(|id| (id, self.subscribe_buried()));
         // And the signal that a mark rose, before the resolve for the same reason.
-        let marked = match &scope {
-            WatchScope::Collection(_) => Some(self.marked.subscribe()),
-            _ => None,
-        };
+        let marked = scope.primary_collection().map(|_| self.marked.subscribe());
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog
@@ -624,13 +642,13 @@ impl Engine {
         // token) is judged by its own stamp, and the stream it opens keeps that stamp as its `opened`. A new chain's
         // `opened` is minted here: above the mark, because every time of it was minted by this clock, and a restart
         // resumes the clock above the marks it holds (`Engine::metadata_high_water`). No row: nothing to compare.
-        let chain = match scope {
-            WatchScope::Collection(id) => {
+        let chain = match scope.primary_collection() {
+            Some(id) => {
                 let held = self.lock_the_mark();
                 // Its own read, inside the lock, and not the read the start is found by: a mark committed between the
                 // two is above the one kept here, so the stream ends at its first batch. It can end a stream that need
                 // not end; it never misses a mark.
-                let chain = match self.collection_by_id(*id)? {
+                let chain = match self.collection_by_id(id)? {
                     None => None,
                     Some(row) => {
                         let opened = match &options.resume_after {
@@ -726,16 +744,16 @@ impl Engine {
         // quietly moved forward: there is a real gap between where the client
         // was and where this collection begins, and hiding a gap is the thing
         // `Invalidate` exists to avoid.
-        let (start, incarnation_floor) = match scope {
-            WatchScope::Collection(id) => self.clamp_to_incarnation(*id, start, options, walked)?,
-            _ => (start, None),
+        let (start, incarnation_floor) = match scope.primary_collection() {
+            Some(id) => self.clamp_to_incarnation(id, start, options, walked)?,
+            None => (start, None),
         };
         // The standing row of the collection, read once and after the clamp, so that no
         // arm of the clamp can return past what it bounds. An absent collection has no
         // row and no floor.
-        let standing = match scope {
-            WatchScope::Collection(id) => self.collection_by_id(*id)?,
-            _ => None,
+        let standing = match scope.primary_collection() {
+            Some(id) => self.collection_by_id(id)?,
+            None => None,
         };
         // **The second bound: the standing life's floor in force** (ADR-173, addendum),
         // the greater of its floor and what a sweep still owes (ADR-231). A snapshot
@@ -2113,6 +2131,9 @@ fn report_resolve(
         WatchScope::Cluster => "cluster".to_string(),
         WatchScope::Database(db) => format!("database {db}"),
         WatchScope::Collection(id) => format!("collection {id}"),
+        WatchScope::CollectionWithVectors { collection, shadow } => {
+            format!("collection {collection} (vectors {shadow})")
+        }
     };
     let held = engine.held_marks().ok();
     let elapsed_ms = elapsed.as_millis() as u64;
@@ -2645,7 +2666,7 @@ impl ChangeStream {
         // collections it is not defined by, and ending those would take the
         // embedding worker down with the first dropped collection.
         if entry.kind == OpKind::DropCollection
-            && matches!(self.scope, WatchScope::Collection(id) if id == entry.collection)
+            && self.scope.primary_collection() == Some(entry.collection)
         {
             // A relayed drop of a life before the one this stream follows.
             if self.passes_drops_below.is_some_and(|below| entry.stamp.hlc < below) {
@@ -2690,7 +2711,11 @@ impl ChangeStream {
             (Reader::WakeUp, true) => (Shown::of_entry(&entry), None, None, None),
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
-                let kept = self.chain.as_ref().map(|chain| chain.mark);
+                let kept = if self.scope.is_shadow(entry.collection) {
+                    None
+                } else {
+                    self.chain.as_ref().map(|chain| chain.mark)
+                };
                 let judged = self.judged_below.is_some_and(|boundary| position < boundary);
                 match engine.told(&entry, named.as_ref(), kept.as_ref(), judged) {
                     Ok((told, found)) => {
@@ -2789,8 +2814,12 @@ impl ChangeStream {
         if entry.kind == OpKind::CollectionReplaced {
             return self.collection_replaced_in_scope(entry);
         }
-        if let WatchScope::Collection(id) = self.scope {
-            return Ok(entry.collection == id);
+        match self.scope {
+            WatchScope::Collection(id) => return Ok(entry.collection == id),
+            WatchScope::CollectionWithVectors { collection, shadow } => {
+                return Ok(entry.collection == collection || entry.collection == shadow);
+            }
+            _ => {}
         }
         let served = self.served(engine, entry)?;
         let delivered = match &served {
@@ -2816,7 +2845,7 @@ impl ChangeStream {
             return Ok(false);
         };
         Ok(match &self.scope {
-            WatchScope::Collection(_) => false,
+            WatchScope::Collection(_) | WatchScope::CollectionWithVectors { .. } => false,
             WatchScope::Database(db) => detail.db == *db,
             WatchScope::Cluster => true,
         })
@@ -2837,7 +2866,8 @@ impl ChangeStream {
         Ok(match &self.scope {
             WatchScope::Cluster => true,
             WatchScope::Database(db) => loss.db == *db,
-            WatchScope::Collection(id) => {
+            WatchScope::Collection(id)
+            | WatchScope::CollectionWithVectors { collection: id, .. } => {
                 let id = *id;
                 // The database and the logical name of the collection are derived with its id and do not change, so the row is read
                 // once for the stream. A collection that is gone is read again: nothing is kept of it.

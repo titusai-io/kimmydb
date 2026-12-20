@@ -8434,3 +8434,168 @@ async fn push_notify_disabled_falls_back_to_periodic_pull() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn semantic_watch_delivers_cross_member_via_push_notify_and_invalidates_on_reconfig() {
+    use futures::StreamExt;
+    const SYNC_SECS: u64 = 5;
+    let client = reqwest::Client::new();
+    let (a, b, c) = three_nodes_configured(&client, "", SYNC_SECS, "").await;
+    eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
+
+    let tok_a = a.login(&client).await;
+    let tok_b = b.login(&client).await;
+
+    let res = client
+        .post(a.url("/v1/db/app/collections"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({ "name": "signals" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "create collection: {}", res.status());
+    let cfg = client
+        .post(a.url("/v1/db/app/coll/signals/vector"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({
+            "fields": ["body"],
+            "provider": { "kind": "byo" },
+            "dim": 3,
+            "metric": "cosine",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(cfg.status().is_success(), "configure vectors: {}", cfg.status());
+
+    // Wait until B sees the collection and its vector configuration.
+    eventually("B sees signals vector config", || {
+        let (client, b, tok_b) = (&client, &b, &tok_b);
+        async move {
+            let Ok(resp) =
+                client.get(b.url("/v1/db/app/coll/signals/vector")).bearer_auth(tok_b).send().await
+            else {
+                return false;
+            };
+            resp.status().is_success()
+                && resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .is_some_and(|v| v["vector"]["dim"] == 3)
+        }
+    })
+    .await;
+
+    // Open a semantic watch on Node B.
+    let sem_param = "%7B%22vector%22%3A%5B1.0%2C0.0%2C0.0%5D%2C%22minScore%22%3A0.8%7D";
+    let (mut socket, _) = tokio_tungstenite::connect_async(
+        tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!(
+                "ws://127.0.0.1:{}/v1/db/app/coll/signals/watch?semantic={sem_param}",
+                b.http
+            ))
+            .header("Host", format!("127.0.0.1:{}", b.http))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header(
+                "Sec-WebSocket-Key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
+            .header("Authorization", format!("Bearer {tok_b}"))
+            .body(())
+            .unwrap(),
+    )
+    .await
+    .expect("semantic watch handshake on B");
+
+    // Write a non-matching doc and a matching multi-chunk doc on Node A.
+    let start = std::time::Instant::now();
+    for (id, body, chunks) in [
+        (
+            "sig-miss",
+            "unrelated",
+            serde_json::json!([{ "chunk": 0, "vector": [0.0, 1.0, 0.0], "text": "unrelated" }]),
+        ),
+        (
+            "sig-match",
+            "urgent incident",
+            serde_json::json!([
+                { "chunk": 0, "vector": [0.5, 0.866, 0.0], "text": "preamble" },
+                { "chunk": 1, "vector": [0.99, 0.141, 0.0], "text": "urgent incident" }
+            ]),
+        ),
+    ] {
+        let ins = client
+            .post(a.url("/v1/db/app/coll/signals/docs"))
+            .bearer_auth(&tok_a)
+            .json(&serde_json::json!({ "_id": id, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ins.status().is_success(), "insert {id}: {}", ins.status());
+        let put = client
+            .put(a.url(&format!("/v1/db/app/coll/signals/docs/{id}/vectors")))
+            .bearer_auth(&tok_a)
+            .json(&chunks)
+            .send()
+            .await
+            .unwrap();
+        assert!(put.status().is_success(), "put vectors {id}: {}", put.status());
+    }
+
+    // Node B's semantic watch must receive `sig-match` promptly via push-notify (well
+    // below the 5-second periodic sync interval).
+    let frame = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(msg)) = socket.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                return serde_json::from_str::<serde_json::Value>(&text).unwrap();
+            }
+        }
+        panic!("semantic watch closed unexpectedly before delivering match");
+    })
+    .await
+    .expect(
+        "cross-member semanticMatch must arrive within 2s via push-notify (sync_interval_secs=5)",
+    );
+
+    let elapsed = start.elapsed();
+    eprintln!("cross-member semanticMatch delivered in {elapsed:?}: {frame}");
+    assert_eq!(frame["operationType"], "semanticMatch", "{frame}");
+    assert_eq!(frame["collection"], "signals", "{frame}");
+    assert_eq!(frame["documentKey"]["_id"], "sig-match", "{frame}");
+    assert_eq!(frame["document"]["body"], "urgent incident", "{frame}");
+    assert_eq!(frame["chunkIndex"], 1, "{frame}");
+    assert!(frame["score"].as_f64().unwrap() > 0.98, "{frame}");
+    assert!(frame["vectorStamp"].is_string(), "{frame}");
+
+    // Reconfiguring VectorConfig on Node A must invalidate Node B's active semantic watch.
+    let reconf = client
+        .post(a.url("/v1/db/app/coll/signals/vector"))
+        .bearer_auth(&tok_a)
+        .json(&serde_json::json!({
+            "fields": ["body"],
+            "provider": { "kind": "byo" },
+            "dim": 3,
+            "metric": "dot",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(reconf.status().is_success(), "reconfigure vectors: {}", reconf.status());
+
+    let inv = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = socket.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                return serde_json::from_str::<serde_json::Value>(&text).unwrap();
+            }
+        }
+        panic!("semantic watch closed without invalidate frame");
+    })
+    .await
+    .expect("cross-member VectorConfig change must invalidate Node B's semantic watch");
+    assert_eq!(inv["operationType"], "invalidate", "{inv}");
+    assert_eq!(inv["reason"], "vectorConfigChanged", "{inv}");
+}

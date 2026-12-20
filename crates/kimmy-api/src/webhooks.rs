@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::egress::EgressPolicy;
 use crate::error::ApiError;
+use crate::semantic::{ResolvedSemantic, SEMANTIC_MATCH, SemanticInput, VECTOR_CONFIG_CHANGED};
 use crate::state::{Auth, SharedState};
 
 /// System database and collection holding subscriptions.
@@ -55,6 +56,9 @@ pub enum WebhookOperation {
     /// A write a replacing `$out` made late (ADR-272). Opt-in only.
     #[serde(rename = "outReplaced")]
     OutReplaced,
+    /// A document whose embedded vector matched a semantic subscription's threshold. Opt-in only.
+    #[serde(rename = "semanticMatch")]
+    SemanticMatch,
 }
 
 impl WebhookOperation {
@@ -66,8 +70,9 @@ impl WebhookOperation {
             "delete" => Ok(Self::Delete),
             "conflictResolved" => Ok(Self::ConflictResolved),
             "outReplaced" => Ok(Self::OutReplaced),
+            "semanticMatch" => Ok(Self::SemanticMatch),
             other => Err(ApiError::bad_request(format!(
-                "unknown operation {other:?}; expected insert, update, replace, delete, conflictResolved or outReplaced"
+                "unknown operation {other:?}; expected insert, update, replace, delete, conflictResolved, outReplaced or semanticMatch"
             ))),
         }
     }
@@ -80,6 +85,7 @@ impl WebhookOperation {
             Self::Delete => "delete",
             Self::ConflictResolved => "conflictResolved",
             Self::OutReplaced => "outReplaced",
+            Self::SemanticMatch => SEMANTIC_MATCH,
         }
     }
 }
@@ -99,6 +105,8 @@ pub struct Subscription {
     pub max_attempts: Option<u32>,
     /// Optional collection in the same database where dead-lettered events are written.
     pub dead_letter_collection: Option<String>,
+    /// Optional resolved semantic subscription specification.
+    pub semantic: Option<ResolvedSemantic>,
     /// HMAC key for signing deliveries. Never returned after registration.
     pub secret: String,
     /// The receiver keeps a token (`receiverToken: true`): every delivery names where it stands, and it is sent the
@@ -132,6 +140,9 @@ impl Subscription {
         if let Some(dlq) = &self.dead_letter_collection {
             doc.insert("deadLetterCollection", dlq.clone());
         }
+        if let Some(semantic) = &self.semantic {
+            doc.insert("semantic", semantic.to_bson_doc());
+        }
         doc
     }
 
@@ -159,6 +170,9 @@ impl Subscription {
         }
         if let Ok(dlq) = doc.get_str("deadLetterCollection") {
             out["deadLetterCollection"] = json!(dlq);
+        }
+        if let Ok(semantic) = doc.get_document("semantic") {
+            out["semantic"] = ResolvedSemantic::to_public_json(semantic);
         }
         out
     }
@@ -197,6 +211,9 @@ pub struct RegisterRequest {
         deserialize_with = "crate::json::non_null_field"
     )]
     pub dead_letter_collection: Option<String>,
+    /// Optional semantic subscription specification (`{ query | vector, minScore }`).
+    #[serde(default, deserialize_with = "crate::json::non_null_field")]
+    pub semantic: Option<Value>,
 }
 
 /// A nullable patch field distinguishing absent (keep existing), explicit `null`
@@ -241,6 +258,9 @@ pub struct UpdateRequest {
         deserialize_with = "deserialize_patch_field"
     )]
     pub dead_letter_collection: PatchField<String>,
+    /// Set or replace the semantic subscription specification, or pass `null` to clear it.
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub semantic: PatchField<Value>,
 }
 
 fn validate_max_attempts(max_attempts: u32) -> Result<(), ApiError> {
@@ -300,10 +320,21 @@ fn ensure_dlq_collection(
     Ok(())
 }
 
+/// Look up the registry collection if it exists, without creating it.
+fn registry_if_any(state: &SharedState) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
+    match state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => Ok(None),
+        Err(e) => Err(ApiError::from(e)),
+    }
+}
+
 /// Ensure the registry collection exists, and hand back its metadata.
 fn registry(state: &SharedState) -> Result<kimmy_storage::CollectionMeta, ApiError> {
-    match state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION) {
-        Ok(meta) => Ok(meta),
+    match registry_if_any(state)? {
+        Some(meta) => Ok(meta),
         // `create_system_collection`, not `create_collection`: the `__` prefix
         // is reserved and the ordinary path refuses it ([ADR-017]), which is
         // what stops a user creating something that collides with an internal
@@ -312,8 +343,33 @@ fn registry(state: &SharedState) -> Result<kimmy_storage::CollectionMeta, ApiErr
         //
         // Created on first use rather than at startup, so a node that never
         // registers a webhook never grows the collection.
-        Err(_) => Ok(state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION)?),
+        None => Ok(state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION)?),
     }
+}
+
+/// Count registered semantic webhooks on `(db, coll)` for enforcing
+/// `vector.max_semantic_subscriptions`. Runs the registry walk under `kimmy_storage::blocking`.
+pub(crate) fn count_semantic_webhooks(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<usize, ApiError> {
+    let Some(meta) = registry_if_any(state)? else {
+        return Ok(0);
+    };
+    let mut count = 0usize;
+    kimmy_storage::blocking(|| {
+        state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_id, document| {
+            let matches = document.get_str("database").is_ok_and(|d| d == db)
+                && document.get_str("collection").is_ok_and(|c| c == coll)
+                && document.get_document("semantic").is_ok();
+            if matches {
+                count += 1;
+            }
+            Ok(true)
+        })
+    })?;
+    Ok(count)
 }
 
 /// A subscription id, unique without coordination.
@@ -340,16 +396,36 @@ pub async fn register(
     // The `webhook` action, not `watch`: this hands out an ongoing egress path
     // rather than a stream the caller holds. See `Action::Webhook`.
     auth.require(Action::Webhook, db, Some(coll))?;
-    // The collection has to exist. Registering against a name that does not
-    // would otherwise sit silently, delivering nothing, until someone noticed.
-    let collection = crate::exec::collection(state, db, coll)?;
-
-    let operations = match &request.operations {
+    let mut operations = match &request.operations {
         Some(names) => {
             names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?
         }
         None => Vec::new(),
     };
+    let semantic_input = match &request.semantic {
+        Some(value) => {
+            auth.require(Action::Search, db, Some(coll))?;
+            if operations.is_empty() {
+                operations.push(WebhookOperation::SemanticMatch);
+            } else if !operations.contains(&WebhookOperation::SemanticMatch) {
+                return Err(ApiError::bad_request(
+                    "semantic subscription requires operations to include semanticMatch",
+                ));
+            }
+            Some(SemanticInput::from_json_value(value)?)
+        }
+        None => {
+            if operations.contains(&WebhookOperation::SemanticMatch) {
+                return Err(ApiError::bad_request(
+                    "operations includes semanticMatch, which requires the semantic field",
+                ));
+            }
+            None
+        }
+    };
+    // The collection has to exist. Registering against a name that does not
+    // would otherwise sit silently, delivering nothing, until someone noticed.
+    let collection = crate::exec::collection(state, db, coll)?;
     // `mergePolicy` is fixed at creation, so a `document` collection can never lose a write to a
     // field-level merge and a subscription to the event could only sit silent: refused, as every
     // request the node cannot honour is.
@@ -380,6 +456,20 @@ pub async fn register(
         authorize_dlq(state, auth, db, dlq)?;
     }
 
+    let semantic = match semantic_input {
+        Some(input) => {
+            let Some(vec_config) = collection.vector.clone() else {
+                return Err(ApiError::bad_request(format!(
+                    "collection {coll:?} has no vector configuration; configure vectors before \
+                     creating a semantic webhook"
+                )));
+            };
+            crate::semantic::check_webhook_cap(state, db, coll)?;
+            Some(ResolvedSemantic::resolve(state, &vec_config, input).await?)
+        }
+        None => None,
+    };
+
     // Checked here so a bad URL fails while the person who typed it is
     // watching. It is checked again before every delivery, because a name that
     // resolves publicly now can resolve inward later. The lookup runs on the
@@ -387,6 +477,9 @@ pub async fn register(
     // under the request's own deadline, and not the worker serving others.
     policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
 
+    if semantic.is_some() {
+        crate::semantic::check_webhook_cap(state, db, coll)?;
+    }
     if let Some(dlq) = &request.dead_letter_collection {
         ensure_dlq_collection(state, auth, db, dlq)?;
     }
@@ -400,6 +493,7 @@ pub async fn register(
         filter,
         max_attempts: request.max_attempts,
         dead_letter_collection: request.dead_letter_collection.clone(),
+        semantic,
         secret: new_secret(),
         receiver_token: request.receiver_token,
         created_by: auth.principal().user.clone(),
@@ -485,6 +579,11 @@ fn listed_json(state: &SharedState, document: &Document) -> Value {
     if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
         listed["dropNoticeHeld"] = held;
     }
+    if let Some(id) = listed["id"].as_str()
+        && state.webhook_semantic_invalidated.lock().contains_key(id)
+    {
+        listed["semanticInvalidated"] = json!({ "reason": VECTOR_CONFIG_CHANGED });
+    }
     listed
 }
 
@@ -530,9 +629,10 @@ pub async fn update(
         && matches!(request.filter, PatchField::Absent)
         && matches!(request.max_attempts, PatchField::Absent)
         && matches!(request.dead_letter_collection, PatchField::Absent)
+        && matches!(request.semantic, PatchField::Absent)
     {
         return Err(ApiError::bad_request(
-            "at least one of url, operations, filter, maxAttempts, or deadLetterCollection must be provided",
+            "at least one of url, operations, filter, semantic, maxAttempts, or deadLetterCollection must be provided",
         ));
     }
 
@@ -556,6 +656,12 @@ pub async fn update(
         None => None,
     };
 
+    let wants_semantic = matches!(request.semantic, PatchField::Set(_))
+        || parsed_operations.as_ref().is_some_and(|ops| ops.contains(&SEMANTIC_MATCH));
+    if wants_semantic {
+        auth.require(Action::Search, db, Some(coll))?;
+    }
+
     let parsed_filter = match &request.filter {
         PatchField::Absent => PatchField::Absent,
         PatchField::Clear => PatchField::Clear,
@@ -571,6 +677,11 @@ pub async fn update(
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
         validate_dlq_name(db, coll, dlq)?;
     }
+    let semantic_input = match &request.semantic {
+        PatchField::Absent => PatchField::Absent,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(value) => PatchField::Set(SemanticInput::from_json_value(value)?),
+    };
 
     let meta = registry(state)?;
     let key = kimmy_core::DocId::String(id.to_string());
@@ -579,10 +690,11 @@ pub async fn update(
             && d.get_str("collection").is_ok_and(|x| x == coll)
     };
 
-    // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS egress work.
+    // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS/embed work.
     let Some(existing) = state.engine.get(&meta, &key)?.filter(belongs) else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
+    let was_semantic = existing.get_document("semantic").is_ok();
 
     let effective_max_attempts = match request.max_attempts {
         PatchField::Absent => stored_max_attempts(&existing),
@@ -602,15 +714,37 @@ pub async fn update(
         authorize_dlq(state, auth, db, dlq)?;
     }
 
+    let resolved_semantic = match semantic_input {
+        PatchField::Absent => PatchField::Absent,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(input) => {
+            let collection = crate::exec::collection(state, db, coll)?;
+            let Some(vec_config) = collection.vector.clone() else {
+                return Err(ApiError::bad_request(format!(
+                    "collection {coll:?} has no vector configuration; configure vectors before \
+                     creating a semantic webhook"
+                )));
+            };
+            if !was_semantic {
+                crate::semantic::check_webhook_cap(state, db, coll)?;
+            }
+            PatchField::Set(ResolvedSemantic::resolve(state, &vec_config, input).await?)
+        }
+    };
+
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
+    }
+
+    if !was_semantic && matches!(resolved_semantic, PatchField::Set(_)) {
+        crate::semantic::check_webhook_cap(state, db, coll)?;
     }
 
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
         // Re-check existence and effective `(maxAttempts, deadLetterCollection)` validity after
         // any `.await` so a concurrent delete or `maxAttempts: null` patch does not leave an
         // orphaned DLQ collection.
-        if request.url.is_some() {
+        if request.url.is_some() || matches!(resolved_semantic, PatchField::Set(_)) {
             let Some(current) = state.engine.get(&meta, &key)?.filter(belongs) else {
                 return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
             };
@@ -674,9 +808,33 @@ pub async fn update(
                 doc.insert("deadLetterCollection", dlq.clone());
             }
         }
+        match &resolved_semantic {
+            PatchField::Absent => {}
+            PatchField::Clear => {
+                doc.remove("semantic");
+            }
+            PatchField::Set(sem) => {
+                doc.insert("semantic", sem.to_bson_doc());
+            }
+        }
         if doc.contains_key("deadLetterCollection") && stored_max_attempts(&doc).is_none() {
             return Ok(PatchOutcome::Invalid(
                 "deadLetterCollection requires maxAttempts to be set".into(),
+            ));
+        }
+        let has_semantic = doc.get_document("semantic").is_ok();
+        let has_semantic_op = doc
+            .get_array("operations")
+            .map(|a| a.iter().any(|v| v.as_str() == Some(SEMANTIC_MATCH)))
+            .unwrap_or(false);
+        if has_semantic && !has_semantic_op {
+            return Ok(PatchOutcome::Invalid(
+                "semantic subscription requires operations to include semanticMatch".into(),
+            ));
+        }
+        if !has_semantic && has_semantic_op {
+            return Ok(PatchOutcome::Invalid(
+                "operations includes semanticMatch, which requires the semantic field".into(),
             ));
         }
         let outcome = scope.replace(&meta, &key, doc.clone(), false)?;
@@ -693,6 +851,9 @@ pub async fn update(
         PatchOutcome::Invalid(msg) => return Err(ApiError::bad_request(msg)),
         PatchOutcome::Updated(doc) => doc,
     };
+    if !matches!(resolved_semantic, PatchField::Absent) {
+        state.webhook_semantic_invalidated.lock().remove(id);
+    }
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -778,6 +939,7 @@ mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
         };
 
         let turns_while_held = std::sync::Arc::new(AtomicUsize::new(0));
@@ -839,6 +1001,7 @@ mod tests {
             filter: None,
             max_attempts: None,
             dead_letter_collection: None,
+            semantic: None,
         };
         let err = register(&state, &auth, "shop", "orders", &request, &policy).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
@@ -866,6 +1029,7 @@ mod tests {
             filter: Some(doc! { "status": "paid" }),
             max_attempts: Some(3),
             dead_letter_collection: Some("orders_dlq".into()),
+            semantic: None,
             secret: "SUPERSECRETVALUE".into(),
             receiver_token: true,
             created_by: "root".into(),
@@ -992,6 +1156,7 @@ mod tests {
                 filter: None,
                 max_attempts: None,
                 dead_letter_collection: None,
+                semantic: None,
             },
             &fast_policy,
         )
@@ -1008,6 +1173,7 @@ mod tests {
             filter: PatchField::Absent,
             max_attempts: PatchField::Absent,
             dead_letter_collection: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
 
         let buf = Buf::default();
@@ -1072,6 +1238,7 @@ mod tests {
                 filter: None,
                 max_attempts: None,
                 dead_letter_collection: None,
+                semantic: None,
             },
             &fast_policy,
         )
@@ -1088,6 +1255,7 @@ mod tests {
             filter: PatchField::Absent,
             max_attempts: PatchField::Absent,
             dead_letter_collection: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
         let patch_filter = UpdateRequest {
             url: None,
@@ -1095,6 +1263,7 @@ mod tests {
             filter: PatchField::Set(json!({ "status": "paid" })),
             max_attempts: PatchField::Absent,
             dead_letter_collection: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
 
         let (url_res, filter_res) = tokio::join!(
