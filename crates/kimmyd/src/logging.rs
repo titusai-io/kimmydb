@@ -991,6 +991,13 @@ impl TelemetryGuard {
             webhook_backlog_secs
         );
         observe!(
+            f64_observable_gauge,
+            "kimmy.durable_cursor.lag_seconds",
+            "s",
+            "Maximum lag in seconds across active durable cursors on this member, to the millisecond. 0 when none exist or all are caught up.",
+            |s| s.durable_cursor_lag_ms as f64 / 1e3
+        );
+        observe!(
             u64_observable_gauge,
             "kimmy.cluster.members",
             "{node}",

@@ -71,6 +71,8 @@ has been incomplete before.
 | `POST` | `/v1/db/{db}/coll/{coll}/hybrid_search` | `search` ([Vectors](vectors.md)) |
 | `GET` `POST` | `/v1/db/{db}/coll/{coll}/webhooks` | `webhook` ([Webhooks](webhooks.md)) |
 | `PATCH` `DELETE` | `/v1/db/{db}/coll/{coll}/webhooks/{id}` | `webhook` ([Webhooks](webhooks.md)) |
+| `GET` | `/v1/db/{db}/coll/{coll}/cursors` | `watch` — list durable cursors ([Change Streams](change-streams.md#durable-cursors)) |
+| `GET` `PUT` `DELETE` | `/v1/db/{db}/coll/{coll}/cursors/{name}` | `watch` — read, commit/refresh, or delete a durable cursor ([Change Streams](change-streams.md#durable-cursors)) |
 | `GET` `POST` | `/v1/db/{db}/coll/{coll}/indexes` | `read` / `ddl` |
 | `DELETE` | `/v1/db/{db}/coll/{coll}/indexes/{name}` | `ddl` |
 | `GET` | `/v1/db/{db}/coll/{coll}/indexes/{name}/unkeyed` | `read` — the documents the index files unkeyed and why, paged ([Indexes](indexes.md#documents-an-index-cannot-key)) |
@@ -1042,10 +1044,20 @@ GET /v1/db/{db}/coll/{coll}/watch      (WebSocket upgrade)
 GET /v1/db/{db}/watch                  (WebSocket upgrade, database scope)
 GET /v1/watch                          (WebSocket upgrade, cluster scope)
     ?resume_after=<token>
+    &cursor_name=<name>                (collection scope only; mutually exclusive with resume_after)
     &from_start=true
     &full_document=true
     &filter=<url-encoded json>
     &operations=insert,update
+```
+
+Named durable cursor bookmarks (collection scope, `watch` grant):
+
+```
+GET    /v1/db/{db}/coll/{coll}/cursors
+GET    /v1/db/{db}/coll/{coll}/cursors/{name}
+PUT    /v1/db/{db}/coll/{coll}/cursors/{name}
+DELETE /v1/db/{db}/coll/{coll}/cursors/{name}
 ```
 
 Full detail in [Change Streams](change-streams.md).

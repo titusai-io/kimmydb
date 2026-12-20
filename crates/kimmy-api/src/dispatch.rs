@@ -892,6 +892,7 @@ pub fn write_the_rewind(state: &SharedState) -> kimmy_storage::Result<()> {
     let Some(key) = state.engine.rewind_origin()? else {
         return Ok(());
     };
+    crate::durable_cursors::write_the_rewind_origin(state, key)?;
     let Some(meta) = progress_collection_if_any(state)? else {
         return Ok(());
     };

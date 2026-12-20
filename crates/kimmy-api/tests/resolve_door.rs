@@ -15,6 +15,7 @@ use std::path::Path;
 const PHYSICAL_BY_NAME: &[(&str, usize, &str)] = &[
     ("topology.rs", 1, "the node registry: an internal collection"),
     ("webhooks.rs", 1, "the webhook registry: an internal collection"),
+    ("durable_cursors.rs", 1, "the durable cursor registry: an internal collection"),
     ("dispatch.rs", 6, "the webhook registry and its progress rows: internal collections"),
     (
         "vectors.rs",
@@ -42,6 +43,12 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
         "dispatch.rs",
         1,
         "which physical a name answers from, for the webhook mark check; no client",
+    ),
+    (
+        ".resolve(",
+        "durable_cursors.rs",
+        1,
+        "which physical a name answers from, for the durable cursor lag gauge; no client",
     ),
     (
         ".resolve(",

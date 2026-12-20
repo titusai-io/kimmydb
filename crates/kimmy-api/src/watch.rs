@@ -43,6 +43,25 @@ pub struct WatchQuery {
     pub operations: Option<String>,
 }
 
+/// Query parameters for collection-scoped change streams (`/v1/db/{db}/coll/{coll}/watch`).
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollectionWatchQuery {
+    /// Resume immediately after this token. Mutually exclusive with `cursor_name`.
+    pub resume_after: Option<String>,
+    /// Named durable cursor in `__kimmy.__durable_cursors` to resume from if present.
+    /// Mutually exclusive with `resume_after`.
+    pub cursor_name: Option<String>,
+    /// Replay from the beginning of the retained oplog (used when `cursor_name` does not exist yet).
+    pub from_start: bool,
+    /// Include the full post-image on every event.
+    pub full_document: bool,
+    /// Optional JSON-encoded filter predicate evaluated server-side.
+    pub filter: Option<String>,
+    /// Optional comma-separated list of operation names to deliver.
+    pub operations: Option<String>,
+}
+
 /// How an open change stream attaches namespace metadata and filters system collections.
 enum StreamScope {
     /// A single collection stream (`/v1/db/{db}/coll/{coll}/watch`).
@@ -58,7 +77,7 @@ pub async fn watch_collection(
     State(state): State<SharedState>,
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
-    QueryParams(q): QueryParams<WatchQuery>,
+    QueryParams(q): QueryParams<CollectionWatchQuery>,
     // Taken as a `Result` so a request that is not an upgrade is refused with
     // the same envelope as every other route. Left to axum it renders bare
     // text with no `error` code, which made this the one refusal a client
@@ -70,8 +89,59 @@ pub async fn watch_collection(
     // connection it can hold, and refusing after the handshake is both harder
     // to report and easy to get wrong.
     auth.require(Action::Watch, &db, Some(&coll))?;
+    if q.resume_after.is_some() && q.cursor_name.is_some() {
+        return Err(ApiError::bad_request(
+            "`resume_after` and `cursor_name` are mutually exclusive",
+        ));
+    }
     let meta = crate::exec::collection(&state, &db, &coll)?;
-    open_watch(state, upgrade, WatchScope::Collection(meta.id), q, StreamScope::Collection)
+    let filter = match &q.filter {
+        Some(raw) => Some(EventFilter::from_json_str(raw)?),
+        None => None,
+    };
+    let operations = match &q.operations {
+        Some(raw) => Some(WatchOperations::parse_csv(raw)?),
+        None => None,
+    };
+
+    let resume_after = match (&q.resume_after, &q.cursor_name) {
+        (Some(raw), None) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
+            kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
+            e => ApiError::from(e),
+        })?),
+        (None, Some(name)) => {
+            match crate::durable_cursors::resolve_for_watch(&state, &meta, &db, &coll, name)? {
+                crate::durable_cursors::WatchCursorStart::Missing => None,
+                crate::durable_cursors::WatchCursorStart::Resume(token) => Some(*token),
+                crate::durable_cursors::WatchCursorStart::InvalidatedRewind { cursor_name } => {
+                    return Ok(upgrade.on_upgrade(move |mut socket| async move {
+                        let notice = json!({
+                            "operationType": "invalidate",
+                            "reason": "Rewound",
+                            "readAgain": true,
+                            "cursorName": cursor_name,
+                        });
+                        let _ = socket.send(Message::Text(notice.to_string().into())).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                    }));
+                }
+            }
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!("checked above"),
+    };
+
+    open_watch_with(
+        state,
+        upgrade,
+        WatchScope::Collection(meta.id),
+        resume_after,
+        q.from_start,
+        q.full_document,
+        StreamScope::Collection,
+        filter,
+        operations,
+    )
 }
 
 pub async fn watch_database(
@@ -124,16 +194,41 @@ fn open_watch(
         Some(raw) => Some(WatchOperations::parse_csv(raw)?),
         None => None,
     };
+    let resume_after = match &q.resume_after {
+        Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
+            kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
+            e => ApiError::from(e),
+        })?),
+        None => None,
+    };
+    open_watch_with(
+        state,
+        upgrade,
+        scope,
+        resume_after,
+        q.from_start,
+        q.full_document,
+        stream_scope,
+        filter,
+        operations,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn open_watch_with(
+    state: SharedState,
+    upgrade: WebSocketUpgrade,
+    scope: WatchScope,
+    resume_after: Option<ResumeToken>,
+    from_start: bool,
+    full_document: bool,
+    stream_scope: StreamScope,
+    filter: Option<EventFilter>,
+    operations: Option<WatchOperations>,
+) -> Result<Response, ApiError> {
     let options = WatchOptions {
-        resume_after: match &q.resume_after {
-            Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
-                kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
-                e => ApiError::from(e),
-            })?),
-            None => None,
-        },
-        start_at: q.from_start.then_some(Hlc::ZERO),
+        resume_after,
+        start_at: from_start.then_some(Hlc::ZERO),
         ..Default::default()
     };
 
@@ -159,7 +254,7 @@ fn open_watch(
     // `ChangeStream::next`'s read, it receives and sends and never polls a
     // timer, so none can outlive the runtime's shutdown (0.40.2).
     Ok(upgrade.on_upgrade(move |socket| {
-        pump(socket, state, stream, q.full_document, stream_scope, filter, operations)
+        pump(socket, state, stream, full_document, stream_scope, filter, operations)
     }))
 }
 

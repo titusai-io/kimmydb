@@ -273,6 +273,9 @@ pub struct StorageReadings {
     /// Subscriptions whose endpoint did not take this node's last delivery:
     /// `unreachable` in the listing. One can be in both.
     pub webhook_unreachable: u64,
+    /// Maximum lag in milliseconds across active durable cursors on this member,
+    /// bounded per scrape; 0 when none exist or all are caught up.
+    pub durable_cursor_lag_ms: u64,
     /// Peers this node's SWIM membership currently holds, counted from the
     /// member set at the read (ADR-187); 0 with clustering off, by
     /// construction. It was written by the webhook dispatcher's loop, which
@@ -591,6 +594,7 @@ pub struct MetricsSnapshot {
     pub webhook_waiting: u64,
     pub webhook_unreachable: u64,
     pub webhook_backlog_secs: u64,
+    pub durable_cursor_lag_ms: u64,
     pub cluster_members: u64,
     pub ownership: OwnershipReading,
     /// Seconds since each of [`PROGRESS_WRITERS`] last made progress, in that
@@ -1842,6 +1846,7 @@ impl Metrics {
             webhook_waiting: readings.webhook_waiting,
             webhook_unreachable: readings.webhook_unreachable,
             webhook_backlog_secs: self.get(&self.webhook_backlog_secs),
+            durable_cursor_lag_ms: readings.durable_cursor_lag_ms,
             cluster_members: readings.cluster_members,
             ownership: readings.ownership,
             task_progress_age_secs: self.task_progress_ages_at(now),
@@ -2327,6 +2332,9 @@ impl Metrics {
              # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.\n\
              # TYPE kimmy_webhook_backlog_seconds gauge\n\
              kimmy_webhook_backlog_seconds {wh_backlog}\n\
+             # HELP kimmy_durable_cursor_lag_seconds Maximum lag in seconds across active durable cursors on this member, to the millisecond: age of the oldest undelivered entry behind any non-invalidated durable cursor, bounded per scrape. 0 when no durable cursors exist or all are caught up.\n\
+             # TYPE kimmy_durable_cursor_lag_seconds gauge\n\
+             kimmy_durable_cursor_lag_seconds {durable_cursor_lag}\n\
              # HELP kimmy_cluster_members Peers this node's SWIM membership currently considers alive, counted when this page is read. 0 with clustering off.\n\
              # TYPE kimmy_cluster_members gauge\n\
              kimmy_cluster_members {cluster}\n\
@@ -2656,6 +2664,7 @@ impl Metrics {
             wh_waiting = readings.webhook_waiting,
             wh_unreachable = readings.webhook_unreachable,
             wh_backlog = self.get(&self.webhook_backlog_secs),
+            durable_cursor_lag = readings.durable_cursor_lag_ms as f64 / 1e3,
             cluster = readings.cluster_members,
             lag = self.replication_lag_ms_now() as f64 / 1e3,
             sync_failures = self.get(&self.sync_failures),
@@ -3978,6 +3987,7 @@ mod tests {
             webhook_unreadable: 38,
             webhook_waiting: 1_506,
             webhook_unreachable: 1_507,
+            durable_cursor_lag_ms: 4_250,
             cluster_members: 18,
             writer_wait: kimmy_storage::WriterWaitSnapshot {
                 buckets: [1, 2, 0, 0, 3, 0, 0, 1],
@@ -4681,6 +4691,9 @@ kimmy_webhook_subscriptions_stalled{cause=\"unreachable\"} 1507
 # HELP kimmy_webhook_backlog_seconds Age of the oldest undelivered event, across subscriptions this node owns, as of the dispatcher's last pass; kimmy_task_progress_age_seconds says how old that is.
 # TYPE kimmy_webhook_backlog_seconds gauge
 kimmy_webhook_backlog_seconds 17
+# HELP kimmy_durable_cursor_lag_seconds Maximum lag in seconds across active durable cursors on this member, to the millisecond: age of the oldest undelivered entry behind any non-invalidated durable cursor, bounded per scrape. 0 when no durable cursors exist or all are caught up.
+# TYPE kimmy_durable_cursor_lag_seconds gauge
+kimmy_durable_cursor_lag_seconds 4.25
 # HELP kimmy_cluster_members Peers this node's SWIM membership currently considers alive, counted when this page is read. 0 with clustering off.
 # TYPE kimmy_cluster_members gauge
 kimmy_cluster_members 18
@@ -5571,6 +5584,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             s.webhook_unreachable
         ));
         expect(&format!("kimmy_webhook_backlog_seconds {}\n", s.webhook_backlog_secs));
+        expect(&format!(
+            "kimmy_durable_cursor_lag_seconds {}\n",
+            s.durable_cursor_lag_ms as f64 / 1e3
+        ));
         expect(&format!("kimmy_cluster_members {}\n", s.cluster_members));
         expect(&format!("kimmy_replication_lag_seconds {}\n", s.replication_lag_ms as f64 / 1e3));
         for (i, writer) in PROGRESS_WRITERS.into_iter().enumerate() {
@@ -6131,10 +6148,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // decide them, went with ADR-238.)
         assert_eq!(
             samples,
+            // Durable cursor lag gauge (`kimmy_durable_cursor_lag_seconds`).
+            1
             // Push-notify counters (`kimmy_cluster_push_notify_sent_total`,
             // `kimmy_cluster_push_notify_coalesced_total`,
             // `kimmy_cluster_push_notify_woke_pull_total`).
-            3
+            + 3
             // Since U1, the skipped-entries series for `clock_refused` and the one `origin="other"`
             // sample of `kimmy_sync_clock_refused_total` that exists before any origin is named.
             + 2

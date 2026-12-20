@@ -110,7 +110,8 @@ Each event is one JSON text frame:
 
 | Parameter | Meaning |
 |---|---|
-| `resume_after=<token>` | Resume immediately **after** that event |
+| `resume_after=<token>` | Resume immediately **after** that event (mutually exclusive with `cursor_name`) |
+| `cursor_name=<name>` | Collection scope only: resume from the named durable cursor if present, or start per `from_start` / live tail |
 | `from_start=true` | Replay the whole retained oplog |
 | `full_document=true` | Include the post-image on every event |
 | `filter=<json>` | Optional URL-encoded JSON filter evaluated server-side |
@@ -919,6 +920,71 @@ Verified by the cluster harness: a stream cut mid-flow on one member under
 concurrent writers, with the members paused in turn so their arrival orders
 differ, delivers every missed id when resumed on another member and exactly the
 missed ids when resumed on the one that issued the token.
+
+---
+
+## Durable cursors
+
+A **durable cursor** is a named, server-held resume bookmark stored in the
+replicated system collection `__kimmy.__durable_cursors` (keyed deterministically
+by `(database, collection, name)`). Because it lives in `__kimmy`, it replicates
+across cluster members, is included in backups, and survives restarts and
+failovers.
+
+> **Named bookmark, not work sharding.** A durable cursor is a shared bookmark
+> for a collection stream. Two clients connecting with the same `cursor_name`
+> both receive every event from that position; KimmyDB does not shard or split
+> events across multiple readers sharing a `cursor_name`.
+
+All durable cursor endpoints require the **`watch`** action on `(db, coll)` — a
+`read`-only principal receives `403 forbidden`. Cursor names must match
+`[A-Za-z0-9._-]`, be 1–128 bytes long, and not be `.` or `..`.
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/v1/db/{db}/coll/{coll}/cursors` | List durable cursors on the collection |
+| `PUT` | `/v1/db/{db}/coll/{coll}/cursors/{name}` | Create, monotonically advance, or quiet-topic refresh a durable cursor |
+| `GET` | `/v1/db/{db}/coll/{coll}/cursors/{name}` | Read stored `resumeToken`, `lagSeconds`, `pendingEntries`, `updatedAt`, and `invalidated` / `readAgain` status |
+| `DELETE` | `/v1/db/{db}/coll/{coll}/cursors/{name}` | Delete a durable cursor bookmark |
+
+**Resuming with `cursor_name`.** Pass `?cursor_name=<name>` on
+`GET /v1/db/{db}/coll/{coll}/watch`:
+
+- If the cursor exists and is valid, the stream resumes immediately after its
+  stored `resumeToken`.
+- If the cursor does not exist yet, the stream starts per `from_start` (or at
+  the live tail when `from_start` is omitted).
+- Supplying both `resume_after` and `cursor_name` is rejected with `400 bad_request`.
+
+**Monotonic commit protection.** Committing a token older than the stored
+bookmark via `PUT` does not regress the cursor (the response returns
+`"advanced": false` with the newer stored `resumeToken`). After a rewind or
+invalidation, committing a fresh `resumeToken` (or passing `"reset": true` with
+a `resumeToken`) replaces the bookmark and clears the invalidation state.
+
+**Quiet-topic refresh.** If a collection receives no writes for longer than
+`storage.oplog_retention_secs`, a static resume token can age out of the oplog
+and fail with `410 resume_token_expired`. Calling
+`PUT /v1/db/{db}/coll/{coll}/cursors/{name}` with `{"refresh": true}` (or
+committing a periodic `checkpoint` token from a filtered stream) proves no new
+events arrived on the collection and advances the cursor's anchor watermark to
+the current oplog tip without skipping any event.
+
+**Rewind invalidation.** When a member undergoes a point-in-time rewind, it
+records a replicated rewind marker in `__kimmy.__durable_cursors` (just as
+`__kimmy.__webhook_progress` does). Until the client commits a fresh token:
+
+- `GET /v1/db/{db}/coll/{coll}/cursors/{name}` reports `"invalidated": true`,
+  `"readAgain": true`, and `"invalidationReason": "Rewound"`.
+- `GET /v1/db/{db}/coll/{coll}/watch?cursor_name=<name>` upgrades and emits a
+  single `invalidate` frame (`"operationType": "invalidate"`,
+  `"reason": "Rewound"`, `"readAgain": true`, `"cursorName": "<name>"`) before
+  closing cleanly.
+
+**Observability.** `GET /metrics` exposes `kimmy_durable_cursor_lag_seconds`
+(and OTLP exports `kimmy.durable_cursor.lag_seconds`), reporting the maximum lag
+in seconds across active durable cursors on this member (`0` when none exist or
+all are caught up).
 
 ---
 

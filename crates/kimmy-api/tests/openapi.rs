@@ -2077,6 +2077,66 @@ async fn every_documented_operation_answers_as_the_specification_says() {
          `Webhook`; undeclared: {undeclared:?}; listed: {listing}"
     );
 
+    // -- durable cursors ---------------------------------------------------
+    let cursor_token = kimmy_core::ResumeToken::issued(
+        kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(kimmy_storage::physical_now_ms(), 0),
+            c.server.state.engine.node_id(),
+            c.server.state.engine.origin().epoch,
+        ),
+        c.server.state.engine.origin(),
+        c.server.state.engine.version_vector().unwrap(),
+    )
+    .encode();
+    let put_cursor = c
+        .check(
+            "PUT",
+            "/v1/db/{db}/coll/{coll}/cursors/{name}",
+            "/v1/db/shop/coll/orders/cursors/orders-worker",
+            Some(&root),
+            Some(json!({ "resumeToken": cursor_token })),
+            200,
+        )
+        .await;
+    assert_eq!(put_cursor["name"], "orders-worker");
+    assert_eq!(put_cursor["advanced"], true);
+
+    let got_cursor = c
+        .check(
+            "GET",
+            "/v1/db/{db}/coll/{coll}/cursors/{name}",
+            "/v1/db/shop/coll/orders/cursors/orders-worker",
+            Some(&root),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(got_cursor["name"], "orders-worker");
+
+    let listed_cursors = c
+        .check(
+            "GET",
+            "/v1/db/{db}/coll/{coll}/cursors",
+            "/v1/db/shop/coll/orders/cursors",
+            Some(&root),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(listed_cursors["count"], 1);
+
+    let deleted_cursor = c
+        .check(
+            "DELETE",
+            "/v1/db/{db}/coll/{coll}/cursors/{name}",
+            "/v1/db/shop/coll/orders/cursors/orders-worker",
+            Some(&root),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(deleted_cursor["deleted"], true);
+
     // -- change streams ----------------------------------------------------
     let upgraded = c.server.handshake("/v1/db/shop/coll/orders/watch", &root).await;
     assert_eq!(upgraded.status, 101, "the watch route must upgrade: {}", upgraded.head);

@@ -915,6 +915,32 @@ impl Engine {
         passed: impl Fn(&Stamp) -> bool,
         dropped: impl Fn(&OplogEntry) -> bool,
     ) -> Result<OplogWindow> {
+        self.entries_for_delivery_in(from, limit, scope, None, passed, dropped)
+    }
+
+    /// [`Self::entries_for_delivery_passing`], capped by an [`ExamineBudget`] so callers
+    /// such as `/metrics` scrapes never perform an unbounded oplog scan.
+    pub fn entries_for_delivery_bounded(
+        &self,
+        from: Hlc,
+        limit: usize,
+        scope: WalkScope,
+        budget: crate::ExamineBudget,
+        passed: impl Fn(&Stamp) -> bool,
+        dropped: impl Fn(&OplogEntry) -> bool,
+    ) -> Result<OplogWindow> {
+        self.entries_for_delivery_in(from, limit, scope, Some((budget, Hlc::ZERO)), passed, dropped)
+    }
+
+    fn entries_for_delivery_in(
+        &self,
+        from: Hlc,
+        limit: usize,
+        scope: WalkScope,
+        budget: Option<(crate::ExamineBudget, Hlc)>,
+        passed: impl Fn(&Stamp) -> bool,
+        dropped: impl Fn(&OplogEntry) -> bool,
+    ) -> Result<OplogWindow> {
         let txn = self.db().begin_read()?;
         let unapplied = txn.open_table(crate::tables::OPLOG_UNAPPLIED)?;
         // The walk's skip answers yes or no; a lookup that fails is the walk's error.
@@ -930,7 +956,7 @@ impl Engine {
                 }
         };
         let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind) && !dropped(entry);
-        let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, None)?;
+        let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, budget)?;
         match failed.into_inner() {
             Some(e) => Err(e.into()),
             None => Ok(window),
