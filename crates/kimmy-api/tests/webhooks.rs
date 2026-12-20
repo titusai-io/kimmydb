@@ -1816,3 +1816,820 @@ async fn the_dispatcher_loop_drains_over_a_thousand_events_without_sleeping_per_
         "dispatch::run must drain {TOTAL} events well under 10 s, got {delivered}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Dead-letter / give-up policy (`maxAttempts` + optional `deadLetterCollection`)
+// ---------------------------------------------------------------------------
+
+/// A receiver whose HTTP response status can be switched between passes, and that
+/// validates `from`/`to` tokens for keeping subscriptions (`receiverToken: true`).
+async fn switchable_receiver(
+    initial_status: u16,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicU16>,
+    Arc<Mutex<Vec<Received>>>,
+    Arc<AtomicUsize>,
+) {
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(initial_status));
+    let seen: Arc<Mutex<Vec<Received>>> = Arc::default();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let held_token: Arc<Mutex<String>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let status_bg = Arc::clone(&status);
+    let recorded = Arc::clone(&seen);
+    let counted = Arc::clone(&hits);
+    let token_bg = Arc::clone(&held_token);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let status_bg = Arc::clone(&status_bg);
+            let recorded = Arc::clone(&recorded);
+            let counted = Arc::clone(&counted);
+            let token_bg = Arc::clone(&token_bg);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut parsed_body = String::new();
+                loop {
+                    let n = match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            let header = |name: &str| {
+                                head.lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        (k.trim().eq_ignore_ascii_case(name))
+                                            .then(|| v.trim().to_string())
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            parsed_body = body[..len].to_string();
+                            recorded.lock().push(Received {
+                                body: parsed_body.clone(),
+                                signature: header("x-kimmy-signature"),
+                                timestamp: header("x-kimmy-timestamp"),
+                                event_id: header("x-kimmy-event-id"),
+                            });
+                            counted.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                let code = status_bg.load(Ordering::SeqCst);
+                let mut reply_status = code;
+                let mut echo = String::new();
+                if (200..300).contains(&code)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&parsed_body)
+                    && let (Some(from), Some(to)) = (
+                        val.get("from").and_then(|v| v.as_str()),
+                        val.get("to").and_then(|v| v.as_str()),
+                    )
+                {
+                    let mut held = token_bg.lock();
+                    if held.as_str() == from {
+                        *held = to.to_string();
+                        echo = format!("X-Kimmy-Token: {to}\r\n");
+                    } else {
+                        reply_status = 412;
+                        let named = if held.is_empty() { "none" } else { held.as_str() };
+                        echo = format!("X-Kimmy-Token: {named}\r\n");
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {reply_status} X\r\n{echo}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    (addr, status, seen, hits)
+}
+
+fn dlq_docs(state: &kimmy_api::SharedState, db: &str, coll: &str) -> Vec<bson::Document> {
+    let Ok(meta) = state.engine.get_collection(db, coll) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    state
+        .engine
+        .for_each_doc(&meta, kimmy_storage::WalkScope::Background, |_id, doc| {
+            out.push(doc);
+            Ok(true)
+        })
+        .unwrap();
+    out
+}
+
+fn auth_with(grants: Vec<kimmy_auth::Grant>) -> kimmy_api::state::Auth {
+    kimmy_api::state::Auth(kimmy_auth::Principal::new("tester", grants))
+}
+
+#[tokio::test]
+async fn dlq_validation_and_rbac_match_out_and_merge_semantics() {
+    use axum::http::StatusCode;
+    use kimmy_auth::{Action, Grant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    state.engine.create_collection("shop", "orders").unwrap();
+    state.engine.create_collection("shop", "existing_dlq").unwrap();
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    let root = auth_with(vec![Grant::superuser()]);
+
+    // 1. maxAttempts: 0 -> 400
+    let req = registration(serde_json::json!({
+        "url": "http://127.0.0.1:9/hook",
+        "maxAttempts": 0
+    }))
+    .unwrap();
+    let err = kimmy_api::webhooks::register(&state, &root, "shop", "orders", &req, &policy)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+
+    // 2. deadLetterCollection without maxAttempts -> 400
+    let req = registration(serde_json::json!({
+        "url": "http://127.0.0.1:9/hook",
+        "deadLetterCollection": "existing_dlq"
+    }))
+    .unwrap();
+    let err = kimmy_api::webhooks::register(&state, &root, "shop", "orders", &req, &policy)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+
+    // 3. System, vector shadow, stage, recreation, invalid, and self-targeting DLQ names -> 400
+    for bad in [
+        "__kimmy",
+        "__internal",
+        "orders.__vectors",
+        "orders.__stg.0a1b",
+        "orders.__rc.0a1b",
+        "bad/name",
+        "orders",
+    ] {
+        let req = registration(serde_json::json!({
+            "url": "http://127.0.0.1:9/hook",
+            "maxAttempts": 3,
+            "deadLetterCollection": bad
+        }))
+        .unwrap();
+        let err = kimmy_api::webhooks::register(&state, &root, "shop", "orders", &req, &policy)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "dlq={bad}: {}", err.message);
+    }
+
+    // 4. Existing DLQ without `write` -> 403
+    let webhook_only = auth_with(vec![Grant::new("shop", "orders", vec![Action::Webhook])]);
+    let req_existing = registration(serde_json::json!({
+        "url": "http://127.0.0.1:9/hook",
+        "maxAttempts": 3,
+        "deadLetterCollection": "existing_dlq"
+    }))
+    .unwrap();
+    let err = kimmy_api::webhooks::register(
+        &state,
+        &webhook_only,
+        "shop",
+        "orders",
+        &req_existing,
+        &policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.message);
+
+    // 5. Existing DLQ with `write` -> 200
+    let webhook_and_write = auth_with(vec![
+        Grant::new("shop", "orders", vec![Action::Webhook]),
+        Grant::new("shop", "existing_dlq", vec![Action::Write]),
+    ]);
+    let ok = kimmy_api::webhooks::register(
+        &state,
+        &webhook_and_write,
+        "shop",
+        "orders",
+        &req_existing,
+        &policy,
+    )
+    .await
+    .unwrap();
+    let hook_id = ok["id"].as_str().unwrap().to_string();
+
+    // 6. Missing DLQ with `write`-only (no `ddl`) -> 403 and collection is NOT created
+    let webhook_and_write_missing = auth_with(vec![
+        Grant::new("shop", "orders", vec![Action::Webhook]),
+        Grant::new("shop", "created_dlq", vec![Action::Write]),
+    ]);
+    let req_missing = registration(serde_json::json!({
+        "url": "http://127.0.0.1:9/hook",
+        "maxAttempts": 3,
+        "deadLetterCollection": "created_dlq"
+    }))
+    .unwrap();
+    let err = kimmy_api::webhooks::register(
+        &state,
+        &webhook_and_write_missing,
+        "shop",
+        "orders",
+        &req_missing,
+        &policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.message);
+    assert!(
+        state.engine.get_collection("shop", "created_dlq").is_err(),
+        "denied request must not create missing DLQ collection"
+    );
+
+    // 7. Missing DLQ with `write` + `ddl` -> 200 and collection IS created
+    let webhook_write_ddl = auth_with(vec![
+        Grant::new("shop", "orders", vec![Action::Webhook]),
+        Grant::new("shop", "created_dlq", vec![Action::Write, Action::Ddl]),
+    ]);
+    kimmy_api::webhooks::register(
+        &state,
+        &webhook_write_ddl,
+        "shop",
+        "orders",
+        &req_missing,
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert!(
+        state.engine.get_collection("shop", "created_dlq").is_ok(),
+        "authorized registration must create missing DLQ collection"
+    );
+
+    // 8. PATCH validation: clearing maxAttempts while deadLetterCollection stays -> 400
+    let clear_max_only: kimmy_api::webhooks::UpdateRequest =
+        serde_json::from_value(serde_json::json!({ "maxAttempts": null })).unwrap();
+    let err = kimmy_api::webhooks::update(
+        &state,
+        &root,
+        "shop",
+        "orders",
+        &hook_id,
+        &clear_max_only,
+        &policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+
+    // 9. PATCH clearing deadLetterCollection alone keeps maxAttempts
+    let clear_dlq: kimmy_api::webhooks::UpdateRequest =
+        serde_json::from_value(serde_json::json!({ "deadLetterCollection": null })).unwrap();
+    let updated =
+        kimmy_api::webhooks::update(&state, &root, "shop", "orders", &hook_id, &clear_dlq, &policy)
+            .await
+            .unwrap();
+    assert_eq!(updated["maxAttempts"], 3);
+    assert!(updated.get("deadLetterCollection").is_none());
+
+    // 10. PATCH clearing maxAttempts now succeeds
+    let updated = kimmy_api::webhooks::update(
+        &state,
+        &root,
+        "shop",
+        "orders",
+        &hook_id,
+        &clear_max_only,
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert!(updated.get("maxAttempts").is_none());
+
+    // 11. PATCH setting deadLetterCollection without maxAttempts -> 400
+    let set_dlq_only: kimmy_api::webhooks::UpdateRequest =
+        serde_json::from_value(serde_json::json!({ "deadLetterCollection": "existing_dlq" }))
+            .unwrap();
+    let err = kimmy_api::webhooks::update(
+        &state,
+        &root,
+        "shop",
+        "orders",
+        &hook_id,
+        &set_dlq_only,
+        &policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+
+    // 12. PATCH setting both maxAttempts and a missing DLQ without `ddl` -> 403
+    let set_both_missing: kimmy_api::webhooks::UpdateRequest = serde_json::from_value(
+        serde_json::json!({ "maxAttempts": 2, "deadLetterCollection": "patch_dlq" }),
+    )
+    .unwrap();
+    let write_patch_only = auth_with(vec![
+        Grant::new("shop", "orders", vec![Action::Webhook]),
+        Grant::new("shop", "patch_dlq", vec![Action::Write]),
+    ]);
+    let err = kimmy_api::webhooks::update(
+        &state,
+        &write_patch_only,
+        "shop",
+        "orders",
+        &hook_id,
+        &set_both_missing,
+        &policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.message);
+    assert!(state.engine.get_collection("shop", "patch_dlq").is_err());
+
+    // 13. PATCH with root creates `patch_dlq` and updates both fields
+    let updated = kimmy_api::webhooks::update(
+        &state,
+        &root,
+        "shop",
+        "orders",
+        &hook_id,
+        &set_both_missing,
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["maxAttempts"], 2);
+    assert_eq!(updated["deadLetterCollection"], "patch_dlq");
+    assert!(state.engine.get_collection("shop", "patch_dlq").is_ok());
+}
+
+#[tokio::test]
+async fn failing_receiver_hits_max_attempts_dead_letters_and_delivers_next_healthy_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, hits) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 3,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    state.engine.insert(&orders, doc! { "_id": "poison-1", "sku": "bad" }).unwrap();
+
+    let mut backoff = dispatch::Backoff::default();
+    // Attempts 1 and 2 fail and stay in backoff without dead-lettering or advancing progress.
+    let p1 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p1.failed, 1);
+    assert_eq!(p1.dead_lettered, 0);
+    assert!(dlq_docs(&state, "shop", "orders_dlq").is_empty());
+
+    backoff.expire_delay(&id);
+    let p2 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p2.failed, 1);
+    assert_eq!(p2.dead_lettered, 0);
+    assert!(dlq_docs(&state, "shop", "orders_dlq").is_empty());
+
+    // Attempt 3 reaches maxAttempts -> dead-lettered once, metric incremented, progress advances.
+    backoff.expire_delay(&id);
+    let p3 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p3.failed, 1);
+    assert_eq!(p3.dead_lettered, 1);
+    assert_eq!(backoff.failure_count(&id), 0, "backoff must reset after give-up");
+
+    let dlq = dlq_docs(&state, "shop", "orders_dlq");
+    assert_eq!(dlq.len(), 1, "expected 1 DLQ doc: {dlq:?}");
+    let d = &dlq[0];
+    let stamp = d.get_str("eventStamp").unwrap();
+    assert_eq!(d.get_str("_id").unwrap(), format!("dlq:{id}:{stamp}"));
+    assert_eq!(d.get_str("subscriptionId").unwrap(), id);
+    assert_eq!(d.get_str("sourceCollection").unwrap(), "orders");
+    assert_eq!(d.get_str("operationType").unwrap(), "insert");
+    assert_eq!(d.get_document("documentKey").unwrap().get_str("_id").unwrap(), "poison-1");
+    assert_eq!(d.get_document("document").unwrap().get_str("sku").unwrap(), "bad");
+    assert_eq!(d.get_i64("attempts").unwrap(), 3);
+    assert_eq!(d.get_i32("lastStatus").unwrap(), 500);
+    assert!(d.get_str("lastError").unwrap().contains("500"));
+    assert!(d.get_i64("deadLetteredAt").unwrap() > 0);
+
+    let metrics_text = state.metrics.render();
+    assert!(
+        metrics_text.contains("kimmy_webhook_dead_lettered_total 1\n"),
+        "expected dead_lettered metric = 1:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("kimmy_webhook_dropped_total 0\n"),
+        "expected dropped metric = 0:\n{metrics_text}"
+    );
+
+    // Receiver recovers -> next healthy event is delivered cleanly without re-sending the poison doc.
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    let before_hits = hits.load(Ordering::SeqCst);
+    state.engine.insert(&orders, doc! { "_id": "healthy-2", "sku": "good" }).unwrap();
+    let p4 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p4.delivered, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), before_hits + 1);
+    let body = seen.lock()[0].body.clone();
+    assert!(body.contains("healthy-2"), "{body}");
+    assert!(!body.contains("poison-1"), "poison event must not be re-sent: {body}");
+
+    // Delete event reaching maxAttempts dead-letters with `document: null`.
+    status.store(502, Ordering::SeqCst);
+    state.engine.delete(&orders, &kimmy_core::DocId::String("healthy-2".into())).unwrap();
+    for _ in 0..3 {
+        backoff.expire_delay(&id);
+        pass_with(&state, &mut backoff).await;
+    }
+    let dlq = dlq_docs(&state, "shop", "orders_dlq");
+    assert_eq!(dlq.len(), 2, "expected 2 DLQ docs: {dlq:?}");
+    let del_doc = dlq.iter().find(|d| d.get_str("operationType").ok() == Some("delete")).unwrap();
+    assert_eq!(del_doc.get_document("documentKey").unwrap().get_str("_id").unwrap(), "healthy-2");
+    assert_eq!(del_doc.get("document"), Some(&bson::Bson::Null));
+    assert_eq!(del_doc.get_i32("lastStatus").unwrap(), 502);
+}
+
+#[tokio::test]
+async fn keeping_receiver_advances_cleanly_after_dead_lettering_without_412_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, _) = switchable_receiver(200).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "receiverToken": true,
+        "maxAttempts": 2,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let mut backoff = dispatch::Backoff::default();
+    // 1. Healthy event establishes a receiver token.
+    state.engine.insert(&orders, doc! { "_id": "ok-1", "v": 1 }).unwrap();
+    assert_eq!(pass_with(&state, &mut backoff).await.delivered, 1);
+
+    // 2. Poison event fails twice -> dead-lettered, coverage advances while keeping the receiver's held token.
+    status.store(500, Ordering::SeqCst);
+    state.engine.insert(&orders, doc! { "_id": "poison-2", "v": 2 }).unwrap();
+    assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 0);
+    backoff.expire_delay(&id);
+    let give_up = pass_with(&state, &mut backoff).await;
+    assert_eq!(give_up.dead_lettered, 1);
+    assert_eq!(dlq_docs(&state, "shop", "orders_dlq").len(), 1);
+
+    // 3. Receiver recovers -> next healthy event arrives with the receiver's still-held `from` token (no 412 rewind!).
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    state.engine.insert(&orders, doc! { "_id": "ok-3", "v": 3 }).unwrap();
+    let next = pass_with(&state, &mut backoff).await;
+    assert_eq!(next.refused, 0, "must not trigger 412 token mismatch after dead-lettering");
+    assert_eq!(next.delivered, 1);
+    let body = &seen.lock()[0].body;
+    assert!(body.contains("ok-3"), "{body}");
+    assert!(!body.contains("poison-2"), "{body}");
+}
+
+#[tokio::test]
+async fn failing_receiver_without_dlq_logs_warn_increments_dropped_and_advances() {
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, _) = switchable_receiver(503).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 2
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    state.engine.insert(&orders, doc! { "_id": "drop-1", "v": 1 }).unwrap();
+
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let b = buf.clone();
+            move || b.clone()
+        })
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let mut backoff = dispatch::Backoff::default();
+    let (p1, p2) = async {
+        let p1 = pass_with(&state, &mut backoff).await;
+        backoff.expire_delay(&id);
+        let p2 = pass_with(&state, &mut backoff).await;
+        (p1, p2)
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    assert_eq!(p1.dropped, 0);
+    assert_eq!(p2.dropped, 1);
+    assert_eq!(backoff.failure_count(&id), 0);
+
+    let logs = String::from_utf8_lossy(&buf.0.lock()).into_owned();
+    assert!(
+        logs.contains(
+            "webhook event dropped after reaching maxAttempts with no deadLetterCollection"
+        ),
+        "expected WARN drop log:\n{logs}"
+    );
+    assert!(logs.contains(&id), "drop log must name subscription: {logs}");
+    assert!(logs.contains("503"), "drop log must include last error/status: {logs}");
+
+    let metrics_text = state.metrics.render();
+    assert!(
+        metrics_text.contains("kimmy_webhook_dropped_total 1\n"),
+        "expected dropped metric = 1:\n{metrics_text}"
+    );
+    assert!(metrics_text.contains("kimmy_webhook_dead_lettered_total 0\n"));
+
+    // Next healthy event delivers cleanly.
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    state.engine.insert(&orders, doc! { "_id": "healthy-2", "v": 2 }).unwrap();
+    let p3 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p3.delivered, 1);
+    assert!(seen.lock()[0].body.contains("healthy-2"));
+}
+
+#[tokio::test]
+async fn absent_max_attempts_preserves_unbounded_retry_until_receiver_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({ "url": format!("http://{addr}/hook") })).unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    state.engine.insert(&orders, doc! { "_id": "retry-1", "v": 1 }).unwrap();
+
+    let mut backoff = dispatch::Backoff::default();
+    for attempt in 1..=5 {
+        backoff.expire_delay(&id);
+        let out = pass_with(&state, &mut backoff).await;
+        assert_eq!(out.failed, 1, "attempt {attempt}");
+        assert_eq!(out.dead_lettered, 0, "attempt {attempt}");
+        assert_eq!(out.dropped, 0, "attempt {attempt}");
+        assert_eq!(backoff.failure_count(&id), attempt);
+    }
+
+    // Receiver recovers -> event is delivered, never dropped.
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    backoff.expire_delay(&id);
+    let ok = pass_with(&state, &mut backoff).await;
+    assert_eq!(ok.delivered, 1);
+    assert!(seen.lock()[0].body.contains("retry-1"));
+}
+
+#[tokio::test]
+async fn concurrent_owners_giving_up_on_the_same_event_deduplicate_to_one_dlq_document() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_a = state_for(&dir_a);
+    let state_b = state_for(&dir_b);
+    let orders_a = state_a.engine.create_collection("shop", "orders").unwrap();
+    let (addr, _status, _seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state_a, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Insert one poison event on node A and replicate everything (collections, webhook, event) to node B.
+    state_a.engine.insert(&orders_a, doc! { "_id": "shared-poison", "v": 99 }).unwrap();
+    let sync = |from: &kimmy_api::SharedState, to: &kimmy_api::SharedState| {
+        let theirs = from.engine.version_vector().unwrap();
+        let window = from
+            .engine
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 1000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        to.engine
+            .apply_peer_batch(&theirs, &window.entries, window.scanned_to, window.exhausted)
+            .unwrap();
+    };
+    sync(&state_a, &state_b);
+
+    // Both owners (node A and node B) give up on the same event independently (simulating split ownership during failover).
+    let client =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    let node_a = state_a.engine.node_id();
+    let node_b = state_b.engine.node_id();
+
+    let out_a = dispatch::dispatch_once(
+        &state_a,
+        &client,
+        &policy,
+        node_a,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    let out_b = dispatch::dispatch_once(
+        &state_b,
+        &client,
+        &policy,
+        node_b,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    assert_eq!(out_a.dead_lettered, 1);
+    assert_eq!(out_b.dead_lettered, 1);
+
+    let dlq_a_before = dlq_docs(&state_a, "shop", "orders_dlq");
+    let dlq_b_before = dlq_docs(&state_b, "shop", "orders_dlq");
+    assert_eq!(dlq_a_before.len(), 1);
+    assert_eq!(dlq_b_before.len(), 1);
+    assert_eq!(
+        dlq_a_before[0].get_str("_id").unwrap(),
+        dlq_b_before[0].get_str("_id").unwrap(),
+        "both owners must mint the exact same deterministic DLQ _id"
+    );
+
+    // Replicate B -> A and A -> B: both converge to ONE DLQ document, never two!
+    sync(&state_b, &state_a);
+    sync(&state_a, &state_b);
+
+    assert_eq!(dlq_docs(&state_a, "shop", "orders_dlq").len(), 1);
+    assert_eq!(dlq_docs(&state_b, "shop", "orders_dlq").len(), 1);
+
+    // Also verify same-member dedup when a second give-up runs against a DLQ that already holds the doc
+    // (for example, a crash after DLQ write before progress write, or replicated DLQ before local progress):
+    let prog = state_a.engine.get_collection("__kimmy", "__webhook_progress").unwrap();
+    // Reset progress back to registration seed (removing peer progress too) so the same event is attempted again on node A.
+    let reg_doc = state_a
+        .engine
+        .get(&prog, &kimmy_core::DocId::String(format!("registered:{id}")))
+        .unwrap()
+        .unwrap();
+    let _ = state_a.engine.delete(&prog, &kimmy_core::DocId::String(format!("{id}:{node_b}")));
+    let own_key = kimmy_core::DocId::String(format!("{id}:{node_a}"));
+    let mut rewound = doc! { "_id": format!("{id}:{node_a}") };
+    rewound.insert("delivered", reg_doc.get_document("delivered").unwrap().clone());
+    state_a.engine.replace(&prog, &own_key, rewound, true).unwrap();
+
+    let retry = dispatch::dispatch_once(
+        &state_a,
+        &client,
+        &policy,
+        node_a,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    assert_eq!(retry.failed, 1);
+    assert_eq!(
+        retry.dead_lettered, 0,
+        "existing deterministic _id must deduplicate without double-writing"
+    );
+    assert_eq!(dlq_docs(&state_a, "shop", "orders_dlq").len(), 1);
+}
+
+#[tokio::test]
+async fn dlq_write_failure_does_not_advance_progress_until_dlq_write_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Drop the DLQ collection after registration so DLQ writes fail.
+    state.engine.drop_collection("shop", "orders_dlq").unwrap();
+
+    state.engine.insert(&orders, doc! { "_id": "must-not-lose", "v": 7 }).unwrap();
+    let progress_before = dispatch::union_progress(&state, &id).unwrap();
+
+    let mut backoff = dispatch::Backoff::default();
+    let p1 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p1.failed, 1);
+    assert_eq!(p1.dead_lettered, 0);
+    assert_eq!(
+        dispatch::union_progress(&state, &id).unwrap(),
+        progress_before,
+        "progress MUST NOT advance when DLQ write fails"
+    );
+    assert!(backoff.failure_count(&id) >= 1, "subscription stays in backoff on DLQ write failure");
+    assert!(state.metrics.render().contains("kimmy_webhook_dead_lettered_total 0\n"));
+
+    // Recreate the DLQ collection -> next retry writes the DLQ doc and advances progress!
+    state.engine.create_collection("shop", "orders_dlq").unwrap();
+    backoff.expire_delay(&id);
+    let p2 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p2.failed, 1);
+    assert_eq!(p2.dead_lettered, 1);
+    assert_eq!(backoff.failure_count(&id), 0);
+    assert_ne!(
+        dispatch::union_progress(&state, &id).unwrap(),
+        progress_before,
+        "progress advances once DLQ write succeeds"
+    );
+    let dlq = dlq_docs(&state, "shop", "orders_dlq");
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(
+        dlq[0].get_document("documentKey").unwrap().get_str("_id").unwrap(),
+        "must-not-lose"
+    );
+
+    // Receiver recovers -> subsequent healthy event is delivered.
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    state.engine.insert(&orders, doc! { "_id": "after-recovery", "v": 8 }).unwrap();
+    let p3 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p3.delivered, 1);
+    assert!(seen.lock()[0].body.contains("after-recovery"));
+}
+
+#[tokio::test]
+async fn dead_lettering_into_an_append_only_collection_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let dlq_meta = state
+        .engine
+        .create_collection_with_options(
+            "shop",
+            "append_only_dlq",
+            kimmy_core::MergePolicy::Document,
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(dlq_meta.append_only);
+
+    let (addr, _status, _seen, _) = switchable_receiver(500).await;
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 1,
+        "deadLetterCollection": "append_only_dlq"
+    }))
+    .unwrap();
+    register_through_the_api(&state, &req).await;
+
+    state.engine.insert(&orders, doc! { "_id": "ao-poison", "kind": "fact" }).unwrap();
+    let out = pass(&state).await;
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.dead_lettered, 1);
+    let dlq = dlq_docs(&state, "shop", "append_only_dlq");
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].get_document("documentKey").unwrap().get_str("_id").unwrap(), "ao-poison");
+}

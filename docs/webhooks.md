@@ -34,17 +34,20 @@ past them without sending empty batches. A filtered webhook is a notification
 feed, not a materialized view: an update that causes a document to stop matching
 is simply skipped.
 
-An existing subscription's `url`, `operations`, or `filter` can be updated in
-place without rotating its signing secret or resetting delivery progress:
+An existing subscription's `url`, `operations`, `filter`, `maxAttempts`, or
+`deadLetterCollection` can be updated in place without rotating its signing
+secret or resetting delivery progress:
 
 ```bash
 curl -X PATCH https://node:7878/v1/db/shop/coll/orders/webhooks/$ID \
   -H "Authorization: Bearer $TOKEN" \
-  -d '{"filter":{"status":"paid"}}'
+  -d '{"filter":{"status":"paid"},"maxAttempts":5,"deadLetterCollection":"orders_dlq"}'
 ```
 
-Pass `"filter": null` on `PATCH` to clear an existing filter. Invalid filters
-are refused `400 bad_request`.
+Pass `null` on `PATCH` for `filter`, `maxAttempts`, or `deadLetterCollection`
+to clear that field (`maxAttempts` cannot be cleared while `deadLetterCollection`
+is still set). Invalid filters or invalid give-up settings are refused
+`400 bad_request`.
 
 `receiverToken` is optional. `true` registers a receiver that keeps a token: every
 delivery names where the receiver stands ([Keeping a token](#keeping-a-token)), and it
@@ -469,6 +472,63 @@ with a shorter one can have collected what the token still needs. A node
 whose margin is not below its retention says so at start
 ([operations](operations.md#configuration)).
 
+### Give-up policy and dead-letter collection (`maxAttempts` and `deadLetterCollection`)
+
+By default (`maxAttempts` absent), a failing endpoint backs off and retries
+indefinitely so no event is ever skipped silently. For work-dispatch
+subscriptions where a poison message must not stall subsequent events forever,
+configure `maxAttempts` (an integer `>= 1`) and optionally
+`deadLetterCollection` (a collection name in the same database):
+
+```bash
+curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"url":"https://example.com/hook","maxAttempts":5,"deadLetterCollection":"orders_dlq"}'
+```
+
+- **Validation and permissions.** Setting `maxAttempts: 0` or setting
+  `deadLetterCollection` without `maxAttempts` is refused `400 bad_request`.
+  `deadLetterCollection` must be a valid non-system, non-vector-shadow,
+  non-stage collection name in the same database and cannot target the webhook's
+  own source collection. Authorization matches `$out`/`$merge`: the caller must
+  hold `write` on `deadLetterCollection` if it already exists, or `write` and
+  `ddl` to create it at registration or update (`403 forbidden` otherwise).
+  Dead-letter writes are insert-only.
+- **With `deadLetterCollection`.** After `maxAttempts` consecutive delivery
+  failures on a batch of change events (excluding local DNS resolver saturation),
+  the dispatcher inserts one dead-letter document per event under a
+  deterministic `_id` (`dlq:{subscriptionId}:{eventStamp}`) so two concurrent
+  owners during failover deduplicate cleanly to a single document:
+  ```json
+  {
+    "_id": "dlq:wh_…:1794482424658.0-92182685-…",
+    "subscriptionId": "wh_…",
+    "sourceCollection": "orders",
+    "eventStamp": "1794482424658.0-92182685-…",
+    "operationType": "insert",
+    "documentKey": { "_id": 42 },
+    "document": { "_id": 42, "item": "widget" },
+    "attempts": 5,
+    "lastStatus": 500,
+    "lastError": "endpoint returned 500 Internal Server Error",
+    "deadLetteredAt": 1794482430000
+  }
+  ```
+  `document` is `null` for deletes and other events without a document;
+  `lastStatus` is `null` for transport, timeout, or egress failures. Only after
+  all dead-letter writes succeed does the dispatcher advance progress, clear
+  backoff, increment `kimmy_webhook_dead_lettered_total`, and move on to the
+  next events. If writing to `deadLetterCollection` fails (for example, if the
+  collection was dropped or a storage error occurs), progress does **not**
+  advance and the batch stays in backoff so events are never silently lost.
+- **Without `deadLetterCollection`.** After `maxAttempts` consecutive failures,
+  the dispatcher advances progress, logs a `WARN` entry for each dropped event
+  carrying the subscription, source collection, event stamp, operation type,
+  document key, attempt count, and last error, increments
+  `kimmy_webhook_dropped_total`, and moves on.
+- **Control notices.** Standalone `invalidate` and empty token-heartbeat
+  deliveries carry no change events and are never dead-lettered or dropped.
+
 ---
 
 ## When a node holds state without its changes: `StateApplied`
@@ -798,6 +858,8 @@ a receiver behind retention is told to read again rather than silently resumed.
 |---|---|
 | `kimmy_webhook_deliveries_total{outcome}` | `delivered` / `failed` batches |
 | `kimmy_webhook_events_total` | Events pushed. A `conflictResolved` event counts each time it is sent, and one lost write can be sent more than once |
+| `kimmy_webhook_dead_lettered_total` | Events written to a `deadLetterCollection` after reaching `maxAttempts` |
+| `kimmy_webhook_dropped_total` | Events dropped after reaching `maxAttempts` with no `deadLetterCollection` |
 | `kimmy_webhook_subscriptions{state}` | `active` / `unreadable`, as this node sees the registry. `unreadable` counts records that do not decode as a subscription, and should read 0 |
 | `kimmy_webhook_subscriptions_stalled{cause}` | Subscriptions this node delivers whose events are held up: `waiting` for a write another node holds (`waitingOn` in the listing), or `unreachable`. One can count in both |
 | `kimmy_webhook_backlog_seconds` | Age of the oldest undelivered event |

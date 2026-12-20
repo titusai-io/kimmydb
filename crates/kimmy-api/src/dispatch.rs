@@ -252,6 +252,10 @@ pub struct DispatchOutcome {
     /// Deliveries a keeping receiver refused with `412`, naming the token it holds: not a failure of the endpoint, and
     /// no backoff. The member plans from what was named at its next pass.
     pub refused: usize,
+    /// Change events written to a dead-letter collection after reaching `maxAttempts`.
+    pub dead_lettered: usize,
+    /// Change events dropped after reaching `maxAttempts` with no `deadLetterCollection`.
+    pub dropped: usize,
 }
 
 /// Per-subscription failure state, held across passes.
@@ -431,6 +435,13 @@ impl Backoff {
     /// Consecutive failures recorded for a subscription.
     pub fn failure_count(&self, subscription: &str) -> u32 {
         self.failures.get(subscription).map(|(n, _)| *n).unwrap_or(0)
+    }
+
+    /// Mark a backed-off subscription ready for its next attempt now while keeping its failure count.
+    pub fn expire_delay(&mut self, subscription: &str) {
+        if let Some((_, next)) = self.failures.get_mut(subscription) {
+            *next = std::time::Instant::now();
+        }
     }
 }
 
@@ -2292,13 +2303,16 @@ fn keeping_alone(
                 delivered,
                 belief: from.belief.clone(),
                 place_delivered: from.delivered.clone(),
+                place_ended_through: from.place.is_none().then_some(from.told).flatten(),
                 boundary: from.boundary,
                 empty: false,
             }),
+            dead_letter_events: Vec::new(),
         },
         events: 0,
         ended_through: None,
         span: SpanTold::default(),
+        prior_span: SpanTold::default(),
         may_continue: false,
         rounds_used: 1,
         job,
@@ -2382,13 +2396,16 @@ fn empty_delivery(
                 delivered,
                 belief: from.belief.clone(),
                 place_delivered: from.delivered.clone(),
+                place_ended_through: from.place.is_none().then_some(from.told).flatten(),
                 boundary: from.boundary,
                 empty: true,
             }),
+            dead_letter_events: Vec::new(),
         },
         events: 0,
         ended_through: None,
         span: SpanTold::default(),
+        prior_span: SpanTold::default(),
         may_continue: false,
         rounds_used: 1,
         job,
@@ -2477,6 +2494,7 @@ fn bare_alone(
             stamps: Vec::new(),
             first_event_id: first_event_id(&events),
             keeping: None,
+            dead_letter_events: Vec::new(),
         },
         progress,
         cap,
@@ -2484,6 +2502,7 @@ fn bare_alone(
         events: 0,
         ended_through,
         span: span.clone(),
+        prior_span: span.clone(),
         may_continue: false,
         rounds_used: 1,
         job,
@@ -2500,6 +2519,8 @@ struct KeepingSend {
     belief: Belief,
     /// The delivered vector of the token planned from, which the record keeps when the receiver names `none`.
     place_delivered: VersionVector,
+    /// The registration baseline (`endedThrough`) kept on a first-delivery coverage write when no token has been accepted yet.
+    place_ended_through: Option<Hlc>,
     /// The arrival boundary in force for the pass (N2-D), which every record write after the answer carries.
     boundary: Option<u64>,
     /// An empty delivery: once it is accepted, the period starts again.
@@ -2745,6 +2766,7 @@ fn assemble(
     let mut out = Assembled {
         events: first,
         stamps: Vec::new(),
+        dead_letter_events: Vec::new(),
         h: VersionVector::new(),
         lowest: None,
         passed_over: 0,
@@ -2840,6 +2862,14 @@ fn assemble(
         let cost = candidate.to_string().len() + usize::from(!out.events.is_empty());
         if used + cost <= max_payload_bytes {
             used += cost;
+            if job.max_attempts.is_some() {
+                out.dead_letter_events.push(DeadLetterEvent::from_entry(
+                    entry,
+                    &candidate,
+                    &shown,
+                    job.dead_letter_collection.is_some(),
+                ));
+            }
             out.events.push(candidate);
             out.take(entry, &shown);
             continue;
@@ -2859,6 +2889,14 @@ fn assemble(
                     true,
                 )
                 .unwrap_or(candidate);
+                if job.max_attempts.is_some() {
+                    out.dead_letter_events.push(DeadLetterEvent::from_entry(
+                        entry,
+                        &trimmed,
+                        &shown,
+                        job.dead_letter_collection.is_some(),
+                    ));
+                }
                 out.events.push(trimmed);
                 out.take(entry, &shown);
                 warn!(
@@ -2885,6 +2923,14 @@ fn assemble(
             } else {
                 candidate
             };
+            if job.max_attempts.is_some() {
+                out.dead_letter_events.push(DeadLetterEvent::from_entry(
+                    entry,
+                    &stripped,
+                    &shown,
+                    job.dead_letter_collection.is_some(),
+                ));
+            }
             out.events.push(stripped);
             out.take(entry, &shown);
             warn!(
@@ -2909,10 +2955,55 @@ struct KeepingFrame {
     boundary: Option<u64>,
 }
 
+/// Metadata retained for each change event in a batch when `maxAttempts` is configured,
+/// so the dispatcher can write dead-letter documents or drop warnings on give-up.
+struct DeadLetterEvent {
+    stamp: Stamp,
+    operation_type: String,
+    doc_id: Option<kimmy_core::DocId>,
+    document: Option<Document>,
+}
+
+impl DeadLetterEvent {
+    fn from_entry(
+        entry: &OplogEntry,
+        rendered: &Value,
+        shown: &ShownForDelivery,
+        capture_document: bool,
+    ) -> Self {
+        let operation_type = rendered["operationType"]
+            .as_str()
+            .unwrap_or_else(|| own_operation(entry.kind))
+            .to_string();
+        let document = if capture_document && entry.kind.is_document() {
+            shown.shown.as_ref().and_then(|s| s.document.clone()).or_else(|| {
+                if entry.kind == OpKind::Delete {
+                    None
+                } else {
+                    entry
+                        .body
+                        .as_deref()
+                        .and_then(|mut bytes| Document::from_reader(&mut bytes).ok())
+                }
+            })
+        } else {
+            None
+        };
+        Self { stamp: entry.stamp, operation_type, doc_id: entry.doc_id.clone(), document }
+    }
+}
+
+/// Deterministic `_id` for a dead-letter document, derived from `(subscription_id, event_stamp)`
+/// so two concurrent webhook owners during failover deduplicate to a single dead-letter document.
+pub(crate) fn dlq_document_id(subscription_id: &str, stamp: &Stamp) -> String {
+    format!("dlq:{subscription_id}:{}", stamp_event_id(stamp))
+}
+
 /// The events [`assemble`] chose, and what a keeping delivery's token takes from them.
 struct Assembled {
     events: Vec<Value>,
     stamps: Vec<Stamp>,
+    dead_letter_events: Vec<DeadLetterEvent>,
     /// The terms the events add to H.
     h: VersionVector,
     /// The lowest stamp the events delivered, or oldest cell they showed; a creation apart.
@@ -2948,6 +3039,7 @@ impl Assembled {
             stamps: self.stamps,
             first_event_id,
             keeping: None,
+            dead_letter_events: self.dead_letter_events,
         }
     }
 }
@@ -3014,6 +3106,8 @@ struct Delivery {
     first_event_id: String,
     /// For a keeping receiver: the `to` token and what the answer is judged against.
     keeping: Option<KeepingSend>,
+    /// Change events in the batch, retained when `maxAttempts` is configured.
+    dead_letter_events: Vec<DeadLetterEvent>,
 }
 
 /// A globally unique id for one change.
@@ -3068,6 +3162,10 @@ struct Job {
     operations: Vec<String>,
     /// Optional server-side filter predicate evaluated before delivery.
     filter: Option<crate::event_filter::EventFilter>,
+    /// Maximum consecutive delivery failures before giving up (`None` = retry forever).
+    max_attempts: Option<u32>,
+    /// Optional collection in `database` where dead-lettered events are written.
+    dead_letter_collection: Option<String>,
     /// `receiverToken: true`: the receiver keeps a token, and N2 holds.
     keeps_token: bool,
 }
@@ -3216,6 +3314,30 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                     return Ok(true);
                 }
             };
+            let max_attempts = match document.get("maxAttempts") {
+                None => None,
+                Some(_) => match crate::webhooks::stored_max_attempts(&document) {
+                    Some(n) => Some(n),
+                    None => {
+                        warn!(
+                            subscription = %id,
+                            "a webhook registry record has an invalid maxAttempts; it is skipped"
+                        );
+                        return Ok(true);
+                    }
+                },
+            };
+            let dead_letter_collection = match document.get("deadLetterCollection") {
+                None => None,
+                Some(bson::Bson::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    warn!(
+                        subscription = %id,
+                        "a webhook registry record has a non-string deadLetterCollection; it is skipped"
+                    );
+                    return Ok(true);
+                }
+            };
             jobs.push(Job {
                 id: id.to_string(),
                 url: url.to_string(),
@@ -3225,6 +3347,8 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 collection_id,
                 operations,
                 filter,
+                max_attempts,
+                dead_letter_collection,
                 keeps_token: document.get_bool("receiverToken").unwrap_or(false),
             });
             Ok(true)
@@ -3283,6 +3407,9 @@ struct Planned {
     /// what the records already told, or what the `invalidate` this delivery carries told. Unused for a keeping receiver,
     /// whose token carries it.
     span: SpanTold,
+    /// For a subscription with no token: the span before any leading `invalidate` in this batch,
+    /// kept when giving up via `maxAttempts` so an unaccepted `StateApplied` notice is not lost.
+    prior_span: SpanTold,
     /// Whether this subscription may drain another window within the same tick once this
     /// delivery is accepted and its progress recorded.
     may_continue: bool,
@@ -3364,9 +3491,11 @@ fn keeping_delivery(
             delivered,
             belief: from.belief.clone(),
             place_delivered: from.delivered.clone(),
+            place_ended_through: from.place.is_none().then_some(from.told).flatten(),
             boundary: from.boundary,
             empty: false,
         }),
+        dead_letter_events: assembled.dead_letter_events,
     }
 }
 
@@ -3524,6 +3653,8 @@ pub async fn dispatch_tick_owned(
         total.skipped_not_owner += round.outcome.skipped_not_owner;
         total.skipped_backoff += round.outcome.skipped_backoff;
         total.refused += round.outcome.refused;
+        total.dead_lettered += round.outcome.dead_lettered;
+        total.dropped += round.outcome.dropped;
         total_local_faults += round.local_faults;
         total_local_oks += round.local_oks;
         any_read_failed |= round.read_failed;
@@ -4850,6 +4981,7 @@ async fn dispatch_round_owned(
                 };
                 let may_continue =
                     !leads && held_at.is_none() && (!exhausted || taken < undelivered_wanted);
+                let prior_span = span.clone();
                 planned.push(Planned {
                     job,
                     progress,
@@ -4859,6 +4991,7 @@ async fn dispatch_round_owned(
                     events,
                     ended_through: told,
                     span: if leads { pays.told } else { span },
+                    prior_span,
                     may_continue,
                     rounds_used: skipped_windows + 1,
                 });
@@ -5055,13 +5188,29 @@ async fn dispatch_round_owned(
                         "webhook delivery deferred; the node's lookups are busy"
                     );
                 } else {
+                    let attempts = backoff.failure_count(&plan.job.id);
                     warn!(
                         subscription = %plan.job.id,
                         url = %plan.job.url,
                         error = %failure.message,
-                        attempts = backoff.failure_count(&plan.job.id),
+                        attempts,
                         "webhook delivery failed"
                     );
+                    if let Some(max_attempts) = plan.job.max_attempts
+                        && !plan.delivery.dead_letter_events.is_empty()
+                        && attempts >= max_attempts
+                    {
+                        handle_give_up(
+                            state,
+                            &mut plan,
+                            attempts,
+                            &failure,
+                            backoff,
+                            &mut outcome,
+                            &mut local_oks,
+                            &mut local_faults,
+                        );
+                    }
                 }
             }
         }
@@ -5086,6 +5235,209 @@ async fn dispatch_round_owned(
     }
 }
 
+/// Write dead-letter documents for a poisoned batch under deterministic `_id`s.
+///
+/// Deduplicates on `_id` (`dlq:{subscription_id}:{event_stamp}`) so two concurrent owners
+/// during failover converge to a single dead-letter document rather than two.
+/// Returns the number of newly inserted dead-letter documents.
+fn write_dead_letter_batch(
+    state: &SharedState,
+    job: &Job,
+    dlq_collection: &str,
+    events: &[DeadLetterEvent],
+    attempts: u32,
+    failure: &Failure,
+) -> Result<usize, String> {
+    let meta = crate::exec::collection_for_write(state, &job.database, dlq_collection)
+        .map_err(|e| e.message)?;
+    let dead_lettered_at = kimmy_storage::physical_now_ms() as i64;
+    let mut written = 0usize;
+    state
+        .engine
+        .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+            for ev in events {
+                let id_str = dlq_document_id(&job.id, &ev.stamp);
+                let doc_id = kimmy_core::DocId::String(id_str.clone());
+                if scope.get(&meta, &doc_id)?.is_some() {
+                    continue;
+                }
+                let document_key = match &ev.doc_id {
+                    Some(id) => bson::Bson::Document(doc! { "_id": id.to_bson() }),
+                    None => bson::Bson::Null,
+                };
+                let document = match &ev.document {
+                    Some(doc) => bson::Bson::Document(doc.clone()),
+                    None => bson::Bson::Null,
+                };
+                let last_status = match failure.status {
+                    Some(code) => bson::Bson::Int32(i32::from(code)),
+                    None => bson::Bson::Null,
+                };
+                let dlq_doc = doc! {
+                    "_id": id_str,
+                    "subscriptionId": job.id.clone(),
+                    "sourceCollection": job.collection.clone(),
+                    "eventStamp": stamp_event_id(&ev.stamp),
+                    "operationType": ev.operation_type.clone(),
+                    "documentKey": document_key,
+                    "document": document,
+                    "attempts": i64::from(attempts),
+                    "lastStatus": last_status,
+                    "lastError": failure.message.clone(),
+                    "deadLetteredAt": dead_lettered_at,
+                };
+                scope.insert(&meta, dlq_doc)?;
+                written += 1;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(written)
+}
+
+/// Give up on a poisoned batch that has reached `maxAttempts` consecutive delivery failures:
+/// dead-letter every change event (if `deadLetterCollection` is configured) or log a `WARN`
+/// drop, then advance progress past the batch and reset backoff.
+///
+/// If writing to `deadLetterCollection` fails, progress is NOT advanced and backoff stays in
+/// place so the events are retried rather than silently lost.
+#[allow(clippy::too_many_arguments)]
+fn handle_give_up(
+    state: &SharedState,
+    plan: &mut Planned,
+    attempts: u32,
+    failure: &Failure,
+    backoff: &mut Backoff,
+    outcome: &mut DispatchOutcome,
+    local_oks: &mut u64,
+    local_faults: &mut u64,
+) {
+    use kimmy_storage::class_step;
+    for stamp in &plan.delivery.stamps {
+        plan.progress.observe(*stamp);
+    }
+    carry_forward(&mut plan.progress, &plan.cap, plan.through);
+
+    let advance = |plan: &Planned| -> Result<(), String> {
+        match &plan.delivery.keeping {
+            Some(keeping) => record_keeping_with(
+                state,
+                &plan.job.id,
+                &keeping.belief,
+                &keeping.place_delivered,
+                keeping.boundary,
+                Some((keeping.belief.place.as_str(), &keeping.delivered)),
+                keeping.place_ended_through,
+            ),
+            None => record_progress(
+                state,
+                &plan.job.id,
+                &plan.progress,
+                plan.ended_through,
+                &plan.prior_span,
+            ),
+        }
+    };
+
+    if let Some(dlq_coll) = &plan.job.dead_letter_collection {
+        let written = match kimmy_storage::blocking(|| {
+            write_dead_letter_batch(
+                state,
+                &plan.job,
+                dlq_coll,
+                &plan.delivery.dead_letter_events,
+                attempts,
+                failure,
+            )
+        }) {
+            Ok(written) => written,
+            Err(e) => {
+                warn!(
+                    subscription = %plan.job.id,
+                    database = %plan.job.database,
+                    collection = %plan.job.collection,
+                    dead_letter_collection = %dlq_coll,
+                    attempts,
+                    error = %e,
+                    "could not write webhook dead-letter events; progress will not advance"
+                );
+                *local_faults += 1;
+                class_step::local_fault();
+                return;
+            }
+        };
+        match advance(plan) {
+            Ok(()) => {
+                state.webhook_unreachable.lock().remove(&plan.job.id);
+                backoff.succeeded(&plan.job.id);
+                backoff.note_wrote(&plan.job.id);
+                state.metrics.record_webhook_dead_lettered(written);
+                outcome.dead_lettered += written;
+                *local_oks += 1;
+                class_step::ok();
+                warn!(
+                    subscription = %plan.job.id,
+                    database = %plan.job.database,
+                    collection = %plan.job.collection,
+                    dead_letter_collection = %dlq_coll,
+                    events = plan.delivery.dead_letter_events.len(),
+                    written,
+                    attempts,
+                    last_status = ?failure.status,
+                    last_error = %failure.message,
+                    "webhook events dead-lettered after reaching maxAttempts"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    subscription = %plan.job.id,
+                    error = %e,
+                    "could not record webhook progress after dead-lettering"
+                );
+                *local_faults += 1;
+                class_step::local_fault();
+            }
+        }
+    } else {
+        match advance(plan) {
+            Ok(()) => {
+                let count = plan.delivery.dead_letter_events.len();
+                for ev in &plan.delivery.dead_letter_events {
+                    warn!(
+                        subscription = %plan.job.id,
+                        database = %plan.job.database,
+                        collection = %plan.job.collection,
+                        url = %plan.job.url,
+                        event_stamp = %stamp_event_id(&ev.stamp),
+                        operation_type = %ev.operation_type,
+                        document_key = ?ev.doc_id,
+                        attempts,
+                        last_status = ?failure.status,
+                        last_error = %failure.message,
+                        "webhook event dropped after reaching maxAttempts with no deadLetterCollection"
+                    );
+                }
+                state.webhook_unreachable.lock().remove(&plan.job.id);
+                backoff.succeeded(&plan.job.id);
+                backoff.note_wrote(&plan.job.id);
+                state.metrics.record_webhook_dropped(count);
+                outcome.dropped += count;
+                *local_oks += 1;
+                class_step::ok();
+            }
+            Err(e) => {
+                warn!(
+                    subscription = %plan.job.id,
+                    error = %e,
+                    "could not record webhook progress after dropping events"
+                );
+                *local_faults += 1;
+                class_step::local_fault();
+            }
+        }
+    }
+}
+
 /// Why a delivery failed.
 #[derive(Debug)]
 struct Failure {
@@ -5095,6 +5447,8 @@ struct Failure {
     /// is remote.
     config: bool,
     message: String,
+    /// HTTP status code returned by the endpoint, when an HTTP response was received.
+    status: Option<u16>,
     /// The host was not looked up because the node's lookups were all busy
     /// (`kimmy_egress::MAX_LOOKUPS_IN_FLIGHT`): not counted against the
     /// subscription's backoff.
@@ -5104,9 +5458,21 @@ struct Failure {
     timed_out: bool,
 }
 
+impl Failure {
+    fn http(status: reqwest::StatusCode, message: String) -> Self {
+        Self {
+            config: false,
+            message,
+            status: Some(status.as_u16()),
+            lookups_busy: false,
+            timed_out: false,
+        }
+    }
+}
+
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, lookups_busy: false, config: false, timed_out: false }
+        Self { message, status: None, lookups_busy: false, config: false, timed_out: false }
     }
 }
 
@@ -5154,6 +5520,7 @@ async fn deliver_within(
     match tokio::time::timeout_at(deadline, policy.check_async(&job.url)).await {
         Ok(checked) => checked.map_err(|e| Failure {
             message: e.to_string(),
+            status: None,
             lookups_busy: e.is_lookups_busy(),
             config: !e.is_transient(),
             timed_out: false,
@@ -5164,6 +5531,7 @@ async fn deliver_within(
                     "the host did not resolve within the {} s delivery timeout",
                     timeout.as_secs()
                 ),
+                status: None,
                 lookups_busy: false,
                 config: false,
                 timed_out: true,
@@ -5211,6 +5579,7 @@ async fn deliver_within(
                     "the endpoint did not answer within the {} s delivery timeout",
                     timeout.as_secs()
                 ),
+                status: None,
                 lookups_busy: false,
                 config: false,
                 timed_out: true,
@@ -5223,7 +5592,7 @@ async fn deliver_within(
         return if status.is_success() {
             Ok(Landed::Accepted)
         } else {
-            Err(format!("endpoint returned {status}").into())
+            Err(Failure::http(status, format!("endpoint returned {status}")))
         };
     };
     // A keeping receiver: it accepts with a 2xx that echoes `to`, and refuses with a `412` naming what it holds.
@@ -5234,10 +5603,10 @@ async fn deliver_within(
         // place (WH-25).
         return match named {
             Some(echo) if echo == keeping.to => Ok(Landed::Accepted),
-            _ => {
-                Err(format!("endpoint returned {status} without echoing the delivery's token")
-                    .into())
-            }
+            _ => Err(Failure::http(
+                status,
+                format!("endpoint returned {status} without echoing the delivery's token"),
+            )),
         };
     }
     match (status, named) {
@@ -5245,9 +5614,9 @@ async fn deliver_within(
         // A `412` that names no token (a proxy's own) is a failed delivery, under backoff, and never "holds
         // none".
         (reqwest::StatusCode::PRECONDITION_FAILED, None) => {
-            Err("endpoint returned 412 naming no token".to_string().into())
+            Err(Failure::http(status, "endpoint returned 412 naming no token".to_string()))
         }
-        (status, _) => Err(format!("endpoint returned {status}").into()),
+        (status, _) => Err(Failure::http(status, format!("endpoint returned {status}"))),
     }
 }
 
@@ -5945,6 +6314,8 @@ pub(crate) mod tests {
             collection_id: 1,
             operations: Vec::new(),
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
             keeps_token: false,
         };
         (
@@ -5954,6 +6325,7 @@ pub(crate) mod tests {
                 stamps: Vec::new(),
                 first_event_id: String::new(),
                 keeping: None,
+                dead_letter_events: Vec::new(),
             },
         )
     }
@@ -6790,6 +7162,8 @@ pub(crate) mod tests {
             collection_id: told.collection.0,
             operations: vec!["outReplaced".into()],
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
             keeps_token: true,
         };
         let cap = envelope_overhead("wh_test") + 1_000;
@@ -9371,6 +9745,8 @@ pub(crate) mod tests {
             operations: None,
             receiver_token: true,
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
         };
         let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
         let registered = crate::webhooks::register(&b, &root, "shop", "orders", &request, &policy)
@@ -14728,6 +15104,8 @@ pub(crate) mod tests {
             collection_id: kimmy_core::CollectionId::derive("shop", "orders").0,
             operations: Vec::new(),
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
             keeps_token: false,
         };
         let pays = |s: &SharedState| {

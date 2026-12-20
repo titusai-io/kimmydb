@@ -964,6 +964,20 @@ impl TelemetryGuard {
             webhook_events
         );
         observe!(
+            u64_observable_counter,
+            "kimmy.webhook.dead_lettered",
+            "{event}",
+            "Change events written to a dead-letter collection after reaching maxAttempts consecutive delivery failures.",
+            webhook_dead_lettered
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.webhook.dropped",
+            "{event}",
+            "Change events dropped after reaching maxAttempts consecutive delivery failures with no deadLetterCollection.",
+            webhook_dropped
+        );
+        observe!(
             u64_observable_gauge,
             "kimmy.webhook.subscriptions.active",
             "{subscription}",

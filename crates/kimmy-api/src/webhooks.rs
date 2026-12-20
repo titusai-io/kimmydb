@@ -95,6 +95,10 @@ pub struct Subscription {
     pub operations: Vec<WebhookOperation>,
     /// Optional server-side filter predicate evaluated before delivery.
     pub filter: Option<Document>,
+    /// Maximum consecutive delivery failures before giving up (`None` = retry forever).
+    pub max_attempts: Option<u32>,
+    /// Optional collection in the same database where dead-lettered events are written.
+    pub dead_letter_collection: Option<String>,
     /// HMAC key for signing deliveries. Never returned after registration.
     pub secret: String,
     /// The receiver keeps a token (`receiverToken: true`): every delivery names where it stands, and it is sent the
@@ -122,6 +126,12 @@ impl Subscription {
         if let Some(filter) = &self.filter {
             doc.insert("filter", filter.clone());
         }
+        if let Some(max_attempts) = self.max_attempts {
+            doc.insert("maxAttempts", i64::from(max_attempts));
+        }
+        if let Some(dlq) = &self.dead_letter_collection {
+            doc.insert("deadLetterCollection", dlq.clone());
+        }
         doc
     }
 
@@ -144,7 +154,22 @@ impl Subscription {
         if let Ok(filter) = doc.get_document("filter") {
             out["filter"] = crate::json::document_to_json(filter);
         }
+        if let Some(max_attempts) = stored_max_attempts(doc) {
+            out["maxAttempts"] = json!(max_attempts);
+        }
+        if let Ok(dlq) = doc.get_str("deadLetterCollection") {
+            out["deadLetterCollection"] = json!(dlq);
+        }
         out
+    }
+}
+
+/// Read `maxAttempts` from a stored subscription document (`i64` or `i32`, `>= 1`).
+pub(crate) fn stored_max_attempts(doc: &Document) -> Option<u32> {
+    match doc.get("maxAttempts") {
+        Some(bson::Bson::Int64(n)) if *n >= 1 && *n <= i64::from(u32::MAX) => Some(*n as u32),
+        Some(bson::Bson::Int32(n)) if *n >= 1 => Some(*n as u32),
+        _ => None,
     }
 }
 
@@ -162,6 +187,16 @@ pub struct RegisterRequest {
     /// Optional KimmyDB filter predicate evaluated server-side before delivery.
     #[serde(default, deserialize_with = "crate::json::non_null_field")]
     pub filter: Option<Value>,
+    /// Maximum consecutive delivery failures before giving up (`>= 1`; absent = retry forever).
+    #[serde(default, rename = "maxAttempts", deserialize_with = "crate::json::non_null_field")]
+    pub max_attempts: Option<u32>,
+    /// Optional collection in the same database where dead-lettered events are written (requires `maxAttempts`).
+    #[serde(
+        default,
+        rename = "deadLetterCollection",
+        deserialize_with = "crate::json::non_null_field"
+    )]
+    pub dead_letter_collection: Option<String>,
 }
 
 /// A nullable patch field distinguishing absent (keep existing), explicit `null`
@@ -196,6 +231,73 @@ pub struct UpdateRequest {
     /// Set or replace the server-side filter, or pass `null` to clear it.
     #[serde(default, deserialize_with = "deserialize_patch_field")]
     pub filter: PatchField<Value>,
+    /// Set or replace `maxAttempts` (`>= 1`), or pass `null` to clear it.
+    #[serde(default, rename = "maxAttempts", deserialize_with = "deserialize_patch_field")]
+    pub max_attempts: PatchField<u32>,
+    /// Set or replace `deadLetterCollection`, or pass `null` to clear it.
+    #[serde(
+        default,
+        rename = "deadLetterCollection",
+        deserialize_with = "deserialize_patch_field"
+    )]
+    pub dead_letter_collection: PatchField<String>,
+}
+
+fn validate_max_attempts(max_attempts: u32) -> Result<(), ApiError> {
+    if max_attempts == 0 {
+        return Err(ApiError::bad_request("maxAttempts must be at least 1"));
+    }
+    Ok(())
+}
+
+fn validate_dlq_name(db: &str, source_coll: &str, dlq: &str) -> Result<(), ApiError> {
+    if db.starts_with("__") {
+        return Err(ApiError::bad_request(
+            "deadLetterCollection cannot be configured on a system database",
+        ));
+    }
+    kimmy_core::Error::validate_name(dlq)?;
+    kimmy_core::Error::refuse_stage_name(dlq)?;
+    if dlq == source_coll {
+        return Err(ApiError::bad_request(format!(
+            "deadLetterCollection cannot be the webhook source collection \"{source_coll}\""
+        )));
+    }
+    Ok(())
+}
+
+/// Check RBAC for `deadLetterCollection`, matching `$out`/`$merge`:
+/// requires `write` if the collection already exists, or `write` + `ddl` if it does not.
+/// Returns `Ok(true)` if the collection currently exists, `Ok(false)` if it must be created.
+fn authorize_dlq(state: &SharedState, auth: &Auth, db: &str, dlq: &str) -> Result<bool, ApiError> {
+    auth.require(Action::Write, db, Some(dlq))?;
+    match crate::exec::collection_for_write(state, db, dlq) {
+        Ok(_) => Ok(true),
+        Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+            auth.require(Action::Ddl, db, Some(dlq))?;
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensure `deadLetterCollection` exists in `db`, enforcing `write` + `ddl` if creation is needed.
+fn ensure_dlq_collection(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    dlq: &str,
+) -> Result<(), ApiError> {
+    if !authorize_dlq(state, auth, db, dlq)? {
+        match kimmy_storage::blocking(|| state.engine.create_collection(db, dlq)) {
+            Ok(_) => {}
+            Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionExists {
+                ..
+            })) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Ensure the registry collection exists, and hand back its metadata.
@@ -242,13 +344,6 @@ pub async fn register(
     // would otherwise sit silently, delivering nothing, until someone noticed.
     let collection = crate::exec::collection(state, db, coll)?;
 
-    // Checked here so a bad URL fails while the person who typed it is
-    // watching. It is checked again before every delivery, because a name that
-    // resolves publicly now can resolve inward later. The lookup runs on the
-    // blocking pool, so a resolver that does not answer holds this request,
-    // under the request's own deadline, and not the worker serving others.
-    policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
-
     let operations = match &request.operations {
         Some(names) => {
             names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?
@@ -272,6 +367,30 @@ pub async fn register(
         None => None,
     };
 
+    if let Some(max_attempts) = request.max_attempts {
+        validate_max_attempts(max_attempts)?;
+    }
+    if let Some(dlq) = &request.dead_letter_collection {
+        if request.max_attempts.is_none() {
+            return Err(ApiError::bad_request(
+                "deadLetterCollection requires maxAttempts to be set",
+            ));
+        }
+        validate_dlq_name(db, coll, dlq)?;
+        authorize_dlq(state, auth, db, dlq)?;
+    }
+
+    // Checked here so a bad URL fails while the person who typed it is
+    // watching. It is checked again before every delivery, because a name that
+    // resolves publicly now can resolve inward later. The lookup runs on the
+    // blocking pool, so a resolver that does not answer holds this request,
+    // under the request's own deadline, and not the worker serving others.
+    policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
+
+    if let Some(dlq) = &request.dead_letter_collection {
+        ensure_dlq_collection(state, auth, db, dlq)?;
+    }
+
     let subscription = Subscription {
         id: new_id(),
         database: db.to_string(),
@@ -279,6 +398,8 @@ pub async fn register(
         url: request.url.clone(),
         operations,
         filter,
+        max_attempts: request.max_attempts,
+        dead_letter_collection: request.dead_letter_collection.clone(),
         secret: new_secret(),
         receiver_token: request.receiver_token,
         created_by: auth.principal().user.clone(),
@@ -389,7 +510,7 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
     Ok(json!({ "webhooks": out, "count": out.len() }))
 }
 
-/// Update an existing subscription's URL, operations, or filter.
+/// Update an existing subscription's URL, operations, filter, or dead-letter policy.
 ///
 /// Preserves the subscription id, signing secret, `receiverToken`, audit fields, and
 /// delivery progress. Secrets are never included in the response.
@@ -407,13 +528,15 @@ pub async fn update(
     if request.url.is_none()
         && request.operations.is_none()
         && matches!(request.filter, PatchField::Absent)
+        && matches!(request.max_attempts, PatchField::Absent)
+        && matches!(request.dead_letter_collection, PatchField::Absent)
     {
         return Err(ApiError::bad_request(
-            "at least one of url, operations, or filter must be provided",
+            "at least one of url, operations, filter, maxAttempts, or deadLetterCollection must be provided",
         ));
     }
 
-    // Validate operations and filter upfront, before any outbound DNS check or writer lock.
+    // Validate operations, filter, and give-up fields upfront, before any outbound DNS check or writer lock.
     let parsed_operations = match &request.operations {
         Some(names) => {
             let operations =
@@ -442,6 +565,13 @@ pub async fn update(
         }
     };
 
+    if let PatchField::Set(max_attempts) = request.max_attempts {
+        validate_max_attempts(max_attempts)?;
+    }
+    if let PatchField::Set(dlq) = &request.dead_letter_collection {
+        validate_dlq_name(db, coll, dlq)?;
+    }
+
     let meta = registry(state)?;
     let key = kimmy_core::DocId::String(id.to_string());
     let belongs = |d: &Document| {
@@ -450,20 +580,52 @@ pub async fn update(
     };
 
     // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS egress work.
-    if !state.engine.get(&meta, &key)?.as_ref().is_some_and(belongs) {
+    let Some(existing) = state.engine.get(&meta, &key)?.filter(belongs) else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+    };
+
+    let effective_max_attempts = match request.max_attempts {
+        PatchField::Absent => stored_max_attempts(&existing),
+        PatchField::Clear => None,
+        PatchField::Set(n) => Some(n),
+    };
+    let effective_dlq = match &request.dead_letter_collection {
+        PatchField::Absent => existing.get_str("deadLetterCollection").ok().map(str::to_string),
+        PatchField::Clear => None,
+        PatchField::Set(name) => Some(name.clone()),
+    };
+    if effective_dlq.is_some() && effective_max_attempts.is_none() {
+        return Err(ApiError::bad_request("deadLetterCollection requires maxAttempts to be set"));
+    }
+
+    if let PatchField::Set(dlq) = &request.dead_letter_collection {
+        authorize_dlq(state, auth, db, dlq)?;
     }
 
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
     }
 
+    if let PatchField::Set(dlq) = &request.dead_letter_collection {
+        // Re-check existence after any `.await` so a concurrent delete does not leave an orphaned DLQ collection.
+        if request.url.is_some() && !state.engine.get(&meta, &key)?.as_ref().is_some_and(belongs) {
+            return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+        }
+        ensure_dlq_collection(state, auth, db, dlq)?;
+    }
+
+    enum PatchOutcome {
+        NotFound,
+        Invalid(String),
+        Updated(Document),
+    }
+
     // Re-read and replace atomically under the single writer after any `.await` so a concurrent
     // delete returns 404 (never resurrecting or auditing an allow) and concurrent field updates
     // merge cleanly without clobbering each other.
-    let updated = state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+    let outcome = state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
         let Some(mut doc) = state.engine.get(&meta, &key)?.filter(belongs) else {
-            return Ok(None);
+            return Ok(PatchOutcome::NotFound);
         };
         if let Some(url) = &request.url {
             doc.insert("url", url.clone());
@@ -480,15 +642,42 @@ pub async fn update(
                 doc.insert("filter", filter_doc.clone());
             }
         }
+        match request.max_attempts {
+            PatchField::Absent => {}
+            PatchField::Clear => {
+                doc.remove("maxAttempts");
+            }
+            PatchField::Set(n) => {
+                doc.insert("maxAttempts", i64::from(n));
+            }
+        }
+        match &request.dead_letter_collection {
+            PatchField::Absent => {}
+            PatchField::Clear => {
+                doc.remove("deadLetterCollection");
+            }
+            PatchField::Set(dlq) => {
+                doc.insert("deadLetterCollection", dlq.clone());
+            }
+        }
+        if doc.contains_key("deadLetterCollection") && stored_max_attempts(&doc).is_none() {
+            return Ok(PatchOutcome::Invalid(
+                "deadLetterCollection requires maxAttempts to be set".into(),
+            ));
+        }
         let outcome = scope.replace(&meta, &key, doc.clone(), false)?;
         if !outcome.matched {
-            return Ok(None);
+            return Ok(PatchOutcome::NotFound);
         }
-        Ok(Some(doc))
+        Ok(PatchOutcome::Updated(doc))
     })?;
 
-    let Some(updated) = updated else {
-        return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+    let updated = match outcome {
+        PatchOutcome::NotFound => {
+            return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
+        }
+        PatchOutcome::Invalid(msg) => return Err(ApiError::bad_request(msg)),
+        PatchOutcome::Updated(doc) => doc,
     };
 
     tracing::warn!(
@@ -573,6 +762,8 @@ mod tests {
             operations: None,
             receiver_token: false,
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
         };
 
         let turns_while_held = std::sync::Arc::new(AtomicUsize::new(0));
@@ -632,6 +823,8 @@ mod tests {
             operations: None,
             receiver_token: false,
             filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
         };
         let err = register(&state, &auth, "shop", "orders", &request, &policy).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
@@ -657,6 +850,8 @@ mod tests {
             url: "https://example.com/hook".into(),
             operations: vec![WebhookOperation::Insert],
             filter: Some(doc! { "status": "paid" }),
+            max_attempts: Some(3),
+            dead_letter_collection: Some("orders_dlq".into()),
             secret: "SUPERSECRETVALUE".into(),
             receiver_token: true,
             created_by: "root".into(),
@@ -668,6 +863,14 @@ mod tests {
         assert!(!rendered.contains("secret"), "not even the field name: {rendered}");
         assert!(rendered.contains("wh_1") && rendered.contains("example.com"));
         assert!(rendered.contains("\"filter\""), "filter should be included: {rendered}");
+        assert!(
+            rendered.contains("\"maxAttempts\":3"),
+            "maxAttempts should be included: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"deadLetterCollection\":\"orders_dlq\""),
+            "deadLetterCollection should be included: {rendered}"
+        );
     }
 
     #[test]
@@ -773,6 +976,8 @@ mod tests {
                 operations: None,
                 receiver_token: false,
                 filter: None,
+                max_attempts: None,
+                dead_letter_collection: None,
             },
             &fast_policy,
         )
@@ -787,6 +992,8 @@ mod tests {
             url: Some("http://slow.example/new".into()),
             operations: None,
             filter: PatchField::Absent,
+            max_attempts: PatchField::Absent,
+            dead_letter_collection: PatchField::Absent,
         };
 
         let buf = Buf::default();
@@ -849,6 +1056,8 @@ mod tests {
                 operations: None,
                 receiver_token: false,
                 filter: None,
+                max_attempts: None,
+                dead_letter_collection: None,
             },
             &fast_policy,
         )
@@ -863,11 +1072,15 @@ mod tests {
             url: Some("http://updated.example/hook".into()),
             operations: None,
             filter: PatchField::Absent,
+            max_attempts: PatchField::Absent,
+            dead_letter_collection: PatchField::Absent,
         };
         let patch_filter = UpdateRequest {
             url: None,
             operations: None,
             filter: PatchField::Set(json!({ "status": "paid" })),
+            max_attempts: PatchField::Absent,
+            dead_letter_collection: PatchField::Absent,
         };
 
         let (url_res, filter_res) = tokio::join!(
