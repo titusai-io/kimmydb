@@ -846,11 +846,11 @@ Without it, a single long document can fill every slot with its own chunks.
 
 ### Hybrid search
 
-`hybrid_search` runs a dense (vector) and a lexical (keyword) search, then fuses
-them with **Reciprocal Rank Fusion**:
+`hybrid_search` runs a dense (vector) and a lexical (Okapi BM25) search, then
+fuses them with weighted **Reciprocal Rank Fusion**:
 
 ```
-score(d) = Σ  1 / (60 + rank_i(d))
+score(d) = w_dense / (60 + rank_dense(d))  +  w_lexical / (60 + rank_lexical(d))
 ```
 
 RRF ranks by *position*, not raw score, which is what makes it work across two
@@ -864,7 +864,7 @@ moderately by both can beat one ranked first by only one.
 filter admits, so a hybrid search never returns a document its filter excludes.
 
 The lexical half scores chunks with **Okapi BM25** (`k1 = 1.2`, `b = 0.75`)
-using Lucene non-negative IDF (`ln((N - df + 0.5) / (df + 0.5) + 1.0)`),
+using Lucene non-negative IDF (`ln(1 + (N - df + 0.5) / (df + 0.5))`),
 computed in a single scan over the admitted non-empty chunks. Pre-filtering
 runs before tokenization, so excluded documents never leak into corpus
 statistics (`N`, `avgdl`, `df`). Chunks are tokenized by lowercasing
@@ -873,51 +873,46 @@ stemmer. Recorded in [Deviations](deviations.md).
 
 #### Tuning the fusion
 
-Two optional request fields adjust how the halves are combined. Both default
-to exactly what the paragraphs above describe, so a request that omits them
-ranks as it always has.
+Two optional request fields adjust how the halves are combined:
 
 ```json
 {
   "query": "how do I rotate a token",
   "k": 10,
-  "weights": { "dense": 0.7, "lexical": 0.3 },
-  "min_overlap": 2
+  "weights": { "dense": 0.85, "lexical": 0.15 },
+  "min_overlap": 1
 }
 ```
 
-`weights` scales each half's contribution before the sum:
-
-```
-score(d) = w_dense / (60 + rank_dense(d))  +  w_lexical / (60 + rank_lexical(d))
-```
-
-Both weights must be `>= 0` and they must not both be zero; anything else is a
-`400`. Only their ratio matters — `0.7/0.3` and `7/3` rank identically — since
-the scores are compared with each other and never against a threshold. The
-default is `{ "dense": 1.0, "lexical": 1.0 }`, which is plain RRF. A weight of
-`0` switches a half off entirely, which is a convenient way to see what the
-other one is contributing.
+`weights` scales each half's contribution before the sum. Both weights must be
+`>= 0` and they must not both be zero; anything else is a `400`. Only their
+ratio matters — `0.85/0.15` and `17/3` rank identically — since the scores are
+compared with each other and never against a threshold. The default is
+`{ "dense": 0.85, "lexical": 0.15 }` (omitting either field inherits its own
+default). Pass `{ "dense": 1.0, "lexical": 1.0 }` explicitly for equal-weight
+RRF. A weight of `0` switches a half off entirely, which is a convenient way to
+see what the other one is contributing.
 
 `min_overlap` is the number of **distinct query terms** a chunk must contain
 before it counts as lexical evidence at all. A chunk sharing fewer terms than
-that with the query is dropped from the lexical ranking before fusion; if the
+that with the query is dropped from the lexical ranking before fusion (while
+still contributing to BM25 corpus statistics `N`, `avgdl`, and `df`); if the
 query itself has fewer distinct terms than `min_overlap`, the query's count is
 used instead, so a one-word query is never gated to nothing. Must be `>= 1`
-(a `400` otherwise); the default is `1`, which admits any chunk sharing a
-single term, as before.
+(a `400` otherwise); the default is `1`.
 
 The gate removes *evidence*, not documents: a document dropped from the lexical
 half that the dense half ranked still receives its full dense contribution and
 still appears in the result. Only the lexical term of its score is gone.
 
-**Why the controls exist.** Before Okapi BM25 replaced plain term overlap,
-common words carried the same weight as rare identifiers, causing lexical noise
-to outvote the dense ranking under equal-weight RRF. Okapi BM25 down-weights
-frequent terms via IDF, saturates repeated term frequency, and normalizes by
-chunk length against `avgdl`. `weights` and `min_overlap` remain available to
-tune the balance between dense and lexical evidence per request — see
-[ADR-094](decisions.md).
+**Why the defaults are 0.85 / 0.15 and `min_overlap = 1`.** Under the earlier
+term-overlap scorer and equal-weight RRF, frequent words carried the same
+weight as rare identifiers and hybrid search recalled less than dense-only
+vector search. Replacing term overlap with Okapi BM25 (IDF + TF saturation +
+length normalization against `avgdl`) and weighting RRF toward the dense half
+at `0.85 / 0.15` with `min_overlap = 1` improved hybrid Recall@10 over
+dense-only search across tested embedding models — see [ADR-094](decisions.md)
+and [ADR-289](decisions.md).
 
 ### There is no minimum score
 

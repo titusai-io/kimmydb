@@ -750,6 +750,27 @@ fn the_documented_clamps_are_the_ones_the_server_applies() {
     );
 }
 
+/// Pin `SearchRequest.weights.{dense,lexical}` defaults in `docs/openapi.yaml`
+/// to the server's constants (ADR-289).
+#[test]
+fn the_documented_hybrid_defaults_are_the_ones_the_server_applies() {
+    use kimmy_api::vectors::{DEFAULT_DENSE_WEIGHT, DEFAULT_LEXICAL_WEIGHT};
+
+    let spec = spec();
+    let weights =
+        &spec["components"]["schemas"]["SearchRequest"]["properties"]["weights"]["properties"];
+    assert_eq!(
+        weights["dense"]["default"].as_f64(),
+        Some(DEFAULT_DENSE_WEIGHT),
+        "SearchRequest.weights.dense default"
+    );
+    assert_eq!(
+        weights["lexical"]["default"].as_f64(),
+        Some(DEFAULT_LEXICAL_WEIGHT),
+        "SearchRequest.weights.lexical default"
+    );
+}
+
 /// `10000` as a document writes it: `10,000`.
 fn with_thousands(n: usize) -> String {
     let digits = n.to_string();

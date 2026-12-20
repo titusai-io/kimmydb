@@ -1096,6 +1096,7 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/vectors.rs::read",
     "kimmy-storage/src/vectors_owed.rs::pay_vectors_owed_batch",
     "kimmy-vector/src/index.rs::load_record",
+    "kimmy-vector/src/search.rs::hydrate_winners",
 ];
 
 // -- The ordinary indexes of a vector collection ------------------------------------------------------------------

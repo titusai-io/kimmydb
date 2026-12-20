@@ -15,6 +15,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Changed
 
 - **mimalloc Transparent Huge Pages (`allow_thp`) disabled by default in `kimmyd` ([ADR-288](docs/decisions.md)).** `kimmyd` now sets mimalloc's default for `mi_option_allow_thp` to `0` before mimalloc's own process initializer runs, calling `prctl(PR_SET_THP_DISABLE, 1, ...)` on Linux and preventing `khugepaged` from refilling purged allocator holes and inflating idle RSS after load drops (`-81 MiB` during active reads and `-119 MiB` lower steady-state post-drop RSS, with throughput across write and read workloads within `±2%` noise). Operators who want Transparent Huge Pages enabled can opt back in with `MIMALLOC_ALLOW_THP=1`.
+- **Okapi BM25 lexical scoring and `0.85 / 0.15` default RRF weights for `hybrid_search`** ([ADR-289](docs/decisions.md), [Vectors](docs/vectors.md#hybrid-search)). Replaced raw term-overlap scoring in the lexical half of `hybrid_search` with Okapi BM25 (`k1 = 1.2`, `b = 0.75`, Lucene non-negative IDF) computed in a single scan over admitted chunks with tenant-isolated corpus statistics (`N`, `avgdl`, `df`), compact candidate state, request-deadline ticking, and point-read hydration of the winning `<= k` chunks. Moved the default RRF fusion weights shared across REST and MCP from `1.0 / 1.0` to `0.85` dense / `0.15` lexical (`min_overlap` remains `1`); pass `"weights": {"dense": 1.0, "lexical": 1.0}` explicitly to keep equal-weight RRF.
 
 ## 0.67.0 - 2026-12-20
 

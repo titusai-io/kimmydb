@@ -4728,6 +4728,8 @@ pins the ones that have shipped so far.
 
 ## ADR-094 — Hybrid fusion is tunable per request; defaults stay equal-weight RRF
 
+> **Amended 2026-12-20, by [ADR-289](#adr-289--hybrid-search-scores-the-lexical-half-with-okapi-bm25-and-defaults-rrf-weights-to-085--015).**
+
 **Decision.** `hybrid_search` takes two optional request fields. `weights`
 (`{ "dense": w_d, "lexical": w_l }`, each `>= 0`, not both zero) scales the two
 halves before they are summed, so the fused score is
@@ -33192,3 +33194,22 @@ header places power-of-two pages into mimalloc's `1.25×` size class (so `storag
   Mimalloc preserves `mi_option_t` indices across releases by keeping retired slots as `mi_option_deprecated_*`, and
   `crates/kimmyd/tests/mimalloc_thp.rs` asserts the exact enum index against `MIMALLOC_VERBOSE=1` output so any future
   ABI shift fails CI immediately.
+
+---
+
+## ADR-289 — Hybrid search scores the lexical half with Okapi BM25 and defaults RRF weights to 0.85 / 0.15
+
+**Status:** accepted, for 0.68.0. Amends [ADR-094](#adr-094--hybrid-fusion-is-tunable-per-request-defaults-stay-equal-weight-rrf).
+
+**Decision.**
+1. **Okapi BM25 lexical half.** `kimmy_vector::search::keyword_search` replaces raw term overlap with Okapi BM25 (`k1 = 1.2`, `b = 0.75`) using Lucene non-negative IDF `ln(1 + (N - df + 0.5) / (df + 0.5))`. Scoring runs in a single `for_each_vector` scan over admitted non-empty chunks (`allowed` is checked before tokenization so excluded documents never leak into `N`, `avgdl`, or `df`, and admitted chunks below `min_overlap` still count toward corpus statistics). Only compact per-candidate term frequencies are held during the scan; after scoring under `kimmy_core::deadline::Ticker` and ranking through `TopK` (preserving per-document caps and ADR-239 tie-breaking), only the winning `<= k` records are hydrated by key (preserving ADR-231 `source_oldest` and skipping deleted, empty-set, disallowed, or mismatched records).
+2. **Default RRF weights.** Hybrid search default fusion weights move from equal `1.0 / 1.0` to `DEFAULT_DENSE_WEIGHT = 0.85` and `DEFAULT_LEXICAL_WEIGHT = 0.15`, exported from `kimmy_api::vectors` and shared by REST (`FusionWeights::default`) and MCP (`FusionWeightsArgs`), with `min_overlap` remaining `1`. Omitting either weight in a partial `weights` object inherits its own default constant. Callers wanting equal-weight RRF pass `"weights": {"dense": 1.0, "lexical": 1.0}` explicitly.
+
+**Why.** ADR-094 noted that term-overlap + equal-weight RRF recalled roughly a third less than dense-only vector search on short conversational documents and deferred BM25 and default weight tuning until measured. Evaluating Okapi BM25 across a frozen graded corpus with both a small (0.6B) and a large (8B) embedding model:
+- **0.6B model:** old term-overlap hybrid scored `R@10 0.429 / MRR 0.460 / nDCG 0.305` against dense-only `0.677 / 0.877 / 0.662`. Okapi BM25 with `{dense: 0.85, lexical: 0.15}` and `min_overlap = 1` reached `R@10 0.723 (+0.046 vs dense) / MRR 0.877 / nDCG 0.706 (+0.044 vs dense)`.
+- **8B model:** old hybrid scored `R@10 0.658 / MRR 0.535 / nDCG 0.441` against dense-only `0.757 / 0.907 / 0.753`. Okapi BM25 with `{dense: 0.85, lexical: 0.15}` and `min_overlap = 1` reached `R@10 0.775 (+0.018 vs dense) / MRR 0.892 / nDCG 0.746`, outperforming every other hybrid weight pair in the sweep.
+- Across every tested weight pair, `min_overlap = 1` outperformed `min_overlap = 2` once IDF down-weighted common words.
+
+**Alternatives.** *Maintaining a persistent inverted index* for BM25 was deferred: computing exact BM25 statistics in the existing single scan avoids new storage tables, replication/migration machinery, and cross-tenant IDF leakage when filtered, at zero storage schema cost. *Keeping `1.0 / 1.0` defaults* was rejected because even with BM25, equal weights gave lexical noise too much authority on paraphrase-heavy queries compared to `0.85 / 0.15`.
+
+**Costs.** Default `hybrid_search` rankings and fusion scores change for callers omitting `weights` (scores shift from ~0.03 to ~0.01–0.02 and favor dense agreement more strongly); callers pinning equal-weight RRF can pass `{dense: 1.0, lexical: 1.0}`. Keyword search remains O(n) in stored chunks and allocates one compact candidate entry per matching chunk during the scan (without retaining chunk text or embedding vectors), plus up to `k` point reads to hydrate winners.
