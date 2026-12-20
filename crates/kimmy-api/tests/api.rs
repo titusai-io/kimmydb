@@ -12087,6 +12087,8 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_webhook_deliveries_total",
         "kimmy_webhook_deliveries_total",
         "kimmy_webhook_events_total",
+        "kimmy_webhook_dead_lettered_total",
+        "kimmy_webhook_dropped_total",
         "kimmy_webhook_subscriptions",
         "kimmy_webhook_subscriptions",
         "kimmy_webhook_subscriptions_stalled",

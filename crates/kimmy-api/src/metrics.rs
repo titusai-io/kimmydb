@@ -591,6 +591,8 @@ pub struct MetricsSnapshot {
     pub webhook_delivered: u64,
     pub webhook_failed: u64,
     pub webhook_events: u64,
+    pub webhook_dead_lettered: u64,
+    pub webhook_dropped: u64,
     pub webhook_active: u64,
     pub webhook_unreadable: u64,
     pub webhook_waiting: u64,
@@ -977,6 +979,8 @@ pub struct Metrics {
     webhook_delivered: AtomicU64,
     webhook_failed: AtomicU64,
     webhook_events: AtomicU64,
+    webhook_dead_lettered: AtomicU64,
+    webhook_dropped: AtomicU64,
     webhook_backlog_secs: AtomicU64,
     /// When the stall probe last woke, when the dispatcher last completed the
     /// pass that sets the backlog, and when a replication round last
@@ -1096,6 +1100,8 @@ impl Default for Metrics {
             webhook_delivered: AtomicU64::new(0),
             webhook_failed: AtomicU64::new(0),
             webhook_events: AtomicU64::new(0),
+            webhook_dead_lettered: AtomicU64::new(0),
+            webhook_dropped: AtomicU64::new(0),
             ttl_expired: AtomicU64::new(0),
             ttl_skipped: AtomicU64::new(0),
             ttl_skipped_filter: AtomicU64::new(0),
@@ -1183,6 +1189,20 @@ impl Metrics {
             self.webhook_events.fetch_add(events as u64, Ordering::Relaxed);
         } else {
             self.webhook_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record change events written to a dead-letter collection after reaching `maxAttempts`.
+    pub fn record_webhook_dead_lettered(&self, events: usize) {
+        if events > 0 {
+            self.webhook_dead_lettered.fetch_add(events as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Record change events dropped after reaching `maxAttempts` with no `deadLetterCollection`.
+    pub fn record_webhook_dropped(&self, events: usize) {
+        if events > 0 {
+            self.webhook_dropped.fetch_add(events as u64, Ordering::Relaxed);
         }
     }
 
@@ -1843,6 +1863,8 @@ impl Metrics {
             webhook_delivered: self.get(&self.webhook_delivered),
             webhook_failed: self.get(&self.webhook_failed),
             webhook_events: self.get(&self.webhook_events),
+            webhook_dead_lettered: self.get(&self.webhook_dead_lettered),
+            webhook_dropped: self.get(&self.webhook_dropped),
             webhook_active: readings.webhook_active,
             webhook_unreadable: readings.webhook_unreadable,
             webhook_waiting: readings.webhook_waiting,
@@ -2325,6 +2347,12 @@ impl Metrics {
              # HELP kimmy_webhook_events_total Change events pushed to endpoints.\n\
              # TYPE kimmy_webhook_events_total counter\n\
              kimmy_webhook_events_total {wh_events}\n\
+             # HELP kimmy_webhook_dead_lettered_total Change events written to a dead-letter collection after reaching maxAttempts consecutive delivery failures.\n\
+             # TYPE kimmy_webhook_dead_lettered_total counter\n\
+             kimmy_webhook_dead_lettered_total {wh_dead_lettered}\n\
+             # HELP kimmy_webhook_dropped_total Change events dropped after reaching maxAttempts consecutive delivery failures with no deadLetterCollection.\n\
+             # TYPE kimmy_webhook_dropped_total counter\n\
+             kimmy_webhook_dropped_total {wh_dropped}\n\
              # HELP kimmy_webhook_subscriptions Registered subscriptions by state, counted from this node's registry when this page is read.\n\
              # TYPE kimmy_webhook_subscriptions gauge\n\
              kimmy_webhook_subscriptions{{state=\"active\"}} {wh_active}\n\
@@ -2655,6 +2683,8 @@ impl Metrics {
             wh_ok = self.get(&self.webhook_delivered),
             wh_fail = self.get(&self.webhook_failed),
             wh_events = self.get(&self.webhook_events),
+            wh_dead_lettered = self.get(&self.webhook_dead_lettered),
+            wh_dropped = self.get(&self.webhook_dropped),
             ttl_expired = self.get(&self.ttl_expired),
             ttl_skipped = self.get(&self.ttl_skipped),
             ttl_skipped_filter = self.get(&self.ttl_skipped_filter),
@@ -3656,6 +3686,8 @@ mod tests {
         m.record_webhook_delivery(true, 13);
         m.record_webhook_delivery(true, 14);
         m.record_webhook_delivery(false, 0);
+        m.record_webhook_dead_lettered(1511);
+        m.record_webhook_dropped(1512);
         // The subscription counts (15, 16) and the member count (18) are
         // readings now (ADR-187), in `distinct_readings`.
         m.set_webhook_backlog(17);
@@ -4684,6 +4716,12 @@ kimmy_webhook_deliveries_total{outcome=\"failed\"} 1
 # HELP kimmy_webhook_events_total Change events pushed to endpoints.
 # TYPE kimmy_webhook_events_total counter
 kimmy_webhook_events_total 27
+# HELP kimmy_webhook_dead_lettered_total Change events written to a dead-letter collection after reaching maxAttempts consecutive delivery failures.
+# TYPE kimmy_webhook_dead_lettered_total counter
+kimmy_webhook_dead_lettered_total 1511
+# HELP kimmy_webhook_dropped_total Change events dropped after reaching maxAttempts consecutive delivery failures with no deadLetterCollection.
+# TYPE kimmy_webhook_dropped_total counter
+kimmy_webhook_dropped_total 1512
 # HELP kimmy_webhook_subscriptions Registered subscriptions by state, counted from this node's registry when this page is read.
 # TYPE kimmy_webhook_subscriptions gauge
 kimmy_webhook_subscriptions{state=\"active\"} 15
@@ -5575,6 +5613,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             s.webhook_failed
         ));
         expect(&format!("kimmy_webhook_events_total {}\n", s.webhook_events));
+        expect(&format!("kimmy_webhook_dead_lettered_total {}\n", s.webhook_dead_lettered));
+        expect(&format!("kimmy_webhook_dropped_total {}\n", s.webhook_dropped));
         expect(&format!("kimmy_webhook_subscriptions{{state=\"active\"}} {}\n", s.webhook_active));
         expect(&format!(
             "kimmy_webhook_subscriptions{{state=\"unreadable\"}} {}\n",
@@ -6149,10 +6189,13 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // decide them, went with ADR-238.)
         assert_eq!(
             samples,
+            // Webhook give-up counters (`kimmy_webhook_dead_lettered_total`,
+            // `kimmy_webhook_dropped_total`).
+            2
             // Push-notify counters (`kimmy_cluster_push_notify_sent_total`,
             // `kimmy_cluster_push_notify_coalesced_total`,
             // `kimmy_cluster_push_notify_woke_pull_total`).
-            3
+            + 3
             // Since U1, the skipped-entries series for `clock_refused` and the one `origin="other"`
             // sample of `kimmy_sync_clock_refused_total` that exists before any origin is named.
             + 2

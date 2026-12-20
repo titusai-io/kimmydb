@@ -3554,6 +3554,26 @@ paths:
                     `operations`. Progress still advances past filtered-out
                     events. `null` is refused (`422`); invalid filters are
                     refused `400`.
+                maxAttempts:
+                  type: integer
+                  minimum: 1
+                  description: |
+                    Optional give-up threshold: maximum consecutive delivery
+                    failures before the dispatcher gives up on a failing batch
+                    and advances progress. Absent preserves unbounded backoff
+                    retry. Must be at least `1` (`0` returns `400`; `null`
+                    returns `422`).
+                deadLetterCollection:
+                  type: string
+                  description: |
+                    Optional dead-letter collection name in the same database.
+                    Requires `maxAttempts` (`400` otherwise). System (`__`),
+                    vector shadow (`__vectors`), stage, and self-targeting
+                    source collection names are refused `400`. Caller must hold
+                    `write` on the target collection if it already exists, or
+                    `write` and `ddl` to create it at registration (`403`
+                    otherwise). When omitted with `maxAttempts`, events are
+                    logged at `WARN` and dropped after `maxAttempts` failures.
       responses:
         "200":
           description: Registered. The secret appears here and nowhere else.
@@ -3570,7 +3590,7 @@ paths:
                     description: HMAC key for verifying deliveries. Shown once.
                   note: { type: string }
         "400":
-          description: A malformed URL, an unknown operation, an invalid filter, or a destination the egress policy refuses.
+          description: A malformed URL, an unknown operation, an invalid filter, invalid `maxAttempts`/`deadLetterCollection`, or a destination the egress policy refuses.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3590,10 +3610,14 @@ paths:
       operationId: updateWebhook
       summary: Update a webhook subscription.
       description: |
-        Updates `url`, `operations`, and/or `filter` on an existing subscription
-        while preserving its id, signing secret, `receiverToken` mode, and
-        delivery progress. Pass `"filter": null` to clear an existing filter.
-        Secrets are never included in the response.
+        Updates `url`, `operations`, `filter`, `maxAttempts`, and/or
+        `deadLetterCollection` on an existing subscription while preserving its
+        id, signing secret, `receiverToken` mode, and delivery progress. Pass
+        `null` for `filter`, `maxAttempts`, or `deadLetterCollection` to clear
+        that field (`maxAttempts` cannot be cleared while `deadLetterCollection`
+        remains set). Setting `deadLetterCollection` enforces the same `write`
+        (or `write` + `ddl` to create) authorization as registration. Secrets
+        are never included in the response.
       x-kimmy-action: webhook
       requestBody:
         required: true
@@ -3618,6 +3642,20 @@ paths:
                     Replacement server-side filter predicate (subject to the
                     same validation and `$expr` depth/complexity bounds as
                     registration), or `null` to clear the filter.
+                maxAttempts:
+                  type: [integer, "null"]
+                  minimum: 1
+                  description: |
+                    Replacement consecutive-failure give-up threshold (`>= 1`),
+                    or `null` to return to unbounded retry (requires
+                    `deadLetterCollection` to be absent or also cleared).
+                deadLetterCollection:
+                  type: [string, "null"]
+                  description: |
+                    Replacement dead-letter collection name in the same database
+                    (requires `maxAttempts` to be set on the resulting
+                    subscription; requires `write` if existing or `write` + `ddl`
+                    to create), or `null` to clear it.
       responses:
         "200":
           description: Updated subscription (without its secret).
@@ -3625,7 +3663,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Webhook" }
         "400":
-          description: Empty update, malformed URL, unknown operation, invalid filter, or destination refused by egress policy.
+          description: Empty update, malformed URL, unknown operation, invalid filter, invalid `maxAttempts`/`deadLetterCollection`, or destination refused by egress policy.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -5541,6 +5579,17 @@ components:
           description: |
             Server-side filter predicate evaluated before delivery, present
             only when configured.
+        maxAttempts:
+          type: integer
+          minimum: 1
+          description: |
+            Maximum consecutive delivery failures before giving up on a failing
+            batch, present only when configured.
+        deadLetterCollection:
+          type: string
+          description: |
+            Collection in the same database where dead-lettered events are
+            written after reaching `maxAttempts`, present only when configured.
         createdBy:
           type: string
           description: |

@@ -252,6 +252,16 @@ pub fn collection(state: &SharedState, db: &str, coll: &str) -> Result<Collectio
     collection_via(state, db, coll, false).map(|resolved| resolved.meta)
 }
 
+/// [`collection`], resolved through the register for a write so a superseded
+/// name is refused while a swap is in flight (ADR-272, decision 7).
+pub(crate) fn collection_for_write(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<CollectionMeta, ApiError> {
+    collection_via(state, db, coll, true).map(|resolved| resolved.meta)
+}
+
 /// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10), returning the
 /// full [`kimmy_storage::Resolved`] record.
 fn collection_via(
