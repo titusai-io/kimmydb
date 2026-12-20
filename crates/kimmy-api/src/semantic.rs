@@ -326,13 +326,20 @@ pub fn score_chunks(sem: &ResolvedSemantic, records: &[VectorRecord]) -> Option<
     })
 }
 
-/// Decode a `VectorRecord` from a shadow collection's oplog entry body.
+/// Decode a non-empty chunk `VectorRecord` from a shadow collection's oplog entry body.
+///
+/// Empty-set delete markers carry no embedding and never produce a semantic match, so they
+/// return `None` here and are skipped before any parent or shadow read.
 pub fn decode_vector_entry(entry: &kimmy_core::OplogEntry) -> Option<VectorRecord> {
     if !matches!(entry.kind, kimmy_core::OpKind::Insert | kimmy_core::OpKind::Replace) {
         return None;
     }
     let body = entry.body.as_deref()?;
-    bson::deserialize_from_slice::<VectorRecord>(body).ok()
+    let record = bson::deserialize_from_slice::<VectorRecord>(body).ok()?;
+    if record.is_empty_set() {
+        return None;
+    }
+    Some(record)
 }
 
 /// Bounded FIFO deduplication cache of emitted [`VectorSetKey`]s so multi-chunk documents emit at
@@ -605,5 +612,33 @@ mod tests {
         assert!(!cache.contains(&k1));
         assert!(cache.contains(&k2));
         assert!(cache.contains(&k3));
+    }
+
+    #[test]
+    fn decode_vector_entry_skips_empty_set_markers() {
+        let chunk = sample_record(0, vec![1.0, 0.0], Some(111));
+        let empty = VectorRecord::empty_set(
+            chunk.source.clone(),
+            kimmy_core::Stamp::new(chunk.source_hlc, chunk.source_node, chunk.source_epoch),
+            Hlc::new(2, 0),
+            None,
+            Vec::new(),
+            Some(111),
+            None,
+        );
+        let entry_for = |rec: &VectorRecord| kimmy_core::OplogEntry {
+            stamp: kimmy_core::Stamp::new(
+                Hlc::new(10, 0),
+                NodeId::from_bytes([1; 16]),
+                Epoch::ZERO,
+            ),
+            collection: kimmy_core::CollectionId::derive("app", "docs.__vectors"),
+            kind: kimmy_core::OpKind::Replace,
+            doc_id: Some(DocId::String("k".into())),
+            body: Some(bson::serialize_to_vec(rec).unwrap()),
+            meta: None,
+        };
+        assert_eq!(decode_vector_entry(&entry_for(&chunk)), Some(chunk));
+        assert_eq!(decode_vector_entry(&entry_for(&empty)), None);
     }
 }
