@@ -8347,10 +8347,11 @@ fn ranked(body: &Value) -> Vec<(String, f64)> {
 }
 
 #[tokio::test]
-async fn hybrid_fusion_controls_default_to_the_previous_ranking() {
-    // ADR-094: the fields exist, and a request that sends their defaults gets
-    // byte-for-byte what a request that omits them gets — same order, same
-    // scores, same response shape.
+async fn hybrid_fusion_controls_default_to_documented_weights_and_gate() {
+    // ADR-288: a request that omits `weights` and `min_overlap` gets
+    // byte-for-byte what a request passing the documented defaults
+    // (`{dense: 0.85, lexical: 0.15}`, `min_overlap: 1`) gets, and a partial
+    // `weights` object inherits the omitted weight's default.
     let server = Server::start().await;
     let token = fusion_fixture(&server).await;
     let path = "/v1/db/shop/coll/docs/hybrid_search";
@@ -8360,15 +8361,35 @@ async fn hybrid_fusion_controls_default_to_the_previous_ranking() {
     assert_eq!(implicit.status, 200, "{:?}", implicit.body);
 
     let mut explicit_body = base.clone();
-    explicit_body["weights"] = json!({ "dense": 1.0, "lexical": 1.0 });
+    explicit_body["weights"] = json!({
+        "dense": kimmy_api::vectors::DEFAULT_DENSE_WEIGHT,
+        "lexical": kimmy_api::vectors::DEFAULT_LEXICAL_WEIGHT,
+    });
     explicit_body["min_overlap"] = json!(1);
     let explicit = server.post(path, Some(&token), explicit_body).await;
     assert_eq!(explicit.status, 200, "{:?}", explicit.body);
 
-    assert_eq!(implicit.body, explicit.body, "the defaults must be the old behaviour exactly");
+    assert_eq!(implicit.body, explicit.body, "omitting controls must match explicit defaults");
     let ranking = ranked(&implicit.body);
     let order: Vec<&str> = ranking.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(order, vec!["z", "y", "x"], "{:?}", implicit.body);
+
+    let mut partial_body = base.clone();
+    partial_body["weights"] = json!({ "lexical": 0.25 });
+    let partial = server.post(path, Some(&token), partial_body).await;
+    assert_eq!(partial.status, 200, "{:?}", partial.body);
+
+    let mut partial_explicit = base.clone();
+    partial_explicit["weights"] = json!({
+        "dense": kimmy_api::vectors::DEFAULT_DENSE_WEIGHT,
+        "lexical": 0.25,
+    });
+    let partial_expected = server.post(path, Some(&token), partial_explicit).await;
+    assert_eq!(partial_expected.status, 200, "{:?}", partial_expected.body);
+    assert_eq!(
+        partial.body, partial_expected.body,
+        "partial weights must inherit DEFAULT_DENSE_WEIGHT"
+    );
 
     // The response shape is the one every client already parses. The set of
     // keys is the shape; their order is not part of it (`docs/compatibility.md`

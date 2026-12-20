@@ -1026,10 +1026,34 @@ async fn hybrid_search_takes_the_fusion_controls() {
         "query": "red blue", "vector": [1.0, 0.0, 0.0], "k": 5,
     });
 
-    // Without the fields: plain RRF, the one-term match `y` outranks the
-    // nearest vector `x` on the strength of its lexical rank alone.
-    let plain = server.call_ok(&token, "hybrid_search", base.clone()).await;
-    assert_eq!(order(&plain), vec!["z", "y", "x"], "{plain}");
+    // Without the fields: weighted RRF with the default 0.85/0.15 weights and
+    // min_overlap=1 matches sending those defaults explicitly.
+    let implicit = server.call_ok(&token, "hybrid_search", base.clone()).await;
+    assert_eq!(order(&implicit), vec!["z", "y", "x"], "{implicit}");
+
+    let mut explicit = base.clone();
+    explicit["weights"] = json!({
+        "dense": kimmy_api::vectors::DEFAULT_DENSE_WEIGHT,
+        "lexical": kimmy_api::vectors::DEFAULT_LEXICAL_WEIGHT,
+    });
+    explicit["min_overlap"] = json!(1);
+    let explicit = server.call_ok(&token, "hybrid_search", explicit).await;
+    assert_eq!(implicit, explicit, "omitting fusion controls must match explicit defaults");
+
+    // Partial weights inherit the omitted weight's default constant.
+    let mut partial = base.clone();
+    partial["weights"] = json!({ "lexical": 0.25 });
+    let partial = server.call_ok(&token, "hybrid_search", partial).await;
+    let mut partial_explicit = base.clone();
+    partial_explicit["weights"] = json!({
+        "dense": kimmy_api::vectors::DEFAULT_DENSE_WEIGHT,
+        "lexical": 0.25,
+    });
+    let partial_explicit = server.call_ok(&token, "hybrid_search", partial_explicit).await;
+    assert_eq!(
+        partial, partial_explicit,
+        "partial weights in MCP must inherit DEFAULT_DENSE_WEIGHT"
+    );
 
     // Gated at two distinct terms, `y` loses its lexical share but keeps its
     // dense one — it is still there, behind `x`.

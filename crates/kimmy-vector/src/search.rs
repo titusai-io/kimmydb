@@ -460,7 +460,7 @@ const BM25_K1: f64 = 1.2;
 /// Okapi BM25 document-length normalization parameter.
 const BM25_B: f64 = 0.75;
 
-/// Lucene non-negative IDF: `ln((N - df + 0.5) / (df + 0.5) + 1.0)`.
+/// Lucene non-negative IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
 ///
 /// Always strictly positive for every `0 <= df <= N` (including `N = 1, df = 1`
 /// and `df > N / 2`), avoiding negative scores on small collections or
@@ -468,7 +468,7 @@ const BM25_B: f64 = 0.75;
 fn bm25_idf(doc_count: u64, df: u64) -> f64 {
     let n = doc_count as f64;
     let df = df as f64;
-    ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+    ((n - df + 0.5) / (df + 0.5)).ln_1p()
 }
 
 /// Compact per-chunk state kept during the single-pass BM25 scan so neither
@@ -533,7 +533,7 @@ pub fn keyword_search(
     min_overlap: usize,
     allowed: Option<&HashSet<DocId>>,
 ) -> Result<Vec<Hit>> {
-    if allowed.is_some_and(|a| a.is_empty()) {
+    if options.k == 0 || allowed.is_some_and(|a| a.is_empty()) {
         return Ok(Vec::new());
     }
     let mut scratch = String::new();
@@ -655,7 +655,11 @@ fn hydrate_winners(
                 continue;
             }
         };
-        if record.is_empty_set() || !admitted(allowed, &record) {
+        if record.is_empty_set()
+            || !admitted(allowed, &record)
+            || record.source != winner.source
+            || record.chunk != winner.chunk
+        {
             continue;
         }
         hits.push(Hit {
@@ -1772,6 +1776,19 @@ mod tests {
                 chunk: 0,
                 score: 3.0,
             },
+            // Stored slot now holds chunk 0 of doc 1, not doc 99 or chunk 7.
+            ScoredCandidate {
+                stored_id: stored_by_source[&1].clone(),
+                source: DocId::Int64(99),
+                chunk: 0,
+                score: 2.5,
+            },
+            ScoredCandidate {
+                stored_id: stored_by_source[&1].clone(),
+                source: live_source.clone(),
+                chunk: 7,
+                score: 2.25,
+            },
             ScoredCandidate {
                 stored_id: stored_by_source[&1].clone(),
                 source: live_source.clone(),
@@ -1783,7 +1800,11 @@ mod tests {
         let allowed: HashSet<DocId> =
             [live_source, DocId::Int64(3), DocId::Int64(99)].into_iter().collect();
         let hits = hydrate_winners(&engine, &shadow, winners, Some(&allowed)).unwrap();
-        assert_eq!(hits.len(), 1, "missing, empty-set, and disallowed winners are skipped");
+        assert_eq!(
+            hits.len(),
+            1,
+            "missing, empty-set, disallowed, and mismatched-identity winners are skipped"
+        );
         assert_eq!(hits[0].id, DocId::Int64(1));
         assert_eq!(hits[0].text, "live text");
         assert_eq!(hits[0].source_oldest, Some(oldest));
@@ -1791,21 +1812,135 @@ mod tests {
     }
 
     #[test]
-    fn bm25_scoring_respects_request_deadline() {
-        let (engine, shadow, _dir) =
-            setup(&[(1, 0, [1.0, 0.0], "alpha beta"), (2, 0, [1.0, 0.0], "alpha gamma")]);
-        let _guard = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
-        let err = keyword_search(&engine, &shadow, "alpha", &SearchOptions::default(), 1, None)
-            .expect_err("expired deadline must abort keyword_search");
+    fn bm25_exact_hand_calculated_score_pins_parameters() {
+        // N = 3, dl(doc1) = 3, dl(doc2) = 9, dl(doc3) = 6 -> avgdl = 6.0, dl/avgdl = 0.5.
+        // df("rust") = 1, tf(doc1, "rust") = 2.
+        // With k1 = 1.2, b = 0.75, Lucene IDF:
+        //   idf     = ln(1 + (3 - 1 + 0.5) / (1 + 0.5)) = ln(8/3) = 0.9808292530117262
+        //   dl_norm = 1.2 * (1 - 0.75 + 0.75 * 0.5) = 0.75
+        //   tf_part = (2 * 2.2) / (2 + 0.75) = 1.6
+        //   score   = 1.6 * ln(8/3) = 1.569326804818762
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "rust rust alpha"),
+            (2, 0, [1.0, 0.0], "gamma delta epsilon zeta eta theta iota kappa lambda"),
+            (3, 0, [1.0, 0.0], "mu nu xi omicron pi rho"),
+        ]);
+        let hits =
+            keyword_search(&engine, &shadow, "rust", &SearchOptions::default(), 1, None).unwrap();
+        assert_eq!(ids(&hits), vec![1]);
         assert!(
-            matches!(err, VectorError::Core(kimmy_core::Error::DeadlineExceeded))
-                || matches!(
-                    err,
-                    VectorError::Storage(kimmy_storage::StorageError::Core(
-                        kimmy_core::Error::DeadlineExceeded
-                    ))
-                ),
-            "unexpected error: {err:?}"
+            (hits[0].score - 1.569_326_8_f32).abs() < 1e-5,
+            "got {}, expected 1.5693268",
+            hits[0].score
+        );
+    }
+
+    #[test]
+    fn bm25_unicode_tokenization_matches_case_insensitively() {
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "CAFÉ menu"),
+            (2, 0, [1.0, 0.0], "ÜBER driver"),
+            (3, 0, [1.0, 0.0], "İSTANBUL travel"),
+        ]);
+        let options = SearchOptions::default();
+        assert_eq!(
+            ids(&keyword_search(&engine, &shadow, "café", &options, 1, None).unwrap()),
+            vec![1]
+        );
+        assert_eq!(
+            ids(&keyword_search(&engine, &shadow, "über", &options, 1, None).unwrap()),
+            vec![2]
+        );
+        assert_eq!(
+            ids(&keyword_search(&engine, &shadow, "İstanbul", &options, 1, None).unwrap()),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn bm25_k_zero_returns_empty_immediately() {
+        let (engine, shadow, _dir) = setup(&[(1, 0, [1.0, 0.0], "alpha beta")]);
+        let options = SearchOptions { k: 0, ..Default::default() };
+        assert!(keyword_search(&engine, &shadow, "alpha", &options, 1, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bm25_scoring_and_hydration_loops_tick_the_request_deadline() {
+        // Ten chunks: all ten contain "alpha", only two contain "beta".
+        let rows: Vec<(i64, u32, [f32; 2], &str)> = (1..=10)
+            .map(|id| (id, 0, [1.0, 0.0], if id <= 2 { "alpha beta" } else { "alpha filler" }))
+            .collect();
+        let (engine, shadow, _dir) = setup(&rows);
+
+        // 1. Expired deadline aborts keyword_search.
+        {
+            let _guard = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
+            let err = keyword_search(&engine, &shadow, "alpha", &SearchOptions::default(), 1, None)
+                .expect_err("expired deadline must abort keyword_search");
+            assert!(
+                matches!(err, VectorError::Core(kimmy_core::Error::DeadlineExceeded))
+                    || matches!(
+                        err,
+                        VectorError::Storage(kimmy_storage::StorageError::Core(
+                            kimmy_core::Error::DeadlineExceeded
+                        ))
+                    ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // 2. Expired deadline directly aborts hydrate_winners with Core(DeadlineExceeded).
+        {
+            let mut stored_id = None;
+            engine
+                .for_each_doc(&shadow, kimmy_storage::WalkScope::Request, |id, _| {
+                    stored_id = Some(id);
+                    Ok(false)
+                })
+                .unwrap();
+            let winners = vec![ScoredCandidate {
+                stored_id: stored_id.unwrap(),
+                source: DocId::Int64(1),
+                chunk: 0,
+                score: 1.0,
+            }];
+            let _guard = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
+            let err = hydrate_winners(&engine, &shadow, winners, None)
+                .expect_err("expired deadline must abort hydrate_winners");
+            assert!(
+                matches!(err, VectorError::Core(kimmy_core::Error::DeadlineExceeded)),
+                "expected VectorError::Core(DeadlineExceeded), got {err:?}"
+            );
+        }
+
+        // 3. Scoring loop ticks once per candidate: holding scan rows (10) and
+        // winners (k = 1) constant, 10 candidates vs 2 candidates adds 8 ticks.
+        let k1 = SearchOptions { k: 1, ..Default::default() };
+        let (hits_ten, looks_ten) = kimmy_core::deadline::looks_of(|| {
+            keyword_search(&engine, &shadow, "alpha", &k1, 1, None).unwrap()
+        });
+        let (hits_two, looks_two) = kimmy_core::deadline::looks_of(|| {
+            keyword_search(&engine, &shadow, "beta", &k1, 1, None).unwrap()
+        });
+        assert_eq!(hits_ten.len(), 1);
+        assert_eq!(hits_two.len(), 1);
+        assert_eq!(
+            looks_ten - looks_two,
+            8,
+            "scoring loop must tick once per candidate ({looks_ten} vs {looks_two})"
+        );
+
+        // 4. Hydration loop ticks once per winner: holding scan rows (10) and
+        // candidates (10) constant, k = 8 vs k = 1 adds 7 ticks.
+        let k8 = SearchOptions { k: 8, ..Default::default() };
+        let (hits_k8, looks_k8) = kimmy_core::deadline::looks_of(|| {
+            keyword_search(&engine, &shadow, "alpha", &k8, 1, None).unwrap()
+        });
+        assert_eq!(hits_k8.len(), 8);
+        assert_eq!(
+            looks_k8 - looks_ten,
+            7,
+            "hydration loop must tick once per winner ({looks_k8} vs {looks_ten})"
         );
     }
 }

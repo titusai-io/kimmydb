@@ -252,14 +252,14 @@ pub struct SearchArgs {
 
 /// How much each half of a hybrid search counts when the two rankings are
 /// fused. Only the ratio matters. Omitting either weight falls back to the
-/// server's default fusion weights.
+/// server's default fusion weights (`dense: 0.85`, `lexical: 0.15`).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FusionWeightsArgs {
-    /// Weight of the dense (vector) rank. At least 0; defaults to 1.
+    /// Weight of the dense (vector) rank. At least 0; defaults to 0.85.
     #[serde(default = "default_dense_weight")]
     pub dense: f64,
-    /// Weight of the lexical (BM25 keyword) rank. At least 0; defaults to 1.
+    /// Weight of the lexical (BM25 keyword) rank. At least 0; defaults to 0.15.
     /// Zero switches the keyword half off.
     #[serde(default = "default_lexical_weight")]
     pub lexical: f64,
@@ -317,7 +317,7 @@ pub struct HybridSearchArgs {
     pub k: Option<usize>,
     /// How much each half counts in fusion: the score is
     /// `dense / (60 + rank_dense) + lexical / (60 + rank_lexical)`. Each at
-    /// least 0, not both zero. Defaults to equal weights.
+    /// least 0, not both zero. Defaults to `{"dense": 0.85, "lexical": 0.15}`.
     #[schemars(required)]
     #[serde(
         default,
@@ -672,10 +672,11 @@ impl KimmyMcp {
                        as a general intent; pure vector search can rank an exact term \
                        below a paraphrase. Requires `query` text, since the keyword \
                        half scores with Okapi BM25 over stored chunk text. Scores are \
-                       rank-fusion values (small numbers, around 0.03), not \
-                       similarities: they order the results and are not comparable with \
-                       vector_search scores, so do not threshold them. `weights` and \
-                       `min_overlap` tune the fusion; setting `min_overlap` to 2 \
+                       weighted rank-fusion values (small numbers, around 0.01–0.02), \
+                       not similarities: they order the results and are not comparable \
+                       with vector_search scores, so do not threshold them. `weights` \
+                       (defaults to `{dense: 0.85, lexical: 0.15}`) and `min_overlap` \
+                       (defaults to 1) tune the fusion; setting `min_overlap` to 2 \
                        requires chunks to match multiple distinct query terms to enter \
                        the lexical ranking.")]
     async fn hybrid_search(
@@ -1161,5 +1162,9 @@ mod tests {
         let api_default = vectors::FusionWeights::default();
         assert_eq!(parsed.dense, api_default.dense);
         assert_eq!(parsed.lexical, api_default.lexical);
+
+        let partial: FusionWeightsArgs = serde_json::from_str(r#"{"lexical": 0.25}"#).unwrap();
+        assert_eq!(partial.dense, vectors::DEFAULT_DENSE_WEIGHT);
+        assert_eq!(partial.lexical, 0.25);
     }
 }

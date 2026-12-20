@@ -3398,8 +3398,8 @@ paths:
         contribution (`dense / (60 + rank_dense) + lexical / (60 + rank_lexical)`);
         `min_overlap` is how many distinct query terms a chunk must contain to
         count as lexical evidence at all — a document it removes from the
-        lexical half keeps whatever the dense half gave it. Their defaults,
-        equal weights and `1`, are plain reciprocal rank fusion. The lexical
+        lexical half keeps whatever the dense half gave it. Defaults are
+        `{ "dense": 0.85, "lexical": 0.15 }` and `min_overlap: 1`. The lexical
         half ranks admitted chunks with Okapi BM25 (`k1 = 1.2`, `b = 0.75`,
         Lucene non-negative IDF); `min_overlap` can still require multiple
         distinct query terms to match. See `docs/vectors.md`.
@@ -5708,12 +5708,12 @@ components:
             half's rank counts in fusion: the score is
             `dense / (60 + rank_dense) + lexical / (60 + rank_lexical)`. Each
             weight is `>= 0` and they must not both be zero (`400`). Only the
-            ratio matters; a weight of `0` switches that half off. A weight
-            left out is `1`. The default, equal weights, is plain reciprocal
-            rank fusion.
+            ratio matters; a weight of `0` switches that half off. Defaults to
+            `dense: 0.85` and `lexical: 0.15`; an omitted weight inherits its
+            own default.
           properties:
-            dense: { type: number, minimum: 0, default: 1 }
-            lexical: { type: number, minimum: 0, default: 1 }
+            dense: { type: number, minimum: 0, default: 0.85 }
+            lexical: { type: number, minimum: 0, default: 0.15 }
         min_overlap:
           type: integer
           minimum: 1

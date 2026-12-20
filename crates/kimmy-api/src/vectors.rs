@@ -878,17 +878,17 @@ pub struct SearchRequest {
     pub min_overlap: Option<usize>,
 }
 
-/// Default weight of the dense (vector) rank in hybrid search fusion.
+/// Default weight of the dense (vector) rank in hybrid search fusion (ADR-288).
 ///
-/// Exported so REST (`FusionWeights::default`) and MCP (`FusionWeightsArgs`)
-/// share one source of truth.
-pub const DEFAULT_DENSE_WEIGHT: f64 = 1.0;
+/// Exported so REST (`FusionWeights::default`), MCP (`FusionWeightsArgs`), and
+/// OpenAPI tests share one source of truth.
+pub const DEFAULT_DENSE_WEIGHT: f64 = 0.85;
 
-/// Default weight of the lexical (BM25) rank in hybrid search fusion.
+/// Default weight of the lexical (BM25) rank in hybrid search fusion (ADR-288).
 ///
-/// Exported so REST (`FusionWeights::default`) and MCP (`FusionWeightsArgs`)
-/// share one source of truth.
-pub const DEFAULT_LEXICAL_WEIGHT: f64 = 1.0;
+/// Exported so REST (`FusionWeights::default`), MCP (`FusionWeightsArgs`), and
+/// OpenAPI tests share one source of truth.
+pub const DEFAULT_LEXICAL_WEIGHT: f64 = 0.15;
 
 /// The authority each half of a hybrid search carries in fusion.
 ///
@@ -2795,20 +2795,27 @@ mod tests {
     }
 
     #[test]
-    fn absent_fusion_controls_are_equal_weights_and_a_gate_of_one() {
-        // The whole promise of ADR-094: a request that does not ask ranks
-        // exactly as it did before the fields existed.
+    fn absent_fusion_controls_use_measured_defaults_and_a_gate_of_one() {
         let (weights, min_overlap) = fusion_controls(&request(None, None)).unwrap();
-        assert_eq!(weights, FusionWeights { dense: 1.0, lexical: 1.0 });
+        assert_eq!(
+            weights,
+            FusionWeights { dense: DEFAULT_DENSE_WEIGHT, lexical: DEFAULT_LEXICAL_WEIGHT }
+        );
+        assert_eq!(weights, FusionWeights { dense: 0.85, lexical: 0.15 });
         assert_eq!(min_overlap, 1);
     }
 
     #[test]
-    fn a_missing_weight_defaults_to_one() {
+    fn a_missing_weight_inherits_its_default_constant() {
         let body: SearchRequest =
             serde_json::from_value(json!({ "weights": { "lexical": 0.25 } })).unwrap();
         let (weights, _) = fusion_controls(&body).unwrap();
-        assert_eq!(weights, FusionWeights { dense: 1.0, lexical: 0.25 });
+        assert_eq!(weights, FusionWeights { dense: DEFAULT_DENSE_WEIGHT, lexical: 0.25 });
+
+        let body: SearchRequest =
+            serde_json::from_value(json!({ "weights": { "dense": 0.4 } })).unwrap();
+        let (weights, _) = fusion_controls(&body).unwrap();
+        assert_eq!(weights, FusionWeights { dense: 0.4, lexical: DEFAULT_LEXICAL_WEIGHT });
     }
 
     #[test]
