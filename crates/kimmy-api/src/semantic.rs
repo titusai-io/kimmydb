@@ -46,7 +46,7 @@ pub struct SemanticInput {
     pub vector: Option<Vec<f32>>,
     /// Mandatory minimum similarity score (higher is better, same scale as `vector_search`).
     #[serde(rename = "minScore")]
-    pub min_score: f32,
+    pub min_score: f64,
 }
 
 impl SemanticInput {
@@ -74,7 +74,7 @@ pub struct ResolvedSemantic {
     /// Resolved query embedding vector (length matches `VectorConfig::dim`, finite squared norm).
     pub query_vector: Vec<f32>,
     /// Mandatory minimum similarity score (higher is better, finite).
-    pub min_score: f32,
+    pub min_score: f64,
     /// Similarity metric captured from the collection's `VectorConfig`.
     pub metric: Metric,
     /// Fingerprint of the collection's `VectorConfig` at subscription creation/update time.
@@ -89,7 +89,7 @@ impl ResolvedSemantic {
         config: &VectorConfig,
         input: SemanticInput,
     ) -> Result<Self, ApiError> {
-        if !input.min_score.is_finite() {
+        if !input.min_score.is_finite() || !(input.min_score as f32).is_finite() {
             return Err(ApiError::bad_request("semantic.minScore must be a finite number"));
         }
         let (query, query_vector) = match (input.query, input.vector) {
@@ -155,7 +155,7 @@ impl ResolvedSemantic {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let mut doc = doc! {
-            "minScore": f64::from(self.min_score),
+            "minScore": self.min_score,
             "queryVector": Binary { subtype: BinarySubtype::Generic, bytes },
             "metric": metric_name(self.metric),
             "configFingerprint": self.config_fingerprint as i64,
@@ -170,9 +170,8 @@ impl ResolvedSemantic {
     pub fn from_bson_doc(doc: &Document) -> Result<Self, ApiError> {
         let min_score = doc
             .get_f64("minScore")
-            .map(|v| v as f32)
             .map_err(|_| ApiError::bad_request("stored semantic.minScore is missing or invalid"))?;
-        if !min_score.is_finite() {
+        if !min_score.is_finite() || !(min_score as f32).is_finite() {
             return Err(ApiError::bad_request("stored semantic.minScore is not finite"));
         }
         let query_vector = decode_vector_binary(doc)?;
@@ -193,7 +192,7 @@ impl ResolvedSemantic {
 
     /// Public JSON view for webhook listings and PATCH responses.
     pub fn to_public_json(doc: &Document) -> Value {
-        let min_score = doc.get_f64("minScore").unwrap_or_default() as f32;
+        let min_score = doc.get_f64("minScore").unwrap_or_default();
         let mut out = json!({ "minScore": min_score });
         if let Ok(query) = doc.get_str("query") {
             out["query"] = json!(query);
@@ -316,7 +315,7 @@ pub fn score_chunks(sem: &ResolvedSemantic, records: &[VectorRecord]) -> Option<
     }
 
     let (score, chunk_index, record) = best?;
-    if score < sem.min_score {
+    if score < (sem.min_score as f32) {
         return None;
     }
     Some(SemanticMatch {
@@ -445,14 +444,28 @@ impl Drop for SemanticWatchGuard {
     }
 }
 
+/// Fast, non-authoritative cap pre-check run before awaiting an external embedding provider or
+/// outbound DNS lookup so over-cap requests fail promptly without amplifying upstream calls.
+pub fn precheck_semantic_cap(state: &SharedState, db: &str, coll: &str) -> Result<(), ApiError> {
+    let cap = state.max_semantic_subscriptions();
+    let webhooks = crate::webhooks::count_semantic_webhooks(state, db, coll)?;
+    let key = (db.to_string(), coll.to_string());
+    let active_ws = state.semantic_watches.lock().get(&key).copied().unwrap_or(0);
+    if active_ws.saturating_add(webhooks) >= cap {
+        return Err(semantic_cap_error(db, coll, cap));
+    }
+    Ok(())
+}
+
 /// Reserve one WebSocket semantic watch slot on `(db, coll)`, enforcing
-/// `vector.max_semantic_subscriptions` across active WebSocket semantic watches and registered
-/// semantic webhooks.
+/// `vector.max_semantic_subscriptions` atomically under [`crate::AppState::semantic_cap_lock`]
+/// across active WebSocket semantic watches and registered semantic webhooks.
 pub fn acquire_ws_slot(
     state: &SharedState,
     db: &str,
     coll: &str,
 ) -> Result<SemanticWatchGuard, ApiError> {
+    let _cap_guard = state.semantic_cap_lock.lock();
     let cap = state.max_semantic_subscriptions();
     let webhooks = crate::webhooks::count_semantic_webhooks(state, db, coll)?;
     let key = (db.to_string(), coll.to_string());
@@ -465,9 +478,9 @@ pub fn acquire_ws_slot(
     Ok(SemanticWatchGuard { state: SharedState::clone(state), key })
 }
 
-/// Enforce `vector.max_semantic_subscriptions` before registering a new semantic webhook (or
-/// converting a non-semantic webhook into a semantic one via `PATCH`).
-pub fn check_webhook_cap(state: &SharedState, db: &str, coll: &str) -> Result<(), ApiError> {
+/// Enforce `vector.max_semantic_subscriptions` while the caller already holds
+/// [`crate::AppState::semantic_cap_lock`] across the cap check and webhook commit.
+pub fn check_webhook_cap_locked(state: &SharedState, db: &str, coll: &str) -> Result<(), ApiError> {
     let cap = state.max_semantic_subscriptions();
     let webhooks = crate::webhooks::count_semantic_webhooks(state, db, coll)?;
     let key = (db.to_string(), coll.to_string());

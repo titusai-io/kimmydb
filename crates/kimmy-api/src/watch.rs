@@ -135,20 +135,42 @@ pub async fn watch_collection(
                  creating a semantic subscription"
             )));
         };
-        let Some(shadow) = crate::vectors::shadow_collection(&state, &db, &coll)? else {
+        if crate::vectors::shadow_collection(&state, &db, &coll)?.is_none() {
+            return Err(ApiError::bad_request(format!(
+                "collection {coll:?} has no vector shadow collection"
+            )));
+        }
+        // Fast pre-check before awaiting external embedding providers so over-cap requests do not
+        // amplify upstream embedding calls.
+        crate::semantic::precheck_semantic_cap(&state, &db, &coll)?;
+        let resolved = ResolvedSemantic::resolve(&state, &vec_config, input).await?;
+        // Re-check live collection metadata after awaiting the embedding provider so a concurrent
+        // `ConfigureVectors` or `DELETE /vector` during `.await` cannot open a silent stale stream.
+        let fresh_meta = crate::exec::collection(&state, &db, &coll)?;
+        if fresh_meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
+            != Some(resolved.config_fingerprint)
+        {
+            return Err(ApiError::bad_request(format!(
+                "vector configuration on collection {coll:?} changed while opening semantic \
+                 subscription; retry with the current configuration"
+            )));
+        }
+        let Some(fresh_shadow) = crate::vectors::shadow_collection(&state, &db, &coll)? else {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector shadow collection"
             )));
         };
-        let resolved = ResolvedSemantic::resolve(&state, &vec_config, input).await?;
         let guard = crate::semantic::acquire_ws_slot(&state, &db, &coll)?;
-        let opened_config_stamp = meta.vector_changed;
-        let scope = WatchScope::CollectionWithVectors { collection: meta.id, shadow: shadow.id };
+        let opened_config_stamp = fresh_meta.vector_changed;
+        let scope = WatchScope::CollectionWithVectors {
+            collection: fresh_meta.id,
+            shadow: fresh_shadow.id,
+        };
         let ctx = SemanticWatchContext {
             db,
             coll,
-            parent_meta: meta,
-            shadow_meta: shadow,
+            parent_meta: fresh_meta,
+            shadow_meta: fresh_shadow,
             semantic: resolved,
             opened_config_stamp,
             _guard: guard,
@@ -301,6 +323,15 @@ async fn pump(
     let mut halt = state.engine.halt_watch();
     if *halt.borrow_and_update() {
         close_halted(&mut socket).await;
+        return;
+    }
+    // Re-check live `VectorConfig` once after `open_watch` / upgrade so a concurrent change that
+    // committed between the pre-upgrade check and `ChangeStream` open invalidates immediately
+    // rather than leaving the stream waiting silently.
+    if let Some(ctx) = semantic.as_ref()
+        && vector_config_changed(&state, ctx)
+    {
+        let _ = send_vector_config_invalidate(&mut socket).await;
         return;
     }
     loop {
@@ -462,6 +493,7 @@ async fn pump(
                                     &chunks,
                                     token,
                                     entry.stamp.hlc,
+                                    true,
                                 )
                                 .await
                                 {
@@ -504,7 +536,7 @@ async fn pump(
                             }
                             continue;
                         }
-                        _ => {
+                        ChangeEvent::Invalidate { .. } => {
                             if let Some(pending) = pending_historical.take()
                                 && !flush_pending_historical(
                                     &mut socket,
@@ -521,6 +553,12 @@ async fn pump(
                                 break;
                             }
                         }
+                        // Non-shadow parent writes are NOT flushed here: if they are filtered out
+                        // (e.g. `operations=semanticMatch`), leaving `pending_historical` intact
+                        // avoids splitting a superseded multi-chunk document during replay. If a
+                        // parent event passes filtering and is about to be sent, `pending_historical`
+                        // is flushed right before sending it below.
+                        _ => {}
                     }
                 }
                 // Name the collection on the scopes that span several, before rendering, and
@@ -681,6 +719,21 @@ async fn pump(
                         payload["collection"] = json!(coll);
                     }
                 }
+                if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take())
+                    && !flush_pending_historical(
+                        &mut socket,
+                        &state,
+                        ctx,
+                        filter.as_ref(),
+                        &mut emitted_sets,
+                        &mut skipped_since_send,
+                        &mut last_sent,
+                        pending,
+                    )
+                    .await
+                {
+                    break;
+                }
                 if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
                     break;
                 }
@@ -778,6 +831,7 @@ async fn flush_pending_historical(
         &pending.records,
         &pending.token,
         pending.cluster_time,
+        true,
     )
     .await
 }
@@ -795,8 +849,12 @@ async fn evaluate_and_emit_semantic(
     chunks: &[kimmy_core::VectorRecord],
     token: &ResumeToken,
     cluster_time: Hlc,
+    complete_set: bool,
 ) -> bool {
     let Some(matched) = score_chunks(&ctx.semantic, chunks) else {
+        if complete_set {
+            emitted_sets.insert(set_key.clone());
+        }
         return record_skipped_or_checkpoint(
             socket,
             token,

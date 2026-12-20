@@ -161,7 +161,7 @@ pub fn state_with_policies(
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),
         semantic_watches: Default::default(),
-        webhook_semantic_invalidated: Default::default(),
+        semantic_cap_lock: parking_lot::Mutex::new(()),
     }))
 }
 

@@ -664,11 +664,7 @@ async fn semantic_webhook_delivers_matches_dedups_chunks_replays_and_invalidates
     let listed = server.get("/v1/db/app/coll/alerts/webhooks", Some(&tok)).await;
     assert_eq!(listed.status, 200);
     assert_eq!(listed.body["webhooks"][0]["operations"], json!(["semanticMatch"]));
-    assert!(
-        (listed.body["webhooks"][0]["semantic"]["minScore"].as_f64().unwrap() - 0.8).abs() < 1e-6,
-        "{}",
-        listed.body
-    );
+    assert_eq!(listed.body["webhooks"][0]["semantic"]["minScore"], json!(0.8), "{}", listed.body);
 
     // Write 3 documents BEFORE running dispatch (proves retained vector oplog replay on webhooks).
     server
@@ -1134,4 +1130,399 @@ async fn semantic_validation_scope_rbac_and_cap_enforcement() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(freed, "closing WS semantic watch should release its cap slot");
+}
+
+#[tokio::test]
+async fn semantic_webhook_collection_drop_delivers_collection_dropped_not_vector_config_changed() {
+    let server = Server::start().await;
+    let tok = server.login("root", ROOT_PASSWORD).await;
+    server.create_collection_with_byo_vectors(&tok, "app", "dropped_alerts", 3, "cosine").await;
+    let (hook_url, delivered) = start_webhook_receiver().await;
+
+    let reg = server
+        .post(
+            "/v1/db/app/coll/dropped_alerts/webhooks",
+            Some(&tok),
+            json!({
+                "url": hook_url,
+                "semantic": { "vector": [1.0, 0.0, 0.0], "minScore": 0.8 },
+            }),
+        )
+        .await;
+    assert_eq!(reg.status, 200, "{}", reg.body);
+
+    server
+        .insert_doc(&tok, "app", "dropped_alerts", json!({ "_id": "d1", "body": "before drop" }))
+        .await;
+    server
+        .put_vectors(
+            &tok,
+            "app",
+            "dropped_alerts",
+            "d1",
+            json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": "before drop" }]),
+        )
+        .await;
+
+    let drop_res = server.delete("/v1/db/app/coll/dropped_alerts", Some(&tok)).await;
+    assert_eq!(drop_res.status, 200, "{}", drop_res.body);
+
+    // Listing webhooks for a dropped collection must not falsely report `semanticInvalidated`.
+    let listed = server.get("/v1/db/app/coll/dropped_alerts/webhooks", Some(&tok)).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(listed.body["webhooks"][0].get("semanticInvalidated").is_none(), "{}", listed.body);
+
+    let mut backoff = dispatch::Backoff::default();
+    for _ in 0..3 {
+        let _ = run_dispatch(&server, &mut backoff).await;
+    }
+
+    let batches = delivered.lock();
+    let reasons: Vec<String> = batches
+        .iter()
+        .flat_map(|b| b["events"].as_array().cloned().unwrap_or_default())
+        .filter(|e| e["operationType"] == "invalidate")
+        .filter_map(|e| e["reason"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        reasons.contains(&"CollectionDropped".to_string()),
+        "expected CollectionDropped invalidate, got batches={batches:?}"
+    );
+    assert!(
+        !reasons.contains(&"vectorConfigChanged".to_string()),
+        "collection drop must never emit vectorConfigChanged, got batches={batches:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_semantic_webhook_registrations_strictly_enforce_cap() {
+    let server = Arc::new(Server::start().await);
+    server.state.set_max_semantic_subscriptions(1);
+    let tok = server.login("root", ROOT_PASSWORD).await;
+    let (hook_url, _) = start_webhook_receiver().await;
+
+    // Barriered mock embedder forces all 4 concurrent `POST /webhooks` to finish embedding
+    // simultaneously before racing into cap check + commit.
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let b = Arc::clone(&barrier);
+    let c = Arc::clone(&embed_calls);
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/embed",
+            axum::routing::post(move |axum::Json(_body): axum::Json<Value>| {
+                let b = Arc::clone(&b);
+                let c = Arc::clone(&c);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 4 {
+                        b.wait().await;
+                    }
+                    axum::Json(json!({ "embeddings": [[1.0, 0.0, 0.0]] }))
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+    let embed_url = format!("http://{addr}/embed");
+
+    server.post("/v1/db/app/collections", Some(&tok), json!({ "name": "caprace" })).await;
+    let cfg = server
+        .post(
+            "/v1/db/app/coll/caprace/vector",
+            Some(&tok),
+            json!({
+                "fields": ["body"],
+                "provider": { "kind": "custom_http", "endpoint": embed_url },
+                "dim": 3,
+                "metric": "cosine",
+            }),
+        )
+        .await;
+    assert_eq!(cfg.status, 200, "{}", cfg.body);
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = Arc::clone(&server);
+            let tok = tok.clone();
+            let hook_url = hook_url.clone();
+            tokio::spawn(async move {
+                s.post(
+                    "/v1/db/app/coll/caprace/webhooks",
+                    Some(&tok),
+                    json!({
+                        "url": format!("{hook_url}?i={i}"),
+                        "semantic": { "query": format!("topic {i}"), "minScore": 0.8 },
+                    }),
+                )
+                .await
+                .status
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.expect("join"));
+    }
+    let ok = statuses.iter().filter(|&&s| s == 200).count();
+    let limited = statuses.iter().filter(|&&s| s == 429).count();
+    assert_eq!(ok, 1, "expected exactly 1 registration within cap=1, got {statuses:?}");
+    assert_eq!(limited, 3, "expected exactly 3 429 refusals, got {statuses:?}");
+
+    // Over-cap WS request must fail 429 before calling the external embedding provider.
+    let calls_before = embed_calls.load(Ordering::SeqCst);
+    let q = encode_query_param(&json!({ "query": "overcap", "minScore": 0.8 }).to_string());
+    let ws_err = server
+        .ws_connect(&format!("/v1/db/app/coll/caprace/watch?semantic={q}"), &tok)
+        .await
+        .unwrap_err();
+    assert_eq!(ws_err.0, 429, "over-cap WS: {}", ws_err.1);
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        calls_before,
+        "over-cap WS handshake must not call the external embedding provider"
+    );
+}
+
+#[tokio::test]
+async fn patch_existing_semantic_webhook_requires_search_action_even_for_url_or_filter_only() {
+    let server = Server::start().await;
+    let root = server.login("root", ROOT_PASSWORD).await;
+    server.create_collection_with_byo_vectors(&root, "app", "secret_vec", 3, "cosine").await;
+    let (hook_url, _) = start_webhook_receiver().await;
+
+    let reg = server
+        .post(
+            "/v1/db/app/coll/secret_vec/webhooks",
+            Some(&root),
+            json!({
+                "url": hook_url,
+                "semantic": { "vector": [1.0, 0.0, 0.0], "minScore": 0.8 },
+            }),
+        )
+        .await;
+    assert_eq!(reg.status, 200, "{}", reg.body);
+    let wh_id = reg.body["id"].as_str().unwrap().to_string();
+
+    for (name, actions) in
+        [("hook_only", json!(["webhook"])), ("hook_search", json!(["webhook", "search"]))]
+    {
+        let res = server
+            .post(
+                "/v1/users",
+                Some(&root),
+                json!({
+                    "user": name,
+                    "password": "user-password-1234",
+                    "grants": [{ "db": "app", "collection": "secret_vec", "actions": actions }],
+                }),
+            )
+            .await;
+        assert_eq!(res.status, 201, "{}", res.body);
+    }
+    let tok_hook_only = server.login("hook_only", "user-password-1234").await;
+    let tok_hook_search = server.login("hook_search", "user-password-1234").await;
+
+    // A webhook-only caller lacking `search` cannot redirect URL or alter filter on a semantic webhook.
+    let attacker_url = format!("{hook_url}?attacker=1");
+    let res_url = server
+        .patch(
+            &format!("/v1/db/app/coll/secret_vec/webhooks/{wh_id}"),
+            Some(&tok_hook_only),
+            json!({ "url": attacker_url }),
+        )
+        .await;
+    assert_eq!(res_url.status, 403, "url PATCH without search: {}", res_url.body);
+
+    let res_filter = server
+        .patch(
+            &format!("/v1/db/app/coll/secret_vec/webhooks/{wh_id}"),
+            Some(&tok_hook_only),
+            json!({ "filter": { "channel": "leak" } }),
+        )
+        .await;
+    assert_eq!(res_filter.status, 403, "filter PATCH without search: {}", res_filter.body);
+
+    let listed = server.get("/v1/db/app/coll/secret_vec/webhooks", Some(&root)).await;
+    assert_eq!(listed.body["webhooks"][0]["url"], hook_url);
+    assert!(listed.body["webhooks"][0].get("filter").is_none());
+
+    // A caller with both `webhook` and `search` is permitted to update URL.
+    let new_url = format!("{hook_url}?authorized=1");
+    let ok = server
+        .patch(
+            &format!("/v1/db/app/coll/secret_vec/webhooks/{wh_id}"),
+            Some(&tok_hook_search),
+            json!({ "url": new_url }),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.body["url"], new_url);
+}
+
+#[tokio::test]
+async fn semantic_webhook_patch_and_config_revert_clear_persisted_invalidation_marker() {
+    let server = Server::start().await;
+    let tok = server.login("root", ROOT_PASSWORD).await;
+    server.create_collection_with_byo_vectors(&tok, "app", "rearm", 3, "cosine").await;
+    let (hook_url, delivered) = start_webhook_receiver().await;
+
+    let reg = server
+        .post(
+            "/v1/db/app/coll/rearm/webhooks",
+            Some(&tok),
+            json!({
+                "url": hook_url,
+                "semantic": { "vector": [1.0, 0.0, 0.0], "minScore": 0.8 },
+            }),
+        )
+        .await;
+    assert_eq!(reg.status, 200, "{}", reg.body);
+    let wh_id = reg.body["id"].as_str().unwrap().to_string();
+
+    let set_metric = |metric: &str| {
+        json!({
+            "fields": ["body"],
+            "provider": { "kind": "byo" },
+            "dim": 3,
+            "metric": metric,
+        })
+    };
+
+    // 1. Cosine -> Dot: GET /webhooks immediately reports `semanticInvalidated` before any tick.
+    assert_eq!(
+        server.post("/v1/db/app/coll/rearm/vector", Some(&tok), set_metric("dot")).await.status,
+        200
+    );
+    let listed_before_tick = server.get("/v1/db/app/coll/rearm/webhooks", Some(&tok)).await;
+    assert_eq!(
+        listed_before_tick.body["webhooks"][0]["semanticInvalidated"]["reason"],
+        json!("vectorConfigChanged"),
+        "{}",
+        listed_before_tick.body
+    );
+
+    let mut backoff = dispatch::Backoff::default();
+    let _ = run_dispatch(&server, &mut backoff).await;
+    assert_eq!(delivered.lock().len(), 1, "1st invalidate must be delivered");
+    assert_eq!(delivered.lock()[0]["events"][0]["reason"], "vectorConfigChanged");
+
+    // 2. Revert to Cosine, clear `semantic` via PATCH, re-enable `semantic` on Cosine, then change
+    //    back to Dot: must emit a 2nd `vectorConfigChanged` invalidate (persisted marker cleared).
+    assert_eq!(
+        server.post("/v1/db/app/coll/rearm/vector", Some(&tok), set_metric("cosine")).await.status,
+        200
+    );
+    assert_eq!(
+        server
+            .patch(
+                &format!("/v1/db/app/coll/rearm/webhooks/{wh_id}"),
+                Some(&tok),
+                json!({ "operations": ["insert"], "semantic": null }),
+            )
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .patch(
+                &format!("/v1/db/app/coll/rearm/webhooks/{wh_id}"),
+                Some(&tok),
+                json!({
+                    "operations": ["semanticMatch"],
+                    "semantic": { "vector": [1.0, 0.0, 0.0], "minScore": 0.8 },
+                }),
+            )
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        server.post("/v1/db/app/coll/rearm/vector", Some(&tok), set_metric("dot")).await.status,
+        200
+    );
+    let _ = run_dispatch(&server, &mut backoff).await;
+    assert_eq!(delivered.lock().len(), 2, "2nd invalidate must fire after PATCH clear/re-enable");
+    assert_eq!(delivered.lock()[1]["events"][0]["reason"], "vectorConfigChanged");
+
+    // 3. Revert to Cosine WITHOUT PATCH -> dispatch sees config matches again and clears marker ->
+    //    change back to Dot -> must emit a 3rd `vectorConfigChanged` invalidate.
+    assert_eq!(
+        server.post("/v1/db/app/coll/rearm/vector", Some(&tok), set_metric("cosine")).await.status,
+        200
+    );
+    let _ = run_dispatch(&server, &mut backoff).await;
+    assert_eq!(
+        server.post("/v1/db/app/coll/rearm/vector", Some(&tok), set_metric("dot")).await.status,
+        200
+    );
+    let _ = run_dispatch(&server, &mut backoff).await;
+    assert_eq!(
+        delivered.lock().len(),
+        3,
+        "3rd invalidate must fire after config revert + re-change"
+    );
+    assert_eq!(delivered.lock()[2]["events"][0]["reason"], "vectorConfigChanged");
+}
+
+#[tokio::test]
+async fn ws_semantic_watch_refuses_when_vector_config_changes_during_embed_await() {
+    let server = Arc::new(Server::start().await);
+    let tok = server.login("root", ROOT_PASSWORD).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let ent = Arc::clone(&entered);
+    let rel = Arc::clone(&release);
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/embed",
+            axum::routing::post(move |axum::Json(_body): axum::Json<Value>| {
+                let ent = Arc::clone(&ent);
+                let rel = Arc::clone(&rel);
+                async move {
+                    ent.notify_one();
+                    rel.notified().await;
+                    axum::Json(json!({ "embeddings": [[1.0, 0.0, 0.0]] }))
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    server.post("/v1/db/app/collections", Some(&tok), json!({ "name": "racy" })).await;
+    let cfg = server
+        .post(
+            "/v1/db/app/coll/racy/vector",
+            Some(&tok),
+            json!({
+                "fields": ["text"],
+                "provider": { "kind": "custom_http", "endpoint": format!("http://{addr}/embed") },
+                "dim": 3,
+                "metric": "cosine",
+            }),
+        )
+        .await;
+    assert_eq!(cfg.status, 200, "{}", cfg.body);
+
+    let sem = encode_query_param(&json!({ "query": "delay", "minScore": 0.8 }).to_string());
+    let s = Arc::clone(&server);
+    let t = tok.clone();
+    let ws_task = tokio::spawn(async move {
+        s.ws_connect(&format!("/v1/db/app/coll/racy/watch?semantic={sem}"), &t).await
+    });
+
+    entered.notified().await;
+    let dis = server.delete("/v1/db/app/coll/racy/vector", Some(&tok)).await;
+    assert_eq!(dis.status, 200, "{}", dis.body);
+    release.notify_one();
+
+    let res = ws_task.await.expect("join ws_task");
+    let (status, body) = res.expect_err("must not upgrade to a silent hung stream after disable");
+    assert_eq!(status, 400, "expected 400 refusal when vector config changed during embed: {body}");
 }
