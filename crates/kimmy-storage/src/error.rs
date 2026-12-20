@@ -259,6 +259,14 @@ pub enum StorageError {
          and a swapped name keeps no vector configuration in this release (ADR-272, decision 12)"
     )]
     OutTargetHasVectors { db: String, logical: String },
+
+    /// A replacing `$out` refused because its target collection is `append_only`: replacing
+    /// an append-only collection is not allowed.
+    #[error(
+        "$out is not allowed on append-only collection `{db}`.`{logical}`; \
+         only insert operations are permitted"
+    )]
+    OutTargetAppendOnly { db: String, logical: String },
 }
 
 /// Which aspect of a replacing `$out` target changed while the job ran.

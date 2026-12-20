@@ -7404,6 +7404,12 @@ impl Engine {
             Err(StorageError::Core(CoreError::CollectionNotFound { .. })) => None,
             Err(e) => return Err(e),
         };
+        if target.as_ref().is_some_and(|t| t.append_only) {
+            return Err(StorageError::OutTargetAppendOnly {
+                db: db.to_string(),
+                logical: logical.to_string(),
+            });
+        }
         if let Some(target) = &target
             && target.merge_policy != policy
         {
@@ -7443,7 +7449,7 @@ impl Engine {
             join_retention_ms,
             loss_limits,
             Some(StageArg { info: kimmy_core::StageInfo { deadline }, created: None, indexes }),
-            target.as_ref().is_some_and(|t| t.append_only),
+            false,
         );
         if created.is_err() && fresh {
             self.stage_book.settle(&noted.0, &noted.1);
@@ -8695,6 +8701,20 @@ impl Engine {
             *settled = true;
             self.publish(vec![entry]);
             return Err(StorageError::OutTargetHasVectors {
+                db: db.to_string(),
+                logical: logical.to_string(),
+            });
+        }
+
+        // Append-only re-check: refuse and abandon if target became append_only before bind.
+        if target_now.as_ref().is_some_and(|m| m.append_only) {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.stage_book.settle(db, physical);
+            *settled = true;
+            self.publish(vec![entry]);
+            return Err(StorageError::OutTargetAppendOnly {
                 db: db.to_string(),
                 logical: logical.to_string(),
             });

@@ -4398,7 +4398,14 @@ fn write_sink(
     }
     let _suspended = deadline::Deadline::suspend();
     let meta = match existing {
-        Some(meta) => meta,
+        Some(_planned) => {
+            // Re-resolve before writing so a target that became append_only while the pipeline ran
+            // (for example via concurrent creation convergence or drop-and-recreate) is refused
+            // before write_documents touches it.
+            let current = collection_via(state, &db, &coll, true)?.meta;
+            refuse_if_append_only(&current, &db, &coll, stage.name())?;
+            current
+        }
         // An implicit target is a collection like any created without a `mergePolicy`: the
         // create default, as over HTTP.
         None => match kimmy_storage::blocking(|| {
@@ -7003,5 +7010,111 @@ mod positional_answer {
                 .expect("a document");
             assert_ne!(next, stored(), "{update}");
         }
+    }
+
+    #[test]
+    fn write_sink_refuses_when_target_becomes_append_only_after_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap(),
+        );
+        let tokens =
+            kimmy_auth::TokenIssuer::new("a-test-secret-of-adequate-length", 3600).unwrap();
+        let state = crate::state_with_egress(
+            std::sync::Arc::clone(&engine),
+            tokens,
+            true,
+            crate::RateLimits::disabled(),
+            crate::egress::EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]),
+        )
+        .unwrap();
+        let auth = Auth(kimmy_auth::Principal::insecure_root());
+
+        engine
+            .create_collection_with_options(
+                "shop",
+                "src",
+                kimmy_core::MergePolicy::Document,
+                None,
+                false,
+            )
+            .unwrap();
+        let target = engine
+            .create_collection_with_options(
+                "shop",
+                "events",
+                kimmy_core::MergePolicy::Document,
+                None,
+                false,
+            )
+            .unwrap();
+        engine.insert(&target, doc! { "_id": "e0", "v": 0 }).unwrap();
+
+        let stages = parse_pipeline(&json!([{
+            "$merge": {
+                "into": "events",
+                "whenMatched": "replace",
+                "whenNotMatched": "insert"
+            }
+        }]))
+        .unwrap();
+        let plan = plan_sink(&state, &auth, "shop", "src", &stages).unwrap().expect("sink plan");
+
+        // Target becomes append_only between plan_sink and write_sink via concurrent creation convergence.
+        let later_create = kimmy_core::OplogEntry {
+            stamp: kimmy_core::Stamp::new(
+                kimmy_core::Hlc::new(target.created.wall_ms + 50, 0),
+                kimmy_core::NodeId::generate(),
+                kimmy_core::Epoch::ZERO,
+            ),
+            kind: kimmy_core::OpKind::CreateCollection,
+            collection: target.id,
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&kimmy_core::CollectionCreate {
+                    db: "shop".into(),
+                    name: "events".into(),
+                    merge_policy: kimmy_core::MergePolicy::Document,
+                    validator: None,
+                    join_retention_ms: None,
+                    loss_limits: None,
+                    stage: None,
+                    indexes: Vec::new(),
+                    validator_changed: None,
+                    append_only: true,
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        };
+        engine.apply_batch(&[later_create]).unwrap();
+        assert!(engine.get_collection("shop", "events").unwrap().append_only);
+
+        let err = write_sink(
+            &state,
+            plan,
+            stages.last().unwrap(),
+            vec![doc! { "_id": "e0", "v": 99 }, doc! { "_id": "e1", "v": 1 }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::AppendOnlyCollection);
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Neither overwrite nor insert landed.
+        let held = engine.get_collection("shop", "events").unwrap();
+        assert_eq!(
+            engine.get(&held, &DocId::String("e0".into())).unwrap().unwrap().get_i32("v").unwrap(),
+            0
+        );
+        assert!(engine.get(&held, &DocId::String("e1".into())).unwrap().is_none());
+
+        // StorageError::OutTargetAppendOnly also maps to 400 append_only_collection.
+        let mapped: ApiError = kimmy_storage::StorageError::OutTargetAppendOnly {
+            db: "shop".into(),
+            logical: "events".into(),
+        }
+        .into();
+        assert_eq!(mapped.code, crate::error::ErrorCode::AppendOnlyCollection);
+        assert_eq!(mapped.status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

@@ -1050,7 +1050,9 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // retryable local state, never an apply's.
         E::ParkedRegisterEventCovered { .. } => false,
         // A replacing `$out` refused because its target changed or carries vectors: a client's answer, never an apply's.
-        E::OutTargetChanged { .. } | E::OutTargetHasVectors { .. } => false,
+        E::OutTargetChanged { .. }
+        | E::OutTargetHasVectors { .. }
+        | E::OutTargetAppendOnly { .. } => false,
     }
 }
 

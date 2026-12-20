@@ -309,3 +309,269 @@ fn system_and_shadow_collections_are_never_append_only() {
     );
     assert!(!opts_shadow.append_only, "vector shadows cannot be append_only");
 }
+
+#[test]
+fn create_stage_refuses_append_only_target() {
+    let (_d, e) = open_temp();
+    let ao = e
+        .create_collection_with_options("shop", "events", MergePolicy::Document, None, true)
+        .unwrap();
+    e.insert(&ao, doc! { "_id": "e1", "v": 1 }).unwrap();
+
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    let err = e.create_stage("shop", "events.__stg.s1", MergePolicy::Document, deadline);
+    assert!(
+        matches!(err, Err(StorageError::OutTargetAppendOnly { ref db, ref logical }) if db == "shop" && logical == "events"),
+        "expected OutTargetAppendOnly from create_stage"
+    );
+    assert!(
+        e.get_collection("shop", "events.__stg.s1").is_err(),
+        "no stage created when target is append_only"
+    );
+}
+
+#[test]
+fn bind_out_stage_refuses_and_abandons_when_target_became_append_only() {
+    let (_d, e) = open_temp();
+    let target = e
+        .create_collection_with_options("shop", "events", MergePolicy::Document, None, false)
+        .unwrap();
+    e.insert(&target, doc! { "_id": "orig", "v": 1 }).unwrap();
+
+    let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+    let pending =
+        e.begin_out_stage("shop", "events", MergePolicy::Document, deadline, true).unwrap();
+    assert!(!pending.stage_meta().append_only, "stage is always created with append_only=false");
+    let stage_created = pending.stage_created();
+    e.insert(pending.stage_meta(), doc! { "_id": "replacement", "v": 99 }).unwrap();
+
+    // Target becomes append_only via a later concurrent creation before bind.
+    let later_create = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(stage_created.hlc.wall_ms + 5, 0),
+            NodeId::generate(),
+            Epoch::ZERO,
+        ),
+        kind: OpKind::CreateCollection,
+        collection: target.id,
+        doc_id: None,
+        body: Some(
+            bson::serialize_to_vec(&CollectionCreate {
+                db: "shop".into(),
+                name: "events".into(),
+                merge_policy: MergePolicy::Document,
+                validator: None,
+                join_retention_ms: None,
+                loss_limits: None,
+                stage: None,
+                indexes: Vec::new(),
+                validator_changed: None,
+                append_only: true,
+            })
+            .unwrap(),
+        ),
+        meta: None,
+    };
+    e.apply_batch(&[later_create]).unwrap();
+    assert!(
+        e.get_collection("shop", "events").unwrap().append_only,
+        "premise: target is now append_only"
+    );
+
+    let err = e.bind_out_stage(pending);
+    assert!(
+        matches!(err, Err(StorageError::OutTargetAppendOnly { ref db, ref logical }) if db == "shop" && logical == "events"),
+        "expected OutTargetAppendOnly at bind, got {err:?}"
+    );
+    // Stage was abandoned and buried; original append-only document stands untouched.
+    let resolved = e.resolve("shop", "events").unwrap();
+    assert!(resolved.meta.append_only);
+    assert!(e.get(&resolved.meta, &DocId::String("orig".into())).unwrap().is_some());
+    assert!(e.get(&resolved.meta, &DocId::String("replacement".into())).unwrap().is_none());
+    let orphan_burials = e
+        .out_buried()
+        .into_iter()
+        .find(|(cause, _)| *cause == "orphan")
+        .map(|(_, n)| n)
+        .unwrap_or(0);
+    assert_eq!(orphan_burials, 1, "stage must be abandoned and buried as orphan");
+}
+
+#[test]
+fn field_append_only_replicated_mutation_ignores_relay_only_and_below_floor_entries() {
+    let (_d_a, a) = open_temp();
+    let (_d_b, b) = open_temp();
+
+    let plain_a = a
+        .create_collection_with_options("shop", "events", MergePolicy::Field, None, false)
+        .unwrap();
+    let ao_b =
+        b.create_collection_with_options("shop", "events", MergePolicy::Field, None, true).unwrap();
+
+    // 1. Insert on A -> replicate to B (not counted).
+    a.insert(&plain_a, doc! { "_id": "e1", "v": 1 }).unwrap();
+    let insert_entry = a
+        .entries_for_peer(Hlc::ZERO, 100, WalkScope::Request)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.kind == OpKind::Insert)
+        .unwrap();
+    assert!(b.apply_remote(&ao_b, &insert_entry).unwrap());
+    assert_eq!(b.append_only_replicated_mutations(), 0);
+
+    // 2. Replace on A that actually mutates the row -> replicate to B (warned & counted once).
+    a.replace(&plain_a, &DocId::String("e1".into()), doc! { "_id": "e1", "v": 2 }, false).unwrap();
+    let replace_entry = a
+        .entries_for_peer(Hlc::ZERO, 100, WalkScope::Request)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.kind == OpKind::Replace)
+        .unwrap();
+    let (applied, logs) =
+        crate::log_capture::logged(|| b.apply_remote(&ao_b, &replace_entry).unwrap());
+    assert!(applied);
+    assert_eq!(b.append_only_replicated_mutations(), 1);
+    assert!(logs.contains("applied replicated mutation to append-only collection"), "{logs}");
+
+    // 3. Relay-only field entry (already-covered state under a fresh stamp, so applied_entry_is_owed
+    //    appends it to OPLOG with row_written == false): must NOT warn or increment counter.
+    let relay_only = OplogEntry {
+        stamp: Stamp::new(
+            Hlc::new(replace_entry.stamp.hlc.wall_ms + 5, 0),
+            NodeId::generate(),
+            Epoch::ZERO,
+        ),
+        kind: OpKind::Update,
+        collection: ao_b.id,
+        doc_id: Some(DocId::String("e1".into())),
+        body: replace_entry.body.clone(),
+        meta: replace_entry.meta.clone(),
+    };
+    let (relay_applied, relay_logs) =
+        crate::log_capture::logged(|| b.apply_remote(&ao_b, &relay_only).unwrap());
+    assert!(!relay_applied, "covered field state moves no document");
+    assert_eq!(
+        b.append_only_replicated_mutations(),
+        1,
+        "relay-only field append (row_written == false) must not increment counter"
+    );
+    assert!(
+        !relay_logs.contains("applied replicated mutation to append-only collection"),
+        "relay-only field append must not warn: {relay_logs}"
+    );
+
+    // 4. Drop-and-recreate B as append_only Field so it carries an incarnation_floor; an older
+    //    Replace entry whose field state is pruned bare by the floor (row_written == false) must
+    //    NOT warn or increment the counter.
+    b.drop_collection("shop", "events").unwrap();
+    b.purge_dropped_collection(ao_b.id).unwrap();
+    let ao_b2 =
+        b.create_collection_with_options("shop", "events", MergePolicy::Field, None, true).unwrap();
+    assert!(ao_b2.incarnation_floor.is_some(), "premise: recreated collection has drop floor");
+    let below_floor = OplogEntry {
+        stamp: Stamp::new(Hlc::new(ao_b2.created.wall_ms + 10, 0), NodeId::generate(), Epoch::ZERO),
+        kind: OpKind::Replace,
+        collection: ao_b2.id,
+        doc_id: Some(DocId::String("e1".into())),
+        body: replace_entry.body.clone(),
+        meta: replace_entry.meta.clone(),
+    };
+    let (bf_applied, bf_logs) =
+        crate::log_capture::logged(|| b.apply_remote(&ao_b2, &below_floor).unwrap());
+    assert!(!bf_applied);
+    assert_eq!(
+        b.append_only_replicated_mutations(),
+        1,
+        "below-floor bare field entry must not increment counter"
+    );
+    assert!(
+        !bf_logs.contains("applied replicated mutation to append-only collection"),
+        "below-floor bare field entry must not warn: {bf_logs}"
+    );
+}
+
+#[test]
+fn concurrent_create_with_conflicting_merge_policy_and_append_only_converges_in_both_orders() {
+    let base = crate::physical_now_ms();
+    let coll_id = CollectionId::derive("shop", "events");
+
+    let make_create = |wall_ms: u64, policy: MergePolicy, append_only: bool| {
+        let field = policy == MergePolicy::Field;
+        OplogEntry {
+            stamp: Stamp::new(Hlc::new(wall_ms, 0), NodeId::generate(), Epoch::ZERO),
+            kind: OpKind::CreateCollection,
+            collection: coll_id,
+            doc_id: None,
+            body: Some(
+                bson::serialize_to_vec(&CollectionCreate {
+                    db: "shop".into(),
+                    name: "events".into(),
+                    merge_policy: policy,
+                    validator: None,
+                    join_retention_ms: field.then_some(86_400_000),
+                    loss_limits: field.then_some(kimmy_core::LossLimits::DEFAULT),
+                    stage: None,
+                    indexes: Vec::new(),
+                    validator_changed: None,
+                    append_only,
+                })
+                .unwrap(),
+            ),
+            meta: None,
+        }
+    };
+
+    // Equal HLC, conflicting (merge_policy, append_only): "field" > "document" in policy text order.
+    let doc_ao = make_create(base - 1_000, MergePolicy::Document, true);
+    let field_plain = make_create(base - 1_000, MergePolicy::Field, false);
+
+    let (_d1, m1) = open_temp();
+    m1.apply_batch(&[doc_ao.clone(), field_plain.clone()]).unwrap();
+    let (_d2, m2) = open_temp();
+    m2.apply_batch(&[field_plain, doc_ao]).unwrap();
+
+    let meta1 = m1.get_collection("shop", "events").unwrap();
+    let meta2 = m2.get_collection("shop", "events").unwrap();
+    assert_eq!(meta1.merge_policy, meta2.merge_policy);
+    assert_eq!(meta1.append_only, meta2.append_only);
+    assert_eq!((meta1.merge_policy, meta1.append_only), (MergePolicy::Field, false));
+
+    // Later HLC wins even when policy text is lexicographically smaller ("document" < "field").
+    let earlier_field = make_create(base - 2_000, MergePolicy::Field, false);
+    let later_doc_ao = make_create(base - 1_000, MergePolicy::Document, true);
+
+    let (_d3, m3) = open_temp();
+    m3.apply_batch(&[earlier_field.clone(), later_doc_ao.clone()]).unwrap();
+    let (_d4, m4) = open_temp();
+    m4.apply_batch(&[later_doc_ao, earlier_field]).unwrap();
+
+    let meta3 = m3.get_collection("shop", "events").unwrap();
+    let meta4 = m4.get_collection("shop", "events").unwrap();
+    assert_eq!(meta3.merge_policy, meta4.merge_policy);
+    assert_eq!(meta3.append_only, meta4.append_only);
+    assert_eq!((meta3.merge_policy, meta3.append_only), (MergePolicy::Document, true));
+}
+
+#[test]
+fn schema_15_build_refuses_schema_16_backup() {
+    let (_d_src, src) = open_temp();
+    let ao = src
+        .create_collection_with_options("shop", "events", MergePolicy::Document, None, true)
+        .unwrap();
+    src.insert(&ao, doc! { "_id": "e1", "v": 1 }).unwrap();
+
+    let mut backup = Vec::new();
+    src.backup_to(&mut backup, WalkScope::Request).unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let target = dest.path().join("restored.redb");
+    match crate::backup::restore_with(&target, &mut backup.as_slice(), &schema_15_build()) {
+        Err(StorageError::UnsupportedFormat { found: 16, expected: 15 }) => {}
+        other => panic!("expected schema-15 build to refuse schema-16 backup, got {other:?}"),
+    }
+    let left: Vec<_> =
+        std::fs::read_dir(dest.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "refused restore must write nothing: {left:?}");
+}
