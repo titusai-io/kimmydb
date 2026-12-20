@@ -155,6 +155,9 @@ pub struct VectorConfig {
     /// variable stay in this file. Each is held to the same policy a
     /// collection's own provider is.
     pub providers: BTreeMap<String, kimmy_core::ProviderConfig>,
+    /// Maximum active semantic subscriptions per collection (across active WebSocket semantic
+    /// watches and registered semantic webhooks). Default `64`.
+    pub max_semantic_subscriptions: usize,
 }
 
 impl Default for VectorConfig {
@@ -165,6 +168,7 @@ impl Default for VectorConfig {
             index_cache: IndexCacheConfig::default(),
             provider: ProviderPolicyConfig::default(),
             providers: BTreeMap::new(),
+            max_semantic_subscriptions: kimmy_api::semantic::DEFAULT_MAX_SEMANTIC_SUBSCRIPTIONS,
         }
     }
 }
@@ -1765,6 +1769,12 @@ impl Config {
                  graph would ever be built and every search would scan"
             );
         }
+        if self.vector.max_semantic_subscriptions == 0 {
+            anyhow::bail!(
+                "vector.max_semantic_subscriptions must be greater than zero; a cap of zero \
+                 refuses every semantic subscription"
+            );
+        }
         if self.storage.oplog_retention_secs == 0 {
             anyhow::bail!("storage.oplog_retention_secs must be greater than zero");
         }
@@ -2607,6 +2617,22 @@ mod tests {
             toml::from_str("[vector.index_cache]\nbuild_concurrency = 3\n").unwrap();
         assert_eq!(parsed.vector.index_cache.build_concurrency, 3);
         assert_eq!(parsed.vector.index_cache.max_bytes, kimmy_vector::DEFAULT_INDEX_CACHE_BYTES);
+    }
+
+    #[test]
+    fn vector_max_semantic_subscriptions_defaults_and_rejects_zero() {
+        let mut cfg = valid();
+        assert_eq!(cfg.vector.max_semantic_subscriptions, 64);
+        cfg.validate().unwrap();
+        cfg.vector.max_semantic_subscriptions = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("vector.max_semantic_subscriptions"), "{err}");
+        cfg.vector.max_semantic_subscriptions = 12;
+        cfg.validate().unwrap();
+        let parsed: Config =
+            toml::from_str("[vector]\nmax_semantic_subscriptions = 128\n").unwrap();
+        assert_eq!(parsed.vector.max_semantic_subscriptions, 128);
+        assert!(parsed.vector.worker_enabled);
     }
 
     #[test]

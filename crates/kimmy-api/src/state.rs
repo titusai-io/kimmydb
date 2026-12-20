@@ -160,6 +160,17 @@ pub struct AppState {
     /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a
     /// request whose time is short or long next to the bind's own look at the clock. Unset in a running node.
     pub(crate) out_stage_budget: parking_lot::Mutex<Option<std::time::Duration>>,
+    /// Per-collection cap on active semantic subscriptions (WebSocket semantic watches + registered
+    /// semantic webhooks). Set once at startup from `vector.max_semantic_subscriptions`; unset
+    /// reads as [`crate::semantic::DEFAULT_MAX_SEMANTIC_SUBSCRIPTIONS`].
+    pub(crate) max_semantic_subscriptions: std::sync::OnceLock<usize>,
+    /// Active WebSocket semantic watch counts per `(db, collection)`, maintained via RAII guards.
+    pub(crate) semantic_watches:
+        parking_lot::Mutex<std::collections::HashMap<(String, String), usize>>,
+    /// Semantic webhooks currently paused/invalidated because their collection's `VectorConfig`
+    /// changed or was removed, mapped from subscription id to the invalidated config fingerprint.
+    pub(crate) webhook_semantic_invalidated:
+        parking_lot::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 /// A peer that has been away longer than tombstone retention.
@@ -476,6 +487,20 @@ impl AppState {
     /// the node's pool (ADR-269).
     pub fn aggregate_limits(&self) -> kimmy_query::aggregate::Limits {
         self.aggregate_memory().limits()
+    }
+
+    /// Set the per-collection semantic subscription cap (`vector.max_semantic_subscriptions`).
+    /// Called once at startup; a second call is ignored.
+    pub fn set_max_semantic_subscriptions(&self, cap: usize) {
+        let _ = self.max_semantic_subscriptions.set(cap);
+    }
+
+    /// Maximum active semantic subscriptions allowed per collection.
+    pub fn max_semantic_subscriptions(&self) -> usize {
+        self.max_semantic_subscriptions
+            .get()
+            .copied()
+            .unwrap_or(crate::semantic::DEFAULT_MAX_SEMANTIC_SUBSCRIPTIONS)
     }
 
     /// Who may expire what, from here: the live members and what they said,

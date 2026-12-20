@@ -1143,6 +1143,27 @@ what a dot-product search means — so it is refused rather than redefined.
 
 ---
 
+## Semantic subscriptions
+
+In addition to on-demand search, collections with a vector configuration support
+push **semantic subscriptions** on both collection-scoped WebSocket
+[change streams](change-streams.md#semantic-subscriptions-semantic-and-semanticmatch)
+and [webhooks](webhooks.md#semantic-webhooks). Each subscription supplies
+either a `query` string (embedded once at subscribe/register time via the
+collection's server-side provider) or a raw `vector` of length `dim`, together
+with a mandatory `minScore` threshold (using the same higher-is-better
+`similarity` scale as `vector_search`) and an optional scalar `filter`. Newly
+embedded local and replicated chunks are evaluated in O(active subscriptions)
+per document embedding, emitting at most one `semanticMatch` event per document
+embedding (using the best-scoring chunk) on the parent collection without
+exposing `{coll}.__vectors`. Active semantic subscriptions support full oplog
+replay (`from_start` and `resume_after`), invalidate explicitly with
+`vectorConfigChanged` when the collection's `VectorConfig` changes or is
+removed, require `search` alongside `watch` or `webhook`, and are capped per
+collection by `vector.max_semantic_subscriptions` (default `64`).
+
+---
+
 ## What is not built
 
 Search also runs as the first stage of an [aggregation](aggregation.md#vectorsearch)

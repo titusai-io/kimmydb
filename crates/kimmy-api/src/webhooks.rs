@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::egress::EgressPolicy;
 use crate::error::ApiError;
+use crate::semantic::{ResolvedSemantic, SEMANTIC_MATCH, SemanticInput, VECTOR_CONFIG_CHANGED};
 use crate::state::{Auth, SharedState};
 
 /// System database and collection holding subscriptions.
@@ -55,6 +56,9 @@ pub enum WebhookOperation {
     /// A write a replacing `$out` made late (ADR-272). Opt-in only.
     #[serde(rename = "outReplaced")]
     OutReplaced,
+    /// A document whose embedded vector matched a semantic subscription's threshold. Opt-in only.
+    #[serde(rename = "semanticMatch")]
+    SemanticMatch,
 }
 
 impl WebhookOperation {
@@ -66,8 +70,9 @@ impl WebhookOperation {
             "delete" => Ok(Self::Delete),
             "conflictResolved" => Ok(Self::ConflictResolved),
             "outReplaced" => Ok(Self::OutReplaced),
+            "semanticMatch" => Ok(Self::SemanticMatch),
             other => Err(ApiError::bad_request(format!(
-                "unknown operation {other:?}; expected insert, update, replace, delete, conflictResolved or outReplaced"
+                "unknown operation {other:?}; expected insert, update, replace, delete, conflictResolved, outReplaced or semanticMatch"
             ))),
         }
     }
@@ -80,6 +85,7 @@ impl WebhookOperation {
             Self::Delete => "delete",
             Self::ConflictResolved => "conflictResolved",
             Self::OutReplaced => "outReplaced",
+            Self::SemanticMatch => SEMANTIC_MATCH,
         }
     }
 }
@@ -95,6 +101,8 @@ pub struct Subscription {
     pub operations: Vec<WebhookOperation>,
     /// Optional server-side filter predicate evaluated before delivery.
     pub filter: Option<Document>,
+    /// Optional resolved semantic subscription specification.
+    pub semantic: Option<ResolvedSemantic>,
     /// HMAC key for signing deliveries. Never returned after registration.
     pub secret: String,
     /// The receiver keeps a token (`receiverToken: true`): every delivery names where it stands, and it is sent the
@@ -122,6 +130,9 @@ impl Subscription {
         if let Some(filter) = &self.filter {
             doc.insert("filter", filter.clone());
         }
+        if let Some(semantic) = &self.semantic {
+            doc.insert("semantic", semantic.to_bson_doc());
+        }
         doc
     }
 
@@ -144,6 +155,9 @@ impl Subscription {
         if let Ok(filter) = doc.get_document("filter") {
             out["filter"] = crate::json::document_to_json(filter);
         }
+        if let Ok(semantic) = doc.get_document("semantic") {
+            out["semantic"] = ResolvedSemantic::to_public_json(semantic);
+        }
         out
     }
 }
@@ -162,6 +176,9 @@ pub struct RegisterRequest {
     /// Optional KimmyDB filter predicate evaluated server-side before delivery.
     #[serde(default, deserialize_with = "crate::json::non_null_field")]
     pub filter: Option<Value>,
+    /// Optional semantic subscription specification (`{ query | vector, minScore }`).
+    #[serde(default, deserialize_with = "crate::json::non_null_field")]
+    pub semantic: Option<Value>,
 }
 
 /// A nullable patch field distinguishing absent (keep existing), explicit `null`
@@ -196,12 +213,26 @@ pub struct UpdateRequest {
     /// Set or replace the server-side filter, or pass `null` to clear it.
     #[serde(default, deserialize_with = "deserialize_patch_field")]
     pub filter: PatchField<Value>,
+    /// Set or replace the semantic subscription specification, or pass `null` to clear it.
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub semantic: PatchField<Value>,
+}
+
+/// Look up the registry collection if it exists, without creating it.
+fn registry_if_any(state: &SharedState) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
+    match state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+            ..
+        })) => Ok(None),
+        Err(e) => Err(ApiError::from(e)),
+    }
 }
 
 /// Ensure the registry collection exists, and hand back its metadata.
 fn registry(state: &SharedState) -> Result<kimmy_storage::CollectionMeta, ApiError> {
-    match state.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION) {
-        Ok(meta) => Ok(meta),
+    match registry_if_any(state)? {
+        Some(meta) => Ok(meta),
         // `create_system_collection`, not `create_collection`: the `__` prefix
         // is reserved and the ordinary path refuses it ([ADR-017]), which is
         // what stops a user creating something that collides with an internal
@@ -210,8 +241,33 @@ fn registry(state: &SharedState) -> Result<kimmy_storage::CollectionMeta, ApiErr
         //
         // Created on first use rather than at startup, so a node that never
         // registers a webhook never grows the collection.
-        Err(_) => Ok(state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION)?),
+        None => Ok(state.engine.create_system_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION)?),
     }
+}
+
+/// Count registered semantic webhooks on `(db, coll)` for enforcing
+/// `vector.max_semantic_subscriptions`. Runs the registry walk under `kimmy_storage::blocking`.
+pub(crate) fn count_semantic_webhooks(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<usize, ApiError> {
+    let Some(meta) = registry_if_any(state)? else {
+        return Ok(0);
+    };
+    let mut count = 0usize;
+    kimmy_storage::blocking(|| {
+        state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_id, document| {
+            let matches = document.get_str("database").is_ok_and(|d| d == db)
+                && document.get_str("collection").is_ok_and(|c| c == coll)
+                && document.get_document("semantic").is_ok();
+            if matches {
+                count += 1;
+            }
+            Ok(true)
+        })
+    })?;
+    Ok(count)
 }
 
 /// A subscription id, unique without coordination.
@@ -238,23 +294,36 @@ pub async fn register(
     // The `webhook` action, not `watch`: this hands out an ongoing egress path
     // rather than a stream the caller holds. See `Action::Webhook`.
     auth.require(Action::Webhook, db, Some(coll))?;
-    // The collection has to exist. Registering against a name that does not
-    // would otherwise sit silently, delivering nothing, until someone noticed.
-    let collection = crate::exec::collection(state, db, coll)?;
-
-    // Checked here so a bad URL fails while the person who typed it is
-    // watching. It is checked again before every delivery, because a name that
-    // resolves publicly now can resolve inward later. The lookup runs on the
-    // blocking pool, so a resolver that does not answer holds this request,
-    // under the request's own deadline, and not the worker serving others.
-    policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
-
-    let operations = match &request.operations {
+    let mut operations = match &request.operations {
         Some(names) => {
             names.iter().map(|n| WebhookOperation::parse(n)).collect::<Result<Vec<_>, _>>()?
         }
         None => Vec::new(),
     };
+    let semantic_input = match &request.semantic {
+        Some(value) => {
+            auth.require(Action::Search, db, Some(coll))?;
+            if operations.is_empty() {
+                operations.push(WebhookOperation::SemanticMatch);
+            } else if !operations.contains(&WebhookOperation::SemanticMatch) {
+                return Err(ApiError::bad_request(
+                    "semantic subscription requires operations to include semanticMatch",
+                ));
+            }
+            Some(SemanticInput::from_json_value(value)?)
+        }
+        None => {
+            if operations.contains(&WebhookOperation::SemanticMatch) {
+                return Err(ApiError::bad_request(
+                    "operations includes semanticMatch, which requires the semantic field",
+                ));
+            }
+            None
+        }
+    };
+    // The collection has to exist. Registering against a name that does not
+    // would otherwise sit silently, delivering nothing, until someone noticed.
+    let collection = crate::exec::collection(state, db, coll)?;
     // `mergePolicy` is fixed at creation, so a `document` collection can never lose a write to a
     // field-level merge and a subscription to the event could only sit silent: refused, as every
     // request the node cannot honour is.
@@ -272,6 +341,31 @@ pub async fn register(
         None => None,
     };
 
+    let semantic = match semantic_input {
+        Some(input) => {
+            let Some(vec_config) = collection.vector.clone() else {
+                return Err(ApiError::bad_request(format!(
+                    "collection {coll:?} has no vector configuration; configure vectors before \
+                     creating a semantic webhook"
+                )));
+            };
+            crate::semantic::check_webhook_cap(state, db, coll)?;
+            Some(ResolvedSemantic::resolve(state, &vec_config, input).await?)
+        }
+        None => None,
+    };
+
+    // Checked here so a bad URL fails while the person who typed it is
+    // watching. It is checked again before every delivery, because a name that
+    // resolves publicly now can resolve inward later. The lookup runs on the
+    // blocking pool, so a resolver that does not answer holds this request,
+    // under the request's own deadline, and not the worker serving others.
+    policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
+
+    if semantic.is_some() {
+        crate::semantic::check_webhook_cap(state, db, coll)?;
+    }
+
     let subscription = Subscription {
         id: new_id(),
         database: db.to_string(),
@@ -279,6 +373,7 @@ pub async fn register(
         url: request.url.clone(),
         operations,
         filter,
+        semantic,
         secret: new_secret(),
         receiver_token: request.receiver_token,
         created_by: auth.principal().user.clone(),
@@ -364,6 +459,11 @@ fn listed_json(state: &SharedState, document: &Document) -> Value {
     if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
         listed["dropNoticeHeld"] = held;
     }
+    if let Some(id) = listed["id"].as_str()
+        && state.webhook_semantic_invalidated.lock().contains_key(id)
+    {
+        listed["semanticInvalidated"] = json!({ "reason": VECTOR_CONFIG_CHANGED });
+    }
     listed
 }
 
@@ -407,9 +507,10 @@ pub async fn update(
     if request.url.is_none()
         && request.operations.is_none()
         && matches!(request.filter, PatchField::Absent)
+        && matches!(request.semantic, PatchField::Absent)
     {
         return Err(ApiError::bad_request(
-            "at least one of url, operations, or filter must be provided",
+            "at least one of url, operations, filter, or semantic must be provided",
         ));
     }
 
@@ -433,6 +534,12 @@ pub async fn update(
         None => None,
     };
 
+    let wants_semantic = matches!(request.semantic, PatchField::Set(_))
+        || parsed_operations.as_ref().is_some_and(|ops| ops.contains(&SEMANTIC_MATCH));
+    if wants_semantic {
+        auth.require(Action::Search, db, Some(coll))?;
+    }
+
     let parsed_filter = match &request.filter {
         PatchField::Absent => PatchField::Absent,
         PatchField::Clear => PatchField::Clear,
@@ -442,6 +549,12 @@ pub async fn update(
         }
     };
 
+    let semantic_input = match &request.semantic {
+        PatchField::Absent => PatchField::Absent,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(value) => PatchField::Set(SemanticInput::from_json_value(value)?),
+    };
+
     let meta = registry(state)?;
     let key = kimmy_core::DocId::String(id.to_string());
     let belongs = |d: &Document| {
@@ -449,13 +562,36 @@ pub async fn update(
             && d.get_str("collection").is_ok_and(|x| x == coll)
     };
 
-    // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS egress work.
-    if !state.engine.get(&meta, &key)?.as_ref().is_some_and(belongs) {
+    // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS/embed work.
+    let Some(existing_doc) = state.engine.get(&meta, &key)?.filter(belongs) else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
-    }
+    };
+    let was_semantic = existing_doc.get_document("semantic").is_ok();
+
+    let resolved_semantic = match semantic_input {
+        PatchField::Absent => PatchField::Absent,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(input) => {
+            let collection = crate::exec::collection(state, db, coll)?;
+            let Some(vec_config) = collection.vector.clone() else {
+                return Err(ApiError::bad_request(format!(
+                    "collection {coll:?} has no vector configuration; configure vectors before \
+                     creating a semantic webhook"
+                )));
+            };
+            if !was_semantic {
+                crate::semantic::check_webhook_cap(state, db, coll)?;
+            }
+            PatchField::Set(ResolvedSemantic::resolve(state, &vec_config, input).await?)
+        }
+    };
 
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
+    }
+
+    if !was_semantic && matches!(resolved_semantic, PatchField::Set(_)) {
+        crate::semantic::check_webhook_cap(state, db, coll)?;
     }
 
     // Re-read and replace atomically under the single writer after any `.await` so a concurrent
@@ -480,6 +616,30 @@ pub async fn update(
                 doc.insert("filter", filter_doc.clone());
             }
         }
+        match &resolved_semantic {
+            PatchField::Absent => {}
+            PatchField::Clear => {
+                doc.remove("semantic");
+            }
+            PatchField::Set(sem) => {
+                doc.insert("semantic", sem.to_bson_doc());
+            }
+        }
+        let has_semantic = doc.get_document("semantic").is_ok();
+        let has_semantic_op = doc
+            .get_array("operations")
+            .map(|a| a.iter().any(|v| v.as_str() == Some(SEMANTIC_MATCH)))
+            .unwrap_or(false);
+        if has_semantic && !has_semantic_op {
+            return Err(kimmy_storage::StorageError::Core(kimmy_core::Error::InvalidQuery(
+                "semantic subscription requires operations to include semanticMatch".into(),
+            )));
+        }
+        if !has_semantic && has_semantic_op {
+            return Err(kimmy_storage::StorageError::Core(kimmy_core::Error::InvalidQuery(
+                "operations includes semanticMatch, which requires the semantic field".into(),
+            )));
+        }
         let outcome = scope.replace(&meta, &key, doc.clone(), false)?;
         if !outcome.matched {
             return Ok(None);
@@ -490,6 +650,9 @@ pub async fn update(
     let Some(updated) = updated else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
+    if !matches!(resolved_semantic, PatchField::Absent) {
+        state.webhook_semantic_invalidated.lock().remove(id);
+    }
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -573,6 +736,7 @@ mod tests {
             operations: None,
             receiver_token: false,
             filter: None,
+            semantic: None,
         };
 
         let turns_while_held = std::sync::Arc::new(AtomicUsize::new(0));
@@ -632,6 +796,7 @@ mod tests {
             operations: None,
             receiver_token: false,
             filter: None,
+            semantic: None,
         };
         let err = register(&state, &auth, "shop", "orders", &request, &policy).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
@@ -657,6 +822,7 @@ mod tests {
             url: "https://example.com/hook".into(),
             operations: vec![WebhookOperation::Insert],
             filter: Some(doc! { "status": "paid" }),
+            semantic: None,
             secret: "SUPERSECRETVALUE".into(),
             receiver_token: true,
             created_by: "root".into(),
@@ -773,6 +939,7 @@ mod tests {
                 operations: None,
                 receiver_token: false,
                 filter: None,
+                semantic: None,
             },
             &fast_policy,
         )
@@ -787,6 +954,7 @@ mod tests {
             url: Some("http://slow.example/new".into()),
             operations: None,
             filter: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
 
         let buf = Buf::default();
@@ -849,6 +1017,7 @@ mod tests {
                 operations: None,
                 receiver_token: false,
                 filter: None,
+                semantic: None,
             },
             &fast_policy,
         )
@@ -863,11 +1032,13 @@ mod tests {
             url: Some("http://updated.example/hook".into()),
             operations: None,
             filter: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
         let patch_filter = UpdateRequest {
             url: None,
             operations: None,
             filter: PatchField::Set(json!({ "status": "paid" })),
+            semantic: PatchField::Absent,
         };
 
         let (url_res, filter_res) = tokio::join!(

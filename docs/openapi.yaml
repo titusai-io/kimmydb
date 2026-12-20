@@ -3521,16 +3521,18 @@ paths:
                   type: array
                   description: |
                     Absent means every document operation: `insert`, `update`,
-                    `replace` and `delete`. `conflictResolved` and `outReplaced` are
-                    never in that default; a subscription is sent one only if it
-                    lists it, and only a collection whose `mergePolicy` is `field`
+                    `replace` and `delete` (or `["semanticMatch"]` when
+                    `semantic` is supplied). `conflictResolved`, `outReplaced`
+                    and `semanticMatch` are never implied by an ordinary
+                    subscription; a subscription is sent one only if it lists
+                    it, and only a collection whose `mergePolicy` is `field`
                     can be subscribed to `conflictResolved` (`400` otherwise).
                     `invalidate` is not an
                     operation to list: it is sent whatever this says (`400` if
                     listed).
                   items:
                     type: string
-                    enum: [insert, update, replace, delete, conflictResolved, outReplaced]
+                    enum: [insert, update, replace, delete, conflictResolved, outReplaced, semanticMatch]
                 receiverToken:
                   type: boolean
                   default: false
@@ -3554,6 +3556,25 @@ paths:
                     `operations`. Progress still advances past filtered-out
                     events. `null` is refused (`422`); invalid filters are
                     refused `400`.
+                semantic:
+                  type: object
+                  additionalProperties: false
+                  required: [minScore]
+                  description: |
+                    Optional semantic subscription specification (collection
+                    must have a vector configuration, and caller must hold both
+                    `webhook` and `search` actions). Supply either `query`
+                    (non-empty text, embedded once at registration via the
+                    collection's server-side provider; `400` on `byo`-only
+                    collections) or `vector` (length matching
+                    `VectorConfig.dim`), never both or neither. Evaluated with
+                    `AND` semantics when combined with `filter`.
+                  properties:
+                    query: { type: string }
+                    vector:
+                      type: array
+                      items: { type: number }
+                    minScore: { type: number }
       responses:
         "200":
           description: Registered. The secret appears here and nowhere else.
@@ -3570,7 +3591,7 @@ paths:
                     description: HMAC key for verifying deliveries. Shown once.
                   note: { type: string }
         "400":
-          description: A malformed URL, an unknown operation, an invalid filter, or a destination the egress policy refuses.
+          description: A malformed URL, an unknown operation, an invalid filter or semantic spec, missing vector config, or a destination the egress policy refuses.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3578,6 +3599,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429":
+          description: Collection semantic subscription cap (`vector.max_semantic_subscriptions`) reached.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "503": { $ref: "#/components/responses/ResolverBusy" }
 
   /v1/db/{db}/coll/{coll}/webhooks/{id}:
@@ -3611,13 +3637,20 @@ paths:
                   description: Replacement operation list (empty array means every document operation).
                   items:
                     type: string
-                    enum: [insert, update, replace, delete, conflictResolved, outReplaced]
+                    enum: [insert, update, replace, delete, conflictResolved, outReplaced, semanticMatch]
                 filter:
                   type: [object, "null"]
                   description: |
                     Replacement server-side filter predicate (subject to the
                     same validation and `$expr` depth/complexity bounds as
                     registration), or `null` to clear the filter.
+                semantic:
+                  type: [object, "null"]
+                  description: |
+                    Replacement semantic subscription specification (requires
+                    `search` action; re-embeds `query` once and refreshes the
+                    stored `VectorConfig` fingerprint to resume an invalidated
+                    semantic webhook), or `null` to clear it.
       responses:
         "200":
           description: Updated subscription (without its secret).
@@ -3625,7 +3658,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Webhook" }
         "400":
-          description: Empty update, malformed URL, unknown operation, invalid filter, or destination refused by egress policy.
+          description: Empty update, malformed URL, unknown operation, invalid filter or semantic spec, or destination refused by egress policy.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3633,6 +3666,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429":
+          description: Collection semantic subscription cap (`vector.max_semantic_subscriptions`) reached when enabling semantic matching.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "503": { $ref: "#/components/responses/ResolverBusy" }
     delete:
       tags: [webhooks]
@@ -3744,9 +3782,19 @@ paths:
           description: |
             Optional comma-separated list of operation names to deliver:
             `insert`, `update`, `replace`, `delete`, `conflictResolved`,
-            `outReplaced`, `uniqueViolation`, `unkeyedDocument`, or
-            `collectionReplaced`. `invalidate` is always delivered and cannot
-            be listed (`400`).
+            `outReplaced`, `uniqueViolation`, `unkeyedDocument`,
+            `collectionReplaced`, or `semanticMatch`. When `semantic` is
+            provided and `operations` is omitted, defaults to `semanticMatch`.
+            `invalidate` is always delivered and cannot be listed (`400`).
+        - name: semantic
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Optional URL-encoded JSON semantic subscription specification
+            (`{ "query": "...", "minScore": 0.8 }` or `{ "vector": [...],
+            "minScore": 0.8 }`). Collection scope only; requires both `watch`
+            and `search` actions and a collection `VectorConfig`.
       responses:
         "101":
           description: |
@@ -3754,8 +3802,9 @@ paths:
             text.
         "400":
           description: |
-            A malformed resume token, an invalid `filter` or `operations`
-            parameter, or a request that is not a WebSocket upgrade — a missing
+            A malformed resume token, an invalid `filter`, `operations` or
+            `semantic` parameter, missing vector configuration, or a request
+            that is not a WebSocket upgrade — a missing
             or wrong `Connection`, `Upgrade`, `Sec-WebSocket-Version` or
             `Sec-WebSocket-Key` header.
 
@@ -3776,6 +3825,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429":
+          description: Collection semantic subscription cap (`vector.max_semantic_subscriptions`) reached.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "410":
           description: |
             The resume point cannot be continued from, for one of two reasons:
@@ -5527,10 +5581,10 @@ components:
         url: { type: string }
         operations:
           type: array
-          description: Empty means every document operation; `conflictResolved` and `outReplaced` only if listed.
+          description: Empty means every document operation; `conflictResolved`, `outReplaced` and `semanticMatch` only if listed.
           items:
             type: string
-            enum: [insert, update, replace, delete, conflictResolved, outReplaced]
+            enum: [insert, update, replace, delete, conflictResolved, outReplaced, semanticMatch]
         receiverToken:
           type: boolean
           description: |
@@ -5541,6 +5595,29 @@ components:
           description: |
             Server-side filter predicate evaluated before delivery, present
             only when configured.
+        semantic:
+          type: object
+          description: |
+            Semantic subscription specification (`minScore` and either `query`
+            or `vector`), present only when configured.
+          required: [minScore]
+          properties:
+            minScore: { type: number }
+            query: { type: string }
+            vector:
+              type: array
+              items: { type: number }
+        semanticInvalidated:
+          type: object
+          description: |
+            Present only while a semantic webhook is paused because its
+            collection's `VectorConfig` changed or was removed. Cleared once
+            the subscription is updated via `PATCH`.
+          required: [reason]
+          properties:
+            reason:
+              type: string
+              const: vectorConfigChanged
         createdBy:
           type: string
           description: |
@@ -5871,6 +5948,47 @@ components:
               description: |
                 The stamp of the binding that became visible, formatted as `<hlc>-<node>-<epoch>`.
         - type: object
+          title: semanticMatch
+          description: |
+            A document whose newly embedded (or replayed) vector scored at least
+            the subscription's `minScore` (and satisfied any scalar `filter`).
+            Always emitted on the parent collection without exposing the
+            internal `{coll}.__vectors` shadow collection. Multi-chunk documents
+            emit at most once per embedding write using their highest-scoring
+            chunk.
+          required: [operationType, database, collection, documentKey, score, chunkIndex, vectorStamp, clusterTime]
+          properties:
+            eventId:
+              type: string
+              description: Webhooks only. Globally unique event identifier.
+            operationType:
+              const: semanticMatch
+            database: { type: string }
+            collection: { type: string }
+            documentKey:
+              type: object
+              properties:
+                _id: {}
+            document:
+              type: object
+              description: The parent document (omitted on webhooks only if a lone event exceeds `webhooks.max_payload_bytes`).
+            documentOmitted:
+              type: string
+              enum: [payloadTooLarge]
+            score:
+              type: number
+              description: Higher-is-better similarity score of the best-scoring chunk.
+            chunkIndex:
+              type: integer
+              description: Zero-based chunk index of the best-scoring chunk.
+            vectorStamp:
+              type: string
+              description: Stable deduplication stamp for the document embedding write.
+            resumeToken:
+              type: string
+              description: WebSocket `watch` only.
+            clusterTime: { type: string }
+        - type: object
           title: checkpoint
           description: |
             Emitted periodically on a filtered change stream (`filter` or
@@ -5953,6 +6071,7 @@ components:
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
                 | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed. To a webhook: the member holds a write as state, with no change to send for it (a page, a repair, a change delivered again, or a change retention removed before it could be sent), a receiver that keeps a token has lost it, or the receiver was not told yet of a rewind of the database (`kimmyd restore --until`) |
+                | `vectorConfigChanged` | Semantic subscriptions only. The collection's vector configuration changed (provider, model, metric, dimension, fields, or prefixes) or was disabled. Active WebSocket semantic watches close after this frame; semantic webhooks pause after delivering it once until updated via `PATCH` |
 
                 Treat an unrecognized value as "this stream is over", which is
                 what every value means. New ones are additive.

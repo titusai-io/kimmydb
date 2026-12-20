@@ -16,9 +16,9 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
  "note":"the secret is shown once and cannot be retrieved later"}
 ```
 
-`operations` is optional: absent or empty is `insert`, `update`, `replace` and `delete`. `conflictResolved` and `outReplaced` are the
-operations that are never implied: name one to be told of [lost writes](#lost-writes-conflictresolved) or of [writes a replacing `$out`
-made late](#lost-writes-outreplaced).
+`operations` is optional: absent or empty is `insert`, `update`, `replace` and `delete` (or `["semanticMatch"]` when `semantic` is supplied). `conflictResolved`, `outReplaced` and `semanticMatch` are the
+operations that are never implied by an ordinary subscription: name one to be told of [lost writes](#lost-writes-conflictresolved), [writes a replacing `$out`
+made late](#lost-writes-outreplaced), or [semantic matches](#semantic-webhooks).
 
 `filter` is optional: an ordinary KimmyDB filter object evaluated server-side
 before delivery, using the exact same predicate rules and `$expr` depth and
@@ -34,7 +34,7 @@ past them without sending empty batches. A filtered webhook is a notification
 feed, not a materialized view: an update that causes a document to stop matching
 is simply skipped.
 
-An existing subscription's `url`, `operations`, or `filter` can be updated in
+An existing subscription's `url`, `operations`, `filter`, or `semantic` specification can be updated in
 place without rotating its signing secret or resetting delivery progress:
 
 ```bash
@@ -43,8 +43,27 @@ curl -X PATCH https://node:7878/v1/db/shop/coll/orders/webhooks/$ID \
   -d '{"filter":{"status":"paid"}}'
 ```
 
-Pass `"filter": null` on `PATCH` to clear an existing filter. Invalid filters
-are refused `400 bad_request`.
+Pass `"filter": null` or `"semantic": null` on `PATCH` to clear an existing
+filter or semantic specification. Invalid filters or semantic specifications are
+refused `400 bad_request`.
+
+### Semantic webhooks
+
+A webhook on a collection with a [vector configuration](vectors.md) may include
+a `semantic` object (`{ "query": "...", "minScore": 0.8 }` or
+`{ "vector": [...], "minScore": 0.8 }`):
+
+```bash
+curl -X POST https://node:7878/v1/db/app/coll/alerts/webhooks \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"url":"https://example.com/hook","semantic":{"query":"disk outage","minScore":0.8},"filter":{"channel":"ops"}}'
+```
+
+- **Authorization:** requires both `webhook` and `search` on the collection (`403 forbidden` if `search` is missing, on both `POST` and `PATCH`).
+- **One-time query embedding:** when `semantic.query` is supplied, the server embeds it once at registration or `PATCH` time and stores the resolved vector and the collection's `VectorConfig` fingerprint in `__kimmy.__webhooks` so the dispatcher never calls the embedding provider during delivery.
+- **Event payload:** matching embeddings emit `operationType: "semanticMatch"` on the parent collection (never `{coll}.__vectors`), carrying `eventId`, `database`, `collection`, `documentKey`, `document` (omitted with `documentOmitted: "payloadTooLarge"` only if a lone event exceeds `webhooks.max_payload_bytes`), `score`, `chunkIndex`, `vectorStamp`, and `clusterTime`. Multi-chunk documents emit at most once per embedding write using the best-scoring chunk, and optional `filter` is applied with `AND` semantics.
+- **Vector configuration changes:** if the collection's vector configuration changes or is removed, the dispatcher stops scoring under the stale configuration, delivers a single `{"operationType": "invalidate", "reason": "vectorConfigChanged"}` event, marks `semanticInvalidated` in `GET /webhooks`, and pauses the subscription until updated via `PATCH`.
+- **Per-collection cap:** counted together with active WebSocket semantic watches against `vector.max_semantic_subscriptions` (default `64`; `429 rate_limited` past the cap).
 
 `receiverToken` is optional. `true` registers a receiver that keeps a token: every
 delivery names where the receiver stands ([Keeping a token](#keeping-a-token)), and it

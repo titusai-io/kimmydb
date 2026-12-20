@@ -65,9 +65,10 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     (
         ".vector_collection(",
         "vectors.rs",
-        6,
+        7,
         "vectors turned off and the graph's invalidation, the id; a client's vectors written and deleted, a count; a \
-         search and the document's vectors read, which drop what an owed walk will remove from what they answer",
+         search and the document's vectors read, which drop what an owed walk will remove from what they answer; \
+         semantic subscriptions opening their parent collection's vector shadow",
     ),
 ];
 

@@ -115,11 +115,13 @@ Each event is one JSON text frame:
 | `full_document=true` | Include the post-image on every event |
 | `filter=<json>` | Optional URL-encoded JSON filter evaluated server-side |
 | `operations=<csv>` | Optional comma-separated list of operation names to deliver |
+| `semantic=<json>` | Optional URL-encoded JSON semantic subscription (`{ query \| vector, minScore }`); collection scope only |
 
 `operationType` is `insert`, `update`, `replace`, `delete`, `uniqueViolation`,
 `unkeyedDocument`, `conflictResolved`, `outReplaced`, `collectionReplaced`,
-`checkpoint`, or `invalidate`. Requires the `watch` action on the collection —
-which is **not** implied by `read`. See [Security](security.md).
+`semanticMatch`, `checkpoint`, or `invalidate`. Requires the `watch` action on
+the collection — which is **not** implied by `read` (and also requires `search`
+when `semantic` is supplied). See [Security](security.md).
 
 ### Server-side filtering (`filter` and `operations`)
 
@@ -130,8 +132,9 @@ or unknown operation names).
 
 - **`operations`** is a comma-separated list of operation names: `insert`,
   `update`, `replace`, `delete`, `conflictResolved`, `outReplaced`,
-  `uniqueViolation`, `unkeyedDocument`, or `collectionReplaced`. `invalidate` is
-  always delivered regardless of `operations` and cannot be listed (`400`).
+  `uniqueViolation`, `unkeyedDocument`, `collectionReplaced`, or
+  `semanticMatch`. `invalidate` is always delivered regardless of `operations`
+  and cannot be listed (`400`).
 - **`filter`** is an ordinary KimmyDB filter (JSON-encoded and URL-escaped),
   subject to depth and node-count bounds (including `$expr`).
   - On `insert`, `update`, and `replace`, the filter is evaluated against the
@@ -162,6 +165,48 @@ or unknown operation names).
 ```
 
 Unfiltered streams never emit `checkpoint` frames.
+
+### Semantic subscriptions (`semantic` and `semanticMatch`)
+
+Collection-scoped `watch` (`/v1/db/{db}/coll/{coll}/watch`) accepts an optional
+`semantic` JSON query parameter (`400 bad_request` on database or cluster watch,
+or on a collection with no vector configuration):
+
+```json
+{ "query": "shipping delay", "minScore": 0.8 }
+```
+
+or with a pre-computed query vector matching the collection's configured `dim`:
+
+```json
+{ "vector": [0.12, -0.45, 0.88], "minScore": 0.8 }
+```
+
+- **Authorization:** requires both `watch` and `search` on the collection (`403 forbidden` otherwise).
+- **Query input:** supply either `query` (non-empty text, embedded once at handshake using the collection's server-side provider; `400` on `byo`-only collections) or `vector` (finite values with length matching `VectorConfig.dim`; `400` on width mismatch or non-finite values), never both or neither.
+- **`minScore`:** mandatory finite threshold evaluated with the same higher-is-better similarity convention as [Vector search](vectors.md) (`cosine`, `dot`, or negated `euclidean`).
+- **`operations`:** when `semantic` is supplied and `operations` is omitted, `operations` defaults to `semanticMatch` alone. Supplying `operations` with `semantic` requires `semanticMatch` to be listed (`400` otherwise); listing `semanticMatch` without `semantic` is also `400`.
+- **Combined scalar `filter`:** when both `filter` and `semantic` are set, a `semanticMatch` is emitted only when both `score >= minScore` and the parent document satisfies `filter`.
+- **Parent-collection events & multi-chunk deduplication:** newly embedded chunks (local or replicated) are scored against active semantic subscriptions in O(active subscriptions) without exposing the internal `{coll}.__vectors` shadow collection. A multi-chunk document emits at most once per embedding write using its highest-scoring chunk:
+
+```json
+{
+  "operationType": "semanticMatch",
+  "database": "app",
+  "collection": "messages",
+  "documentKey": { "_id": "msg-1" },
+  "document": { "_id": "msg-1", "body": "shipment delayed at port" },
+  "score": 0.94,
+  "chunkIndex": 1,
+  "vectorStamp": "1762300000000.0-…",
+  "resumeToken": "…",
+  "clusterTime": "1762300000000.1"
+}
+```
+
+- **Full oplog replay:** `from_start=true` and `resume_after=<token>` replay retained vector oplog entries using the same at-least-once resume-token contract as regular change streams, emitting `checkpoint` frames across skipped records.
+- **Vector configuration changes:** changing or disabling the collection's vector configuration invalidates active semantic streams with `{"operationType": "invalidate", "reason": "vectorConfigChanged"}` and closes the socket so clients re-subscribe with an updated `minScore` or query.
+- **Per-collection cap:** active semantic subscriptions (WebSocket semantic watches plus registered semantic webhooks) are bounded per collection by `vector.max_semantic_subscriptions` (default `64`; `429 rate_limited` past the cap).
 
 **On a `field` collection an event is what the member holds, not the write**
 ([ADR-277](decisions.md#adr-277--a-field-event-is-what-the-member-holds-and-an-ended-lifes-entry-is-sent-bare)). The
