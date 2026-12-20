@@ -1853,22 +1853,7 @@ impl Engine {
                 ));
             }
             let key = doc_key(&id)?;
-            let applied = self.apply_field_in_txn(txn, coll, entry, key, Some(id), position)?;
-            if position != Position::Hold
-                && coll.append_only
-                && matches!(entry.kind, OpKind::Update | OpKind::Replace)
-                && matches!(applied, RemoteApplied::Applied { .. } | RemoteApplied::Written { .. })
-            {
-                tracing::warn!(
-                    db = %coll.db,
-                    collection = %coll.name,
-                    op = ?entry.kind,
-                    stamp = ?entry.stamp,
-                    "applied replicated mutation to append-only collection"
-                );
-                txn.note_append_only_replicated_mutation();
-            }
-            return Ok(applied);
+            return self.apply_field_in_txn(txn, coll, entry, key, Some(id), position);
         }
 
         let key = doc_key(&id)?;
@@ -2200,6 +2185,17 @@ impl Engine {
         // together or not at all, and cost no commit of their own.
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
 
+        Self::note_append_only_replicated_mutation(txn, coll, entry, position);
+
+        Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
+    }
+
+    fn note_append_only_replicated_mutation(
+        txn: &WriteTxn<'_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        position: Position,
+    ) {
         if position != Position::Hold
             && coll.append_only
             && matches!(entry.kind, OpKind::Update | OpKind::Replace)
@@ -2213,8 +2209,6 @@ impl Engine {
             );
             txn.note_append_only_replicated_mutation();
         }
-
-        Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }
 
     /// The apply of one entry of a `field` collection (Step 3): the state the entry carries is
@@ -2720,6 +2714,7 @@ impl Engine {
             // The merged state moved and the document did not: the row is written (above), so the outcome
             // says so, and a page that commits only on a write commits it.
             let kept = self.field_entry_kept(txn, entry, position, true)?;
+            Self::note_append_only_replicated_mutation(txn, coll, entry, position);
             if let Some((named, fresh)) = to_mint {
                 self.append_own_loss_entries(txn, coll, &named, fresh)?;
             }
@@ -2776,6 +2771,7 @@ impl Engine {
         if !new_arrival && next.is_some() {
             self.mark_if_left_without_a_vector_in_txn(txn, coll, &id)?;
         }
+        Self::note_append_only_replicated_mutation(txn, coll, entry, position);
         Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }
 
