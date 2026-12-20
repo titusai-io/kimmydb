@@ -109,6 +109,25 @@ const _: () = {
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
+/// Maximum number of rounds one subscription may drain within a single dispatcher tick.
+///
+/// Each round delivers up to `BATCH` (64) events or scans up to `BATCH * 4` (256)
+/// oplog entries, so a single 2-second tick can drain up to 4,096 delivered events
+/// or 16,384 skipped/filtered entries per subscription while bounding per-subscription
+/// work so no single hot subscription can monopolise the dispatcher.
+const DEFAULT_MAX_ROUNDS_PER_TICK: usize = 64;
+
+/// Maximum wall-clock time a dispatcher tick spends starting follow-up drain rounds.
+///
+/// Kept strictly below [`TICK`] so the dispatcher returns to its `Waiting` phase and
+/// `stall_point` on cadence and stays within ADR-213 yielding bounds.
+const DEFAULT_TICK_DRAIN_BUDGET: Duration = Duration::from_millis(1_500);
+
+const _: () = {
+    assert!(DEFAULT_TICK_DRAIN_BUDGET.as_millis() < TICK.as_millis());
+    assert!(DEFAULT_MAX_ROUNDS_PER_TICK >= 1);
+};
+
 /// What one node will spend on delivery.
 ///
 /// Held together rather than passed as loose numbers so the dispatcher's
@@ -133,6 +152,14 @@ pub struct Limits {
     pub one_retry: Duration,
     /// How far ahead of this member's clock another member's may run (`storage.max_clock_skew_secs`).
     pub clock_difference: Duration,
+    /// Maximum rounds a single subscription may drain within one dispatcher tick.
+    ///
+    /// Caps per-subscription work per tick so a deep backlog on one subscription
+    /// cannot starve sibling subscriptions or monopolise the dispatcher.
+    pub max_rounds_per_tick: usize,
+    /// Maximum wall-clock time a single dispatcher tick spends starting follow-up
+    /// drain rounds after its first round.
+    pub tick_drain_budget: Duration,
 }
 
 impl Limits {
@@ -200,6 +227,8 @@ impl Default for Limits {
             dispatcher_pass: TICK,
             one_retry: DELIVERY_TIMEOUT + BACKOFF_MIN.saturating_mul(2) + TICK,
             clock_difference: Duration::from_millis(kimmy_storage::DEFAULT_MAX_CLOCK_SKEW_MS),
+            max_rounds_per_tick: DEFAULT_MAX_ROUNDS_PER_TICK,
+            tick_drain_budget: DEFAULT_TICK_DRAIN_BUDGET,
         }
     }
 }
@@ -2261,6 +2290,7 @@ fn keeping_alone(
         events: 0,
         ended_through: None,
         span: SpanTold::default(),
+        may_continue: false,
         job,
     }
 }
@@ -2349,6 +2379,7 @@ fn empty_delivery(
         events: 0,
         ended_through: None,
         span: SpanTold::default(),
+        may_continue: false,
         job,
     }
 }
@@ -2442,6 +2473,7 @@ fn bare_alone(
         events: 0,
         ended_through,
         span: span.clone(),
+        may_continue: false,
         job,
     }
 }
@@ -2716,7 +2748,10 @@ fn assemble(
         + out.events.iter().map(|e| e.to_string().len() + 1).sum::<usize>();
     let ahead = out.events.len();
 
-    for entry in entries.iter().take(BATCH) {
+    for entry in entries {
+        if out.events.len() - ahead >= BATCH {
+            break;
+        }
         let shown = if let Some(frame) = keeping {
             engine.shown_for_delivery(entry, frame.boundary)?
         } else if entry.kind.is_loss_record() {
@@ -3236,6 +3271,9 @@ struct Planned {
     /// what the records already told, or what the `invalidate` this delivery carries told. Unused for a keeping receiver,
     /// whose token carries it.
     span: SpanTold,
+    /// Whether this subscription may drain another window within the same tick once this
+    /// delivery is accepted and its progress recorded.
+    may_continue: bool,
 }
 
 /// The `to` token's size, estimated before the batch is chosen: a token over every origin it can carry, for the
@@ -3376,6 +3414,110 @@ fn heard_named(
     debug!(subscription = %plan.job.id, holds_none = belief.holds.is_empty(), "a webhook receiver named the token it holds");
 }
 
+/// Run one dispatcher tick over every subscription this node owns.
+///
+/// Executes an initial round across all owned subscriptions, then continues
+/// draining subscriptions that made strict forward progress and still have work
+/// remaining, bounded by [`Limits::max_rounds_per_tick`] per subscription and
+/// [`Limits::tick_drain_budget`] wall-clock time across the tick, yielding
+/// between rounds so other runtime tasks and sibling subscriptions are not
+/// starved.
+pub async fn dispatch_tick(
+    state: &SharedState,
+    client: &reqwest::Client,
+    policy: &EgressPolicy,
+    me: NodeId,
+    members: &BTreeSet<NodeId>,
+    backoff: &mut Backoff,
+    limits: Limits,
+) -> DispatchOutcome {
+    let owners = crate::ownership::Owners::over_set(me, members.clone());
+    dispatch_tick_owned(state, client, policy, &owners, backoff, limits).await
+}
+
+/// Result of one single plan-deliver-apply round.
+struct RoundReport {
+    outcome: DispatchOutcome,
+    /// Subscriptions that made strict forward progress and still have more work
+    /// ahead in the oplog, eligible for a follow-up round in the same tick.
+    more_work: std::collections::HashSet<String>,
+    /// True when the round ended early (node stopping, unreadable registry,
+    /// unwritable rewind document, or test `stop_after_accept` hook triggered).
+    stopped: bool,
+    local_faults: u64,
+    local_oks: u64,
+    read_failed: bool,
+    /// Max backlog (ms) measured across subscriptions in this round that are NOT
+    /// continuing into a follow-up round, carried across rounds of the same tick
+    /// so draining healthy subscriptions never hides a stalled sibling's backlog.
+    stalled_backlog_ms: u64,
+    /// Max backlog (ms) across all subscriptions measured in this round.
+    backlog_ms: u64,
+}
+
+/// [`dispatch_tick`], asking `owners` which subscriptions this member delivers.
+pub async fn dispatch_tick_owned(
+    state: &SharedState,
+    client: &reqwest::Client,
+    policy: &EgressPolicy,
+    owners: &crate::ownership::Owners,
+    backoff: &mut Backoff,
+    limits: Limits,
+) -> DispatchOutcome {
+    use kimmy_storage::class_step;
+    let max_rounds = limits.max_rounds_per_tick.max(1);
+    let started = std::time::Instant::now();
+    let mut total = DispatchOutcome::default();
+    let mut total_local_faults = 0u64;
+    let mut total_local_oks = 0u64;
+    let mut rounds_used: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut eligible: Option<std::collections::HashSet<String>> = None;
+    let mut carried_backlog_ms = 0u64;
+    let mut any_read_failed = false;
+
+    loop {
+        let round =
+            dispatch_round_owned(state, client, policy, owners, backoff, limits, eligible.as_ref())
+                .await;
+        total.delivered += round.outcome.delivered;
+        total.failed += round.outcome.failed;
+        total.skipped_not_owner += round.outcome.skipped_not_owner;
+        total.skipped_backoff += round.outcome.skipped_backoff;
+        total.refused += round.outcome.refused;
+        total_local_faults += round.local_faults;
+        total_local_oks += round.local_oks;
+        any_read_failed |= round.read_failed;
+
+        if round.stopped {
+            return total;
+        }
+
+        carried_backlog_ms = carried_backlog_ms.max(round.stalled_backlog_ms);
+        if !any_read_failed {
+            let effective_backlog_ms = carried_backlog_ms.max(round.backlog_ms);
+            state.metrics.set_webhook_backlog(effective_backlog_ms / 1_000);
+        }
+
+        let mut next_eligible = std::collections::HashSet::new();
+        for id in round.more_work {
+            let count = rounds_used.entry(id.clone()).or_insert(0);
+            *count += 1;
+            if *count < max_rounds {
+                next_eligible.insert(id);
+            }
+        }
+        if next_eligible.is_empty() || started.elapsed() >= limits.tick_drain_budget {
+            break;
+        }
+        eligible = Some(next_eligible);
+        tokio::task::yield_now().await;
+    }
+
+    class_step::cycle(total_local_faults > 0 && total_local_oks == 0);
+    total
+}
+
 /// Run one dispatch pass over every subscription this node owns.
 ///
 /// Exposed rather than buried in the loop so a test can drive a single pass
@@ -3410,9 +3552,32 @@ pub async fn dispatch_once_owned(
     backoff: &mut Backoff,
     limits: Limits,
 ) -> DispatchOutcome {
+    let round = dispatch_round_owned(state, client, policy, owners, backoff, limits, None).await;
+    if round.stopped {
+        return round.outcome;
+    }
+    if !round.read_failed {
+        state.metrics.set_webhook_backlog(round.backlog_ms / 1_000);
+    }
+    kimmy_storage::class_step::cycle(round.local_faults > 0 && round.local_oks == 0);
+    round.outcome
+}
+
+/// One plan-deliver-apply round over either all owned subscriptions (`only_subscriptions == None`)
+/// or the subset eligible for a follow-up drain round within the same tick.
+async fn dispatch_round_owned(
+    state: &SharedState,
+    client: &reqwest::Client,
+    policy: &EgressPolicy,
+    owners: &crate::ownership::Owners,
+    backoff: &mut Backoff,
+    limits: Limits,
+    only_subscriptions: Option<&std::collections::HashSet<String>>,
+) -> RoundReport {
     use kimmy_storage::class_step::{self, Phase};
     let mut outcome = DispatchOutcome::default();
     let mut planned: Vec<Planned> = Vec::new();
+    let mut more_work: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The class's heartbeat for this pass (ADR-213): what it did locally, so a
     // pass that failed locally and succeeded at nothing is a bad cycle, and how
     // many subscriptions it owns.
@@ -3423,7 +3588,7 @@ pub async fn dispatch_once_owned(
     // The backlog, gathered as the pass already walks the registry rather
     // than recomputed on every `/metrics` scrape. The subscription counts are
     // read at the scrape instead (ADR-187).
-    let mut backlog_ms = 0u64;
+    let mut sub_backlogs: Vec<(String, u64)> = Vec::new();
     let now_ms = kimmy_storage::physical_now_ms();
 
     // --- Phase 1: plan, serially -------------------------------------------
@@ -3521,10 +3686,15 @@ pub async fn dispatch_once_owned(
                 state.webhook_unreachable.lock().remove(&job.id);
                 state.webhook_drop_holds.lock().remove(&job.id);
                 state.webhook_read_again_places.lock().remove(&job.id);
-                outcome.skipped_not_owner += 1;
+                if only_subscriptions.is_none() {
+                    outcome.skipped_not_owner += 1;
+                }
                 continue;
             }
             owned_jobs += 1;
+            if only_subscriptions.is_some_and(|only| !only.contains(&job.id)) {
+                continue;
+            }
 
             // **T and visible physicals**: what this member holds of the collection's removals,
             // replacements, and served physical intervals, read FIRST in the subscription's pass,
@@ -3941,7 +4111,7 @@ pub async fn dispatch_once_owned(
                 // The resume point's age is the honest approximation available
                 // without reading the oplog.
                 if let Some(from) = behind {
-                    backlog_ms = backlog_ms.max(now_ms.saturating_sub(from.wall_ms));
+                    sub_backlogs.push((job.id.clone(), now_ms.saturating_sub(from.wall_ms)));
                 }
                 outcome.skipped_backoff += 1;
                 continue;
@@ -4145,14 +4315,14 @@ pub async fn dispatch_once_owned(
             let held_at: Option<Hlc> = waiting.map(|at| {
                     let held = scanned[at].stamp;
                     debug!(subscription = %job.id, entry = %stamp_event_id(&held), "a write into a replacement collection waits for its binding to reach this member");
-                    backlog_ms = backlog_ms.max(now_ms.saturating_sub(held.hlc.wall_ms));
+                    sub_backlogs.push((job.id.clone(), now_ms.saturating_sub(held.hlc.wall_ms)));
                     end = WindowEnd::Before(held);
                     scanned.truncate(at);
                     held.hlc
                 });
             let undelivered_wanted = scanned.iter().filter(owed).count();
-            let mut batch: Vec<OplogEntry> =
-                scanned.iter().filter(owed).take(BATCH).cloned().collect();
+            let mut batch: Vec<OplogEntry> = scanned.iter().filter(owed).cloned().collect();
+            let mut drop_held = false;
             // **The drop's `invalidate`: ORDER, NOT OMISSION** (rules 2 and 3, hold (a); the ONE site of the cut, T).
             // While it is owed:
             // - every wanted, undelivered entry at or below T under the cap goes FIRST, in the window's order: the
@@ -4184,6 +4354,7 @@ pub async fn dispatch_once_owned(
                     // The window's search sees only what the window scanned: the held list answers for what stands below
                     // where it started.
                     let held = held.or(waited_for);
+                    drop_held = held.is_some();
                     if held.is_none() && past {
                         // The place, carried over what this window scanned short of what still goes after the event.
                         let mut place = progress.clone();
@@ -4290,6 +4461,9 @@ pub async fn dispatch_once_owned(
                         Ok(()) => {
                             local_oks += 1;
                             class_step::ok();
+                            if !exhausted && held_at.is_none() && !drop_held && scan != progress {
+                                more_work.insert(job.id.clone());
+                            }
                         }
                         Err(e) => {
                             warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
@@ -4364,11 +4538,14 @@ pub async fn dispatch_once_owned(
                     ));
                     continue;
                 }
-                let stale = now_ms.saturating_sub(from.wall_ms)
-                    >= limits.progress_heartbeat.as_millis() as u64
-                    && !(matches!(end, WindowEnd::Exhausted)
-                        && backoff.wrote_within(&job.id, limits.progress_heartbeat));
+                let full_unwanted_window = !exhausted && held_at.is_none() && !drop_held;
+                let stale = full_unwanted_window
+                    || (now_ms.saturating_sub(from.wall_ms)
+                        >= limits.progress_heartbeat.as_millis() as u64
+                        && !(matches!(end, WindowEnd::Exhausted)
+                            && backoff.wrote_within(&job.id, limits.progress_heartbeat)));
                 if stale {
+                    let before_progress = progress.clone();
                     // Only what was scanned at or below the cap: above it, an entry this pass does not plan.
                     for entry in &scanned {
                         if entry.stamp.hlc <= cap.get(entry.stamp.origin()) {
@@ -4384,6 +4561,9 @@ pub async fn dispatch_once_owned(
                             backoff.note_wrote(&job.id);
                             local_oks += 1;
                             class_step::ok();
+                            if full_unwanted_window && progress != before_progress {
+                                more_work.insert(job.id.clone());
+                            }
                         }
                         Err(e) => {
                             warn!(subscription = %job.id, error = %e, "could not record webhook progress");
@@ -4475,6 +4655,12 @@ pub async fn dispatch_once_owned(
                                 Ok(()) => {
                                     local_oks += 1;
                                     class_step::ok();
+                                    if held_at.is_none()
+                                        && (!exhausted || taken < undelivered_wanted)
+                                        && scan != progress
+                                    {
+                                        more_work.insert(job.id.clone());
+                                    }
                                 }
                                 Err(e) => {
                                     warn!(subscription = %job.id, error = %e, "could not record a webhook's coverage");
@@ -4486,6 +4672,7 @@ pub async fn dispatch_once_owned(
                         continue;
                     }
                 } else {
+                    let before_progress = progress.clone();
                     for stamp in &assembled.stamps {
                         progress.observe(*stamp);
                     }
@@ -4495,6 +4682,12 @@ pub async fn dispatch_once_owned(
                             backoff.note_wrote(&job.id);
                             local_oks += 1;
                             class_step::ok();
+                            if held_at.is_none()
+                                && (!exhausted || taken < undelivered_wanted)
+                                && progress != before_progress
+                            {
+                                more_work.insert(job.id.clone());
+                            }
                         }
                         Err(e) => {
                             warn!(subscription = %job.id, error = %e, "could not record webhook progress");
@@ -4511,7 +4704,8 @@ pub async fn dispatch_once_owned(
             // fully caught-up subscription report a backlog that grows with the
             // clock, which is an alert firing for a webhook that is working.
             if let Some(oldest) = batch.first() {
-                backlog_ms = backlog_ms.max(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms));
+                sub_backlogs
+                    .push((job.id.clone(), now_ms.saturating_sub(oldest.stamp.hlc.wall_ms)));
             }
             if leads {
                 assembled.told = Some(pays.told.clone());
@@ -4522,6 +4716,8 @@ pub async fn dispatch_once_owned(
                     keeping_delivery(state, &job, from, assembled, &progress, &cap, through)
                 }
             };
+            let may_continue =
+                !leads && held_at.is_none() && (!exhausted || taken < undelivered_wanted);
             planned.push(Planned {
                 job,
                 progress,
@@ -4531,6 +4727,7 @@ pub async fn dispatch_once_owned(
                 events,
                 ended_through: told,
                 span: if leads { pays.told } else { span },
+                may_continue,
             });
         }
         // The owner checks ran: what this member owns, and a plan that read what it
@@ -4539,11 +4736,16 @@ pub async fn dispatch_once_owned(
         false
     });
     if ended {
-        return outcome;
-    }
-
-    if !read_failed {
-        state.metrics.set_webhook_backlog(backlog_ms / 1_000);
+        return RoundReport {
+            outcome,
+            more_work,
+            stopped: true,
+            local_faults,
+            local_oks,
+            read_failed,
+            stalled_backlog_ms: 0,
+            backlog_ms: 0,
+        };
     }
 
     // --- Phase 2: deliver, concurrently under a bound ----------------------
@@ -4597,6 +4799,7 @@ pub async fn dispatch_once_owned(
         };
         match result {
             Ok(()) => {
+                let before_progress = plan.progress.clone();
                 for stamp in &plan.delivery.stamps {
                     plan.progress.observe(*stamp);
                 }
@@ -4611,7 +4814,16 @@ pub async fn dispatch_once_owned(
                 }
                 #[cfg(test)]
                 if backoff.stop_after_accept.as_ref().is_some_and(|stop| stop()) {
-                    return outcome;
+                    return RoundReport {
+                        outcome,
+                        more_work,
+                        stopped: true,
+                        local_faults,
+                        local_oks,
+                        read_failed,
+                        stalled_backlog_ms: 0,
+                        backlog_ms: 0,
+                    };
                 }
                 // Recorded only after the endpoint accepted it. Recording first
                 // would turn a failed delivery into a silently skipped event. A keeping receiver's record keeps the
@@ -4651,6 +4863,13 @@ pub async fn dispatch_once_owned(
                         backoff.note_wrote(&plan.job.id);
                         local_oks += 1;
                         class_step::ok();
+                        let advanced = match &plan.delivery.keeping {
+                            Some(keeping) => keeping.delivered != before_progress,
+                            None => plan.progress != before_progress,
+                        };
+                        if plan.may_continue && advanced {
+                            more_work.insert(plan.job.id.clone());
+                        }
                     }
                     // A `record_progress` error after a delivery that landed: this
                     // member's store, so a local fault.
@@ -4709,9 +4928,23 @@ pub async fn dispatch_once_owned(
             }
         }
     }
-    // A pass in which local steps failed and none succeeded is a bad cycle.
-    class_step::cycle(local_faults > 0 && local_oks == 0);
-    outcome
+    let backlog_ms = sub_backlogs.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
+    let stalled_backlog_ms = sub_backlogs
+        .iter()
+        .filter(|(id, _)| !more_work.contains(id))
+        .map(|(_, ms)| *ms)
+        .max()
+        .unwrap_or(0);
+    RoundReport {
+        outcome,
+        more_work,
+        stopped: false,
+        local_faults,
+        local_oks,
+        read_failed,
+        stalled_backlog_ms,
+        backlog_ms,
+    }
 }
 
 /// Why a delivery failed.
@@ -4944,7 +5177,7 @@ pub async fn run(
         // The pass itself always runs on the tick. Backoff is held per
         // subscription inside it, so a failing endpoint delays only its own
         // deliveries and every other subscription keeps its cadence.
-        dispatch_once_owned(&state, &client, &policy, &owners, &mut backoff, limits).await;
+        dispatch_tick_owned(&state, &client, &policy, &owners, &mut backoff, limits).await;
         // At the task's own `Waiting` point: where the test switch's stall blocks,
         // and where the heartbeat's phase says it is between passes.
         class_step::phase(Phase::Waiting);
@@ -15070,6 +15303,594 @@ pub(crate) mod tests {
         assert!(
             wait(&an_entry_of(at(other, 150), x), &bound, &[]),
             "another origin's, above the binding: yes"
+        );
+    }
+
+    async fn a_tick_under(
+        state: &SharedState,
+        me: NodeId,
+        backoff: &mut Backoff,
+        limits: Limits,
+    ) -> DispatchOutcome {
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let client = client(&policy).unwrap();
+        dispatch_tick(state, &client, &policy, me, &BTreeSet::new(), backoff, limits).await
+    }
+
+    /// A single dispatcher tick drains more than 2,000 non-matching and filtered-out rows
+    /// (far past one `BATCH * 4 = 256` window) for both tokenless and keeping subscriptions,
+    /// without sending empty HTTP batches, and delivers the trailing matching event in the same tick.
+    #[tokio::test]
+    async fn tick_drain_skips_over_two_thousand_filtered_and_unwanted_rows_in_one_tick() {
+        const SKIP_COUNT: i64 = 2_200;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let orders = state.engine.create_collection("shop", "orders").unwrap();
+        let quiet_orders = state.engine.create_collection("shop", "quiet_orders").unwrap();
+        let clicks = state.engine.create_collection("shop", "clicks").unwrap();
+
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        let (quiet_addr, quiet_rx) = a_telling_receiver().await;
+
+        let mut keep_filtered = a_hook_listing(keep_addr, &["insert"]);
+        keep_filtered.insert("filter", bson::doc! { "tier": "vip" });
+        register_seeded(&state, "wh_tick_keep_filter", keep_filtered);
+
+        let mut bare_filtered = a_tokenless_hook_listing(bare_addr, &["insert"]);
+        bare_filtered.insert("filter", bson::doc! { "tier": "vip" });
+        register_seeded(&state, "wh_tick_bare_filter", bare_filtered);
+
+        register_seeded(
+            &state,
+            "wh_tick_bare_quiet",
+            bson::doc! {
+                "url": format!("http://{quiet_addr}/hook"),
+                "secret": "s",
+                "database": "shop",
+                "collection": "quiet_orders",
+                "operations": ["insert"],
+                "receiverToken": false,
+            },
+        );
+
+        // 2,200 non-matching rows in `orders` (filtered out by `EventFilter`) and 2,200 rows in
+        // `clicks` (unwanted collection), followed by a single matching `vip` order and a single
+        // insert into `quiet_orders`.
+        for i in 0..SKIP_COUNT {
+            state.engine.insert(&orders, bson::doc! { "_id": i, "tier": "standard" }).unwrap();
+        }
+        for i in 0..SKIP_COUNT {
+            state.engine.insert(&clicks, bson::doc! { "_id": i }).unwrap();
+        }
+        state.engine.insert(&orders, bson::doc! { "_id": 99_999i64, "tier": "vip" }).unwrap();
+        state.engine.insert(&quiet_orders, bson::doc! { "_id": 77_777i64 }).unwrap();
+
+        let mut backoff = Backoff::default();
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, Limits::default()).await;
+        assert_eq!(outcome.failed, 0, "no delivery failures expected: {outcome:?}");
+
+        // Keeping filtered webhook: 1 HTTP delivery carrying only the VIP order.
+        assert_eq!(
+            keep_rx.heard().len(),
+            1,
+            "keeping filtered webhook must not send empty HTTP batches: {:?}",
+            summary(&keep_rx.heard())
+        );
+        let keep_ids: Vec<_> =
+            keep_rx.applied().iter().map(|e| e["documentKey"]["_id"].clone()).collect();
+        assert_eq!(
+            keep_ids,
+            vec![serde_json::json!(99_999)],
+            "keeping filtered webhook must deliver only the trailing VIP order in one tick"
+        );
+
+        // Tokenless filtered webhook: only the VIP order delivered, progress covers the tail.
+        let bare_events = bare_rx.told_from(0);
+        let bare_ids: Vec<_> =
+            bare_events.iter().map(|e| e["documentKey"]["_id"].clone()).collect();
+        assert_eq!(
+            bare_ids,
+            vec![serde_json::json!(99_999)],
+            "tokenless filtered webhook must deliver only the trailing VIP order in one tick"
+        );
+
+        // Tokenless quiet webhook on `quiet_orders` crossed all 4,400+ unwanted rows (`orders` +
+        // `clicks`) in one tick and delivered its single trailing insert.
+        let quiet_events = quiet_rx.told_from(0);
+        let quiet_ids: Vec<_> =
+            quiet_events.iter().map(|e| e["documentKey"]["_id"].clone()).collect();
+        assert_eq!(
+            quiet_ids,
+            vec![serde_json::json!(77_777)],
+            "quiet tokenless webhook must cross 4,400+ unwanted rows and deliver its trailing insert in one tick: got {:?}",
+            quiet_ids
+        );
+    }
+
+    /// A single dispatcher tick drains more than 2,000 matching events to a fast mock receiver
+    /// (both tokenless and keeping) in exact oplog order with zero duplicates.
+    #[tokio::test]
+    async fn tick_drain_delivers_over_two_thousand_matching_events_in_one_tick() {
+        const TOTAL: i64 = 2_050;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let orders = state.engine.create_collection("shop", "orders").unwrap();
+
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        register_seeded(&state, "wh_tick_match_keep", a_hook_listing(keep_addr, &["insert"]));
+        register_seeded(
+            &state,
+            "wh_tick_match_bare",
+            a_tokenless_hook_listing(bare_addr, &["insert"]),
+        );
+
+        for i in 0..TOTAL {
+            state.engine.insert(&orders, bson::doc! { "_id": i, "seq": i }).unwrap();
+        }
+
+        let mut backoff = Backoff::default();
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, Limits::default()).await;
+        assert_eq!(outcome.failed, 0, "no failures expected: {outcome:?}");
+        assert_eq!(
+            outcome.delivered,
+            (TOTAL * 2) as usize,
+            "both subscriptions must deliver all {TOTAL} events in one tick: {outcome:?}"
+        );
+
+        let keep_ids: Vec<i64> =
+            keep_rx.applied().iter().map(|e| e["documentKey"]["_id"].as_i64().unwrap()).collect();
+        let expected: Vec<i64> = (0..TOTAL).collect();
+        assert_eq!(keep_ids, expected, "keeping receiver must get all events in order, once");
+
+        let bare_ids: Vec<i64> = bare_rx
+            .told_from(0)
+            .iter()
+            .map(|e| e["documentKey"]["_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(bare_ids, expected, "tokenless receiver must get all events in order, once");
+    }
+
+    /// Per-subscription round cap and wall-clock tick drain budget bound work per tick so a
+    /// deep backlog on one subscription stops cleanly and sibling subscriptions are never starved.
+    #[tokio::test]
+    async fn tick_drain_respects_round_cap_and_budget_without_starving_siblings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // --- Part 1: per-subscription round cap ---
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let hot = state.engine.create_collection("shop", "hot").unwrap();
+        let sibling = state.engine.create_collection("shop", "sibling").unwrap();
+
+        let (hot_addr, hot_rx) = a_telling_receiver().await;
+        let (sib_addr, sib_rx) = a_telling_receiver().await;
+        register_seeded(
+            &state,
+            "wh_a_hot",
+            bson::doc! {
+                "url": format!("http://{hot_addr}/hook"),
+                "secret": "s",
+                "database": "shop",
+                "collection": "hot",
+                "operations": ["insert"],
+                "receiverToken": false,
+            },
+        );
+        register_seeded(
+            &state,
+            "wh_z_sibling",
+            bson::doc! {
+                "url": format!("http://{sib_addr}/hook"),
+                "secret": "s",
+                "database": "shop",
+                "collection": "sibling",
+                "operations": ["insert"],
+                "receiverToken": false,
+            },
+        );
+
+        for i in 0..500i64 {
+            state.engine.insert(&hot, bson::doc! { "_id": i }).unwrap();
+        }
+        for i in 0..5i64 {
+            state.engine.insert(&sibling, bson::doc! { "_id": i }).unwrap();
+        }
+
+        let mut backoff = Backoff::default();
+        let capped = Limits { max_rounds_per_tick: 3, ..Limits::default() };
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, capped).await;
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(
+            hot_rx.told_from(0).len(),
+            3 * BATCH,
+            "hot subscription must stop cleanly at max_rounds_per_tick (3 * 64 = 192)"
+        );
+        assert_eq!(
+            sib_rx.told_from(0).len(),
+            5,
+            "sibling subscription must receive all 5 events on the same tick without starvation"
+        );
+
+        // --- Part 2: wall-clock tick drain budget ---
+        let dir2 = tempfile::tempdir().unwrap();
+        let state2 = crate::state::tests::a_state(&dir2);
+        let hot2 = state2.engine.create_collection("shop", "hot").unwrap();
+        let sib2 = state2.engine.create_collection("shop", "sibling").unwrap();
+
+        // Slow-ish receiver (35 ms per response) so a 50 ms budget stops after 1-2 rounds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_hits_srv = Arc::clone(&slow_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let slow_hits_srv = Arc::clone(&slow_hits_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    slow_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let (sib2_addr, sib2_rx) = a_telling_receiver().await;
+        register_seeded(
+            &state2,
+            "wh_a_slow_hot",
+            bson::doc! {
+                "url": format!("http://{slow_addr}/hook"),
+                "secret": "s",
+                "database": "shop",
+                "collection": "hot",
+                "operations": ["insert"],
+                "receiverToken": false,
+            },
+        );
+        register_seeded(
+            &state2,
+            "wh_z_fast_sib",
+            bson::doc! {
+                "url": format!("http://{sib2_addr}/hook"),
+                "secret": "s",
+                "database": "shop",
+                "collection": "sibling",
+                "operations": ["insert"],
+                "receiverToken": false,
+            },
+        );
+        for i in 0..5i64 {
+            state2.engine.insert(&sib2, bson::doc! { "_id": i }).unwrap();
+        }
+        for i in 0..500i64 {
+            state2.engine.insert(&hot2, bson::doc! { "_id": i }).unwrap();
+        }
+        let mut backoff2 = Backoff::default();
+        let budgeted = Limits {
+            max_rounds_per_tick: 64,
+            tick_drain_budget: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let outcome2 = a_tick_under(&state2, node(0xAA), &mut backoff2, budgeted).await;
+        assert_eq!(outcome2.failed, 0);
+        let slow_batches = slow_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&slow_batches),
+            "budget must stop draining early instead of sending all 8 batches: got {slow_batches}"
+        );
+        assert_eq!(
+            sib2_rx.told_from(0).len(),
+            5,
+            "fast sibling must still get all 5 events on the same budgeted tick"
+        );
+    }
+
+    /// A delivery failure (HTTP 500) stops draining that subscription immediately within the tick,
+    /// enters backoff, does not retry-storm, and leaves progress unmoved.
+    #[tokio::test]
+    async fn tick_drain_stops_immediately_on_http_500_without_retry_storm() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let orders = state.engine.create_collection("shop", "orders").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_srv = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 500 ERR\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        register_seeded(&state, "wh_tick_500", a_tokenless_hook_listing(fail_addr, &["insert"]));
+        let progress_before = union_progress(&state, "wh_tick_500").unwrap();
+        for i in 0..500i64 {
+            state.engine.insert(&orders, bson::doc! { "_id": i }).unwrap();
+        }
+
+        let mut backoff = Backoff::default();
+        let outcome = a_tick_under(&state, node(0xAA), &mut backoff, Limits::default()).await;
+        assert_eq!(outcome.failed, 1, "exactly one failed attempt: {outcome:?}");
+        assert_eq!(outcome.delivered, 0);
+        assert_eq!(
+            outcome.skipped_backoff, 0,
+            "failed subscription must stop immediately and not be re-planned within the same tick"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "HTTP 500 must stop draining immediately with no retry storm within the tick"
+        );
+        assert_eq!(backoff.failure_count("wh_tick_500"), 1, "subscription entered backoff");
+        assert_eq!(
+            union_progress(&state, "wh_tick_500").unwrap(),
+            progress_before,
+            "progress must not advance on delivery failure"
+        );
+    }
+
+    /// Draining stops immediately on `waits_for_a_binding` (no spin loop across the tick cap),
+    /// keeps progress strictly below the held write, and delivers once the binding arrives.
+    #[tokio::test]
+    async fn tick_drain_stops_on_waits_for_a_binding_without_spinning() {
+        let (sd, cd, ad) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let s = crate::state::tests::a_state(&sd);
+        let author = crate::state::tests::a_state(&cd);
+        let a = crate::state::tests::a_state(&ad);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let clicks = s.engine.create_collection("shop", "clicks").unwrap();
+        a_moment();
+        write_visible_order(&s, 1, "identity");
+        a_moment();
+
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        register_seeded(&s, "wh_tick_bind", hook_for(keep_addr, true));
+
+        // 600 unwanted rows (more than two 256-row windows) written BEFORE the held stage write
+        // so their HLC stamps sort ahead of the held write in the oplog.
+        for i in 0..600i64 {
+            s.engine.insert(&clicks, bson::doc! { "_id": i }).unwrap();
+        }
+        a_moment();
+
+        let (stage, stage_entries) =
+            replicate_unbound_stage(&a, &author, "orders.__stg.tickhold", 10, "staged");
+        let t2 = bind_orders_stage(&a, &author, &stage_entries, &stage.name);
+        let bind = the_binding_in(&a);
+        a_moment();
+        let post = write_visible_order(&a, 77, "post-flip-on-A");
+        assert!(post.stamp.hlc > t2 && post.collection == stage.id);
+
+        apply_entries_to(&s.engine, &stage_entries);
+        apply_entries_to(&s.engine, std::slice::from_ref(&post));
+        // Add more than one 256-row window of trailing entries AFTER the held write so the window
+        // containing the held write is NOT exhausted (`!exhausted && held_at.is_some()`).
+        a_moment();
+        for i in 600..900i64 {
+            s.engine.insert(&clicks, bson::doc! { "_id": i }).unwrap();
+        }
+
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scans_hook = Arc::clone(&scans);
+        let mut backoff = Backoff::default().with_before_scan_hook(move || {
+            scans_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let me = node(0x68);
+        a_tick_under(&s, me, &mut backoff, Limits::default()).await;
+
+        let scan_count = scans.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (3..=5).contains(&scan_count),
+            "must drain the 600 unwanted rows (~3 windows) and stop immediately on waits_for_a_binding without spinning to 64: got {scan_count} scans"
+        );
+        assert!(
+            !keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 77),
+            "held write must not be delivered before binding arrives"
+        );
+        // Progress / coverage must stay strictly below the held write's stamp.
+        let covered = own_coverage_of(&s, "wh_tick_bind", "").unwrap().unwrap_or_default();
+        assert!(
+            covered.get(post.stamp.origin()) < post.stamp.hlc,
+            "coverage must stay strictly below held write stamp {:?}, got {:?}",
+            post.stamp,
+            covered
+        );
+
+        // Once the binding arrives, the first tick delivers the `CollectionReplaced` invalidate
+        // (stopping cleanly after the drop notice) and the next tick delivers the held write.
+        apply_entries_to(&s.engine, std::slice::from_ref(&bind));
+        let mut backoff2 = Backoff::default();
+        a_tick_under(&s, me, &mut backoff2, Limits::default()).await;
+        assert!(
+            keep_rx
+                .applied()
+                .iter()
+                .any(|e| e["operationType"] == "invalidate" && e["reason"] == "CollectionReplaced"),
+            "first tick after binding must deliver CollectionReplaced invalidate: {:?}",
+            keep_rx.applied()
+        );
+        a_tick_under(&s, me, &mut backoff2, Limits::default()).await;
+        assert!(
+            keep_rx.applied().iter().any(|e| e["documentKey"]["_id"] == 77),
+            "held write must be delivered once binding arrives: {:?}",
+            keep_rx.applied()
+        );
+    }
+
+    /// Multi-window draining preserves `outReplaced` takeover delivery and applies server-side
+    /// `EventFilter` on every follow-up window without leaking non-matching documents.
+    #[tokio::test]
+    async fn tick_drain_preserves_out_replaced_and_event_filter_across_windows() {
+        const FILLER: i64 = 700;
+        let subscription = "wh_tick_out_replaced_filter";
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let (w, a, b) = (
+            crate::state::tests::a_state(&dirs[0]),
+            crate::state::tests::a_state(&dirs[1]),
+            crate::state::tests::a_state(&dirs[2]),
+        );
+        w.engine.create_collection("shop", "orders").unwrap();
+        w.engine.create_collection("shop", "other").unwrap();
+        a.engine.apply_batch(&creations(&w)).unwrap();
+        b.engine.apply_batch(&creations(&w)).unwrap();
+
+        let (addr, receiver) = a_keeping_receiver().await;
+        let mut hook = a_hook_listing(addr, &["insert", "outReplaced"]);
+        hook.insert("filter", bson::doc! { "tier": "vip" });
+        register_seeded(&a, subscription, hook);
+        a_moment();
+
+        // Write pre-swap filler in `other` (> 2 windows) followed by an `outReplaced` observation,
+        // then post-swap live `"standard"` filler docs (> 2 windows) and VIP docs in `orders` so
+        // `EventFilter` is exercised across multiple follow-up windows on live documents.
+        let b_other = b.engine.get_collection("shop", "other").unwrap();
+        for i in 0..FILLER {
+            b.engine.insert(&b_other, bson::doc! { "_id": i }).unwrap();
+        }
+        let (_pd, _peer, late) = a_swap_and_a_late_write(&b, 5);
+        let z = out_replaced_told(&b);
+        assert_eq!(z.len(), 1, "premise: B recorded its outReplaced observation");
+        let b_orders_now = b.engine.resolve("shop", "orders").unwrap().meta;
+        for i in 0..FILLER {
+            b.engine
+                .insert(&b_orders_now, bson::doc! { "_id": 10_000 + i, "tier": "standard" })
+                .unwrap();
+        }
+        b.engine.insert(&b_orders_now, bson::doc! { "_id": 88_001i64, "tier": "vip" }).unwrap();
+        b.engine
+            .insert(&b_orders_now, bson::doc! { "_id": 88_002i64, "tier": "standard" })
+            .unwrap();
+        b.engine.insert(&b_orders_now, bson::doc! { "_id": 88_003i64, "tier": "vip" }).unwrap();
+
+        // Deliver a single VIP insert on A so A's token covers B's origin past z.
+        a.engine.apply_batch(&own_logged(&b)).unwrap();
+        a_moment();
+        let a_orders = a.engine.resolve("shop", "orders").unwrap().meta;
+        a.engine.insert(&a_orders, bson::doc! { "_id": 99_001i64, "tier": "vip" }).unwrap();
+        let mut backoff_a = Backoff::default();
+        a_tick_under(&a, node(0xAA), &mut backoff_a, Limits::default()).await;
+
+        // Now B takes over: tick 1 delivers the `CollectionReplaced` invalidate (stopping cleanly
+        // after the drop notice), and tick 2 drains across the 700+ live `"standard"` docs,
+        // delivers B's own `outReplaced` observation and both VIP docs, and never leaks any
+        // `"standard"` document on any follow-up window.
+        b.engine.apply_batch(&own_logged(&a)).unwrap();
+        let mut backoff_b = Backoff::default();
+        let heard_before_b = receiver.heard().len();
+        a_tick_under(&b, node(0xBB), &mut backoff_b, Limits::default()).await;
+        assert_eq!(
+            receiver.heard().len(),
+            heard_before_b + 1,
+            "tick 1 on B must stop cleanly right after sending the CollectionReplaced invalidate: {:?}",
+            summary(&receiver.heard()[heard_before_b..])
+        );
+        a_tick_under(&b, node(0xBB), &mut backoff_b, Limits::default()).await;
+
+        let all_events: Vec<serde_json::Value> =
+            receiver.heard().iter().flat_map(|h| h.events()).collect();
+        let expected_or_id = crate::out_replaced_event::out_replaced_event_id(
+            orders_id(),
+            &DocId::Int64(5),
+            &late.stamp,
+        );
+        assert!(
+            all_events.iter().any(|e| e["eventId"] == expected_or_id.as_str()),
+            "B must deliver its own outReplaced observation in one tick: {:?}",
+            all_events
+                .iter()
+                .map(|e| (e["operationType"].clone(), e["documentKey"].clone()))
+                .collect::<Vec<_>>()
+        );
+        // No non-matching `"standard"` insert may leak across any window.
+        let leaked_standard: Vec<_> = all_events
+            .iter()
+            .filter(|e| {
+                e["operationType"] == "insert"
+                    && e.get("fullDocument").and_then(|d| d.get("tier")).and_then(|v| v.as_str())
+                        == Some("standard")
+            })
+            .collect();
+        assert!(
+            leaked_standard.is_empty(),
+            "EventFilter must apply on every follow-up window without leaking standard docs: {leaked_standard:?}"
+        );
+        let vip_ids: Vec<i64> = all_events
+            .iter()
+            .filter(|e| e["operationType"] == "insert")
+            .filter_map(|e| e["documentKey"]["_id"].as_i64())
+            .collect();
+        assert!(
+            vip_ids.contains(&88_001) && vip_ids.contains(&88_003) && vip_ids.contains(&99_001),
+            "all VIP inserts must be delivered: {vip_ids:?}"
         );
     }
 }

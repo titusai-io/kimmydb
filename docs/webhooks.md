@@ -757,6 +757,13 @@ Ordering is unaffected. Each subscription still sends one batch at a time, so
 events arrive in oplog order per subscription per origin node, exactly as
 before.
 
+When a subscription has backlog or filtered/unwanted oplog entries ahead of it,
+the dispatcher drains multiple bounded batches within a single two-second tick
+(up to its per-subscription round cap and per-tick time budget, yielding between
+rounds) instead of waiting a full tick after every batch. Draining stops
+immediately for any subscription that catches up, fails a delivery (entering
+backoff), waits for a replacement binding, or sends an `invalidate` notice.
+
 ### When a document is too large
 
 Batches are trimmed to fit `max_payload_bytes`; whatever does not fit goes in
