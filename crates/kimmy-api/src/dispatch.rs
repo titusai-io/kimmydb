@@ -271,6 +271,9 @@ pub struct Backoff {
     /// When a keeping receiver last accepted an empty delivery of a subscription: at most one is sent a
     /// period, and the period is the margin. In memory: a restart may send one more, which is harmless.
     empty_accepted: std::collections::HashMap<String, std::time::Instant>,
+    /// Last-seen `(url, max_attempts)` per subscription so `PATCH`ing either resets stale backoff
+    /// and failure counts on whichever member delivers the subscription.
+    seen_config: std::collections::HashMap<String, (String, Option<u32>)>,
     /// Test seam: called right after a subscription's window has been scanned, so a
     /// test can land an entry at the one point where reading this node's position
     /// too late would cover an entry the scan never saw.
@@ -410,6 +413,24 @@ impl Backoff {
         self.failures.retain(|id, _| live.contains(id.as_str()));
         self.wrote.retain(|id, _| live.contains(id.as_str()));
         self.empty_accepted.retain(|id, _| live.contains(id.as_str()));
+        self.seen_config.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// Reset failure count and backoff delay when a subscription's `url` or `maxAttempts` changed
+    /// (for example via `PATCH`). Returns `true` if a previously seen config changed.
+    fn sync_config(&mut self, subscription: &str, url: &str, max_attempts: Option<u32>) -> bool {
+        if let Some((prev_url, prev_max)) = self.seen_config.get_mut(subscription) {
+            if prev_url.as_str() != url || *prev_max != max_attempts {
+                *prev_url = url.to_string();
+                *prev_max = max_attempts;
+                self.failures.remove(subscription);
+                return true;
+            }
+            false
+        } else {
+            self.seen_config.insert(subscription.to_string(), (url.to_string(), max_attempts));
+            false
+        }
     }
 
     /// Whether the heartbeat wrote this subscription's progress less than `window` ago.
@@ -2958,6 +2979,10 @@ struct KeepingFrame {
 /// so the dispatcher can write dead-letter documents or drop warnings on give-up.
 struct DeadLetterEvent {
     stamp: Stamp,
+    /// Canonical cross-member event id (`rendered["eventId"]`): equals `stamp_event_id` for
+    /// document operations and the canonical `cr1-...` / `or1-...` id for `conflictResolved`
+    /// and `outReplaced`.
+    event_id: String,
     operation_type: String,
     doc_id: Option<kimmy_core::DocId>,
     document: Option<Document>,
@@ -2970,32 +2995,41 @@ impl DeadLetterEvent {
         shown: &ShownForDelivery,
         capture_document: bool,
     ) -> Self {
+        let event_id = rendered["eventId"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| stamp_event_id(&entry.stamp));
         let operation_type = rendered["operationType"]
             .as_str()
             .unwrap_or_else(|| own_operation(entry.kind))
             .to_string();
         let document = if capture_document && entry.kind.is_document() {
-            shown.shown.as_ref().and_then(|s| s.document.clone()).or_else(|| {
-                if entry.kind == OpKind::Delete {
-                    None
-                } else {
-                    entry
-                        .body
-                        .as_deref()
-                        .and_then(|mut bytes| Document::from_reader(&mut bytes).ok())
-                }
-            })
+            match &shown.shown {
+                Some(s) => s.document.clone(),
+                None if entry.kind == OpKind::Delete => None,
+                None => entry
+                    .body
+                    .as_deref()
+                    .and_then(|mut bytes| Document::from_reader(&mut bytes).ok()),
+            }
         } else {
             None
         };
-        Self { stamp: entry.stamp, operation_type, doc_id: entry.doc_id.clone(), document }
+        Self {
+            stamp: entry.stamp,
+            event_id,
+            operation_type,
+            doc_id: entry.doc_id.clone(),
+            document,
+        }
     }
 }
 
-/// Deterministic `_id` for a dead-letter document, derived from `(subscription_id, event_stamp)`
-/// so two concurrent webhook owners during failover deduplicate to a single dead-letter document.
-pub(crate) fn dlq_document_id(subscription_id: &str, stamp: &Stamp) -> String {
-    format!("dlq:{subscription_id}:{}", stamp_event_id(stamp))
+/// Deterministic `_id` for a dead-letter document, derived from `(subscription_id, event_id)`
+/// so concurrent owners during failover and replicated `conflictResolved`/`outReplaced` records
+/// deduplicate to a single dead-letter document.
+pub(crate) fn dlq_document_id(subscription_id: &str, event_id: &str) -> String {
+    format!("dlq:{subscription_id}:{event_id}")
 }
 
 /// The events [`assemble`] chose, and what a keeping delivery's token takes from them.
@@ -3838,6 +3872,11 @@ async fn dispatch_round_owned(
         }
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         backoff.prune(&live);
+        for job in &jobs {
+            if backoff.sync_config(&job.id, &job.url, job.max_attempts) {
+                state.webhook_unreachable.lock().remove(&job.id);
+            }
+        }
         state.webhook_waits.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
@@ -5234,10 +5273,33 @@ async fn dispatch_round_owned(
     }
 }
 
+/// Maximum byte length for `lastError` when a dead-letter envelope must be trimmed to fit
+/// [`kimmy_core::limits::MAX_DOCUMENT_BYTES`].
+const MAX_DLQ_ERROR_BYTES: usize = 4096;
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes at a valid character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Write dead-letter documents for a poisoned batch under deterministic `_id`s.
 ///
-/// Deduplicates on `_id` (`dlq:{subscription_id}:{event_stamp}`) so two concurrent owners
-/// during failover converge to a single dead-letter document rather than two.
+/// Deduplicates on `_id` (`dlq:{subscription_id}:{event_id}`) so concurrent owners during
+/// failover and replicated `conflictResolved`/`outReplaced` entries converge to a single
+/// dead-letter document rather than duplicates.
+///
+/// If embedding the source document pushes the dead-letter envelope past
+/// [`kimmy_core::limits::MAX_DOCUMENT_BYTES`], `document` is omitted (`null`) with
+/// `documentOmitted: true` and `omittedReason: "documentTooLarge"` so a valid near-16 MiB
+/// source document never permanently wedges the subscription.
+///
 /// Returns the number of newly inserted dead-letter documents.
 fn write_dead_letter_batch(
     state: &SharedState,
@@ -5255,7 +5317,7 @@ fn write_dead_letter_batch(
         .engine
         .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
             for ev in events {
-                let id_str = dlq_document_id(&job.id, &ev.stamp);
+                let id_str = dlq_document_id(&job.id, &ev.event_id);
                 let doc_id = kimmy_core::DocId::String(id_str.clone());
                 if scope.get(&meta, &doc_id)?.is_some() {
                     continue;
@@ -5272,7 +5334,7 @@ fn write_dead_letter_batch(
                     Some(code) => bson::Bson::Int32(i32::from(code)),
                     None => bson::Bson::Null,
                 };
-                let dlq_doc = doc! {
+                let mut dlq_doc = doc! {
                     "_id": id_str,
                     "subscriptionId": job.id.clone(),
                     "sourceCollection": job.collection.clone(),
@@ -5285,6 +5347,25 @@ fn write_dead_letter_batch(
                     "lastError": failure.message.clone(),
                     "deadLetteredAt": dead_lettered_at,
                 };
+                // Check serialized size BEFORE calling `scope.insert` so a near-MAX_DOCUMENT_BYTES
+                // source document never poisons `WriteScope` with `DocumentTooLarge`.
+                let fits = bson::serialize_to_vec(&dlq_doc)
+                    .is_ok_and(|bytes| bytes.len() <= kimmy_core::limits::MAX_DOCUMENT_BYTES);
+                if !fits {
+                    if !matches!(dlq_doc.get("document"), None | Some(bson::Bson::Null)) {
+                        dlq_doc.insert("document", bson::Bson::Null);
+                        dlq_doc.insert("documentOmitted", true);
+                        dlq_doc.insert("omittedReason", "documentTooLarge");
+                    }
+                    let still_too_large = !bson::serialize_to_vec(&dlq_doc)
+                        .is_ok_and(|bytes| bytes.len() <= kimmy_core::limits::MAX_DOCUMENT_BYTES);
+                    if still_too_large {
+                        dlq_doc.insert(
+                            "lastError",
+                            truncate_utf8(&failure.message, MAX_DLQ_ERROR_BYTES).to_string(),
+                        );
+                    }
+                }
                 scope.insert(&meta, dlq_doc)?;
                 written += 1;
             }
@@ -5365,13 +5446,15 @@ fn handle_give_up(
                 return;
             }
         };
+        // Record committed dead-letter writes immediately before advancing progress so an
+        // `advance` error followed by a deduplicated retry (`written == 0`) does not under-count.
+        state.metrics.record_webhook_dead_lettered(written);
+        outcome.dead_lettered += written;
         match advance(plan) {
             Ok(()) => {
                 state.webhook_unreachable.lock().remove(&plan.job.id);
                 backoff.succeeded(&plan.job.id);
                 backoff.note_wrote(&plan.job.id);
-                state.metrics.record_webhook_dead_lettered(written);
-                outcome.dead_lettered += written;
                 *local_oks += 1;
                 class_step::ok();
                 warn!(

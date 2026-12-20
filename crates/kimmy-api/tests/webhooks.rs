@@ -2633,3 +2633,278 @@ async fn dead_lettering_into_an_append_only_collection_succeeds() {
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].get_document("documentKey").unwrap().get_str("_id").unwrap(), "ao-poison");
 }
+
+#[tokio::test]
+async fn field_merge_insert_then_delete_dead_letters_with_null_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state
+        .engine
+        .create_collection_with_options(
+            "shop",
+            "orders",
+            kimmy_core::MergePolicy::Field,
+            None,
+            false,
+        )
+        .unwrap();
+    let (addr, _status, _seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "receiverToken": true,
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    register_through_the_api(&state, &req).await;
+
+    // Insert and immediately delete before dispatch runs: S2 renders the insert entry as
+    // `operationType: "delete"` with `document: None`. The DLQ must never fall back to
+    // `entry.body` and leak the pre-delete document.
+    state.engine.insert(&orders, doc! { "_id": "ephemeral", "secret": "sensitive" }).unwrap();
+    state.engine.delete(&orders, &kimmy_core::DocId::String("ephemeral".into())).unwrap();
+
+    let out = pass(&state).await;
+    assert_eq!(out.failed, 1);
+    assert!(out.dead_lettered >= 1);
+
+    let dlq = dlq_docs(&state, "shop", "orders_dlq");
+    assert!(!dlq.is_empty());
+    for d in &dlq {
+        assert_eq!(d.get_str("operationType").unwrap(), "delete", "doc={d:?}");
+        assert_eq!(
+            d.get("document"),
+            Some(&bson::Bson::Null),
+            "pre-delete document must never leak into DLQ: {d:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn near_max_document_bytes_source_doc_omits_document_and_dead_letters_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr, status, seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    register_through_the_api(&state, &req).await;
+
+    // Build a valid source document right under MAX_DOCUMENT_BYTES so embedding it inside
+    // the DLQ wrapper exceeds MAX_DOCUMENT_BYTES.
+    let payload_len = kimmy_core::limits::MAX_DOCUMENT_BYTES - 128;
+    let big_doc = doc! { "_id": "huge-1", "blob": "a".repeat(payload_len) };
+    let raw_len = bson::serialize_to_vec(&big_doc).unwrap().len();
+    assert!(
+        raw_len <= kimmy_core::limits::MAX_DOCUMENT_BYTES,
+        "premise: source document must be valid ({raw_len})"
+    );
+    state.engine.insert(&orders, big_doc).unwrap();
+
+    let mut backoff = dispatch::Backoff::default();
+    let p1 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p1.failed, 1);
+    assert_eq!(
+        p1.dead_lettered, 1,
+        "oversized DLQ envelope must omit document and still dead-letter"
+    );
+
+    let dlq = dlq_docs(&state, "shop", "orders_dlq");
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].get_document("documentKey").unwrap().get_str("_id").unwrap(), "huge-1");
+    assert_eq!(dlq[0].get("document"), Some(&bson::Bson::Null));
+    assert!(dlq[0].get_bool("documentOmitted").unwrap());
+    assert_eq!(dlq[0].get_str("omittedReason").unwrap(), "documentTooLarge");
+
+    // Subsequent healthy event delivers cleanly once the receiver recovers.
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    state.engine.insert(&orders, doc! { "_id": "after-huge", "v": 1 }).unwrap();
+    let p2 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p2.delivered, 1);
+    assert!(seen.lock()[0].body.contains("after-huge"));
+}
+
+#[tokio::test]
+async fn replicated_conflict_resolved_deduplicates_to_one_dlq_document_by_canonical_event_id() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_a = state_for(&dir_a);
+    let state_b = state_for(&dir_b);
+
+    let orders_a = state_a
+        .engine
+        .create_collection_with_options(
+            "shop",
+            "orders",
+            kimmy_core::MergePolicy::Field,
+            None,
+            false,
+        )
+        .unwrap();
+    let (addr, _status, _seen, _) = switchable_receiver(500).await;
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "operations": ["conflictResolved"],
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state_a, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let sync = |from: &kimmy_api::SharedState, to: &kimmy_api::SharedState| {
+        let theirs = from.engine.version_vector().unwrap();
+        let window = from
+            .engine
+            .entries_for_peer(kimmy_core::Hlc::ZERO, 1000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        to.engine
+            .apply_peer_batch(&theirs, &window.entries, window.scanned_to, window.exhausted)
+            .unwrap();
+    };
+
+    // Seed document on A and sync to B so both hold the collection, webhook, and base document.
+    state_a.engine.insert(&orders_a, doc! { "_id": "c1", "x": 0 }).unwrap();
+    sync(&state_a, &state_b);
+    let orders_b = state_b.engine.get_collection("shop", "orders").unwrap();
+
+    // Concurrent conflicting writes to field `x` on A and B, then bidirectional sync so BOTH
+    // members mint a local LossRecord entry for the same conflict under their own stamps.
+    state_a
+        .engine
+        .replace(
+            &orders_a,
+            &kimmy_core::DocId::String("c1".into()),
+            doc! { "_id": "c1", "x": 1 },
+            false,
+        )
+        .unwrap();
+    state_b
+        .engine
+        .replace(
+            &orders_b,
+            &kimmy_core::DocId::String("c1".into()),
+            doc! { "_id": "c1", "x": 2 },
+            false,
+        )
+        .unwrap();
+    sync(&state_a, &state_b);
+    sync(&state_b, &state_a);
+    sync(&state_a, &state_b);
+
+    let client =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    let node_a = state_a.engine.node_id();
+    let node_b = state_b.engine.node_id();
+
+    // Single pass on owner A sees both members' LossRecord entries, yet must write ONLY ONE
+    // DLQ document keyed by the canonical `cr1-...` eventId.
+    let out_a = dispatch::dispatch_once(
+        &state_a,
+        &client,
+        &policy,
+        node_a,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    assert_eq!(out_a.failed, 1);
+    assert_eq!(out_a.dead_lettered, 1, "replicated conflictResolved must deduplicate to 1 DLQ doc");
+
+    let dlq_a = dlq_docs(&state_a, "shop", "orders_dlq");
+    assert_eq!(dlq_a.len(), 1, "expected 1 DLQ doc on A: {dlq_a:?}");
+    let dlq_id_a = dlq_a[0].get_str("_id").unwrap().to_string();
+    assert!(
+        dlq_id_a.starts_with(&format!("dlq:{id}:cr1-")),
+        "expected canonical cr1- eventId in DLQ _id, got {dlq_id_a}"
+    );
+    assert_eq!(dlq_a[0].get_str("operationType").unwrap(), "conflictResolved");
+
+    // Independent failover owner B giving up on the same conflict mints the exact same `_id`.
+    let out_b = dispatch::dispatch_once(
+        &state_b,
+        &client,
+        &policy,
+        node_b,
+        &BTreeSet::new(),
+        &mut dispatch::Backoff::default(),
+        dispatch::Limits::default(),
+    )
+    .await;
+    assert_eq!(out_b.dead_lettered, 1);
+    let dlq_b = dlq_docs(&state_b, "shop", "orders_dlq");
+    assert_eq!(dlq_b.len(), 1);
+    assert_eq!(dlq_b[0].get_str("_id").unwrap(), dlq_id_a);
+
+    sync(&state_a, &state_b);
+    sync(&state_b, &state_a);
+    assert_eq!(dlq_docs(&state_a, "shop", "orders_dlq").len(), 1);
+    assert_eq!(dlq_docs(&state_b, "shop", "orders_dlq").len(), 1);
+}
+
+#[tokio::test]
+async fn patching_webhook_url_resets_max_attempts_failure_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let orders = state.engine.create_collection("shop", "orders").unwrap();
+    let (addr1, _s1, _seen1, _) = switchable_receiver(500).await;
+    let (addr2, _s2, _seen2, _) = switchable_receiver(500).await;
+    let policy = EgressPolicy::new(WEBHOOKS, vec!["127.0.0.1".into()]);
+    let root = auth_with(vec![kimmy_auth::Grant::superuser()]);
+
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr1}/hook"),
+        "maxAttempts": 3,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    let created = register_through_the_api(&state, &req).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    state.engine.insert(&orders, doc! { "_id": "event-1", "v": 1 }).unwrap();
+
+    // Fail twice against the original broken URL (2/3 attempts used).
+    let mut backoff = dispatch::Backoff::default();
+    assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 0);
+    assert_eq!(backoff.failure_count(&id), 1);
+    backoff.expire_delay(&id);
+    assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 0);
+    assert_eq!(backoff.failure_count(&id), 2);
+
+    // Operator PATCHes the URL to a new endpoint: backoff and failure count must reset
+    // immediately without even waiting for the old backoff timer, so a single transient 500
+    // on the new URL does NOT trigger immediate dead-lettering.
+    let patch: kimmy_api::webhooks::UpdateRequest =
+        serde_json::from_value(serde_json::json!({ "url": format!("http://{addr2}/hook") }))
+            .unwrap();
+    kimmy_api::webhooks::update(&state, &root, "shop", "orders", &id, &patch, &policy)
+        .await
+        .unwrap();
+
+    // Attempt 1 on the new URL: runs immediately (backoff cleared) and counts as 1, not 3!
+    let p_new_1 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p_new_1.skipped_backoff, 0, "PATCHing url must clear old backoff delay");
+    assert_eq!(p_new_1.failed, 1);
+    assert_eq!(p_new_1.dead_lettered, 0, "first failure on new URL must not dead-letter");
+    assert_eq!(backoff.failure_count(&id), 1);
+    assert!(dlq_docs(&state, "shop", "orders_dlq").is_empty());
+
+    // Attempts 2 and 3 on the new URL reach maxAttempts == 3 and dead-letter cleanly.
+    backoff.expire_delay(&id);
+    assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 0);
+    assert_eq!(backoff.failure_count(&id), 2);
+    backoff.expire_delay(&id);
+    let p_new_3 = pass_with(&state, &mut backoff).await;
+    assert_eq!(p_new_3.dead_lettered, 1);
+    assert_eq!(dlq_docs(&state, "shop", "orders_dlq").len(), 1);
+}
