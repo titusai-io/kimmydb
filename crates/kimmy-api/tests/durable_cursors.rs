@@ -812,6 +812,9 @@ async fn quiet_topic_refresh_prevents_spurious_410_after_retention() {
     assert_eq!(refresh.status, 200, "{:?}", refresh.body);
     assert_eq!(refresh.body["refreshed"], true, "quiet collection must refresh");
     assert_eq!(refresh.body["advanced"], true);
+    assert_eq!(refresh.body["invalidated"], false, "{:?}", refresh.body);
+    assert_eq!(refresh.body["readAgain"], false, "{:?}", refresh.body);
+    assert!(refresh.body.get("invalidationReason").is_none(), "{:?}", refresh.body);
     assert_ne!(
         refresh.body["resumeToken"].as_str().unwrap(),
         tok1,
@@ -942,6 +945,9 @@ async fn put_with_resume_token_and_refresh_true_and_back_to_back_refreshes_succe
     assert_eq!(combo.status, 200, "{:?}", combo.body);
     assert_eq!(combo.body["advanced"], true);
     assert_eq!(combo.body["refreshed"], true);
+    assert_eq!(combo.body["invalidated"], false, "{:?}", combo.body);
+    assert_eq!(combo.body["readAgain"], false, "{:?}", combo.body);
+    assert!(combo.body.get("invalidationReason").is_none(), "{:?}", combo.body);
     let tok_after_combo = combo.body["resumeToken"].as_str().unwrap().to_string();
     assert_ne!(tok_after_combo, tok1);
 
@@ -956,6 +962,10 @@ async fn put_with_resume_token_and_refresh_true_and_back_to_back_refreshes_succe
     assert_eq!(r2.status, 200, "{:?}", r2.body);
     assert_eq!(r1.body["refreshed"], true);
     assert_eq!(r2.body["refreshed"], true);
+    assert_eq!(r1.body["invalidated"], false, "{:?}", r1.body);
+    assert_eq!(r1.body["readAgain"], false, "{:?}", r1.body);
+    assert_eq!(r2.body["invalidated"], false, "{:?}", r2.body);
+    assert_eq!(r2.body["readAgain"], false, "{:?}", r2.body);
     assert_ne!(r1.body["resumeToken"], tok_after_combo);
     assert_ne!(r2.body["resumeToken"], r1.body["resumeToken"]);
 }
@@ -1282,6 +1292,8 @@ async fn multi_origin_from_start_cursor_reports_zero_lag_refreshes_and_enforces_
         refresh.body["refreshed"], true,
         "caught-up multi-origin from_start cursor must refresh"
     );
+    assert_eq!(refresh.body["invalidated"], false, "{:?}", refresh.body);
+    assert_eq!(refresh.body["readAgain"], false, "{:?}", refresh.body);
 }
 
 #[tokio::test]

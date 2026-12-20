@@ -880,13 +880,11 @@ pub fn put(
                         stored.refresh_seq,
                         &witnessed_now,
                     )?;
-                    let inv =
-                        evaluate_invalidation(&state.engine, &collection, &updated, &rewinds)?;
                     return Ok(AtomicPutOutcome::Done {
                         stored: Box::new(updated),
                         advanced: refreshed,
                         refreshed,
-                        invalidation: inv,
+                        invalidation: None,
                     });
                 }
                 Ok(AtomicPutOutcome::Done {
@@ -949,13 +947,11 @@ pub fn put(
                 {
                     let (updated, refreshed) =
                         write_refresh_anchor(scope, &base_token, base_seq, &witnessed_now)?;
-                    let inv =
-                        evaluate_invalidation(&state.engine, &collection, &updated, &rewinds)?;
                     return Ok(AtomicPutOutcome::Done {
                         stored: Box::new(updated),
                         advanced: true,
                         refreshed,
-                        invalidation: inv,
+                        invalidation: None,
                     });
                 }
 
@@ -976,12 +972,11 @@ pub fn put(
                             "failed to parse written cursor".into(),
                         )
                     })?;
-                    let inv = evaluate_invalidation(&state.engine, &collection, &stored, &rewinds)?;
                     Ok(AtomicPutOutcome::Done {
                         stored: Box::new(stored),
                         advanced: true,
                         refreshed: false,
-                        invalidation: inv,
+                        invalidation: None,
                     })
                 } else {
                     let stored = existing.expect("existing when not writing");
@@ -1010,6 +1005,13 @@ pub fn put(
             ),
         )),
         AtomicPutOutcome::Done { stored, advanced, refreshed, invalidation } => {
+            // Evaluate invalidation AFTER `write_batch` commits so newly minted
+            // refresh anchors are visible in `OPLOG_ARRIVAL_SEQ`.
+            let invalidation = if advanced {
+                evaluate_invalidation(&state.engine, &collection, &stored, &rewinds)?
+            } else {
+                invalidation
+            };
             let invalidated = invalidation.is_some();
             let mut out = json!({
                 "name": name,
