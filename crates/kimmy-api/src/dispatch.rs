@@ -838,7 +838,7 @@ pub(crate) fn progress_collection(
 
 /// The progress collection where it exists, `None` where it does not (no progress recorded on this member yet). A
 /// reader asks this one, and never creates the collection: [`progress_collection`] is for a writer.
-fn progress_collection_if_any(
+pub(crate) fn progress_collection_if_any(
     state: &SharedState,
 ) -> kimmy_storage::Result<Option<kimmy_storage::CollectionMeta>> {
     match state.engine.get_collection(WEBHOOKS_DB, PROGRESS_COLLECTION) {
@@ -926,7 +926,7 @@ const REGISTERED_ID_PREFIX: &str = "registered:";
 /// `vectorConfigChanged` invalidate has already been delivered for.
 const SEMANTIC_INVALIDATED_PREFIX: &str = "semantic-invalidated:";
 
-fn semantic_invalidated_id(subscription: &str) -> kimmy_core::DocId {
+pub(crate) fn semantic_invalidated_id(subscription: &str) -> kimmy_core::DocId {
     kimmy_core::DocId::String(format!("{SEMANTIC_INVALIDATED_PREFIX}{subscription}"))
 }
 
@@ -942,6 +942,20 @@ fn semantic_invalidated_for(
         return Ok(None);
     };
     Ok(doc.get_i64("fingerprint").ok().map(|bits| bits as u64))
+}
+
+fn clear_semantic_invalidated(
+    state: &SharedState,
+    subscription: &str,
+) -> kimmy_storage::Result<()> {
+    let Some(meta) = progress_collection_if_any(state)? else {
+        return Ok(());
+    };
+    let id = semantic_invalidated_id(subscription);
+    if state.engine.get(&meta, &id)?.is_some() {
+        let _ = state.engine.delete(&meta, &id)?;
+    }
+    Ok(())
 }
 
 fn record_semantic_invalidated(
@@ -4189,7 +4203,6 @@ async fn dispatch_round_owned(
         state.webhook_unreachable.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_drop_holds.lock().retain(|id, _| live.contains(id.as_str()));
         state.webhook_read_again_places.lock().retain(|id, _| live.contains(id.as_str()));
-        state.webhook_semantic_invalidated.lock().retain(|id, _| live.contains(id.as_str()));
         let progress_coll_id =
             kimmy_core::ids::CollectionId::derive(WEBHOOKS_DB, PROGRESS_COLLECTION);
         let mut owned_jobs = 0u64;
@@ -4223,7 +4236,6 @@ async fn dispatch_round_owned(
                 state.webhook_unreachable.lock().remove(&job.id);
                 state.webhook_drop_holds.lock().remove(&job.id);
                 state.webhook_read_again_places.lock().remove(&job.id);
-                state.webhook_semantic_invalidated.lock().remove(&job.id);
                 if round_budgets.is_none() {
                     outcome.skipped_not_owner += 1;
                 }
@@ -4520,44 +4532,6 @@ async fn dispatch_round_owned(
                     (place, cap, told, records.union, records.span, records.rewinds)
                 }
             };
-            // **Semantic vector-config / model change invalidation:**
-            // Never score incompatible vectors across a provider/model/metric/dimension change or
-            // vector removal. Emit one `invalidate` (`vectorConfigChanged`) and pause delivery
-            // until the caller updates the subscription with a fresh `semantic` spec.
-            if let Some(config_fp) = job.semantic.as_ref().map(|s| s.config_fingerprint) {
-                if view.vector_fingerprint != Some(config_fp) {
-                    state.webhook_semantic_invalidated.lock().insert(job.id.clone(), config_fp);
-                    let already_notified = or_skip!('jobs,
-                        job.id,
-                        semantic_invalidated_for(state, &job.id),
-                        "could not read semantic webhook invalidation status"
-                    );
-                    if already_notified == Some(config_fp) {
-                        continue 'jobs;
-                    }
-                    if !backoff.ready(&job.id) {
-                        outcome.skipped_backoff += 1;
-                        continue 'jobs;
-                    }
-                    debug!(
-                        subscription = %job.id,
-                        "a collection's vector configuration changed; invalidating semantic webhook"
-                    );
-                    planned.push(semantic_config_invalidate(
-                        state,
-                        job,
-                        config_fp,
-                        keeping.as_ref(),
-                        progress,
-                        cap,
-                        told,
-                        &span,
-                    ));
-                    continue 'jobs;
-                } else {
-                    state.webhook_semantic_invalidated.lock().remove(&job.id);
-                }
-            }
             // **What the place covers by another member's account** ([`FromToken::covered_elsewhere`]): a document entry at or below
             // it is delivered, whatever this member's own place says, and a write lost to a swap is not.
             let covered_elsewhere_through = match keeping.as_ref() {
@@ -4598,6 +4572,53 @@ async fn dispatch_round_owned(
             // **The drop's `invalidate`, owed**: T is complete here, and above `told` or below the refused token's
             // chain `lowest` ([`owes_the_drop`]).
             let owed_drop = owes_the_drop(&removal, told, keeping.as_ref());
+            // **Semantic vector-config / model change invalidation:**
+            // Only invalidate when the collection still exists and no collection drop is owed or
+            // pending, so a dropped collection drains pre-drop history and emits `CollectionDropped`
+            // rather than falsely emitting `vectorConfigChanged`.
+            if let Some(config_fp) = job.semantic.as_ref().map(|s| s.config_fingerprint)
+                && view.visible_id.is_some()
+                && owed_drop.is_none()
+                && !matches!(removal, kimmy_storage::RemovalTime::Pending(_))
+            {
+                if view.vector_fingerprint != Some(config_fp) {
+                    let already_notified = or_skip!('jobs,
+                        job.id,
+                        semantic_invalidated_for(state, &job.id),
+                        "could not read semantic webhook invalidation status"
+                    );
+                    if already_notified == Some(config_fp) {
+                        continue 'jobs;
+                    }
+                    if !backoff.ready(&job.id) {
+                        outcome.skipped_backoff += 1;
+                        continue 'jobs;
+                    }
+                    debug!(
+                        subscription = %job.id,
+                        "a collection's vector configuration changed; invalidating semantic webhook"
+                    );
+                    planned.push(semantic_config_invalidate(
+                        state,
+                        job,
+                        config_fp,
+                        keeping.as_ref(),
+                        progress,
+                        cap,
+                        told,
+                        &span,
+                    ));
+                    continue 'jobs;
+                } else {
+                    // Collection matches `config_fp` again (e.g., reverted config or updated):
+                    // clear any persisted invalidation marker so a future change re-fires cleanly.
+                    or_skip!('jobs,
+                        job.id,
+                        clear_semantic_invalidated(state, &job.id),
+                        "could not clear semantic webhook invalidation status"
+                    );
+                }
+            }
             // **The notice** (see [`SpanDue`]): the span is owed, and nothing else that is owed pays it. A receiver that
             // holds none is sent a read-again that pays it, and the drop's `invalidate`, where it is owed, pays it too.
             let notice_owed = owed_drop.is_none() && !lost && !pays.due.is_empty();
@@ -5229,12 +5250,44 @@ async fn dispatch_round_owned(
                     boundary: from.boundary,
                 });
                 let semantic_metas = if job.semantic.is_some() && job.shadow_id.is_some() {
-                    let parent =
-                        crate::exec::collection(state, &job.database, &job.collection).ok();
-                    let shadow =
-                        crate::vectors::shadow_collection(state, &job.database, &job.collection)
-                            .ok()
-                            .flatten();
+                    let parent = match crate::exec::collection(
+                        state,
+                        &job.database,
+                        &job.collection,
+                    ) {
+                        Ok(meta) => Some(meta),
+                        Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
+                        Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
+                            debug!(error = %e.message, "webhook dispatch ended: this node is shutting down");
+                            return StopReason::Silent;
+                        }
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e.message, "could not read parent collection for semantic webhook");
+                            read_failed = true;
+                            local_faults += 1;
+                            class_step::local_fault();
+                            continue 'jobs;
+                        }
+                    };
+                    let shadow = match crate::vectors::shadow_collection(
+                        state,
+                        &job.database,
+                        &job.collection,
+                    ) {
+                        Ok(meta) => meta,
+                        Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
+                        Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
+                            debug!(error = %e.message, "webhook dispatch ended: this node is shutting down");
+                            return StopReason::Silent;
+                        }
+                        Err(e) => {
+                            warn!(subscription = %job.id, error = %e.message, "could not read vector shadow collection for semantic webhook");
+                            read_failed = true;
+                            local_faults += 1;
+                            class_step::local_fault();
+                            continue 'jobs;
+                        }
+                    };
                     parent.zip(shadow)
                 } else {
                     None

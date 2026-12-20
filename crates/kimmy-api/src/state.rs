@@ -167,10 +167,10 @@ pub struct AppState {
     /// Active WebSocket semantic watch counts per `(db, collection)`, maintained via RAII guards.
     pub(crate) semantic_watches:
         parking_lot::Mutex<std::collections::HashMap<(String, String), usize>>,
-    /// Semantic webhooks currently paused/invalidated because their collection's `VectorConfig`
-    /// changed or was removed, mapped from subscription id to the invalidated config fingerprint.
-    pub(crate) webhook_semantic_invalidated:
-        parking_lot::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Serializes semantic subscription cap checks with their corresponding commit/slot acquisition
+    /// across `POST /webhooks`, `PATCH /webhooks/{id}`, and WebSocket semantic `watch` handshakes.
+    /// Never held across `.await`.
+    pub(crate) semantic_cap_lock: parking_lot::Mutex<()>,
 }
 
 /// A peer that has been away longer than tombstone retention.

@@ -464,7 +464,7 @@ pub async fn register(
                      creating a semantic webhook"
                 )));
             };
-            crate::semantic::check_webhook_cap(state, db, coll)?;
+            crate::semantic::precheck_semantic_cap(state, db, coll)?;
             Some(ResolvedSemantic::resolve(state, &vec_config, input).await?)
         }
         None => None,
@@ -477,9 +477,6 @@ pub async fn register(
     // under the request's own deadline, and not the worker serving others.
     policy.check_for_request(&request.url).await.map_err(ApiError::egress)?;
 
-    if semantic.is_some() {
-        crate::semantic::check_webhook_cap(state, db, coll)?;
-    }
     if let Some(dlq) = &request.dead_letter_collection {
         ensure_dlq_collection(state, auth, db, dlq)?;
     }
@@ -504,6 +501,13 @@ pub async fn register(
     // the node's bookkeeping, not this request's effect.
     let meta = registry(state)?;
     let progress = crate::dispatch::progress_collection(state)?;
+
+    // Serialize the authoritative semantic cap check with the commit so concurrent `POST`,
+    // `PATCH`, and WebSocket semantic subscriptions can never race past the cap.
+    let _cap_guard = subscription.semantic.is_some().then(|| state.semantic_cap_lock.lock());
+    if subscription.semantic.is_some() {
+        crate::semantic::check_webhook_cap_locked(state, db, coll)?;
+    }
 
     // The subscription and its progress in one transaction (ADR-192), and the
     // progress starts from *now*, not from the beginning of the retained
@@ -541,6 +545,7 @@ pub async fn register(
         scope.replace(&progress, &registered_id, registered, true)?;
         Ok(())
     })?;
+    drop(_cap_guard);
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -564,7 +569,15 @@ pub async fn register(
 }
 
 /// Build the public view of a stored subscription document with live delivery status.
-fn listed_json(state: &SharedState, document: &Document) -> Value {
+///
+/// `live_vector_fp` is `Some(meta.vector.map(VectorConfig::fingerprint))` when the target
+/// collection exists, or `None` when the collection does not exist (so a dropped collection does
+/// not falsely report `semanticInvalidated`).
+fn listed_json(
+    state: &SharedState,
+    document: &Document,
+    live_vector_fp: Option<Option<u64>>,
+) -> Value {
     let mut listed = Subscription::to_json(document);
     // N1's wait: the nodes this member waits for, since when, and whether the member list holds
     // them. Empty where it waits for nothing.
@@ -579,12 +592,22 @@ fn listed_json(state: &SharedState, document: &Document) -> Value {
     if let Some(held) = crate::dispatch::drop_notice_held_of(state, &listed["id"]) {
         listed["dropNoticeHeld"] = held;
     }
-    if let Some(id) = listed["id"].as_str()
-        && state.webhook_semantic_invalidated.lock().contains_key(id)
+    if let Some(live_fp) = live_vector_fp
+        && let Ok(sem_doc) = document.get_document("semantic")
+        && let Ok(fp_bits) = sem_doc.get_i64("configFingerprint")
+        && live_fp != Some(fp_bits as u64)
     {
         listed["semanticInvalidated"] = json!({ "reason": VECTOR_CONFIG_CHANGED });
     }
     listed
+}
+
+/// Live vector configuration fingerprint of `(db, coll)`, or `None` if the collection does not
+/// exist.
+fn live_vector_fingerprint(state: &SharedState, db: &str, coll: &str) -> Option<Option<u64>> {
+    crate::exec::collection(state, db, coll)
+        .ok()
+        .map(|meta| meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint))
 }
 
 /// List the subscriptions on a collection. Secrets are never included.
@@ -592,6 +615,7 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
     auth.require(Action::Webhook, db, Some(coll))?;
 
     let meta = registry(state)?;
+    let live_fp = live_vector_fingerprint(state, db, coll);
     let mut out = Vec::new();
     // The whole registry, every collection's subscriptions, which clients add:
     // off the async worker, as the scrape's count of it is (ADR-199).
@@ -600,7 +624,7 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
             let matches = document.get_str("database").is_ok_and(|d| d == db)
                 && document.get_str("collection").is_ok_and(|c| c == coll);
             if matches {
-                out.push(listed_json(state, &document));
+                out.push(listed_json(state, &document, live_fp));
             }
             Ok(true)
         })
@@ -695,6 +719,12 @@ pub async fn update(
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
     let was_semantic = existing.get_document("semantic").is_ok();
+    // A caller lacking `Action::Search` must not redirect `url` or alter `filter` on an existing
+    // semantic subscription (only clearing `semantic` removes semantic access). Re-checked inside
+    // `write_batch` against the live document to close concurrent `PATCH` races.
+    if was_semantic && !matches!(request.semantic, PatchField::Clear) {
+        auth.require(Action::Search, db, Some(coll))?;
+    }
 
     let effective_max_attempts = match request.max_attempts {
         PatchField::Absent => stored_max_attempts(&existing),
@@ -726,7 +756,7 @@ pub async fn update(
                 )));
             };
             if !was_semantic {
-                crate::semantic::check_webhook_cap(state, db, coll)?;
+                crate::semantic::precheck_semantic_cap(state, db, coll)?;
             }
             PatchField::Set(ResolvedSemantic::resolve(state, &vec_config, input).await?)
         }
@@ -734,10 +764,6 @@ pub async fn update(
 
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
-    }
-
-    if !was_semantic && matches!(resolved_semantic, PatchField::Set(_)) {
-        crate::semantic::check_webhook_cap(state, db, coll)?;
     }
 
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
@@ -762,8 +788,25 @@ pub async fn update(
         ensure_dlq_collection(state, auth, db, dlq)?;
     }
 
+    let progress_meta = if !matches!(resolved_semantic, PatchField::Absent) {
+        crate::dispatch::progress_collection_if_any(state)?
+    } else {
+        None
+    };
+
+    // Serialize non-semantic -> semantic transitions with concurrent `POST`/`PATCH`/WS cap checks.
+    let _cap_guard =
+        matches!(resolved_semantic, PatchField::Set(_)).then(|| state.semantic_cap_lock.lock());
+    if matches!(resolved_semantic, PatchField::Set(_))
+        && let Some(live_doc) = state.engine.get(&meta, &key)?.filter(belongs)
+        && live_doc.get_document("semantic").is_err()
+    {
+        crate::semantic::check_webhook_cap_locked(state, db, coll)?;
+    }
+
     enum PatchOutcome {
         NotFound,
+        Forbidden,
         Invalid(String),
         Updated(Document),
     }
@@ -827,6 +870,11 @@ pub async fn update(
             .get_array("operations")
             .map(|a| a.iter().any(|v| v.as_str() == Some(SEMANTIC_MATCH)))
             .unwrap_or(false);
+        if (has_semantic || has_semantic_op)
+            && !auth.principal().can(Action::Search, db, Some(coll))
+        {
+            return Ok(PatchOutcome::Forbidden);
+        }
         if has_semantic && !has_semantic_op {
             return Ok(PatchOutcome::Invalid(
                 "semantic subscription requires operations to include semanticMatch".into(),
@@ -837,23 +885,32 @@ pub async fn update(
                 "operations includes semanticMatch, which requires the semantic field".into(),
             ));
         }
-        let outcome = scope.replace(&meta, &key, doc.clone(), false)?;
-        if !outcome.matched {
+        let replaced = scope.replace(&meta, &key, doc.clone(), false)?;
+        if !replaced.matched {
             return Ok(PatchOutcome::NotFound);
+        }
+        // Clear any persisted `semantic-invalidated:<id>` record atomically so re-enabling or
+        // updating a semantic subscription always re-arms future `vectorConfigChanged` notices.
+        if !matches!(resolved_semantic, PatchField::Absent)
+            && let Some(progress_meta) = &progress_meta
+        {
+            let _ = scope.delete(progress_meta, &crate::dispatch::semantic_invalidated_id(id))?;
         }
         Ok(PatchOutcome::Updated(doc))
     })?;
+    drop(_cap_guard);
 
     let updated = match outcome {
         PatchOutcome::NotFound => {
             return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
         }
+        PatchOutcome::Forbidden => {
+            auth.require(Action::Search, db, Some(coll))?;
+            unreachable!("principal failed Search check inside write_batch")
+        }
         PatchOutcome::Invalid(msg) => return Err(ApiError::bad_request(msg)),
         PatchOutcome::Updated(doc) => doc,
     };
-    if !matches!(resolved_semantic, PatchField::Absent) {
-        state.webhook_semantic_invalidated.lock().remove(id);
-    }
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -866,7 +923,8 @@ pub async fn update(
         "webhook updated"
     );
 
-    Ok(listed_json(state, &updated))
+    let live_fp = live_vector_fingerprint(state, db, coll);
+    Ok(listed_json(state, &updated, live_fp))
 }
 
 /// Remove a subscription.
@@ -1312,6 +1370,7 @@ mod tests {
                 filter: None,
                 max_attempts: Some(3),
                 dead_letter_collection: None,
+                semantic: None,
             },
             &fast_policy,
         )
@@ -1328,6 +1387,7 @@ mod tests {
             filter: PatchField::Absent,
             max_attempts: PatchField::Absent,
             dead_letter_collection: PatchField::Set("orphan_dlq".into()),
+            semantic: PatchField::Absent,
         };
         let clear_max = UpdateRequest {
             url: None,
@@ -1335,6 +1395,7 @@ mod tests {
             filter: PatchField::Absent,
             max_attempts: PatchField::Clear,
             dead_letter_collection: PatchField::Absent,
+            semantic: PatchField::Absent,
         };
 
         let (dlq_res, clear_res) = tokio::join!(
