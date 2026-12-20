@@ -953,7 +953,8 @@ impl Engine {
     }
 
     /// The arrival position of the entry stamped `stamp`, if this node holds it.
-    pub(crate) fn arrival_of(&self, stamp: &Stamp) -> Result<Option<u64>> {
+    /// The arrival sequence position of `stamp` in `OPLOG_ARRIVAL_SEQ`, if still retained.
+    pub fn arrival_of(&self, stamp: &Stamp) -> Result<Option<u64>> {
         let txn = self.db().begin_read()?;
         let by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
         Ok(by_stamp.get(codec::oplog_key(stamp).as_slice())?.map(|seq| seq.value()))
@@ -1488,6 +1489,48 @@ impl Engine {
         Ok(Some(ReplayRead { entries: out, witnessed, last, pass, mark }))
     }
 
+    /// Walk `OPLOG_ARRIVAL` starting at arrival sequence `from_seq` (inclusive),
+    /// returning up to `limit` entries matching `keep(seq, entry)`, bounded by
+    /// `budget` and stop-aware under `scope`.
+    pub fn entries_after_arrival_bounded(
+        &self,
+        from_seq: u64,
+        limit: usize,
+        scope: WalkScope,
+        budget: ExamineBudget,
+        keep: impl Fn(u64, &OplogEntry) -> bool,
+    ) -> Result<ArrivalWindow> {
+        let txn = self.db().begin_read()?;
+        let arrival = open_walk_table(&txn, tables::OPLOG_ARRIVAL, self.walk(scope))?;
+        let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(scope))?;
+        let unapplied = open_walk_table(&txn, tables::OPLOG_UNAPPLIED, self.walk(scope))?;
+        let mut window = ArrivalWindow { entries: Vec::new(), exhausted: true };
+        let mut examined = 0u64;
+        let mut first_row: Option<std::time::Instant> = None;
+        for row in arrival.range(from_seq..)? {
+            let (seq, key) = row?;
+            let started = *first_row.get_or_insert_with(std::time::Instant::now);
+            examined += 1;
+            if unapplied.get(key.value())?.is_none()
+                && let Some(raw) = oplog.get(key.value())?
+            {
+                let entry = codec::decode_oplog_entry(key.value(), raw.value())?;
+                if keep(seq.value(), &entry) {
+                    window.entries.push((seq.value(), entry));
+                    if window.entries.len() >= limit {
+                        window.exhausted = false;
+                        break;
+                    }
+                }
+            }
+            if budget.spent(examined, started.elapsed()) {
+                window.exhausted = false;
+                break;
+            }
+        }
+        Ok(window)
+    }
+
     /// Reject a resume token whose position has already been collected.
     ///
     /// A token that is simply *newer* than everything on disk is fine — it just
@@ -1769,6 +1812,16 @@ pub struct OplogWindow {
     /// one was kept, withheld, or passed over (ADR-194). `None` for a window
     /// that filled or reached the end.
     pub passed_through: Option<Stamp>,
+}
+
+/// Result of [`Engine::entries_after_arrival_bounded`].
+#[derive(Clone, Debug, Default)]
+pub struct ArrivalWindow {
+    /// Kept `(arrival_seq, entry)` pairs in arrival order.
+    pub entries: Vec<(u64, OplogEntry)>,
+    /// Whether the scan reached the tail of `OPLOG_ARRIVAL` rather than stopping
+    /// at `limit` or `budget`.
+    pub exhausted: bool,
 }
 
 /// How much of the oplog one served window may examine before it ends
@@ -3265,7 +3318,7 @@ impl Engine {
 
     /// For the hidden physical `row`: the stamp of the event that made it the physical its name answers from on this
     /// member, or `None` where it is not that physical. `None` too for a collection that is not hidden.
-    fn made_visible_at(&self, row: &CollectionMeta) -> Result<Option<Stamp>> {
+    pub fn made_visible_at(&self, row: &CollectionMeta) -> Result<Option<Stamp>> {
         if !kimmy_core::is_hidden_name(&row.name) {
             return Ok(None);
         }
@@ -3411,6 +3464,17 @@ mod tests {
             ("read_arrival_batch to the tail", |(e, _, _)| e.read_arrival_batch(0, 100).map(drop)),
             // covers: watch::Engine::read_arrival_batch_until
             ("read_arrival_batch short of it", |(e, _, _)| e.read_arrival_batch(0, 5).map(drop)),
+            // covers: watch::Engine::entries_after_arrival_bounded
+            ("entries_after_arrival_bounded", |(e, _, _)| {
+                e.entries_after_arrival_bounded(
+                    0,
+                    100,
+                    crate::WalkScope::Background,
+                    ExamineBudget { time: std::time::Duration::from_secs(60), rows: 100_000 },
+                    |_, _| true,
+                )
+                .map(drop)
+            }),
         ];
         for (name, walk) in walks {
             let rows = crate::walk::every_row::assert_stops_at_every_row(

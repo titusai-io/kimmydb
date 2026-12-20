@@ -6129,6 +6129,10 @@ components:
           description: Whether a quiet-topic watermark refresh advanced the stored token.
         invalidated: { type: boolean }
         readAgain: { type: boolean }
+        invalidationReason:
+          type: string
+          enum: [Rewound, ResumeTokenExpired, StateApplied, CollectionDropped]
+          description: Present only when `invalidated` is `true`.
 
     DurableCursor:
       type: object

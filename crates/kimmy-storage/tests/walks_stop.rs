@@ -91,6 +91,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "watch::Engine::first_arrival_at_or_after",
     "watch::Engine::first_arrival_stamped_after",
     "watch::Engine::read_arrival_batch_until",
+    "watch::Engine::entries_after_arrival_bounded",
     "watch::Seek::new",
     "watch::Seek::step",
     "watch::Walk::new",
