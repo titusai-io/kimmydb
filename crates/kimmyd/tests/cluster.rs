@@ -3914,8 +3914,22 @@ async fn a_draining_advancing_contact_resumes_at_once_not_after_the_interval() {
     const SERVE_WALK_MS: u64 = 2_700;
     let client = reqwest::Client::new();
     let (pa, pb) = (ports::choose(), ports::choose());
-    let mut a = Node::spawn_with_interval("node-a", pa, &[pb], "", INTERVAL_SECS);
-    let b = Node::spawn_with_interval("node-b", pb, &[pa], "", INTERVAL_SECS);
+    let mut a = Node::spawn_configured(
+        "node-a",
+        pa,
+        &[pb],
+        "",
+        INTERVAL_SECS,
+        "push_notify_enabled = false",
+    );
+    let b = Node::spawn_configured(
+        "node-b",
+        pb,
+        &[pa],
+        "",
+        INTERVAL_SECS,
+        "push_notify_enabled = false",
+    );
     a.wait_ready(&client).await;
     b.wait_ready(&client).await;
     eventually("gossip to form", || all_report(&client, vec![&a, &b], 1)).await;
