@@ -64,8 +64,9 @@ const WALKS: [&str; 29] = [
     // An oplog window from a position, in each of its forms: it can pass over
     // far more than it returns.
     ".entries_for_peer",
-    // The same window without what a consumer is not handed: webhook delivery's.
-    ".entries_for_delivery(",
+    // The same window without what a consumer is not handed: webhook delivery's
+    // and durable cursor lag / quiet checks.
+    ".entries_for_delivery",
     // The log's held marks up to a removal's time, each with its entry.
     ".held_stamps_through(",
     ".read_oplog_",

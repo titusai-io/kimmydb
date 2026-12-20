@@ -625,6 +625,7 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         webhook_unreadable: 21,
         webhook_waiting: 22,
         webhook_unreachable: 23,
+        durable_cursor_lag_ms: 24,
         cluster_members: 20,
         ownership: Default::default(),
     };

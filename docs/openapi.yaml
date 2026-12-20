@@ -3659,6 +3659,118 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/db/{db}/coll/{coll}/cursors:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+      - $ref: "#/components/parameters/Coll"
+    get:
+      tags: [streaming]
+      operationId: listDurableCursors
+      summary: List durable cursors on a collection.
+      description: |
+        Returns all named durable cursors stored for `(db, coll)` in
+        `__kimmy.__durable_cursors`, together with lag and invalidation
+        metadata. A durable cursor is a named replicated bookmark: two clients
+        attaching with the same `cursor_name` both receive every event; it does
+        not shard work between consumers.
+      x-kimmy-action: watch
+      responses:
+        "200":
+          description: Durable cursors on this collection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DurableCursorList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/db/{db}/coll/{coll}/cursors/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+      - $ref: "#/components/parameters/Coll"
+      - $ref: "#/components/parameters/CursorName"
+    get:
+      tags: [streaming]
+      operationId: getDurableCursor
+      summary: Read a durable cursor.
+      description: |
+        Returns the stored `resumeToken`, lag metadata (`lagSeconds`,
+        `pendingEntries`, `pendingEntriesCapped`), `updatedAt`, `updatedBy`,
+        and invalidation / `readAgain` status for a named durable cursor.
+      x-kimmy-action: watch
+      responses:
+        "200":
+          description: Durable cursor state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DurableCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [streaming]
+      operationId: putDurableCursor
+      summary: Create, advance, or refresh a durable cursor.
+      description: |
+        Commits or advances a named durable cursor in `__kimmy.__durable_cursors`.
+        Commits are monotonic: supplying an older token than the stored bookmark
+        does not regress it (unless the stored cursor is invalidated or `reset: true`
+        is passed with a fresh `resumeToken`).
+
+        Setting `refresh: true` refreshes the cursor's watermark to the current
+        quiet oplog tip when no new events have arrived on the collection,
+        preventing an idle cursor from expiring with `410` after the oplog
+        retention window elapses.
+      x-kimmy-action: watch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PutDurableCursorRequest" }
+      responses:
+        "200":
+          description: Updated or unchanged durable cursor bookmark.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PutDurableCursorResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "410":
+          description: |
+            `resume_token_expired` — `refresh: true` was called without a fresh
+            `resumeToken` on a cursor whose stored token is expired or invalidated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: |
+            `resume_not_yet` — `refresh: true` cannot yet verify a foreign cursor
+            token because this member has not caught up to all writes shown to
+            the client.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [streaming]
+      operationId: deleteDurableCursor
+      summary: Delete a durable cursor.
+      description: Removes a named durable cursor bookmark from `__kimmy.__durable_cursors`.
+      x-kimmy-action: watch
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteDurableCursorResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /v1/db/{db}/coll/{coll}/watch:
     parameters:
       - $ref: "#/components/parameters/Db"
@@ -3708,7 +3820,23 @@ paths:
             and one from 0.60 or older is refused as malformed, naming the
             length and first byte that were sent. A token issued before the
             serving member was rewound or restored may redeliver events once the
-            member is reopened (at-least-once).
+            member is reopened (at-least-once). Mutually exclusive with
+            `cursor_name` (`400`).
+        - name: cursor_name
+          in: query
+          required: false
+          schema: { type: string }
+          description: |
+            Name of a durable cursor stored in `__kimmy.__durable_cursors`
+            (`[A-Za-z0-9._-]`, 1–128 bytes). Resumes from the stored cursor's
+            `resumeToken` when present, or starts per `from_start` / live tail
+            when the cursor does not exist yet. Mutually exclusive with
+            `resume_after` (`400`). If the stored cursor was invalidated by a
+            point-in-time rewind, the stream upgrades and emits an `invalidate`
+            frame with `reason: "Rewound"` and `readAgain: true` before closing.
+            A durable cursor is a named replicated bookmark: two clients
+            attaching with the same `cursor_name` both receive every event; it
+            does not shard work between consumers.
         - name: from_start
           in: query
           required: false
@@ -4084,6 +4212,12 @@ components:
       required: true
       schema: { type: string }
       description: Subscription id, as returned by registration.
+    CursorName:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
+      description: Durable cursor name (`[A-Za-z0-9._-]`, 1–128 bytes, not `.` or `..`).
 
   responses:
     BadRequest:
@@ -5952,7 +6086,125 @@ components:
                 | `EventsNotRetained` | Webhooks only. The events after the receiver's place can no longer be read |
                 | `ConsumerLagged` | Retention collected the range this stream was about to read |
                 | `ResumeTokenExpired` | The resume point has been collected from the oplog |
+                | `Rewound` | A durable cursor's stored bookmark predates a point-in-time rewind (`readAgain: true`); re-read the collection and commit a fresh `resumeToken` |
                 | `StateApplied` | A snapshot page, or a change delivered again, changed the collection with no event this stream was handed. To a webhook: the member holds a write as state, with no change to send for it (a page, a repair, a change delivered again, or a change retention removed before it could be sent), a receiver that keeps a token has lost it, or the receiver was not told yet of a rewind of the database (`kimmyd restore --until`) |
 
                 Treat an unrecognized value as "this stream is over", which is
                 what every value means. New ones are additive.
+            readAgain:
+              type: boolean
+              description: |
+                Present and `true` on a durable-cursor rewind invalidation notice,
+                instructing the client to re-read the collection and commit a
+                fresh `resumeToken`.
+            cursorName:
+              type: string
+              description: |
+                Present on a durable-cursor rewind invalidation notice, naming
+                the invalidated durable cursor.
+
+    PutDurableCursorRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        resumeToken:
+          type: string
+          description: Issued resume token to commit as the cursor bookmark.
+        refresh:
+          type: boolean
+          default: false
+          description: |
+            When `true`, advance the stored watermark to the current quiet oplog
+            tip if no new events have arrived on the collection.
+        reset:
+          type: boolean
+          default: false
+          description: |
+            When `true` alongside `resumeToken`, allow replacing an existing
+            cursor even if the supplied token is not strictly newer.
+
+    PutDurableCursorResponse:
+      type: object
+      required:
+        - name
+        - database
+        - collection
+        - resumeToken
+        - updatedAt
+        - updatedBy
+        - advanced
+        - refreshed
+        - invalidated
+        - readAgain
+      properties:
+        name: { type: string }
+        database: { type: string }
+        collection: { type: string }
+        resumeToken: { type: string }
+        updatedAt: { type: integer }
+        updatedBy: { type: string }
+        advanced:
+          type: boolean
+          description: Whether the stored cursor bookmark was created, advanced, reset, or refreshed.
+        refreshed:
+          type: boolean
+          description: Whether a quiet-topic watermark refresh advanced the stored token.
+        invalidated: { type: boolean }
+        readAgain: { type: boolean }
+
+    DurableCursor:
+      type: object
+      required:
+        - name
+        - database
+        - collection
+        - resumeToken
+        - updatedAt
+        - updatedBy
+        - lagSeconds
+        - pendingEntries
+        - pendingEntriesCapped
+        - invalidated
+        - readAgain
+      properties:
+        name: { type: string }
+        database: { type: string }
+        collection: { type: string }
+        resumeToken: { type: string }
+        updatedAt: { type: integer }
+        updatedBy: { type: string }
+        lagSeconds:
+          type: number
+          description: Age in seconds of the oldest undelivered entry behind this cursor, or 0 when caught up or invalidated.
+        pendingEntries:
+          type: integer
+          description: Count of pending collection events behind this cursor, up to the estimation cap.
+        pendingEntriesCapped:
+          type: boolean
+          description: True when `pendingEntries` hit the per-request estimation cap or scan budget.
+        invalidated:
+          type: boolean
+          description: True when the stored cursor can no longer be resumed directly and the client must read again.
+        readAgain:
+          type: boolean
+          description: "Matches `invalidated`: true when the client must re-read the collection and commit a fresh token."
+        invalidationReason:
+          type: string
+          enum: [Rewound, ResumeTokenExpired, StateApplied, CollectionDropped]
+          description: Present only when `invalidated` is `true`.
+
+    DurableCursorList:
+      type: object
+      required: [cursors, count]
+      properties:
+        cursors:
+          type: array
+          items: { $ref: "#/components/schemas/DurableCursor" }
+        count: { type: integer }
+
+    DeleteDurableCursorResponse:
+      type: object
+      required: [deleted, name]
+      properties:
+        deleted: { type: boolean }
+        name: { type: string }

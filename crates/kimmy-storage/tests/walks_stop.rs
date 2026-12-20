@@ -989,9 +989,11 @@ const DELEGATES: &[(&str, &str)] = &[
     ("sync::Engine::entries_for_peer_within", "Engine::entries_for_peer_counting"),
     ("sync::Engine::entries_for_peer_refit", "Engine::entries_for_peer_counting"),
     ("sync::Engine::entries_for_peer_counting", "Engine::read_oplog_linear_in"),
-    // The window webhook delivery is handed from.
+    // The window webhook delivery and durable cursors are handed from.
     ("sync::Engine::entries_for_delivery", "Engine::entries_for_delivery_passing"),
-    ("sync::Engine::entries_for_delivery_passing", "Engine::read_oplog_linear_in"),
+    ("sync::Engine::entries_for_delivery_passing", "Engine::entries_for_delivery_in"),
+    ("sync::Engine::entries_for_delivery_bounded", "Engine::entries_for_delivery_in"),
+    ("sync::Engine::entries_for_delivery_in", "Engine::read_oplog_linear_in"),
     // The oplog read from a position, in each of its forms.
     ("watch::Engine::read_oplog_from", "Engine::read_oplog_from_where"),
     ("watch::Engine::read_oplog_from_where", "Engine::read_oplog_from_skipping"),

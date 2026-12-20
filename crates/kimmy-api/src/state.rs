@@ -370,6 +370,7 @@ impl AppState {
             webhook_unreadable: subscriptions.unreadable,
             webhook_waiting: subscriptions.waiting,
             webhook_unreachable: subscriptions.unreachable,
+            durable_cursor_lag_ms: crate::durable_cursors::max_cursor_lag_ms(self)?,
             // Counted by address rather than node id, so the gauge keeps
             // meaning "membership entries" even during the moment a moved
             // node is known at two addresses. 0 with clustering off.

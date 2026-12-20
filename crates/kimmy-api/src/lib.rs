@@ -12,6 +12,7 @@
 pub mod audit;
 mod backup;
 pub mod dispatch;
+pub mod durable_cursors;
 /// The address policy for outbound requests, shared with the embedding
 /// providers in `kimmy-vector` (ADR-115). Re-exported under the name the
 /// webhook code has always used, with the one thing that is this crate's to

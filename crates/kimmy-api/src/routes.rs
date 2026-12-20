@@ -272,6 +272,11 @@ fn timed_routes() -> Router<SharedState> {
             "/v1/db/{db}/coll/{coll}/webhooks/{id}",
             patch(update_webhook).delete(remove_webhook),
         )
+        .route("/v1/db/{db}/coll/{coll}/cursors", get(list_durable_cursors))
+        .route(
+            "/v1/db/{db}/coll/{coll}/cursors/{name}",
+            get(get_durable_cursor).put(put_durable_cursor).delete(delete_durable_cursor),
+        )
         .route("/v1/db/{db}/coll/{coll}/update", post(update_docs))
         .route("/v1/db/{db}/coll/{coll}/find_and_modify", post(find_and_modify))
         .route("/v1/db/{db}/coll/{coll}/delete", post(delete_docs))
@@ -1741,6 +1746,39 @@ async fn drop_index(
     Path((db, coll, name)): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(exec::drop_index_confirmed(&state, &auth, &db, &coll, &name).await?))
+}
+
+async fn list_durable_cursors(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::durable_cursors::list(&state, &auth, &db, &coll)?))
+}
+
+async fn get_durable_cursor(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll, name)): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::durable_cursors::get(&state, &auth, &db, &coll, &name)?))
+}
+
+async fn put_durable_cursor(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll, name)): Path<(String, String, String)>,
+    JsonBody(body): JsonBody<crate::durable_cursors::PutCursorRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::durable_cursors::put(&state, &auth, &db, &coll, &name, &body)?))
+}
+
+async fn delete_durable_cursor(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll, name)): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::durable_cursors::delete(&state, &auth, &db, &coll, &name)?))
 }
 
 // What this file's registrations are checked against lives in

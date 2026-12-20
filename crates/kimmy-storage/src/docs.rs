@@ -206,6 +206,11 @@ impl WriteScope<'_> {
         Ok(id)
     }
 
+    /// The stamp minted by the most recent write in this scope, if any.
+    pub fn last_entry_stamp(&self) -> Option<Stamp> {
+        self.entries.last().map(|entry| entry.stamp)
+    }
+
     /// [`Engine::get`], read in this scope's transaction: under the writer,
     /// so nothing can change the document between this read and a write of
     /// it in the same scope, and seeing what the scope has already written.

@@ -1188,6 +1188,16 @@ impl Engine {
         Ok((start, Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?))
     }
 
+    /// This member's present retention pass counter.
+    pub fn present_retention_pass(&self) -> Result<u64> {
+        crate::retention_record::present_pass_of(self.db())
+    }
+
+    /// Whether this member still retains the oplog arrival entry stamped `stamp`.
+    pub fn has_arrival(&self, stamp: &Stamp) -> Result<bool> {
+        Ok(self.arrival_of(stamp)?.is_some())
+    }
+
     /// The first arrival position holding an entry above `delivered` for its
     /// origin, or the position the next appended entry will take. Once per
     /// stream opened from a token another member issued.

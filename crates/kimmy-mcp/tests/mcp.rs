@@ -2564,3 +2564,33 @@ async fn describe_collection_and_the_resource_carry_no_unbound_stage() {
         "resource: {text}"
     );
 }
+
+#[tokio::test]
+async fn durable_cursors_collection_is_hidden_from_mcp_resources() {
+    let server = Server::start().await;
+    seed(&server);
+    let meta = server
+        .engine
+        .create_system_collection(
+            kimmy_api::durable_cursors::CURSORS_DB,
+            kimmy_api::durable_cursors::CURSORS_COLLECTION,
+        )
+        .unwrap();
+    server.engine.insert(&meta, bson::doc! { "_id": "cursor:sales/orders/worker" }).unwrap();
+
+    let token = server.root();
+    let (status, body) =
+        server.rpc(Some(&token), json!({"jsonrpc":"2.0","id":1,"method":"resources/list"})).await;
+    assert_eq!(status, 200, "{body}");
+    let uris: Vec<&str> = body["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"kimmy://sales/orders"), "user collection is listed: {uris:?}");
+    assert!(
+        !uris.iter().any(|u| u.contains("__durable_cursors") || u.contains("__kimmy")),
+        "__kimmy.__durable_cursors must be hidden from MCP resources: {uris:?}"
+    );
+}
