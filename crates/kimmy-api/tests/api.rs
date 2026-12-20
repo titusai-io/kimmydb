@@ -2072,6 +2072,7 @@ async fn every_documented_operation_refuses_a_query_parameter_it_does_not_read()
             "vector_search" => json!({ "vector": [1.0, 0.0, 0.0], "k": 1 }),
             "hybrid_search" => json!({ "query": "x", "vector": [1.0, 0.0, 0.0], "k": 1 }),
             "webhooks" => json!({ "url": "https://example.com/hook", "operations": ["insert"] }),
+            "{name}" if template.ends_with("/cursors/{name}") => json!({ "refresh": true }),
             other => panic!("no minimal body known for {method} {template} ({other})"),
         })
     };
