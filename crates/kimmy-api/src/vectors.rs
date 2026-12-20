@@ -878,12 +878,23 @@ pub struct SearchRequest {
     pub min_overlap: Option<usize>,
 }
 
+/// Default weight of the dense (vector) rank in hybrid search fusion.
+///
+/// Exported so REST (`FusionWeights::default`) and MCP (`FusionWeightsArgs`)
+/// share one source of truth.
+pub const DEFAULT_DENSE_WEIGHT: f64 = 1.0;
+
+/// Default weight of the lexical (BM25) rank in hybrid search fusion.
+///
+/// Exported so REST (`FusionWeights::default`) and MCP (`FusionWeightsArgs`)
+/// share one source of truth.
+pub const DEFAULT_LEXICAL_WEIGHT: f64 = 1.0;
+
 /// The authority each half of a hybrid search carries in fusion.
 ///
 /// Applied as `dense / (60 + rank_dense) + lexical / (60 + rank_lexical)`.
-/// Only the ratio matters to the resulting order. The default is equal
-/// weights — plain reciprocal rank fusion, which is what every request got
-/// before the field existed.
+/// Only the ratio matters to the resulting order. Defaults are
+/// [`DEFAULT_DENSE_WEIGHT`] and [`DEFAULT_LEXICAL_WEIGHT`].
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FusionWeights {
@@ -893,7 +904,7 @@ pub struct FusionWeights {
 
 impl Default for FusionWeights {
     fn default() -> Self {
-        Self { dense: 1.0, lexical: 1.0 }
+        Self { dense: DEFAULT_DENSE_WEIGHT, lexical: DEFAULT_LEXICAL_WEIGHT }
     }
 }
 

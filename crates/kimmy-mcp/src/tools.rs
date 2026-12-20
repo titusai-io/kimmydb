@@ -251,22 +251,26 @@ pub struct SearchArgs {
 }
 
 /// How much each half of a hybrid search counts when the two rankings are
-/// fused. Only the ratio matters. Leave both out for plain reciprocal rank
-/// fusion, which is the default.
+/// fused. Only the ratio matters. Omitting either weight falls back to the
+/// server's default fusion weights.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FusionWeightsArgs {
     /// Weight of the dense (vector) rank. At least 0; defaults to 1.
-    #[serde(default = "one")]
+    #[serde(default = "default_dense_weight")]
     pub dense: f64,
-    /// Weight of the lexical (keyword) rank. At least 0; defaults to 1. Zero
-    /// switches the keyword half off.
-    #[serde(default = "one")]
+    /// Weight of the lexical (BM25 keyword) rank. At least 0; defaults to 1.
+    /// Zero switches the keyword half off.
+    #[serde(default = "default_lexical_weight")]
     pub lexical: f64,
 }
 
-fn one() -> f64 {
-    1.0
+fn default_dense_weight() -> f64 {
+    vectors::DEFAULT_DENSE_WEIGHT
+}
+
+fn default_lexical_weight() -> f64 {
+    vectors::DEFAULT_LEXICAL_WEIGHT
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -323,10 +327,9 @@ pub struct HybridSearchArgs {
     pub weights: Option<FusionWeightsArgs>,
     /// How many distinct query terms a chunk must contain to count as keyword
     /// evidence at all (at least 1; defaults to 1). The keyword half ranks by
-    /// term overlap, so on short documents almost everything shares one word
-    /// with the query and its ranking is noise; `2` keeps only chunks that
-    /// really match. A document this removes from the keyword half keeps its
-    /// vector-search contribution.
+    /// Okapi BM25; raising this to `2` restricts lexical evidence to chunks
+    /// sharing multiple distinct query terms. A document this removes from the
+    /// keyword half keeps its vector-search contribution.
     #[schemars(required)]
     #[serde(
         default,
@@ -668,14 +671,13 @@ impl KimmyMcp {
                        must appear — a product code, a name, an error string — as well \
                        as a general intent; pure vector search can rank an exact term \
                        below a paraphrase. Requires `query` text, since the keyword \
-                       half needs words. Scores are rank-fusion values (small numbers, \
-                       around 0.03), not similarities: they order the results and are \
-                       not comparable with vector_search scores, so do not threshold \
-                       them. `weights` and `min_overlap` tune the fusion; their \
-                       defaults are plain reciprocal rank fusion. On a collection of \
-                       short documents, set `min_overlap` to 2 so that a chunk sharing \
-                       a single common word with the query does not count as a \
-                       keyword match.")]
+                       half scores with Okapi BM25 over stored chunk text. Scores are \
+                       rank-fusion values (small numbers, around 0.03), not \
+                       similarities: they order the results and are not comparable with \
+                       vector_search scores, so do not threshold them. `weights` and \
+                       `min_overlap` tune the fusion; setting `min_overlap` to 2 \
+                       requires chunks to match multiple distinct query terms to enter \
+                       the lexical ranking.")]
     async fn hybrid_search(
         &self,
         Parameters(args): Parameters<HybridSearchArgs>,
@@ -1149,5 +1151,15 @@ mod tests {
         let moved = ApiError::not_found("no collection here").with_retry(Retry::Elsewhere);
         let data = shape(Err(moved)).expect_err("a refusal").data.expect("data");
         assert_eq!(data["retry"], "elsewhere");
+    }
+
+    #[test]
+    fn fusion_weights_args_defaults_match_api_constants() {
+        let parsed: FusionWeightsArgs = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.dense, vectors::DEFAULT_DENSE_WEIGHT);
+        assert_eq!(parsed.lexical, vectors::DEFAULT_LEXICAL_WEIGHT);
+        let api_default = vectors::FusionWeights::default();
+        assert_eq!(parsed.dense, api_default.dense);
+        assert_eq!(parsed.lexical, api_default.lexical);
     }
 }
