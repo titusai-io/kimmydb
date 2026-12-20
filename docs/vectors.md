@@ -854,8 +854,8 @@ score(d) = Σ  1 / (60 + rank_i(d))
 ```
 
 RRF ranks by *position*, not raw score, which is what makes it work across two
-signals whose scores are not comparable — a cosine similarity and a term-overlap
-count have no shared scale.
+signals whose scores are not comparable — a cosine similarity and a BM25 score
+have no shared scale.
 
 Each half is retrieved 4× wider than `k` before fusing, so a document ranked
 moderately by both can beat one ranked first by only one.
@@ -863,9 +863,13 @@ moderately by both can beat one ranked first by only one.
 `filter` restricts both halves: each ranks only the chunks of the documents the
 filter admits, so a hybrid search never returns a document its filter excludes.
 
-The lexical half is **term overlap, not BM25**. Since RRF only consumes the
-ordering, the absolute scores need not be principled — but a real BM25 would
-rank better on its own. Recorded in [Deviations](deviations.md).
+The lexical half scores chunks with **Okapi BM25** (`k1 = 1.2`, `b = 0.75`)
+using Lucene non-negative IDF (`ln((N - df + 0.5) / (df + 0.5) + 1.0)`),
+computed in a single scan over the admitted non-empty chunks. Pre-filtering
+runs before tokenization, so excluded documents never leak into corpus
+statistics (`N`, `avgdl`, `df`). Chunks are tokenized by lowercasing
+alphanumeric runs without a persistent inverted index or language-specific
+stemmer. Recorded in [Deviations](deviations.md).
 
 #### Tuning the fusion
 
@@ -907,21 +911,13 @@ The gate removes *evidence*, not documents: a document dropped from the lexical
 half that the dense half ranked still receives its full dense contribution and
 still appears in the result. Only the lexical term of its score is gone.
 
-**Why the defaults are what they are.** Measured on a corpus of short
-conversational documents, across eight embedding models and forty graded
-queries, `hybrid_search` recalled roughly a third less than `vector_search` on
-the same queries — for every model, with the gap narrowing as the dense model
-got stronger. The mechanism is the lexical half above. On documents of a
-sentence or two, nearly every candidate in the 4×k lexical window shares one
-or two common words with the query, so ordering by term overlap is close to
-random among them; and RRF gives that near-random rank the same authority as
-the dense rank. `min_overlap` is the practical fix for such a corpus: raising
-it to `2` keeps only chunks that agree with the query on more than one word,
-which is what an exact-term match actually looks like, and lets the dense half
-decide the rest. `weights` is the more general knob for a corpus where the
-lexical half is informative but weaker. The defaults stay equal-weight RRF so
-that nothing about an existing deployment's ranking moves until the change has
-been measured there — see [ADR-094](decisions.md).
+**Why the controls exist.** Before Okapi BM25 replaced plain term overlap,
+common words carried the same weight as rare identifiers, causing lexical noise
+to outvote the dense ranking under equal-weight RRF. Okapi BM25 down-weights
+frequent terms via IDF, saturates repeated term frequency, and normalizes by
+chunk length against `avgdl`. `weights` and `min_overlap` remain available to
+tune the balance between dense and lexical evidence per request — see
+[ADR-094](decisions.md).
 
 ### There is no minimum score
 

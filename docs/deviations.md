@@ -4103,14 +4103,14 @@ long-running agent must re-authenticate.
 
 ## 🟡 Simplifications inside working features
 
-**Keyword search is term overlap, not BM25.** It exists to give hybrid search a
-lexical signal, and RRF only uses the *ordering*, so absolute scores need not
-be principled. A real BM25 would rank better on its own. On short documents
-the ordering it produces is close to random — nearly every candidate shares a
-word or two with the query — and equal-weight fusion then costs hybrid search
-recall against plain vector search. The per-request `weights` and
-`min_overlap` fields on `hybrid_search` are the mitigation ([ADR-094](decisions.md),
-[Vectors](vectors.md)); a BM25 half is deferred until those have been measured.
+**Keyword search computes Okapi BM25 on the fly rather than from an inverted index.**
+The lexical half of `hybrid_search` scores admitted chunks in a single scan with
+Okapi BM25 (`k1 = 1.2`, `b = 0.75`, Lucene non-negative IDF) over lowercased
+alphanumeric tokens, with no persistent inverted index, language-specific
+stemming, or stopword removal. Corpus statistics (`N`, `avgdl`, `df`) are exact
+for the admitted set, and the scan is O(n) in stored chunks. Per-request
+`weights` and `min_overlap` remain available to tune fusion ([ADR-094](decisions.md),
+[Vectors](vectors.md)).
 
 **Chunking counts characters, not tokens.** A token count depends on the
 model's tokenizer, which the storage layer has no business knowing. The default

@@ -269,7 +269,28 @@ impl PartialEq for Standing {
 
 impl Eq for Standing {}
 
-/// The best `k` hits seen so far, with the per-document cap applied as they
+/// Anything that [`TopK`] can rank and cap per document.
+pub(crate) trait Rankable {
+    fn score(&self) -> f32;
+    fn source(&self) -> &DocId;
+    fn chunk(&self) -> u32;
+}
+
+impl Rankable for Hit {
+    fn score(&self) -> f32 {
+        self.score
+    }
+
+    fn source(&self) -> &DocId {
+        &self.id
+    }
+
+    fn chunk(&self) -> u32 {
+        self.chunk
+    }
+}
+
+/// The best `k` items seen so far, with the per-document cap applied as they
 /// arrive.
 ///
 /// A scan offers every chunk it scores; this keeps at most `k` of them, so a
@@ -284,17 +305,17 @@ impl Eq for Standing {}
 /// document already holding its allowance has to displace that document's
 /// own worst, or it is out regardless of where it stands globally; and a
 /// chunk that cannot beat the set's worst is out regardless of its document.
-pub(crate) struct TopK {
+pub(crate) struct TopK<T = Hit> {
     k: usize,
     per_document: usize,
-    /// Every held hit, keyed by its standing; the first entry is the worst.
-    ranked: BTreeMap<Standing, Hit>,
+    /// Every held item, keyed by its standing; the first entry is the worst.
+    ranked: BTreeMap<Standing, T>,
     /// The standings held per document, so a document's own worst is found
     /// without walking the set. Mirrors `ranked`, so it is bounded by `k`.
     per_doc: HashMap<String, BTreeSet<Standing>>,
 }
 
-impl TopK {
+impl<T: Rankable> TopK<T> {
     pub(crate) fn new(options: &SearchOptions) -> Self {
         Self {
             k: options.k,
@@ -304,8 +325,8 @@ impl TopK {
         }
     }
 
-    /// Consider one hit. It is kept only if it belongs in the answer so far.
-    pub(crate) fn offer(&mut self, hit: Hit) {
+    /// Consider one item. It is kept only if it belongs in the answer so far.
+    pub(crate) fn offer(&mut self, item: T) {
         if self.k == 0 {
             return;
         }
@@ -313,13 +334,16 @@ impl TopK {
         // set whose worst member outscores this one outright.
         if self.ranked.len() >= self.k
             && let Some((worst, _)) = self.ranked.first_key_value()
-            && hit.score < worst.score
+            && item.score() < worst.score
         {
             return;
         }
 
-        let standing =
-            Standing { score: hit.score, doc: VectorRecord::source_key(&hit.id), chunk: hit.chunk };
+        let standing = Standing {
+            score: item.score(),
+            doc: VectorRecord::source_key(item.source()),
+            chunk: item.chunk(),
+        };
 
         if let Some(mine) = self.per_doc.get(&standing.doc)
             && mine.len() >= self.per_document
@@ -331,7 +355,7 @@ impl TopK {
                 return;
             }
             self.remove(&own_worst);
-            self.insert(standing, hit);
+            self.insert(standing, item);
             return;
         }
 
@@ -342,17 +366,17 @@ impl TopK {
             }
             self.remove(&worst);
         }
-        self.insert(standing, hit);
+        self.insert(standing, item);
     }
 
     /// Best first.
-    pub(crate) fn into_hits(self) -> Vec<Hit> {
+    pub(crate) fn into_items(self) -> Vec<T> {
         self.ranked.into_values().rev().collect()
     }
 
-    fn insert(&mut self, standing: Standing, hit: Hit) {
+    fn insert(&mut self, standing: Standing, item: T) {
         self.per_doc.entry(standing.doc.clone()).or_default().insert(standing.clone());
-        self.ranked.insert(standing, hit);
+        self.ranked.insert(standing, item);
     }
 
     fn remove(&mut self, standing: &Standing) {
@@ -365,6 +389,13 @@ impl TopK {
                 self.per_doc.remove(&standing.doc);
             }
         }
+    }
+}
+
+impl TopK<Hit> {
+    /// Best first.
+    pub(crate) fn into_hits(self) -> Vec<Hit> {
+        self.into_items()
     }
 }
 
@@ -424,25 +455,76 @@ pub fn weighted_reciprocal_rank_fusion(rankings: &[(&[Hit], f32)], limit: usize)
     out
 }
 
-/// Rank documents by how well their stored chunk text matches a query string.
+/// Okapi BM25 term-frequency saturation parameter.
+const BM25_K1: f64 = 1.2;
+/// Okapi BM25 document-length normalization parameter.
+const BM25_B: f64 = 0.75;
+
+/// Lucene non-negative IDF: `ln((N - df + 0.5) / (df + 0.5) + 1.0)`.
 ///
-/// A deliberately simple term-overlap score, not BM25. It exists so hybrid
-/// search has a lexical signal to fuse; RRF only uses the *ordering*, so the
-/// absolute values do not need to be principled.
+/// Always strictly positive for every `0 <= df <= N` (including `N = 1, df = 1`
+/// and `df > N / 2`), avoiding negative scores on small collections or
+/// selective filters.
+fn bm25_idf(doc_count: u64, df: u64) -> f64 {
+    let n = doc_count as f64;
+    let df = df as f64;
+    ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+}
+
+/// Compact per-chunk state kept during the single-pass BM25 scan so neither
+/// chunk text nor embedding vectors are held in memory across the collection.
+struct Bm25Candidate {
+    stored_id: DocId,
+    source: DocId,
+    chunk: u32,
+    dl: u32,
+    /// `(term_idx, tf)` pairs for distinct query terms present in this chunk.
+    tfs: Box<[(u32, u32)]>,
+}
+
+/// A scored candidate ranked by [`TopK`] before hydrating only the winning
+/// `<= k` chunks by key.
+struct ScoredCandidate {
+    stored_id: DocId,
+    source: DocId,
+    chunk: u32,
+    score: f32,
+}
+
+impl Rankable for ScoredCandidate {
+    fn score(&self) -> f32 {
+        self.score
+    }
+
+    fn source(&self) -> &DocId {
+        &self.source
+    }
+
+    fn chunk(&self) -> u32 {
+        self.chunk
+    }
+}
+
+/// Rank documents by Okapi BM25 over their stored chunk text.
+///
+/// Uses Okapi BM25 (`k1 = 1.2`, `b = 0.75`) with Lucene non-negative IDF
+/// (`ln((N - df + 0.5) / (df + 0.5) + 1.0)`), computed over the admitted
+/// non-empty chunks in a single scan. Only compact per-candidate term
+/// frequencies are held during the scan; after scoring and per-document top-k
+/// selection, only the winning `<= k` chunks are hydrated by key.
 ///
 /// `min_overlap` is how many *distinct* query terms a chunk must contain to be
-/// ranked at all. At `1` any chunk sharing a word with the query is a
-/// candidate, which on short documents makes almost everything a candidate and
-/// the ordering among them close to random. Raising it keeps only the chunks
-/// that agree with the query on several words — what an exact-term match
-/// actually looks like — and leaves the rest to the dense half. A query with
-/// fewer distinct terms than `min_overlap` is held to its own count, so a
-/// one-word query is never gated to nothing; `0` is treated as `1`.
+/// ranked at all. Admitted non-empty chunks with fewer matching terms still
+/// contribute to corpus statistics (`N`, `avgdl`, and `df`) while being
+/// excluded from the returned candidates. A query with fewer distinct terms
+/// than `min_overlap` is held to its own count, so a one-word query is never
+/// gated to nothing; `0` is treated as `1`.
 ///
-/// `allowed` restricts the ranking to a filter's admitted documents, by the
-/// same check as [`vector_search`], so a filtered hybrid search's two halves
-/// rank the same documents. A set that admits nothing returns nothing without
-/// walking.
+/// `allowed` restricts both the candidates and the corpus statistics (`N`,
+/// `avgdl`, `df`) to a filter's admitted documents, by the same check as
+/// [`vector_search`], so a filtered hybrid search's two halves rank the same
+/// documents and excluded tenants cannot influence scores. A set that admits
+/// nothing returns nothing without walking.
 pub fn keyword_search(
     engine: &Engine,
     shadow: &CollectionMeta,
@@ -451,55 +533,156 @@ pub fn keyword_search(
     min_overlap: usize,
     allowed: Option<&HashSet<DocId>>,
 ) -> Result<Vec<Hit>> {
-    let terms: Vec<String> = tokenize(query);
-    if terms.is_empty() || allowed.is_some_and(|a| a.is_empty()) {
+    if allowed.is_some_and(|a| a.is_empty()) {
         return Ok(Vec::new());
     }
-    let mut distinct: Vec<&str> = terms.iter().map(String::as_str).collect();
+    let mut scratch = String::new();
+    let mut distinct: Vec<String> = Vec::new();
+    for_each_token(query, &mut scratch, |token| {
+        distinct.push(token.to_owned());
+    });
+    if distinct.is_empty() {
+        return Ok(Vec::new());
+    }
     distinct.sort_unstable();
     distinct.dedup();
+    let term_index: HashMap<&str, usize> =
+        distinct.iter().enumerate().map(|(i, t)| (t.as_str(), i)).collect();
     let required = min_overlap.clamp(1, distinct.len());
 
-    let mut top = TopK::new(options);
-    engine.for_each_vector(shadow, kimmy_storage::WalkScope::Request, |_, record| {
-        // Before tokenizing, so an excluded chunk costs nothing more.
+    let mut doc_count: u64 = 0;
+    let mut total_len: u64 = 0;
+    let mut df: Vec<u64> = vec![0; distinct.len()];
+    let mut chunk_tf: Vec<u32> = vec![0; distinct.len()];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut candidates: Vec<Bm25Candidate> = Vec::new();
+
+    engine.for_each_vector(shadow, kimmy_storage::WalkScope::Request, |stored_id, record| {
+        // Pre-filter before tokenizing so excluded chunks cost nothing and do
+        // not leak into corpus statistics (N, avgdl, df).
         if !admitted(allowed, &record) {
             return Ok(true);
         }
-        let haystack = tokenize(&record.text);
-        if haystack.is_empty() {
+        let mut dl: u32 = 0;
+        for_each_token(&record.text, &mut scratch, |token| {
+            dl = dl.saturating_add(1);
+            if let Some(&idx) = term_index.get(token) {
+                if chunk_tf[idx] == 0 {
+                    touched.push(idx);
+                }
+                chunk_tf[idx] = chunk_tf[idx].saturating_add(1);
+            }
+        });
+        if dl == 0 {
             return Ok(true);
         }
-        // `required` is at least 1, so clearing this gate is also what the
-        // scoring below needs to be non-zero — no separate `matched > 0` check.
-        let overlap = distinct.iter().filter(|t| haystack.iter().any(|h| h == *t)).count();
-        if overlap < required {
-            return Ok(true);
+        doc_count += 1;
+        total_len += u64::from(dl);
+        let overlap = touched.len();
+        for &idx in &touched {
+            df[idx] += 1;
         }
-        // The score counts query terms as written — a repeated term counts
-        // twice — which is what it has always done; the gate above is the
-        // only place distinctness matters.
-        let matched = terms.iter().filter(|t| haystack.contains(t)).count();
-        // Normalized by length so a long chunk does not win on size alone.
-        let score = matched as f32 / haystack.len() as f32;
-        top.offer(Hit {
-            score,
+        if overlap >= required {
+            let tfs: Box<[(u32, u32)]> =
+                touched.iter().map(|&idx| (idx as u32, chunk_tf[idx])).collect();
+            candidates.push(Bm25Candidate {
+                stored_id: stored_id.clone(),
+                source: record.source,
+                chunk: record.chunk,
+                dl,
+                tfs,
+            });
+        }
+        for idx in touched.drain(..) {
+            chunk_tf[idx] = 0;
+        }
+        Ok(true)
+    })?;
+
+    if candidates.is_empty() || doc_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let avgdl = total_len as f64 / doc_count as f64;
+    let idfs: Vec<f64> = df.iter().map(|&d| bm25_idf(doc_count, d)).collect();
+
+    let mut top: TopK<ScoredCandidate> = TopK::new(options);
+    let mut ticker = kimmy_core::deadline::Ticker::new();
+    for candidate in candidates {
+        ticker.tick()?;
+        let dl_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (f64::from(candidate.dl) / avgdl));
+        let mut score = 0.0f64;
+        for &(term_idx, tf) in &candidate.tfs {
+            let tf = f64::from(tf);
+            score += idfs[term_idx as usize] * (tf * (BM25_K1 + 1.0)) / (tf + dl_norm);
+        }
+        top.offer(ScoredCandidate {
+            stored_id: candidate.stored_id,
+            source: candidate.source,
+            chunk: candidate.chunk,
+            score: score as f32,
+        });
+    }
+
+    hydrate_winners(engine, shadow, top.into_items(), allowed)
+}
+
+/// Load the stored text and `source_oldest` for each winning BM25 candidate
+/// (ADR-231). Chunks deleted, replaced by an empty-set marker, or no longer
+/// admitted between scan and hydration are skipped.
+fn hydrate_winners(
+    engine: &Engine,
+    shadow: &CollectionMeta,
+    winners: Vec<ScoredCandidate>,
+    allowed: Option<&HashSet<DocId>>,
+) -> Result<Vec<Hit>> {
+    let mut hits = Vec::with_capacity(winners.len());
+    let mut ticker = kimmy_core::deadline::Ticker::new();
+    for winner in winners {
+        ticker.tick()?;
+        let Some(doc) = engine.get(shadow, &winner.stored_id)? else {
+            continue;
+        };
+        let record: VectorRecord = match bson::deserialize_from_document(doc) {
+            Ok(record) => record,
+            Err(e) => {
+                tracing::warn!(
+                    collection = %shadow.name,
+                    document = %winner.stored_id,
+                    error = %e,
+                    "skipping a document in a vector collection that is not a vector record"
+                );
+                continue;
+            }
+        };
+        if record.is_empty_set() || !admitted(allowed, &record) {
+            continue;
+        }
+        hits.push(Hit {
             id: record.source,
+            score: winner.score,
             chunk: record.chunk,
             text: record.text,
             source_oldest: record.source_oldest,
         });
-        Ok(true)
-    })?;
-
-    Ok(top.into_hits())
+    }
+    Ok(hits)
 }
 
-fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_lowercase())
-        .collect()
+/// Stream lowercased alphanumeric tokens from `text`, reusing `scratch` on the
+/// common ASCII path so scanning does not allocate per token or per chunk.
+fn for_each_token(text: &str, scratch: &mut String, mut f: impl FnMut(&str)) {
+    for raw in text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()) {
+        if raw.is_ascii() {
+            scratch.clear();
+            scratch.push_str(raw);
+            scratch.make_ascii_lowercase();
+            f(scratch.as_str());
+        } else {
+            let lowered = raw.to_lowercase();
+            f(&lowered);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1217,6 +1400,412 @@ mod tests {
                 .map(|builder| (builder, each.clone()))
                 .to_vec(),
             "CLAIM: every builder's hits say what their chunks were made from"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Okapi BM25
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bm25_rare_term_outscores_common_term_in_equal_length_chunks() {
+        // Five equal-length (4-token) chunks: "common" appears in 4/5 docs,
+        // "rare" appears in 1/5 docs (doc 5, highest id so a tie would lose).
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "common alpha beta gamma"),
+            (2, 0, [1.0, 0.0], "common delta epsilon zeta"),
+            (3, 0, [1.0, 0.0], "common eta theta iota"),
+            (4, 0, [1.0, 0.0], "common kappa lambda mu"),
+            (5, 0, [1.0, 0.0], "rare nu xi omicron"),
+        ]);
+        let hits =
+            keyword_search(&engine, &shadow, "common rare", &SearchOptions::default(), 1, None)
+                .unwrap();
+        assert_eq!(ids(&hits), vec![5, 1, 2, 3, 4], "rare term must beat common term");
+        assert!(hits[0].score > hits[1].score, "rare IDF must strictly exceed common IDF");
+
+        // Verify exact BM25 score when dl == avgdl == 4 and tf == 1:
+        // TF factor simplifies to (k1 + 1) / (1 + k1) = 1.0, so score == idf.
+        let expected_rare = bm25_idf(5, 1) as f32;
+        let expected_common = bm25_idf(5, 4) as f32;
+        assert!((hits[0].score - expected_rare).abs() < 1e-6);
+        assert!((hits[1].score - expected_common).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bm25_term_frequency_increases_with_diminishing_returns() {
+        // Every chunk has 12 tokens so dl == avgdl == 12, isolating TF saturation.
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "token a b c d e f g h i j k"),
+            (2, 0, [1.0, 0.0], "token token b c d e f g h i j k"),
+            (3, 0, [1.0, 0.0], "token token token token token token token token token token j k"),
+            (
+                4,
+                0,
+                [1.0, 0.0],
+                "token token token token token token token token token token token k",
+            ),
+            (5, 0, [1.0, 0.0], "x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12"),
+            (6, 0, [1.0, 0.0], "y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12"),
+        ]);
+        let hits =
+            keyword_search(&engine, &shadow, "token", &SearchOptions::default(), 1, None).unwrap();
+        assert_eq!(ids(&hits), vec![4, 3, 2, 1], "higher tf ranks higher");
+        let s1 = hits[3].score;
+        let s2 = hits[2].score;
+        let s10 = hits[1].score;
+        let s11 = hits[0].score;
+        assert!(s11 > s10 && s10 > s2 && s2 > s1);
+        assert!(
+            (s2 - s1) > (s11 - s10),
+            "TF saturation: marginal gain from 1->2 ({}) must exceed 10->11 ({})",
+            s2 - s1,
+            s11 - s10
+        );
+        assert!(
+            s2 < 2.0 * s1,
+            "TF saturation: tf=2 ({s2}) must be strictly less than 2 * score(tf=1) ({})",
+            2.0 * s1
+        );
+    }
+
+    #[test]
+    fn bm25_shorter_document_outscores_longer_document_at_same_tf() {
+        // Doc 1 has the lower _id so a tie (b = 0) would rank doc 1 first.
+        let (engine, shadow, _dir) = setup(&[
+            (
+                1,
+                0,
+                [1.0, 0.0],
+                "needle w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
+            ),
+            (2, 0, [1.0, 0.0], "needle w1"),
+        ]);
+        let hits =
+            keyword_search(&engine, &shadow, "needle", &SearchOptions::default(), 1, None).unwrap();
+        assert_eq!(ids(&hits), vec![2, 1], "shorter document must win under b = 0.75");
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn bm25_small_corpus_and_universal_term_remain_strictly_positive() {
+        // N = 1, df = 1
+        let (engine, shadow, _dir) = setup(&[(1, 0, [1.0, 0.0], "alpha beta")]);
+        let hits =
+            keyword_search(&engine, &shadow, "alpha", &SearchOptions::default(), 1, None).unwrap();
+        assert_eq!(ids(&hits), vec![1]);
+        assert!(hits[0].score.is_finite() && hits[0].score > 0.0, "score={}", hits[0].score);
+        assert!((hits[0].score - bm25_idf(1, 1) as f32).abs() < 1e-6);
+
+        // N = 2, df = 2: Lucene IDF keeps scores positive so length norm does
+        // not invert the ranking.
+        let (engine2, shadow2, _dir2) = setup(&[
+            (1, 0, [1.0, 0.0], "alpha one two three four"),
+            (2, 0, [1.0, 0.0], "alpha one"),
+        ]);
+        let hits2 = keyword_search(&engine2, &shadow2, "alpha", &SearchOptions::default(), 1, None)
+            .unwrap();
+        assert_eq!(ids(&hits2), vec![2, 1], "shorter chunk still wins when df == N");
+        assert!(hits2[0].score.is_finite() && hits2[0].score > 0.0);
+        assert!(hits2[1].score.is_finite() && hits2[1].score > 0.0);
+        assert!(hits2[0].score > hits2[1].score);
+    }
+
+    #[test]
+    fn bm25_allowed_filter_isolates_corpus_statistics() {
+        // Disallowed documents contain many occurrences of "rare" and long
+        // filler text that would alter N, avgdl, and df if they leaked.
+        let (full_engine, full_shadow, _d1) = setup(&[
+            (1, 0, [1.0, 0.0], "common alpha"),
+            (2, 0, [1.0, 0.0], "rare beta"),
+            (3, 0, [1.0, 0.0], "common gamma delta epsilon"),
+            (
+                10,
+                0,
+                [1.0, 0.0],
+                "rare p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19",
+            ),
+            (
+                11,
+                0,
+                [1.0, 0.0],
+                "rare q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15 q16 q17 q18 q19",
+            ),
+            (
+                12,
+                0,
+                [1.0, 0.0],
+                "rare r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19",
+            ),
+            (
+                13,
+                0,
+                [1.0, 0.0],
+                "rare s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19",
+            ),
+        ]);
+        let (iso_engine, iso_shadow, _d2) = setup(&[
+            (1, 0, [1.0, 0.0], "common alpha"),
+            (2, 0, [1.0, 0.0], "rare beta"),
+            (3, 0, [1.0, 0.0], "common gamma delta epsilon"),
+        ]);
+
+        let allowed: HashSet<DocId> =
+            [DocId::Int64(1), DocId::Int64(2), DocId::Int64(3)].into_iter().collect();
+        let options = SearchOptions::default();
+        let filtered =
+            keyword_search(&full_engine, &full_shadow, "common rare", &options, 1, Some(&allowed))
+                .unwrap();
+        let isolated =
+            keyword_search(&iso_engine, &iso_shadow, "common rare", &options, 1, None).unwrap();
+        assert_eq!(
+            filtered, isolated,
+            "excluded chunks must not alter N, avgdl, or df of admitted chunks"
+        );
+        assert_eq!(ids(&filtered)[0], 2, "rare still leads inside the admitted tenant");
+    }
+
+    #[test]
+    fn bm25_min_overlap_counts_single_term_admitted_chunks_in_corpus_stats() {
+        // Doc 1 matches both query terms (candidate at min_overlap = 2).
+        // Docs 2 and 3 match only "alpha" (excluded from results, MUST count in
+        // N, avgdl, and df("alpha")). Doc 4 matches neither (MUST count in N, avgdl).
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "alpha beta"),
+            (2, 0, [1.0, 0.0], "alpha w1 w2 w3 w4 w5 w6 w7 w8 w9"),
+            (3, 0, [1.0, 0.0], "alpha x1"),
+            (4, 0, [1.0, 0.0], "gamma delta"),
+        ]);
+        let hits =
+            keyword_search(&engine, &shadow, "alpha beta", &SearchOptions::default(), 2, None)
+                .unwrap();
+        assert_eq!(ids(&hits), vec![1], "only doc 1 clears min_overlap = 2");
+
+        // Exact BM25 with N = 4, total_len = 2 + 10 + 2 + 2 = 16, avgdl = 4.0,
+        // df(alpha) = 3, df(beta) = 1, dl(doc1) = 2, tf = 1 for both.
+        let avgdl = 16.0 / 4.0;
+        let dl_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (2.0 / avgdl));
+        let tf_part = (BM25_K1 + 1.0) / (1.0 + dl_norm);
+        let expected = ((bm25_idf(4, 3) + bm25_idf(4, 1)) * tf_part) as f32;
+        assert!(
+            (hits[0].score - expected).abs() < 1e-6,
+            "got {}, expected {expected}",
+            hits[0].score
+        );
+
+        // Contrast against the buggy score that only counts candidate chunks
+        // (N = 1, avgdl = 2.0, df = 1 for both).
+        let wrong_if_candidates_only = (2.0 * bm25_idf(1, 1)) as f32;
+        assert!(
+            (hits[0].score - wrong_if_candidates_only).abs() > 0.1,
+            "corpus stats must include non-candidate admitted chunks"
+        );
+    }
+
+    #[test]
+    fn bm25_empty_chunks_do_not_affect_corpus_stats() {
+        let (with_empty, shadow_empty, _d1) = setup(&[
+            (1, 0, [1.0, 0.0], "alpha beta"),
+            (2, 0, [1.0, 0.0], "   !!! ---   "),
+            (3, 0, [1.0, 0.0], "gamma delta"),
+        ]);
+        let (clean, shadow_clean, _d2) =
+            setup(&[(1, 0, [1.0, 0.0], "alpha beta"), (3, 0, [1.0, 0.0], "gamma delta")]);
+        let options = SearchOptions::default();
+        assert_eq!(
+            keyword_search(&with_empty, &shadow_empty, "alpha", &options, 1, None).unwrap(),
+            keyword_search(&clean, &shadow_clean, "alpha", &options, 1, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn bm25_per_document_cap_and_deterministic_tie_breaking() {
+        let (engine, shadow, _dir) = setup(&[
+            (1, 0, [1.0, 0.0], "alpha beta"),
+            (1, 1, [1.0, 0.0], "alpha beta"),
+            (2, 0, [1.0, 0.0], "alpha beta"),
+            (3, 0, [1.0, 0.0], "alpha beta"),
+        ]);
+
+        let capped = keyword_search(
+            &engine,
+            &shadow,
+            "alpha",
+            &SearchOptions { k: 2, per_document: 1, ..Default::default() },
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ids(&capped), vec![1, 2]);
+        assert_eq!(capped[0].chunk, 0);
+
+        let multi = keyword_search(
+            &engine,
+            &shadow,
+            "alpha",
+            &SearchOptions { k: 3, per_document: 2, ..Default::default() },
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ids(&multi), vec![1, 1, 2]);
+        assert_eq!(multi[0].chunk, 0);
+        assert_eq!(multi[1].chunk, 1);
+
+        // Two binary _ids differing only by subtype stay distinct (ADR-239).
+        let (bin_engine, bin_shadow, _d2) = setup(&[]);
+        let (x, y) = (
+            DocId::Binary { subtype: 4, bytes: vec![7; 16] },
+            DocId::Binary { subtype: 0, bytes: vec![7; 16] },
+        );
+        for source in [&x, &y] {
+            let record = VectorRecord {
+                source: source.clone(),
+                chunk: 0,
+                source_hlc: kimmy_core::Hlc::new(1, 0),
+                source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                source_epoch: kimmy_core::Epoch::ZERO,
+                source_lives: Vec::new(),
+                marker: false,
+                set: kimmy_core::Hlc::new(1, 0),
+                source_oldest: None,
+                vector: vec![1.0, 0.0],
+                text: "binary token".into(),
+                config: None,
+                text_fp: None,
+            };
+            bin_engine.put_vectors(&bin_shadow, source, &[record]).unwrap();
+        }
+        let bin_hits = keyword_search(
+            &bin_engine,
+            &bin_shadow,
+            "binary",
+            &SearchOptions { k: 2, per_document: 1, ..Default::default() },
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bin_hits.len(), 2, "distinct binary subtypes do not share a per_document slot");
+        assert_eq!(bin_hits[0].id, y, "subtype 0 sorts before subtype 4 on tie");
+        assert_eq!(bin_hits[1].id, x);
+    }
+
+    #[test]
+    fn bm25_hydration_skips_missing_empty_set_and_disallowed_records() {
+        let (engine, shadow, _dir) = setup(&[]);
+        let oldest = kimmy_core::Hlc::new(42, 0);
+        let live_source = DocId::Int64(1);
+        let disallowed_source = DocId::Int64(2);
+        let empty_source = DocId::Int64(3);
+
+        let make_rec = |source: DocId, text: &str, source_oldest: Option<Hlc>| VectorRecord {
+            source,
+            chunk: 0,
+            source_hlc: oldest,
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
+            set: oldest,
+            source_oldest,
+            vector: vec![1.0, 0.0],
+            text: text.into(),
+            config: None,
+            text_fp: None,
+        };
+        engine
+            .put_vectors(
+                &shadow,
+                &live_source,
+                &[make_rec(live_source.clone(), "live text", Some(oldest))],
+            )
+            .unwrap();
+        engine
+            .put_vectors(
+                &shadow,
+                &disallowed_source,
+                &[make_rec(disallowed_source.clone(), "secret text", Some(oldest))],
+            )
+            .unwrap();
+        let empty_marker = VectorRecord::empty_set(
+            empty_source.clone(),
+            kimmy_core::Stamp {
+                hlc: oldest,
+                node: kimmy_core::NodeId::from_bytes([0; 16]),
+                epoch: kimmy_core::Epoch::ZERO,
+            },
+            oldest,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        engine.put_vectors(&shadow, &empty_source, &[empty_marker]).unwrap();
+
+        let mut stored_by_source: HashMap<i64, DocId> = HashMap::new();
+        engine
+            .for_each_doc(&shadow, kimmy_storage::WalkScope::Request, |id, doc| {
+                let rec: VectorRecord = bson::deserialize_from_document(doc).unwrap();
+                if let DocId::Int64(n) = rec.source {
+                    stored_by_source.insert(n, id);
+                }
+                Ok(true)
+            })
+            .unwrap();
+
+        let winners = vec![
+            ScoredCandidate {
+                stored_id: DocId::String("nonexistent-chunk-key".into()),
+                source: DocId::Int64(99),
+                chunk: 0,
+                score: 5.0,
+            },
+            ScoredCandidate {
+                stored_id: stored_by_source[&3].clone(),
+                source: empty_source,
+                chunk: 0,
+                score: 4.0,
+            },
+            ScoredCandidate {
+                stored_id: stored_by_source[&2].clone(),
+                source: disallowed_source,
+                chunk: 0,
+                score: 3.0,
+            },
+            ScoredCandidate {
+                stored_id: stored_by_source[&1].clone(),
+                source: live_source.clone(),
+                chunk: 0,
+                score: 2.0,
+            },
+        ];
+
+        let allowed: HashSet<DocId> =
+            [live_source, DocId::Int64(3), DocId::Int64(99)].into_iter().collect();
+        let hits = hydrate_winners(&engine, &shadow, winners, Some(&allowed)).unwrap();
+        assert_eq!(hits.len(), 1, "missing, empty-set, and disallowed winners are skipped");
+        assert_eq!(hits[0].id, DocId::Int64(1));
+        assert_eq!(hits[0].text, "live text");
+        assert_eq!(hits[0].source_oldest, Some(oldest));
+        assert_eq!(hits[0].score, 2.0);
+    }
+
+    #[test]
+    fn bm25_scoring_respects_request_deadline() {
+        let (engine, shadow, _dir) =
+            setup(&[(1, 0, [1.0, 0.0], "alpha beta"), (2, 0, [1.0, 0.0], "alpha gamma")]);
+        let _guard = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
+        let err = keyword_search(&engine, &shadow, "alpha", &SearchOptions::default(), 1, None)
+            .expect_err("expired deadline must abort keyword_search");
+        assert!(
+            matches!(err, VectorError::Core(kimmy_core::Error::DeadlineExceeded))
+                || matches!(
+                    err,
+                    VectorError::Storage(kimmy_storage::StorageError::Core(
+                        kimmy_core::Error::DeadlineExceeded
+                    ))
+                ),
+            "unexpected error: {err:?}"
         );
     }
 }

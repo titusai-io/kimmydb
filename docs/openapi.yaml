@@ -3399,11 +3399,10 @@ paths:
         `min_overlap` is how many distinct query terms a chunk must contain to
         count as lexical evidence at all — a document it removes from the
         lexical half keeps whatever the dense half gave it. Their defaults,
-        equal weights and `1`, are plain reciprocal rank fusion, exactly the
-        ranking a request that omits them gets. The lexical half ranks by term
-        overlap, so on a corpus of short documents `min_overlap: 2` is the
-        practical way to stop near-random lexical ranks outvoting the dense
-        ones. See `docs/vectors.md`.
+        equal weights and `1`, are plain reciprocal rank fusion. The lexical
+        half ranks admitted chunks with Okapi BM25 (`k1 = 1.2`, `b = 0.75`,
+        Lucene non-negative IDF); `min_overlap` can still require multiple
+        distinct query terms to match. See `docs/vectors.md`.
       x-kimmy-action: search (plus read when filtering)
       requestBody:
         required: true
