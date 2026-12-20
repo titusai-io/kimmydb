@@ -20,7 +20,10 @@ use std::time::Duration;
 
 use bson::{Document, doc};
 use kimmy_auth::Action;
-use kimmy_core::{CollectionId, DocId, Epoch, Hlc, NodeId, Origin, ResumeToken, VersionVector};
+use kimmy_core::{
+    CollectionId, DocId, Epoch, Hlc, Issued, NodeId, OpKind, OplogEntry, Origin, ResumeToken,
+    VersionVector,
+};
 use kimmy_storage::{
     CollectionMeta, Engine, ExamineBudget, ResumeRefusal, WalkScope, WatchOptions, WatchScope,
     WriterHolder,
@@ -43,21 +46,24 @@ pub const MAX_CURSOR_NAME_LEN: usize = 128;
 const CURSOR_ID_PREFIX: &str = "cursor:";
 const REWIND_ID_PREFIX: &str = "rewind:";
 
-/// Cap on pending entries counted for a single cursor `GET` response.
+/// Cap on pending entries counted for cursor `GET` / `LIST` responses.
 const PENDING_ESTIMATE_CAP: usize = 1_000;
 
-/// Bound on the oplog scan performed when checking `pendingEntries` on `GET`.
+/// Bound on the oplog/arrival scan performed when computing `pendingEntries` on `GET` / `LIST`.
 const GET_LAG_SCAN_BUDGET: ExamineBudget =
     ExamineBudget { time: Duration::from_millis(250), rows: 32_768 };
 
-/// Bound on the oplog scan performed when proving a collection is quiet on refresh.
+/// Bound on the oplog/arrival scan performed when proving a collection is quiet on refresh.
 const QUIET_CHECK_BUDGET: ExamineBudget =
     ExamineBudget { time: Duration::from_millis(500), rows: 65_536 };
 
 /// Maximum number of durable cursor records scanned during a `/metrics` scrape.
 const METRICS_MAX_CURSORS: usize = 256;
 
-/// Bound on the oplog scan performed during a `/metrics` scrape for
+/// Maximum number of kept arrival entries read in one `/metrics` scrape for same-issuer cursors.
+const METRICS_ARRIVAL_LIMIT: usize = 256;
+
+/// Bound on the oplog/arrival scan performed during a `/metrics` scrape for
 /// `kimmy_durable_cursor_lag_seconds`.
 const METRICS_LAG_SCAN_BUDGET: ExamineBudget =
     ExamineBudget { time: Duration::from_millis(25), rows: 4_096 };
@@ -126,6 +132,7 @@ struct StoredCursor {
     known_rewinds: Vec<Origin>,
     updated_at_ms: i64,
     updated_by: String,
+    refresh_seq: i64,
 }
 
 /// Replicated rewind markers collected from `__kimmy.__durable_cursors`, keeping
@@ -210,18 +217,9 @@ fn cursors_collection(engine: &Engine) -> kimmy_storage::Result<CollectionMeta> 
     }
 }
 
-/// Write this store's rewind origin marker into `__kimmy.__durable_cursors` if
-/// the store was rewound and the cursor collection exists. Never creates the
-/// collection.
-pub fn write_the_rewind(state: &SharedState) -> kimmy_storage::Result<()> {
-    let Some(key) = state.engine.rewind_origin()? else {
-        return Ok(());
-    };
-    write_the_rewind_origin(state, key)
-}
-
 /// Write a specific rewind origin marker into `__kimmy.__durable_cursors` if
-/// the cursor collection exists and does not already hold it.
+/// the cursor collection exists and does not already hold it. Atomic and
+/// idempotent under concurrent writers; never creates the collection.
 pub(crate) fn write_the_rewind_origin(
     state: &SharedState,
     key: Origin,
@@ -230,10 +228,18 @@ pub(crate) fn write_the_rewind_origin(
         return Ok(());
     };
     let id = rewind_doc_id(key);
-    if state.engine.get(&meta, &DocId::String(id.clone()))?.is_some() {
-        return Ok(());
+    let doc_id = DocId::String(id.clone());
+    match state.engine.write_batch(WriterHolder::Write, |scope| {
+        if scope.get(&meta, &doc_id)?.is_none() {
+            scope.insert(&meta, doc! { "_id": id })?;
+        }
+        Ok(())
+    }) {
+        Ok(()) | Err(kimmy_storage::StorageError::Core(kimmy_core::Error::DuplicateKey { .. })) => {
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
-    state.engine.insert(&meta, doc! { "_id": id }).map(|_| ())
 }
 
 fn decode_client_token(raw: &str) -> Result<ResumeToken, ApiError> {
@@ -241,6 +247,11 @@ fn decode_client_token(raw: &str) -> Result<ResumeToken, ApiError> {
         kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
         other => ApiError::from(other),
     })
+}
+
+/// Client-validated resume tokens always carry `issued` (enforced by `ResumeToken::decode_client`).
+fn issued_of(token: &ResumeToken) -> &Issued {
+    token.issued.as_ref().expect("client-decoded resume token always has issued metadata")
 }
 
 fn hlc_binary(hlc: Hlc) -> bson::Binary {
@@ -255,6 +266,7 @@ fn delivered_document(vector: &VersionVector) -> Document {
     doc
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cursor_to_document(
     db: &str,
     coll: &str,
@@ -263,10 +275,10 @@ fn cursor_to_document(
     known_rewinds: &[Origin],
     updated_at_ms: i64,
     updated_by: &str,
+    refresh_seq: i64,
 ) -> Document {
     let id = cursor_doc_id(db, coll, name);
-    let delivered =
-        token.issued.as_ref().map(|i| delivered_document(&i.delivered)).unwrap_or_default();
+    let delivered = delivered_document(&issued_of(token).delivered);
     let rewinds: Vec<String> = known_rewinds.iter().map(Origin::to_string).collect();
     doc! {
         "_id": id,
@@ -279,6 +291,7 @@ fn cursor_to_document(
         "knownRewinds": rewinds,
         "updatedAt": updated_at_ms,
         "updatedBy": updated_by,
+        "refreshSeq": refresh_seq,
     }
 }
 
@@ -301,6 +314,7 @@ fn parse_stored_cursor(doc: &Document) -> Option<StoredCursor> {
         .unwrap_or_default();
     let updated_at_ms = doc.get_i64("updatedAt").unwrap_or_default();
     let updated_by = doc.get_str("updatedBy").unwrap_or_default().to_string();
+    let refresh_seq = doc.get_i64("refreshSeq").unwrap_or_default();
     Some(StoredCursor {
         database,
         collection,
@@ -310,43 +324,66 @@ fn parse_stored_cursor(doc: &Document) -> Option<StoredCursor> {
         known_rewinds,
         updated_at_ms,
         updated_by,
+        refresh_seq,
     })
 }
 
 /// Whether an oplog entry is a client-visible collection stream event (never DDL).
-fn is_cursor_visible_entry(entry: &kimmy_core::OplogEntry) -> bool {
+fn is_cursor_visible_entry(entry: &OplogEntry) -> bool {
     entry.kind.is_document()
         || matches!(
             entry.kind,
-            kimmy_core::OpKind::UniqueViolation
-                | kimmy_core::OpKind::UnkeyedDocument
-                | kimmy_core::OpKind::LossRecord
-                | kimmy_core::OpKind::OutReplaced
+            OpKind::UniqueViolation
+                | OpKind::UnkeyedDocument
+                | OpKind::LossRecord
+                | OpKind::OutReplaced
         )
 }
 
-/// Effective delivered vector of a `ResumeToken`: its issued delivered vector
-/// joined with its own stamp (a `from_start` stream's token issued before
-/// reaching the tail carries an empty `delivered` vector while still naming
-/// its delivered stamp).
+/// Effective delivered vector of a client-decoded `ResumeToken`: its issued
+/// delivered vector joined with its own stamp.
 fn effective_delivered(token: &ResumeToken) -> VersionVector {
-    let mut delivered = token.issued.as_ref().map(|i| i.delivered.clone()).unwrap_or_default();
+    let mut delivered = issued_of(token).delivered.clone();
     delivered.observe(token.to_stamp());
     delivered
 }
 
-/// Whether `incoming` is strictly older than `existing`: every origin in
-/// `incoming`'s effective delivered vector is already covered by `existing`'s,
-/// and either `incoming.hlc < existing.hlc` or `existing` covers strictly more.
-fn is_strictly_older(incoming: &ResumeToken, existing: &ResumeToken) -> bool {
-    if incoming.issued.is_none() || existing.issued.is_none() {
-        return false;
-    }
+/// Pure partial-order regression check used when arrival positions are unavailable
+/// (foreign-issued tokens or collected arrivals).
+fn is_strictly_older_by_vector(incoming: &ResumeToken, existing: &ResumeToken) -> bool {
     let inc = effective_delivered(incoming);
     let ext = effective_delivered(existing);
     ext.covers(&inc) && incoming.hlc <= existing.hlc && (incoming.hlc < existing.hlc || inc != ext)
 }
 
+/// Regression check using arrival-sequence order when both tokens were issued by
+/// this member and still have retained arrival positions (handling multi-origin
+/// `from_start=true` tokens whose `issued.delivered` is empty), falling back to
+/// vector comparison otherwise.
+fn is_strictly_older_on_engine(
+    engine: &Engine,
+    incoming: &ResumeToken,
+    existing: &ResumeToken,
+) -> kimmy_storage::Result<bool> {
+    let me = engine.origin();
+    if issued_of(incoming).by == me
+        && issued_of(existing).by == me
+        && let (Some(inc_seq), Some(ext_seq)) =
+            (engine.arrival_of(&incoming.to_stamp())?, engine.arrival_of(&existing.to_stamp())?)
+    {
+        return Ok(inc_seq < ext_seq);
+    }
+    Ok(is_strictly_older_by_vector(incoming, existing))
+}
+
+/// Whether `token` was provably issued in an epoch superseded by a known rewind
+/// on the issuing node (`issued.by.node == r.node && issued.by.epoch < r.epoch`).
+fn issued_in_superseded_epoch(token: &ResumeToken, rewinds: &[Origin]) -> bool {
+    let issuer = issued_of(token).by;
+    rewinds.iter().any(|r| issuer.node == r.node && issuer.epoch < r.epoch)
+}
+
+/// Prefix-seek `"rewind:"` markers in `__kimmy.__durable_cursors` in `O(rewinds)`.
 fn active_rewinds(
     engine: &Engine,
     cursors_meta: Option<&CollectionMeta>,
@@ -355,53 +392,108 @@ fn active_rewinds(
     let Some(meta) = cursors_meta else {
         return Ok(RewindMarkers::default().keys(engine.node_id(), own));
     };
+    let after = kimmy_core::keyenc::encode(&bson::Bson::String(REWIND_ID_PREFIX.to_string()))?;
     let mut markers = RewindMarkers::default();
     kimmy_storage::blocking(|| {
-        engine.for_each_doc(meta, WalkScope::Request, |id, _doc| {
-            if let DocId::String(raw) = id {
-                markers.see(&raw);
+        engine.for_each_doc_after(meta, Some(&after), WalkScope::Request, |id, _doc| {
+            let DocId::String(raw) = id else {
+                return Ok(false);
+            };
+            if !raw.starts_with(REWIND_ID_PREFIX) {
+                return Ok(false);
             }
+            markers.see(&raw);
             Ok(true)
         })
     })?;
     Ok(markers.keys(engine.node_id(), own))
 }
 
+/// Check invalidation for a stored cursor, matching `Engine::watch`'s refusal rules
+/// while keeping `stored.known_rewinds` separate from webhook-only `mark_told` so
+/// transient foreign replication lag (`503 resume_not_yet`) never falsely reports
+/// `Rewound`.
 fn evaluate_invalidation(
     engine: &Engine,
     collection: &CollectionMeta,
     stored: &StoredCursor,
     rewinds: &[Origin],
 ) -> kimmy_storage::Result<Option<CursorInvalidation>> {
-    if !rewinds.iter().all(|rewind| stored.known_rewinds.contains(rewind)) {
+    if !rewinds.iter().all(|rewind| stored.known_rewinds.contains(rewind))
+        || issued_in_superseded_epoch(&stored.token, rewinds)
+    {
         return Ok(Some(CursorInvalidation::Rewound));
     }
-    let verdict = engine.resume_verdict(collection.id, &stored.token, rewinds)?;
+    // Pass `&[]` for `rewinds`: `stored.known_rewinds` was already verified above,
+    // whereas `ResumeToken::issued.mark_told` is webhook-only and always empty on
+    // WebSocket watch tokens. Genuine `rewind.discarded(&stamp)` and
+    // `lacks.members.is_empty() && lacks.rewound` are still reported.
+    let verdict = engine.resume_verdict(collection.id, &stored.token, &[])?;
     if let Some(refusal) = verdict.refused {
         let reason = match refusal {
             ResumeRefusal::Rewound => CursorInvalidation::Rewound,
             ResumeRefusal::Collected => CursorInvalidation::ResumeTokenExpired,
-            ResumeRefusal::HeldSpan => CursorInvalidation::StateApplied,
             ResumeRefusal::BelowTheFloor => CursorInvalidation::CollectionDropped,
+            ResumeRefusal::HeldSpan => CursorInvalidation::StateApplied,
         };
         return Ok(Some(reason));
     }
-    if let Some(issued) = &stored.token.issued {
-        if issued.by == engine.origin() && !engine.has_arrival(&stored.token.to_stamp())? {
+
+    let issued = issued_of(&stored.token);
+    let opened = issued.opened.unwrap_or(stored.token.hlc);
+    let lowest = if issued.opened.is_some() { issued.lowest } else { Some(stored.token.hlc) };
+
+    // Match `Engine::resolve_start` replacing `$out` clamp (`made_visible_at`).
+    if let Some(bound_at) = engine.made_visible_at(collection)?
+        && (stored.token.to_stamp() <= bound_at
+            || opened <= bound_at.hlc
+            || lowest.is_some_and(|l| l <= bound_at.hlc))
+    {
+        return Ok(Some(CursorInvalidation::CollectionDropped));
+    }
+
+    if issued.by == engine.origin() {
+        if engine.arrival_of(&stored.token.to_stamp())?.is_none() {
             return Ok(Some(CursorInvalidation::ResumeTokenExpired));
         }
-        let opened = issued.opened.unwrap_or(stored.token.hlc);
-        if collection.mark.latest().is_some_and(|marked| opened <= marked) {
-            return Ok(Some(CursorInvalidation::StateApplied));
-        }
+    } else if engine.state_held()?.iter().any(|(origin, hlc)| hlc > issued.delivered.get(origin)) {
+        // Match `Engine::refuses_a_foreign_vector` (`state_held` span above token vector).
+        return Ok(Some(CursorInvalidation::StateApplied));
+    }
+
+    if collection.mark.latest().is_some_and(|marked| opened <= marked) {
+        return Ok(Some(CursorInvalidation::StateApplied));
     }
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
 struct CursorLagStats {
     lag_seconds: f64,
     pending_entries: u64,
     pending_entries_capped: bool,
+}
+
+/// How a cursor's position is scanned on this member: same-issuer tokens with a
+/// retained arrival position follow `OPLOG_ARRIVAL` strictly after `seq` (handling
+/// multi-origin `from_start=true` tokens with empty `delivered`); foreign tokens
+/// follow HLC order above their delivered vector.
+enum CursorScanAnchor {
+    SameIssuerArrival { seq: u64, skip: VersionVector },
+    ForeignVector { delivered: VersionVector },
+}
+
+fn scan_anchor_for(
+    engine: &Engine,
+    token: &ResumeToken,
+) -> kimmy_storage::Result<CursorScanAnchor> {
+    let issued = issued_of(token);
+    if issued.by == engine.origin()
+        && let Some(seq) = engine.arrival_of(&token.to_stamp())?
+    {
+        return Ok(CursorScanAnchor::SameIssuerArrival { seq, skip: issued.delivered.clone() });
+    }
+    Ok(CursorScanAnchor::ForeignVector { delivered: effective_delivered(token) })
 }
 
 fn compute_cursor_lag(
@@ -409,43 +501,62 @@ fn compute_cursor_lag(
     collection_id: CollectionId,
     token: &ResumeToken,
 ) -> kimmy_storage::Result<CursorLagStats> {
-    if token.issued.is_none() {
-        return Ok(CursorLagStats {
-            lag_seconds: 0.0,
-            pending_entries: 0,
-            pending_entries_capped: false,
-        });
-    }
-    let delivered = effective_delivered(token);
-    let (_, witnessed) = engine.position_and_witnessed()?;
-    let Some(from) = delivered.behind(&witnessed) else {
-        return Ok(CursorLagStats {
-            lag_seconds: 0.0,
-            pending_entries: 0,
-            pending_entries_capped: false,
-        });
-    };
-    let window = kimmy_storage::blocking(|| {
-        engine.entries_for_delivery_bounded(
-            from,
-            PENDING_ESTIMATE_CAP,
-            WalkScope::Request,
-            GET_LAG_SCAN_BUDGET,
-            |stamp| delivered.get(stamp.origin()) >= stamp.hlc,
-            |entry| entry.collection != collection_id || !is_cursor_visible_entry(entry),
-        )
-    })?;
-    let pending_entries = window.entries.len() as u64;
-    let pending_entries_capped = !window.exhausted;
-    let lag_seconds = match window.entries.first() {
-        Some(oldest) => {
-            let now_ms = kimmy_storage::physical_now_ms();
-            let lag_ms = now_ms.saturating_sub(oldest.stamp.hlc.wall_ms);
-            lag_ms as f64 / 1e3
+    let (next_pos, witnessed) = engine.position_and_witnessed()?;
+    match scan_anchor_for(engine, token)? {
+        CursorScanAnchor::SameIssuerArrival { seq, skip } => {
+            if seq + 1 >= next_pos {
+                return Ok(CursorLagStats::default());
+            }
+            let window = kimmy_storage::blocking(|| {
+                engine.entries_after_arrival_bounded(
+                    seq + 1,
+                    PENDING_ESTIMATE_CAP,
+                    WalkScope::Request,
+                    GET_LAG_SCAN_BUDGET,
+                    |_seq, entry| {
+                        entry.collection == collection_id
+                            && is_cursor_visible_entry(entry)
+                            && skip.get(entry.stamp.origin()) < entry.stamp.hlc
+                    },
+                )
+            })?;
+            let pending_entries = window.entries.len() as u64;
+            let pending_entries_capped = !window.exhausted;
+            let lag_seconds = match window.entries.iter().map(|(_, e)| e.stamp.hlc.wall_ms).min() {
+                Some(oldest_ms) => {
+                    let now_ms = kimmy_storage::physical_now_ms();
+                    now_ms.saturating_sub(oldest_ms) as f64 / 1e3
+                }
+                None => 0.0,
+            };
+            Ok(CursorLagStats { lag_seconds, pending_entries, pending_entries_capped })
         }
-        None => 0.0,
-    };
-    Ok(CursorLagStats { lag_seconds, pending_entries, pending_entries_capped })
+        CursorScanAnchor::ForeignVector { delivered } => {
+            let Some(from) = delivered.behind(&witnessed) else {
+                return Ok(CursorLagStats::default());
+            };
+            let window = kimmy_storage::blocking(|| {
+                engine.entries_for_delivery_bounded(
+                    from,
+                    PENDING_ESTIMATE_CAP,
+                    WalkScope::Request,
+                    GET_LAG_SCAN_BUDGET,
+                    |stamp| delivered.get(stamp.origin()) >= stamp.hlc,
+                    |entry| entry.collection != collection_id || !is_cursor_visible_entry(entry),
+                )
+            })?;
+            let pending_entries = window.entries.len() as u64;
+            let pending_entries_capped = !window.exhausted;
+            let lag_seconds = match window.entries.first() {
+                Some(oldest) => {
+                    let now_ms = kimmy_storage::physical_now_ms();
+                    now_ms.saturating_sub(oldest.stamp.hlc.wall_ms) as f64 / 1e3
+                }
+                None => 0.0,
+            };
+            Ok(CursorLagStats { lag_seconds, pending_entries, pending_entries_capped })
+        }
+    }
 }
 
 fn validate_resumable_for_refresh(
@@ -468,37 +579,95 @@ fn validate_resumable_for_refresh(
     })
 }
 
-/// Attempt a quiet-topic watermark refresh for `token` on `collection_id`.
-///
-/// Proves no client-visible entries exist for `collection_id` after `token`'s
-/// delivered vector up to the current witnessed tip, then atomically writes a
-/// fresh anchor entry in `__kimmy.__durable_cursors` under the single write
-/// lock and updates the cursor document to a new issued `ResumeToken` anchored
-/// at that entry. Returns `Ok(Some(new_token))` if refreshed, or `Ok(None)` if
-/// pending events exist (so no event is ever skipped).
-#[allow(clippy::too_many_arguments)]
-fn refresh_quiet_cursor(
-    state: &SharedState,
-    cursors_meta: &CollectionMeta,
+/// Snapshot of a pre-lock quietness proof, re-checked atomically under the write lock.
+struct QuietProof {
+    token: ResumeToken,
+    pos_before: u64,
+    witnessed_before: VersionVector,
+    proven_quiet: bool,
+}
+
+fn check_quiet_before_lock(
+    engine: &Engine,
     collection_id: CollectionId,
-    db: &str,
-    coll: &str,
-    name: &str,
-    current: &ResumeToken,
-    rewinds: &[Origin],
-    updated_at_ms: i64,
-    updated_by: &str,
-) -> Result<Option<ResumeToken>, ApiError> {
-    let Some(issued) = &current.issued else {
-        return Ok(None);
+    token: &ResumeToken,
+) -> kimmy_storage::Result<QuietProof> {
+    let (pos_before, witnessed_before) = engine.position_and_witnessed()?;
+    let proven_quiet = match scan_anchor_for(engine, token)? {
+        CursorScanAnchor::SameIssuerArrival { seq, skip } => {
+            if seq + 1 >= pos_before {
+                true
+            } else {
+                let window = kimmy_storage::blocking(|| {
+                    engine.entries_after_arrival_bounded(
+                        seq + 1,
+                        1,
+                        WalkScope::Request,
+                        QUIET_CHECK_BUDGET,
+                        |_seq, entry| {
+                            entry.collection == collection_id
+                                && is_cursor_visible_entry(entry)
+                                && skip.get(entry.stamp.origin()) < entry.stamp.hlc
+                        },
+                    )
+                })?;
+                window.entries.is_empty() && window.exhausted
+            }
+        }
+        CursorScanAnchor::ForeignVector { delivered } => {
+            if let Some(from) = delivered.behind(&witnessed_before) {
+                let window = kimmy_storage::blocking(|| {
+                    engine.entries_for_delivery_bounded(
+                        from,
+                        1,
+                        WalkScope::Request,
+                        QUIET_CHECK_BUDGET,
+                        |stamp| delivered.get(stamp.origin()) >= stamp.hlc,
+                        |entry| {
+                            entry.collection != collection_id || !is_cursor_visible_entry(entry)
+                        },
+                    )
+                })?;
+                window.entries.is_empty() && window.exhausted
+            } else {
+                true
+            }
+        }
     };
-    let delivered = effective_delivered(current);
-    // Step 1 (outside the write lock, off the worker): check if the collection is quiet.
-    let (_, witnessed_before) = state.engine.position_and_witnessed()?;
-    if let Some(from) = delivered.behind(&witnessed_before) {
-        let window = kimmy_storage::blocking(|| {
-            state.engine.entries_for_delivery_bounded(
-                from,
+    Ok(QuietProof { token: token.clone(), pos_before, witnessed_before, proven_quiet })
+}
+
+/// Re-check whether any visible entry for `collection_id` arrived after `proof`
+/// before committing a quiet-topic refresh inside `write_batch`.
+fn delta_still_quiet(
+    engine: &Engine,
+    collection_id: CollectionId,
+    proof: &QuietProof,
+) -> kimmy_storage::Result<Option<VersionVector>> {
+    let (pos_now, witnessed_now) = engine.position_and_witnessed()?;
+    if pos_now > proof.pos_before {
+        let skip = &issued_of(&proof.token).delivered;
+        let delta = kimmy_storage::blocking(|| {
+            engine.entries_after_arrival_bounded(
+                proof.pos_before,
+                1,
+                WalkScope::Request,
+                QUIET_CHECK_BUDGET,
+                |_seq, entry| {
+                    entry.collection == collection_id
+                        && is_cursor_visible_entry(entry)
+                        && skip.get(entry.stamp.origin()) < entry.stamp.hlc
+                },
+            )
+        })?;
+        if !delta.entries.is_empty() || !delta.exhausted {
+            return Ok(None);
+        }
+    } else if let Some(delta_from) = proof.witnessed_before.behind(&witnessed_now) {
+        let delivered = effective_delivered(&proof.token);
+        let delta = kimmy_storage::blocking(|| {
+            engine.entries_for_delivery_bounded(
+                delta_from,
                 1,
                 WalkScope::Request,
                 QUIET_CHECK_BUDGET,
@@ -506,63 +675,23 @@ fn refresh_quiet_cursor(
                 |entry| entry.collection != collection_id || !is_cursor_visible_entry(entry),
             )
         })?;
-        // Conservative: only refresh when proven quiet (0 pending entries and scan exhausted).
-        if !window.entries.is_empty() || !window.exhausted {
+        if !delta.entries.is_empty() || !delta.exhausted {
             return Ok(None);
         }
     }
+    Ok(Some(witnessed_now))
+}
 
-    // Step 2 (atomic under the single writer): re-check any tiny window since step 1,
-    // mint a fresh anchor entry in `__kimmy.__durable_cursors`, and store the refreshed token.
-    let doc_id = DocId::String(cursor_doc_id(db, coll, name));
-    let refreshed = kimmy_storage::blocking(|| {
-        state.engine.write_batch(WriterHolder::Write, |scope| {
-            let witnessed_now = state.engine.witnessed_vector()?;
-            if let Some(delta_from) = witnessed_before.behind(&witnessed_now) {
-                let delta = state.engine.entries_for_delivery_bounded(
-                    delta_from,
-                    1,
-                    WalkScope::Request,
-                    QUIET_CHECK_BUDGET,
-                    |stamp| delivered.get(stamp.origin()) >= stamp.hlc,
-                    |entry| entry.collection != collection_id || !is_cursor_visible_entry(entry),
-                )?;
-                if !delta.entries.is_empty() || !delta.exhausted {
-                    return Ok(None);
-                }
-            }
-            let present = state.engine.present_retention_pass()?;
-            let provisional =
-                cursor_to_document(db, coll, name, current, rewinds, updated_at_ms, updated_by);
-            scope.replace(cursors_meta, &doc_id, provisional, true)?;
-            let anchor_stamp = scope.last_entry_stamp().ok_or_else(|| {
-                kimmy_storage::StorageError::Corrupt(
-                    "quiet cursor refresh wrote no oplog anchor".into(),
-                )
-            })?;
-            let mut delivered_new = delivered.clone();
-            delivered_new.merge(&witnessed_now);
-            delivered_new.observe(anchor_stamp);
-            let opened = issued.opened.or(Some(anchor_stamp.hlc));
-            let refreshed_token =
-                ResumeToken::issued(anchor_stamp, state.engine.origin(), delivered_new)
-                    .in_pass(present)
-                    .in_chain(opened, issued.lowest)
-                    .in_h(issued.h.clone());
-            let final_doc = cursor_to_document(
-                db,
-                coll,
-                name,
-                &refreshed_token,
-                rewinds,
-                updated_at_ms,
-                updated_by,
-            );
-            scope.replace(cursors_meta, &doc_id, final_doc, true)?;
-            Ok(Some(refreshed_token))
-        })
-    })?;
-    Ok(refreshed)
+/// Outcome of the atomic `PUT` write batch.
+enum AtomicPutOutcome {
+    Done {
+        stored: Box<StoredCursor>,
+        advanced: bool,
+        refreshed: bool,
+        invalidation: Option<CursorInvalidation>,
+    },
+    NotFound,
+    Invalidated(CursorInvalidation),
 }
 
 /// Create, advance, or quiet-topic refresh a durable cursor
@@ -595,115 +724,43 @@ pub fn put(
         None => None,
     };
 
-    let cursors_meta = cursors_collection(state.engine.as_ref())?;
-    write_the_rewind(state)?;
-    let rewinds = active_rewinds(&state.engine, Some(&cursors_meta))?;
-
     let doc_id = DocId::String(cursor_doc_id(db, coll, name));
-    let existing = state.engine.get(&cursors_meta, &doc_id)?.and_then(|d| parse_stored_cursor(&d));
-    let existing_invalidation = match &existing {
-        Some(stored) => evaluate_invalidation(&state.engine, &collection, stored, &rewinds)?,
-        None => None,
-    };
 
-    let now_ms = kimmy_storage::physical_now_ms() as i64;
-    let principal = auth.principal().user.as_str();
+    // Step 1: Validate BEFORE creating `__kimmy.__durable_cursors` or writing anything.
+    let existing_meta = cursors_collection_if_any(&state.engine)?;
+    let rewinds = active_rewinds(&state.engine, existing_meta.as_ref())?;
 
-    match incoming {
-        Some(incoming_token) => {
-            let mut advanced = false;
-            let mut refreshed = false;
-            let mut current_token = match &existing {
-                None => {
-                    let doc = cursor_to_document(
-                        db,
-                        coll,
-                        name,
-                        &incoming_token,
-                        &rewinds,
-                        now_ms,
-                        principal,
-                    );
-                    state.engine.replace(&cursors_meta, &doc_id, doc, true)?;
-                    advanced = true;
-                    incoming_token
-                }
-                Some(stored) => {
-                    let allow_replace = existing_invalidation.is_some() || request.reset;
-                    if !allow_replace
-                        && (is_strictly_older(&incoming_token, &stored.token)
-                            || incoming_token == stored.token)
-                    {
-                        stored.token.clone()
-                    } else {
-                        let doc = cursor_to_document(
-                            db,
-                            coll,
-                            name,
-                            &incoming_token,
-                            &rewinds,
-                            now_ms,
-                            principal,
-                        );
-                        state.engine.replace(&cursors_meta, &doc_id, doc, true)?;
-                        advanced = true;
-                        incoming_token
-                    }
-                }
-            };
+    if let Some(ref incoming_token) = incoming
+        && issued_in_superseded_epoch(incoming_token, &rewinds)
+    {
+        return Err(ApiError::new(
+            axum::http::StatusCode::GONE,
+            crate::error::ErrorCode::ResumeTokenExpired,
+            format!(
+                "resumeToken for durable cursor {name:?} on {db}.{coll} was issued before a \
+                 point-in-time rewind; read again and commit a post-rewind resumeToken"
+            ),
+        ));
+    }
 
-            if request.refresh {
-                validate_resumable_for_refresh(state, collection.id, &current_token)?;
-                if let Some(new_token) = refresh_quiet_cursor(
-                    state,
-                    &cursors_meta,
-                    collection.id,
-                    db,
-                    coll,
-                    name,
-                    &current_token,
-                    &rewinds,
-                    now_ms,
-                    principal,
-                )? {
-                    current_token = new_token;
-                    advanced = true;
-                    refreshed = true;
-                }
-            }
-
-            let final_updated_at = if advanced {
-                now_ms
-            } else {
-                existing.as_ref().map_or(now_ms, |s| s.updated_at_ms)
-            };
-            let final_updated_by = if advanced {
-                principal.to_string()
-            } else {
-                existing.as_ref().map_or_else(|| principal.to_string(), |s| s.updated_by.clone())
-            };
-
-            Ok(json!({
-                "name": name,
-                "database": db,
-                "collection": coll,
-                "resumeToken": current_token.encode(),
-                "updatedAt": final_updated_at,
-                "updatedBy": final_updated_by,
-                "advanced": advanced,
-                "refreshed": refreshed,
-                "invalidated": false,
-                "readAgain": false,
-            }))
-        }
-        None => {
-            // `refresh: true` without `resumeToken`.
-            let Some(stored) = existing else {
+    // For refresh-only PUT, never lazily create `__kimmy.__durable_cursors` on 404.
+    let quiet_proof = match (&incoming, request.refresh) {
+        (None, true) => {
+            let Some(meta) = existing_meta.as_ref() else {
                 return Err(ApiError::not_found(format!(
                     "durable cursor {name:?} not found on {db}.{coll}"
                 )));
             };
-            if let Some(reason) = existing_invalidation {
+            let Some(stored) =
+                state.engine.get(meta, &doc_id)?.and_then(|d| parse_stored_cursor(&d))
+            else {
+                return Err(ApiError::not_found(format!(
+                    "durable cursor {name:?} not found on {db}.{coll}"
+                )));
+            };
+            if let Some(reason) =
+                evaluate_invalidation(&state.engine, &collection, &stored, &rewinds)?
+            {
                 return Err(ApiError::new(
                     axum::http::StatusCode::GONE,
                     crate::error::ErrorCode::ResumeTokenExpired,
@@ -715,39 +772,261 @@ pub fn put(
                 ));
             }
             validate_resumable_for_refresh(state, collection.id, &stored.token)?;
-            let mut refreshed = false;
-            let mut current_token = stored.token.clone();
-            let mut updated_at = stored.updated_at_ms;
-            let mut updated_by = stored.updated_by.clone();
-            if let Some(new_token) = refresh_quiet_cursor(
-                state,
-                &cursors_meta,
-                collection.id,
+            Some(check_quiet_before_lock(&state.engine, collection.id, &stored.token)?)
+        }
+        (Some(incoming_token), true) => {
+            // Validate resumability BEFORE any write so 410 / 503 leaves no partial mutation.
+            validate_resumable_for_refresh(state, collection.id, incoming_token)?;
+            Some(check_quiet_before_lock(&state.engine, collection.id, incoming_token)?)
+        }
+        (_, false) => None,
+    };
+
+    // Ensure the system collection exists before entering `write_batch`.
+    let cursors_meta = match existing_meta {
+        Some(meta) => meta,
+        None => cursors_collection(state.engine.as_ref())?,
+    };
+    let own_rewind = state.engine.rewind_origin()?;
+    let now_ms = kimmy_storage::physical_now_ms() as i64;
+    let principal = auth.principal().user.as_str();
+
+    // Step 2: Single atomic read-modify-write inside `write_batch`.
+    let outcome = state.engine.write_batch(WriterHolder::Write, |scope| {
+        if let Some(key) = own_rewind {
+            let rid = rewind_doc_id(key);
+            if scope.get(&cursors_meta, &DocId::String(rid.clone()))?.is_none() {
+                scope.insert(&cursors_meta, doc! { "_id": rid })?;
+            }
+        }
+
+        let existing = scope.get(&cursors_meta, &doc_id)?.and_then(|d| parse_stored_cursor(&d));
+        let existing_invalidation = match &existing {
+            Some(stored) => evaluate_invalidation(&state.engine, &collection, stored, &rewinds)?,
+            None => None,
+        };
+
+        let write_refresh_anchor = |scope: &mut kimmy_storage::WriteScope<'_>,
+                                    base_token: &ResumeToken,
+                                    base_seq: i64,
+                                    witnessed_now: &VersionVector|
+         -> kimmy_storage::Result<(StoredCursor, bool)> {
+            let present = state.engine.present_retention_pass()?;
+            let next_seq = base_seq.saturating_add(1);
+            // Bumping `refreshSeq` guarantees the provisional write differs from any
+            // previously stored document (even on same-ms back-to-back refreshes or
+            // `{ resumeToken, refresh: true }`), so `replace` always mints a real
+            // oplog anchor stamp.
+            let provisional = cursor_to_document(
+                db, coll, name, base_token, &rewinds, now_ms, principal, next_seq,
+            );
+            scope.replace(&cursors_meta, &doc_id, provisional, true)?;
+            let anchor_stamp = scope.last_entry_stamp().ok_or_else(|| {
+                kimmy_storage::StorageError::Corrupt(
+                    "quiet cursor refresh wrote no oplog anchor".into(),
+                )
+            })?;
+            let issued = issued_of(base_token);
+            let mut delivered_new = effective_delivered(base_token);
+            delivered_new.merge(witnessed_now);
+            delivered_new.observe(anchor_stamp);
+            let opened = issued.opened.or(Some(anchor_stamp.hlc));
+            let refreshed_token =
+                ResumeToken::issued(anchor_stamp, state.engine.origin(), delivered_new)
+                    .in_pass(present)
+                    .in_chain(opened, issued.lowest)
+                    .in_h(issued.h.clone());
+            let final_doc = cursor_to_document(
                 db,
                 coll,
                 name,
-                &stored.token,
+                &refreshed_token,
                 &rewinds,
                 now_ms,
                 principal,
-            )? {
-                current_token = new_token;
-                refreshed = true;
-                updated_at = now_ms;
-                updated_by = principal.to_string();
+                next_seq,
+            );
+            scope.replace(&cursors_meta, &doc_id, final_doc.clone(), true)?;
+            let stored = parse_stored_cursor(&final_doc).ok_or_else(|| {
+                kimmy_storage::StorageError::Corrupt("failed to parse written cursor".into())
+            })?;
+            Ok((stored, true))
+        };
+
+        match incoming {
+            None => {
+                // `refresh: true`-only branch.
+                let Some(stored) = existing else {
+                    return Ok(AtomicPutOutcome::NotFound);
+                };
+                if let Some(reason) = existing_invalidation {
+                    return Ok(AtomicPutOutcome::Invalidated(reason));
+                }
+                let proof = quiet_proof.as_ref().expect("refresh-only branch built quiet_proof");
+                // Abort refresh if a concurrent PUT changed the token or collection is not quiet.
+                if stored.token != proof.token || !proof.proven_quiet {
+                    return Ok(AtomicPutOutcome::Done {
+                        stored: Box::new(stored),
+                        advanced: false,
+                        refreshed: false,
+                        invalidation: None,
+                    });
+                }
+                if let Some(witnessed_now) = delta_still_quiet(&state.engine, collection.id, proof)?
+                {
+                    let (updated, refreshed) = write_refresh_anchor(
+                        scope,
+                        &stored.token,
+                        stored.refresh_seq,
+                        &witnessed_now,
+                    )?;
+                    let inv =
+                        evaluate_invalidation(&state.engine, &collection, &updated, &rewinds)?;
+                    return Ok(AtomicPutOutcome::Done {
+                        stored: Box::new(updated),
+                        advanced: refreshed,
+                        refreshed,
+                        invalidation: inv,
+                    });
+                }
+                Ok(AtomicPutOutcome::Done {
+                    stored: Box::new(stored),
+                    advanced: false,
+                    refreshed: false,
+                    invalidation: None,
+                })
             }
-            Ok(json!({
+            Some(incoming_token) => {
+                let should_write_incoming = match &existing {
+                    None => true,
+                    Some(stored) => {
+                        if existing_invalidation == Some(CursorInvalidation::Rewound) {
+                            if request.reset {
+                                true
+                            } else {
+                                // Do not let retrying an identical or older pre-rewind token
+                                // clear `Rewound` invalidation without `reset: true`.
+                                incoming_token != stored.token
+                                    && !is_strictly_older_on_engine(
+                                        &state.engine,
+                                        &incoming_token,
+                                        &stored.token,
+                                    )?
+                            }
+                        } else if existing_invalidation.is_some() || request.reset {
+                            true
+                        } else {
+                            incoming_token != stored.token
+                                && !is_strictly_older_on_engine(
+                                    &state.engine,
+                                    &incoming_token,
+                                    &stored.token,
+                                )?
+                        }
+                    }
+                };
+
+                let base_seq = existing.as_ref().map_or(0, |s| s.refresh_seq);
+                let base_token = if should_write_incoming {
+                    incoming_token.clone()
+                } else {
+                    existing.as_ref().expect("existing when not writing").token.clone()
+                };
+
+                // If `refresh: true` and the candidate token is the one we proved quiet
+                // (and not still Rewound), write the anchor atomically in this batch.
+                let can_refresh = request.refresh
+                    && !(existing_invalidation == Some(CursorInvalidation::Rewound)
+                        && !should_write_incoming)
+                    && quiet_proof
+                        .as_ref()
+                        .is_some_and(|p| p.proven_quiet && p.token == base_token);
+
+                if can_refresh
+                    && let Some(proof) = quiet_proof.as_ref()
+                    && let Some(witnessed_now) =
+                        delta_still_quiet(&state.engine, collection.id, proof)?
+                {
+                    let (updated, refreshed) =
+                        write_refresh_anchor(scope, &base_token, base_seq, &witnessed_now)?;
+                    let inv =
+                        evaluate_invalidation(&state.engine, &collection, &updated, &rewinds)?;
+                    return Ok(AtomicPutOutcome::Done {
+                        stored: Box::new(updated),
+                        advanced: true,
+                        refreshed,
+                        invalidation: inv,
+                    });
+                }
+
+                if should_write_incoming {
+                    let doc = cursor_to_document(
+                        db,
+                        coll,
+                        name,
+                        &incoming_token,
+                        &rewinds,
+                        now_ms,
+                        principal,
+                        base_seq,
+                    );
+                    scope.replace(&cursors_meta, &doc_id, doc.clone(), true)?;
+                    let stored = parse_stored_cursor(&doc).ok_or_else(|| {
+                        kimmy_storage::StorageError::Corrupt(
+                            "failed to parse written cursor".into(),
+                        )
+                    })?;
+                    let inv = evaluate_invalidation(&state.engine, &collection, &stored, &rewinds)?;
+                    Ok(AtomicPutOutcome::Done {
+                        stored: Box::new(stored),
+                        advanced: true,
+                        refreshed: false,
+                        invalidation: inv,
+                    })
+                } else {
+                    let stored = existing.expect("existing when not writing");
+                    Ok(AtomicPutOutcome::Done {
+                        stored: Box::new(stored),
+                        advanced: false,
+                        refreshed: false,
+                        invalidation: existing_invalidation,
+                    })
+                }
+            }
+        }
+    })?;
+
+    match outcome {
+        AtomicPutOutcome::NotFound => {
+            Err(ApiError::not_found(format!("durable cursor {name:?} not found on {db}.{coll}")))
+        }
+        AtomicPutOutcome::Invalidated(reason) => Err(ApiError::new(
+            axum::http::StatusCode::GONE,
+            crate::error::ErrorCode::ResumeTokenExpired,
+            format!(
+                "durable cursor {name:?} on {db}.{coll} was invalidated ({}); read again and \
+                 commit a fresh resumeToken",
+                reason.as_str()
+            ),
+        )),
+        AtomicPutOutcome::Done { stored, advanced, refreshed, invalidation } => {
+            let invalidated = invalidation.is_some();
+            let mut out = json!({
                 "name": name,
                 "database": db,
                 "collection": coll,
-                "resumeToken": current_token.encode(),
-                "updatedAt": updated_at,
-                "updatedBy": updated_by,
-                "advanced": refreshed,
+                "resumeToken": stored.raw_token,
+                "updatedAt": stored.updated_at_ms,
+                "updatedBy": stored.updated_by,
+                "advanced": advanced,
                 "refreshed": refreshed,
-                "invalidated": false,
-                "readAgain": false,
-            }))
+                "invalidated": invalidated,
+                "readAgain": invalidated,
+            });
+            if let Some(reason) = invalidation {
+                out["invalidationReason"] = json!(reason.as_str());
+            }
+            Ok(out)
         }
     }
 }
@@ -781,7 +1060,7 @@ pub fn get(
     let rewinds = active_rewinds(&state.engine, Some(&cursors_meta))?;
     let invalidation = evaluate_invalidation(&state.engine, &collection, &stored, &rewinds)?;
     let lag = if invalidation.is_some() {
-        CursorLagStats { lag_seconds: 0.0, pending_entries: 0, pending_entries_capped: false }
+        CursorLagStats::default()
     } else {
         compute_cursor_lag(&state.engine, collection.id, &stored.token)?
     };
@@ -790,7 +1069,9 @@ pub fn get(
 }
 
 /// List durable cursors registered on a collection
-/// (`GET /v1/db/{db}/coll/{coll}/cursors`).
+/// (`GET /v1/db/{db}/coll/{coll}/cursors`), using prefix-seek on
+/// `cursor:{db}/{coll}/` and shared bounded lag scans across all cursors on the
+/// collection.
 pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
     let collection = crate::exec::collection(state, db, coll)?;
@@ -799,36 +1080,136 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
         return Ok(json!({ "cursors": [], "count": 0 }));
     };
 
-    let own_rewind = state.engine.rewind_origin()?;
-    let mut markers = RewindMarkers::default();
+    let rewinds = active_rewinds(&state.engine, Some(&cursors_meta))?;
+    let prefix = format!("{CURSOR_ID_PREFIX}{db}/{coll}/");
+    let after = kimmy_core::keyenc::encode(&bson::Bson::String(prefix.clone()))?;
     let mut matching = Vec::new();
     kimmy_storage::blocking(|| {
-        state.engine.for_each_doc(&cursors_meta, WalkScope::Request, |id, doc| {
-            if let DocId::String(raw) = &id {
-                markers.see(raw);
-            }
-            if let Some(stored) = parse_stored_cursor(&doc)
-                && stored.database == db
-                && stored.collection == coll
-            {
-                matching.push(stored);
-            }
-            Ok(true)
-        })
+        state.engine.for_each_doc_after(
+            &cursors_meta,
+            Some(&after),
+            WalkScope::Request,
+            |id, doc| {
+                let DocId::String(raw) = &id else {
+                    return Ok(false);
+                };
+                if !raw.starts_with(&prefix) {
+                    return Ok(false);
+                }
+                if let Some(stored) = parse_stored_cursor(&doc) {
+                    matching.push(stored);
+                }
+                Ok(true)
+            },
+        )
     })?;
-    let rewinds = markers.keys(state.engine.node_id(), own_rewind);
     matching.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let mut out = Vec::with_capacity(matching.len());
-    for stored in &matching {
-        let invalidation = evaluate_invalidation(&state.engine, &collection, stored, &rewinds)?;
-        let lag = if invalidation.is_some() {
-            CursorLagStats { lag_seconds: 0.0, pending_entries: 0, pending_entries_capped: false }
-        } else {
-            compute_cursor_lag(&state.engine, collection.id, &stored.token)?
-        };
-        out.push(render_cursor_status(stored, invalidation, &lag));
+    let mut invalidations = Vec::with_capacity(matching.len());
+    let mut lags = vec![CursorLagStats::default(); matching.len()];
+    let (next_pos, witnessed) = state.engine.position_and_witnessed()?;
+
+    let mut arrival_jobs: Vec<(usize, u64, VersionVector)> = Vec::new();
+    let mut foreign_jobs: Vec<(usize, VersionVector)> = Vec::new();
+    let mut min_arrival_seq: Option<u64> = None;
+    let mut min_foreign_from: Option<Hlc> = None;
+
+    for (idx, stored) in matching.iter().enumerate() {
+        let inv = evaluate_invalidation(&state.engine, &collection, stored, &rewinds)?;
+        invalidations.push(inv);
+        if inv.is_some() {
+            continue;
+        }
+        match scan_anchor_for(&state.engine, &stored.token)? {
+            CursorScanAnchor::SameIssuerArrival { seq, skip } => {
+                if seq + 1 < next_pos {
+                    min_arrival_seq =
+                        Some(min_arrival_seq.map_or(seq + 1, |prev| prev.min(seq + 1)));
+                    arrival_jobs.push((idx, seq, skip));
+                }
+            }
+            CursorScanAnchor::ForeignVector { delivered } => {
+                if let Some(from) = delivered.behind(&witnessed) {
+                    min_foreign_from = Some(min_foreign_from.map_or(from, |prev| prev.min(from)));
+                    foreign_jobs.push((idx, delivered));
+                }
+            }
+        }
     }
+
+    let now_ms = kimmy_storage::physical_now_ms();
+
+    // Shared single bounded arrival scan for all same-issuer lagging cursors on this collection.
+    if let Some(from_seq) = min_arrival_seq {
+        let window = kimmy_storage::blocking(|| {
+            state.engine.entries_after_arrival_bounded(
+                from_seq,
+                PENDING_ESTIMATE_CAP,
+                WalkScope::Request,
+                GET_LAG_SCAN_BUDGET,
+                |seq, entry| {
+                    entry.collection == collection.id
+                        && is_cursor_visible_entry(entry)
+                        && arrival_jobs.iter().any(|(_, c_seq, skip)| {
+                            seq > *c_seq && skip.get(entry.stamp.origin()) < entry.stamp.hlc
+                        })
+                },
+            )
+        })?;
+        for (idx, c_seq, skip) in &arrival_jobs {
+            let mut count = 0u64;
+            let mut oldest_ms: Option<u64> = None;
+            for (seq, entry) in &window.entries {
+                if *seq > *c_seq && skip.get(entry.stamp.origin()) < entry.stamp.hlc {
+                    count += 1;
+                    let ms = entry.stamp.hlc.wall_ms;
+                    oldest_ms = Some(oldest_ms.map_or(ms, |prev| prev.min(ms)));
+                }
+            }
+            lags[*idx] = CursorLagStats {
+                lag_seconds: oldest_ms.map_or(0.0, |ms| now_ms.saturating_sub(ms) as f64 / 1e3),
+                pending_entries: count,
+                pending_entries_capped: !window.exhausted,
+            };
+        }
+    }
+
+    // Shared single bounded oplog scan for all foreign-issuer lagging cursors on this collection.
+    if let Some(from_hlc) = min_foreign_from {
+        let window = kimmy_storage::blocking(|| {
+            state.engine.entries_for_delivery_bounded(
+                from_hlc,
+                PENDING_ESTIMATE_CAP,
+                WalkScope::Request,
+                GET_LAG_SCAN_BUDGET,
+                |stamp| foreign_jobs.iter().all(|(_, d)| d.get(stamp.origin()) >= stamp.hlc),
+                |entry| entry.collection != collection.id || !is_cursor_visible_entry(entry),
+            )
+        })?;
+        for (idx, delivered) in &foreign_jobs {
+            let mut count = 0u64;
+            let mut oldest_ms: Option<u64> = None;
+            for entry in &window.entries {
+                if delivered.get(entry.stamp.origin()) < entry.stamp.hlc {
+                    count += 1;
+                    if oldest_ms.is_none() {
+                        oldest_ms = Some(entry.stamp.hlc.wall_ms);
+                    }
+                }
+            }
+            lags[*idx] = CursorLagStats {
+                lag_seconds: oldest_ms.map_or(0.0, |ms| now_ms.saturating_sub(ms) as f64 / 1e3),
+                pending_entries: count,
+                pending_entries_capped: !window.exhausted,
+            };
+        }
+    }
+
+    let out: Vec<Value> = matching
+        .iter()
+        .enumerate()
+        .map(|(i, stored)| render_cursor_status(stored, invalidations[i], &lags[i]))
+        .collect();
 
     Ok(json!({ "cursors": out, "count": out.len() }))
 }
@@ -879,10 +1260,16 @@ pub fn resolve_for_watch(
         return Ok(WatchCursorStart::Missing);
     };
     let rewinds = active_rewinds(&state.engine, Some(&cursors_meta))?;
-    if !rewinds.iter().all(|rewind| stored.known_rewinds.contains(rewind)) {
+    if !rewinds.iter().all(|rewind| stored.known_rewinds.contains(rewind))
+        || issued_in_superseded_epoch(&stored.token, &rewinds)
+    {
         return Ok(WatchCursorStart::InvalidatedRewind { cursor_name: name.to_string() });
     }
-    let verdict = state.engine.resume_verdict(collection.id, &stored.token, &rewinds)?;
+    // Pass `&[]` for `rewinds`: `stored.known_rewinds` was checked above; passing
+    // non-empty `rewinds` into `resume_verdict` would misclassify transient foreign
+    // replication lag (`503 resume_not_yet`) as `Rewound` because watch tokens never
+    // populate webhook-only `mark_told`.
+    let verdict = state.engine.resume_verdict(collection.id, &stored.token, &[])?;
     if verdict.refused == Some(ResumeRefusal::Rewound) {
         return Ok(WatchCursorStart::InvalidatedRewind { cursor_name: name.to_string() });
     }
@@ -921,37 +1308,58 @@ pub fn max_cursor_lag_ms(state: &AppState) -> kimmy_storage::Result<u64> {
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Ok(0);
     };
-    let own_rewind = state.engine.rewind_origin()?;
-    let mut markers = RewindMarkers::default();
+    // Always collect all rewind markers via O(rewinds) prefix-seek BEFORE scanning
+    // cursors so `>= METRICS_MAX_CURSORS` cursors can never hide peer rewind markers.
+    let rewinds = active_rewinds(&state.engine, Some(&cursors_meta))?;
+
+    let cursor_after =
+        kimmy_core::keyenc::encode(&bson::Bson::String(CURSOR_ID_PREFIX.to_string()))?;
     let mut cursors = Vec::new();
     kimmy_storage::blocking(|| {
-        state.engine.for_each_doc(&cursors_meta, WalkScope::Request, |id, doc| {
-            if let DocId::String(raw) = &id {
-                markers.see(raw);
-            }
-            if let Some(stored) = parse_stored_cursor(&doc) {
-                cursors.push(stored);
-                if cursors.len() >= METRICS_MAX_CURSORS {
+        state.engine.for_each_doc_after(
+            &cursors_meta,
+            Some(&cursor_after),
+            WalkScope::Request,
+            |id, doc| {
+                let DocId::String(raw) = &id else {
+                    return Ok(false);
+                };
+                if !raw.starts_with(CURSOR_ID_PREFIX) {
                     return Ok(false);
                 }
-            }
-            Ok(true)
-        })
+                if let Some(stored) = parse_stored_cursor(&doc) {
+                    cursors.push(stored);
+                    if cursors.len() >= METRICS_MAX_CURSORS {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )
     })?;
     if cursors.is_empty() {
         return Ok(0);
     }
-    let rewinds = markers.keys(state.engine.node_id(), own_rewind);
-    let (_, witnessed) = state.engine.position_and_witnessed()?;
 
-    struct LagCandidate {
+    let (next_pos, witnessed) = state.engine.position_and_witnessed()?;
+
+    struct ArrivalCandidate {
+        collection_id: CollectionId,
+        seq: u64,
+        skip: VersionVector,
+    }
+    struct ForeignCandidate {
         collection_id: CollectionId,
         delivered: VersionVector,
     }
 
-    let mut candidates = Vec::new();
-    let mut watched_collections = BTreeSet::new();
-    let mut min_from: Option<Hlc> = None;
+    let mut arrival_candidates = Vec::new();
+    let mut arrival_collections = BTreeSet::new();
+    let mut min_arrival_seq: Option<u64> = None;
+
+    let mut foreign_candidates = Vec::new();
+    let mut foreign_collections = BTreeSet::new();
+    let mut min_foreign_from: Option<Hlc> = None;
 
     for stored in &cursors {
         let Ok(resolved) = state.engine.resolve(&stored.database, &stored.collection) else {
@@ -961,49 +1369,88 @@ pub fn max_cursor_lag_ms(state: &AppState) -> kimmy_storage::Result<u64> {
         if evaluate_invalidation(&state.engine, &collection, stored, &rewinds)?.is_some() {
             continue;
         }
-        if stored.token.issued.is_none() {
-            continue;
+        match scan_anchor_for(&state.engine, &stored.token)? {
+            CursorScanAnchor::SameIssuerArrival { seq, skip } => {
+                if seq + 1 < next_pos {
+                    min_arrival_seq =
+                        Some(min_arrival_seq.map_or(seq + 1, |prev| prev.min(seq + 1)));
+                    arrival_collections.insert(collection.id);
+                    arrival_candidates.push(ArrivalCandidate {
+                        collection_id: collection.id,
+                        seq,
+                        skip,
+                    });
+                }
+            }
+            CursorScanAnchor::ForeignVector { delivered } => {
+                if let Some(from) = delivered.behind(&witnessed) {
+                    min_foreign_from = Some(min_foreign_from.map_or(from, |prev| prev.min(from)));
+                    foreign_collections.insert(collection.id);
+                    foreign_candidates
+                        .push(ForeignCandidate { collection_id: collection.id, delivered });
+                }
+            }
         }
-        let delivered = effective_delivered(&stored.token);
-        let Some(from) = delivered.behind(&witnessed) else {
-            continue;
-        };
-        min_from = Some(match min_from {
-            Some(prev) => prev.min(from),
-            None => from,
-        });
-        watched_collections.insert(collection.id);
-        candidates.push(LagCandidate { collection_id: collection.id, delivered });
     }
 
-    let Some(from) = min_from else {
-        return Ok(0);
-    };
+    let mut oldest_wall_ms: Option<u64> = None;
 
-    // OPLOG is ordered by (HLC, origin) ascending, so the very first kept entry
-    // across all lagging cursors has the smallest HLC (maximum lag).
-    let window = kimmy_storage::blocking(|| {
-        state.engine.entries_for_delivery_bounded(
-            from,
-            1,
-            WalkScope::Request,
-            METRICS_LAG_SCAN_BUDGET,
-            |stamp| candidates.iter().all(|c| c.delivered.get(stamp.origin()) >= stamp.hlc),
-            |entry| {
-                !is_cursor_visible_entry(entry)
-                    || !watched_collections.contains(&entry.collection)
-                    || !candidates.iter().any(|c| {
-                        c.collection_id == entry.collection
-                            && c.delivered.get(entry.stamp.origin()) < entry.stamp.hlc
-                    })
-            },
-        )
-    })?;
-    let Some(oldest) = window.entries.first() else {
+    if let Some(from_seq) = min_arrival_seq {
+        let window = kimmy_storage::blocking(|| {
+            state.engine.entries_after_arrival_bounded(
+                from_seq,
+                METRICS_ARRIVAL_LIMIT,
+                WalkScope::Request,
+                METRICS_LAG_SCAN_BUDGET,
+                |seq, entry| {
+                    is_cursor_visible_entry(entry)
+                        && arrival_collections.contains(&entry.collection)
+                        && arrival_candidates.iter().any(|c| {
+                            c.collection_id == entry.collection
+                                && seq > c.seq
+                                && c.skip.get(entry.stamp.origin()) < entry.stamp.hlc
+                        })
+                },
+            )
+        })?;
+        if let Some(ms) = window.entries.iter().map(|(_, e)| e.stamp.hlc.wall_ms).min() {
+            oldest_wall_ms = Some(oldest_wall_ms.map_or(ms, |prev| prev.min(ms)));
+        }
+    }
+
+    if let Some(from_hlc) = min_foreign_from {
+        // OPLOG is ordered by (HLC, origin) ascending, so the very first kept entry
+        // across all lagging foreign cursors has the smallest HLC (maximum lag).
+        let window = kimmy_storage::blocking(|| {
+            state.engine.entries_for_delivery_bounded(
+                from_hlc,
+                1,
+                WalkScope::Request,
+                METRICS_LAG_SCAN_BUDGET,
+                |stamp| {
+                    foreign_candidates.iter().all(|c| c.delivered.get(stamp.origin()) >= stamp.hlc)
+                },
+                |entry| {
+                    !is_cursor_visible_entry(entry)
+                        || !foreign_collections.contains(&entry.collection)
+                        || !foreign_candidates.iter().any(|c| {
+                            c.collection_id == entry.collection
+                                && c.delivered.get(entry.stamp.origin()) < entry.stamp.hlc
+                        })
+                },
+            )
+        })?;
+        if let Some(oldest) = window.entries.first() {
+            let ms = oldest.stamp.hlc.wall_ms;
+            oldest_wall_ms = Some(oldest_wall_ms.map_or(ms, |prev| prev.min(ms)));
+        }
+    }
+
+    let Some(oldest_ms) = oldest_wall_ms else {
         return Ok(0);
     };
     let now_ms = kimmy_storage::physical_now_ms();
-    Ok(now_ms.saturating_sub(oldest.stamp.hlc.wall_ms))
+    Ok(now_ms.saturating_sub(oldest_ms))
 }
 
 #[cfg(test)]
@@ -1047,11 +1494,11 @@ mod tests {
         d3.insert(ob, Hlc::new(15, 0));
         let t3 = token_at(Hlc::new(20, 0), a, d3);
 
-        assert!(is_strictly_older(&t1, &t2), "t1 is strictly older than t2");
-        assert!(!is_strictly_older(&t2, &t1), "t2 advances t1");
-        assert!(!is_strictly_older(&t2, &t2), "equal token is not strictly older");
-        assert!(is_strictly_older(&t2, &t3), "t2 is covered by t3 with extra origin");
-        assert!(!is_strictly_older(&t3, &t2), "t3 advances t2 with new origin");
+        assert!(is_strictly_older_by_vector(&t1, &t2), "t1 is strictly older than t2");
+        assert!(!is_strictly_older_by_vector(&t2, &t1), "t2 advances t1");
+        assert!(!is_strictly_older_by_vector(&t2, &t2), "equal token is not strictly older");
+        assert!(is_strictly_older_by_vector(&t2, &t3), "t2 is covered by t3 with extra origin");
+        assert!(!is_strictly_older_by_vector(&t3, &t2), "t3 advances t2 with new origin");
     }
 
     #[test]

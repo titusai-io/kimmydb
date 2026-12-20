@@ -44,7 +44,7 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 29] = [
+const WALKS: [&str; 30] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
     ".for_each_doc_after(",
@@ -67,6 +67,8 @@ const WALKS: [&str; 29] = [
     // The same window without what a consumer is not handed: webhook delivery's
     // and durable cursor lag / quiet checks.
     ".entries_for_delivery",
+    // Bounded arrival-sequence scan used by durable cursors for same-issuer tokens.
+    ".entries_after_arrival_bounded(",
     // The log's held marks up to a removal's time, each with its entry.
     ".held_stamps_through(",
     ".read_oplog_",
