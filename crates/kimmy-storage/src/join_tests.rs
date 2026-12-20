@@ -795,6 +795,7 @@ fn a_recreation_made_visible_before_the_older_drop_arrives_holds_what_the_buried
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .expect("the recreation's creation encodes");
@@ -1322,6 +1323,7 @@ fn a_recreation_in_effect_while_the_older_drop_is_parked_carries_the_dropped_lif
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .expect("the recreation's creation encodes");
@@ -1390,6 +1392,7 @@ fn recreation(w: &World, offset: u64, validator: Option<ValidatorSpec>) -> (Oplo
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .expect("the recreation's creation encodes");

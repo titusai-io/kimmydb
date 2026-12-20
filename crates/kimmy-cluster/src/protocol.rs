@@ -99,7 +99,7 @@ pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
     Some(format!(
         "this member keeps storage schema {SCHEMA} (KimmyDB {}); the peer {peer}; every member \
          must run one release on one schema, upgraded together",
-        kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+        kimmy_core::build::SCHEMA_16_RELEASE
     ))
 }
 
@@ -1258,7 +1258,7 @@ mod tests {
         assert!(
             older.contains(&format!(
                 "keeps storage schema {SCHEMA} (KimmyDB {})",
-                kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+                kimmy_core::build::SCHEMA_16_RELEASE
             )),
             "{older}"
         );
@@ -1958,6 +1958,7 @@ mod tests {
             merge_policy_at: None,
             join_retention_ms: None,
             loss_limits: None,
+            append_only: false,
         };
         let mut written = Vec::new();
         write_frame(
@@ -2025,6 +2026,7 @@ mod tests {
             merge_policy_at: None,
             join_retention_ms: None,
             loss_limits: None,
+            append_only: false,
         };
         let carried = bson::serialize_to_document(&state).unwrap();
         assert!(carried.contains_key("definition_floor"), "carried when set: {carried}");

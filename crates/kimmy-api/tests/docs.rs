@@ -568,6 +568,7 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         out_loss_records: Vec::new(),
         out_loss_dropped: Vec::new(),
         out_vector_config_discarded: 0,
+        append_only_replicated_mutations: 0,
         out_target_changed: Vec::new(),
         out_unbound_stages: 0,
         out_oldest_unbound_stage_age_seconds: 0,

@@ -6067,6 +6067,7 @@ mod tests {
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             },
         )
         .unwrap();

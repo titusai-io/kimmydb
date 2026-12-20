@@ -129,6 +129,7 @@ fn creation(by: &Engine, wall_ms: u64, policy: MergePolicy) -> OplogEntry {
         stage: None,
         indexes: Vec::new(),
         validator_changed: None,
+        append_only: false,
     };
     OplogEntry {
         stamp: Stamp::new(Hlc::new(wall_ms, 0), by.node_id(), by.epoch()),

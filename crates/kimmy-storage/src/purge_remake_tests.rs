@@ -182,6 +182,7 @@ fn a_purge_that_completes_for_a_name_the_register_held_makes_nothing() {
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .expect("the creation encodes"),
         ),

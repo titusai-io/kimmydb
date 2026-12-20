@@ -125,6 +125,9 @@ pub enum ErrorCode {
     /// A schema change was addressed to a hidden staging copy of a replacing `$out` (ADR-272, decision 15): `400`, refused on the
     /// name mark before any lookup. Nothing was written, and no retry changes the answer.
     StageCollection,
+    /// A mutating write (`update`, `replace`, `find_and_modify`, `$out`, `$merge`, or a `delete` without `ddl`) targeted an
+    /// `append_only` collection: `400`, nothing written, and no retry changes the answer.
+    AppendOnlyCollection,
     /// A schema change was refused before anything was written because this member's own stamps would be refused by the
     /// rest of the cluster until they are due: its logical clock is ahead of its system clock by more than the allowed
     /// skew, or a peer is refusing its entries because this member's logical clock is ahead of the peer's system clock (U1).
@@ -247,7 +250,7 @@ impl fmt::Display for LogLevel {
 
 impl ErrorCode {
     /// Every variant, for the tests that hold the specification to this set.
-    pub const ALL: [ErrorCode; 38] = [
+    pub const ALL: [ErrorCode; 39] = [
         Self::BadRequest,
         Self::PayloadTooLarge,
         Self::DocumentTooLarge,
@@ -279,6 +282,7 @@ impl ErrorCode {
         Self::DocumentNotHere,
         Self::ClockAhead,
         Self::StageCollection,
+        Self::AppendOnlyCollection,
         Self::OutcomeUnknown,
         Self::PartiallyApplied,
         Self::NodeStopping,
@@ -322,6 +326,7 @@ impl ErrorCode {
             Self::DocumentNotHere => "document_not_here",
             Self::ClockAhead => "clock_ahead",
             Self::StageCollection => "stage_collection",
+            Self::AppendOnlyCollection => "append_only_collection",
             Self::OutcomeUnknown => "outcome_unknown",
             Self::PartiallyApplied => "partially_applied",
             Self::NodeStopping => "node_stopping",
@@ -352,6 +357,8 @@ impl ErrorCode {
             | Self::UniqueViolation
             // The name is reserved for a hidden staging copy: sending the same schema change again can only fail the same way.
             | Self::StageCollection
+            // An append-only collection refuses local mutations; resending the same request changes nothing.
+            | Self::AppendOnlyCollection
             // Ingest vectors, or configure a provider that produces them.
             | Self::NoVectors
             // The resume point is collected. Resubscribing is a new request,
@@ -480,6 +487,7 @@ impl ErrorCode {
             | Self::DuplicateKey
             | Self::UniqueViolation
             | Self::StageCollection
+            | Self::AppendOnlyCollection
             | Self::NoVectors
             | Self::ResumeTokenExpired
             | Self::RateLimited
@@ -894,6 +902,10 @@ impl ApiError {
 
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, message)
+    }
+
+    pub fn append_only_collection(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::AppendOnlyCollection, message)
     }
 
     /// A stamp (`if_stamp`) that does not decode, with what was sent set against what is
@@ -1607,7 +1619,7 @@ mod tests {
         // Each level is a claim about what an alert on it would mean, and
         // ADR-136 argues them one at a time; this is that argument's fixture.
         use ErrorCode::*;
-        let expected: [(ErrorCode, Option<LogLevel>); 38] = [
+        let expected: [(ErrorCode, Option<LogLevel>); 39] = [
             // The caller's, every one, and answered in full by the response.
             (BadRequest, None),
             (PayloadTooLarge, None),
@@ -1633,6 +1645,7 @@ mod tests {
             (DocumentNotHere, None),
             (ResumeNotYet, None),
             (StageCollection, None),
+            (AppendOnlyCollection, None),
             (ClockAhead, Some(LogLevel::Warn)),
             // Refused on purpose, with no operator action to take. The
             // default only: `vectors.rs` raises its own source above this.

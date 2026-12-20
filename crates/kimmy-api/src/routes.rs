@@ -1118,9 +1118,13 @@ struct CreateCollectionRequest {
     /// `strict` (the default) or `moderate`.
     #[serde(default, rename = "validationLevel")]
     validation_level: Option<String>,
-    /// `document` (the default for now) or `field`. Fixed for the collection's life.
+    /// `document` or `field`. Fixed for the collection's life. Defaults to `document` when
+    /// `appendOnly` is `true`, otherwise `field`.
     #[serde(default, rename = "mergePolicy")]
     merge_policy: Option<String>,
+    /// When `true`, creates an immutable append-only collection. Fixed for the collection's life.
+    #[serde(default, rename = "appendOnly")]
+    append_only: bool,
 }
 
 async fn create_collection(
@@ -1136,6 +1140,7 @@ async fn create_collection(
     }
     .into_spec()?;
     let policy = match body.merge_policy.as_deref() {
+        None if body.append_only => kimmy_core::MergePolicy::Document,
         None => kimmy_core::MergePolicy::DEFAULT,
         Some(text) => kimmy_core::MergePolicy::parse(text).ok_or_else(|| {
             ApiError::bad_request(format!(
@@ -1143,7 +1148,15 @@ async fn create_collection(
             ))
         })?,
     };
-    Ok(Json(exec::create_collection_validated(&state, &auth, &db, &body.name, validator, policy)?))
+    Ok(Json(exec::create_collection_with_options(
+        &state,
+        &auth,
+        &db,
+        &body.name,
+        validator,
+        policy,
+        body.append_only,
+    )?))
 }
 
 async fn drop_collection(

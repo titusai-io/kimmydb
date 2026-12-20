@@ -232,6 +232,9 @@ pub struct StorageReadings {
     /// Replicated vector configurations this member discarded for a swapped name since start (`Engine::out_vector_config_discarded`): the
     /// series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
+    /// Replicated non-insert mutations applied to an `append_only` collection since start (`Engine::append_only_replicated_mutations`):
+    /// the series `kimmy_append_only_replicated_mutation_total`.
+    pub append_only_replicated_mutations: u64,
     /// Alive stages on this member that no valid binding known here names (`Engine::unbound_stages_summary`): the gauge
     /// `kimmy_out_unbound_stages`.
     pub out_unbound_stages: u64,
@@ -498,6 +501,8 @@ pub struct MetricsSnapshot {
     pub out_target_changed: [u64; kimmy_storage::OUT_TARGET_CHANGE_KINDS.len()],
     /// Replicated vector configurations discarded for a swapped name: the series `kimmy_out_vector_config_discarded_total`.
     pub out_vector_config_discarded: u64,
+    /// Replicated non-insert mutations applied to an `append_only` collection: the series `kimmy_append_only_replicated_mutation_total`.
+    pub append_only_replicated_mutations: u64,
     /// Alive unbound stages on this member: the gauge `kimmy_out_unbound_stages`.
     pub out_unbound_stages: u64,
     /// Seconds past its deadline of the oldest alive unbound stage on this member: the gauge `kimmy_out_oldest_unbound_stage_age_seconds`.
@@ -1764,6 +1769,7 @@ impl Metrics {
                 &readings.out_target_changed,
             ),
             out_vector_config_discarded: readings.out_vector_config_discarded,
+            append_only_replicated_mutations: readings.append_only_replicated_mutations,
             out_unbound_stages: readings.out_unbound_stages,
             out_oldest_unbound_stage_age_seconds: readings.out_oldest_unbound_stage_age_seconds,
             out_unbound_stage_bytes: readings.out_unbound_stage_bytes,
@@ -2182,6 +2188,9 @@ impl Metrics {
              # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_vector_config_discarded_total counter\n\
              kimmy_out_vector_config_discarded_total {out_vector_config_discarded}\n\
+             # HELP kimmy_append_only_replicated_mutation_total Replicated non-insert mutations (update or replace) applied to an append-only collection (for example from a concurrent creation race before options converged). Never refused on replication; logged at WARN. This member's own count. Not part of any state, and not replicated.\n\
+             # TYPE kimmy_append_only_replicated_mutation_total counter\n\
+             kimmy_append_only_replicated_mutation_total {append_only_replicated_mutations}\n\
              # HELP kimmy_out_target_changed_total Replacing `$out` binds this member aborted with `409 out_target_changed` because the target collection changed while the stage was built (ADR-272), by what changed: `dropped` (the target or its database was dropped), `options` (merge policy, conflict retention/cap, or validator changed) and `indexes` (an index was added, dropped or changed, or the target was created while absent). Does not count `503 swap_in_progress` refusals. This member's own count. Not part of any state, and not replicated.\n\
              # TYPE kimmy_out_target_changed_total counter\n\
              {out_target_changed_lines}\
@@ -2822,6 +2831,7 @@ impl Metrics {
             },
             out_swaps = readings.out_swaps,
             out_vector_config_discarded = readings.out_vector_config_discarded,
+            append_only_replicated_mutations = readings.append_only_replicated_mutations,
             out_unbound_stages = readings.out_unbound_stages,
             out_oldest_unbound_stage_age_seconds = readings.out_oldest_unbound_stage_age_seconds,
             out_unbound_stage_bytes = readings.out_unbound_stage_bytes,
@@ -4041,6 +4051,7 @@ mod tests {
             out_loss_records: vec![("late_write", 8_221), ("snapshot_delete", 8_222)],
             out_loss_dropped: vec![("outranked", 8_223), ("evicted", 8_224)],
             out_vector_config_discarded: 8_231,
+            append_only_replicated_mutations: 8_239,
             out_target_changed: vec![("dropped", 8_233), ("options", 8_234), ("indexes", 8_235)],
             out_unbound_stages: 8_236,
             out_oldest_unbound_stage_age_seconds: 8_237,
@@ -4177,6 +4188,9 @@ kimmy_register_compacted_total{table=\"names\"} 8217
 # HELP kimmy_out_vector_config_discarded_total Replicated vector configurations and removals of one that this member discarded because a replacing `$out` has swapped the name (ADR-272, decision 12: a swapped name keeps no vector configuration in this release): one per delivery, so an entry that arrives twice counts twice. A configuration of a name that only has a stage held, or a binding known ahead of its position, is applied and counts none. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_vector_config_discarded_total counter
 kimmy_out_vector_config_discarded_total 8231
+# HELP kimmy_append_only_replicated_mutation_total Replicated non-insert mutations (update or replace) applied to an append-only collection (for example from a concurrent creation race before options converged). Never refused on replication; logged at WARN. This member's own count. Not part of any state, and not replicated.
+# TYPE kimmy_append_only_replicated_mutation_total counter
+kimmy_append_only_replicated_mutation_total 8239
 # HELP kimmy_out_target_changed_total Replacing `$out` binds this member aborted with `409 out_target_changed` because the target collection changed while the stage was built (ADR-272), by what changed: `dropped` (the target or its database was dropped), `options` (merge policy, conflict retention/cap, or validator changed) and `indexes` (an index was added, dropped or changed, or the target was created while absent). Does not count `503 swap_in_progress` refusals. This member's own count. Not part of any state, and not replicated.
 # TYPE kimmy_out_target_changed_total counter
 kimmy_out_target_changed_total{what=\"dropped\"} 8233
@@ -5498,6 +5512,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_out_vector_config_discarded_total {}\n",
             s.out_vector_config_discarded
         ));
+        expect(&format!(
+            "kimmy_append_only_replicated_mutation_total {}\n",
+            s.append_only_replicated_mutations
+        ));
         for (slot, what) in kimmy_storage::OUT_TARGET_CHANGE_KINDS.iter().enumerate() {
             expect(&format!(
                 "kimmy_out_target_changed_total{{what=\"{what}\"}} {}\n",
@@ -6169,6 +6187,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // Since ADR-272 (decision 15), the three unbound-stage gauges (`kimmy_out_unbound_stages`,
             // `kimmy_out_oldest_unbound_stage_age_seconds`, `kimmy_out_unbound_stage_bytes`).
             + 3
+            // Replicated non-insert mutations applied to append-only collections (`kimmy_append_only_replicated_mutation_total`).
+            + 1
             // Since Q7 Step 4, `kimmy_loss_records_refused_total` and its six reasons.
             + 6
             // Since Q7 Step 4 (C8), `kimmy_conflicts_resolved_total` and its six kinds.
@@ -7117,6 +7137,10 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         assert!(
             page.contains("kimmy_out_vector_config_discarded_total 0\n"),
             "no `kimmy_out_vector_config_discarded_total 0` in the page at rest"
+        );
+        assert!(
+            page.contains("kimmy_append_only_replicated_mutation_total 0\n"),
+            "no `kimmy_append_only_replicated_mutation_total 0` in the page at rest"
         );
         for what in kimmy_storage::OUT_TARGET_CHANGE_KINDS {
             let line = format!("kimmy_out_target_changed_total{{what=\"{what}\"}} 0\n");

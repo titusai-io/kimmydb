@@ -3345,12 +3345,14 @@ impl Engine {
                     target.join_retention_ms,
                     target.loss_limits,
                     target.stage,
+                    target.append_only,
                 );
                 seen.warn_if_asked_options_are_not_kept(
                     "entries",
                     target.merge_policy,
                     target.join_retention_ms,
                     target.loss_limits,
+                    target.append_only,
                 );
                 self.note_creation_seen(&seen)?;
                 // The definition follows the row, compared every time a creation is seen (a standing life adopts here, from a creation judged
@@ -3506,6 +3508,7 @@ impl Engine {
                                 created: Some(entry.stamp),
                                 indexes: target.indexes.clone(),
                             }),
+                            target.append_only,
                         ) {
                             Ok(Some(_)) => {
                                 debug!(db = %target.db, collection = %target.name, "created a replicated collection");

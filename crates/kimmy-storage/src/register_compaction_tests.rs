@@ -787,6 +787,7 @@ fn paged_snapshot_atomic_last_page_from_compacting_sender_and_joiner_burial() {
                     stage: Some(StageInfo { deadline: Hlc::new(bind_ms + 1_000, 0) }),
                     indexes: Vec::new(),
                     validator_changed: None,
+                    append_only: false,
                 })
                 .unwrap(),
             ),
@@ -1203,6 +1204,7 @@ fn compacted_physical_never_resurrected_by_replicated_create_or_lagging_snapshot
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),
@@ -1420,6 +1422,7 @@ fn logical_drop_not_compacted_while_drop_facts_held_and_never_resurrects() {
                 stage: Some(StageInfo { deadline: Hlc::new(t1 + 1_000, 0) }),
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),
@@ -1622,6 +1625,7 @@ fn register_detector_newer_stage_above_cut_does_not_mask_compacted_stage_drop() 
                 stage: Some(StageInfo { deadline: Hlc::new(d_s0, 0) }),
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),
@@ -1678,6 +1682,7 @@ fn register_detector_newer_stage_above_cut_does_not_mask_compacted_stage_drop() 
                 stage: Some(StageInfo { deadline: Hlc::new(t_s1 + 10_000, 0) }),
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),

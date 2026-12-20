@@ -171,6 +171,8 @@ pub fn describe_collection(
         // uses (`kimmy_core::merge_policy_steering`).
         "mergePolicy": meta.merge_policy.as_str(),
         "mergePolicyGuidance": kimmy_core::merge_policy_steering(),
+        // Fixed at creation: when `true`, local mutations are refused and only `ddl` holders may delete.
+        "appendOnly": meta.append_only,
     });
     // What a `field` collection keeps of the conflicts its merge settled (Step 4), all fixed at its creation and the same
     // on every member: how long a loss is reported after the losing write (`R`), how many records a document keeps (the

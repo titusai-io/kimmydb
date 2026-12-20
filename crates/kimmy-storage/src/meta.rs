@@ -31,6 +31,10 @@ pub struct CollectionMeta {
     /// How concurrent writes to one document merge. Fixed at creation. No serde default: a
     /// stored definition without it does not decode.
     pub merge_policy: MergePolicy,
+    /// Whether this collection is append-only (fixed at creation and immutable; schema 16).
+    /// Existing schema-15 collections lack this field and default to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_only: bool,
     /// The `created` of the creation whose `merge_policy` this is. Two members can create one name
     /// at once under different policies; the policy follows the creation with the later stamp, the
     /// policy text breaking a tie, on every route a creation arrives by (an entry, a snapshot page),
@@ -268,6 +272,7 @@ impl CollectionMeta {
             name: name.into(),
             created,
             merge_policy: MergePolicy::Document,
+            append_only: false,
             merge_policy_at: None,
             join_retention_ms: None,
             loss_limits: None,

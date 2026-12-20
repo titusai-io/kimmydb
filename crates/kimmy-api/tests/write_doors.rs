@@ -93,10 +93,17 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     );
     for door in DOORS.iter().filter(|d| **d != "write_sink") {
         let body = body_of(&exec, door);
-        assert!(
-            body.contains("authorize(state, auth, Action::Write"),
-            "`{door}` writes documents and must authorize for Action::Write, which resolves the name for a write"
-        );
+        if matches!(*door, "delete" | "delete_by_id") {
+            assert!(
+                body.contains("authorize_delete(state, auth,"),
+                "`{door}` deletes documents and must authorize via authorize_delete, which resolves the name for a write"
+            );
+        } else {
+            assert!(
+                body.contains("authorize(state, auth, Action::Write"),
+                "`{door}` writes documents and must authorize for Action::Write, which resolves the name for a write"
+            );
+        }
     }
     // 2. the sink: the plan resolves the target for a write
     assert!(
@@ -112,6 +119,11 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     assert!(
         authorize.contains("collection_via(") && authorize.contains("Action::Write"),
         "authorize resolves for a write when the action is Write"
+    );
+    let authorize_delete = body_of(&exec, "authorize_delete");
+    assert!(
+        authorize_delete.contains("collection_via(state, db, coll, true)"),
+        "authorize_delete resolves for a write"
     );
     assert!(
         body_of(&exec, "collection_via").contains("resolve_for_write("),

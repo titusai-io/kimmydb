@@ -1335,6 +1335,16 @@ paths:
                 validationLevel: { $ref: "#/components/schemas/ValidationLevel" }
                 mergePolicy:
                   $ref: "#/components/schemas/MergePolicy"
+                appendOnly:
+                  type: boolean
+                  default: false
+                  description: |
+                    Create an append-only collection (immutable once set). When `true`
+                    and `mergePolicy` is omitted, `mergePolicy` defaults to `document`.
+                    Local `update`, `replace`, `find_and_modify`, `$out`, and `$merge`
+                    operations are refused with `400 append_only_collection`; `insert`
+                    and `insert_many` are permitted with `write`; `delete` requires `ddl`,
+                    and TTL expiry is always permitted.
       responses:
         "200":
           description: |
@@ -1346,11 +1356,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [created, id, mergePolicy]
+                required: [created, id, mergePolicy, appendOnly]
                 properties:
                   created:
                     type: string
                   mergePolicy: { $ref: "#/components/schemas/MergePolicy" }
+                  appendOnly:
+                    type: boolean
+                    description: Whether the collection was created in append-only mode.
                   id:
                     type: integer
                     description: |
@@ -4293,6 +4306,7 @@ components:
         | `vectors_settling` | 503 | wait | A vector collection (`<collection>.__vectors`) addressed by its name **while this member is making its collection over vectors it already held, or raising the floor that collection is made with over them, and has not yet checked them, or while the vector collection stands here without its collection** ([ADR-231](decisions.md)). It refuses reads of its documents, and subscriptions: nothing is read. (A write by that name is not asked to wait: it is refused as `bad_request`, see above.) It does not refuse a schema change addressed to that name, dropping it among them, which is the way out where its collection never arrives, since nothing bounds how long that lasts. A search and a document's vectors read are answered meanwhile. Carries `Retry-After: 2` (seconds), a hint |
         | `document_not_here` | 503 | wait | A client's put or delete of a document's vectors that this member cannot take yet: it holds a set made from a version of the document above the one it stores (the vectors came before the document), or, for a delete, no record of the document at all. Nothing was written. Retry here once replication has brought the document, or on another member that has it. Carries `Retry-After: 2` (seconds), a hint |
         | `stage_collection` | 400 | no | A schema change (creating or dropping a collection, creating or dropping an index, setting a validator, configuring vectors) addressed to a name that carries the reserved mark `.__stg.`, kept for the hidden staging copy of a replacing `$out`. Refused on the name alone, before any lookup, so the answer is the same on every member. Nothing was written; the message names the collection |
+        | `append_only_collection` | 400 | no | A mutating write (`update`, `replace`, `find_and_modify`, `$out`, `$merge`, or a `delete` without the `ddl` action) addressed to an `appendOnly` collection. Only inserts, `ddl`-authorized deletes, and TTL expiry are allowed. Nothing was written |
         | `clock_ahead` | 503 | elsewhere | A schema change was refused before anything was written because this member's own changes would be held back by the rest of the cluster until they are due: its logical clock is ahead of its system clock by more than `storage.max_clock_skew_secs`, or a peer is refusing its entries because this member's logical clock is ahead of the peer's system clock. The message names which. Retry on another member and fix this member's clock. Ordinary writes are not refused |
         | `timeout` | 503 | wait | The request was still waiting — for the rest of its body, or for an embedding provider — at the node's deadline (`server.request_timeout_secs`, 30 s by default) and was abandoned. Not a query timeout: storage work already running completes and is answered. No `Retry-After`; the server does not know when a slow client or provider will be faster. Also answered, with `Retry-After: 1`, when the node's aggregation memory pool is in use (`aggregate.memory_pool_bytes`, derived from the container's memory by default) and cannot cover an aggregation, the index-range keys a `find` holds past its window, the keys and documents an indexed write holds (which never waits for the pool, and is refused at once), or the ids a filtered vector search holds (ADR-269, ADR-270): the request is within its own limit, nothing was done, and the same request is answered when the others have finished |
         | `outcome_unknown` | 500 | verify | A write reached the storage engine's durability step and then failed: it **may or may not have been applied**, and if it was, it replicates. Read the target back before sending it again, unless the write is idempotent. Details are logged, never returned |
@@ -4333,6 +4347,7 @@ components:
         - vectors_settling
         - document_not_here
         - stage_collection
+        - append_only_collection
         - clock_ahead
         - outcome_unknown
         - partially_applied
@@ -5230,7 +5245,7 @@ components:
     CollectionDescription:
       type: object
       required:
-        [database, collection, documentCount, sampled, fields, indexes, vector, nodeDurability, mergePolicy, mergePolicyGuidance, physicalId]
+        [database, collection, documentCount, sampled, fields, indexes, vector, nodeDurability, mergePolicy, mergePolicyGuidance, appendOnly, physicalId]
       properties:
         database: { type: string }
         collection:
@@ -5243,6 +5258,13 @@ components:
           description: |
             When to choose `field` and when `document`, with the measured
             cost of the merge state a `field` document carries.
+        appendOnly:
+          type: boolean
+          description: |
+            Whether the collection is append-only (fixed at creation). When `true`,
+            local mutations (`update`, `replace`, `find_and_modify`, `$out`, `$merge`)
+            are refused with `400 append_only_collection`, `delete` requires `ddl`,
+            and TTL expiry remains allowed.
         validator:
           description: The collection's validator, or `null` when it has none (ADR-257).
           oneOf:

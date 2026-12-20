@@ -12099,6 +12099,7 @@ mod tests {
                     stage: None,
                     indexes: Vec::new(),
                     validator_changed: None,
+                    append_only: false,
                 })
                 .unwrap(),
             ),
@@ -12480,6 +12481,7 @@ mod tests {
                 merge_policy_at: None,
                 join_retention_ms: None,
                 loss_limits: None,
+                append_only: false,
             }]
         } else {
             Vec::new()
@@ -15229,7 +15231,7 @@ mod tests {
                 reason.starts_with(&format!(
                     "this member keeps storage schema {} (KimmyDB {})",
                     crate::protocol::SCHEMA,
-                    kimmy_core::build::STAGE_ABANDON_PROTOCOL_RELEASE
+                    kimmy_core::build::SCHEMA_16_RELEASE
                 )),
                 "{reason}"
             );
@@ -17548,6 +17550,7 @@ mod tests {
                     stage: None,
                     indexes: Vec::new(),
                     validator_changed: None,
+                    append_only: false,
                 })
                 .unwrap(),
             ),

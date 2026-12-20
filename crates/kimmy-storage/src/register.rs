@@ -1812,6 +1812,8 @@ pub(crate) struct BaseOptions {
     pub(crate) join_retention_ms: Option<u64>,
     pub(crate) loss_limits: Option<kimmy_core::LossLimits>,
     pub(crate) stage: Option<kimmy_core::StageInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) append_only: bool,
 }
 
 impl BaseOptions {
@@ -1833,6 +1835,7 @@ impl BaseOptions {
             join_retention_ms: meta.join_retention_ms,
             loss_limits: meta.loss_limits,
             stage: meta.stage.map(|kept| kept.info),
+            append_only: kimmy_core::append_only_fixed_for(meta.append_only, &meta.name),
         }
     }
 
@@ -1849,12 +1852,13 @@ impl BaseOptions {
             self.join_retention_ms,
             self.loss_limits,
             self.stage,
+            self.append_only,
         );
         *self == normal
     }
 
     /// Warn when what a creation ASKED for is not what [`Self::of_creation`] keeps: a shadow and a system name are `document` collections
-    /// whatever is asked, and `R` and `K` belong to a `field` collection only. Called at the route tops that call `of_creation` (the entries
+    /// (and never append-only) whatever is asked, and `R` and `K` belong to a `field` collection only. Called at the route tops that call `of_creation` (the entries
     /// route and the page route), with what the creation's body asked. It reads the body alone, so every member says the same, and it
     /// counts nothing and changes no state.
     pub(crate) fn warn_if_asked_options_are_not_kept(
@@ -1863,10 +1867,12 @@ impl BaseOptions {
         asked_policy: kimmy_core::MergePolicy,
         asked_join_retention_ms: Option<u64>,
         asked_loss_limits: Option<kimmy_core::LossLimits>,
+        asked_append_only: bool,
     ) {
         if asked_policy != self.merge_policy
             || asked_join_retention_ms != self.join_retention_ms
             || asked_loss_limits != self.loss_limits
+            || asked_append_only != self.append_only
         {
             tracing::warn!(
                 route,
@@ -1875,8 +1881,10 @@ impl BaseOptions {
                 asked_policy = %asked_policy,
                 asked_join_retention_ms = ?asked_join_retention_ms,
                 asked_loss_limits = ?asked_loss_limits,
+                asked_append_only,
                 kept_policy = %self.merge_policy,
-                "a creation asks for options its options row does not keep (a shadow or a system name is a document collection, and R and K belong to a field \
+                kept_append_only = self.append_only,
+                "a creation asks for options its options row does not keep (a shadow or a system name is a non-append-only document collection, and R and K belong to a field \
                  collection only); the kept ones stand"
             );
         }
@@ -1884,6 +1892,7 @@ impl BaseOptions {
 
     /// What a creation names that never became a collection here (judged history, or one that found the collection standing): the same
     /// options [`Self::of_meta`] reads from the collection a creation makes, with `R` and `K` kept only for a `field` collection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn of_creation(
         db: &str,
         name: &str,
@@ -1892,9 +1901,11 @@ impl BaseOptions {
         join_retention_ms: Option<u64>,
         loss_limits: Option<kimmy_core::LossLimits>,
         stage: Option<kimmy_core::StageInfo>,
+        append_only: bool,
     ) -> Self {
         let policy = policy.fixed_for(name);
         let field = policy == kimmy_core::MergePolicy::Field;
+        let append_only = kimmy_core::append_only_fixed_for(append_only, name);
         BaseOptions {
             db: db.to_string(),
             name: name.to_string(),
@@ -1903,6 +1914,7 @@ impl BaseOptions {
             join_retention_ms: join_retention_ms.filter(|_| field),
             loss_limits: loss_limits.filter(|_| field),
             stage,
+            append_only,
         }
     }
 }

@@ -736,6 +736,7 @@ fn a_recreation_whose_own_append_rewrites_its_row_is_taken_when_its_creation_com
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .unwrap();

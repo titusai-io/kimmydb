@@ -682,8 +682,25 @@ the `ETag`, a bulk insert answers `etags`, and `if_stamp` takes it (a stamp is
 state, so a write conditional on it is `409 stale` when the stamp or any part of
 the state differs. `GET .../docs/{id}?covers=<stamp>[,<stamp>...]` answers a
 `Kimmy-Covers` header with `true` or `false` per stamp: whether this member's
-copy of the document has seen that write. `find` with `stamps: true` takes the same stamps as `covers` in its body and answers a `covers` array, one list per document, from the record each document was read from. The create answer and `describe` both carry the policy, and `describe`
+copy of the document has seen that write. `find` with `stamps: true` takes the same stamps as `covers` in its body and answers a `covers` array, one list per document, from the record each document was read from. The create answer and `describe` both carry the policy (`mergePolicy`) and `appendOnly`, and `describe` carries
 the guidance above as `mergePolicyGuidance`.
+
+`appendOnly` is an optional boolean (`false` by default), fixed at creation and never
+changed after. When `appendOnly` is `true` and `mergePolicy` is omitted, `mergePolicy`
+defaults to **`document`** (avoiding per-field merge-state overhead for write-once
+records). On an `appendOnly` collection:
+
+- `insert` and `insert_many` are permitted with a `write` grant (publisher-minted `_id`
+  values are supported; retrying the same `_id` on the same member returns `409 duplicate_key`).
+- `update`, `replace`, `find_and_modify`, and aggregation `$out` / `$merge` targeting the
+  collection are refused locally with `400 append_only_collection`.
+- `delete` (both by `_id` and by filter) is refused with `400 append_only_collection` for
+  callers that hold `write` without `ddl`, and allowed for callers that hold `ddl` on the
+  collection (operational erasure). TTL expiry is always allowed.
+- Replicated writes are never refused on apply: if a concurrent creation race before
+  convergence delivers a replicated `update` or `replace` to an `appendOnly` collection, it
+  is applied normally, logged at `WARN`, and counted in
+  `kimmy_append_only_replicated_mutation_total`.
 
 Databases are created implicitly by their first collection and removed
 implicitly with their last: dropping the last collection takes the database
@@ -1604,6 +1621,7 @@ and `verify` today, and a client treats a class it does not know as `no`.
 |---|---|---|---|
 | 400 | `bad_request` | no | Malformed filter, update, projection, or Extended JSON; a bulk batch over 1000 documents; a query parameter the route does not define, or one it cannot parse or honour — `?sample=0` on `describe` ([ADR-121](decisions.md)); an `if_stamp` that is not a stamp the server issued; a `vector_search` or `hybrid_search` on a collection with **no vector configuration**, where the message names the `POST …/vector` route that enables it; **a key `$unwind`'s document form, `$lookup`, or `$replaceRoot` does not define, or a document whose `$unwind` path crosses an array** ([ADR-129](decisions.md), [ADR-130](decisions.md)); **a write by the name of a vector collection** (`<collection>.__vectors`: an insert, a bulk insert, a replace, an update, a delete, a find and modify, a TTL index, or a unique index; an index that is not unique is taken), which is refused with nothing written, whatever state the vector collection is in — put or delete a document's vectors through its `…/docs/{id}/vectors` route instead; **an aggregate whose last stage is `$out` or `$merge` into a vector collection**, refused by the rule for the name: the suffix `.__vectors` is reserved, and the message says so; reading, aggregating, watching and dropping the vector collection by its name are not refused; **a paged cursor the collection can no longer continue** (on `find`, `validator/violations` and `indexes/{name}/unkeyed`): the name is served by another collection than the one the cursor was issued on, after a replacing `$out`'s flip or a drop and recreation of a name a swap had bound. The message names the collection and says to restart paging without a cursor ([query language](query-language.md#cursors)) |
 | 400 | `stage_collection` | no | A schema change (creating or dropping a collection, creating or dropping an index, setting a validator, configuring vectors) addressed to a name that carries the reserved mark `.__stg.`, kept for the **hidden staging copy** of a replacing `$out` ([ADR-272](decisions.md)). Refused on the name alone, before any lookup, so the answer is the same on every member. Nothing was written; the message names the collection. |
+| 400 | `append_only_collection` | no | A mutating write (`update`, `replace`, `find_and_modify`, `$out`, `$merge`, or a `delete` without the `ddl` action) targeting an `appendOnly` collection. Only inserts, `ddl`-authorized deletes, and TTL expiry are permitted. Nothing was written. |
 | 422 | `bad_request` | no | A body that is valid JSON but the wrong shape — an object where `/bulk` wants an array, a required field missing, a field the route does not define, or an explicit `null` on a declared *optional* field that does not accept one; the message names it ([ADR-121](decisions.md), [ADR-128](decisions.md)). A `null` sent for a *required* field is refused too, but by that field's own type — see [The JSON boundary](#the-json-boundary) — and is not always this status. **Not** a pipeline stage operand's unknown key, which is untyped JSON at this layer and is refused `400` once `kimmy-query` parses it (ADR-129) |
 | 401 | `unauthorized` | no | Missing, malformed, invalid, or expired token; bad credentials; a token whose account was deleted, disabled, or had its password or grants changed ([ADR-052](decisions.md)) |
 | 403 | `forbidden` | no | Denied by RBAC |

@@ -4453,6 +4453,7 @@ fn a_recreation_and_database_drop_at_the_same_hlc_converge_in_both_orders() {
                 stage: None,
                 indexes: Vec::new(),
                 validator_changed: None,
+                append_only: false,
             })
             .unwrap(),
         ),

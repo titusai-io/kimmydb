@@ -214,6 +214,7 @@ fn a_member_that_made_the_name_again_before_it_heard_of_the_swap()
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .unwrap();
@@ -286,6 +287,7 @@ fn a_write_into_an_ordinary_creation_of_a_swapped_name_is_reported_in_every_orde
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .unwrap();
@@ -344,6 +346,7 @@ fn creation_by(by: &Engine, physical: &str, id: CollectionId, wall_ms: u64) -> O
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         },
     )
     .unwrap()

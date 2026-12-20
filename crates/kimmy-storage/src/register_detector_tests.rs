@@ -211,6 +211,7 @@ mod tests {
                     stage: Some(StageInfo { deadline }),
                     indexes: Vec::new(),
                     validator_changed: None,
+                    append_only: false,
                 })
                 .unwrap(),
             ),
@@ -2713,6 +2714,7 @@ mod tests {
                 join_retention_ms: None,
                 loss_limits: None,
                 stage: Some(StageInfo { deadline: future_deadline() }),
+                append_only: false,
             };
             register::note_base_options(&txn, &opts).unwrap();
             txn.commit().unwrap();

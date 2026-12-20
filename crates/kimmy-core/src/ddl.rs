@@ -105,6 +105,12 @@ impl MergePolicy {
     }
 }
 
+/// Whether `append_only` stands for a collection of this name: system collections (`__` prefix)
+/// and vector shadows are never append-only, whatever was asked.
+pub fn append_only_fixed_for(append_only: bool, name: &str) -> bool {
+    if name.starts_with("__") || crate::vector_meta::is_shadow(name) { false } else { append_only }
+}
+
 impl std::fmt::Display for MergePolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -181,6 +187,10 @@ pub struct CollectionCreate {
     /// creation, whose validator is stamped by the creation itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_changed: Option<crate::Stamp>,
+    /// Whether this collection is append-only (fixed at creation and immutable). Absent from the
+    /// bytes when `false`, so ordinary creations keep their existing encoding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_only: bool,
 }
 
 /// The reserved collection name a database's drop is filed under (ADR-229).
@@ -263,10 +273,23 @@ mod tests {
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         };
         let doc: bson::Document =
             bson::deserialize_from_slice(&bson::serialize_to_vec(&ordinary).unwrap()).unwrap();
         assert_eq!(doc.keys().collect::<Vec<_>>(), ["db", "name", "merge_policy"]);
+
+        let append_only = CollectionCreate { append_only: true, ..ordinary.clone() };
+        let ao_bytes = bson::serialize_to_vec(&append_only).unwrap();
+        let ao_doc: bson::Document = bson::deserialize_from_slice(&ao_bytes).unwrap();
+        assert_eq!(
+            ao_doc.keys().collect::<Vec<_>>(),
+            ["db", "name", "merge_policy", "append_only"]
+        );
+        assert_eq!(
+            bson::deserialize_from_slice::<CollectionCreate>(&ao_bytes).unwrap(),
+            append_only
+        );
 
         let stage = CollectionCreate {
             name: "orders.__stg.x".into(),
@@ -291,6 +314,7 @@ mod tests {
             stage: None,
             indexes: Vec::new(),
             validator_changed: None,
+            append_only: false,
         };
         let bytes = bson::serialize_to_vec(&with).unwrap();
         assert_eq!(bson::deserialize_from_slice::<CollectionCreate>(&bytes).unwrap(), with);
