@@ -10,7 +10,13 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## Unreleased
+## 0.68.0 - 2026-12-20
+
+**Read before upgrading**
+
+- **0.68.0 upgrades a 0.67.x store in place: stop every member, copy each data directory aside, start every member on 0.68.0. No wipe, no reseed.** The storage schema stays **16**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**; no configuration keys are added or changed. A cluster still runs one release — stop every member before starting them on 0.68.0. See [Upgrades](docs/operations.md#upgrades).
+- **Hybrid search scoring and default RRF weights changed ([ADR-289](docs/decisions.md)).** `hybrid_search` now scores the lexical half with Okapi BM25 (`k1 = 1.2`, `b = 0.75`, Lucene non-negative IDF) and defaults RRF weights to `0.85` dense / `0.15` lexical (`min_overlap = 1`). Callers wanting the previous equal weights can pass `"weights": {"dense": 1.0, "lexical": 1.0}`.
+- **mimalloc Transparent Huge Pages (`allow_thp`) disabled by default in `kimmyd` ([ADR-288](docs/decisions.md)).** `kimmyd` disables mimalloc THP at startup to prevent idle RSS refill ramps; operators who want THP enabled can opt back in with `MIMALLOC_ALLOW_THP=1`.
 
 ### Changed
 
