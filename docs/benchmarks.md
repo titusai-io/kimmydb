@@ -184,7 +184,7 @@ differed.
 |---|---|
 | Dimensions other than 384 | 768 and 1536 are both common, and the crossover depends on width |
 | Larger-than-memory collections | Every figure here fits in page cache |
-| A cluster under load | These are single-node numbers; replication's cost to the write path is unmeasured |
+| A multi-host NVMe cluster under saturation | The [0.67.0 three-node messaging measurements](#messaging-and-push-notify-on-a-three-node-cluster-0670) below measure a three-member cluster on one spinning-disk host; separate hosts with dedicated NVMe storage are not yet measured |
 | Peak memory of a read against collection size | `count`, an index-backed `find` with a small `limit`, and a sorted `find` are bounded by what they return rather than by what they scan ([ADR-098](decisions.md)). The bound is argued from the code and tested for what is held; resident memory under those requests has not been measured |
 
 **Recall was the gap, and it is now closed.** Lowering the threshold routes more
@@ -861,6 +861,87 @@ in `crates/kimmyd/src/main.rs` for that build. Peak memory is `VmHWM` in
 
 ---
 
+## Messaging and push-notify on a three-node cluster (0.67.0)
+
+Measured on 2026-12-20 against a three-member release cluster to ground the
+0.67.0 messaging contract in real numbers rather than extrapolating from
+single-node storage benchmarks. See [Messaging](messaging.md) for the full
+delivery, ordering, retention, and failover contract these figures sit beside.
+
+| | |
+|---|---|
+| Host | x86_64 Linux 6.8, 4 cores / 8 threads (3.4 GHz), 31 GiB RAM, **spinning SATA disk** |
+| Topology | 3 release `kimmyd` processes on loopback sharing the host and disk (`expected_members = 3`, `sync_interval_secs = 5`) |
+| Fixture | ~200-byte JSON event documents; 384-dimensional unit vectors (`cosine`, BYO) for semantic subscriptions |
+| Method | 4 s sustained windows per throughput cell after warm-up; 60 latency samples with push-notify on and 16 spread across sync intervals with push-notify off; `/proc/<pid>/stat` CPU ticks on Member 1 for semantic scaling |
+
+Because all three members shared one spinning SATA disk, every member's durable
+commits and replicated batch applies competed on one spindle (`~15–40 ms` per
+fsync). On SSD or NVMe hardware, absolute rates move up roughly an order of
+magnitude; the ratios below are structural.
+
+### Publish throughput (active cross-member WebSocket subscriber attached)
+
+Published to Member 1 while a WebSocket subscriber on Member 2 continuously
+drained live events (`push_notify_enabled = true`, `push_notify_debounce_ms = 25`):
+
+| Durability | Merge policy | Mode | Throughput | HTTP p50 | HTTP p95 |
+|---|---|---|---:|---:|---:|
+| `durable` | `document` (`appendOnly`) | single (1 client) | 21.4 docs/s | 37.9 ms | 118.4 ms |
+| `durable` | `document` (`appendOnly`) | single (8 clients) | 21.0 docs/s | 358.4 ms | 653.6 ms |
+| `durable` | `document` (`appendOnly`) | bulk-100 (1 client) | **680.7 docs/s** | 136.7 ms | 208.1 ms |
+| `durable` | `field` | single (1 client) | 11.7 docs/s | 75.2 ms | 173.6 ms |
+| `durable` | `field` | single (8 clients) | 10.3 docs/s | 741.9 ms | 1,030.0 ms |
+| `durable` | `field` | bulk-100 (1 client) | **644.1 docs/s** | 147.1 ms | 241.6 ms |
+| `coalesced` (5 ms) | `document` (`appendOnly`) | single (1 client) | 20.8 docs/s | 41.6 ms | 107.1 ms |
+| `coalesced` (5 ms) | `document` (`appendOnly`) | single (8 clients) | **71.9 docs/s** | 108.7 ms | 172.8 ms |
+| `coalesced` (5 ms) | `document` (`appendOnly`) | bulk-100 (1 client) | **879.4 docs/s** | 108.6 ms | 169.2 ms |
+| `coalesced` (5 ms) | `field` | single (1 client) | 15.4 docs/s | 66.5 ms | 108.3 ms |
+| `coalesced` (5 ms) | `field` | single (8 clients) | **65.9 docs/s** | 114.5 ms | 159.1 ms |
+| `coalesced` (5 ms) | `field` | bulk-100 (1 client) | **845.5 docs/s** | 121.9 ms | 175.9 ms |
+
+### Delivery latency: push-notify on vs off
+
+End-to-end from HTTP `POST .../docs` start on Member 1 to WebSocket frame
+arrival (`appendOnly: true`, `durable`):
+
+| Sync mode | Path | Samples | p50 | p95 | p99 |
+|---|---|---:|---:|---:|---:|
+| `push_notify_enabled = true` (`25 ms` debounce) | Same-member | 60 | **19.9 ms** | 56.6 ms | 78.7 ms |
+| `push_notify_enabled = true` (`25 ms` debounce) | Cross-member | 60 | **83.1 ms** | **156.8 ms** | **187.1 ms** |
+| `push_notify_enabled = false` (`sync_interval_secs = 5`) | Same-member | 16 | 13.1 ms | 21.2 ms | 21.3 ms |
+| `push_notify_enabled = false` (`sync_interval_secs = 5`) | Cross-member | 16 | 2,754.6 ms | 4,797.1 ms | 4,801.7 ms |
+
+### Semantic subscriptions: latency and CPU scaling (384-d cosine)
+
+60 BYO vector writes per row on Member 1 (`dim = 384`, `minScore = 0.8`, 1
+matching + `S − 1` orthogonal active WebSocket subscriptions):
+
+| Active semantic subs | Server CPU / event | Marginal CPU vs 0 subs | Same-member `PUT /vectors → WS` p50 | Same-member `PUT /vectors → WS` p95 |
+|---:|---:|---:|---:|---:|
+| 0 (write baseline) | 20.50 ms | — | — | — |
+| 1 | 23.33 ms | +2.83 ms | **110.0 ms** | 186.6 ms |
+| 10 | 26.67 ms | +6.17 ms | **131.4 ms** | 203.1 ms |
+| 64 (default cap) | 58.50 ms | +38.00 ms | **141.2 ms** | 195.1 ms |
+
+Cross-member `PUT /vectors → semanticMatch` delivery at 1 subscription measured
+**289.1 ms** p50 / **423.9 ms** p95. Marginal evaluation cost scales linearly
+at ~0.59 ms of server CPU per active subscription per embedded 384-d document.
+
+### Noisy-neighbor impact (shared single writer)
+
+Sequential single-document business writes to `orders` (`field` merge policy) on
+Member 1 while a publish burst runs against `events` (`appendOnly: true`) on
+the same member (`durable`, active WebSocket subscriber on Member 2):
+
+| Scenario on Member 1 | `orders` throughput | `orders` p50 | `orders` p95 | `orders` p99 |
+|---|---:|---:|---:|---:|
+| Quiet (no publish traffic on `events`) | 18.9 docs/s | **42.1 ms** | 108.3 ms | 111.5 ms |
+| During 4× single-doc publish burst on `events` (249 docs) | 3.4 docs/s | **284.4 ms** | 441.6 ms | 543.8 ms |
+| During continuous `bulk-100` burst on `events` (6,300 docs) | 4.4 docs/s | **222.6 ms** | 313.7 ms | 426.8 ms |
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to
@@ -923,6 +1004,7 @@ blended number would answer neither question.
 
 ## Next
 
+- [Messaging](messaging.md) — plain-word delivery, ordering, retention, and failover contract
 - [Vectors](vectors.md) — what the index is for
 - [Decisions](decisions.md) — ADR-022 on why a stale graph is safe
 - [Testing](testing.md) — the recall invariants these numbers sit beside

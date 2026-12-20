@@ -1081,6 +1081,7 @@ malformed document events.
 
 ## Next
 
+- [Messaging](messaging.md) — plain-word pub/sub contract, `appendOnly` event topics, push-notify latency, and 3-node benchmarks
 - [Oplog](oplog.md) — the log being consumed
 - [HTTP API](http-api.md) — the endpoint reference
 - [Security](security.md) — why `watch` is a separate action from `read`

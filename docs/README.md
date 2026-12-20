@@ -49,6 +49,7 @@ graph TD
     USE --> API["HTTP API<br/>endpoint reference"]
     USE --> QL["Query Language<br/>filters · updates · sort · projection"]
     USE --> CS["Change Streams<br/>subscribing · resuming"]
+    USE --> MSG["Messaging<br/>pub/sub · push-notify · semantic · DLQ"]
     USE --> MCP["MCP<br/>agent tools · resources · schema inference"]
 
     INT --> STO["Storage<br/>on-disk layout · codecs"]
@@ -80,7 +81,8 @@ graph TD
 | [Oplog](oplog.md) | The shared log, its three consumers, retention |
 | [Vectors](vectors.md) | Auto-embeddings, providers, chunking, the two search paths |
 | [MCP](mcp.md) | The in-process agent surface: tools, resources, and how authorization is shared with REST |
-| [Change Streams](change-streams.md) | The replay/live splice, resume tokens, lag recovery |
+| [Change Streams](change-streams.md) | The replay/live splice, filtering, durable cursors, semantic `watch`, resume tokens, lag recovery |
+| [Messaging](messaging.md) | Plain-word pub/sub contract, `appendOnly` topics, push-notify sync, semantic subscriptions, webhook DLQ, and 3-node benchmarks |
 | [Query Language](query-language.md) | Filter and update operators, array semantics, Mongo compatibility |
 | [HTTP API](http-api.md) | Endpoint reference, request and response shapes, status codes |
 | [`openapi.yaml`](openapi.yaml) | The protocol *specification* — OpenAPI 3.1, checked against the running server by a contract test |
@@ -114,7 +116,7 @@ running server, not merely compiled.
 | Mongo-style queries | ✅ Working | 17 filter operators, dot paths, array semantics |
 | Update operators | ✅ Working | 12 operators plus whole-document replacement |
 | Sort and projection | ✅ Working | Multi-key sort, inclusion/exclusion projection |
-| Change streams | ✅ Working | **Single node, no replica set.** Resumable by token |
+| Change streams & messaging | ✅ Working | **Single node or clustered.** Filtered `watch`, durable cursors, `appendOnly` topics, push-notify sync, and semantic subscriptions. [Messaging](messaging.md) |
 | Multiple users | ✅ Working | Argon2id, JWT, per-collection RBAC |
 | Enterprise SSO | ✅ Working | One external OIDC issuer beside local users; RS256/ES256 against the provider's JWKS, claim-to-grant mappings in the config file, `admin` deliberately not federatable |
 | HTTP + WebSocket API | ✅ Working | Also health and Prometheus metrics |
@@ -127,7 +129,7 @@ running server, not merely compiled.
 | Audit log | ✅ Working | Authorization decisions, four modes, on their own tracing target |
 | Login rate limiting | ✅ Working | Token bucket per caller, checked before the password hash |
 | TLS | ✅ Clients · 📋 node↔node | Native termination for HTTP/WebSocket/MCP. Replication frames are still plaintext |
-| Webhooks | ✅ Working | Register a URL; the cluster pushes change events, signed, with failover |
+| Webhooks | ✅ Working | Register a URL; the cluster pushes signed change or `semanticMatch` events with failover, `filter`, `maxAttempts`, and optional `deadLetterCollection` |
 | Aggregation pipeline | ✅ Working | Nine stages including `$group`, `$unwind` and `$lookup`; hard memory ceiling. [Aggregation](aggregation.md) |
 | Backup / restore | ✅ Working | Online snapshot endpoint, offline restore, and point-in-time rewind |
 | `kimmy` CLI and client libraries | ⛔ Not distributed | Moved to their own repositories and frozen until they are updated together (ADR-193). [CLI](cli.md) · [Clients](clients.md) |

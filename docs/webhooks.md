@@ -1030,6 +1030,7 @@ what the node holds, may send some of them once more.
 
 ## Next
 
+- [Messaging](messaging.md) — plain-word pub/sub contract, scope boundaries, and 3-node benchmarks
 - [Change streams](change-streams.md) — the same events, client-held
 - [Decisions](decisions.md) — ADR-045 on ownership and progress
 - [Security](security.md) — the `webhook` action among the others
