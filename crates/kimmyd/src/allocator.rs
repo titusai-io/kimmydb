@@ -84,6 +84,12 @@ mod tests {
             return;
         }
 
+        // On Linux, `.init_array.00100` must already have set the default before
+        // `main()` and before mimalloc initialized. On non-Linux targets there is
+        // no pre-main constructor, so `main()` invokes `ensure_thp_default()`.
+        #[cfg(not(target_os = "linux"))]
+        ensure_thp_default();
+
         // SAFETY: `MI_OPTION_ALLOW_THP` is a valid `mi_option_t` index.
         let value = unsafe { mi_option_get(MI_OPTION_ALLOW_THP) };
         assert_eq!(value, 0, "mi_option_allow_thp must default to 0");
@@ -93,8 +99,16 @@ mod tests {
             // Confirm mimalloc's `_mi_prim_mem_init` observed `allow_thp == 0`
             // during pre-main initialization and disabled THP on this process.
             // SAFETY: `prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0)` is a read-only
-            // query taking no pointers.
-            let thp_disable = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+            // query taking no pointers; variadic args are passed as `c_ulong`.
+            let thp_disable = unsafe {
+                libc::prctl(
+                    libc::PR_GET_THP_DISABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
             assert_eq!(
                 thp_disable, 1,
                 "expected PR_GET_THP_DISABLE == 1 after pre-main mimalloc init"

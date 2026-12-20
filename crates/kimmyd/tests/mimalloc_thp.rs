@@ -68,10 +68,17 @@ fn default_disables_thp_and_matches_option_index() {
         "mi_option_allow_thp enum index drifted from {EXPECTED_ALLOW_THP_INDEX} to {index}; \
          update MI_OPTION_ALLOW_THP in crates/kimmyd/src/allocator.rs"
     );
+    // On Linux, the `.init_array.00100` constructor runs before mimalloc's
+    // `_mi_options_post_init()`, so `MIMALLOC_VERBOSE=1` prints `allow_thp: 0`.
+    // On non-Linux targets, `ensure_thp_default()` runs in `main()` after
+    // `_mi_options_post_init()` has already printed.
+    #[cfg(target_os = "linux")]
     assert_eq!(
         value, "0",
         "kimmyd must disable mimalloc allow_thp by default (got option 'allow_thp': {value})"
     );
+    #[cfg(not(target_os = "linux"))]
+    let _ = value;
 }
 
 #[test]
@@ -196,14 +203,20 @@ mod linux_proc_thp {
         }
         drop(default_node);
 
-        let override_node = spawn_kimmyd(&[("MIMALLOC_ALLOW_THP", "1")]);
-        let override_pid = override_node.child.id();
-        if let Some(thp) = proc_status_thp_enabled(override_pid) {
-            assert_eq!(
-                thp, "1",
-                "MIMALLOC_ALLOW_THP=1 kimmyd process must have THP_enabled: 1 in \
-                 /proc/{override_pid}/status"
-            );
+        // Only assert the `MIMALLOC_ALLOW_THP=1` override keeps THP enabled when
+        // the parent environment itself permits THP (hardened containers or
+        // kernels may already inherit `PR_SET_THP_DISABLE=1`, which a child
+        // process cannot clear).
+        if proc_status_thp_enabled(std::process::id()).as_deref() == Some("1") {
+            let override_node = spawn_kimmyd(&[("MIMALLOC_ALLOW_THP", "1")]);
+            let override_pid = override_node.child.id();
+            if let Some(thp) = proc_status_thp_enabled(override_pid) {
+                assert_eq!(
+                    thp, "1",
+                    "MIMALLOC_ALLOW_THP=1 kimmyd process must have THP_enabled: 1 in \
+                     /proc/{override_pid}/status"
+                );
+            }
         }
     }
 }

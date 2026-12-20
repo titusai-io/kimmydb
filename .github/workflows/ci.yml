@@ -841,6 +841,15 @@ jobs:
             test "$hooks" = 0 || { echo "the release binary names $hook $hooks times"; exit 1; }
           done
 
+      # Confirm the static musl `--profile dist` binary runs its `.init_array.00100`
+      # constructor before mimalloc's initializer under ThinLTO (ADR-288).
+      - name: The shipped server disables mimalloc THP by default
+        run: |
+          out=$(env -u MIMALLOC_ALLOW_THP -u mimalloc_allow_thp MIMALLOC_VERBOSE=1 target/x86_64-unknown-linux-musl/dist/kimmyd --version 2>&1)
+          grep -q "option 'allow_thp': 0" <<<"$out" || { echo "expected allow_thp: 0 in default dist binary"; echo "$out"; exit 1; }
+          out=$(MIMALLOC_ALLOW_THP=1 MIMALLOC_VERBOSE=1 target/x86_64-unknown-linux-musl/dist/kimmyd --version 2>&1)
+          grep -q "option 'allow_thp': 1" <<<"$out" || { echo "expected allow_thp: 1 with MIMALLOC_ALLOW_THP=1"; echo "$out"; exit 1; }
+
       # One file, so the artifact unpacks as `kimmyd` alone.
       - uses: actions/upload-artifact@v7
         with:
