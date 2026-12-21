@@ -365,6 +365,7 @@ impl WorkerFoldGate {
         let db = self.db.clone();
         let coll = self.collection.clone();
         let expected = self.expected_guard;
+        // UNSUPERVISED: one-shot blocking metadata guard read awaited immediately by the supervised summary worker.
         let still_valid = tokio::task::spawn_blocking(move || {
             let Ok(meta) = engine.get_collection(&db, &coll) else {
                 return false;
@@ -1289,6 +1290,7 @@ impl SummaryWorker {
 
             let track_key = task_key.clone();
             let track_gid = due_group.clone();
+            // UNSUPERVISED: bounded per-group compaction future owned and joined/aborted by the supervised worker's JoinSet.
             let handle = join_set.spawn(async move {
                 let result = run_group_compaction_task(
                     engine,
@@ -1492,6 +1494,7 @@ async fn run_group_compaction_task(
     let read_engine = Arc::clone(&engine);
     let read_key = key.clone();
     let read_gid = group_id.clone();
+    // UNSUPERVISED: one-shot blocking group snapshot read awaited directly by this group compaction task.
     let snapshot = tokio::task::spawn_blocking(move || -> Result<Option<GroupReadSnapshot>> {
         let source_meta = match read_engine.get_collection(&read_key.db, &read_key.collection) {
             Ok(m) => m,
@@ -1583,6 +1586,7 @@ async fn run_group_compaction_task(
             let coll = key.collection.clone();
             let gid = group_id.clone();
             let guard = snap.guard;
+            // UNSUPERVISED: one-shot blocking empty-group summary delete awaited directly by this group compaction task.
             let outcome = tokio::task::spawn_blocking(move || {
                 del_engine.delete_summary_if_current(
                     &db,
@@ -1681,6 +1685,7 @@ async fn run_group_compaction_task(
                     let coll = key.collection.clone();
                     let gid = group_id.clone();
                     let guard = snap.guard;
+                    // UNSUPERVISED: one-shot blocking current summary commit awaited directly by this group compaction task.
                     let committed = tokio::task::spawn_blocking(move || {
                         put_engine.put_summary_if_current(
                             &db,
@@ -1783,6 +1788,7 @@ async fn finish_with_error(
             let db = key.db.clone();
             let coll = key.collection.clone();
             let gid = group_id.clone();
+            // UNSUPERVISED: one-shot blocking failure status commit awaited directly by this group compaction task.
             let write_res = tokio::task::spawn_blocking(move || {
                 engine.put_summary_if_current(
                     &db,

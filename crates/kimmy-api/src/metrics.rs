@@ -376,11 +376,12 @@ pub struct YieldReading {
 /// which `every_progress_writer_is_a_supervised_task_or_thread` holds. The ttl pass is read
 /// from its class cell's last beat and the evaluator from its last tick, not from
 /// a mark a writer sets (ADR-213, amending ADR-187).
-pub const PROGRESS_WRITERS: [&str; 7] = [
+pub const PROGRESS_WRITERS: [&str; 8] = [
     "drop_purger",
     "embedding_worker",
     "replication",
     "stall_probe",
+    "summary_worker",
     "ttl_expiry",
     "webhook_dispatcher",
     "yield_evaluator",
@@ -834,6 +835,9 @@ pub struct MetricsSnapshot {
     /// Provider calls answered and input tokens billed, process-wide.
     pub embed_provider_requests: u64,
     pub embed_provider_tokens: u64,
+    /// Summary-worker counters and gauges (ADR-290), all zero when the worker
+    /// is disabled on this node.
+    pub summary: kimmy_summary::SummaryMetricsSnapshot,
     /// Requests observed by the latency histogram — health and metrics routes
     /// excluded, so this is smaller than `requests` on any real node.
     pub latency_count: u64,
@@ -1016,6 +1020,9 @@ pub struct Metrics {
     /// `[vector] worker_enabled = false`, which an operator must be able to
     /// distinguish from "worker enabled but idle".
     vector_counters: OnceLock<std::sync::Arc<kimmy_vector::WorkerCounters>>,
+    /// Set once at startup when the summary worker runs (ADR-290). `None`
+    /// renders zeros when `[summary] worker_enabled = false`.
+    summary_metrics: OnceLock<std::sync::Arc<kimmy_summary::SummaryMetrics>>,
     /// The drop purger's, for its progress age (ADR-189).
     purge_counters: OnceLock<std::sync::Arc<kimmy_storage::PurgeCounters>>,
 }
@@ -1121,6 +1128,7 @@ impl Default for Metrics {
             jwks_refresh_ok: AtomicU64::new(0),
             jwks_refresh_failed: AtomicU64::new(0),
             vector_counters: OnceLock::new(),
+            summary_metrics: OnceLock::new(),
             purge_counters: OnceLock::new(),
         }
     }
@@ -1138,6 +1146,12 @@ impl Metrics {
     /// partial series where one total was meant.
     pub fn set_vector_counters(&self, counters: std::sync::Arc<kimmy_vector::WorkerCounters>) {
         let _ = self.vector_counters.set(counters);
+    }
+
+    /// Share the summary worker's metrics with this renderer (ADR-290). Called
+    /// once at node startup, before the worker task is spawned.
+    pub fn set_summary_metrics(&self, metrics: std::sync::Arc<kimmy_summary::SummaryMetrics>) {
+        let _ = self.summary_metrics.set(metrics);
     }
     /// Count one finished request.
     ///
@@ -1661,6 +1675,7 @@ impl Metrics {
                 "embedding_worker" => self.vector_counters.get().and_then(|c| c.last_progress()),
                 "replication" => *self.replication_progress.lock(),
                 "stall_probe" => *self.stall_probe_progress.lock(),
+                "summary_worker" => self.summary_metrics.get().and_then(|m| m.last_progress()),
                 "webhook_dispatcher" => *self.dispatcher_progress.lock(),
                 // Read from the class cell and the evaluator's last tick, which
                 // the cell and the evaluator keep: no second mark to forget.
@@ -2022,6 +2037,10 @@ impl Metrics {
             embed_transport: self.vector_counters.get().map_or([0; 4], |c| {
                 kimmy_vector::TransportKind::ALL.map(|k| c.transport_failures(k))
             }),
+            summary: self
+                .summary_metrics
+                .get()
+                .map_or_else(kimmy_summary::SummaryMetricsSnapshot::default, |m| m.snapshot()),
         }
     }
 
@@ -2178,6 +2197,11 @@ impl Metrics {
         let embed_no_shadow = vc.map_or(0, |c| c.skipped_no_shadow.load(Ordering::Relaxed));
         let embed_removed_text = vc.map_or(0, |c| c.removed_text_not_sent.load(Ordering::Relaxed));
         let [t_connect, t_timeout, t_reset, t_other] = transport;
+        let sum = self
+            .summary_metrics
+            .get()
+            .map_or_else(kimmy_summary::SummaryMetricsSnapshot::default, |m| m.snapshot());
+        let [s_connect, s_timeout, s_reset, s_other] = sum.transport_errors;
         // Copied once, so the counters and the histograms below are the same
         // ticks' worth.
         let pulls = *self.sync_pulls.lock();
@@ -2647,7 +2671,54 @@ impl Metrics {
              kimmy_embed_provider_requests_total {p_requests}\n\
              # HELP kimmy_embed_provider_tokens_total Input tokens the embedding provider reported billing for - the number a metered provider's invoice is made of. Zero for providers that report none.\n\
              # TYPE kimmy_embed_provider_tokens_total counter\n\
-             kimmy_embed_provider_tokens_total {p_tokens}\n",
+             kimmy_embed_provider_tokens_total {p_tokens}\n\
+             # HELP kimmy_summary_provider_requests_total Completed outbound LLM chat-completion calls made by the summary worker.\n\
+             # TYPE kimmy_summary_provider_requests_total counter\n\
+             kimmy_summary_provider_requests_total {sum_requests}\n\
+             # HELP kimmy_summary_provider_input_tokens_total Prompt/input tokens reported by the summary LLM provider.\n\
+             # TYPE kimmy_summary_provider_input_tokens_total counter\n\
+             kimmy_summary_provider_input_tokens_total {sum_input_tokens}\n\
+             # HELP kimmy_summary_provider_output_tokens_total Completion/output tokens reported by the summary LLM provider.\n\
+             # TYPE kimmy_summary_provider_output_tokens_total counter\n\
+             kimmy_summary_provider_output_tokens_total {sum_output_tokens}\n\
+             # HELP kimmy_summary_updates_total Summary documents committed to shadow collections, by compaction kind: incremental or full.\n\
+             # TYPE kimmy_summary_updates_total counter\n\
+             kimmy_summary_updates_total{{kind=\"incremental\"}} {sum_updates_inc}\n\
+             kimmy_summary_updates_total{{kind=\"full\"}} {sum_updates_full}\n\
+             # HELP kimmy_summary_deletes_total Summary documents deleted because their source group became empty.\n\
+             # TYPE kimmy_summary_deletes_total counter\n\
+             kimmy_summary_deletes_total {sum_deletes}\n\
+             # HELP kimmy_summary_hierarchical_folds_total Invocations of bounded hierarchical tree folding when formatted inputs exceeded max_input_chars.\n\
+             # TYPE kimmy_summary_hierarchical_folds_total counter\n\
+             kimmy_summary_hierarchical_folds_total {sum_folds}\n\
+             # HELP kimmy_summary_failures_total Summary compaction failures classified as retryable or permanent.\n\
+             # TYPE kimmy_summary_failures_total counter\n\
+             kimmy_summary_failures_total{{class=\"retryable\"}} {sum_fail_retryable}\n\
+             kimmy_summary_failures_total{{class=\"permanent\"}} {sum_fail_permanent}\n\
+             # HELP kimmy_summary_provider_errors_total Outbound summary provider calls that failed before a response, by transport error kind: connect, timeout, reset, other.\n\
+             # TYPE kimmy_summary_provider_errors_total counter\n\
+             kimmy_summary_provider_errors_total{{kind=\"connect\"}} {s_connect}\n\
+             kimmy_summary_provider_errors_total{{kind=\"timeout\"}} {s_timeout}\n\
+             kimmy_summary_provider_errors_total{{kind=\"reset\"}} {s_reset}\n\
+             kimmy_summary_provider_errors_total{{kind=\"other\"}} {s_other}\n\
+             # HELP kimmy_summary_skipped_not_owned_total Source oplog entries skipped by the summary worker because another member owns the collection.\n\
+             # TYPE kimmy_summary_skipped_not_owned_total counter\n\
+             kimmy_summary_skipped_not_owned_total {sum_not_owned}\n\
+             # HELP kimmy_summary_skipped_ungrouped_total Source documents skipped because group_by was absent, null, or not a valid document id.\n\
+             # TYPE kimmy_summary_skipped_ungrouped_total counter\n\
+             kimmy_summary_skipped_ungrouped_total {sum_ungrouped}\n\
+             # HELP kimmy_summary_rate_limited_total Summary compaction attempts delayed by a collection's max_calls_per_minute rate limit.\n\
+             # TYPE kimmy_summary_rate_limited_total counter\n\
+             kimmy_summary_rate_limited_total {sum_rate_limited}\n\
+             # HELP kimmy_summary_deferred_partition_total Summary compaction batches deferred because this member lacks majority visibility under summary.require_majority.\n\
+             # TYPE kimmy_summary_deferred_partition_total counter\n\
+             kimmy_summary_deferred_partition_total {sum_deferred_partition}\n\
+             # HELP kimmy_summary_majority_blocked Whether outbound summary LLM calls are currently paused by the majority-visibility spend guard (1 when blocked, 0 otherwise).\n\
+             # TYPE kimmy_summary_majority_blocked gauge\n\
+             kimmy_summary_majority_blocked {sum_majority_blocked}\n\
+             # HELP kimmy_summary_stale_groups Groups currently marked stale by this node's summary worker after repeated retryable failures.\n\
+             # TYPE kimmy_summary_stale_groups gauge\n\
+             kimmy_summary_stale_groups {sum_stale_groups}\n",
             databases = readings.databases,
             collections = readings.collections,
             violations = readings.unique_violations,
@@ -3013,6 +3084,21 @@ impl Metrics {
             embed_not_owned = embed_not_owned,
             embed_no_shadow = embed_no_shadow,
             embed_failures = embed_failures,
+            sum_requests = sum.provider_requests,
+            sum_input_tokens = sum.provider_input_tokens,
+            sum_output_tokens = sum.provider_output_tokens,
+            sum_updates_inc = sum.updates_incremental,
+            sum_updates_full = sum.updates_full,
+            sum_deletes = sum.deletes,
+            sum_folds = sum.hierarchical_folds,
+            sum_fail_retryable = sum.failures_retryable,
+            sum_fail_permanent = sum.failures_permanent,
+            sum_not_owned = sum.skipped_not_owned,
+            sum_ungrouped = sum.skipped_ungrouped,
+            sum_rate_limited = sum.rate_limited,
+            sum_deferred_partition = sum.deferred_partition,
+            sum_majority_blocked = sum.majority_blocked,
+            sum_stale_groups = sum.stale_groups,
             jwks_ok = self.get(&self.jwks_refresh_ok),
             jwks_fail = self.get(&self.jwks_refresh_failed),
         );
@@ -3719,6 +3805,27 @@ mod tests {
             307,
             306,
             [311, 312, 313, 314],
+        )));
+        m.set_summary_metrics(std::sync::Arc::new(kimmy_summary::SummaryMetrics::for_test(
+            Some(now - Duration::from_secs(88)),
+            kimmy_summary::SummaryMetricsSnapshot {
+                provider_requests: 321,
+                provider_input_tokens: 322,
+                provider_output_tokens: 323,
+                updates_incremental: 324,
+                updates_full: 325,
+                deletes: 326,
+                hierarchical_folds: 327,
+                failures_retryable: 328,
+                failures_permanent: 329,
+                transport_errors: [330, 331, 332, 333],
+                skipped_not_owned: 334,
+                skipped_ungrouped: 335,
+                rate_limited: 336,
+                deferred_partition: 337,
+                majority_blocked: 1,
+                stale_groups: 338,
+            },
         )));
         // Likewise "drop_purger"'s row (89 s ago).
         m.set_purge_counters(std::sync::Arc::new(kimmy_storage::PurgeCounters::for_test(Some(
@@ -4683,6 +4790,7 @@ kimmy_task_retries_total{task=\"retention_collector\"} 0
 kimmy_task_retries_total{task=\"session_invalidator\"} 0
 kimmy_task_retries_total{task=\"stage_abandoner\"} 0
 kimmy_task_retries_total{task=\"stall_probe\"} 0
+kimmy_task_retries_total{task=\"summary_worker\"} 0
 kimmy_task_retries_total{task=\"ttl_expiry\"} 0
 kimmy_task_retries_total{task=\"vector_index_invalidator\"} 0
 kimmy_task_retries_total{task=\"webhook_dispatcher\"} 0
@@ -4692,6 +4800,7 @@ kimmy_task_progress_age_seconds{task=\"drop_purger\"} 89
 kimmy_task_progress_age_seconds{task=\"embedding_worker\"} 87
 kimmy_task_progress_age_seconds{task=\"replication\"} 81
 kimmy_task_progress_age_seconds{task=\"stall_probe\"} 83
+kimmy_task_progress_age_seconds{task=\"summary_worker\"} 88
 kimmy_task_progress_age_seconds{task=\"ttl_expiry\"} 99
 kimmy_task_progress_age_seconds{task=\"webhook_dispatcher\"} 85
 kimmy_task_progress_age_seconds{task=\"yield_evaluator\"} 99
@@ -5128,6 +5237,53 @@ kimmy_embed_provider_requests_total 0
 # HELP kimmy_embed_provider_tokens_total Input tokens the embedding provider reported billing for - the number a metered provider's invoice is made of. Zero for providers that report none.
 # TYPE kimmy_embed_provider_tokens_total counter
 kimmy_embed_provider_tokens_total 0
+# HELP kimmy_summary_provider_requests_total Completed outbound LLM chat-completion calls made by the summary worker.
+# TYPE kimmy_summary_provider_requests_total counter
+kimmy_summary_provider_requests_total 321
+# HELP kimmy_summary_provider_input_tokens_total Prompt/input tokens reported by the summary LLM provider.
+# TYPE kimmy_summary_provider_input_tokens_total counter
+kimmy_summary_provider_input_tokens_total 322
+# HELP kimmy_summary_provider_output_tokens_total Completion/output tokens reported by the summary LLM provider.
+# TYPE kimmy_summary_provider_output_tokens_total counter
+kimmy_summary_provider_output_tokens_total 323
+# HELP kimmy_summary_updates_total Summary documents committed to shadow collections, by compaction kind: incremental or full.
+# TYPE kimmy_summary_updates_total counter
+kimmy_summary_updates_total{kind=\"incremental\"} 324
+kimmy_summary_updates_total{kind=\"full\"} 325
+# HELP kimmy_summary_deletes_total Summary documents deleted because their source group became empty.
+# TYPE kimmy_summary_deletes_total counter
+kimmy_summary_deletes_total 326
+# HELP kimmy_summary_hierarchical_folds_total Invocations of bounded hierarchical tree folding when formatted inputs exceeded max_input_chars.
+# TYPE kimmy_summary_hierarchical_folds_total counter
+kimmy_summary_hierarchical_folds_total 327
+# HELP kimmy_summary_failures_total Summary compaction failures classified as retryable or permanent.
+# TYPE kimmy_summary_failures_total counter
+kimmy_summary_failures_total{class=\"retryable\"} 328
+kimmy_summary_failures_total{class=\"permanent\"} 329
+# HELP kimmy_summary_provider_errors_total Outbound summary provider calls that failed before a response, by transport error kind: connect, timeout, reset, other.
+# TYPE kimmy_summary_provider_errors_total counter
+kimmy_summary_provider_errors_total{kind=\"connect\"} 330
+kimmy_summary_provider_errors_total{kind=\"timeout\"} 331
+kimmy_summary_provider_errors_total{kind=\"reset\"} 332
+kimmy_summary_provider_errors_total{kind=\"other\"} 333
+# HELP kimmy_summary_skipped_not_owned_total Source oplog entries skipped by the summary worker because another member owns the collection.
+# TYPE kimmy_summary_skipped_not_owned_total counter
+kimmy_summary_skipped_not_owned_total 334
+# HELP kimmy_summary_skipped_ungrouped_total Source documents skipped because group_by was absent, null, or not a valid document id.
+# TYPE kimmy_summary_skipped_ungrouped_total counter
+kimmy_summary_skipped_ungrouped_total 335
+# HELP kimmy_summary_rate_limited_total Summary compaction attempts delayed by a collection's max_calls_per_minute rate limit.
+# TYPE kimmy_summary_rate_limited_total counter
+kimmy_summary_rate_limited_total 336
+# HELP kimmy_summary_deferred_partition_total Summary compaction batches deferred because this member lacks majority visibility under summary.require_majority.
+# TYPE kimmy_summary_deferred_partition_total counter
+kimmy_summary_deferred_partition_total 337
+# HELP kimmy_summary_majority_blocked Whether outbound summary LLM calls are currently paused by the majority-visibility spend guard (1 when blocked, 0 otherwise).
+# TYPE kimmy_summary_majority_blocked gauge
+kimmy_summary_majority_blocked 1
+# HELP kimmy_summary_stale_groups Groups currently marked stale by this node's summary worker after repeated retryable failures.
+# TYPE kimmy_summary_stale_groups gauge
+kimmy_summary_stale_groups 338
 # HELP kimmy_request_duration_seconds End-to-end request latency. Health and metrics routes are excluded, so scrapes do not crowd the buckets the real traffic lands in.
 # TYPE kimmy_request_duration_seconds histogram
 kimmy_request_duration_seconds_bucket{le=\"0.0001\"} 1
@@ -5967,6 +6123,53 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         expect(&format!("kimmy_embed_failures_total {}\n", s.embed_failures));
         expect(&format!("kimmy_embed_provider_requests_total {}\n", s.embed_provider_requests));
         expect(&format!("kimmy_embed_provider_tokens_total {}\n", s.embed_provider_tokens));
+        expect(&format!("kimmy_summary_provider_requests_total {}\n", s.summary.provider_requests));
+        expect(&format!(
+            "kimmy_summary_provider_input_tokens_total {}\n",
+            s.summary.provider_input_tokens
+        ));
+        expect(&format!(
+            "kimmy_summary_provider_output_tokens_total {}\n",
+            s.summary.provider_output_tokens
+        ));
+        expect(&format!(
+            "kimmy_summary_updates_total{{kind=\"incremental\"}} {}\n",
+            s.summary.updates_incremental
+        ));
+        expect(&format!(
+            "kimmy_summary_updates_total{{kind=\"full\"}} {}\n",
+            s.summary.updates_full
+        ));
+        expect(&format!("kimmy_summary_deletes_total {}\n", s.summary.deletes));
+        expect(&format!(
+            "kimmy_summary_hierarchical_folds_total {}\n",
+            s.summary.hierarchical_folds
+        ));
+        expect(&format!(
+            "kimmy_summary_failures_total{{class=\"retryable\"}} {}\n",
+            s.summary.failures_retryable
+        ));
+        expect(&format!(
+            "kimmy_summary_failures_total{{class=\"permanent\"}} {}\n",
+            s.summary.failures_permanent
+        ));
+        for (kind, failures) in
+            kimmy_summary::TransportKind::ALL.iter().zip(s.summary.transport_errors)
+        {
+            expect(&format!(
+                "kimmy_summary_provider_errors_total{{kind=\"{}\"}} {failures}\n",
+                kind.as_str()
+            ));
+        }
+        expect(&format!("kimmy_summary_skipped_not_owned_total {}\n", s.summary.skipped_not_owned));
+        expect(&format!("kimmy_summary_skipped_ungrouped_total {}\n", s.summary.skipped_ungrouped));
+        expect(&format!("kimmy_summary_rate_limited_total {}\n", s.summary.rate_limited));
+        expect(&format!(
+            "kimmy_summary_deferred_partition_total {}\n",
+            s.summary.deferred_partition
+        ));
+        expect(&format!("kimmy_summary_majority_blocked {}\n", s.summary.majority_blocked));
+        expect(&format!("kimmy_summary_stale_groups {}\n", s.summary.stale_groups));
         for (kind, n) in ["connect", "timeout", "reset", "other"].iter().zip(s.embed_transport) {
             expect(&format!("kimmy_embed_provider_errors_total{{kind=\"{kind}\"}} {n}\n"));
         }
@@ -6107,6 +6310,53 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // this only needs to agree with itself, not with a fixed value.
         expect(&format!("kimmy_embed_provider_requests_total {}\n", s.embed_provider_requests));
         expect(&format!("kimmy_embed_provider_tokens_total {}\n", s.embed_provider_tokens));
+        expect(&format!("kimmy_summary_provider_requests_total {}\n", s.summary.provider_requests));
+        expect(&format!(
+            "kimmy_summary_provider_input_tokens_total {}\n",
+            s.summary.provider_input_tokens
+        ));
+        expect(&format!(
+            "kimmy_summary_provider_output_tokens_total {}\n",
+            s.summary.provider_output_tokens
+        ));
+        expect(&format!(
+            "kimmy_summary_updates_total{{kind=\"incremental\"}} {}\n",
+            s.summary.updates_incremental
+        ));
+        expect(&format!(
+            "kimmy_summary_updates_total{{kind=\"full\"}} {}\n",
+            s.summary.updates_full
+        ));
+        expect(&format!("kimmy_summary_deletes_total {}\n", s.summary.deletes));
+        expect(&format!(
+            "kimmy_summary_hierarchical_folds_total {}\n",
+            s.summary.hierarchical_folds
+        ));
+        expect(&format!(
+            "kimmy_summary_failures_total{{class=\"retryable\"}} {}\n",
+            s.summary.failures_retryable
+        ));
+        expect(&format!(
+            "kimmy_summary_failures_total{{class=\"permanent\"}} {}\n",
+            s.summary.failures_permanent
+        ));
+        for (kind, failures) in
+            kimmy_summary::TransportKind::ALL.iter().zip(s.summary.transport_errors)
+        {
+            expect(&format!(
+                "kimmy_summary_provider_errors_total{{kind=\"{}\"}} {failures}\n",
+                kind.as_str()
+            ));
+        }
+        expect(&format!("kimmy_summary_skipped_not_owned_total {}\n", s.summary.skipped_not_owned));
+        expect(&format!("kimmy_summary_skipped_ungrouped_total {}\n", s.summary.skipped_ungrouped));
+        expect(&format!("kimmy_summary_rate_limited_total {}\n", s.summary.rate_limited));
+        expect(&format!(
+            "kimmy_summary_deferred_partition_total {}\n",
+            s.summary.deferred_partition
+        ));
+        expect(&format!("kimmy_summary_majority_blocked {}\n", s.summary.majority_blocked));
+        expect(&format!("kimmy_summary_stale_groups {}\n", s.summary.stale_groups));
 
         // Not a rendered series of its own — the histogram prints it in seconds
         // — but the bridge reports microseconds, so the conversion is the thing
@@ -6347,6 +6597,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + 1
                 + kimmy_storage::vector_aside::ASIDE_OUTCOMES.len()
                 + 1
+                // Summary worker series (ADR-290): 14 series / 19 sample lines.
+                + 19
                 // Peer connections this node failed to serve, by reason.
                 + kimmy_cluster::ServeFailure::COUNT
                 // Accept errors a listener had, by listener.
@@ -6928,7 +7180,7 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         });
         assert_eq!(
             ages(&m).task_progress_age_secs,
-            [Some(90), Some(90), Some(4), Some(90), Some(90), Some(90), Some(90)],
+            [Some(90), Some(90), Some(4), Some(90), Some(90), Some(90), Some(90), Some(90)],
             "only replication's, in {PROGRESS_WRITERS:?}"
         );
         // Stamped with the clock, which is 90 s short of `later`.

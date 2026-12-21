@@ -1214,5 +1214,6 @@ assuming.
 - [Architecture](architecture.md) — why the oplog makes this need no scheduler
 - [Oplog](oplog.md) — the log and its three consumers
 - [Storage](storage.md) — how shadow collections are stored
+- [Summaries](summaries.md) — LLM-maintained summary shadows (`{coll}.__summaries`), which can themselves be server-side vector-indexed (`{coll}.__summaries.__vectors`; `byo` is refused on summary shadows)
 - [HTTP API](http-api.md) — endpoint reference
 - [Deviations](deviations.md) — every simplification named above, in one place

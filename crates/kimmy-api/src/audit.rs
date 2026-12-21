@@ -244,6 +244,40 @@ pub fn record_vectors(
     );
 }
 
+/// Record that a collection's LLM summary provider was configured or removed (ADR-290).
+///
+/// Mirrors [`record_vectors`]: logs only the redacted destination host (or profile name) and
+/// the API key environment variable's *name*, never credentials, query strings, or env values.
+pub fn record_summaries(
+    principal: &Principal,
+    action: &'static str,
+    db: &str,
+    collection: &str,
+    provider: Option<&kimmy_core::SummaryProviderConfig>,
+) {
+    let host = provider.and_then(|p| p.endpoint()).and_then(kimmy_egress::host_of);
+    let profile = provider.and_then(|p| match p {
+        kimmy_core::SummaryProviderConfig::Profile { name } => Some(name.as_str()),
+        _ => None,
+    });
+    let api_key_env = provider.and_then(|p| p.api_key_env());
+    warn!(
+        target: "kimmy::audit",
+        user = %principal.user,
+        unauthenticated = principal.unauthenticated,
+        federated = principal.federated,
+        action = %action,
+        db = %db,
+        collection = %collection,
+        provider = provider.map(|p| tracing::field::display(p.name())),
+        endpoint_host = host.map(tracing::field::display),
+        profile = profile.map(tracing::field::display),
+        api_key_env = api_key_env.map(tracing::field::display),
+        decision = "allow",
+        "summary provider changed"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -409,6 +443,49 @@ mod tests {
         // Disabling names no provider.
         let line = vectors_record_of("DisableVectors", None);
         assert!(line.contains("action=DisableVectors"), "{line}");
+        assert!(!line.contains("provider="), "{line}");
+    }
+
+    #[test]
+    fn a_summary_configuration_is_recorded_with_its_redacted_destination_and_key_name() {
+        let capture = |action: &'static str,
+                       provider: Option<&kimmy_core::SummaryProviderConfig>| {
+            let sink = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .without_time()
+                .with_ansi(false)
+                .finish();
+            let _not_alone = a_second_dispatcher();
+            tracing::subscriber::with_default(subscriber, || {
+                record_summaries(&Principal::superuser("root"), action, "shop", "chats", provider);
+            });
+            String::from_utf8(sink.0.lock().clone()).expect("utf-8")
+        };
+
+        let openai = kimmy_core::SummaryProviderConfig::OpenAi {
+            model: "gpt-4o-mini".into(),
+            endpoint: Some("https://user:secret@api.example.com/v1?key=leak".into()),
+            api_key_env: "KIMMY_PROVIDER_LLM".into(),
+            max_output_tokens: Some(512),
+        };
+        let line = capture("ConfigureSummaries", Some(&openai));
+        assert!(line.contains("kimmy::audit"), "{line}");
+        assert!(line.contains("action=ConfigureSummaries"), "{line}");
+        assert!(line.contains("provider=openai"), "{line}");
+        assert!(line.contains("endpoint_host=api.example.com"), "{line}");
+        assert!(line.contains("api_key_env=KIMMY_PROVIDER_LLM"), "{line}");
+        assert!(!line.contains("secret"), "{line}");
+        assert!(!line.contains("leak"), "{line}");
+
+        let profile = kimmy_core::SummaryProviderConfig::Profile { name: "corp_llm".into() };
+        let line = capture("ConfigureSummaries", Some(&profile));
+        assert!(line.contains("provider=profile"), "{line}");
+        assert!(line.contains("profile=corp_llm"), "{line}");
+        assert!(!line.contains("endpoint_host="), "{line}");
+
+        let line = capture("DisableSummaries", None);
+        assert!(line.contains("action=DisableSummaries"), "{line}");
         assert!(!line.contains("provider="), "{line}");
     }
 

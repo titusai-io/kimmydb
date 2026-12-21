@@ -815,6 +815,7 @@ impl TelemetryGuard {
         task_retries!("kimmy.task.retries.session_invalidator", "session_invalidator");
         task_retries!("kimmy.task.retries.stage_abandoner", "stage_abandoner");
         task_retries!("kimmy.task.retries.stall_probe", "stall_probe");
+        task_retries!("kimmy.task.retries.summary_worker", "summary_worker");
         task_retries!("kimmy.task.retries.ttl_expiry", "ttl_expiry");
         task_retries!("kimmy.task.retries.vector_index_invalidator", "vector_index_invalidator");
         task_retries!("kimmy.task.retries.webhook_dispatcher", "webhook_dispatcher");
@@ -848,9 +849,10 @@ impl TelemetryGuard {
         task_progress_age!("kimmy.task.progress_age.embedding_worker", 1, "embedding_worker");
         task_progress_age!("kimmy.task.progress_age.replication", 2, "replication");
         task_progress_age!("kimmy.task.progress_age.stall_probe", 3, "stall_probe");
-        task_progress_age!("kimmy.task.progress_age.ttl_expiry", 4, "ttl_expiry");
-        task_progress_age!("kimmy.task.progress_age.webhook_dispatcher", 5, "webhook_dispatcher");
-        task_progress_age!("kimmy.task.progress_age.yield_evaluator", 6, "yield_evaluator");
+        task_progress_age!("kimmy.task.progress_age.summary_worker", 4, "summary_worker");
+        task_progress_age!("kimmy.task.progress_age.ttl_expiry", 5, "ttl_expiry");
+        task_progress_age!("kimmy.task.progress_age.webhook_dispatcher", 6, "webhook_dispatcher");
+        task_progress_age!("kimmy.task.progress_age.yield_evaluator", 7, "yield_evaluator");
 
         observe!(
             u64_observable_counter,
@@ -2940,6 +2942,141 @@ impl TelemetryGuard {
             "{error}",
             "Provider calls that failed before a response for any other reason.",
             |s| s.embed_transport[3]
+        );
+
+        // Summary-worker counters and gauges (ADR-290).
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_requests",
+            "{request}",
+            "Completed outbound LLM chat-completion calls made by the summary worker.",
+            |s| s.summary.provider_requests
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_input_tokens",
+            "{token}",
+            "Prompt/input tokens reported by the summary LLM provider.",
+            |s| s.summary.provider_input_tokens
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_output_tokens",
+            "{token}",
+            "Completion/output tokens reported by the summary LLM provider.",
+            |s| s.summary.provider_output_tokens
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.updates.incremental",
+            "{update}",
+            "Incremental summary updates committed to shadow collections.",
+            |s| s.summary.updates_incremental
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.updates.full",
+            "{update}",
+            "Full summary recompactions committed to shadow collections.",
+            |s| s.summary.updates_full
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.deletes",
+            "{delete}",
+            "Summary documents deleted because their source group became empty.",
+            |s| s.summary.deletes
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.hierarchical_folds",
+            "{fold}",
+            "Invocations of bounded hierarchical tree folding when inputs exceeded max_input_chars.",
+            |s| s.summary.hierarchical_folds
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.failures.retryable",
+            "{failure}",
+            "Retryable summary compaction failures.",
+            |s| s.summary.failures_retryable
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.failures.permanent",
+            "{failure}",
+            "Permanent summary compaction failures.",
+            |s| s.summary.failures_permanent
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_errors.connect",
+            "{error}",
+            "Summary provider calls that failed to connect: DNS, TCP or TLS.",
+            |s| s.summary.transport_errors[0]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_errors.timeout",
+            "{error}",
+            "Summary provider calls that timed out before a response.",
+            |s| s.summary.transport_errors[1]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_errors.reset",
+            "{error}",
+            "Summary provider calls where the far side closed an open connection.",
+            |s| s.summary.transport_errors[2]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.provider_errors.other",
+            "{error}",
+            "Summary provider calls that failed before a response for any other reason.",
+            |s| s.summary.transport_errors[3]
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.skipped_not_owned",
+            "{entry}",
+            "Source oplog entries skipped by the summary worker because another member owns the collection.",
+            |s| s.summary.skipped_not_owned
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.skipped_ungrouped",
+            "{document}",
+            "Source documents skipped because group_by was absent, null, or not a valid document id.",
+            |s| s.summary.skipped_ungrouped
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.rate_limited",
+            "{attempt}",
+            "Summary compaction attempts delayed by a collection's max_calls_per_minute rate limit.",
+            |s| s.summary.rate_limited
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.summary.deferred_partition",
+            "{batch}",
+            "Summary compaction batches deferred because this member lacks majority visibility.",
+            |s| s.summary.deferred_partition
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.summary.majority_blocked",
+            "1",
+            "Whether outbound summary LLM calls are currently paused by the majority-visibility spend guard.",
+            |s| s.summary.majority_blocked
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.summary.stale_groups",
+            "{group}",
+            "Groups currently marked stale by this node's summary worker after repeated retryable failures.",
+            |s| s.summary.stale_groups
         );
 
         // Worst scheduling delay since this bridge last reported one. A gauge

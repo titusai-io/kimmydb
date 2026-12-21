@@ -32,6 +32,7 @@ pub struct Config {
     pub log: LogConfig,
     pub telemetry: TelemetryConfig,
     pub vector: VectorConfig,
+    pub summary: SummaryConfig,
     pub aggregate: AggregateConfig,
 }
 
@@ -222,6 +223,94 @@ impl Default for ProviderPolicyConfig {
     fn default() -> Self {
         Self {
             allowed_key_env: kimmy_vector::policy::default_allowed_key_env(),
+            allowed_hosts: Vec::new(),
+            endpoints_locked: false,
+        }
+    }
+}
+
+/// LLM-maintained summary shadow settings (`[summary]`, ADR-290).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SummaryConfig {
+    /// Run the background summary compaction worker on this node (default `true`).
+    /// Turning this off makes this node consume summaries by replication without
+    /// issuing outbound LLM calls; reading `{coll}.__summaries` still works.
+    pub worker_enabled: bool,
+    /// Majority-visibility spend guard (default `true`): pause outbound LLM calls
+    /// while `visible_live * 2 <= cluster_size`. Source writes remain available on
+    /// every member regardless.
+    pub require_majority: bool,
+    /// Process-wide concurrent outbound LLM calls across all collections (`1..=64`, default `4`).
+    pub max_concurrent_calls: usize,
+    /// Egress and key-env policy for summary LLM providers.
+    pub provider: SummaryProviderPolicyConfig,
+    /// Named server-side summary provider profiles (`[summary.providers.<name>]`).
+    pub providers: BTreeMap<String, kimmy_core::SummaryProviderConfig>,
+}
+
+impl Default for SummaryConfig {
+    fn default() -> Self {
+        Self {
+            worker_enabled: true,
+            require_majority: true,
+            max_concurrent_calls: kimmy_summary::DEFAULT_MAX_CONCURRENT_CALLS,
+            provider: SummaryProviderPolicyConfig::default(),
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl SummaryConfig {
+    /// Build this node's [`kimmy_summary::SummaryPolicy`], validating allowlist patterns
+    /// and profile shapes immediately.
+    pub fn summary_policy(&self) -> Result<kimmy_summary::SummaryPolicy> {
+        kimmy_summary::SummaryPolicy::new(
+            self.provider.allowed_key_env.clone(),
+            self.provider.allowed_hosts.clone(),
+            self.provider.endpoints_locked,
+            self.providers.clone(),
+        )
+        .map_err(anyhow::Error::msg)
+    }
+
+    fn validate(&self, cluster_enabled: bool, cluster_membership: bool) -> Result<()> {
+        if !(1..=64).contains(&self.max_concurrent_calls) {
+            anyhow::bail!(
+                "summary.max_concurrent_calls ({}) must be between 1 and 64",
+                self.max_concurrent_calls
+            );
+        }
+        if self.require_majority && cluster_enabled && !cluster_membership {
+            anyhow::bail!(
+                "summary.require_majority = true requires cluster.membership = true when \
+                 cluster.enabled = true (without SWIM membership this node cannot observe live \
+                 peers); either enable cluster.membership or set summary.require_majority = false"
+            );
+        }
+        self.summary_policy()?.validate_profiles().map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+}
+
+/// Key-environment, egress-host, and endpoint-lock policy for summary providers (ADR-290).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SummaryProviderPolicyConfig {
+    /// Environment variables a summary provider may be handed (`KIMMY_*` outside
+    /// `KIMMY_PROVIDER_*` is always refused).
+    pub allowed_key_env: Vec<String>,
+    /// Additional hosts beyond public addresses that summary providers may contact.
+    pub allowed_hosts: Vec<String>,
+    /// When `true`, collections may only reference server-defined `[summary.providers.<name>]`
+    /// profiles (`{"kind": "profile", "name": "..."}`).
+    pub endpoints_locked: bool,
+}
+
+impl Default for SummaryProviderPolicyConfig {
+    fn default() -> Self {
+        Self {
+            allowed_key_env: kimmy_summary::default_allowed_key_env(),
             allowed_hosts: Vec::new(),
             endpoints_locked: false,
         }
@@ -1743,6 +1832,7 @@ impl Config {
         // collection's own endpoint is at configure time, so `check-config`
         // gives the answer the worker would (ADR-115).
         self.vector.provider_policy()?.validate_profiles().map_err(anyhow::Error::msg)?;
+        self.summary.validate(self.cluster.enabled, self.cluster.membership)?;
         // Parsed at startup so a typo is a boot failure rather than an audit
         // log that silently records nothing.
         kimmy_api::AuditMode::parse(&self.audit.mode).map_err(|e| anyhow::anyhow!("audit.{e}"))?;
@@ -4099,11 +4189,14 @@ fn advise() -> &'static str {{
         // file, and only its `vector.` names.
         let collection_vector_block =
             std::path::Path::new("kimmy-core").join("src").join("vector_meta.rs");
+        let collection_summary_block =
+            std::path::Path::new("kimmy-core").join("src").join("summary_meta.rs");
 
         let mut offenders = Vec::new();
         let mut crates_scanned: std::collections::BTreeMap<String, usize> = Default::default();
         for path in sources {
-            let a_collection_block = path.ends_with(&collection_vector_block);
+            let a_collection_vector_block = path.ends_with(&collection_vector_block);
+            let a_collection_summary_block = path.ends_with(&collection_summary_block);
             let crate_name = path
                 .strip_prefix(&crates)
                 .unwrap()
@@ -4115,7 +4208,10 @@ fn advise() -> &'static str {{
                 .to_string();
             let display = path.strip_prefix(&crates).unwrap().display().to_string();
             for key in settings_named(&std::fs::read_to_string(&path).unwrap(), &sections) {
-                if a_collection_block && key.starts_with("vector.") {
+                if a_collection_vector_block && key.starts_with("vector.") {
+                    continue;
+                }
+                if a_collection_summary_block && key.starts_with("summary.") {
                     continue;
                 }
                 *crates_scanned.entry(crate_name.clone()).or_default() += 1;
@@ -4144,5 +4240,59 @@ fn advise() -> &'static str {{
              follows them writes a configuration the node will not start on:\n  {}",
             offenders.join("\n  ")
         );
+    }
+
+    #[test]
+    fn summary_config_parses_defaults_profiles_and_validation_rules() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [auth]
+            jwt_secret = "a-sufficiently-long-secret-for-summary-config-tests"
+            root_password = "a-sufficiently-long-root-password"
+
+            [summary]
+            worker_enabled = true
+            require_majority = true
+            max_concurrent_calls = 8
+
+            [summary.provider]
+            allowed_key_env = ["OPENAI_API_KEY", "KIMMY_PROVIDER_*"]
+            allowed_hosts = ["llm.internal"]
+            endpoints_locked = true
+
+            [summary.providers.corp]
+            kind = "open_ai"
+            model = "gpt-4o-mini"
+            endpoint = "https://93.184.216.34/v1"
+            api_key_env = "KIMMY_PROVIDER_CORP"
+            max_output_tokens = 1024
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.summary.worker_enabled);
+        assert!(cfg.summary.require_majority);
+        assert_eq!(cfg.summary.max_concurrent_calls, 8);
+        assert!(cfg.summary.provider.endpoints_locked);
+        assert!(cfg.summary.providers.contains_key("corp"));
+        cfg.validate().unwrap();
+
+        // max_concurrent_calls out of range is refused.
+        cfg.summary.max_concurrent_calls = 0;
+        assert!(cfg.validate().is_err());
+        cfg.summary.max_concurrent_calls = 65;
+        assert!(cfg.validate().is_err());
+        cfg.summary.max_concurrent_calls = 4;
+
+        // cluster.enabled && !cluster.membership && summary.require_majority is refused.
+        cfg.cluster.enabled = true;
+        cfg.cluster.membership = false;
+        cfg.cluster.cluster_secret = Some("a-sufficiently-long-cluster-secret-value".into());
+        cfg.cluster.seeds = vec![SeedSource::Static(vec!["127.0.0.1:7901".parse().unwrap()])];
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("summary.require_majority"), "{err}");
+
+        // Opting out of require_majority allows cluster without SWIM membership.
+        cfg.summary.require_majority = false;
+        cfg.validate().unwrap();
     }
 }

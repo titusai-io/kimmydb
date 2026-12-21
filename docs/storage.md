@@ -576,9 +576,9 @@ table in Compatibility. This table is the engine's side of the same facts.
 
 `FORMAT_VERSION` is `1`; a record or an entry that carries a merge state is version `2`, and nothing else is read. Two independent checks:
 
-1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`). A store of
-   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`) is upgraded in place first
-   ([ADR-286](decisions.md)); any other is refused, by name, before anything is written.
+1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`, currently `17`). A store of
+   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`, currently `16`) is upgraded in place first
+   ([ADR-286](decisions.md), [ADR-290](decisions.md) — step `16 -> 17` is zero-rewrite and refuses stores with pre-existing collections named `*.__summaries` or `*.__summaries.*`); any other is refused, by name, before anything is written.
 2. **Per record** — every `DocRecord` and `OplogEntry` leads with its version.
 
 Refusing to open is the right failure. Silently misinterpreting a data directory

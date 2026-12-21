@@ -123,6 +123,9 @@ pub(crate) fn authorize_resolved(
     if action == Action::Write && kimmy_core::vector_meta::is_shadow(coll) {
         return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
     }
+    if action == Action::Write && kimmy_core::summary_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_summary_collection(db, coll));
+    }
     // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
     // a newer one visible (ADR-272, decision 7; D10); a read is not
     collection_via(state, db, coll, action == Action::Write)
@@ -146,6 +149,9 @@ fn authorize_delete(
     }
     if kimmy_core::vector_meta::is_shadow(coll) {
         return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
+    }
+    if kimmy_core::summary_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_summary_collection(db, coll));
     }
     let meta = collection_via(state, db, coll, true)?.meta;
     if meta.append_only {
@@ -236,6 +242,18 @@ fn refuse_a_write_by_the_name_of_a_vector_collection(db: &str, coll: &str) -> Ap
         "{db}.{coll} is the vector collection of {base} and is written by the server, so it cannot be written by \
          this name. Put or delete a document's vectors with PUT or DELETE /v1/db/{db}/coll/{base}/docs/<id>/vectors. \
          It can still be read, aggregated, watched and dropped by this name"
+    ))
+}
+
+/// The refusal of a client's direct write, delete, drop, or mutating index (TTL/unique)
+/// on a summary shadow collection (`{base}.__summaries`; ADR-290).
+fn refuse_a_write_by_the_name_of_a_summary_collection(db: &str, coll: &str) -> ApiError {
+    let base = kimmy_core::summary_meta::base_name(coll).unwrap_or(coll);
+    ApiError::bad_request(format!(
+        "{db}.{coll} is the summary shadow collection of {base} and is maintained by the server, so it cannot be \
+         written, deleted from, or dropped directly by this name. Manage it with POST or DELETE \
+         /v1/db/{db}/coll/{base}/summary (with ?drop_summaries=true to discard the shadow). It can still be read, \
+         counted, aggregated, watched, and server-side vector-indexed by this name"
     ))
 }
 
@@ -416,11 +434,15 @@ pub fn create_collection_with_options(
 /// is also why there is no `Option`: a collection that never had vectors, or
 /// had its configuration removed without them, derives an id all the same,
 /// and `IndexCache::invalidate` on an id that never held a graph is a no-op.
-fn shadow_of(db: &str, coll: &str) -> kimmy_core::CollectionId {
+fn vector_shadows_of(db: &str, coll: &str) -> Vec<kimmy_core::CollectionId> {
     if kimmy_core::vector_meta::is_shadow(coll) {
-        kimmy_core::CollectionId::derive(db, coll)
+        vec![kimmy_core::CollectionId::derive(db, coll)]
     } else {
-        kimmy_core::CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(coll))
+        kimmy_core::summary_meta::dependent_shadow_names(coll)
+            .into_iter()
+            .filter(|name| kimmy_core::vector_meta::is_shadow(name))
+            .map(|name| kimmy_core::CollectionId::derive(db, &name))
+            .collect()
     }
 }
 
@@ -478,14 +500,19 @@ pub fn drop_collection(
 ) -> Result<Value, ApiError> {
     let _span = op_span("drop_collection", db, Some(coll)).entered();
     auth.require(Action::Ddl, db, Some(coll))?;
+    if kimmy_core::summary_meta::is_shadow(coll) {
+        return Err(refuse_a_write_by_the_name_of_a_summary_collection(db, coll));
+    }
     // Derived, then dropped, then forgotten: the same check-then-act window
     // `drop_database` documents, one collection wide. A recreate of the name
     // landing between the drop and the invalidate has the graph its first
     // search built forgotten with its predecessor's — a rebuild, never a wrong
     // answer, for the reasons given there.
-    let shadow = shadow_of(db, coll);
+    let shadows = vector_shadows_of(db, coll);
     let dropped = kimmy_storage::blocking(|| state.engine.drop_collection(db, coll))?;
-    state.vectors.invalidate(shadow);
+    for shadow in shadows {
+        state.vectors.invalidate(shadow);
+    }
     Ok(json!({ "dropped": dropped }))
 }
 
@@ -2606,6 +2633,11 @@ fn create_index_stamped(
     {
         return Err(refuse_a_write_by_the_name_of_a_vector_collection(db, coll));
     }
+    if (spec.expire_after_seconds.is_some() || spec.unique)
+        && kimmy_core::summary_meta::is_shadow(coll)
+    {
+        return Err(refuse_a_write_by_the_name_of_a_summary_collection(db, coll));
+    }
 
     let fields: Vec<kimmy_storage::IndexField> = spec
         .fields
@@ -4211,6 +4243,12 @@ pub(crate) fn plan_sink(
         return Err(self_read_err());
     }
     auth.require(Action::Write, target_db, Some(target_coll))?;
+    if kimmy_core::vector_meta::is_shadow(target_coll) {
+        return Err(refuse_a_write_by_the_name_of_a_vector_collection(target_db, target_coll));
+    }
+    if kimmy_core::summary_meta::is_shadow(target_coll) {
+        return Err(refuse_a_write_by_the_name_of_a_summary_collection(target_db, target_coll));
+    }
     // The target is a name a client uses: resolved through the register FOR A WRITE (ADR-272, decision 7; D10), so a `$merge` or
     // `$out` into a name this member knows was superseded is refused like any write to it, and one into a swapped name writes the
     // physical it answers from and never makes a collection named like it
@@ -5368,9 +5406,23 @@ mod tests {
         let shadow = engine.create_system_collection("app", &shadow_name).unwrap();
         assert_eq!(engine.get_collection("app", &shadow_name).unwrap().id, shadow.id);
 
-        assert_eq!(shadow_of("app", "docs"), shadow.id, "a parent's drop strands its shadow");
-        assert_eq!(shadow_of("app", &shadow_name), shadow.id, "a shadow named directly is itself");
-        assert_ne!(shadow_of("app", "docs"), docs.id, "never the parent: it holds no graph");
+        let nested_shadow_name =
+            kimmy_core::vector_meta::shadow_name(&kimmy_core::summary_meta::shadow_name("docs"));
+        let nested_shadow = engine.create_system_collection("app", &nested_shadow_name).unwrap();
+        assert_eq!(
+            vector_shadows_of("app", "docs"),
+            vec![shadow.id, nested_shadow.id],
+            "a parent's drop strands both its own vector shadow and its summary shadow's vectors"
+        );
+        assert_eq!(
+            vector_shadows_of("app", &shadow_name),
+            vec![shadow.id],
+            "a shadow named directly is itself"
+        );
+        assert!(
+            !vector_shadows_of("app", "docs").contains(&docs.id),
+            "never the parent: it holds no graph"
+        );
     }
 
     // -----------------------------------------------------------------------

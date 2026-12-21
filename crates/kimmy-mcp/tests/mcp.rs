@@ -601,6 +601,7 @@ async fn the_tool_list_is_the_documented_surface() {
         "list_databases",
         "list_collections",
         "describe_collection",
+        "get_summary_status",
         "find",
         "count",
         "vector_search",
@@ -2616,5 +2617,92 @@ async fn durable_cursors_collection_is_hidden_from_mcp_resources() {
     assert!(
         !uris.iter().any(|u| u.contains("__durable_cursors") || u.contains("__kimmy")),
         "__kimmy.__durable_cursors must be hidden from MCP resources: {uris:?}"
+    );
+}
+
+#[tokio::test]
+async fn summary_shadow_resource_description_status_and_inherited_rbac() {
+    let server = Server::start().await;
+    server.engine.create_collection("app", "chats").unwrap();
+    let cfg = kimmy_core::SummaryConfig {
+        group_by: Some("conversation_id".into()),
+        order_by: None,
+        fields: Some(vec!["text".into()]),
+        instructions: None,
+        output_schema: None,
+        provider: kimmy_core::SummaryProviderConfig::OpenAi {
+            model: "gpt-4o-mini".into(),
+            endpoint: None,
+            api_key_env: "OPENAI_API_KEY".into(),
+            max_output_tokens: Some(256),
+        },
+        compaction: kimmy_core::SummaryCompactionConfig::default(),
+    };
+    server.engine.configure_summaries("app", "chats", cfg.clone()).unwrap();
+    let shadow = server.engine.get_collection("app", "chats.__summaries").unwrap();
+    server
+        .engine
+        .insert(
+            &shadow,
+            bson::doc! {
+                "_id": "conv-1",
+                "groupKey": "conv-1",
+                "status": "current",
+                "summary": "Customer asked about deployment.",
+                "configFingerprint": cfg.fingerprint_hex(),
+                "incrementalCount": 0_i64,
+                "compactionMode": "full",
+            },
+        )
+        .unwrap();
+
+    // A caller with read on `app.chats` discovers `chats.__summaries` in resources/list,
+    // reads status via `get_summary_status`, queries `chats.__summaries` via `find`, and
+    // is refused direct writes to `chats.__summaries`.
+    let reader = server.token("reader", vec![Grant::new("app", "chats", vec![Action::Read])]);
+    let (status, res_body) =
+        server.rpc(Some(&reader), json!({"jsonrpc":"2.0","id":1,"method":"resources/list"})).await;
+    assert_eq!(status, 200, "{res_body}");
+    let resources = res_body["result"]["resources"].as_array().unwrap();
+    let chats_res =
+        resources.iter().find(|r| r["uri"] == "kimmy://app/chats").expect("chats resource listed");
+    let desc = chats_res["description"].as_str().unwrap();
+    assert!(
+        desc.contains("summary shadow enabled (chats.__summaries)"),
+        "describe_briefly must name chats.__summaries: {desc}"
+    );
+    assert!(
+        !resources.iter().any(|r| r["uri"].as_str().unwrap_or("").contains(".__summaries")),
+        "shadow itself is omitted from default resource listing: {resources:?}"
+    );
+
+    let status_out = server
+        .call_ok(&reader, "get_summary_status", json!({"database": "app", "collection": "chats"}))
+        .await;
+    assert_eq!(status_out["enabled"], true);
+    assert_eq!(status_out["shadow"], "chats.__summaries");
+    assert_eq!(status_out["configFingerprint"], cfg.fingerprint_hex());
+    assert_eq!(status_out["ownedByThisNode"], true);
+    assert_eq!(status_out["majorityBlocked"], false);
+    assert_eq!(status_out["groups"], json!({"total": 1, "current": 1, "stale": 0, "error": 0}));
+
+    let found = server
+        .call_ok(&reader, "find", json!({"database": "app", "collection": "chats.__summaries"}))
+        .await;
+    assert_eq!(found["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(found["documents"][0]["_id"], "conv-1");
+
+    // Superuser direct insert to chats.__summaries is refused as a read-only shadow.
+    let root = server.root();
+    let refused = server
+        .call(
+            &root,
+            "insert",
+            json!({"database": "app", "collection": "chats.__summaries", "document": {"_id": "x"}}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["error"], "bad_request",
+        "direct insert to summary shadow must fail: {refused}"
     );
 }

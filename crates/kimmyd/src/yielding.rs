@@ -36,9 +36,9 @@ use tracing::{info, warn};
 /// in it.
 pub const EMBEDDINGS_INSTRUMENTED: bool = true;
 
-/// Whether the summary worker beats its class cell (ADR-290). Remains `false` until the summary
-/// worker is wired in the daemon, keeping the `summaries` class neutral rather than falsely stalled.
-pub const SUMMARIES_INSTRUMENTED: bool = false;
+/// Whether the summary worker beats its class cell (ADR-290). It does: the main
+/// loop beats `Waiting`, `Local`, and `Remote` phases on its class cell.
+pub const SUMMARIES_INSTRUMENTED: bool = true;
 
 /// What `KIMMY_OWNERSHIP_YIELD` says, or why the start is refused.
 pub fn parse_ownership_yield(value: Option<&str>) -> Result<bool, String> {

@@ -45,6 +45,7 @@ mod second_dispatcher;
 pub mod semantic;
 pub mod sessions;
 pub mod state;
+pub mod summaries;
 pub mod telemetry;
 pub mod topology;
 pub mod users;
@@ -123,6 +124,27 @@ pub fn state_with_policies(
     egress: egress::EgressPolicy,
     providers: kimmy_vector::ProviderPolicy,
 ) -> Result<SharedState, kimmy_auth::AuthError> {
+    state_with_all_policies(
+        engine,
+        tokens,
+        insecure_no_auth,
+        limits,
+        egress,
+        providers,
+        kimmy_summary::SummaryPolicy::default(),
+    )
+}
+
+/// As [`state_with_policies`], with the summary provider policy also chosen (ADR-290).
+pub fn state_with_all_policies(
+    engine: Arc<Engine>,
+    tokens: TokenIssuer,
+    insecure_no_auth: bool,
+    limits: RateLimits,
+    egress: egress::EgressPolicy,
+    providers: kimmy_vector::ProviderPolicy,
+    summary_policy: kimmy_summary::SummaryPolicy,
+) -> Result<SharedState, kimmy_auth::AuthError> {
     let users = UserStore::open(&engine)?;
     // Its own handle: the cache reads users on a miss, and threading the
     // state's copy back into itself is not expressible.
@@ -145,6 +167,7 @@ pub fn state_with_policies(
         metrics: Metrics::default(),
         egress,
         providers,
+        summary_policy,
         sessions,
         members: std::sync::OnceLock::new(),
         ddl_confirm: std::sync::OnceLock::new(),
@@ -157,6 +180,9 @@ pub fn state_with_policies(
         webhook_read_again_places: Default::default(),
         local_login: std::sync::OnceLock::new(),
         expiry_off: std::sync::OnceLock::new(),
+        summaries_off: std::sync::OnceLock::new(),
+        summary_require_majority: std::sync::OnceLock::new(),
+        expected_members: std::sync::OnceLock::new(),
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),

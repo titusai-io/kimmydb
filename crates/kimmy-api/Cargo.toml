@@ -21,6 +21,7 @@ kimmy-storage.workspace = true
 kimmy-query.workspace = true
 kimmy-auth.workspace = true
 kimmy-vector.workspace = true
+kimmy-summary.workspace = true
 kimmy-cluster.workspace = true
 kimmy-egress.workspace = true
 axum.workspace = true
@@ -84,6 +85,7 @@ kimmy-storage = { workspace = true, features = ["test-hooks"] }
 # for the metrics parity test. Test-only; the feature never reaches a build
 # that ships.
 kimmy-vector = { workspace = true, features = ["test-hooks"] }
+kimmy-summary = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
 serde_norway.workspace = true
 jsonschema.workspace = true

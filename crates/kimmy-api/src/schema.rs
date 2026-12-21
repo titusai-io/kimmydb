@@ -160,6 +160,7 @@ pub fn describe_collection(
         "fields": described,
         "indexes": indexes,
         "vector": meta.vector,
+        "summary": meta.summary.as_ref().map(crate::summaries::redact_summary_config),
         // A fact about the node that answered, not about the collection —
         // named so, because a client that read it as a per-collection setting
         // would look for a way to change it here. The same value, from the

@@ -8,14 +8,15 @@ use kimmy_cluster::{Facts, FactsSource, TtlHeld};
 use kimmy_storage::{CollectionMeta, Engine, ttl_indexes};
 
 /// The block, read from the store's schema and the configuration. `boot` is
-/// this process's random id; `ttl_disabled` and `embeddings_disabled` are the
-/// operator's choices (`storage.ttl_interval_secs = 0`,
-/// `vector.worker_enabled = false`).
+/// this process's random id; `ttl_disabled`, `embeddings_disabled`, and
+/// `summaries_disabled` are the operator's choices (`storage.ttl_interval_secs = 0`,
+/// `vector.worker_enabled = false`, `summary.worker_enabled = false`).
 pub fn source(
     engine: Weak<Engine>,
     boot: Vec<u8>,
     ttl_disabled: bool,
     embeddings_disabled: bool,
+    summaries_disabled: bool,
     catch_up: Option<Arc<CatchUp>>,
     evaluator: Option<crate::yielding::FactsHook>,
 ) -> FactsSource {
@@ -32,6 +33,7 @@ pub fn source(
             boot: boot.clone(),
             ttl_disabled,
             embeddings_disabled,
+            summaries_disabled,
             catching_up,
             catching_up_reason,
             started_ms,
@@ -124,10 +126,10 @@ mod tests {
         let (engine, _dir) = engine();
         ttl(&engine, "app", "sessions", 60);
         engine.create_collection("app", "plain").unwrap();
-        let source = source(Arc::downgrade(&engine), vec![1; 16], false, true, None, None);
+        let source = source(Arc::downgrade(&engine), vec![1; 16], false, true, true, None, None);
         let block = source();
         assert_eq!(block.boot, vec![1; 16]);
-        assert!(block.embeddings_disabled && !block.ttl_disabled);
+        assert!(block.embeddings_disabled && block.summaries_disabled && !block.ttl_disabled);
         let sessions = engine.get_collection("app", "sessions").unwrap();
         let plain = engine.get_collection("app", "plain").unwrap();
         assert!(block.holds_ttl(sessions.id));
@@ -138,7 +140,7 @@ mod tests {
         let (other, _dir2) = engine_pair();
         ttl(&other, "app", "sessions", 120);
         let other_block =
-            super::source(Arc::downgrade(&other), vec![2; 16], false, false, None, None)();
+            super::source(Arc::downgrade(&other), vec![2; 16], false, false, false, None, None)();
         assert_ne!(block.ttl[0].digest, other_block.ttl[0].digest, "a different definition");
     }
 
@@ -157,7 +159,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
                 as u64;
         let (engine, _dir) = engine();
-        let source = source(Arc::downgrade(&engine), vec![1; 16], false, false, None, None);
+        let source = source(Arc::downgrade(&engine), vec![1; 16], false, false, false, None, None);
         let first = source();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let second = source();
@@ -173,7 +175,7 @@ mod tests {
         let (engine, _dir) = engine();
         let weak = Arc::downgrade(&engine);
         drop(engine);
-        let block = source(weak, vec![3; 16], true, false, None, None)();
+        let block = source(weak, vec![3; 16], true, false, false, None, None)();
         assert_eq!(block.boot, vec![3; 16]);
         assert!(block.ttl.is_empty() && block.ttl_disabled);
     }
@@ -191,10 +193,11 @@ mod tests {
             vec![1; 16],
             false,
             false,
+            false,
             Some(Arc::clone(&catch_up)),
             None,
         );
-        let without = source(Arc::downgrade(&engine), vec![1; 16], false, false, None, None);
+        let without = source(Arc::downgrade(&engine), vec![1; 16], false, false, false, None, None);
 
         assert!(!with().catching_up && with().catching_up_reason.is_none());
         catch_up.mark(kimmy_cluster::CatchUpReason::Restored).unwrap();

@@ -12079,8 +12079,10 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_task_retries_total",
         "kimmy_task_retries_total",
         "kimmy_task_retries_total",
+        "kimmy_task_retries_total",
         // One per progress writer (ADR-187): no startup has fixed a smaller set.
-        // Seven since ADR-213: the ttl pass and the yield evaluator's thread.
+        // Eight since ADR-290: adds summary_worker.
+        "kimmy_task_progress_age_seconds",
         "kimmy_task_progress_age_seconds",
         "kimmy_task_progress_age_seconds",
         "kimmy_task_progress_age_seconds",
@@ -12311,6 +12313,25 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_embed_provider_errors_total",
         "kimmy_embed_provider_requests_total",
         "kimmy_embed_provider_tokens_total",
+        "kimmy_summary_provider_requests_total",
+        "kimmy_summary_provider_input_tokens_total",
+        "kimmy_summary_provider_output_tokens_total",
+        "kimmy_summary_updates_total",
+        "kimmy_summary_updates_total",
+        "kimmy_summary_deletes_total",
+        "kimmy_summary_hierarchical_folds_total",
+        "kimmy_summary_failures_total",
+        "kimmy_summary_failures_total",
+        "kimmy_summary_provider_errors_total",
+        "kimmy_summary_provider_errors_total",
+        "kimmy_summary_provider_errors_total",
+        "kimmy_summary_provider_errors_total",
+        "kimmy_summary_skipped_not_owned_total",
+        "kimmy_summary_skipped_ungrouped_total",
+        "kimmy_summary_rate_limited_total",
+        "kimmy_summary_deferred_partition_total",
+        "kimmy_summary_majority_blocked",
+        "kimmy_summary_stale_groups",
         "kimmy_request_duration_seconds_bucket",
         "kimmy_request_duration_seconds_bucket",
         "kimmy_request_duration_seconds_bucket",
@@ -26919,4 +26940,536 @@ async fn a_report_of_an_ended_life_leaves_its_loser_out_and_no_life_is_shown() {
         !messages.contains(LOST_TEXT),
         "CLAIM: the lost value is in no message at all: {messages}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LLM-maintained summary shadows (ADR-290)
+// ---------------------------------------------------------------------------
+
+async fn summary_wait_until<F, Fut>(timeout: std::time::Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true within {timeout:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn summary_http_end_to_end_lifecycle_and_recompaction() {
+    let server = Server::start().await;
+    let token = server.root().await;
+
+    let res = server.post("/v1/db/app/collections", Some(&token), json!({ "name": "chats" })).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+
+    // Start a real SummaryWorker backed by FakeSummaryProvider on the server's engine.
+    let provider = Arc::new(kimmy_summary::FakeSummaryProvider::new());
+    provider.set_handler(Arc::new(|req| {
+        let user_msg = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        Ok(kimmy_summary::CompletionResponse {
+            content: format!("Summary({} chars)", user_msg.len()),
+            usage: kimmy_summary::TokenUsage { input_tokens: 40, output_tokens: 12 },
+        })
+    }));
+    let metrics = Arc::new(kimmy_summary::SummaryMetrics::new());
+    server.state.metrics.set_summary_metrics(Arc::clone(&metrics));
+    let shutdown = kimmy_task::Shutdown::new();
+    let mut worker = kimmy_summary::SummaryWorker::with_config(
+        Arc::clone(&server.state.engine),
+        kimmy_summary::SummaryWorkerConfig {
+            ownership_settle: std::time::Duration::ZERO,
+            ownership_tick: std::time::Duration::from_millis(50),
+            reconcile_interval: std::time::Duration::from_secs(60),
+            position_wait: std::time::Duration::from_millis(50),
+            ..Default::default()
+        },
+        shutdown.clone(),
+    );
+    worker.set_metrics(Arc::clone(&metrics));
+    worker.set_provider_override(Arc::clone(&provider) as Arc<dyn kimmy_summary::SummaryProvider>);
+    let worker_task = tokio::spawn(async move {
+        let _ = worker.run().await;
+    });
+
+    // 1. Configure summaries via HTTP.
+    let cfg_res = server
+        .post(
+            "/v1/db/app/coll/chats/summary",
+            Some(&token),
+            json!({
+                "group_by": "conversation_id",
+                "fields": ["role", "text"],
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                },
+                "compaction": {
+                    "debounce_ms": 20,
+                    "full_recompact_every": 10
+                }
+            }),
+        )
+        .await;
+    assert_eq!(cfg_res.status, 200, "{}", cfg_res.body);
+    assert_eq!(cfg_res.body["shadow"], "chats.__summaries");
+
+    // GET /summary and GET /describe expose the configuration.
+    let get_cfg = server.get("/v1/db/app/coll/chats/summary", Some(&token)).await;
+    assert_eq!(get_cfg.status, 200, "{}", get_cfg.body);
+    assert_eq!(get_cfg.body["shadow"], "chats.__summaries");
+    assert_eq!(get_cfg.body["summary"]["group_by"], "conversation_id");
+
+    let desc = server.get("/v1/db/app/coll/chats/describe", Some(&token)).await;
+    assert_eq!(desc.status, 200, "{}", desc.body);
+    assert_eq!(desc.body["summary"]["group_by"], "conversation_id");
+
+    // 2. Write docs -> worker populates chats.__summaries -> GET /summary/status reflects it.
+    let ins = server
+        .post(
+            "/v1/db/app/coll/chats/docs",
+            Some(&token),
+            json!({ "_id": "m1", "conversation_id": "conv-1", "role": "user", "text": "hello world" }),
+        )
+        .await;
+    assert_eq!(ins.status, 200, "{}", ins.body);
+
+    summary_wait_until(std::time::Duration::from_secs(5), || async {
+        let r = server.get("/v1/db/app/coll/chats.__summaries/docs/conv-1", Some(&token)).await;
+        r.status == 200 && r.body["status"] == "current"
+    })
+    .await;
+
+    let doc_v1 = server.get("/v1/db/app/coll/chats.__summaries/docs/conv-1", Some(&token)).await;
+    assert_eq!(doc_v1.status, 200, "{}", doc_v1.body);
+    assert_eq!(doc_v1.body["compactionMode"], "full");
+    assert_eq!(doc_v1.body["coverage"]["sourceCount"], 1);
+
+    let st = server.get("/v1/db/app/coll/chats/summary/status", Some(&token)).await;
+    assert_eq!(st.status, 200, "{}", st.body);
+    assert_eq!(st.body["enabled"], true);
+    assert_eq!(st.body["shadow"], "chats.__summaries");
+    assert_eq!(st.body["ownedByThisNode"], true);
+    assert_eq!(st.body["majorityBlocked"], false);
+    assert_eq!(st.body["groups"], json!({ "total": 1, "current": 1, "stale": 0, "error": 0 }));
+
+    // 3. Edit the source doc -> triggers full recompaction (new sourceDigest).
+    let digest_before = doc_v1.body["coverage"]["sourceDigest"].as_str().unwrap().to_string();
+    let upd = server
+        .post(
+            "/v1/db/app/coll/chats/update",
+            Some(&token),
+            json!({ "filter": { "_id": "m1" }, "update": { "$set": { "text": "edited message body" } } }),
+        )
+        .await;
+    assert_eq!(upd.status, 200, "{}", upd.body);
+
+    summary_wait_until(std::time::Duration::from_secs(5), || async {
+        let r = server.get("/v1/db/app/coll/chats.__summaries/docs/conv-1", Some(&token)).await;
+        r.status == 200
+            && r.body["status"] == "current"
+            && r.body["coverage"]["sourceDigest"].as_str() != Some(digest_before.as_str())
+    })
+    .await;
+    let doc_v2 = server.get("/v1/db/app/coll/chats.__summaries/docs/conv-1", Some(&token)).await;
+    assert_eq!(doc_v2.body["compactionMode"], "full");
+    assert_eq!(doc_v2.body["incrementalCount"], 0);
+
+    // 4. Delete the only doc in conv-1 -> empty group deletes its summary cleanly.
+    let del = server.delete("/v1/db/app/coll/chats/docs/m1", Some(&token)).await;
+    assert_eq!(del.status, 200, "{}", del.body);
+
+    summary_wait_until(std::time::Duration::from_secs(5), || async {
+        server.get("/v1/db/app/coll/chats.__summaries/docs/conv-1", Some(&token)).await.status
+            == 404
+    })
+    .await;
+
+    // 5. Disable + drop_summaries=true removes shadow cleanly.
+    let off =
+        server.delete("/v1/db/app/coll/chats/summary?drop_summaries=true", Some(&token)).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.body, json!({ "disabled": true, "droppedSummaries": true }));
+
+    let st_after = server.get("/v1/db/app/coll/chats/summary/status", Some(&token)).await;
+    assert_eq!(st_after.status, 200, "{}", st_after.body);
+    assert_eq!(st_after.body["enabled"], false);
+    assert_eq!(st_after.body["shadow"], Value::Null);
+    assert_eq!(st_after.body["groups"]["total"], 0);
+
+    shutdown.begin();
+    worker_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn summary_shadow_vector_indexing_and_cascading_drop() {
+    let server = Server::start().await;
+    let token = server.root().await;
+
+    server.post("/v1/db/app/collections", Some(&token), json!({ "name": "notes" })).await;
+    let cfg = server
+        .post(
+            "/v1/db/app/coll/notes/summary",
+            Some(&token),
+            json!({
+                "group_by": "topic",
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(cfg.status, 200, "{}", cfg.body);
+
+    // `byo` vectors on a summary shadow are refused with 400 (summary shadows are read-only).
+    let byo_res = server
+        .post(
+            "/v1/db/app/coll/notes.__summaries/vector",
+            Some(&token),
+            json!({ "fields": ["summary"], "provider": { "kind": "byo" }, "dim": 3 }),
+        )
+        .await;
+    assert_eq!(byo_res.status, 400, "byo must be refused on __summaries: {}", byo_res.body);
+
+    // Server-side vectors on `notes.__summaries` succeed and create `notes.__summaries.__vectors`.
+    let vec_res = server
+        .post(
+            "/v1/db/app/coll/notes.__summaries/vector",
+            Some(&token),
+            json!({
+                "fields": ["summary"],
+                "dim": 3,
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "text-embedding-3-small",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "dimensions": 3
+                }
+            }),
+        )
+        .await;
+    assert_eq!(vec_res.status, 200, "{}", vec_res.body);
+    assert_eq!(vec_res.body["shadow"], "notes.__summaries.__vectors");
+
+    // Seed a summary doc and its nested vector chunk via storage (as the two workers do).
+    let sum_meta = server.state.engine.get_collection("app", "notes.__summaries").unwrap();
+    let vec_meta =
+        server.state.engine.get_collection("app", "notes.__summaries.__vectors").unwrap();
+    let source_id = kimmy_core::DocId::String("rust".into());
+    server
+        .state
+        .engine
+        .insert(
+            &sum_meta,
+            bson::doc! {
+                "_id": "rust",
+                "groupKey": "rust",
+                "status": "current",
+                "summary": "Ownership and fearless concurrency in Rust.",
+            },
+        )
+        .unwrap();
+    let (stamp, _) = server.state.engine.get_stamped(&sum_meta, &source_id).unwrap().unwrap();
+    let fp = sum_meta.vector.as_ref().unwrap().fingerprint();
+    let record = kimmy_core::VectorRecord {
+        source: source_id.clone(),
+        chunk: 0,
+        source_hlc: stamp.hlc,
+        source_node: stamp.node,
+        source_epoch: stamp.epoch,
+        source_lives: Vec::new(),
+        marker: false,
+        set: stamp.hlc,
+        vector: vec![1.0, 0.0, 0.0],
+        text: "Ownership and fearless concurrency in Rust.".into(),
+        config: Some(fp),
+        source_oldest: Some(stamp.hlc),
+        text_fp: None,
+    };
+    server.state.engine.put_vectors(&vec_meta, &source_id, &[record]).unwrap();
+
+    // vector_search and hybrid_search work directly against `notes.__summaries`.
+    let vsearch = server
+        .post(
+            "/v1/db/app/coll/notes.__summaries/vector_search",
+            Some(&token),
+            json!({ "vector": [1.0, 0.0, 0.0], "k": 5 }),
+        )
+        .await;
+    assert_eq!(vsearch.status, 200, "{}", vsearch.body);
+    assert_eq!(vsearch.body["count"], 1, "{}", vsearch.body);
+    assert_eq!(vsearch.body["matches"][0]["_id"], "rust");
+
+    let hsearch = server
+        .post(
+            "/v1/db/app/coll/notes.__summaries/hybrid_search",
+            Some(&token),
+            json!({ "query": "concurrency Rust", "vector": [1.0, 0.0, 0.0], "k": 5 }),
+        )
+        .await;
+    assert_eq!(hsearch.status, 200, "{}", hsearch.body);
+    assert_eq!(hsearch.body["count"], 1, "{}", hsearch.body);
+
+    // Dropping the source collection atomically buries notes, notes.__summaries, and notes.__summaries.__vectors.
+    let drop_res = server.delete("/v1/db/app/coll/notes", Some(&token)).await;
+    assert_eq!(drop_res.status, 200, "{}", drop_res.body);
+    assert!(server.state.engine.get_collection("app", "notes").is_err());
+    assert!(server.state.engine.get_collection("app", "notes.__summaries").is_err());
+    assert!(server.state.engine.get_collection("app", "notes.__summaries.__vectors").is_err());
+}
+
+#[tokio::test]
+async fn summary_shadow_rbac_and_readonly_enforcement() {
+    let server = Server::start().await;
+    let root = server.root().await;
+
+    server.post("/v1/db/app/collections", Some(&root), json!({ "name": "chats" })).await;
+
+    // Create two scoped principals via HTTP: reader (read on app.chats) and ddl_user (ddl+read on app.chats).
+    let r = server
+        .post(
+            "/v1/users",
+            Some(&root),
+            json!({
+                "user": "reader",
+                "password": "reader-password-long",
+                "grants": [{ "db": "app", "collection": "chats", "actions": ["read"] }]
+            }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = server
+        .post(
+            "/v1/users",
+            Some(&root),
+            json!({
+                "user": "ddl_user",
+                "password": "ddl-password-long",
+                "grants": [{ "db": "app", "collection": "chats", "actions": ["ddl", "read"] }]
+            }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let reader = server.login("reader", "reader-password-long").await;
+    let ddl_user = server.login("ddl_user", "ddl-password-long").await;
+
+    let valid_cfg = json!({
+        "group_by": "cid",
+        "provider": {
+            "kind": "open_ai",
+            "model": "gpt-4o-mini",
+            "endpoint": "https://93.184.216.34/v1",
+            "api_key_env": "OPENAI_API_KEY"
+        }
+    });
+
+    // Reader cannot configure summaries (403); ddl user can (200).
+    let res = server.post("/v1/db/app/coll/chats/summary", Some(&reader), valid_cfg.clone()).await;
+    assert_eq!(res.status, 403, "{}", res.body);
+    let res = server.post("/v1/db/app/coll/chats/summary", Some(&ddl_user), valid_cfg).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+
+    // Reader can read /summary, /summary/status, and chats.__summaries (inherited read),
+    // but cannot write to chats.__summaries (403).
+    assert_eq!(server.get("/v1/db/app/coll/chats/summary", Some(&reader)).await.status, 200);
+    assert_eq!(server.get("/v1/db/app/coll/chats/summary/status", Some(&reader)).await.status, 200);
+    assert_eq!(
+        server.get("/v1/db/app/coll/chats.__summaries/docs", Some(&reader)).await.status,
+        200
+    );
+    assert_eq!(
+        server
+            .post("/v1/db/app/coll/chats.__summaries/docs", Some(&reader), json!({ "_id": "x" }))
+            .await
+            .status,
+        403
+    );
+
+    // Direct writes, deletes, drops, unique/TTL indexes, and $out/$merge targeting
+    // `chats.__summaries` are refused with 400 even for root/ddl.
+    let cases = vec![
+        ("POST", "/v1/db/app/coll/chats.__summaries/docs", Some(json!({ "_id": "x" }))),
+        ("POST", "/v1/db/app/coll/chats.__summaries/bulk", Some(json!([{ "_id": "x" }]))),
+        ("PUT", "/v1/db/app/coll/chats.__summaries/docs/x", Some(json!({ "_id": "x", "a": 1 }))),
+        ("DELETE", "/v1/db/app/coll/chats.__summaries/docs/x", None),
+        (
+            "POST",
+            "/v1/db/app/coll/chats.__summaries/update",
+            Some(json!({ "filter": {}, "update": { "$set": { "a": 1 } } })),
+        ),
+        ("POST", "/v1/db/app/coll/chats.__summaries/delete", Some(json!({ "filter": {} }))),
+        (
+            "POST",
+            "/v1/db/app/coll/chats.__summaries/find_and_modify",
+            Some(json!({ "filter": {}, "update": { "$set": { "a": 1 } } })),
+        ),
+        ("DELETE", "/v1/db/app/coll/chats.__summaries", None),
+        (
+            "POST",
+            "/v1/db/app/coll/chats.__summaries/indexes",
+            Some(json!({ "fields": [{ "path": "groupKey" }], "unique": true })),
+        ),
+        (
+            "POST",
+            "/v1/db/app/coll/chats.__summaries/indexes",
+            Some(json!({ "fields": [{ "path": "updatedAt" }], "expireAfterSeconds": 60 })),
+        ),
+        (
+            "POST",
+            "/v1/db/app/coll/chats/aggregate",
+            Some(json!({ "pipeline": [{ "$out": "chats.__summaries" }] })),
+        ),
+        (
+            "POST",
+            "/v1/db/app/coll/chats/aggregate",
+            Some(json!({ "pipeline": [{ "$merge": { "into": "chats.__summaries" } }] })),
+        ),
+    ];
+    for (method, path, body) in cases {
+        let r = server
+            .client
+            .request(method, &format!("{}{path}", server.base), Some(&root), body)
+            .await;
+        assert_eq!(
+            r.status, 400,
+            "{method} {path} must be refused 400, got {}: {}",
+            r.status, r.body
+        );
+    }
+
+    // Ordinary non-unique, non-TTL index on chats.__summaries IS allowed for ddl_user.
+    let idx = server
+        .post(
+            "/v1/db/app/coll/chats.__summaries/indexes",
+            Some(&ddl_user),
+            json!({ "fields": [{ "path": "status" }] }),
+        )
+        .await;
+    assert_eq!(idx.status, 200, "{}", idx.body);
+}
+
+#[tokio::test]
+async fn summary_majority_spend_guard_pauses_minority_and_heals_on_rejoin() {
+    let server = Server::start().await;
+    let token = server.root().await;
+
+    // Simulate a 3-node cluster where both peers are currently unreachable (minority: 1 of 3).
+    let members = kimmy_cluster::Members::default();
+    let peer_a: SocketAddr = "127.0.0.1:17901".parse().unwrap();
+    let peer_b: SocketAddr = "127.0.0.1:17902".parse().unwrap();
+    let node_a = kimmy_core::NodeId::from_bytes([11; 16]);
+    let node_b = kimmy_core::NodeId::from_bytes([12; 16]);
+    members.insert_for_test(peer_a, node_a);
+    members.insert_for_test(peer_b, node_b);
+    members.remove_for_test(&peer_a);
+    members.remove_for_test(&peer_b);
+
+    server.state.set_members(members.clone());
+    server.state.set_summary_majority(true, Some(3));
+
+    let provider = Arc::new(kimmy_summary::FakeSummaryProvider::new());
+    provider.set_handler(Arc::new(|_| {
+        Ok(kimmy_summary::CompletionResponse {
+            content: "Reconciled summary after majority restored.".into(),
+            usage: kimmy_summary::TokenUsage { input_tokens: 20, output_tokens: 8 },
+        })
+    }));
+    let metrics = Arc::new(kimmy_summary::SummaryMetrics::new());
+    server.state.metrics.set_summary_metrics(Arc::clone(&metrics));
+    let shutdown = kimmy_task::Shutdown::new();
+    let mut worker = kimmy_summary::SummaryWorker::with_config(
+        Arc::clone(&server.state.engine),
+        kimmy_summary::SummaryWorkerConfig {
+            require_majority: true,
+            ownership_settle: std::time::Duration::ZERO,
+            ownership_tick: std::time::Duration::from_millis(50),
+            reconcile_interval: std::time::Duration::from_secs(60),
+            position_wait: std::time::Duration::from_millis(50),
+            ..Default::default()
+        },
+        shutdown.clone(),
+    );
+    worker.set_metrics(Arc::clone(&metrics));
+    worker.set_members(members.clone(), Some(3));
+    worker.set_provider_override(Arc::clone(&provider) as Arc<dyn kimmy_summary::SummaryProvider>);
+    let worker_task = tokio::spawn(async move {
+        let _ = worker.run().await;
+    });
+
+    server.post("/v1/db/app/collections", Some(&token), json!({ "name": "events" })).await;
+    let cfg = server
+        .post(
+            "/v1/db/app/coll/events/summary",
+            Some(&token),
+            json!({
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                },
+                "compaction": { "debounce_ms": 20 }
+            }),
+        )
+        .await;
+    assert_eq!(cfg.status, 200, "{}", cfg.body);
+
+    // Source writes remain 100% available on the isolated minority node!
+    let ins = server
+        .post(
+            "/v1/db/app/coll/events/docs",
+            Some(&token),
+            json!({ "_id": "e1", "msg": "written during partition" }),
+        )
+        .await;
+    assert_eq!(ins.status, 200, "{}", ins.body);
+
+    // Wait a couple ticks and verify 0 outbound LLM calls while majorityBlocked == true.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(provider.calls().len(), 0, "minority node must not call LLM");
+    let st = server.get("/v1/db/app/coll/events/summary/status", Some(&token)).await;
+    assert_eq!(st.status, 200, "{}", st.body);
+    assert_eq!(st.body["majorityBlocked"], true, "{}", st.body);
+    assert_eq!(st.body["groups"]["total"], 0, "{}", st.body);
+    assert_eq!(metrics.snapshot().majority_blocked, 1);
+
+    // Heal the partition: peer_a rejoins -> visible_live = 2 of 3 (2 * 2 > 3) -> majority restored!
+    members.insert_for_test(peer_a, node_a);
+
+    summary_wait_until(std::time::Duration::from_secs(5), || async {
+        let r = server.get("/v1/db/app/coll/events.__summaries/docs/__all", Some(&token)).await;
+        r.status == 200 && r.body["status"] == "current"
+    })
+    .await;
+
+    let st_healed = server.get("/v1/db/app/coll/events/summary/status", Some(&token)).await;
+    assert_eq!(st_healed.status, 200, "{}", st_healed.body);
+    assert_eq!(st_healed.body["majorityBlocked"], false, "{}", st_healed.body);
+    assert_eq!(st_healed.body["groups"]["current"], 1, "{}", st_healed.body);
+    assert_eq!(metrics.snapshot().majority_blocked, 0);
+    assert!(!provider.calls().is_empty());
+
+    shutdown.begin();
+    worker_task.await.unwrap();
 }

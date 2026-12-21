@@ -66,6 +66,8 @@ has been incomplete before.
 | `POST` | `/v1/db/{db}/aggregate` | `read` on the database, which covers every collection a stage reads (each is in that database, so the per-collection check never refuses here), and the grants of a `$merge` or `$out` last stage, as above; the pipeline begins with `$documents` — see [`$documents`](aggregation.md#documents) |
 | `GET` | `/v1/db/{db}/coll/{coll}/describe` | `read` |
 | `POST` | `/v1/db/{db}/coll/{coll}/vector` | `ddl` — configure embedding ([Vectors](vectors.md)) |
+| `GET` `POST` `DELETE` | `/v1/db/{db}/coll/{coll}/summary` | `read` / `ddl` / `ddl` — inspect, configure, or disable LLM-maintained summaries ([Summaries](summaries.md)) |
+| `GET` | `/v1/db/{db}/coll/{coll}/summary/status` | `read` — materialized summary group counts, local ownership, and spend-guard state ([Summaries](summaries.md)) |
 | `GET` `PUT` `DELETE` | `/v1/db/{db}/coll/{coll}/docs/{id}/vectors` | `read` / `write` / `write` |
 | `POST` | `/v1/db/{db}/coll/{coll}/vector_search` | `search` ([Vectors](vectors.md)) |
 | `POST` | `/v1/db/{db}/coll/{coll}/hybrid_search` | `search` ([Vectors](vectors.md)) |
@@ -1410,7 +1412,7 @@ of the request line rather than an entity the server could not process; the
 envelope is the same. A route that takes no query parameters — every route
 other than `GET .../docs`, `PUT` and `DELETE .../docs/{id}`,
 `GET .../describe`, `GET .../violations`, `GET .../validator/violations`,
-`GET .../indexes/{name}/unkeyed`, `DELETE .../vector` and
+`GET .../indexes/{name}/unkeyed`, `DELETE .../vector`, `DELETE .../summary` and
 `GET .../watch` — refuses *any* query string at all, `400 bad_request`
 naming the first parameter and saying the route takes none
 ([ADR-124](decisions.md)). So `if_stamp` on `update`, `delete` and

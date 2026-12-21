@@ -304,6 +304,13 @@ fn timed_routes() -> Router<SharedState> {
                 .delete(crate::vectors::disable_vectors),
         )
         .route(
+            "/v1/db/{db}/coll/{coll}/summary",
+            get(crate::summaries::get_summary_config)
+                .post(crate::summaries::configure_summaries)
+                .delete(crate::summaries::disable_summaries),
+        )
+        .route("/v1/db/{db}/coll/{coll}/summary/status", get(crate::summaries::get_summary_status))
+        .route(
             "/v1/db/{db}/coll/{coll}/docs/{id}/vectors",
             get(crate::vectors::get_document_vectors)
                 .put(crate::vectors::put_document_vectors)
@@ -331,7 +338,7 @@ fn timed_routes() -> Router<SharedState> {
 /// `docs/openapi.yaml` gives a query parameter, so a parameter documented on a
 /// route this table does not open, or opened here and documented nowhere, is
 /// a failing test rather than a route that quietly behaves otherwise.
-pub const QUERY_STRING_ROUTES: [(&str, &str); 12] = [
+pub const QUERY_STRING_ROUTES: [(&str, &str); 13] = [
     ("GET", "/v1/db/{db}/coll/{coll}/docs"),
     ("GET", "/v1/db/{db}/coll/{coll}/docs/{id}"),
     ("PUT", "/v1/db/{db}/coll/{coll}/docs/{id}"),
@@ -341,6 +348,7 @@ pub const QUERY_STRING_ROUTES: [(&str, &str); 12] = [
     ("GET", "/v1/db/{db}/coll/{coll}/validator/violations"),
     ("GET", "/v1/db/{db}/coll/{coll}/indexes/{name}/unkeyed"),
     ("DELETE", "/v1/db/{db}/coll/{coll}/vector"),
+    ("DELETE", "/v1/db/{db}/coll/{coll}/summary"),
     ("GET", "/v1/db/{db}/coll/{coll}/watch"),
     ("GET", "/v1/db/{db}/watch"),
     ("GET", "/v1/watch"),

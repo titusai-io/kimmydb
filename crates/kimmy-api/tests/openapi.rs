@@ -1998,6 +1998,35 @@ async fn every_documented_operation_answers_as_the_specification_says() {
     .await;
     c.check("GET", vector_t, vector, Some(&root), None, 200).await;
 
+    // -- summaries ---------------------------------------------------------
+    let summary = "/v1/db/shop/coll/orders/summary";
+    let summary_t = "/v1/db/{db}/coll/{coll}/summary";
+    let summary_status = "/v1/db/shop/coll/orders/summary/status";
+    let summary_status_t = "/v1/db/{db}/coll/{coll}/summary/status";
+    c.check("GET", summary_t, summary, Some(&root), None, 200).await;
+    c.check("GET", summary_status_t, summary_status, Some(&root), None, 200).await;
+    c.check(
+        "POST",
+        summary_t,
+        summary,
+        Some(&root),
+        Some(json!({
+            "group_by": "customer",
+            "provider": {
+                "kind": "open_ai",
+                "model": "gpt-4o-mini",
+                "endpoint": "https://93.184.216.34/v1",
+                "api_key_env": "OPENAI_API_KEY"
+            }
+        })),
+        200,
+    )
+    .await;
+    c.check("GET", summary_t, summary, Some(&root), None, 200).await;
+    c.check("GET", summary_status_t, summary_status, Some(&root), None, 200).await;
+    c.check("DELETE", summary_t, &format!("{summary}?drop_summaries=true"), Some(&root), None, 200)
+        .await;
+
     let doc_vectors = "/v1/db/shop/coll/orders/docs/a/vectors";
     let doc_vectors_t = "/v1/db/{db}/coll/{coll}/docs/{id}/vectors";
     c.check(

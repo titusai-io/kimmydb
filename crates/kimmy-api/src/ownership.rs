@@ -186,6 +186,9 @@ pub struct Owners {
     /// member expires nothing. With clustering its own block says so too; this
     /// is what says it without clustering, where there is no block.
     expiry_off: bool,
+    /// Summary worker is switched off here (`summary.worker_enabled = false`),
+    /// so this member owns no summary shadows.
+    summaries_off: bool,
     /// The catching-up marker, when this node has one: **while it is set no owner
     /// work of any class runs here**, whatever the view says (ADR-202). The view's
     /// own `catching_up` bit does the same through the local block, but a node
@@ -204,6 +207,7 @@ impl Owners {
             me,
             view: members.map_or(View::Alone, View::Members),
             expiry_off: false,
+            summaries_off: false,
             gate: None,
             #[cfg(test)]
             ask_hook: None,
@@ -217,6 +221,7 @@ impl Owners {
             me,
             view: View::Set(live),
             expiry_off: false,
+            summaries_off: false,
             gate: None,
             #[cfg(test)]
             ask_hook: None,
@@ -231,6 +236,13 @@ impl Owners {
     #[must_use]
     pub fn with_expiry_off(mut self, off: bool) -> Self {
         self.expiry_off = off;
+        self
+    }
+
+    /// The same view, for a member whose summary worker is switched off (ADR-290).
+    #[must_use]
+    pub fn with_summaries_off(mut self, off: bool) -> Self {
+        self.summaries_off = off;
         self
     }
 
@@ -287,6 +299,9 @@ impl Owners {
         if class == kimmy_cluster::OwnerClass::Ttl && !holds_ttl {
             return false;
         }
+        if class == kimmy_cluster::OwnerClass::Summaries && self.summaries_off {
+            return false;
+        }
         match &self.view {
             View::Alone => true,
             View::Set(live) => owns(key, self.me, live),
@@ -307,6 +322,12 @@ impl Owners {
     /// key).
     pub fn owns_embedding(&self, key: &str) -> bool {
         self.owns(kimmy_cluster::OwnerClass::Embeddings, key, None, false)
+    }
+
+    /// Whether this member compacts summaries for the collection (`db/collection`,
+    /// the summary worker's key; ADR-290).
+    pub fn owns_summary(&self, key: &str) -> bool {
+        self.owns(kimmy_cluster::OwnerClass::Summaries, key, None, false)
     }
 
     /// Whether this member expires the collection: it holds a TTL index on it,
@@ -607,6 +628,21 @@ mod tests {
             assert!(!one.owns_embedding(&key));
             assert!(two.owns_embedding(&key), "{key}: the only member that can");
         }
+    }
+
+    /// A member whose summary worker is off never owns a summary shadow, and its
+    /// peer takes every collection (ADR-290).
+    #[test]
+    fn a_member_with_its_summary_worker_off_owns_no_summary() {
+        let off = Facts { summaries_disabled: true, ..block() };
+        let one = view(1, &[(2, block())], off.clone());
+        let two = view(2, &[(1, off)], block());
+        for key in (0..30).map(|i| format!("db/c{i}")) {
+            assert!(!one.owns_summary(&key));
+            assert!(two.owns_summary(&key), "{key}: the only member that can");
+        }
+        let alone_off = Owners::over(node(1), None).with_summaries_off(true);
+        assert!(!alone_off.owns_summary("db/c0"));
     }
 
     /// Without clustering this node owns everything. With a member set nobody has

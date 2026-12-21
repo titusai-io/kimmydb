@@ -220,6 +220,8 @@ tags:
     description: Secondary indexes, including unique, TTL and partial ones.
   - name: vectors
     description: Embedding configuration, client-supplied vectors, and search.
+  - name: summaries
+    description: LLM-maintained summary shadow configuration and status.
   - name: webhooks
     description: Push delivery of change events to an HTTP endpoint.
   - name: streaming
@@ -3194,6 +3196,130 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/db/{db}/coll/{coll}/summary:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+      - $ref: "#/components/parameters/Coll"
+    get:
+      tags: [summaries]
+      operationId: getSummaryConfig
+      summary: The collection's LLM summary configuration.
+      x-kimmy-action: read
+      responses:
+        "200":
+          description: The active summary configuration and shadow name, or null when unconfigured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [summary, shadow]
+                properties:
+                  summary:
+                    oneOf:
+                      - $ref: "#/components/schemas/SummaryConfig"
+                      - type: "null"
+                  shadow:
+                    type: [string, "null"]
+                    description: Name of the `{coll}.__summaries` shadow collection if enabled or retained, else `null`.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [summaries]
+      operationId: configureSummaries
+      summary: Enable or replace LLM-maintained summaries on a collection.
+      description: |
+        Creates or updates the summary configuration and atomically ensures the
+        read-only replicated shadow collection `{coll}.__summaries` exists.
+        Summarization runs asynchronously behind the oplog so writes never block
+        on an LLM. See `docs/summaries.md`.
+      x-kimmy-action: ddl
+      requestBody:
+        required: true
+        description: |
+          Closed, like every request shape (ADR-121): unknown fields and explicit
+          `null` on optional fields are refused `422` (ADR-128).
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SummaryConfig" }
+      responses:
+        "200":
+          description: Configured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [collection, summary, shadow]
+                properties:
+                  collection: { type: string }
+                  summary: { $ref: "#/components/schemas/SummaryConfig" }
+                  shadow:
+                    type: string
+                    description: Name of the shadow collection holding the summaries (`{coll}.__summaries`).
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/WrongShape" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503":
+          description: |
+            `collection_purging`, `resolver_busy`, `clock_ahead`, `swap_in_progress`,
+            or `timeout`.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before retrying when present.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [summaries]
+      operationId: disableSummaries
+      summary: Stop maintaining summaries on a collection.
+      x-kimmy-action: ddl
+      parameters:
+        - name: drop_summaries
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Discard `{coll}.__summaries` (and `{coll}.__summaries.__vectors` if present) as well as the configuration.
+      responses:
+        "200":
+          description: Disabled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [disabled, droppedSummaries]
+                properties:
+                  disabled: { type: boolean }
+                  droppedSummaries: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/db/{db}/coll/{coll}/summary/status:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+      - $ref: "#/components/parameters/Coll"
+    get:
+      tags: [summaries]
+      operationId: getSummaryStatus
+      summary: Materialized summary group counts and local ownership / spend-guard status.
+      x-kimmy-action: read
+      responses:
+        "200":
+          description: Summary shadow status for this collection on the answering member.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SummaryStatus" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /v1/db/{db}/coll/{coll}/docs/{id}/vectors:
     parameters:
       - $ref: "#/components/parameters/Db"
@@ -5472,7 +5598,7 @@ components:
     CollectionDescription:
       type: object
       required:
-        [database, collection, documentCount, sampled, fields, indexes, vector, nodeDurability, mergePolicy, mergePolicyGuidance, appendOnly, physicalId]
+        [database, collection, documentCount, sampled, fields, indexes, vector, summary, nodeDurability, mergePolicy, mergePolicyGuidance, appendOnly, physicalId]
       properties:
         database: { type: string }
         collection:
@@ -5538,6 +5664,11 @@ components:
           oneOf:
             - $ref: "#/components/schemas/VectorConfig"
             - type: "null"
+        summary:
+          description: The collection's LLM summary shadow configuration, or `null` when unconfigured (ADR-290).
+          oneOf:
+            - $ref: "#/components/schemas/SummaryConfig"
+            - type: "null"
         physicalId:
           type: string
           pattern: "^[0-9a-f]{16}$"
@@ -5574,6 +5705,107 @@ components:
                 minimum: 0
                 description: Keys and values of the stage's rows, as this member last measured them.
               removal: { type: string }
+
+    SummaryConfig:
+      type: object
+      required: [provider]
+      properties:
+        group_by:
+          type: string
+          description: |
+            Optional dot-path grouping source documents; absent compacts the whole collection under `_id: "__all"`.
+        order_by:
+          type: string
+          description: Optional dot-path ordering source documents within each group; absent uses write HLC stamp order.
+        fields:
+          type: array
+          minItems: 1
+          items: { type: string }
+          description: Optional subset of dot-paths sent to the LLM (`_id` is always included). Absent sends full documents.
+        instructions:
+          type: string
+          description: Custom system instructions for the LLM (up to 16,384 bytes). Absent uses the server factual default.
+        output_schema:
+          type: object
+          description: |
+            Optional pure JSON Schema (root `type: "object"`, no `bsonType` or non-JSON BSON values) for structured BSON document summaries.
+        provider: { $ref: "#/components/schemas/SummaryProviderConfig" }
+        compaction: { $ref: "#/components/schemas/SummaryCompactionConfig" }
+
+    SummaryProviderConfig:
+      type: object
+      required: [kind]
+      description: |
+        Tagged by `kind` (`open_ai` or `profile`). Subject to the node's
+        `summary.provider` policy (`allowed_key_env`, `allowed_hosts`,
+        `endpoints_locked`, and `[summary.providers.<name>]`).
+      properties:
+        kind:
+          type: string
+          enum: [open_ai, profile]
+        model:
+          type: string
+          description: Model identifier for `open_ai`.
+        endpoint:
+          type: string
+          description: Optional OpenAI-compatible base URL (defaults to `https://api.openai.com/v1`).
+        api_key_env:
+          type: string
+          default: OPENAI_API_KEY
+          description: Name of the environment variable holding the provider API key.
+        max_output_tokens:
+          type: integer
+          minimum: 16
+          maximum: 128000
+        name:
+          type: string
+          description: Server-defined `[summary.providers.<name>]` profile name when `kind` is `profile`.
+
+    SummaryCompactionConfig:
+      type: object
+      properties:
+        debounce_ms:
+          type: integer
+          minimum: 0
+          maximum: 300000
+          default: 2000
+        full_recompact_every:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 20
+        max_input_chars:
+          type: integer
+          minimum: 1000
+          maximum: 2000000
+          default: 32000
+        max_calls_per_minute:
+          type: integer
+          minimum: 1
+          maximum: 6000
+          default: 30
+
+    SummaryStatus:
+      type: object
+      required: [enabled, shadow, configFingerprint, ownedByThisNode, majorityBlocked, groups]
+      properties:
+        enabled: { type: boolean }
+        shadow:
+          type: [string, "null"]
+          description: Name of the `{coll}.__summaries` shadow collection if present on this node, else `null`.
+        configFingerprint:
+          type: [string, "null"]
+          description: 16-character lowercase hex semantic fingerprint of the active `SummaryConfig`, or `null` when disabled.
+        ownedByThisNode: { type: boolean }
+        majorityBlocked: { type: boolean }
+        groups:
+          type: object
+          required: [total, current, stale, error]
+          properties:
+            total: { type: integer, minimum: 0 }
+            current: { type: integer, minimum: 0 }
+            stale: { type: integer, minimum: 0 }
+            error: { type: integer, minimum: 0 }
 
     VectorConfig:
       type: object

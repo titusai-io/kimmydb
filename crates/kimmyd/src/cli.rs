@@ -169,6 +169,13 @@ pub struct Overrides {
     #[arg(long, env = "KIMMY_DISABLE_VECTOR_WORKER")]
     pub disable_vector_worker: bool,
 
+    /// Do not run the automatic LLM summary compaction worker on this node (ADR-290).
+    ///
+    /// Summaries still replicate in from nodes that do run summary workers, and reading
+    /// `{coll}.__summaries` keeps working. One-way: can only turn the worker off.
+    #[arg(long, env = "KIMMY_DISABLE_SUMMARY_WORKER")]
+    pub disable_summary_worker: bool,
+
     /// Issuer URL of an external OIDC provider to federate with. Must be https.
     #[arg(long, env = "KIMMY_OIDC_ISSUER")]
     pub oidc_issuer: Option<String>,
@@ -405,6 +412,9 @@ impl Overrides {
         // false`.
         if self.disable_vector_worker {
             cfg.vector.worker_enabled = false;
+        }
+        if self.disable_summary_worker {
+            cfg.summary.worker_enabled = false;
         }
         if self.cluster {
             cfg.cluster.enabled = true;

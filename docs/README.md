@@ -80,6 +80,7 @@ graph TD
 | [Time & Conflicts](time-and-conflicts.md) | Hybrid logical clocks, last-writer-wins, the consistency model |
 | [Oplog](oplog.md) | The shared log, its three consumers, retention |
 | [Vectors](vectors.md) | Auto-embeddings, providers, chunking, the two search paths |
+| [Summaries](summaries.md) | LLM-maintained summary shadows (`{coll}.__summaries`), hybrid compaction, hierarchical folding, majority spend guard |
 | [MCP](mcp.md) | The in-process agent surface: tools, resources, and how authorization is shared with REST |
 | [Change Streams](change-streams.md) | The replay/live splice, filtering, durable cursors, semantic `watch`, resume tokens, lag recovery |
 | [Messaging](messaging.md) | Plain-word pub/sub contract, `appendOnly` topics, push-notify sync, semantic subscriptions, webhook DLQ, and 3-node benchmarks |

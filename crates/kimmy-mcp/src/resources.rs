@@ -177,6 +177,12 @@ fn describe_briefly(collection: &kimmy_storage::CollectionMeta) -> String {
     if let Some(vector) = &collection.vector {
         parts.push(format!("vector search enabled ({} dimensions)", vector.dim));
     }
+    if collection.summary.is_some() {
+        parts.push(format!(
+            "summary shadow enabled ({})",
+            kimmy_core::summary_meta::shadow_name(&collection.name)
+        ));
+    }
     format!(
         "Collection {}: {}. Read for inferred schema and sample documents.",
         collection.name,
@@ -247,6 +253,8 @@ mod tests {
         assert!(is_internal_database(kimmy_auth::users::SYSTEM_DB));
         assert!(is_internal_collection("__users"));
         assert!(is_internal_collection("orders.__vectors"));
+        assert!(is_internal_collection("orders.__summaries"));
+        assert!(is_internal_collection("orders.__summaries.__vectors"));
 
         assert!(!is_internal_database("shop"));
         assert!(!is_internal_collection("orders"));

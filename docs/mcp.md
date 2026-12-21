@@ -169,8 +169,9 @@ will need to re-authenticate rather than assuming a connection stays good.
 | Tool | |
 |---|---|
 | `list_databases` | Databases the caller may read; `__kimmy` omitted ([ADR-092](decisions.md)) |
-| `list_collections` | Collections in a database, filtered by grant; `.__vectors` shadows omitted ([ADR-092](decisions.md)) |
+| `list_collections` | Collections in a database, filtered by grant; `.__vectors` and `.__summaries` shadows omitted ([ADR-092](decisions.md)) |
 | `describe_collection` | **Sampled schema.** See below |
+| `get_summary_status` | Summary shadow status (`enabled`, `shadow`, `configFingerprint`, `ownedByThisNode`, `majorityBlocked`, and materialized group counts by `current`/`stale`/`error`; requires `read` on the source collection; [Summaries](summaries.md)) |
 | `find` | Query with the full filter language, with `sort`, `projection`, paging, and `explain` |
 | `count` | Match count without returning documents |
 | `aggregate` | Group, reshape, join. See [Aggregation](aggregation.md) |
@@ -183,7 +184,7 @@ will need to re-authenticate rather than assuming a connection stays good.
 | `hybrid_search` | Dense + Okapi BM25 lexical, fused with weighted reciprocal rank fusion (defaults `weights: {dense: 0.85, lexical: 0.15}`, `min_overlap: 1`). Scores are fusion ranks (around 0.01–0.02), not similarities, and not comparable with `vector_search` scores — see [Vectors](vectors.md) |
 
 Both require the collection to have embeddings configured — see
-[Vectors](vectors.md).
+[Vectors](vectors.md). To query or search LLM-maintained summaries, pass `{collection}.__summaries` as the collection name (`read`/`search` grants inherit from the source collection; `resources/list` also notes `summary shadow enabled ({collection}.__summaries)` on summary-enabled collections — see [Summaries](summaries.md)).
 
 ### Write
 

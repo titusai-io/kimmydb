@@ -1095,8 +1095,52 @@ async fn check_step_answers(api: &Api) {
     assert_eq!(
         desc["appendOnly"],
         json!(false),
-        "collections upgraded from schema 15 default to appendOnly: false: {desc}"
+        "collections upgraded from schema 16 default to appendOnly: false: {desc}"
     );
+    assert_eq!(
+        desc["summary"],
+        Value::Null,
+        "collections upgraded from schema 16 default to summary: null: {desc}"
+    );
+    let (status, sum_cfg) = api.call("GET", "/v1/db/shop/coll/orders/summary", None).await;
+    assert_eq!(status, 200, "GET /summary on upgraded collection: {sum_cfg}");
+    assert_eq!(sum_cfg["summary"], Value::Null, "{sum_cfg}");
+    assert_eq!(sum_cfg["shadow"], Value::Null, "{sum_cfg}");
+    let (status, sum_status) =
+        api.call("GET", "/v1/db/shop/coll/orders/summary/status", None).await;
+    assert_eq!(status, 200, "GET /summary/status on upgraded collection: {sum_status}");
+    assert_eq!(sum_status["enabled"], json!(false), "{sum_status}");
+    assert_eq!(sum_status["shadow"], Value::Null, "{sum_status}");
+    assert_eq!(
+        sum_status["groups"],
+        json!({ "total": 0, "current": 0, "stale": 0, "error": 0 }),
+        "{sum_status}"
+    );
+
+    // Post-upgrade summary configuration lifecycle on a fresh collection.
+    api.ok("POST", "/v1/db/shop/collections", json!({ "name": "upgrade_chats" })).await;
+    let configured = api
+        .ok(
+            "POST",
+            "/v1/db/shop/coll/upgrade_chats/summary",
+            json!({
+                "group_by": "conversation_id",
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(configured["shadow"], json!("upgrade_chats.__summaries"), "{configured}");
+    let disabled = api
+        .ok("DELETE", "/v1/db/shop/coll/upgrade_chats/summary?drop_summaries=true", Value::Null)
+        .await;
+    assert_eq!(disabled["disabled"], json!(true), "{disabled}");
+    assert_eq!(disabled["droppedSummaries"], json!(true), "{disabled}");
+    api.ok("DELETE", "/v1/db/shop/coll/upgrade_chats", Value::Null).await;
     let created = api
         .ok("POST", "/v1/db/shop/collections", json!({ "name": "events_ao", "appendOnly": true }))
         .await;

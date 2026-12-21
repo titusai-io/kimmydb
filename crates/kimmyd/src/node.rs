@@ -380,6 +380,11 @@ impl std::error::Error for StorageNotClosed {}
 const EMBEDDING_RETRY_FIRST: Duration = Duration::from_secs(1);
 const EMBEDDING_RETRY_MAX: Duration = Duration::from_secs(120);
 
+/// How long the summary worker waits before retrying an unrecoverable loop error
+/// in place under supervision (ADR-184, ADR-290).
+const SUMMARY_RETRY_FIRST: Duration = Duration::from_secs(1);
+const SUMMARY_RETRY_MAX: Duration = Duration::from_secs(120);
+
 /// The drop purger's backoff after a chunk that failed with an error that is
 /// not the storage engine's (an I/O error stops the process, ADR-188). The id
 /// is back on its queue, so a retry loses nothing; the ceiling keeps a failure
@@ -1178,15 +1183,27 @@ async fn start_and_serve(
             "embedding provider policy"
         );
     }
-    let state = kimmy_api::state_with_policies(
+    let summary_policy =
+        config.summary.summary_policy().context("building the summary provider policy")?;
+    if summary_policy.locked() || !summary_policy.profiles().is_empty() {
+        info!(
+            endpoints_locked = summary_policy.locked(),
+            profiles = summary_policy.profiles().len(),
+            "summary provider policy"
+        );
+    }
+    let state = kimmy_api::state_with_all_policies(
         Arc::clone(&engine),
         tokens,
         config.auth.insecure_no_auth,
         limits,
         egress,
         providers.clone(),
+        summary_policy.clone(),
     )
     .context("building the API state")?;
+    state.set_summaries_off(!config.summary.worker_enabled);
+    state.set_summary_majority(config.summary.require_majority, config.cluster.expected_members);
     // Before any task that reads it is spawned: expiry and the dispatcher take the
     // marker from the state when they start.
     state.set_catch_up(Arc::clone(&catch_up));
@@ -1210,7 +1227,7 @@ async fn start_and_serve(
         ttl: config.storage.ttl_interval_secs == 0,
         webhooks: false,
         embeddings: !config.vector.worker_enabled || !crate::yielding::EMBEDDINGS_INSTRUMENTED,
-        summaries: !crate::yielding::SUMMARIES_INSTRUMENTED,
+        summaries: !config.summary.worker_enabled || !crate::yielding::SUMMARIES_INSTRUMENTED,
     };
     crate::yielding::announce(yield_enabled, probation.probation, &timings);
     let prepared =
@@ -1705,6 +1722,59 @@ async fn start_and_serve(
         None
     };
 
+    // The LLM summary compaction worker (ADR-290): observed oplog consumer keeping
+    // `{coll}.__summaries` up to date without ever blocking writes. Disabled by
+    // `[summary] worker_enabled = false` or `--disable-summary-worker`.
+    let summary_worker_handle = if config.summary.worker_enabled {
+        let worker_me = engine.node_id();
+        let worker_members = cluster.members.clone();
+        let worker_gate = state.catch_up().cloned();
+        let worker_clustered = config.cluster.enabled;
+        let expected_members = config.cluster.expected_members;
+        let summary_metrics = Arc::new(kimmy_summary::SummaryMetrics::new());
+        state.metrics.set_summary_metrics(Arc::clone(&summary_metrics));
+        let worker_cfg = kimmy_summary::SummaryWorkerConfig {
+            max_concurrent_calls: config.summary.max_concurrent_calls,
+            require_majority: config.summary.require_majority,
+            ..kimmy_summary::SummaryWorkerConfig::default()
+        };
+        let worker_cell = cells.summaries();
+        let worker_stop = shutdown.clone();
+        Some(kimmy_task::supervise("summary_worker", shutdown.clone(), {
+            let engine = Arc::clone(&engine);
+            let retrying = shutdown.clone();
+            kimmy_storage::class_step::scope(worker_cell, async move {
+                let mut worker =
+                    kimmy_summary::SummaryWorker::with_config(engine, worker_cfg, worker_stop);
+                worker.set_policy(summary_policy);
+                worker.set_metrics(summary_metrics);
+                if let Some(check) = summary_owner_check(
+                    worker_me,
+                    worker_members.clone(),
+                    worker_gate,
+                    worker_clustered,
+                ) {
+                    worker.set_owner_check(check);
+                }
+                if let Some(members) = worker_members {
+                    worker.set_members(members, expected_members);
+                }
+                let mut retry = kimmy_task::Retry::new(
+                    "summary_worker",
+                    SUMMARY_RETRY_FIRST,
+                    SUMMARY_RETRY_MAX,
+                );
+                retry.forever(&retrying, &mut worker, |w| Box::pin(w.run())).await;
+            })
+        }))
+    } else {
+        warn!(
+            "summary worker is disabled; collections with summaries configured will not run LLM \
+             compaction on this node — summaries arrive by replication from workers elsewhere"
+        );
+        None
+    };
+
     // Only with TLS configured: with it off there is no file to watch, so
     // there is no task to run (ADR-049).
     let cert_reloader = match (&tls, config.server.tls.pair()) {
@@ -1990,6 +2060,7 @@ async fn start_and_serve(
         Some(vector_index_handle),
         Some(stall_probe),
         worker_handle,
+        summary_worker_handle,
         gc_handle,
         Some(purger_handle),
         Some(abandoner_handle),
@@ -3040,6 +3111,7 @@ async fn spawn_cluster(
             boot,
             config.storage.ttl_interval_secs == 0,
             !config.vector.worker_enabled,
+            !config.summary.worker_enabled,
             state.catch_up().cloned(),
             Some(evaluator),
         ));
@@ -3579,6 +3651,19 @@ fn embedding_owner_check(
     }
     let owners = kimmy_api::ownership::Owners::over(me, members).gated_by(catch_up);
     Some(Box::new(move |key| owners.owns_embedding(key)))
+}
+
+fn summary_owner_check(
+    me: kimmy_core::NodeId,
+    members: Option<kimmy_cluster::Members>,
+    catch_up: Option<Arc<kimmy_cluster::catchup::CatchUp>>,
+    clustered: bool,
+) -> Option<kimmy_summary::OwnerCheck> {
+    if members.is_none() && !clustered {
+        return None;
+    }
+    let owners = kimmy_api::ownership::Owners::over(me, members).gated_by(catch_up);
+    Some(Arc::new(move |key| owners.owns_summary(key)))
 }
 
 /// Start the drop purger (ADR-189): what a collection drop held is removed
@@ -4279,6 +4364,7 @@ mod tests {
             "supervise(\"webhook_dispatcher\"",
             "Some(spawn_expiry(",
             "supervise(\"embedding_worker\"",
+            "supervise(\"summary_worker\"",
         ] {
             let at = production.find(later).expect(later);
             assert!(hold < at, "the hold is taken before `{later}`");

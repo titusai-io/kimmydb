@@ -79,6 +79,10 @@ pub struct AppState {
     /// accepted and again when a search embeds a query; the worker holds the
     /// same policy for the documents.
     pub providers: kimmy_vector::ProviderPolicy,
+    /// What a summary LLM provider may be handed and where it may be sent
+    /// (ADR-290). Consulted at `POST .../summary` configure time and again by
+    /// the summary worker before each outbound call.
+    pub summary_policy: kimmy_summary::SummaryPolicy,
     /// Whether a token is still good beyond its signature: the user still
     /// exists, is still enabled, and has not had its tokens invalidated.
     /// Cached, and kept honest by an oplog consumer (ADR-052).
@@ -149,6 +153,14 @@ pub struct AppState {
     /// for `kimmy_ttl_collections`: without clustering there is no block to say
     /// it (ADR-201). Unset reads as on.
     pub(crate) expiry_off: std::sync::OnceLock<bool>,
+    /// Whether the summary worker is switched off here (`summary.worker_enabled = false`
+    /// or `--disable-summary-worker`), for `/summary/status` ownership reporting (ADR-290).
+    pub(crate) summaries_off: std::sync::OnceLock<bool>,
+    /// Whether the majority-visibility spend guard is enabled (`summary.require_majority`),
+    /// defaulting to `true` when unset (ADR-290).
+    pub(crate) summary_require_majority: std::sync::OnceLock<bool>,
+    /// Operator-configured `cluster.expected_members` for majority-visibility checks (ADR-290).
+    pub(crate) expected_members: std::sync::OnceLock<Option<usize>>,
     /// The webhook margin check's finding: set once at startup where the margin is at least the
     /// oplog retention ([`crate::dispatch::Limits::margin_warning`]), and shown in this node's own topology entry as
     /// `webhookMarginWarning`. Unset: no warning, and no field.
@@ -509,6 +521,39 @@ impl AppState {
     pub fn ttl_owners(&self) -> crate::ownership::Owners {
         crate::ownership::Owners::over(self.engine.node_id(), self.members().cloned())
             .with_expiry_off(self.expiry_off.get().copied().unwrap_or(false))
+            .gated_by(self.catch_up().cloned())
+    }
+
+    /// Record whether the summary worker is switched off on this member (ADR-290).
+    pub fn set_summaries_off(&self, off: bool) {
+        let _ = self.summaries_off.set(off);
+    }
+
+    /// Record the majority-visibility spend guard settings (`summary.require_majority` and
+    /// `cluster.expected_members`) for `/summary/status` reporting (ADR-290).
+    pub fn set_summary_majority(&self, require_majority: bool, expected_members: Option<usize>) {
+        let _ = self.summary_require_majority.set(require_majority);
+        let _ = self.expected_members.set(expected_members);
+    }
+
+    /// Whether outbound summary LLM calls on this member are currently paused by the
+    /// majority-visibility spend guard (ADR-290 §3.2).
+    pub fn summary_majority_blocked(&self) -> bool {
+        let require = self.summary_require_majority.get().copied().unwrap_or(true);
+        if !require {
+            return false;
+        }
+        let Some(members) = self.members() else {
+            return false;
+        };
+        let expected = self.expected_members.get().copied().flatten();
+        !members.majority_status(expected).has_majority
+    }
+
+    /// Who owns summary compaction, from here (ADR-290).
+    pub fn summary_owners(&self) -> crate::ownership::Owners {
+        crate::ownership::Owners::over(self.engine.node_id(), self.members().cloned())
+            .with_summaries_off(self.summaries_off.get().copied().unwrap_or(false))
             .gated_by(self.catch_up().cloned())
     }
 

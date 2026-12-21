@@ -11,7 +11,7 @@
 //! arguments are named.
 
 use kimmy_api::error::{ErrorCode, Retry};
-use kimmy_api::{ApiError, RequestLimits, SharedState, exec, schema, vectors};
+use kimmy_api::{ApiError, RequestLimits, SharedState, exec, schema, summaries, vectors};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -111,6 +111,15 @@ pub struct DescribeArgs {
         deserialize_with = "kimmy_api::json::non_null_field"
     )]
     pub sample: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryStatusArgs {
+    /// Database name.
+    pub database: String,
+    /// Source collection name (without the `.__summaries` suffix).
+    pub collection: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -527,6 +536,28 @@ impl KimmyMcp {
                 true,
                 schema::Surface::Mcp,
             ),
+        )
+    }
+
+    /// Inspect a collection's LLM-maintained summary shadow status.
+    #[tool(description = "Return the status of a collection's LLM-maintained summary shadow \
+                       ({collection}.__summaries): whether summaries are enabled, the shadow \
+                       collection name, active config fingerprint, whether this member owns \
+                       compaction, whether the majority-visibility spend guard is currently \
+                       blocking outbound LLM calls, and counts of materialized groups by \
+                       status (total, current, stale, error). Requires read access on the \
+                       source collection. To read the summaries themselves, query \
+                       {collection}.__summaries with find, count, aggregate, vector_search, \
+                       or hybrid_search.")]
+    async fn get_summary_status(
+        &self,
+        Parameters(args): Parameters<SummaryStatusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let auth = principal(&ctx)?;
+        render(
+            &self.state,
+            summaries::summary_status(&self.state, &auth, &args.database, &args.collection),
         )
     }
 
