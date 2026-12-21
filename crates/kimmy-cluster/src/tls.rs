@@ -81,7 +81,7 @@ pub struct ClusterTls {
 impl ClusterTls {
     /// Generate a self-signed certificate and build both directions.
     pub fn new() -> Result<Self, String> {
-        install_provider();
+        let provider = crypto_provider();
 
         let issued = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
             .map_err(|e| format!("generating the cluster certificate: {e}"))?;
@@ -91,7 +91,9 @@ impl ClusterTls {
 
         // No client certificates: the HMAC handshake authenticates both sides,
         // and asking for a certificate we would not verify is theatre.
-        let server = ServerConfig::builder()
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("configuring cluster TLS server protocol versions: {e}"))?
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .map_err(|e| format!("building the cluster TLS server config: {e}"))?;
@@ -111,11 +113,11 @@ impl ClusterTls {
         static CONNECTOR: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
         CONNECTOR
             .get_or_init(|| {
-                install_provider();
-                let algs = CryptoProvider::get_default()
-                    .expect("install_provider installed the process crypto provider")
-                    .signature_verification_algorithms;
-                let mut client = ClientConfig::builder()
+                let provider = crypto_provider();
+                let algs = provider.signature_verification_algorithms;
+                let mut client = ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("ring provider supports default TLS protocol versions")
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { algs }))
                     .with_no_client_auth();
@@ -139,16 +141,35 @@ impl ClusterTls {
     }
 }
 
-/// Install the workspace's `ring` crypto provider as the process default, if
-/// nothing has yet.
+/// Return the process's installed `ring` crypto provider, installing it first
+/// if nothing has yet.
 ///
 /// The workspace enables only `ring` on `rustls` (ADR-016, ADR-039: `ring` is
 /// already in the build via `reqwest`, and `aws-lc-rs` would add CMake for the
-/// same primitives). Calling [`ClientConfig::builder`] triggers rustls's
-/// unambiguous crate-feature provider installation without naming the
-/// deprecated `ring::default_provider` constructor directly.
+/// same primitives). `rustls` deprecated `ring::default_provider` for lacking
+/// post-quantum key exchange, so the single `#[allow(deprecated)]` stays here
+/// and callers pass the returned provider to `builder_with_provider`.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
+    Arc::clone(
+        CryptoProvider::get_default()
+            .expect("install_default installed the process crypto provider"),
+    )
+}
+
+/// Install the workspace's `ring` crypto provider as the process default, if
+/// nothing has yet.
+///
+/// Keeps callers such as `axum-server`'s `RustlsConfig::from_pem_file` (which
+/// still read the process-default provider) working without requiring them to
+/// name `rustls::crypto::ring`.
 pub fn install_provider() {
-    let _ = ClientConfig::builder();
+    let _ = crypto_provider();
 }
 
 /// Pull the channel binding out of a live session.

@@ -5597,9 +5597,13 @@ mod tests {
     fn client_config(trusted: Vec<u8>) -> tokio_rustls::TlsConnector {
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.add(trusted.into()).unwrap();
-        let config = tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+            kimmy_cluster::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports default TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
     }
 

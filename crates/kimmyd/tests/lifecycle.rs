@@ -2319,8 +2319,10 @@ async fn served_certificate(port: u16) -> Vec<u8> {
                 .supported_schemes()
         }
     }
-    kimmy_cluster::tls::install_provider();
-    let config = rustls::ClientConfig::builder()
+    let provider = kimmy_cluster::tls::crypto_provider();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports default TLS protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Anything))
         .with_no_client_auth();
