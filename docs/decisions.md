@@ -33218,7 +33218,7 @@ header places power-of-two pages into mimalloc's `1.25×` size class (so `storag
 
 ## ADR-290 — LLM-maintained summary shadows (`{coll}.__summaries`) with coverage-verified hybrid compaction and majority-visibility spend guard
 
-**Status:** accepted, for 0.69.0. Extends [ADR-077](#adr-077--one-member-delivers-each-webhook-subscription-by-rendezvous-hashing), [ADR-115](#adr-115--embedding-providers-are-held-to-a-key-and-address-policy), [ADR-201](#adr-201--ownership-reads-what-each-member-says-about-itself-on-the-sync-contact), [ADR-203](#adr-203--every-vector-record-carries-its-configurations-fingerprint), and [ADR-286](#adr-286--a-store-and-a-backup-of-the-previous-release-are-upgraded-where-they-lie).
+**Status:** accepted, for 0.69.0. Extends [ADR-077](#adr-077--embedding-work-is-owned-per-collection-by-rendezvous-hash), [ADR-115](#adr-115--an-embedding-provider-is-held-to-a-key-variable-and-address-policy), [ADR-201](#adr-201--what-a-member-says-about-itself-on-the-sync-contact-decides-who-may-own-expiry-webhooks-and-embeddings), [ADR-203](#adr-203--a-vector-record-carries-the-configuration-that-made-it), and [ADR-286](#adr-286--a-store-and-a-backup-of-the-previous-release-are-upgraded-where-they-lie).
 
 **Context.** Many agentic and conversational workloads store append-heavy streams of messages, events, or turns in a collection and need a continuously updated, queryable, and searchable compacted summary per entity or for the entire collection. Building this outside the database forces every client or background service to manage oplog cursors, deduplication across replicas, invalidation on edits/deletes/TTL expirations, context-window folding, and provider egress policy independently.
 

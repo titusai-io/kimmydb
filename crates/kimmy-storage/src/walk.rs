@@ -825,6 +825,10 @@ mod tests {
             ("for_each_doc_or_undecodable", |e, c| {
                 e.for_each_doc_or_undecodable(c, WalkScope::Request, |_, _| Ok(true))
             }),
+            // covers: summaries::Engine::for_each_doc_view
+            ("for_each_doc_view", |e, c| {
+                e.for_each_doc_view(c, WalkScope::Request, |_, _, _, _| Ok(true))
+            }),
             // covers: docs::Engine::for_each_version_after
             ("count", |e, c| e.count(c, WalkScope::Request).map(drop)),
             // covers: docs::Engine::live_unique_violations_from_table

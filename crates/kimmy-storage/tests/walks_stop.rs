@@ -44,6 +44,8 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "unbound_stages::stage_physicals_in",
     "docs::Engine::for_each_doc_or_undecodable",
     "docs::Engine::for_each_version_after",
+    // Summary worker coverage scans of live documents with full RecordView metadata.
+    "summaries::Engine::for_each_doc_view",
     // One document's vector chunks, its run and its 0.50 ids, in one read
     // (ADR-239).
     "docs::Engine::for_each_doc_after_each",
@@ -894,6 +896,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "rewind::Engine::plan_field_documents",
         "only `rewind_to` calls it, which is `kimmyd restore --until`: it opens the file the restore has just written, offline, before any node serves it, so there is no live engine to hold up and no stop to honour (the entry above)",
+    ),
+    (
+        "migrate::collect_reserved_summary_names",
+        "the collection registry (COLLECTIONS): one row per collection, read only during offline Schema 16 -> 17 startup migration before the server opens or can receive a stop",
     ),
     (
         "snapshot::Engine::collection_states",
