@@ -796,12 +796,22 @@ mod tests {
             !EMBEDDINGS_INSTRUMENTED || inputs.embeddings_disabled,
             "neutral until the worker beats"
         );
+        assert_eq!(
+            classes.summaries.switched_off,
+            !SUMMARIES_INSTRUMENTED || inputs.summaries_disabled,
+            "summary class reflects worker enablement and instrumentation"
+        );
         assert_eq!(inputs.owned_ttl(), Some(vec![CollectionId(3)]));
         // The operator's switches and the stop.
         inputs.ttl_disabled = true;
         inputs.embeddings_disabled = true;
+        inputs.summaries_disabled = true;
         let classes = inputs.classes();
-        assert!(classes.ttl.switched_off && classes.embeddings.switched_off);
+        assert!(
+            classes.ttl.switched_off
+                && classes.embeddings.switched_off
+                && classes.summaries.switched_off
+        );
         assert!(!inputs.stopping());
         inputs.stopping.store(true, Ordering::SeqCst);
         assert!(inputs.stopping());

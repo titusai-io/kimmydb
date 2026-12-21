@@ -3,10 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use kimmy_auth::Action;
-use kimmy_core::{
-    CollectionId, SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig, summary_meta,
-    vector_meta,
-};
+use kimmy_core::{SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig, summary_meta};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -193,7 +190,8 @@ pub async fn get_summary_config(
     auth.require(Action::Read, &db, Some(&coll))?;
     let meta = crate::exec::collection(&state, &db, &coll)?;
     let shadow_name = summary_meta::shadow_name(&meta.name);
-    let shadow = if meta.summary.is_some() || state.engine.get_collection(&db, &shadow_name).is_ok()
+    let shadow = if meta.summary.is_some()
+        || kimmy_storage::blocking(|| state.engine.get_collection(&db, &shadow_name)).is_ok()
     {
         Some(shadow_name)
     } else {
@@ -222,13 +220,21 @@ pub async fn disable_summaries(
     QueryParams(q): QueryParams<DisableSummariesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require(Action::Ddl, &db, Some(&coll))?;
+    // Resolved *before* the drop, mirroring `vectors::disable_vectors`: once the summary
+    // shadow (and any nested vector shadow) is buried, its id is no longer in the catalog.
+    let summary_shadow = summary_meta::shadow_name(&coll);
     let nested_vector_shadow =
-        CollectionId::derive(&db, &vector_meta::shadow_name(&summary_meta::shadow_name(&coll)));
+        kimmy_storage::blocking(|| state.engine.vector_collection(&db, &summary_shadow))
+            .ok()
+            .flatten()
+            .map(|s| s.id);
     let off = kimmy_storage::blocking(|| {
         state.engine.disable_summaries_reporting(&db, &coll, q.drop_summaries)
     })?;
-    if off.dropped_summaries {
-        state.vectors.invalidate(nested_vector_shadow);
+    if off.dropped_summaries
+        && let Some(id) = nested_vector_shadow
+    {
+        state.vectors.invalidate(id);
     }
     if off.disabled {
         crate::audit::record_summaries(auth.principal(), "DisableSummaries", &db, &coll, None);

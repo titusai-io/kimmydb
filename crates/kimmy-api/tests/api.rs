@@ -27240,6 +27240,123 @@ async fn summary_shadow_vector_indexing_and_cascading_drop() {
 }
 
 #[tokio::test]
+async fn summary_disable_drop_invalidates_nested_vector_hnsw_cache() {
+    let server = Server::start().await;
+    let token = server.root().await;
+
+    server.post("/v1/db/app/collections", Some(&token), json!({ "name": "cached_notes" })).await;
+    let cfg = server
+        .post(
+            "/v1/db/app/coll/cached_notes/summary",
+            Some(&token),
+            json!({
+                "group_by": "topic",
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(cfg.status, 200, "{}", cfg.body);
+
+    let vec_res = server
+        .post(
+            "/v1/db/app/coll/cached_notes.__summaries/vector",
+            Some(&token),
+            json!({
+                "fields": ["summary"],
+                "dim": 3,
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "text-embedding-3-small",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "dimensions": 3
+                }
+            }),
+        )
+        .await;
+    assert_eq!(vec_res.status, 200, "{}", vec_res.body);
+
+    // Seed 500 3D vector chunks on `cached_notes.__summaries.__vectors` (at MIN_VECTORS_FOR_INDEX)
+    // so searching builds and caches a real HNSW graph in `server.state.vectors`.
+    let sum_meta = server.state.engine.get_collection("app", "cached_notes.__summaries").unwrap();
+    let vec_meta =
+        server.state.engine.get_collection("app", "cached_notes.__summaries.__vectors").unwrap();
+    let source_id = kimmy_core::DocId::String("g0".into());
+    server
+        .state
+        .engine
+        .insert(
+            &sum_meta,
+            bson::doc! {
+                "_id": "g0",
+                "groupKey": "g0",
+                "status": "current",
+                "summary": "Cached summary for HNSW invalidation test.",
+            },
+        )
+        .unwrap();
+    let (stamp, _) = server.state.engine.get_stamped(&sum_meta, &source_id).unwrap().unwrap();
+    let fp = sum_meta.vector.as_ref().unwrap().fingerprint();
+    let records: Vec<kimmy_core::VectorRecord> = (0..500u32)
+        .map(|i| kimmy_core::VectorRecord {
+            source: source_id.clone(),
+            chunk: i,
+            source_hlc: stamp.hlc,
+            source_node: stamp.node,
+            source_epoch: stamp.epoch,
+            source_lives: Vec::new(),
+            marker: false,
+            set: stamp.hlc,
+            vector: vec![1.0, (i as f32) * 0.001, 0.0],
+            text: format!("chunk {i}"),
+            config: Some(fp),
+            source_oldest: Some(stamp.hlc),
+            text_fp: None,
+        })
+        .collect();
+    server.state.engine.put_vectors(&vec_meta, &source_id, &records).unwrap();
+
+    // First search triggers background HNSW build; wait for it to land in the cache.
+    let vsearch = server
+        .post(
+            "/v1/db/app/coll/cached_notes.__summaries/vector_search",
+            Some(&token),
+            json!({ "vector": [1.0, 0.0, 0.0], "k": 3 }),
+        )
+        .await;
+    assert_eq!(vsearch.status, 200, "{}", vsearch.body);
+    server.state.vectors.settle();
+    assert!(
+        server.state.vectors.resident_bytes() > 0 && server.state.vectors.len() == 1,
+        "premise: HNSW graph must be resident in cache before drop (len={}, bytes={})",
+        server.state.vectors.len(),
+        server.state.vectors.resident_bytes(),
+    );
+
+    // DELETE .../summary?drop_summaries=true drops both shadows and invalidates the cached HNSW graph.
+    let off = server
+        .delete("/v1/db/app/coll/cached_notes/summary?drop_summaries=true", Some(&token))
+        .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.body, json!({ "disabled": true, "droppedSummaries": true }));
+    assert!(server.state.engine.get_collection("app", "cached_notes.__summaries").is_err());
+    assert!(
+        server.state.engine.get_collection("app", "cached_notes.__summaries.__vectors").is_err()
+    );
+    assert_eq!(
+        server.state.vectors.resident_bytes(),
+        0,
+        "cached HNSW graph must be invalidated on drop_summaries=true"
+    );
+    assert!(server.state.vectors.is_empty());
+}
+
+#[tokio::test]
 async fn summary_shadow_rbac_and_readonly_enforcement() {
     let server = Server::start().await;
     let root = server.root().await;
@@ -27287,6 +27404,47 @@ async fn summary_shadow_rbac_and_readonly_enforcement() {
     // Reader cannot configure summaries (403); ddl user can (200).
     let res = server.post("/v1/db/app/coll/chats/summary", Some(&reader), valid_cfg.clone()).await;
     assert_eq!(res.status, 403, "{}", res.body);
+
+    // SummaryPolicy::check_configure is enforced at HTTP configure time (SHOULD-1):
+    // node secret env vars (KIMMY_*) and loopback/private egress endpoints are refused 400.
+    let bad_key = server
+        .post(
+            "/v1/db/app/coll/chats/summary",
+            Some(&ddl_user),
+            json!({
+                "group_by": "cid",
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "https://93.184.216.34/v1",
+                    "api_key_env": "KIMMY_JWT_SECRET"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_key.status, 400, "KIMMY_JWT_SECRET must be refused 400: {}", bad_key.body);
+
+    let bad_endpoint = server
+        .post(
+            "/v1/db/app/coll/chats/summary",
+            Some(&ddl_user),
+            json!({
+                "group_by": "cid",
+                "provider": {
+                    "kind": "open_ai",
+                    "model": "gpt-4o-mini",
+                    "endpoint": "http://127.0.0.1:9999/v1",
+                    "api_key_env": "OPENAI_API_KEY"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_endpoint.status, 400,
+        "loopback endpoint must be refused 400 by egress policy: {}",
+        bad_endpoint.body
+    );
+
     let res = server.post("/v1/db/app/coll/chats/summary", Some(&ddl_user), valid_cfg).await;
     assert_eq!(res.status, 200, "{}", res.body);
 
@@ -27344,6 +27502,24 @@ async fn summary_shadow_rbac_and_readonly_enforcement() {
             "POST",
             "/v1/db/app/coll/chats/aggregate",
             Some(json!({ "pipeline": [{ "$merge": { "into": "chats.__summaries" } }] })),
+        ),
+        (
+            "POST",
+            "/v1/db/app/coll/chats/webhooks",
+            Some(json!({
+                "url": "https://93.184.216.34/hook",
+                "operations": ["insert"],
+                "deadLetterCollection": "chats.__summaries"
+            })),
+        ),
+        (
+            "POST",
+            "/v1/db/app/coll/chats/webhooks",
+            Some(json!({
+                "url": "https://93.184.216.34/hook",
+                "operations": ["insert"],
+                "deadLetterCollection": "chats.__vectors"
+            })),
         ),
     ];
     for (method, path, body) in cases {

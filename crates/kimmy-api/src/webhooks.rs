@@ -278,6 +278,11 @@ fn validate_dlq_name(db: &str, source_coll: &str, dlq: &str) -> Result<(), ApiEr
     }
     kimmy_core::Error::validate_name(dlq)?;
     kimmy_core::Error::refuse_stage_name(dlq)?;
+    if kimmy_core::summary_meta::is_any_shadow(dlq) {
+        return Err(ApiError::bad_request(format!(
+            "deadLetterCollection cannot target shadow collection \"{dlq}\""
+        )));
+    }
     if dlq == source_coll {
         return Err(ApiError::bad_request(format!(
             "deadLetterCollection cannot be the webhook source collection \"{source_coll}\""

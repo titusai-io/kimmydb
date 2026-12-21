@@ -1202,8 +1202,22 @@ async fn start_and_serve(
         summary_policy.clone(),
     )
     .context("building the API state")?;
+    let summary_require_majority = config
+        .summary
+        .effective_require_majority(config.cluster.enabled, config.cluster.membership);
+    if config.summary.worker_enabled
+        && config.summary.require_majority.is_none()
+        && config.cluster.enabled
+        && !config.cluster.membership
+    {
+        warn!(
+            "summary.require_majority is unset while cluster.membership = false; majority-visibility \
+             spend guard is inactive on this node because SWIM peer liveness is unavailable \
+             (set summary.require_majority = false to silence this warning, or enable cluster.membership)"
+        );
+    }
     state.set_summaries_off(!config.summary.worker_enabled);
-    state.set_summary_majority(config.summary.require_majority, config.cluster.expected_members);
+    state.set_summary_majority(summary_require_majority, config.cluster.expected_members);
     // Before any task that reads it is spawned: expiry and the dispatcher take the
     // marker from the state when they start.
     state.set_catch_up(Arc::clone(&catch_up));
@@ -1735,7 +1749,7 @@ async fn start_and_serve(
         state.metrics.set_summary_metrics(Arc::clone(&summary_metrics));
         let worker_cfg = kimmy_summary::SummaryWorkerConfig {
             max_concurrent_calls: config.summary.max_concurrent_calls,
-            require_majority: config.summary.require_majority,
+            require_majority: summary_require_majority,
             ..kimmy_summary::SummaryWorkerConfig::default()
         };
         let worker_cell = cells.summaries();
@@ -1804,7 +1818,8 @@ async fn start_and_serve(
             catch_up: state.catch_up().cloned(),
             ttl_disabled: config.storage.ttl_interval_secs == 0,
             embeddings_disabled: !config.vector.worker_enabled,
-            summaries_disabled: !crate::yielding::SUMMARIES_INSTRUMENTED,
+            summaries_disabled: !config.summary.worker_enabled
+                || !crate::yielding::SUMMARIES_INSTRUMENTED,
             stopping: Arc::clone(&stop.stopping),
             ttl_holders: Arc::clone(&ttl_holders),
             writer_hold: engine.writer_hold_word(),

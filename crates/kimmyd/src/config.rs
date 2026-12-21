@@ -237,10 +237,15 @@ pub struct SummaryConfig {
     /// Turning this off makes this node consume summaries by replication without
     /// issuing outbound LLM calls; reading `{coll}.__summaries` still works.
     pub worker_enabled: bool,
-    /// Majority-visibility spend guard (default `true`): pause outbound LLM calls
-    /// while `visible_live * 2 <= cluster_size`. Source writes remain available on
-    /// every member regardless.
-    pub require_majority: bool,
+    /// Majority-visibility spend guard (effective default `true` unless
+    /// `cluster.enabled && !cluster.membership`): pause outbound LLM calls while
+    /// `visible_live * 2 <= cluster_size`. Source writes remain available on every
+    /// member regardless. When omitted (`None`) on a static cluster with
+    /// `cluster.membership = false`, resolves to `false` with a startup warning so
+    /// existing deployments upgrade cleanly; explicitly setting `true` with
+    /// `worker_enabled = true` and `cluster.membership = false` is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_majority: Option<bool>,
     /// Process-wide concurrent outbound LLM calls across all collections (`1..=64`, default `4`).
     pub max_concurrent_calls: usize,
     /// Egress and key-env policy for summary LLM providers.
@@ -253,7 +258,7 @@ impl Default for SummaryConfig {
     fn default() -> Self {
         Self {
             worker_enabled: true,
-            require_majority: true,
+            require_majority: None,
             max_concurrent_calls: kimmy_summary::DEFAULT_MAX_CONCURRENT_CALLS,
             provider: SummaryProviderPolicyConfig::default(),
             providers: BTreeMap::new(),
@@ -274,6 +279,22 @@ impl SummaryConfig {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Effective majority-visibility spend guard setting for this node's topology.
+    ///
+    /// Defaults to `true` everywhere except `cluster.enabled && !cluster.membership`, where an
+    /// omitted setting (`None`) resolves to `false` (with a startup warning) so existing static
+    /// clusters without SWIM membership continue booting cleanly.
+    pub fn effective_require_majority(
+        &self,
+        cluster_enabled: bool,
+        cluster_membership: bool,
+    ) -> bool {
+        match self.require_majority {
+            Some(v) => v,
+            None => !(cluster_enabled && !cluster_membership),
+        }
+    }
+
     fn validate(&self, cluster_enabled: bool, cluster_membership: bool) -> Result<()> {
         if !(1..=64).contains(&self.max_concurrent_calls) {
             anyhow::bail!(
@@ -281,7 +302,11 @@ impl SummaryConfig {
                 self.max_concurrent_calls
             );
         }
-        if self.require_majority && cluster_enabled && !cluster_membership {
+        if self.worker_enabled
+            && self.require_majority == Some(true)
+            && cluster_enabled
+            && !cluster_membership
+        {
             anyhow::bail!(
                 "summary.require_majority = true requires cluster.membership = true when \
                  cluster.enabled = true (without SWIM membership this node cannot observe live \
@@ -4270,7 +4295,8 @@ fn advise() -> &'static str {{
         )
         .unwrap();
         assert!(cfg.summary.worker_enabled);
-        assert!(cfg.summary.require_majority);
+        assert_eq!(cfg.summary.require_majority, Some(true));
+        assert!(cfg.summary.effective_require_majority(false, true));
         assert_eq!(cfg.summary.max_concurrent_calls, 8);
         assert!(cfg.summary.provider.endpoints_locked);
         assert!(cfg.summary.providers.contains_key("corp"));
@@ -4283,7 +4309,7 @@ fn advise() -> &'static str {{
         assert!(cfg.validate().is_err());
         cfg.summary.max_concurrent_calls = 4;
 
-        // cluster.enabled && !cluster.membership && summary.require_majority is refused.
+        // 1. Explicit require_majority = Some(true) + worker_enabled = true + cluster.membership = false -> refused.
         cfg.cluster.enabled = true;
         cfg.cluster.membership = false;
         cfg.cluster.cluster_secret = Some("a-sufficiently-long-cluster-secret-value".into());
@@ -4291,8 +4317,20 @@ fn advise() -> &'static str {{
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("summary.require_majority"), "{err}");
 
-        // Opting out of require_majority allows cluster without SWIM membership.
-        cfg.summary.require_majority = false;
+        // 2. Omitted require_majority (None) + cluster.membership = false -> allowed (legacy compat), effective false.
+        cfg.summary.require_majority = None;
+        assert!(!cfg.summary.effective_require_majority(true, false));
+        assert!(cfg.summary.effective_require_majority(true, true));
+        cfg.validate().unwrap();
+
+        // 3. Explicit require_majority = Some(false) + cluster.membership = false -> allowed, effective false.
+        cfg.summary.require_majority = Some(false);
+        assert!(!cfg.summary.effective_require_majority(true, false));
+        cfg.validate().unwrap();
+
+        // 4. Explicit require_majority = Some(true) + worker_enabled = false + cluster.membership = false -> allowed.
+        cfg.summary.require_majority = Some(true);
+        cfg.summary.worker_enabled = false;
         cfg.validate().unwrap();
     }
 }
