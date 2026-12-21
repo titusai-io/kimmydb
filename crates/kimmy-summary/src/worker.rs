@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use bson::Bson;
 use kimmy_cluster::{MajorityStatus, Members};
 use kimmy_core::{
-    CollectionId, DocId, Hlc, OpKind, OplogEntry, ResumeToken, Stamp, SummaryConfig,
+    CollectionId, DocId, OpKind, OplogEntry, ResumeToken, Stamp, SummaryConfig,
     SummaryProviderConfig, SummarySet, summary_meta,
 };
 use kimmy_storage::class_step;
@@ -457,6 +457,10 @@ pub struct SummaryWorker {
     last_reconcile_sweep: Instant,
     has_persisted_position: bool,
     semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    opened: Arc<Mutex<Vec<WatchOptions>>>,
+    #[cfg(test)]
+    oplog_entries_seen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SummaryWorker {
@@ -489,6 +493,10 @@ impl SummaryWorker {
             last_reconcile_sweep: Instant::now(),
             has_persisted_position: false,
             semaphore: Arc::new(Semaphore::new(max_calls)),
+            #[cfg(test)]
+            opened: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            oplog_entries_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -524,6 +532,16 @@ impl SummaryWorker {
 
     pub fn set_metrics(&mut self, metrics: Arc<SummaryMetrics>) {
         self.metrics = metrics;
+    }
+
+    #[cfg(test)]
+    fn opened_watches(&self) -> Arc<Mutex<Vec<WatchOptions>>> {
+        Arc::clone(&self.opened)
+    }
+
+    #[cfg(test)]
+    fn oplog_entries_seen(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.oplog_entries_seen)
     }
 
     fn is_owner_of(&self, db: &str, collection: &str) -> bool {
@@ -568,26 +586,29 @@ impl SummaryWorker {
         self.has_persisted_position = resume.is_some();
         let mut recovering = false;
 
-        // Initial ownership discovery & reconcile scheduling.
-        self.refresh_ownership(Instant::now(), true)?;
-
         loop {
             if self.shutdown.has_begun() {
                 return Ok(());
             }
 
+            // Never scan the entire oplog from `Hlc::ZERO` when `resume.is_none()`.
+            // Instead, open the change stream at the current oplog tail (`start_at: None`)
+            // first so every subsequent DDL and write is observed live, and then run
+            // `refresh_ownership` to discover and reconcile only summary-enabled collections.
             let options = WatchOptions {
                 resume_after: resume.clone(),
-                start_at: resume.is_none().then_some(Hlc::ZERO),
+                start_at: None,
                 reader: Reader::WakeUp,
             };
+            #[cfg(test)]
+            let opened_options = options.clone();
             let mut stream = match self.engine.watch(WatchScope::Cluster, options) {
                 Ok(stream) => stream,
                 Err(e) if is_lost_position(&e) && resume.is_some() => {
                     warn!(
                         error = %e,
-                        "summary worker's recorded oplog position expired; restarting from oldest \
-                         retained entry and reconciling owned collections"
+                        "summary worker's recorded oplog position expired; reopening at oplog \
+                         tail and reconciling owned collections"
                     );
                     resume = None;
                     recovering = true;
@@ -599,10 +620,14 @@ impl SummaryWorker {
                     return Err(err);
                 }
             };
+            #[cfg(test)]
+            self.opened.lock().push(opened_options);
 
             info!(resumed = resume.is_some(), recovering, "summary worker started");
+            let now = Instant::now();
+            self.refresh_ownership(now, true)?;
             if std::mem::take(&mut recovering) {
-                self.schedule_reconcile_all_owned(Instant::now());
+                self.schedule_reconcile_all_owned(now);
             }
 
             match self.drive(&mut stream).await {
@@ -613,7 +638,8 @@ impl SummaryWorker {
                 Ok(DriveExit::Invalidated(reason)) => {
                     warn!(
                         ?reason,
-                        "summary change stream invalidated; reconciling owned collections"
+                        "summary change stream invalidated; reopening at oplog tail and \
+                         reconciling owned collections"
                     );
                     resume = None;
                     recovering = true;
@@ -745,6 +771,9 @@ impl SummaryWorker {
                     class_step::phase(class_step::Phase::Local);
                     match event {
                         Some(ChangeEvent::Change { entry, token, .. }) => {
+                            #[cfg(test)]
+                            self.oplog_entries_seen
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             self.handle_oplog_entry(&entry, Instant::now())?;
                             pending_token = Some(token);
                             token_held_since.get_or_insert_with(Instant::now);
@@ -1854,7 +1883,7 @@ mod tests {
 
     use bson::doc;
     use kimmy_core::{
-        Epoch, MergePolicy, NodeId, OpKind, OplogEntry, SummaryCompactionConfig,
+        Epoch, Hlc, MergePolicy, NodeId, OpKind, OplogEntry, SummaryCompactionConfig,
         SummaryProviderConfig,
     };
 
@@ -1938,8 +1967,10 @@ mod tests {
             SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
         worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
         let metrics = worker.metrics();
+        let opened = worker.opened_watches();
 
         let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
 
         // Insert doc 1 in group "c1" + ungrouped doc (missing conv).
         engine
@@ -2211,7 +2242,9 @@ mod tests {
             }
         }));
         let metrics = worker.metrics();
+        let opened = worker.opened_watches();
         let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
 
         engine.insert(&coll, doc! { "_id": "p1", "seq": 1, "text": "during partition" }).unwrap();
 
@@ -2675,7 +2708,9 @@ mod tests {
         worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
         worker.set_owner_check(Arc::new(move |_| owned_check.load(Ordering::SeqCst)));
         let metrics = worker.metrics();
+        let opened = worker.opened_watches();
         let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
 
         engine.insert(&coll, doc! { "_id": "o1", "seq": 1, "text": "not owned yet" }).unwrap();
         wait_until(Duration::from_secs(5), || metrics.snapshot().skipped_not_owned >= 1).await;
@@ -2946,6 +2981,164 @@ mod tests {
         engine.configure_summaries("app", "plain", summary_config(None, 10, 20, 600)).unwrap();
         wait_until(Duration::from_secs(5), || {
             engine.consumer_position(CONSUMER).unwrap().is_some()
+        })
+        .await;
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_restart_without_summary_collections_does_not_replay_historical_oplog() {
+        let (engine, _dir) = test_engine();
+        let plain = engine.create_collection("app", "plain").unwrap();
+        for i in 0..500 {
+            engine
+                .insert(
+                    &plain,
+                    doc! { "_id": format!("d{i}"), "seq": i, "text": format!("historical {i}") },
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.consumer_position(CONSUMER).unwrap(), None);
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
+        let seen = worker.oplog_entries_seen();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+        // Give the worker several ticks to prove it stays idle at tail with zero historical replay.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        {
+            let watches = opened.lock();
+            assert_eq!(watches.len(), 1);
+            assert_eq!(watches[0].resume_after, None);
+            assert_eq!(
+                watches[0].start_at, None,
+                "cold start without resume token must open at oplog tail, never Hlc::ZERO"
+            );
+        }
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            0,
+            "cold restart without summary collections must replay 0 historical oplog entries"
+        );
+        assert_eq!(engine.consumer_position(CONSUMER).unwrap(), None);
+        assert_eq!(provider.call_count(), 0);
+
+        // Live ConfigureSummaries + insert after startup is observed promptly via the tail stream.
+        let chats = engine.create_collection("app", "chats").unwrap();
+        engine.configure_summaries("app", "chats", summary_config(None, 10, 20, 600)).unwrap();
+        let shadow = engine.summary_collection("app", "chats").unwrap().unwrap();
+        engine.insert(&chats, doc! { "_id": "live1", "seq": 1, "text": "hello live" }).unwrap();
+
+        let all_id = DocId::String("__all".into());
+        wait_until(Duration::from_secs(5), || {
+            engine
+                .get(&shadow, &all_id)
+                .unwrap()
+                .is_some_and(|d| d.get_str("status").ok() == Some("current"))
+                && engine.consumer_position(CONSUMER).unwrap().is_some()
+        })
+        .await;
+        assert!(
+            seen.load(Ordering::Relaxed) < 20,
+            "only live post-startup oplog entries should be seen, got {}",
+            seen.load(Ordering::Relaxed)
+        );
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_start_with_preexisting_summary_collection_reconciles_without_hlc_zero_replay() {
+        let (engine, _dir) = test_engine();
+        // Seed unrelated historical oplog entries while the worker is stopped.
+        let noise = engine.create_collection("app", "noise").unwrap();
+        for i in 0..200 {
+            engine
+                .insert(&noise, doc! { "_id": format!("n{i}"), "text": format!("unrelated {i}") })
+                .unwrap();
+        }
+
+        // Configure summaries and insert pre-existing docs while the worker is stopped.
+        let chats = engine.create_collection("app", "chats").unwrap();
+        engine
+            .configure_summaries("app", "chats", summary_config(Some("conv"), 10, 20, 600))
+            .unwrap();
+        let shadow = engine.summary_collection("app", "chats").unwrap().unwrap();
+        for i in 0..3 {
+            engine
+                .insert(
+                    &chats,
+                    doc! { "_id": format!("a{i}"), "conv": "g1", "seq": i, "text": format!("g1 {i}") },
+                )
+                .unwrap();
+        }
+        for i in 0..2 {
+            engine
+                .insert(
+                    &chats,
+                    doc! { "_id": format!("b{i}"), "conv": "g2", "seq": i, "text": format!("g2 {i}") },
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.consumer_position(CONSUMER).unwrap(), None);
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
+        let seen = worker.oplog_entries_seen();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        let g1 = DocId::String("g1".into());
+        let g2 = DocId::String("g2".into());
+        wait_until(Duration::from_secs(5), || {
+            let g1_count = engine.get(&shadow, &g1).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            });
+            let g2_count = engine.get(&shadow, &g2).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            });
+            g1_count == Some(3) && g2_count == Some(2)
+        })
+        .await;
+
+        {
+            let watches = opened.lock();
+            assert_eq!(watches.len(), 1);
+            assert_eq!(watches[0].resume_after, None);
+            assert_eq!(
+                watches[0].start_at, None,
+                "cold start must open at oplog tail and reconcile summary collections directly"
+            );
+        }
+        // Only the self-authored summary shadow writes (at most a handful) should appear on the
+        // tail stream — never the 200+ historical oplog entries.
+        assert!(
+            seen.load(Ordering::Relaxed) < 20,
+            "must not replay historical oplog entries from Hlc::ZERO, saw {}",
+            seen.load(Ordering::Relaxed)
+        );
+
+        // Subsequent live writes after startup are picked up via the tail watch stream.
+        engine
+            .insert(&chats, doc! { "_id": "a3", "conv": "g1", "seq": 3, "text": "live append" })
+            .unwrap();
+        wait_until(Duration::from_secs(5), || {
+            engine.get(&shadow, &g1).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            }) == Some(4)
         })
         .await;
 
