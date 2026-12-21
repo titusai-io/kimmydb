@@ -455,6 +455,7 @@ pub struct SummaryWorker {
     last_majority_defer_at: Option<Instant>,
     last_ownership_tick: Option<Instant>,
     last_reconcile_sweep: Instant,
+    has_persisted_position: bool,
     semaphore: Arc<Semaphore>,
 }
 
@@ -486,6 +487,7 @@ impl SummaryWorker {
             last_majority_defer_at: None,
             last_ownership_tick: None,
             last_reconcile_sweep: Instant::now(),
+            has_persisted_position: false,
             semaphore: Arc::new(Semaphore::new(max_calls)),
         }
     }
@@ -546,9 +548,24 @@ impl SummaryWorker {
         self.metrics.set_stale_groups(total as u64);
     }
 
+    /// Persist `consumer_position:summary-worker` only when at least one
+    /// summary-enabled collection is tracked or a position row already exists
+    /// in `META`. Stores without summaries avoid needless write transactions on
+    /// idle and newly upgraded nodes; enabling summaries adds the collection to
+    /// `self.collections` and reconciles immediately.
+    fn persist_position(&mut self, token: ResumeToken) -> Result<()> {
+        if self.collections.is_empty() && !self.has_persisted_position {
+            return Ok(());
+        }
+        kimmy_storage::blocking(|| self.engine.put_consumer_position(CONSUMER, token))?;
+        self.has_persisted_position = true;
+        Ok(())
+    }
+
     /// Run the summary worker until [`Shutdown`] begins or an unrecoverable storage error occurs.
     pub async fn run(&mut self) -> Result<()> {
         let mut resume = stored_position(&self.engine)?;
+        self.has_persisted_position = resume.is_some();
         let mut recovering = false;
 
         // Initial ownership discovery & reconcile scheduling.
@@ -623,9 +640,7 @@ impl SummaryWorker {
             if self.shutdown.has_begun() {
                 join_set.shutdown().await;
                 if let Some(tok) = pending_token.take() {
-                    let _ = kimmy_storage::blocking(|| {
-                        self.engine.put_consumer_position(CONSUMER, tok)
-                    });
+                    let _ = self.persist_position(tok);
                 }
                 return Ok(DriveExit::Shutdown);
             }
@@ -668,7 +683,7 @@ impl SummaryWorker {
                 && let Some(tok) = pending_token.take()
             {
                 class_step::phase(class_step::Phase::Local);
-                kimmy_storage::blocking(|| self.engine.put_consumer_position(CONSUMER, tok))?;
+                self.persist_position(tok)?;
                 token_held_since = None;
                 self.metrics.progressed();
                 class_step::beat();
@@ -699,9 +714,7 @@ impl SummaryWorker {
                 _ = self.shutdown.wait_begun() => {
                     join_set.shutdown().await;
                     if let Some(tok) = pending_token.take() {
-                        let _ = kimmy_storage::blocking(|| {
-                            self.engine.put_consumer_position(CONSUMER, tok)
-                        });
+                        let _ = self.persist_position(tok);
                     }
                     return Ok(DriveExit::Shutdown);
                 }
@@ -744,9 +757,7 @@ impl SummaryWorker {
                                 st.in_flight.clear();
                             }
                             if let Some(tok) = pending_token.take() {
-                                kimmy_storage::blocking(|| {
-                                    self.engine.put_consumer_position(CONSUMER, tok)
-                                })?;
+                                self.persist_position(tok)?;
                             }
                             return Ok(DriveExit::Invalidated(reason));
                         }
@@ -765,9 +776,7 @@ impl SummaryWorker {
                                 pending_token = Some(tok);
                             }
                             if let Some(tok) = pending_token.take() {
-                                kimmy_storage::blocking(|| {
-                                    self.engine.put_consumer_position(CONSUMER, tok)
-                                })?;
+                                self.persist_position(tok)?;
                             }
                             let cause = stream.ended_by().map_or_else(
                                 || "change stream closed with no error recorded".to_string(),
@@ -785,9 +794,7 @@ impl SummaryWorker {
                     }
                     if let Some(tok) = pending_token.take() {
                         class_step::phase(class_step::Phase::Local);
-                        kimmy_storage::blocking(|| {
-                            self.engine.put_consumer_position(CONSUMER, tok)
-                        })?;
+                        self.persist_position(tok)?;
                         token_held_since = None;
                     }
                     self.metrics.progressed();
@@ -2906,6 +2913,41 @@ mod tests {
             ungrouped_before,
             "older-stamp peer write missing group_by in entry.body must not be counted as ungrouped"
         );
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_store_without_summaries_writes_no_consumer_position() {
+        let (engine, _dir) = test_engine();
+        let coll = engine.create_collection("app", "plain").unwrap();
+        engine.insert(&coll, doc! { "_id": "d1", "text": "no summaries configured" }).unwrap();
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        // Wait past several position_wait intervals while writes arrive on a non-summary collection.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        engine.insert(&coll, doc! { "_id": "d2", "text": "still no summaries" }).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(
+            engine.consumer_position(CONSUMER).unwrap(),
+            None,
+            "stores without summary-enabled collections must not persist a consumer position row"
+        );
+
+        // Once summaries are enabled, consumer_position is persisted normally.
+        engine.configure_summaries("app", "plain", summary_config(None, 10, 20, 600)).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            engine.consumer_position(CONSUMER).unwrap().is_some()
+        })
+        .await;
 
         shutdown.begin();
         handle.await.unwrap().unwrap();

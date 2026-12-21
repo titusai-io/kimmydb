@@ -18,6 +18,11 @@ const PHYSICAL_BY_NAME: &[(&str, usize, &str)] = &[
     ("durable_cursors.rs", 1, "the durable cursor registry: an internal collection"),
     ("dispatch.rs", 6, "the webhook registry and its progress rows: internal collections"),
     (
+        "summaries.rs",
+        2,
+        "the summary shadow collection, addressed by its derived physical name after the source collection was resolved through the door",
+    ),
+    (
         "vectors.rs",
         2,
         "the shadow collection and the vector configuration, addressed by derived physical names",
@@ -68,6 +73,12 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
         "exec.rs",
         2,
         "the door itself; a sink's target, a write, below the refusal of a shadow's name",
+    ),
+    (
+        ".vector_collection(",
+        "summaries.rs",
+        1,
+        "disabling summaries with drop_summaries reads only the nested vector shadow's id to invalidate its in-memory graph; serves no vectors",
     ),
     (
         ".vector_collection(",
