@@ -36,6 +36,10 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum error response body bytes retained in error diagnostics.
 const MAX_ERROR_BODY_BYTES: usize = 512;
 
+/// Hard upper bound on a single HTTP response body from an LLM provider (8 MiB), preventing a
+/// misbehaving or malicious endpoint from exhausting worker memory.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// One chat message sent to a summary LLM provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -282,30 +286,20 @@ impl SummaryProvider for OpenAiChatProvider {
 
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        let body_text = tokio::select! {
-            biased;
-            _ = shutdown.wait_begun() => return Err(SummaryError::Cancelled),
-            res = response.text() => res,
-        }
-        .map_err(|e| {
-            let (kind, detail) = describe_reqwest_error(&e);
-            SummaryError::Transport { provider: self.name(), kind, detail }
-        })?;
+        let body_text = read_bounded_body(
+            response,
+            if status.is_success() { MAX_RESPONSE_BODY_BYTES } else { MAX_ERROR_BODY_BYTES },
+            status.is_success(),
+            self.name(),
+            shutdown,
+        )
+        .await?;
 
         if !status.is_success() {
-            let detail = if body_text.len() > MAX_ERROR_BODY_BYTES {
-                let mut end = MAX_ERROR_BODY_BYTES;
-                while !body_text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...", &body_text[..end])
-            } else {
-                body_text
-            };
             return Err(SummaryError::ProviderRejected {
                 provider: self.name(),
                 status: status.as_u16(),
-                detail,
+                detail: body_text,
                 retry_after,
             });
         }
@@ -350,12 +344,16 @@ impl SummaryProvider for OpenAiChatProvider {
 
 /// Resolve and construct a concrete [`SummaryProvider`] under `policy`.
 ///
-/// Enforces key-env and endpoint policy before reading the environment variable so a denied
-/// variable name is never even touched.
+/// Enforces `endpoints_locked`, key-env allowlist/denylist, and endpoint policy before reading
+/// any environment variable so a denied variable or inline endpoint under lock is never used,
+/// even if the configuration arrived via replication from a member with a looser policy.
 pub fn build_provider(
     config: &SummaryProviderConfig,
     policy: &SummaryPolicy,
 ) -> Result<Arc<dyn SummaryProvider>> {
+    if policy.locked() && !matches!(config, SummaryProviderConfig::Profile { .. }) {
+        return Err(map_policy_error(PolicyError::Locked { kind: config.name() }, config.name()));
+    }
     let resolved = policy.resolve(config).map_err(|e| map_policy_error(e, config.name()))?;
     policy.check_provider(resolved).map_err(|e| map_policy_error(e, resolved.name()))?;
 
@@ -378,6 +376,49 @@ pub fn build_provider(
             Err(SummaryError::UnknownProfile { name: name.clone() })
         }
     }
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    fail_on_overflow: bool,
+    provider: &'static str,
+    shutdown: &Shutdown,
+) -> Result<String> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.wait_begun() => return Err(SummaryError::Cancelled),
+            chunk = response.chunk() => chunk,
+        }
+        .map_err(|e| {
+            let (kind, detail) = describe_reqwest_error(&e);
+            SummaryError::Transport { provider, kind, detail }
+        })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > limit {
+            if fail_on_overflow {
+                return Err(SummaryError::MalformedResponse {
+                    provider,
+                    detail: format!("response body exceeded maximum size of {limit} bytes"),
+                });
+            }
+            let remaining = limit.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("...");
+    }
+    Ok(text)
 }
 
 /// Custom handler callback for [`FakeSummaryProvider`].
@@ -769,5 +810,44 @@ mod tests {
         let err = p.complete(&req, &shutdown).await.unwrap_err();
         assert!(matches!(err, SummaryError::Cancelled));
         assert!(start.elapsed() < Duration::from_secs(2), "must cancel promptly");
+    }
+
+    #[tokio::test]
+    async fn openai_provider_rejects_oversized_response_body() {
+        let oversized = "x".repeat(MAX_RESPONSE_BODY_BYTES + 1024);
+        let (ep, _) = spawn_mock_server("200 OK", "", oversized, None).await;
+        let p =
+            OpenAiChatProvider::with_api_key(&ep, "m".into(), "k".into(), None, loopback_egress());
+        let req = CompletionRequest {
+            messages: vec![ChatMessage::user("hi")],
+            output_schema: None,
+            max_output_tokens: None,
+        };
+        let err = p.complete(&req, &Shutdown::new()).await.unwrap_err();
+        assert!(matches!(err, SummaryError::MalformedResponse { .. }), "got {err:?}");
+        assert!(err.is_permanent());
+    }
+
+    #[test]
+    fn build_provider_enforces_endpoints_locked_against_inline_configs() {
+        let locked = SummaryPolicy::new(
+            crate::policy::default_allowed_key_env(),
+            Vec::new(),
+            true,
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let inline = SummaryProviderConfig::OpenAi {
+            model: "gpt-4o-mini".into(),
+            endpoint: None,
+            api_key_env: "OPENAI_API_KEY".into(),
+            max_output_tokens: None,
+        };
+        let err = match build_provider(&inline, &locked) {
+            Ok(_) => panic!("locked policy must refuse inline provider config at use time"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, SummaryError::PolicyRefused(_)), "got {err:?}");
+        assert!(err.is_permanent());
     }
 }

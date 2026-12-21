@@ -591,6 +591,35 @@ pub async fn execute_compaction<G: FoldGate>(
                     Bson::String(s) => s,
                     other => serde_json::to_string(&bson_to_plain_json(&other)).unwrap_or_default(),
                 };
+                // Guard multi-batch incremental fold (ADR-290 §4.5): if an intermediate summary
+                // expands to >= budget / 2 (or leaves < MIN_CHUNK_CHARS for the next batch), fall
+                // back to full hierarchical tree folding instead of exceeding max_input_chars.
+                let running_chars = running.chars().count();
+                if running_chars >= budget / 2
+                    || budget.saturating_sub(running_chars) < MIN_CHUNK_CHARS
+                {
+                    let summary = run_full_compaction(
+                        all_records,
+                        config,
+                        instructions,
+                        &system_prompt_final,
+                        plain_schema,
+                        compiled_schema.as_ref(),
+                        max_output_tokens,
+                        budget,
+                        provider,
+                        shutdown,
+                        gate,
+                        &mut calls_used,
+                    )
+                    .await?;
+                    return Ok(CompactionOutput {
+                        summary,
+                        mode: CompactionMode::Full,
+                        incremental_count: 0,
+                        calls_made: calls_used,
+                    });
+                }
             }
 
             unreachable!("non-empty newly_arrived produces at least one batch")
@@ -973,6 +1002,42 @@ mod tests {
         assert_eq!(out.mode, CompactionMode::Full);
         assert_eq!(out.incremental_count, 0);
         assert_eq!(out.summary, Bson::String("fresh full summary".into()));
+    }
+
+    #[tokio::test]
+    async fn multi_batch_incremental_falls_back_to_full_when_intermediate_expands() {
+        let cfg = base_config(1_400); // budget ~= 1100; prev_chars = 50 (< budget/2)
+        // Two newly arrived records that force 2 incremental batches (~700 chars each).
+        let r1 = make_source("d1", &"a".repeat(650), 100);
+        let r2 = make_source("d2", &"b".repeat(650), 200);
+        let plan = CompactionPlan::Incremental {
+            standing_stamp: r1.view.stamp,
+            previous_summary: Bson::String("short prev".into()),
+            previous_incremental_count: 2,
+            newly_arrived: vec![r1.clone(), r2.clone()],
+            all_records: vec![r1, r2],
+            target_coverage: compute_coverage(&[]),
+        };
+        let provider = FakeSummaryProvider::new();
+        // First intermediate incremental call returns an expanded 700-char string (>= budget/2),
+        // triggering fallback to full tree compaction!
+        provider.push_content("E".repeat(700));
+        provider.set_handler(Arc::new(|req| {
+            let is_synth = req.messages.iter().any(|m| m.content.contains("Synthesize"));
+            let content = if is_synth {
+                "full fallback summary".to_string()
+            } else {
+                "compact chunk".to_string()
+            };
+            Ok(CompletionResponse { content, usage: TokenUsage::default() })
+        }));
+        let shutdown = Shutdown::new();
+        let mut gate = UnboundedGate::default();
+        let out = execute_compaction(&plan, &cfg, &provider, &shutdown, &mut gate).await.unwrap();
+        assert_eq!(out.mode, CompactionMode::Full);
+        assert_eq!(out.incremental_count, 0);
+        assert_eq!(out.summary, Bson::String("full fallback summary".into()));
+        assert_eq!(gate.hierarchical_folds, 1);
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bson::{Bson, Document};
+use bson::Bson;
 use kimmy_cluster::{MajorityStatus, Members};
 use kimmy_core::{
     CollectionId, DocId, Hlc, OpKind, OplogEntry, ResumeToken, Stamp, SummaryConfig,
@@ -26,7 +26,7 @@ use kimmy_task::Shutdown;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::coverage::{
     CompactionMode, CompactionPlan, GroupCoverage, GroupKeyResult, SourceRecord, StandingSummary,
@@ -228,6 +228,12 @@ impl TokenBucket {
             Err(Duration::from_secs_f64(wait_secs))
         }
     }
+
+    /// Refund one pre-acquired token when a dispatched task completed without calling the LLM
+    /// (e.g. `NoOp`, `DeleteEmpty`, `SuppressedPermanent`, or early race skip).
+    fn refund_one(&mut self) {
+        self.tokens = (self.tokens + 1.0).min(self.capacity);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,7 +249,10 @@ struct CollectionState {
     reconcile_due_at: Option<Instant>,
     rate_limiter: Arc<Mutex<TokenBucket>>,
     rate_limited_until: Option<Instant>,
-    consecutive_retryable_failures: u32,
+    /// Collection-wide consecutive retryable provider/storage failures driving backoff delay.
+    backoff_failures: u32,
+    /// Per-group consecutive retryable provider failures driving write-once `"stale"` at >= 3.
+    group_retryable_failures: HashMap<DocId, u32>,
     backoff_until: Option<Instant>,
     stale_groups: HashSet<DocId>,
     /// Suppressed permanent failures: `group_id -> (live_source_digest, config_fingerprint)`.
@@ -259,7 +268,8 @@ impl CollectionState {
             reconcile_due_at: None,
             rate_limiter: Arc::new(Mutex::new(TokenBucket::new(max_calls_per_minute, now))),
             rate_limited_until: None,
-            consecutive_retryable_failures: 0,
+            backoff_failures: 0,
+            group_retryable_failures: HashMap::new(),
             backoff_until: None,
             stale_groups: HashSet::new(),
             permanent_error_cache: HashMap::new(),
@@ -311,6 +321,7 @@ enum GroupResult {
     Cancelled,
     RetryableFailure(Box<RetryableFailureDetail>),
     PermanentFailure { live_digest: u128, config_fingerprint: u64, error: SummaryError },
+    StorageFailure(SummaryError),
 }
 
 /// Gate passed into [`execute_compaction`] that re-checks shutdown, ownership, majority visibility,
@@ -331,11 +342,10 @@ struct WorkerFoldGate {
     first_call_permitted: bool,
 }
 
-#[async_trait]
-impl FoldGate for WorkerFoldGate {
-    type CallGuard = OwnedSemaphorePermit;
-
-    async fn before_call(&mut self) -> Result<Self::CallGuard> {
+impl WorkerFoldGate {
+    /// Re-verify shutdown, ownership, majority visibility, and standing collection/config
+    /// incarnation before issuing any outbound LLM call.
+    async fn check_guards(&self) -> Result<()> {
         if self.shutdown.has_begun() {
             return Err(SummaryError::Cancelled);
         }
@@ -351,7 +361,6 @@ impl FoldGate for WorkerFoldGate {
             return Err(SummaryError::Cancelled);
         }
 
-        // Verify standing collection & config fingerprint still match before spending another call.
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let coll = self.collection.clone();
@@ -370,9 +379,20 @@ impl FoldGate for WorkerFoldGate {
         if !still_valid {
             return Err(SummaryError::Cancelled);
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FoldGate for WorkerFoldGate {
+    type CallGuard = OwnedSemaphorePermit;
+
+    async fn before_call(&mut self) -> Result<Self::CallGuard> {
+        self.check_guards().await?;
 
         // First call's rate-limit token was already consumed by the main loop before dispatch;
-        // subsequent calls inside a multi-batch fold or corrective retry draw from the bucket here.
+        // subsequent calls inside a multi-batch fold or corrective retry draw from the bucket here
+        // and re-check all guards after waking from any rate-limit sleep (SHOULD-2).
         if self.first_call_permitted {
             self.first_call_permitted = false;
         } else {
@@ -390,6 +410,7 @@ impl FoldGate for WorkerFoldGate {
                             _ = self.shutdown.wait_begun() => return Err(SummaryError::Cancelled),
                             _ = tokio::time::sleep(delay) => {}
                         }
+                        self.check_guards().await?;
                     }
                 }
             }
@@ -402,6 +423,7 @@ impl FoldGate for WorkerFoldGate {
                 res.map_err(|_| SummaryError::Cancelled)?
             }
         };
+        self.check_guards().await?;
         Ok(permit)
     }
 
@@ -592,6 +614,7 @@ impl SummaryWorker {
 
     async fn drive(&mut self, stream: &mut kimmy_storage::ChangeStream) -> Result<DriveExit> {
         let mut join_set: JoinSet<GroupTaskOutcome> = JoinSet::new();
+        let mut in_flight_tasks: HashMap<tokio::task::Id, (CollectionKey, DocId)> = HashMap::new();
         let mut pending_token: Option<ResumeToken> = None;
         let mut token_held_since: Option<Instant> = None;
 
@@ -599,7 +622,9 @@ impl SummaryWorker {
             if self.shutdown.has_begun() {
                 join_set.shutdown().await;
                 if let Some(tok) = pending_token.take() {
-                    let _ = self.engine.put_consumer_position(CONSUMER, tok);
+                    let _ = kimmy_storage::blocking(|| {
+                        self.engine.put_consumer_position(CONSUMER, tok)
+                    });
                 }
                 return Ok(DriveExit::Shutdown);
             }
@@ -642,7 +667,7 @@ impl SummaryWorker {
                 && let Some(tok) = pending_token.take()
             {
                 class_step::phase(class_step::Phase::Local);
-                self.engine.put_consumer_position(CONSUMER, tok)?;
+                kimmy_storage::blocking(|| self.engine.put_consumer_position(CONSUMER, tok))?;
                 token_held_since = None;
                 self.metrics.progressed();
                 class_step::beat();
@@ -652,7 +677,7 @@ impl SummaryWorker {
             if blocked {
                 self.note_deferred_if_due(now);
             } else {
-                self.dispatch_due_groups(now, &mut join_set)?;
+                self.dispatch_due_groups(now, &mut join_set, &mut in_flight_tasks)?;
             }
 
             // 6. Compute next wake deadline and set ADR-213 phase cleanly from the main loop.
@@ -673,20 +698,28 @@ impl SummaryWorker {
                 _ = self.shutdown.wait_begun() => {
                     join_set.shutdown().await;
                     if let Some(tok) = pending_token.take() {
-                        let _ = self.engine.put_consumer_position(CONSUMER, tok);
+                        let _ = kimmy_storage::blocking(|| {
+                            self.engine.put_consumer_position(CONSUMER, tok)
+                        });
                     }
                     return Ok(DriveExit::Shutdown);
                 }
 
-                Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
+                Some(joined) = join_set.join_next_with_id(), if !join_set.is_empty() => {
                     class_step::phase(class_step::Phase::Local);
                     match joined {
-                        Ok(outcome) => {
+                        Ok((task_id, outcome)) => {
+                            in_flight_tasks.remove(&task_id);
                             self.handle_task_outcome(outcome)?;
                             self.metrics.progressed();
                             class_step::beat();
                         }
                         Err(join_err) => {
+                            if let Some((key, gid)) = in_flight_tasks.remove(&join_err.id())
+                                && let Some(st) = self.collections.get_mut(&key)
+                            {
+                                st.in_flight.remove(&gid);
+                            }
                             if !join_err.is_cancelled() {
                                 warn!(error = %join_err, "summary group task panicked");
                             }
@@ -705,13 +738,17 @@ impl SummaryWorker {
                         }
                         Some(ChangeEvent::Invalidate { reason }) => {
                             join_set.shutdown().await;
+                            in_flight_tasks.clear();
                             if let Some(tok) = pending_token.take() {
-                                self.engine.put_consumer_position(CONSUMER, tok)?;
+                                kimmy_storage::blocking(|| {
+                                    self.engine.put_consumer_position(CONSUMER, tok)
+                                })?;
                             }
                             return Ok(DriveExit::Invalidated(reason));
                         }
                         None => {
                             join_set.shutdown().await;
+                            in_flight_tasks.clear();
                             if self.shutdown.has_begun()
                                 || self.engine.walk_stop(WalkScope::Background).is_some()
                             {
@@ -721,7 +758,9 @@ impl SummaryWorker {
                                 pending_token = Some(tok);
                             }
                             if let Some(tok) = pending_token.take() {
-                                self.engine.put_consumer_position(CONSUMER, tok)?;
+                                kimmy_storage::blocking(|| {
+                                    self.engine.put_consumer_position(CONSUMER, tok)
+                                })?;
                             }
                             let cause = stream.ended_by().map_or_else(
                                 || "change stream closed with no error recorded".to_string(),
@@ -739,7 +778,9 @@ impl SummaryWorker {
                     }
                     if let Some(tok) = pending_token.take() {
                         class_step::phase(class_step::Phase::Local);
-                        self.engine.put_consumer_position(CONSUMER, tok)?;
+                        kimmy_storage::blocking(|| {
+                            self.engine.put_consumer_position(CONSUMER, tok)
+                        })?;
                         token_held_since = None;
                     }
                     self.metrics.progressed();
@@ -806,45 +847,48 @@ impl SummaryWorker {
 
     fn refresh_ownership(&mut self, now: Instant, initial: bool) -> Result<()> {
         self.last_ownership_tick = Some(now);
-        let dbs = self.engine.list_databases()?;
+        let enabled_colls = kimmy_storage::blocking(|| -> Result<Vec<_>> {
+            let mut out = Vec::new();
+            for db in self.engine.list_databases()? {
+                out.extend(self.engine.summary_enabled_collections(&db.name)?);
+            }
+            Ok(out)
+        })?;
         let mut currently_enabled = HashSet::new();
         let mut owned_count = 0u64;
 
-        for db in dbs {
-            let colls = self.engine.summary_enabled_collections(&db.name)?;
-            for coll in colls {
-                let key = CollectionKey::new(&coll.db, &coll.name);
-                currently_enabled.insert(key.clone());
-                if self.is_owner_of(&coll.db, &coll.name) {
-                    owned_count += 1;
-                    let since = *self.owned_since.entry(key.clone()).or_insert(now);
-                    let settle_done = self.am_owner.is_none()
-                        || now.saturating_duration_since(since) >= self.config.ownership_settle;
-                    if settle_done && self.settled_owned.insert(key.clone()) {
-                        let max_cpm =
-                            coll.summary.as_ref().map_or(30, |c| c.compaction.max_calls_per_minute);
-                        let st = self
-                            .collections
-                            .entry(key)
-                            .or_insert_with(|| CollectionState::new(max_cpm, now));
-                        st.schedule_reconcile(now);
-                    } else if initial && self.am_owner.is_none() {
-                        let max_cpm =
-                            coll.summary.as_ref().map_or(30, |c| c.compaction.max_calls_per_minute);
-                        let st = self
-                            .collections
-                            .entry(key)
-                            .or_insert_with(|| CollectionState::new(max_cpm, now));
-                        st.schedule_reconcile(now);
-                    }
-                } else {
-                    self.owned_since.remove(&key);
-                    self.settled_owned.remove(&key);
-                    if let Some(st) = self.collections.get_mut(&key) {
-                        st.dirty_groups.clear();
-                        st.needs_reconcile = false;
-                        st.reconcile_due_at = None;
-                    }
+        for coll in enabled_colls {
+            let key = CollectionKey::new(&coll.db, &coll.name);
+            currently_enabled.insert(key.clone());
+            if self.is_owner_of(&coll.db, &coll.name) {
+                owned_count += 1;
+                let since = *self.owned_since.entry(key.clone()).or_insert(now);
+                let settle_done = self.am_owner.is_none()
+                    || now.saturating_duration_since(since) >= self.config.ownership_settle;
+                if settle_done && self.settled_owned.insert(key.clone()) {
+                    let max_cpm =
+                        coll.summary.as_ref().map_or(30, |c| c.compaction.max_calls_per_minute);
+                    let st = self
+                        .collections
+                        .entry(key)
+                        .or_insert_with(|| CollectionState::new(max_cpm, now));
+                    st.schedule_reconcile(now);
+                } else if initial && self.am_owner.is_none() {
+                    let max_cpm =
+                        coll.summary.as_ref().map_or(30, |c| c.compaction.max_calls_per_minute);
+                    let st = self
+                        .collections
+                        .entry(key)
+                        .or_insert_with(|| CollectionState::new(max_cpm, now));
+                    st.schedule_reconcile(now);
+                }
+            } else {
+                self.owned_since.remove(&key);
+                self.settled_owned.remove(&key);
+                if let Some(st) = self.collections.get_mut(&key) {
+                    st.dirty_groups.clear();
+                    st.needs_reconcile = false;
+                    st.reconcile_due_at = None;
                 }
             }
         }
@@ -884,13 +928,16 @@ impl SummaryWorker {
                                 .lock()
                                 .update_rate(cfg.compaction.max_calls_per_minute, now);
                             st.permanent_error_cache.clear();
-                            st.consecutive_retryable_failures = 0;
+                            st.backoff_failures = 0;
+                            st.group_retryable_failures.clear();
+                            st.stale_groups.clear();
                             st.backoff_until = None;
                             st.schedule_reconcile(now);
                             self.owned_since.entry(key.clone()).or_insert(now);
                             if self.am_owner.is_none() {
                                 self.settled_owned.insert(key);
                             }
+                            self.update_stale_gauge();
                         }
                     } else {
                         self.collections.remove(&key);
@@ -910,7 +957,9 @@ impl SummaryWorker {
             _ => return Ok(()),
         }
 
-        let Some(coll) = self.engine.collection_by_id(entry.collection)? else {
+        let Some(coll) =
+            kimmy_storage::blocking(|| self.engine.collection_by_id(entry.collection))?
+        else {
             return Ok(());
         };
 
@@ -927,7 +976,9 @@ impl SummaryWorker {
             let Some(group_id) = entry.doc_id.clone() else {
                 return Ok(());
             };
-            let Ok(base_meta) = self.engine.get_collection(&coll.db, base_name) else {
+            let Ok(base_meta) =
+                kimmy_storage::blocking(|| self.engine.get_collection(&coll.db, base_name))
+            else {
                 return Ok(());
             };
             let Some(cfg) = base_meta.summary.as_ref() else {
@@ -972,24 +1023,26 @@ impl SummaryWorker {
             return Ok(());
         };
 
+        // Whole-collection mode (`group_by: None`) always routes directly to `"__all"` without
+        // reading storage or polluting `doc_to_group`.
+        let Some(group_by_path) = cfg.group_by.as_deref() else {
+            st.mark_dirty(
+                DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into()),
+                debounce,
+                now,
+            );
+            return Ok(());
+        };
+
         match entry.kind {
             OpKind::Insert | OpKind::Update | OpKind::Replace => {
-                let doc = match &entry.body {
-                    Some(raw) => match bson::deserialize_from_slice::<Document>(raw) {
-                        Ok(d) => Some(d),
-                        Err(_) => self.engine.get(&coll, &doc_id)?,
-                    },
-                    None => self.engine.get(&coll, &doc_id)?,
-                };
+                // Always read the materialized standing document (not unmerged `entry.body`) so
+                // concurrent `MergePolicy::Field` older-stamp peer writes route to the true
+                // merged group key rather than a stale/partial oplog payload.
+                let doc = kimmy_storage::blocking(|| self.engine.get(&coll, &doc_id))?;
                 let Some(doc) = doc else {
                     // Document was already deleted/tombstoned since this oplog entry.
-                    if cfg.group_by.is_none() {
-                        st.mark_dirty(
-                            DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into()),
-                            debounce,
-                            now,
-                        );
-                    } else if let Some(old) = self.doc_to_group.remove(&(coll.id, doc_id)) {
+                    if let Some(old) = self.doc_to_group.remove(&(coll.id, doc_id)) {
                         st.mark_dirty(old, debounce, now);
                     } else {
                         st.schedule_reconcile(now + debounce);
@@ -997,16 +1050,14 @@ impl SummaryWorker {
                     return Ok(());
                 };
 
-                match extract_group_key(&doc, cfg.group_by.as_deref()) {
+                match extract_group_key(&doc, Some(group_by_path)) {
                     GroupKeyResult::Grouped { id: new_group, .. } => {
                         let prev = self.doc_to_group.insert((coll.id, doc_id), new_group.clone());
                         if let Some(old_group) = prev {
                             if old_group != new_group {
                                 st.mark_dirty(old_group, debounce, now);
                             }
-                        } else if matches!(entry.kind, OpKind::Update | OpKind::Replace)
-                            && cfg.group_by.is_some()
-                        {
+                        } else if matches!(entry.kind, OpKind::Update | OpKind::Replace) {
                             // Cache miss on update/replace: schedule debounced reconcile in case
                             // the document moved out of another group.
                             st.schedule_reconcile(now + debounce);
@@ -1017,22 +1068,14 @@ impl SummaryWorker {
                         self.metrics.record_skipped_ungrouped(1);
                         if let Some(old_group) = self.doc_to_group.remove(&(coll.id, doc_id)) {
                             st.mark_dirty(old_group, debounce, now);
-                        } else if matches!(entry.kind, OpKind::Update | OpKind::Replace)
-                            && cfg.group_by.is_some()
-                        {
+                        } else if matches!(entry.kind, OpKind::Update | OpKind::Replace) {
                             st.schedule_reconcile(now + debounce);
                         }
                     }
                 }
             }
             OpKind::Delete => {
-                if cfg.group_by.is_none() {
-                    st.mark_dirty(
-                        DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into()),
-                        debounce,
-                        now,
-                    );
-                } else if let Some(old_group) = self.doc_to_group.remove(&(coll.id, doc_id)) {
+                if let Some(old_group) = self.doc_to_group.remove(&(coll.id, doc_id)) {
                     st.mark_dirty(old_group, debounce, now);
                 } else {
                     st.schedule_reconcile(now + debounce);
@@ -1070,47 +1113,71 @@ impl SummaryWorker {
     }
 
     fn reconcile_collection(&mut self, key: &CollectionKey, now: Instant) -> Result<()> {
-        let Ok(source_meta) = self.engine.get_collection(&key.db, &key.collection) else {
-            return Ok(());
-        };
-        let Some(cfg) = source_meta.summary.as_ref() else {
-            return Ok(());
-        };
-        let Some(shadow_meta) = self.engine.summary_collection(&key.db, &key.collection)? else {
-            return Ok(());
-        };
+        type ReconcileRead = (
+            CollectionId,
+            SummaryConfig,
+            BTreeMap<DocId, Vec<SourceRecord>>,
+            BTreeMap<DocId, StandingSummary>,
+            Vec<(DocId, DocId)>,
+        );
+        let read: Option<ReconcileRead> =
+            kimmy_storage::blocking(|| -> Result<Option<ReconcileRead>> {
+                let Ok(source_meta) = self.engine.get_collection(&key.db, &key.collection) else {
+                    return Ok(None);
+                };
+                let Some(cfg) = source_meta.summary.clone() else {
+                    return Ok(None);
+                };
+                let Some(shadow_meta) = self.engine.summary_collection(&key.db, &key.collection)?
+                else {
+                    return Ok(None);
+                };
 
-        // 1. Walk all live source docs and group them.
-        let mut live_groups: BTreeMap<DocId, Vec<SourceRecord>> = BTreeMap::new();
-        self.engine.for_each_doc_view(
-            &source_meta,
-            WalkScope::Background,
-            |doc_id, encoded_key, view, doc| {
-                if let GroupKeyResult::Grouped { id: gid, .. } =
-                    extract_group_key(&doc, cfg.group_by.as_deref())
-                {
-                    self.doc_to_group.insert((source_meta.id, doc_id.clone()), gid.clone());
-                    live_groups.entry(gid).or_default().push(SourceRecord {
-                        doc_id,
-                        encoded_key,
-                        view,
-                        doc,
-                    });
-                }
-                Ok(true)
-            },
-        )?;
+                // 1. Walk all live source docs and group them.
+                let mut live_groups: BTreeMap<DocId, Vec<SourceRecord>> = BTreeMap::new();
+                let mut doc_groups: Vec<(DocId, DocId)> = Vec::new();
+                let track_groups = cfg.group_by.is_some();
+                self.engine.for_each_doc_view(
+                    &source_meta,
+                    WalkScope::Background,
+                    |doc_id, encoded_key, view, doc| {
+                        if let GroupKeyResult::Grouped { id: gid, .. } =
+                            extract_group_key(&doc, cfg.group_by.as_deref())
+                        {
+                            if track_groups {
+                                doc_groups.push((doc_id.clone(), gid.clone()));
+                            }
+                            live_groups.entry(gid).or_default().push(SourceRecord {
+                                doc_id,
+                                encoded_key,
+                                view,
+                                doc,
+                            });
+                        }
+                        Ok(true)
+                    },
+                )?;
 
-        // 2. Walk all standing summary docs.
-        let mut standing_groups: BTreeMap<DocId, StandingSummary> = BTreeMap::new();
-        self.engine.for_each_doc_view(
-            &shadow_meta,
-            WalkScope::Background,
-            |gid, _encoded_key, view, doc| {
-                standing_groups.insert(gid, StandingSummary::from_doc(view.stamp, &doc));
-                Ok(true)
-            },
-        )?;
+                // 2. Walk all standing summary docs.
+                let mut standing_groups: BTreeMap<DocId, StandingSummary> = BTreeMap::new();
+                self.engine.for_each_doc_view(
+                    &shadow_meta,
+                    WalkScope::Background,
+                    |gid, _encoded_key, view, doc| {
+                        standing_groups.insert(gid, StandingSummary::from_doc(view.stamp, &doc));
+                        Ok(true)
+                    },
+                )?;
+
+                Ok(Some((source_meta.id, cfg, live_groups, standing_groups, doc_groups)))
+            })?;
+
+        let Some((source_id, cfg, mut live_groups, standing_groups, doc_groups)) = read else {
+            return Ok(());
+        };
+        for (doc_id, gid) in doc_groups {
+            self.doc_to_group.insert((source_id, doc_id), gid);
+        }
 
         let mut all_gids: HashSet<DocId> = live_groups.keys().cloned().collect();
         all_gids.extend(standing_groups.keys().cloned());
@@ -1123,11 +1190,12 @@ impl SummaryWorker {
         for gid in all_gids {
             let records = live_groups.remove(&gid).unwrap_or_default();
             let standing = standing_groups.get(&gid);
-            let plan = plan_group_compaction(records, standing, cfg);
+            let plan = plan_group_compaction(records, standing, &cfg);
             match plan {
                 CompactionPlan::NoOp => {
                     // Already current — 0 LLM calls!
                     st.stale_groups.remove(&gid);
+                    st.group_retryable_failures.remove(&gid);
                 }
                 CompactionPlan::DeleteEmpty { .. } => {
                     st.mark_dirty(gid, Duration::ZERO, now);
@@ -1151,6 +1219,7 @@ impl SummaryWorker {
         &mut self,
         now: Instant,
         join_set: &mut JoinSet<GroupTaskOutcome>,
+        in_flight_tasks: &mut HashMap<tokio::task::Id, (CollectionKey, DocId)>,
     ) -> Result<()> {
         let keys: Vec<CollectionKey> = self.collections.keys().cloned().collect();
 
@@ -1212,7 +1281,9 @@ impl SummaryWorker {
             let metrics = Arc::clone(&self.metrics);
             let task_key = key.clone();
 
-            join_set.spawn(async move {
+            let track_key = task_key.clone();
+            let track_gid = due_group.clone();
+            let handle = join_set.spawn(async move {
                 let result = run_group_compaction_task(
                     engine,
                     task_key.clone(),
@@ -1231,6 +1302,7 @@ impl SummaryWorker {
                 .await;
                 GroupTaskOutcome { key: task_key, group_id: due_group, result }
             });
+            in_flight_tasks.insert(handle.id(), (track_key, track_gid));
         }
 
         Ok(())
@@ -1247,19 +1319,22 @@ impl SummaryWorker {
 
         match outcome.result {
             GroupResult::NoOp => {
+                st.group_retryable_failures.remove(&outcome.group_id);
                 st.stale_groups.remove(&outcome.group_id);
             }
             GroupResult::Committed { mode } => {
-                st.consecutive_retryable_failures = 0;
+                st.backoff_failures = 0;
                 st.backoff_until = None;
+                st.group_retryable_failures.remove(&outcome.group_id);
                 st.stale_groups.remove(&outcome.group_id);
                 st.permanent_error_cache.remove(&outcome.group_id);
                 self.metrics.record_update(mode == CompactionMode::Incremental);
                 class_step::ok();
             }
             GroupResult::Deleted => {
-                st.consecutive_retryable_failures = 0;
-                st.backoff_until = None;
+                // Deleting an empty group makes 0 LLM calls, so it must NOT reset provider
+                // outage backoff (`backoff_failures` / `backoff_until`).
+                st.group_retryable_failures.remove(&outcome.group_id);
                 st.stale_groups.remove(&outcome.group_id);
                 st.permanent_error_cache.remove(&outcome.group_id);
                 self.metrics.record_delete();
@@ -1268,15 +1343,39 @@ impl SummaryWorker {
             GroupResult::SkippedRace
             | GroupResult::SuppressedPermanent
             | GroupResult::Cancelled => {}
+            GroupResult::StorageFailure(error) => {
+                warn!(
+                    db = %outcome.key.db,
+                    collection = %outcome.key.collection,
+                    group = %outcome.group_id,
+                    error = %error,
+                    "local storage failure during summary compaction"
+                );
+                self.metrics.record_failure(&error);
+                error.note_fault();
+
+                st.backoff_failures = st.backoff_failures.saturating_add(1);
+                let shift = st.backoff_failures.saturating_sub(1).min(6);
+                let delay = retry_delay.saturating_mul(1u32 << shift).min(backoff_cap);
+                let retry_at = now + delay;
+                st.backoff_until = Some(retry_at);
+                st.dirty_groups
+                    .entry(outcome.group_id)
+                    .or_insert(DirtyEntry { first_dirty: now, due_at: retry_at });
+            }
             GroupResult::RetryableFailure(detail) => {
                 let RetryableFailureDetail { guard, group_key, standing, error } = *detail;
                 self.metrics.record_failure(&error);
                 error.note_fault();
 
-                st.consecutive_retryable_failures =
-                    st.consecutive_retryable_failures.saturating_add(1);
-                let attempts = st.consecutive_retryable_failures;
-                let shift = attempts.saturating_sub(1).min(6);
+                st.backoff_failures = st.backoff_failures.saturating_add(1);
+                let group_attempts = {
+                    let count =
+                        st.group_retryable_failures.entry(outcome.group_id.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
+                    *count
+                };
+                let shift = st.backoff_failures.saturating_sub(1).min(6);
                 let base_delay = retry_delay.saturating_mul(1u32 << shift).min(backoff_cap);
                 let delay = error.retry_after().map_or(base_delay, |ra| base_delay.max(ra));
                 let retry_at = now + delay;
@@ -1287,9 +1386,10 @@ impl SummaryWorker {
                     .entry(outcome.group_id.clone())
                     .or_insert(DirtyEntry { first_dirty: now, due_at: retry_at });
 
-                // Write-once `"stale"` transition on exact consecutive retryable failure #3
-                // (ADR-290 §4.3 & §6.4). Failures #4, #5, ... do NOT rewrite the shadow doc!
-                let should_mark_stale = attempts == STALE_AFTER_RETRYABLE_FAILURES
+                // Write-once `"stale"` transition per group once that group hits >= 3 consecutive
+                // retryable failures (ADR-290 §4.3 & §6.4). Once committed into `stale_groups`,
+                // subsequent failures (4, 5, ...) do NOT rewrite the shadow doc.
+                let should_mark_stale = group_attempts >= STALE_AFTER_RETRYABLE_FAILURES
                     && !st.stale_groups.contains(&outcome.group_id);
 
                 if should_mark_stale
@@ -1307,27 +1407,36 @@ impl SummaryWorker {
                         FailureClass::Retryable.as_str(),
                         error.error_code(),
                         &error.to_string(),
-                        attempts,
+                        group_attempts,
                         now_ms,
                     );
                     let cov =
                         standing.coverage.as_ref().cloned().unwrap_or_else(GroupCoverage::empty);
-                    match self.engine.put_summary_if_current(
-                        &outcome.key.db,
-                        &outcome.key.collection,
-                        &guard,
-                        &outcome.group_id,
-                        Some(standing.stamp),
-                        stale_doc,
-                        &cov.digest_hex(),
-                        &cov.version_vector,
-                    ) {
+                    let engine = Arc::clone(&self.engine);
+                    let db = outcome.key.db.clone();
+                    let coll = outcome.key.collection.clone();
+                    let gid = outcome.group_id.clone();
+                    let write_res = kimmy_storage::blocking(|| {
+                        engine.put_summary_if_current(
+                            &db,
+                            &coll,
+                            &guard,
+                            &gid,
+                            Some(standing.stamp),
+                            stale_doc,
+                            &cov.digest_hex(),
+                            &cov.version_vector,
+                        )
+                    });
+                    match write_res {
                         Ok(SummaryWriteOutcome::Committed(_)) => {
                             st.stale_groups.insert(outcome.group_id);
                         }
                         Ok(SummaryWriteOutcome::Skipped) => {}
                         Err(e) => {
-                            warn!(error = %e, "failed to write stale status for summary group");
+                            let err = SummaryError::Storage(e);
+                            err.note_fault();
+                            warn!(error = %err, "failed to write stale status for summary group");
                         }
                     }
                 }
@@ -1335,6 +1444,7 @@ impl SummaryWorker {
             GroupResult::PermanentFailure { live_digest, config_fingerprint, error } => {
                 self.metrics.record_failure(&error);
                 error.note_fault();
+                st.group_retryable_failures.remove(&outcome.group_id);
                 st.stale_groups.remove(&outcome.group_id);
                 st.permanent_error_cache
                     .insert(outcome.group_id, (live_digest, config_fingerprint));
@@ -1368,6 +1478,7 @@ async fn run_group_compaction_task(
     suppressed_permanent: Option<(u128, u64)>,
 ) -> GroupResult {
     if shutdown.has_begun() {
+        rate_limiter.lock().refund_one();
         return GroupResult::Cancelled;
     }
 
@@ -1376,8 +1487,13 @@ async fn run_group_compaction_task(
     let read_key = key.clone();
     let read_gid = group_id.clone();
     let snapshot = tokio::task::spawn_blocking(move || -> Result<Option<GroupReadSnapshot>> {
-        let Ok(source_meta) = read_engine.get_collection(&read_key.db, &read_key.collection) else {
-            return Ok(None);
+        let source_meta = match read_engine.get_collection(&read_key.db, &read_key.collection) {
+            Ok(m) => m,
+            Err(kimmy_storage::StorageError::Core(
+                kimmy_core::Error::DatabaseNotFound(_)
+                | kimmy_core::Error::CollectionNotFound { .. },
+            )) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
         let Some(cfg) = source_meta.summary.clone() else {
             return Ok(None);
@@ -1427,15 +1543,21 @@ async fn run_group_compaction_task(
 
     let snap = match snapshot {
         Ok(Ok(Some(s))) => s,
-        Ok(Ok(None)) => return GroupResult::SkippedRace,
+        Ok(Ok(None)) => {
+            rate_limiter.lock().refund_one();
+            return GroupResult::SkippedRace;
+        }
         Ok(Err(e)) => {
+            rate_limiter.lock().refund_one();
             if e.is_cancelled() {
                 return GroupResult::Cancelled;
             }
-            debug!(error = %e, "storage read failed in summary group task");
-            return GroupResult::SkippedRace;
+            return GroupResult::StorageFailure(e);
         }
-        Err(_) => return GroupResult::Cancelled,
+        Err(_) => {
+            rate_limiter.lock().refund_one();
+            return GroupResult::Cancelled;
+        }
     };
 
     let plan = plan_group_compaction(snap.records, snap.standing.as_ref(), &snap.config);
@@ -1443,8 +1565,13 @@ async fn run_group_compaction_task(
     let fp = snap.config.fingerprint();
 
     match plan {
-        CompactionPlan::NoOp => GroupResult::NoOp,
+        CompactionPlan::NoOp => {
+            rate_limiter.lock().refund_one();
+            GroupResult::NoOp
+        }
         CompactionPlan::DeleteEmpty { standing_stamp, standing_digest } => {
+            // Deleting an empty group uses 0 LLM calls: refund the pre-acquired rate-limit token.
+            rate_limiter.lock().refund_one();
             let del_engine = Arc::clone(&engine);
             let db = key.db.clone();
             let coll = key.collection.clone();
@@ -1464,7 +1591,15 @@ async fn run_group_compaction_task(
             match outcome {
                 Ok(Ok(SummaryWriteOutcome::Committed(_))) => GroupResult::Deleted,
                 Ok(Ok(SummaryWriteOutcome::Skipped)) => GroupResult::SkippedRace,
-                _ => GroupResult::Cancelled,
+                Ok(Err(e)) => {
+                    let err = SummaryError::Storage(e);
+                    if err.is_cancelled() {
+                        GroupResult::Cancelled
+                    } else {
+                        GroupResult::StorageFailure(err)
+                    }
+                }
+                Err(_) => GroupResult::Cancelled,
             }
         }
         CompactionPlan::Incremental { ref target_coverage, .. }
@@ -1478,12 +1613,14 @@ async fn run_group_compaction_task(
 
             // Check permanent-error suppression cache before calling the provider!
             if suppressed_permanent == Some((target_coverage.source_digest, fp)) {
+                rate_limiter.lock().refund_one();
                 return GroupResult::SuppressedPermanent;
             }
 
             let provider = match provider_factory(&snap.config.provider, &policy) {
                 Ok(p) => p,
                 Err(err) => {
+                    rate_limiter.lock().refund_one();
                     return finish_with_error(
                         engine,
                         &key,
@@ -1556,7 +1693,15 @@ async fn run_group_compaction_task(
                             GroupResult::Committed { mode: output.mode }
                         }
                         Ok(Ok(SummaryWriteOutcome::Skipped)) => GroupResult::SkippedRace,
-                        _ => GroupResult::Cancelled,
+                        Ok(Err(e)) => {
+                            let err = SummaryError::Storage(e);
+                            if err.is_cancelled() {
+                                GroupResult::Cancelled
+                            } else {
+                                GroupResult::StorageFailure(err)
+                            }
+                        }
+                        Err(_) => GroupResult::Cancelled,
                     }
                 }
                 Err(err) => {
@@ -1620,16 +1765,19 @@ async fn finish_with_error(
                 1,
                 now_ms,
             );
+            // Guard with the coverage actually stored in `err_doc`: `GroupCoverage::empty()` when
+            // `standing` is `None`, so an error doc can never dominate and clobber a peer's
+            // concurrent valid `"current"` summary (MUST-4).
             let cov_for_guard = standing
                 .as_ref()
                 .and_then(|s| s.coverage.clone())
-                .unwrap_or_else(|| target_coverage.clone());
+                .unwrap_or_else(GroupCoverage::empty);
             let digest_hex = cov_for_guard.digest_hex();
             let vv = cov_for_guard.version_vector.clone();
             let db = key.db.clone();
             let coll = key.collection.clone();
             let gid = group_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let write_res = tokio::task::spawn_blocking(move || {
                 engine.put_summary_if_current(
                     &db,
                     &coll,
@@ -1642,6 +1790,14 @@ async fn finish_with_error(
                 )
             })
             .await;
+            if let Ok(Err(e)) = write_res {
+                let err = SummaryError::Storage(e);
+                return if err.is_cancelled() {
+                    GroupResult::Cancelled
+                } else {
+                    GroupResult::StorageFailure(err)
+                };
+            }
 
             GroupResult::PermanentFailure {
                 live_digest: target_coverage.source_digest,
@@ -1661,7 +1817,7 @@ struct GroupReadSnapshot {
 }
 
 fn stored_position(engine: &Engine) -> Result<Option<ResumeToken>> {
-    match engine.consumer_position(CONSUMER) {
+    match kimmy_storage::blocking(|| engine.consumer_position(CONSUMER)) {
         Err(kimmy_storage::StorageError::Core(kimmy_core::Error::MalformedResumeToken)) => {
             Err(SummaryError::StoredPositionUnusable { consumer: CONSUMER.to_string() })
         }
@@ -1775,14 +1931,17 @@ mod tests {
         let c1_id = DocId::String("c1".into());
         let c2_id = DocId::String("c2".into());
 
-        wait_until(Duration::from_secs(5), || engine.get(&shadow, &c1_id).unwrap().is_some()).await;
+        wait_until(Duration::from_secs(5), || {
+            engine.get(&shadow, &c1_id).unwrap().is_some()
+                && metrics.snapshot().skipped_ungrouped >= 1
+        })
+        .await;
 
         let s1 = engine.get(&shadow, &c1_id).unwrap().unwrap();
         assert_eq!(s1.get_str("status").unwrap(), "current");
         assert_eq!(s1.get_str("compactionMode").unwrap(), "full");
         assert_eq!(s1.get_i64("incrementalCount").unwrap(), 0);
         assert_eq!(s1.get_document("coverage").unwrap().get_i64("sourceCount").unwrap(), 1);
-        assert!(metrics.snapshot().skipped_ungrouped >= 1);
 
         // Pure append into c1 -> Incremental!
         engine
@@ -1827,8 +1986,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        wait_until(Duration::from_secs(5), || engine.get(&shadow, &c2_id).unwrap().is_none()).await;
-        assert!(metrics.snapshot().deletes >= 1);
+        wait_until(Duration::from_secs(5), || {
+            engine.get(&shadow, &c2_id).unwrap().is_none() && metrics.snapshot().deletes >= 1
+        })
+        .await;
 
         // Move ungrouped doc back into c2 -> c2 summary resurrects!
         engine
@@ -1981,19 +2142,19 @@ mod tests {
         })
         .await;
 
-        // Wait until coll_a hits >= 5 retryable failures and check write-once stale stamp!
-        wait_until(Duration::from_secs(5), || metrics.snapshot().failures_retryable >= 3).await;
+        // Wait until coll_a hits >= 3 retryable failures and transitions to `"stale"`.
         wait_until(Duration::from_secs(5), || {
-            engine
-                .get(&shadow_a, &all_id)
-                .unwrap()
-                .is_some_and(|d| d.get_str("status").ok() == Some("stale"))
+            metrics.snapshot().failures_retryable >= 3
+                && metrics.snapshot().stale_groups == 1
+                && engine
+                    .get(&shadow_a, &all_id)
+                    .unwrap()
+                    .is_some_and(|d| d.get_str("status").ok() == Some("stale"))
         })
         .await;
         let (stale_stamp_at_3, stale_doc) =
             engine.get_stamped(&shadow_a, &all_id).unwrap().unwrap();
         assert_eq!(stale_doc.get_str("summary").unwrap(), "ok summary", "prior summary preserved");
-        assert_eq!(metrics.snapshot().stale_groups, 1);
 
         // Wait for failures #4 and #5 — standing stamp must NOT change (write-once stale)!
         wait_until(Duration::from_secs(5), || metrics.snapshot().failures_retryable >= 5).await;
@@ -2443,10 +2604,11 @@ mod tests {
         // Insert p2 -> triggers permanent HTTP 400 -> status becomes "error", preserving "good v1".
         engine.insert(&coll, doc! { "_id": "p2", "seq": 2, "text": "v2" }).unwrap();
         wait_until(Duration::from_secs(5), || {
-            engine
-                .get(&shadow, &all_id)
-                .unwrap()
-                .is_some_and(|d| d.get_str("status").ok() == Some("error"))
+            metrics.snapshot().failures_permanent == 1
+                && engine
+                    .get(&shadow, &all_id)
+                    .unwrap()
+                    .is_some_and(|d| d.get_str("status").ok() == Some("error"))
         })
         .await;
         let err_doc = engine.get(&shadow, &all_id).unwrap().unwrap();
@@ -2455,7 +2617,6 @@ mod tests {
             err_doc.get_document("lastError").unwrap().get_str("class").unwrap(),
             "permanent"
         );
-        assert_eq!(metrics.snapshot().failures_permanent, 1);
 
         // Suppressed: no additional LLM calls while source docs and config are unchanged.
         let calls_when_errored = provider.call_count();
@@ -2543,6 +2704,195 @@ mod tests {
             provider.call_count(),
             1,
             "rate limit of 1/min must allow only 1 immediate call"
+        );
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_group_outage_marks_every_group_stale_once_independently() {
+        // MUST-1 regression test: on a multi-group collection during a provider outage,
+        // BOTH g1 and g2 must independently transition to `"stale"` after 3 failures each,
+        // and neither may be rewritten on subsequent retryable failures.
+        let (engine, _dir) = test_engine();
+        let coll = engine.create_collection("app", "multi_stale").unwrap();
+        engine
+            .configure_summaries("app", "multi_stale", summary_config(Some("g"), 5, 20, 600))
+            .unwrap();
+        let shadow = engine.summary_collection("app", "multi_stale").unwrap().unwrap();
+
+        let outage = Arc::new(AtomicBool::new(false));
+        let outage_flag = Arc::clone(&outage);
+        let provider = Arc::new(FakeSummaryProvider::new());
+        provider.set_handler(Arc::new(move |req| {
+            if outage_flag.load(Ordering::SeqCst) {
+                return Err(SummaryError::Transport {
+                    provider: "fake",
+                    kind: TransportKind::Timeout,
+                    detail: "outage".into(),
+                });
+            }
+            let text = req.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+            Ok(CompletionResponse {
+                content: format!("ok:{text}"),
+                usage: TokenUsage { input_tokens: 10, output_tokens: 5 },
+            })
+        }));
+
+        let mut wcfg = fast_worker_config();
+        wcfg.retry_delay = Duration::from_millis(15);
+        wcfg.backoff_cap = Duration::from_millis(30);
+
+        let shutdown = Shutdown::new();
+        let mut worker = SummaryWorker::with_config(Arc::clone(&engine), wcfg, shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let metrics = worker.metrics();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        let g1 = DocId::String("g1".into());
+        let g2 = DocId::String("g2".into());
+        engine.insert(&coll, doc! { "_id": "a1", "g": "g1", "seq": 1, "text": "one" }).unwrap();
+        engine.insert(&coll, doc! { "_id": "b1", "g": "g2", "seq": 1, "text": "two" }).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            engine
+                .get(&shadow, &g1)
+                .unwrap()
+                .is_some_and(|d| d.get_str("status").ok() == Some("current"))
+                && engine
+                    .get(&shadow, &g2)
+                    .unwrap()
+                    .is_some_and(|d| d.get_str("status").ok() == Some("current"))
+        })
+        .await;
+
+        // Start outage and dirty both g1 and g2.
+        outage.store(true, Ordering::SeqCst);
+        engine.insert(&coll, doc! { "_id": "a2", "g": "g1", "seq": 2, "text": "one-b" }).unwrap();
+        engine.insert(&coll, doc! { "_id": "b2", "g": "g2", "seq": 2, "text": "two-b" }).unwrap();
+
+        wait_until(Duration::from_secs(5), || {
+            metrics.snapshot().stale_groups == 2
+                && engine
+                    .get(&shadow, &g1)
+                    .unwrap()
+                    .is_some_and(|d| d.get_str("status").ok() == Some("stale"))
+                && engine
+                    .get(&shadow, &g2)
+                    .unwrap()
+                    .is_some_and(|d| d.get_str("status").ok() == Some("stale"))
+        })
+        .await;
+
+        let (g1_stale_stamp, _) = engine.get_stamped(&shadow, &g1).unwrap().unwrap();
+        let (g2_stale_stamp, _) = engine.get_stamped(&shadow, &g2).unwrap().unwrap();
+        let failures_at_stale = metrics.snapshot().failures_retryable;
+        assert!(failures_at_stale >= 6, "each group needed 3 failures, got {failures_at_stale}");
+
+        // Wait for additional retryable failures -> neither stale doc may be rewritten!
+        wait_until(Duration::from_secs(5), || {
+            metrics.snapshot().failures_retryable >= failures_at_stale + 4
+        })
+        .await;
+        assert_eq!(engine.get_stamped(&shadow, &g1).unwrap().unwrap().0, g1_stale_stamp);
+        assert_eq!(engine.get_stamped(&shadow, &g2).unwrap().unwrap().0, g2_stale_stamp);
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn grouped_field_policy_older_stamp_peer_merge_missing_group_by_routes_to_standing_group()
+    {
+        // MUST-2 regression test: on a grouped MergePolicy::Field collection (`group_by: "conv"`),
+        // peer B writes `{ "_id": "note-1", "extra": "peer-only" }` (NO `conv` in `entry.body`!)
+        // at older stamp `s1`, while node A wrote `{ "_id": "note-1", "conv": "c1", "title": "alpha" }`
+        // at newer stamp `s2 > s1`. When node A receives peer B's entry, the worker must read the
+        // merged standing doc (which still has `conv: "c1"`), NOT misclassify it as ungrouped, and
+        // full-recompact group `c1` with `"peer-only"`.
+        let (engine_b, _dir_b) = test_engine();
+        let (engine, _dir) = test_engine();
+        let coll_b = engine_b
+            .create_collection_with_policy("app", "grouped_field", MergePolicy::Field, None)
+            .unwrap();
+        let creation =
+            engine_b.entries_for_peer(Hlc::ZERO, 1_000, WalkScope::Background).unwrap().entries;
+        engine.apply_batch(&creation).unwrap();
+        let coll = engine.get_collection("app", "grouped_field").unwrap();
+
+        let mut cfg = summary_config(Some("conv"), 10, 20, 600);
+        cfg.fields = None;
+        engine.configure_summaries("app", "grouped_field", cfg).unwrap();
+        let shadow = engine.summary_collection("app", "grouped_field").unwrap().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let doc_id = DocId::String("note-1".into());
+        let (_, base_stamp) = engine_b.insert_stamped(&coll_b, doc! { "_id": "note-1" }).unwrap();
+        let base_entry = engine_b.oplog_entry(&base_stamp).unwrap().unwrap();
+        engine.apply_batch(&[base_entry]).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Peer B writes `extra` WITHOUT `conv` at older stamp s1.
+        engine_b
+            .replace(&coll_b, &doc_id, doc! { "_id": "note-1", "extra": "peer-only" }, false)
+            .unwrap();
+        let peer_entry = engine_b
+            .entries_for_peer(base_stamp.hlc, 1_000, WalkScope::Background)
+            .unwrap()
+            .entries
+            .into_iter()
+            .last()
+            .unwrap();
+        let s1 = peer_entry.stamp;
+
+        // Node A writes `conv: "c1"` and `title: "alpha"` at newer stamp s2 > s1.
+        engine.advance_clock_past(&Stamp::new(
+            Hlc::new(s1.hlc.wall_ms + 100, 0),
+            engine.node_id(),
+            engine.epoch(),
+        ));
+        engine
+            .replace(
+                &coll,
+                &doc_id,
+                doc! { "_id": "note-1", "conv": "c1", "title": "alpha" },
+                false,
+            )
+            .unwrap();
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let metrics = worker.metrics();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        let c1_id = DocId::String("c1".into());
+        wait_until(Duration::from_secs(5), || {
+            engine
+                .get(&shadow, &c1_id)
+                .unwrap()
+                .is_some_and(|d| d.get_str("summary").ok().is_some_and(|s| s.contains("alpha")))
+        })
+        .await;
+        let ungrouped_before = metrics.snapshot().skipped_ungrouped;
+
+        // Replicate peer B's older-stamp entry (missing `conv` in `entry.body`).
+        engine.apply_batch(&[peer_entry]).unwrap();
+
+        // Worker must route to standing group `c1` (NOT count as ungrouped!) and recompact with `peer-only`.
+        wait_until(Duration::from_secs(5), || {
+            engine
+                .get(&shadow, &c1_id)
+                .unwrap()
+                .is_some_and(|d| d.get_str("summary").ok().is_some_and(|s| s.contains("peer-only")))
+        })
+        .await;
+        assert_eq!(
+            metrics.snapshot().skipped_ungrouped,
+            ungrouped_before,
+            "older-stamp peer write missing group_by in entry.body must not be counted as ungrouped"
         );
 
         shutdown.begin();
