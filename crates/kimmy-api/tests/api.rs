@@ -2067,6 +2067,7 @@ async fn every_documented_operation_refuses_a_query_parameter_it_does_not_read()
             "{id}" => json!({ "note": "y" }),
             "indexes" => json!({ "fields": [{ "path": "other" }] }),
             "vector" => json!({ "fields": ["note"], "provider": { "kind": "byo" }, "dim": 3 }),
+            "summary" => json!({ "provider": { "kind": "profile", "name": "default" } }),
             "validator" => json!({ "validator": { "$jsonSchema": {} } }),
             "vectors" => json!([{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": "x" }]),
             "vector_search" => json!({ "vector": [1.0, 0.0, 0.0], "k": 1 }),

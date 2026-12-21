@@ -2975,6 +2975,7 @@ async fn a_member_that_never_completes_a_round_reads_lag_0_beside_an_age_that_cl
             "drop_purger",
             "replication",
             "stall_probe",
+            "summary_worker",
             "ttl_expiry",
             "webhook_dispatcher",
             "yield_evaluator"
