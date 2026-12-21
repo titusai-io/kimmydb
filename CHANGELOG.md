@@ -10,6 +10,14 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## 0.69.2 - 2026-12-21
+
+A no-wipe patch: the storage schema stays **17**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. Upgrades in place from 0.69.1, 0.69.0, or 0.68.x (0.68.x performs the schema 16 -> 17 upgrade on startup). Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
+
+### Fixed
+
+- **Summary worker no longer replays the entire retained oplog from `Hlc::ZERO` on cold restarts or stream recovery.** Previously, `SummaryWorker` intentionally skipped persisting `consumer_position:summary-worker` when no summary-enabled collections existed, yet opened its cluster change stream with `start_at: Some(Hlc::ZERO)` whenever no persisted position was present — causing every cold restart without summary collections (as well as expired-token and stream-invalidation recoveries) to scan and deserialize the entire retained oplog while ignoring unrelated collections. `SummaryWorker::run` now opens the change stream at the current oplog tail (`start_at: None`) whenever `resume` is `None` and immediately runs ownership discovery and targeted reconciliation over summary-enabled collections only, eliminating cold-restart oplog I/O amplification while keeping idle stores free of needless metadata writes.
+
 ## 0.69.1 - 2026-12-21
 
 A no-wipe patch: the storage schema stays **17**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. Upgrades in place from 0.69.0 or 0.68.x (0.68.x performs the schema 16 -> 17 upgrade on startup). Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
