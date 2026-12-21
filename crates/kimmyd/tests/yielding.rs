@@ -2178,7 +2178,10 @@ async fn p15_a_member_whose_evaluator_is_wedged_is_unknown_and_no_target() {
                 n["node"] == id.as_str()
                     && n["classState"]
                         == serde_json::json!({
-                            "ttl": "unknown", "webhooks": "unknown", "embeddings": "unknown"
+                            "ttl": "unknown",
+                            "webhooks": "unknown",
+                            "embeddings": "unknown",
+                            "summaries": "unknown"
                         })
             })
         }

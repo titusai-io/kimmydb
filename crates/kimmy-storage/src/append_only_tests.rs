@@ -36,12 +36,16 @@ fn schema_15_store_upgrades_in_place_with_existing_collections_defaulting_append
         let c = old.create_collection("shop", "orders").unwrap();
         old.insert(&c, doc! { "_id": "o1", "amount": 42 }).unwrap();
     }
-    assert_eq!(read_sidecar(&path).unwrap().schema, 15);
+    assert_eq!(read_sidecar(&path).unwrap().schema, UPGRADES_FROM);
 
     {
-        let upgraded = Engine::open(&path).expect("schema 15 store upgrades cleanly to schema 16");
+        let upgraded =
+            Engine::open(&path).expect("previous-release store upgrades cleanly to current schema");
         let orders = upgraded.get_collection("shop", "orders").unwrap();
-        assert!(!orders.append_only, "existing schema-15 collection defaults to append_only=false");
+        assert!(
+            !orders.append_only,
+            "existing previous-release collection defaults to append_only=false"
+        );
         let kept = upgraded.get(&orders, &DocId::String("o1".into())).unwrap().unwrap();
         assert_eq!(kept.get_i32("amount").unwrap(), 42);
 
@@ -54,13 +58,13 @@ fn schema_15_store_upgrades_in_place_with_existing_collections_defaulting_append
 
     assert_eq!(read_sidecar(&path).unwrap().schema, SCHEMA_VERSION);
 
-    // Schema-15 build refuses the upgraded schema-16 store and writes nothing.
+    // Previous-release build refuses the upgraded store and writes nothing.
     match Engine::open_as(&path, None, &schema_15_build()) {
         Err(StorageError::RefusedStore { kind: RefusedKind::Newer, why }) => {
-            assert!(why.contains("storage schema 16"), "{why}");
+            assert!(why.contains(&format!("storage schema {SCHEMA_VERSION}")), "{why}");
         }
         Err(other) => panic!("expected Newer refusal, got {other}"),
-        Ok(_) => panic!("expected schema-15 build to refuse schema-16 store"),
+        Ok(_) => panic!("expected previous-release build to refuse current-schema store"),
     }
 }
 
@@ -568,8 +572,11 @@ fn schema_15_build_refuses_schema_16_backup() {
     let dest = tempfile::tempdir().unwrap();
     let target = dest.path().join("restored.redb");
     match crate::backup::restore_with(&target, &mut backup.as_slice(), &schema_15_build()) {
-        Err(StorageError::UnsupportedFormat { found: 16, expected: 15 }) => {}
-        other => panic!("expected schema-15 build to refuse schema-16 backup, got {other:?}"),
+        Err(StorageError::UnsupportedFormat { found, expected })
+            if found == SCHEMA_VERSION && expected == UPGRADES_FROM => {}
+        other => {
+            panic!("expected previous-release build to refuse current-schema backup, got {other:?}")
+        }
     }
     let left: Vec<_> =
         std::fs::read_dir(dest.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
