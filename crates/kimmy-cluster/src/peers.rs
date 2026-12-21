@@ -875,7 +875,14 @@ impl DialsInFlight {
 /// Wait until `wake` has at least one pending hint, enforcing at least
 /// `min_gap` since `last_wake_at` so continuous commit streams coalesce rather
 /// than spinning back-to-back wake ticks.
+///
+/// While the local drop purger is actively removing chunks of a dropped
+/// collection (`engine.is_purge_active()`), early pull wakes are paused so
+/// concurrent peer writes coalesce onto the periodic `sync_interval` tick
+/// instead of fragmenting replication into single-entry write commits that
+/// contend with `drop_purger` for the single writer.
 async fn wait_for_pull_wake(
+    engine: &Engine,
     wake: Option<&crate::push_notify::PullWake>,
     last_wake_at: Option<Instant>,
     min_gap: Duration,
@@ -884,12 +891,24 @@ async fn wait_for_pull_wake(
         std::future::pending::<()>().await;
         return;
     };
-    wake.wait().await;
-    if let Some(last) = last_wake_at {
-        let elapsed = last.elapsed();
-        if elapsed < min_gap {
-            tokio::time::sleep(min_gap - elapsed).await;
+    loop {
+        if engine.is_purge_active() {
+            engine.wait_until_purge_inactive().await;
         }
+        wake.wait().await;
+        if engine.is_purge_active() {
+            continue;
+        }
+        if let Some(last) = last_wake_at {
+            let elapsed = last.elapsed();
+            if elapsed < min_gap {
+                tokio::time::sleep(min_gap - elapsed).await;
+                if engine.is_purge_active() {
+                    continue;
+                }
+            }
+        }
+        return;
     }
 }
 
@@ -1186,6 +1205,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 }
             }
             () = wait_for_pull_wake(
+                &engine,
                 config.pull_wake.as_ref(),
                 last_wake_at,
                 config.push_notify_debounce,
@@ -1194,7 +1214,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 && !tick_is_a_wake
                 && !tick_is_a_reset =>
             {
-                if let Some(wake) = &config.pull_wake {
+                if !engine.is_purge_active()
+                    && let Some(wake) = &config.pull_wake
+                {
                     let hints = wake.drain();
                     if !hints.is_empty() {
                         let ahead = crate::push_notify::filter_ahead_of_witnessed(&engine, &hints);
@@ -8285,6 +8307,290 @@ mod definition_fold_tests {
             }
             assert!(woke_b.load(Ordering::Relaxed) >= 1, "B woke on zero-debounce Notify");
 
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
+        }
+
+        async fn start_paused_drop_purge(engine: &Arc<Engine>) -> tokio::task::JoinHandle<()> {
+            let coll = engine.create_collection("local", "to_drop").unwrap();
+            let rows = kimmy_storage::engine::DROP_PURGE_CHUNK * 2 + 7;
+            engine
+                .insert_many(&coll, (0..rows).map(|i| bson::doc! { "_id": i as i64 }).collect())
+                .unwrap();
+            engine.allow_purge_chunks(1);
+            engine.drop_collection("local", "to_drop").unwrap();
+            let purger = tokio::spawn({
+                let engine = Arc::clone(engine);
+                async move {
+                    let _ = engine.run_drop_purger().await;
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !engine.is_purge_active() {
+                assert!(Instant::now() < deadline, "drop purger never became active");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            purger
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn push_notify_defers_early_wake_while_drop_purge_is_active_and_converges_on_sync_interval()
+         {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let purger_b = start_paused_drop_purge(&engine_b).await;
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let wake_a = crate::push_notify::PullWake::new();
+            let wake_b = crate::push_notify::PullWake::new();
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+                Some(wake_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+                Some(wake_b.clone()),
+            ));
+
+            let sent_a = Arc::new(AtomicU64::new(0));
+            let woke_b = Arc::new(AtomicU64::new(0));
+
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = true;
+            cfg_a.push_notify_debounce = Duration::from_millis(15);
+            cfg_a.pull_wake = Some(wake_a);
+            cfg_a.on_push_notify_sent = Some(Arc::new({
+                let sent_a = Arc::clone(&sent_a);
+                move |n| {
+                    sent_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_millis(400);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = true;
+            cfg_b.push_notify_debounce = Duration::from_millis(15);
+            cfg_b.pull_wake = Some(wake_b);
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let coll_a = engine_a.create_collection("app", "coalesce").unwrap();
+            for i in 0..3 {
+                engine_a.insert(&coll_a, bson::doc! { "seq": i }).unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+
+            // Replication still converges via B's periodic sync_interval, without early push-notify wakes.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(coll_b) = engine_b.get_collection("app", "coalesce")
+                    && engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) == 3
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "B did not converge on sync_interval during active purge"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(sent_a.load(Ordering::Relaxed) >= 1, "A sent Notify hints");
+            assert_eq!(
+                woke_b.load(Ordering::Relaxed),
+                0,
+                "B must not trigger early push-notify pull wakes while drop_purger is active"
+            );
+
+            engine_b.open_purge_gate();
+            purger_b.abort();
+            let _ = purger_b.await;
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn push_notify_resumes_immediately_after_drop_purge_finishes() {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let purger_b = start_paused_drop_purge(&engine_b).await;
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let wake_a = crate::push_notify::PullWake::new();
+            let wake_b = crate::push_notify::PullWake::new();
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+                Some(wake_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+                Some(wake_b.clone()),
+            ));
+
+            let sent_a = Arc::new(AtomicU64::new(0));
+            let woke_b = Arc::new(AtomicU64::new(0));
+
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = true;
+            cfg_a.push_notify_debounce = Duration::from_millis(15);
+            cfg_a.pull_wake = Some(wake_a);
+            cfg_a.on_push_notify_sent = Some(Arc::new({
+                let sent_a = Arc::clone(&sent_a);
+                move |n| {
+                    sent_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_secs(60);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = true;
+            cfg_b.push_notify_debounce = Duration::from_millis(15);
+            cfg_b.pull_wake = Some(wake_b);
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            // Let initial startup tick settle so the 60s timer is idle.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(woke_b.load(Ordering::Relaxed), 0);
+
+            // Commit on A while B's drop purge is active: A notifies, B must stay asleep.
+            let coll_a = engine_a.create_collection("app", "resume").unwrap();
+            engine_a.insert(&coll_a, bson::doc! { "item": "during_purge" }).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while sent_a.load(Ordering::Relaxed) == 0 {
+                assert!(Instant::now() < deadline, "A did not send Notify");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                woke_b.load(Ordering::Relaxed),
+                0,
+                "Notify hint must not wake pull loop while drop purge is active"
+            );
+            assert!(
+                engine_b.get_collection("app", "resume").is_err(),
+                "B must not pull ahead of 60s sync_interval while drop purge is active"
+            );
+
+            // Finish B's drop purge: pending hint immediately wakes B ahead of the 60s sync interval.
+            engine_b.open_purge_gate();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(coll_b) = engine_b.get_collection("app", "resume")
+                    && engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) == 1
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "B did not wake promptly after drop purge finished"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(!engine_b.is_purge_active());
+            assert!(
+                woke_b.load(Ordering::Relaxed) >= 1,
+                "B woke via push-notify after purge ended"
+            );
+
+            // Subsequent writes also wake immediately ahead of the 60s sync interval.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let woke_after_first = woke_b.load(Ordering::Relaxed);
+            engine_a.insert(&coll_a, bson::doc! { "item": "after_purge" }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(coll_b) = engine_b.get_collection("app", "resume")
+                    && engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) == 2
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "B did not wake for subsequent write");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                woke_b.load(Ordering::Relaxed) > woke_after_first,
+                "push-notify continues waking pulls normally once purge is inactive"
+            );
+
+            purger_b.abort();
+            let _ = purger_b.await;
             loop_a.abort();
             loop_b.abort();
             serve_a.abort();

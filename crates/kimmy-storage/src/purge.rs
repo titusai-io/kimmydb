@@ -133,6 +133,28 @@ impl Drop for ActivePurge<'_> {
     }
 }
 
+/// RAII guard marking the drop purger as actively executing a chunk loop (`purge_one` or
+/// `scan_one`). Clears the active state and notifies waiters on drop, including on error,
+/// cancellation, or panic.
+struct PurgeActiveGuard<'a> {
+    engine: &'a Engine,
+}
+
+impl<'a> PurgeActiveGuard<'a> {
+    fn enter(engine: &'a Engine) -> Self {
+        engine.purges.active_purges.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Self { engine }
+    }
+}
+
+impl Drop for PurgeActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.engine.purges.active_purges.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            self.engine.purges.purge_inactive.notify_waiters();
+        }
+    }
+}
+
 /// The purger's shared state, one per engine.
 #[derive(Default)]
 pub(crate) struct Purges {
@@ -141,6 +163,12 @@ pub(crate) struct Purges {
     /// Set when something moved another id to the front while an id is active, so the purger
     /// yields the active one at the next chunk boundary.
     jumped: std::sync::atomic::AtomicBool,
+    /// Count of active drop-purger chunk loops (`purge_one` / `scan_one`). Lock-free so callers
+    /// such as the replication wake loop can check for active purger writer contention without
+    /// touching redb or locking the purge queue.
+    active_purges: std::sync::atomic::AtomicUsize,
+    /// Notified whenever `active_purges` drops back to zero.
+    purge_inactive: tokio::sync::Notify,
     /// Optional test override for the blocked-chunk watchdog interval (defaults to [`PURGE_REPORT`]).
     #[cfg(test)]
     watchdog_interval: parking_lot::Mutex<Option<Duration>>,
@@ -267,6 +295,28 @@ impl Engine {
         Arc::clone(&self.purges.counters)
     }
 
+    /// Whether the drop purger is currently inside an active chunk loop (`purge_one` or
+    /// `scan_one`).
+    ///
+    /// Lock-free and performs no storage I/O. Returns `false` when the purger is idle or only
+    /// waiting on a `PURGE_NOT_BEFORE` deferral.
+    pub fn is_purge_active(&self) -> bool {
+        self.purges.active_purges.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Wait until [`Self::is_purge_active`] is `false`, without missing a concurrent transition.
+    pub async fn wait_until_purge_inactive(&self) {
+        loop {
+            let notified = self.purges.purge_inactive.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_purge_active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Hand what a burial left to the purger, after the burial committed.
     pub(crate) fn hand_over_purges(&self, ids: &[CollectionId]) {
         {
@@ -355,6 +405,7 @@ impl Engine {
     /// Walk `id`'s stored rows a chunk at a time until none is owed. Where a stop lands is between two chunks, with the cursor of the
     /// last one in the physical's row; the next run, this one's retry or the next start's, takes it from there.
     async fn scan_one(&self, id: CollectionId) -> Result<()> {
+        let _purge_active = PurgeActiveGuard::enter(self);
         loop {
             self.mark_progress();
             let rows = match self.purges.scan_rows.load(std::sync::atomic::Ordering::Relaxed) {
@@ -582,6 +633,7 @@ impl Engine {
             queue.active = Some(id);
             ActivePurge { engine: self, id }
         };
+        let purge_active = PurgeActiveGuard::enter(self);
 
         let started = Instant::now();
         let mut removed = 0usize;
@@ -712,6 +764,7 @@ impl Engine {
         // Clear `active` immediately after the final chunk commits, before post-loop logging and
         // `purge_pending`, so a recreate + re-drop or `prioritise_purge` in that window is never
         // mistaken for the finished purge.
+        drop(purge_active);
         drop(active);
         Self::segment_line(id, started, removed, chunks, segment_us, "done", &[]);
         // A short chunk is not always the end: one also comes back empty when a deferral has come to stand over the id
@@ -1986,5 +2039,89 @@ mod tests {
             None,
             "dropping the next_purge guard must clear active before purge_one runs"
         );
+    }
+
+    /// `is_purge_active` is false when idle or holding back a deferred id, true only while chunks
+    /// are actively being removed, wakes `wait_until_purge_inactive` on completion, and resets on
+    /// both unwind and task abort.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn is_purge_active_tracks_active_chunks_ignores_deferrals_and_resets_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(&dir);
+        assert!(!engine.is_purge_active(), "idle engine has no active purge");
+
+        // A deferred id held back by PURGE_NOT_BEFORE must not keep `is_purge_active` true.
+        let deferred_id = a_large_collection(&engine, "deferred");
+        engine.drop_collection("shop", "deferred").unwrap();
+        hold(&engine, deferred_id, Some(u64::MAX));
+
+        let purger = tokio::spawn(Arc::clone(&engine).run_drop_purger());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !engine.is_purge_active(),
+            "deferred collection held back must not mark purge active"
+        );
+        assert!(engine.rows_under(deferred_id).unwrap() > 0);
+
+        // A runnable drop activates `is_purge_active` while chunk purging is in progress.
+        let work_id = a_large_collection(&engine, "orders");
+        let work_rows = engine.rows_under(work_id).unwrap();
+        engine.allow_purge_chunks(1);
+        engine.drop_collection("shop", "orders").unwrap();
+
+        eventually("first chunk committed", || {
+            engine.rows_under(work_id).unwrap() == work_rows - DROP_PURGE_CHUNK
+        })
+        .await;
+        assert!(engine.is_purge_active(), "purge must be active while paused between chunks");
+
+        // `wait_until_purge_inactive` must stay parked while the purge is active.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), engine.wait_until_purge_inactive())
+                .await
+                .is_err(),
+            "wait_until_purge_inactive must not resolve while purge is active"
+        );
+
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine.wait_until_purge_inactive().await;
+            })
+        };
+        engine.open_purge_gate();
+        tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("wait_until_purge_inactive must wake once purge finishes")
+            .unwrap();
+        eventually("work_id drained", || engine.rows_under(work_id).unwrap() == 0).await;
+        assert!(
+            !engine.is_purge_active(),
+            "purge_active must clear after completion even with deferred_id still held back"
+        );
+
+        // Aborting the purger mid-purge drops the guard and resets `is_purge_active`.
+        let aborted_id = a_large_collection(&engine, "aborted");
+        let aborted_rows = engine.rows_under(aborted_id).unwrap();
+        engine.allow_purge_chunks(1);
+        engine.drop_collection("shop", "aborted").unwrap();
+        eventually("aborted first chunk committed", || {
+            engine.rows_under(aborted_id).unwrap() == aborted_rows - DROP_PURGE_CHUNK
+        })
+        .await;
+        assert!(engine.is_purge_active());
+        purger.abort();
+        engine.open_purge_gate();
+        let _ = purger.await;
+        assert!(!engine.is_purge_active(), "aborting the purger must reset is_purge_active");
+
+        // Guard drop on panic unwinding also resets `is_purge_active`.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PurgeActiveGuard::enter(&engine);
+            assert!(engine.is_purge_active());
+            panic!("simulated panic inside purge guard");
+        }));
+        assert!(panicked.is_err());
+        assert!(!engine.is_purge_active(), "panic unwind must drop PurgeActiveGuard");
     }
 }
