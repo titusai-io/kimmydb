@@ -10,6 +10,14 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## 0.69.1 - 2026-12-21
+
+A no-wipe patch: the storage schema stays **17**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. Upgrades in place from 0.69.0 or 0.68.x (0.68.x performs the schema 16 -> 17 upgrade on startup). Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
+
+### Fixed
+
+- **Push-notify early pull wakes now defer while the local drop purger is actively removing chunks of a dropped collection.** Previously, inbound `Notify` hints for concurrent peer writes could wake the replication pull loop on nearly every individual remote write during a large collection drop purge, fragmenting replication into tiny single-entry commits that contended with `drop_purger` for the single writer lock. While an active drop-purger chunk loop (`purge_one` or `scan_one`) is running, early push-notify pull wakes pause so incoming replicated writes coalesce onto the periodic `cluster.sync_interval` tick; normal sub-100ms push-notify wake-ups resume immediately once the active purge finishes, and remain unchanged whenever no purge is active or when the purger is only waiting on a `PURGE_NOT_BEFORE` deferral.
+
 ## 0.69.0 - 2026-12-21
 
 **Read before upgrading**
