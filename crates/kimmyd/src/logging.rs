@@ -590,6 +590,12 @@ impl TelemetryGuard {
             WriterHolder::Violations,
             "the short write that records what a scan of the oplog found for the unique-violations table"
         );
+        held_by!(
+            "kimmy.write_lock.held_seconds.summary",
+            "kimmy.write_lock.holds.summary",
+            WriterHolder::Summary,
+            "the summary worker writing or deleting summary shadow documents or checkpointing its position"
+        );
         // What each holder's holds were made of (ADR-176): every column of
         // `kimmy_write_lock_held_{component,phase}_seconds_total`,
         // `_io_bytes_total`, `_write_estimated_seconds_total` and
@@ -1394,11 +1400,18 @@ impl TelemetryGuard {
             "Live peers that have not confirmed this member's yield of embeddings by echoing its block.",
             |s| s.ownership.unconfirmed[2]
         );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.yield.unconfirmed_peers.summaries",
+            "{peer}",
+            "Live peers that have not confirmed this member's yield of summaries by echoing its block.",
+            |s| s.ownership.unconfirmed[3]
+        );
         // The yield evaluator's series (ADR-213), one instrument per label
         // combination as every labelled series on this bridge is carried. The
         // names are built from the class and the label, and the guard that reads
         // this file by stem sees each family under its own prefix.
-        for (ci, class) in ["ttl", "webhooks", "embeddings"].into_iter().enumerate() {
+        for (ci, class) in ["ttl", "webhooks", "embeddings", "summaries"].into_iter().enumerate() {
             for (si, state) in kimmy_api::metrics::YIELD_STATES.into_iter().enumerate().take(3) {
                 let snapshot = snapshot.clone();
                 let _ = meter

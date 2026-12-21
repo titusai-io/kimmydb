@@ -488,17 +488,25 @@ fn forget_buried(
 /// What the read finds is handed to [`forget_unless_live`], which says why a
 /// read of live state, and not the entry, is what decides.
 fn forget_dropped(state: &SharedState, db: &str, name: &str) {
-    let shadow =
-        if vector_meta::is_shadow(name) { name.to_owned() } else { vector_meta::shadow_name(name) };
-    let id = CollectionId::derive(db, &shadow);
-    let live = kimmy_storage::blocking(|| match state.engine.get_collection(db, &shadow) {
-        Ok(meta) => Ok(Some(meta.created)),
-        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-            ..
-        })) => Ok(None),
-        Err(e) => Err(e),
-    });
-    forget_unless_live(state, id, live);
+    let vector_shadows: Vec<String> = if vector_meta::is_shadow(name) {
+        vec![name.to_owned()]
+    } else {
+        kimmy_core::summary_meta::dependent_shadow_names(name)
+            .into_iter()
+            .filter(|s| vector_meta::is_shadow(s))
+            .collect()
+    };
+    for shadow in vector_shadows {
+        let id = CollectionId::derive(db, &shadow);
+        let live = kimmy_storage::blocking(|| match state.engine.get_collection(db, &shadow) {
+            Ok(meta) => Ok(Some(meta.created)),
+            Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                ..
+            })) => Ok(None),
+            Err(e) => Err(e),
+        });
+        forget_unless_live(state, id, live);
+    }
 }
 
 /// Forget the graph a reconfiguration of `db.name` strands, by one point

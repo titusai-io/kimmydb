@@ -331,8 +331,8 @@ pub(crate) fn ids_a_drop_is_recorded_under(
     id: CollectionId,
 ) -> Vec<CollectionId> {
     let mut ids = vec![id];
-    if !kimmy_core::vector_meta::is_shadow(name) {
-        ids.push(CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(name)));
+    for shadow in kimmy_core::summary_meta::dependent_shadow_names(name) {
+        ids.push(CollectionId::derive(db, &shadow));
     }
     ids
 }
@@ -591,32 +591,33 @@ impl Engine {
         shadow: &str,
         created: Hlc,
     ) -> Result<()> {
-        let Some(base) = kimmy_core::vector_meta::base_name(shadow) else {
+        let ancestors = kimmy_core::summary_meta::parent_chain(shadow);
+        if ancestors.is_empty() {
             return Ok(());
-        };
-        let parent_id = CollectionId::derive(db, base);
+        }
         let (floor, record) = {
             let txn = self.db().begin_read()?;
             let collections = txn.open_table(tables::COLLECTIONS)?;
             if collections.get((db, shadow))?.is_some() {
                 return Ok(());
             }
-            // A parent decided by the register has its shadow's end carried by the register's marks
-            // or, once compacted, by `OUT_LATE_FROM` when the parent no longer stands in `COLLECTIONS`.
-            if crate::ended_marks::register_mark_present(&txn, parent_id)?
-                || (collections.get((db, base))?.is_none()
-                    && crate::out_loss::has_late_from_read(&txn, parent_id)?)
-            {
-                return Ok(());
-            }
-            let floor = match collections.get((db, base))? {
-                Some(row) => {
-                    serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force()
+            let mut max_floor: Option<Hlc> = None;
+            let mut max_record: Option<Stamp> = None;
+            for base in &ancestors {
+                let parent_id = CollectionId::derive(db, base);
+                if crate::ended_marks::register_mark_present(&txn, parent_id)?
+                    || (collections.get((db, *base))?.is_none()
+                        && crate::out_loss::has_late_from_read(&txn, parent_id)?)
+                {
+                    return Ok(());
                 }
-                None => None,
-            };
-            let record = crate::ended_marks::ended_at(&txn, parent_id)?;
-            (floor, record)
+                if let Some(row) = collections.get((db, *base))? {
+                    let f = serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force();
+                    max_floor = max_floor.max(f);
+                }
+                max_record = max_record.max(crate::ended_marks::ended_at(&txn, parent_id)?);
+            }
+            (max_floor, max_record)
         };
         let by_floor = floor.map(|floor| {
             record

@@ -95,6 +95,13 @@ pub mod tied {
     /// `kimmy_vector`'s provider `REQUEST_TIMEOUT`, which bounds one HTTP attempt,
     /// connect and DNS included.
     pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+    /// `kimmy_summary`'s worker `OWNERSHIP_TICK`.
+    pub const SUMMARY_OWNERSHIP_TICK: Duration = Duration::from_secs(5);
+    /// `kimmy_summary`'s worker `RETRY_DELAY`.
+    pub const SUMMARY_RETRY_DELAY: Duration = Duration::from_secs(5);
+    /// `kimmy_summary`'s provider `REQUEST_TIMEOUT`, which bounds one HTTP attempt,
+    /// connect and DNS included.
+    pub const SUMMARY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 }
 
 /// `Waiting` webhooks: 15 dispatcher ticks.
@@ -109,6 +116,13 @@ pub const EMBEDDINGS_WAITING: Duration =
 /// `Remote` embeddings (HTTP): one attempt's timeout plus grace.
 pub const EMBEDDINGS_REMOTE: Duration =
     Duration::from_millis((tied::ATTEMPT_TIMEOUT.as_millis() + REMOTE_GRACE.as_millis()) as u64);
+/// `Waiting` summaries: 6 ownership ticks (30s).
+pub const SUMMARIES_WAITING: Duration =
+    Duration::from_millis(tied::SUMMARY_OWNERSHIP_TICK.as_millis() as u64 * 6);
+/// `Remote` summaries (HTTP): one attempt's timeout plus grace (135s).
+pub const SUMMARIES_REMOTE: Duration = Duration::from_millis(
+    (tied::SUMMARY_ATTEMPT_TIMEOUT.as_millis() + REMOTE_GRACE.as_millis()) as u64,
+);
 /// The cycle of each class, which the evidence window follows: the dispatcher's
 /// tick, and the worker's longer of its ownership tick and retry delay.
 pub const WEBHOOKS_CYCLE: Duration = tied::DISPATCH_TICK;
@@ -117,6 +131,12 @@ pub const EMBEDDINGS_CYCLE: Duration =
         tied::OWNERSHIP_TICK
     } else {
         tied::RETRY_DELAY
+    };
+pub const SUMMARIES_CYCLE: Duration =
+    if tied::SUMMARY_OWNERSHIP_TICK.as_millis() > tied::SUMMARY_RETRY_DELAY.as_millis() {
+        tied::SUMMARY_OWNERSHIP_TICK
+    } else {
+        tied::SUMMARY_RETRY_DELAY
     };
 
 /// R: reclaim after this many consecutive good ticks, doubled for each new yield
@@ -142,6 +162,7 @@ const _: () = {
     assert!(EVAL_TICK.as_millis() == crate::peers::DEFAULT_SYNC_INTERVAL.as_millis());
     assert!(EVAL_TICK.as_millis() == tied::OWNERSHIP_TICK.as_millis());
     assert!(EVAL_TICK.as_millis() == tied::DEFERRAL_TICK.as_millis());
+    assert!(EVAL_TICK.as_millis() == tied::SUMMARY_OWNERSHIP_TICK.as_millis());
     // E spans two dispatcher ticks (and a bit).
     assert!(EVAL_TICK.as_millis() >= 2 * tied::DISPATCH_TICK.as_millis());
     // V + the step + the jitter margin fit inside S: a pause long enough to read as
@@ -159,9 +180,11 @@ const _: () = {
     // Waiting embeddings covers six deferral ticks and six retry delays.
     assert!(EMBEDDINGS_WAITING.as_millis() >= 6 * tied::DEFERRAL_TICK.as_millis());
     assert!(EMBEDDINGS_WAITING.as_millis() >= 6 * tied::RETRY_DELAY.as_millis());
+    assert!(SUMMARIES_WAITING.as_millis() >= 6 * tied::SUMMARY_RETRY_DELAY.as_millis());
     // A Remote wait outlasts its own timer.
     assert!(WEBHOOKS_REMOTE.as_millis() > tied::DELIVERY_TIMEOUT.as_millis());
     assert!(EMBEDDINGS_REMOTE.as_millis() > tied::ATTEMPT_TIMEOUT.as_millis());
+    assert!(SUMMARIES_REMOTE.as_millis() > tied::SUMMARY_ATTEMPT_TIMEOUT.as_millis());
     assert!(NO_WAKE_STEPS as u128 * EVAL_STEP.as_millis() == EVAL_TICK.as_millis());
     assert!(RECLAIM_MAX_TICKS == RECLAIM_TICKS * 16);
     assert!(RESPONSIVE_TICKS >= 1);
@@ -171,7 +194,7 @@ const _: () = {
 pub const fn n_of_m(class: OwnerClass) -> (usize, usize) {
     match class {
         OwnerClass::Ttl => (3, 5),
-        OwnerClass::Webhooks | OwnerClass::Embeddings => (6, 12),
+        OwnerClass::Webhooks | OwnerClass::Embeddings | OwnerClass::Summaries => (6, 12),
     }
 }
 
@@ -244,6 +267,11 @@ impl Bounds {
                 local: LOCAL_BOUND,
                 remote: Some(EMBEDDINGS_REMOTE),
             },
+            OwnerClass::Summaries => Self {
+                waiting: SUMMARIES_WAITING,
+                local: LOCAL_BOUND,
+                remote: Some(SUMMARIES_REMOTE),
+            },
         }
     }
 
@@ -264,6 +292,7 @@ pub fn window_of(class: OwnerClass, ttl_interval: Duration, e: Duration) -> Dura
         OwnerClass::Ttl => ttl_interval,
         OwnerClass::Webhooks => WEBHOOKS_CYCLE,
         OwnerClass::Embeddings => EMBEDDINGS_CYCLE,
+        OwnerClass::Summaries => SUMMARIES_CYCLE,
     };
     e.max(cycle) * m as u32
 }
@@ -603,6 +632,7 @@ impl Decision {
             ttl: self.classes.ttl.yielding,
             webhooks: self.classes.webhooks.yielding,
             embeddings: self.classes.embeddings.yielding,
+            summaries: self.classes.summaries.yielding,
         }
     }
 }
@@ -754,7 +784,7 @@ impl Track {
 /// The yield predicate's state machine. See the module documentation.
 pub struct Evaluator {
     config: Config,
-    tracks: [Track; 3],
+    tracks: [Track; 4],
     /// Verdicts of the last non-void ticks, newest last, at most
     /// [`RESPONSIVE_TICKS`].
     recent: VecDeque<bool>,
@@ -773,6 +803,7 @@ fn idx(class: OwnerClass) -> usize {
         OwnerClass::Ttl => 0,
         OwnerClass::Webhooks => 1,
         OwnerClass::Embeddings => 2,
+        OwnerClass::Summaries => 3,
     }
 }
 
@@ -835,7 +866,7 @@ impl Evaluator {
     }
 
     fn snapshot(&self, runtime: RuntimeVerdict, events: Vec<Event>) -> Decision {
-        let [ttl, webhooks, embeddings] = &self.tracks;
+        let [ttl, webhooks, embeddings, summaries] = &self.tracks;
         Decision {
             runtime,
             responsive: self.responsive,
@@ -846,6 +877,7 @@ impl Evaluator {
                 ttl: ttl.decision(),
                 webhooks: webhooks.decision(),
                 embeddings: embeddings.decision(),
+                summaries: summaries.decision(),
             },
             events,
         }
@@ -1343,9 +1375,9 @@ fn cause_of(code: u8) -> StallCause {
 /// nothing a runtime task takes a lock on stands between the evaluator and the
 /// block (ADR-213).
 pub struct Published {
-    states: [AtomicU8; 3],
-    causes: [AtomicU8; 3],
-    yields: [AtomicU8; 3],
+    states: [AtomicU8; 4],
+    causes: [AtomicU8; 4],
+    yields: [AtomicU8; 4],
     responsive: AtomicU8,
     /// No tick has judged the runtime six times yet, so `responsive` is not
     /// false for a stall but for want of evidence (ADR-220).
@@ -1362,9 +1394,9 @@ pub struct Published {
     /// Bumped whenever a published state, cause, bit or the responsive flag changes.
     version: AtomicU64,
     ticks: AtomicU64,
-    observations: [[AtomicU64; 5]; 3],
-    transitions: [[AtomicU64; 3]; 3],
-    suppressed: [[AtomicU64; 4]; 3],
+    observations: [[AtomicU64; 5]; 4],
+    transitions: [[AtomicU64; 3]; 4],
+    suppressed: [[AtomicU64; 4]; 4],
 }
 
 /// What was last published, unmasked by the staleness rule: for `/metrics` and the
@@ -1499,15 +1531,30 @@ impl Published {
 
     /// What the evaluator last published.
     pub fn current(&self) -> Current {
-        let load = |codes: &[AtomicU8; 3]| [0, 1, 2].map(|i| codes[i].load(Ordering::SeqCst));
-        let [s0, s1, s2] = load(&self.states);
-        let [c0, c1, c2] = load(&self.causes);
-        let [y0, y1, y2] = load(&self.yields);
+        let load = |codes: &[AtomicU8; 4]| [0, 1, 2, 3].map(|i| codes[i].load(Ordering::SeqCst));
+        let [s0, s1, s2, s3] = load(&self.states);
+        let [c0, c1, c2, c3] = load(&self.causes);
+        let [y0, y1, y2, y3] = load(&self.yields);
         let cause = |code: u8| (code != 0).then(|| cause_of(code));
         Current {
-            state: PerClass { ttl: state_of(s0), webhooks: state_of(s1), embeddings: state_of(s2) },
-            cause: PerClass { ttl: cause(c0), webhooks: cause(c1), embeddings: cause(c2) },
-            yielding: PerClass { ttl: y0 != 0, webhooks: y1 != 0, embeddings: y2 != 0 },
+            state: PerClass {
+                ttl: state_of(s0),
+                webhooks: state_of(s1),
+                embeddings: state_of(s2),
+                summaries: state_of(s3),
+            },
+            cause: PerClass {
+                ttl: cause(c0),
+                webhooks: cause(c1),
+                embeddings: cause(c2),
+                summaries: cause(c3),
+            },
+            yielding: PerClass {
+                ttl: y0 != 0,
+                webhooks: y1 != 0,
+                embeddings: y2 != 0,
+                summaries: y3 != 0,
+            },
             responsive: self.responsive.load(Ordering::SeqCst) != 0,
             runtime_stalled: self.responsive.load(Ordering::SeqCst) == 0
                 && self.warming.load(Ordering::SeqCst) == 0,
@@ -1549,6 +1596,7 @@ impl Published {
             ttl: self.yields[0].load(Ordering::SeqCst) != 0,
             webhooks: self.yields[1].load(Ordering::SeqCst) != 0,
             embeddings: self.yields[2].load(Ordering::SeqCst) != 0,
+            summaries: self.yields[3].load(Ordering::SeqCst) != 0,
         };
         let last = self.last_tick_ms.load(Ordering::SeqCst);
         let age = now_ms.saturating_sub(last.saturating_sub(1));
@@ -1562,19 +1610,21 @@ impl Published {
                 yielding,
             };
         }
-        let read = |codes: &[AtomicU8; 3]| [0, 1, 2].map(|i| codes[i].load(Ordering::SeqCst));
-        let [s0, s1, s2] = read(&self.states);
-        let [c0, c1, c2] = read(&self.causes);
+        let read = |codes: &[AtomicU8; 4]| [0, 1, 2, 3].map(|i| codes[i].load(Ordering::SeqCst));
+        let [s0, s1, s2, s3] = read(&self.states);
+        let [c0, c1, c2, c3] = read(&self.causes);
         Advertised {
             class_state: PerClass {
                 ttl: state_of(s0),
                 webhooks: state_of(s1),
                 embeddings: state_of(s2),
+                summaries: state_of(s3),
             },
             class_cause: PerClass {
                 ttl: cause_of(c0),
                 webhooks: cause_of(c1),
                 embeddings: cause_of(c2),
+                summaries: cause_of(c3),
             },
             // Warming up says nothing: the runtime has not been judged long
             // enough to be called responsive, and has not stalled (ADR-220). A

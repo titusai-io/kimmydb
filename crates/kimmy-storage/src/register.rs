@@ -1421,14 +1421,15 @@ fn collect_owned_ids(
     let mut owned = std::collections::HashSet::new();
     let mut names_by_id: std::collections::HashMap<CollectionId, (String, String)> =
         Default::default();
-    let insert_physical = |owned: &mut std::collections::HashSet<CollectionId>,
-                           db: &str,
-                           physical: &str| {
-        owned.insert(CollectionId::derive(db, physical));
-        if include_shadows && !kimmy_core::vector_meta::is_shadow(physical) {
-            owned.insert(CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(physical)));
-        }
-    };
+    let insert_physical =
+        |owned: &mut std::collections::HashSet<CollectionId>, db: &str, physical: &str| {
+            owned.insert(CollectionId::derive(db, physical));
+            if include_shadows {
+                for shadow in kimmy_core::summary_meta::dependent_shadow_names(physical) {
+                    owned.insert(CollectionId::derive(db, &shadow));
+                }
+            }
+        };
     let stages = txn.open_table(tables::REGISTER_STAGES)?;
     for row in stages.iter()? {
         let (key, _) = row?;
@@ -1822,7 +1823,7 @@ impl BaseOptions {
     /// entry, by a configuration entry or by a page, the options are the same: with a constant here every member holds the byte-identical
     /// row by any route, and a peer's row never rises above the owner's.
     fn row_at(name: &str, at: Hlc) -> Hlc {
-        if kimmy_core::vector_meta::is_shadow(name) { Hlc::ZERO } else { at }
+        if kimmy_core::summary_meta::is_any_shadow(name) { Hlc::ZERO } else { at }
     }
 
     /// What a creation fixed, read from the collection it made.
@@ -4460,8 +4461,8 @@ pub(crate) fn compact_register_below(
     for (db, physical) in &plan.compacted_physicals {
         let id = CollectionId::derive(db, physical);
         crate::ended_marks::clear_register_mark_in(txn, id)?;
-        if !kimmy_core::vector_meta::is_shadow(physical) {
-            let shadow = CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(physical));
+        for shadow_name in kimmy_core::summary_meta::dependent_shadow_names(physical) {
+            let shadow = CollectionId::derive(db, &shadow_name);
             crate::ended_marks::clear_register_mark_in(txn, shadow)?;
         }
     }

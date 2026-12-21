@@ -217,8 +217,8 @@ impl Engine {
     /// held. Read first: a page that is already held must cost no writer.
     fn record_tombstones_at(&self, db: &str, name: &str, at: Stamp, cause: Cause) -> Result<()> {
         let mut ids = vec![CollectionId::derive(db, name)];
-        if !vector_meta::is_shadow(name) {
-            ids.push(CollectionId::derive(db, &vector_meta::shadow_name(name)));
+        for shadow in kimmy_core::summary_meta::dependent_shadow_names(name) {
+            ids.push(CollectionId::derive(db, &shadow));
         }
         self.record_ids_at(&ids, at, cause, Some((db, name)))
     }
@@ -418,11 +418,19 @@ impl Engine {
             if self.swept.lock().get(&db) == Some(&(dropped, generation)) {
                 continue;
             }
-            // Non-shadows first, so a parent takes its shadow in its own
-            // burial; what is left of the shadows afterwards has no parent to
-            // take it (ADR-138), or belongs to a collection that stands.
+            // 3-pass sweep order (ADR-290):
+            // 1. Non-shadows first (takes dependent shadows in one burial).
+            // 2. Summary shadows (`*.__summaries`), taking nested `*.__summaries.__vectors`.
+            // 3. Vector shadows (`*.__vectors`) remaining orphaned or standing.
             for collection in self.list_collections(&db)? {
-                if !vector_meta::is_shadow(&collection.name) {
+                if !kimmy_core::summary_meta::is_any_shadow(&collection.name) {
+                    checkpoint()?;
+                    self.sweep_collection(&db, &collection, dropped, swept, notice, checkpoint)?;
+                }
+            }
+            checkpoint()?;
+            for collection in self.list_collections(&db)? {
+                if kimmy_core::summary_meta::is_shadow(&collection.name) {
                     checkpoint()?;
                     self.sweep_collection(&db, &collection, dropped, swept, notice, checkpoint)?;
                 }
@@ -450,7 +458,10 @@ impl Engine {
     ) -> Result<()> {
         // A database drop parked ahead of its position waits for its release on any swapped name that parked it, while
         // plain collections in the same database are buried at once.
-        let base = vector_meta::base_name(&collection.name).unwrap_or(&collection.name);
+        let base = kimmy_core::summary_meta::parent_chain(&collection.name)
+            .last()
+            .copied()
+            .unwrap_or(&collection.name);
         let logical = kimmy_core::swap::logical_of_stage(base)
             .or_else(|| kimmy_core::logical_of_recreation(base))
             .unwrap_or(base);

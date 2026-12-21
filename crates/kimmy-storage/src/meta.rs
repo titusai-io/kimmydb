@@ -6,7 +6,7 @@
 //! more than the space.
 
 pub use kimmy_core::{
-    Enforcement, IndexField, IndexMeta, MergePolicy, ValidatorSpec, VectorConfig,
+    Enforcement, IndexField, IndexMeta, MergePolicy, SummaryConfig, ValidatorSpec, VectorConfig,
 };
 use kimmy_core::{Hlc, ids::CollectionId};
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,13 @@ pub struct CollectionMeta {
     /// `None` on a collection whose validator was never changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_changed: Option<kimmy_core::Stamp>,
+    /// LLM-maintained summary shadow configuration, when enabled for this collection (schema 17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryConfig>,
+    /// The stamp of the latest change to `summary`: configuring, updating, or turning it off.
+    /// Follows the same LWW semantics as `vector_changed` and `validator_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_changed: Option<kimmy_core::Stamp>,
     /// The stamp below which an entry targets a **previous incarnation** of
     /// this collection.
     ///
@@ -283,6 +290,8 @@ impl CollectionMeta {
             vector_changed: None,
             validator: None,
             validator_changed: None,
+            summary: None,
+            summary_changed: None,
             incarnation_floor,
             definition_floor: None,
             sweep_owed: None,

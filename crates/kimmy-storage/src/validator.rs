@@ -30,7 +30,7 @@ use bson::{Bson, Document};
 use kimmy_core::json_schema::Schema;
 use kimmy_core::{
     CollectionId, DocId, Error as CoreError, Stamp, ValidationAction, ValidationLevel,
-    ValidatorSpec, vector_meta,
+    ValidatorSpec,
 };
 use parking_lot::{Mutex, RwLock};
 use tracing::{error, info, warn};
@@ -182,7 +182,7 @@ impl crate::Engine {
         by: Validated,
         history: &dyn Fn(&CollectionMeta) -> Result<bool>,
     ) -> Result<CollectionMeta> {
-        if vector_meta::is_shadow(collection) {
+        if kimmy_core::summary_meta::is_any_shadow(collection) {
             return Err(StorageError::Core(CoreError::InvalidName {
                 name: collection.to_string(),
                 reason: "a validator cannot be set on a shadow collection",

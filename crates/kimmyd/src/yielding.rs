@@ -36,6 +36,10 @@ use tracing::{info, warn};
 /// in it.
 pub const EMBEDDINGS_INSTRUMENTED: bool = true;
 
+/// Whether the summary worker beats its class cell (ADR-290). Remains `false` until the summary
+/// worker is wired in the daemon, keeping the `summaries` class neutral rather than falsely stalled.
+pub const SUMMARIES_INSTRUMENTED: bool = false;
+
 /// What `KIMMY_OWNERSHIP_YIELD` says, or why the start is refused.
 pub fn parse_ownership_yield(value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
@@ -429,14 +433,14 @@ pub fn kill_switch_of(kill: kimmy_task::Kill) -> Option<KillSwitch> {
     }
 }
 
-/// The three classes' heartbeat cells, which live for the process.
-pub struct Cells(pub [&'static ClassCell; 3]);
+/// The four classes' heartbeat cells, which live for the process.
+pub struct Cells(pub [&'static ClassCell; 4]);
 
 impl Cells {
     pub fn new() -> Self {
         let clock = Arc::new(MonotonicClock::new());
         Self(
-            [0, 1, 2]
+            [0, 1, 2, 3]
                 .map(|_| ClassCell::leak(Arc::clone(&clock) as Arc<dyn class_step::StepClock>)),
         )
     }
@@ -452,6 +456,12 @@ impl Cells {
     /// The embedding class's cell, which the worker's task runs under.
     pub fn embeddings(&self) -> &'static ClassCell {
         self.0[2]
+    }
+
+    /// The summary class's cell, which the summary worker's task runs under.
+    #[allow(dead_code)]
+    pub fn summaries(&self) -> &'static ClassCell {
+        self.0[3]
     }
 }
 
@@ -473,12 +483,13 @@ fn phase_of(phase: class_step::Phase) -> Phase {
 /// What the evaluator thread reads each tick: atomics, one view load, and nothing
 /// that takes a lock a runtime task takes or touches the engine.
 pub struct YieldInputs {
-    pub cells: [&'static ClassCell; 3],
+    pub cells: [&'static ClassCell; 4],
     pub marks: Arc<ProbeMarks>,
     pub members: Option<kimmy_cluster::Members>,
     pub catch_up: Option<Arc<kimmy_cluster::catchup::CatchUp>>,
     pub ttl_disabled: bool,
     pub embeddings_disabled: bool,
+    pub summaries_disabled: bool,
     /// The stop has begun: every class is neutral.
     pub stopping: Arc<AtomicBool>,
     /// The collections this member's own block lists as TTL-indexed, kept by the
@@ -521,6 +532,7 @@ impl Inputs for YieldInputs {
             ttl: sample(0, self.ttl_disabled),
             webhooks: sample(1, false),
             embeddings: sample(2, self.embeddings_disabled || !EMBEDDINGS_INSTRUMENTED),
+            summaries: sample(3, self.summaries_disabled || !SUMMARIES_INSTRUMENTED),
         }
     }
 
@@ -743,6 +755,7 @@ mod tests {
             catch_up: None,
             ttl_disabled: false,
             embeddings_disabled: false,
+            summaries_disabled: false,
             stopping: Arc::default(),
             ttl_holders: Arc::default(),
             writer_hold: Arc::default(),

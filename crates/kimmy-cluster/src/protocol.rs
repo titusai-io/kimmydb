@@ -99,7 +99,7 @@ pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
     Some(format!(
         "this member keeps storage schema {SCHEMA} (KimmyDB {}); the peer {peer}; every member \
          must run one release on one schema, upgraded together",
-        kimmy_core::build::SCHEMA_16_RELEASE
+        kimmy_core::build::SCHEMA_17_RELEASE
     ))
 }
 
@@ -1954,6 +1954,8 @@ mod tests {
             stage: None,
             validator: None,
             validator_changed: None,
+            summary: None,
+            summary_changed: None,
             merge_policy: kimmy_core::MergePolicy::Document,
             merge_policy_at: None,
             join_retention_ms: None,
@@ -2022,6 +2024,8 @@ mod tests {
             stage: None,
             validator: None,
             validator_changed: None,
+            summary: None,
+            summary_changed: None,
             merge_policy: kimmy_core::MergePolicy::Document,
             merge_policy_at: None,
             join_retention_ms: None,

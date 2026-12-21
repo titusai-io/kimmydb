@@ -33,7 +33,8 @@
 
 use kimmy_core::index_meta::stored_filter;
 use kimmy_core::{
-    ChunkConfig, Enforcement, IndexField, IndexMeta, Metric, ProviderConfig, ValidationAction,
+    ChunkConfig, Enforcement, IndexField, IndexMeta, Metric, ProviderConfig,
+    SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig, ValidationAction,
     ValidationLevel, ValidatorSpec, VectorConfig,
 };
 
@@ -59,6 +60,7 @@ pub enum DefinitionKind {
     Index,
     Vector,
     Validator,
+    Summary,
 }
 
 /// One definition of a collection: an index by its name, or its vector
@@ -84,6 +86,10 @@ impl DefinitionKey {
     pub fn validator() -> Self {
         Self { kind: DefinitionKind::Validator, name: String::new() }
     }
+
+    pub fn summary() -> Self {
+        Self { kind: DefinitionKind::Summary, name: String::new() }
+    }
 }
 
 impl std::fmt::Display for DefinitionKey {
@@ -94,6 +100,7 @@ impl std::fmt::Display for DefinitionKey {
             DefinitionKind::Index => write!(f, "index {}", self.name),
             DefinitionKind::Vector => write!(f, "the vector configuration"),
             DefinitionKind::Validator => write!(f, "the validator"),
+            DefinitionKind::Summary => write!(f, "the summary configuration"),
         }
     }
 }
@@ -106,6 +113,7 @@ pub type DefinitionHash = u128;
 const INDEX: u8 = b'I';
 const VECTOR: u8 = b'V';
 const VALIDATOR: u8 = b'A';
+const SUMMARY: u8 = b'S';
 const LIST: u8 = b'C';
 
 /// Bytes being framed: every variable-length value is length-prefixed and every
@@ -303,6 +311,65 @@ pub fn validator_hash(spec: &ValidatorSpec) -> DefinitionHash {
     frame.finish()
 }
 
+/// The hash of a summary configuration, with exhaustive field destructuring so any new field
+/// must be explicitly classified here.
+pub fn summary_hash(config: &SummaryConfig) -> DefinitionHash {
+    let SummaryConfig {
+        group_by,
+        order_by,
+        fields,
+        instructions,
+        output_schema,
+        provider,
+        compaction,
+    } = config;
+    let mut frame = Frame::new(SUMMARY);
+    frame.opt_str(group_by.as_deref());
+    frame.opt_str(order_by.as_deref());
+    match fields {
+        None => frame.tag(0),
+        Some(list) => {
+            frame.tag(1);
+            frame.u64(list.len() as u64);
+            for field in list {
+                frame.str(field);
+            }
+        }
+    }
+    frame.opt_str(instructions.as_deref());
+    frame.opt_str(stored_filter::compared(output_schema).as_deref());
+    match provider {
+        SummaryProviderConfig::OpenAi { model, endpoint, api_key_env, max_output_tokens } => {
+            frame.tag(1);
+            frame.str(model);
+            frame.opt_str(endpoint.as_deref());
+            frame.str(api_key_env);
+            match max_output_tokens {
+                None => frame.tag(0),
+                Some(n) => {
+                    frame.tag(1);
+                    frame.u64(u64::from(*n));
+                }
+            }
+        }
+        SummaryProviderConfig::Profile { name } => {
+            frame.tag(2);
+            frame.str(name);
+        }
+    }
+    let SummaryCompactionConfig {
+        debounce_ms,
+        full_recompact_every,
+        max_input_chars,
+        max_calls_per_minute,
+    } = compaction;
+    frame.u64(*debounce_ms);
+    frame.u64(u64::from(*full_recompact_every));
+    frame.u64(*max_input_chars as u64);
+    frame.u64(u64::from(*max_calls_per_minute));
+    frame.finish()
+}
+
 /// The collection's definitions as `(key, hash)`, indexes sorted by
 /// `(derived id, name)`, then the vector configuration and the validator, if any, last.
 ///
@@ -325,6 +392,9 @@ pub fn definition_list(meta: &CollectionMeta) -> Vec<(DefinitionKey, DefinitionH
     }
     if let Some(spec) = &meta.validator {
         list.push((DefinitionKey::validator(), validator_hash(spec)));
+    }
+    if let Some(config) = &meta.summary {
+        list.push((DefinitionKey::summary(), summary_hash(config)));
     }
     list
 }
@@ -349,6 +419,7 @@ pub fn digest_of_list(list: &[(DefinitionKey, DefinitionHash)]) -> DefinitionHas
             }
             DefinitionKind::Vector => frame.tag(1),
             DefinitionKind::Validator => frame.tag(2),
+            DefinitionKind::Summary => frame.tag(3),
         }
         frame.0.extend_from_slice(&hash.to_be_bytes());
     }

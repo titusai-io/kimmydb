@@ -1210,6 +1210,7 @@ async fn start_and_serve(
         ttl: config.storage.ttl_interval_secs == 0,
         webhooks: false,
         embeddings: !config.vector.worker_enabled || !crate::yielding::EMBEDDINGS_INSTRUMENTED,
+        summaries: !crate::yielding::SUMMARIES_INSTRUMENTED,
     };
     crate::yielding::announce(yield_enabled, probation.probation, &timings);
     let prepared =
@@ -1733,6 +1734,7 @@ async fn start_and_serve(
             catch_up: state.catch_up().cloned(),
             ttl_disabled: config.storage.ttl_interval_secs == 0,
             embeddings_disabled: !config.vector.worker_enabled,
+            summaries_disabled: !crate::yielding::SUMMARIES_INSTRUMENTED,
             stopping: Arc::clone(&stop.stopping),
             ttl_holders: Arc::clone(&ttl_holders),
             writer_hold: engine.writer_hold_word(),

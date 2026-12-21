@@ -61,6 +61,8 @@ pub enum OpKind {
     DropIndex,
     /// Auto-embedding was configured or turned off. Body: [`crate::VectorSet`].
     ConfigureVectors,
+    /// LLM-maintained summaries were configured or turned off. Body: [`crate::SummarySet`].
+    ConfigureSummaries,
     /// A collection's validator was set, replaced or removed. Body:
     /// [`crate::ValidatorSet`].
     ConfigureValidator,
@@ -123,6 +125,7 @@ impl OpKind {
                 | Self::CreateIndex
                 | Self::DropIndex
                 | Self::ConfigureVectors
+                | Self::ConfigureSummaries
                 | Self::ConfigureValidator
                 | Self::BindCollection
                 | Self::AbandonStage
@@ -700,6 +703,7 @@ mod tests {
             OpKind::CreateIndex,
             OpKind::DropIndex,
             OpKind::ConfigureVectors,
+            OpKind::ConfigureSummaries,
             OpKind::ConfigureValidator,
             OpKind::UnkeyedDocument,
             OpKind::BindCollection,

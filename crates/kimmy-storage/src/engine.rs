@@ -757,6 +757,8 @@ pub enum WriterHolder {
     /// short write that records what a scan of the oplog found. Never the scan
     /// itself, which is a read.
     Violations,
+    /// The summary worker: summary documents written or deleted, its position checkpointed.
+    Summary,
 }
 
 impl WriterHolder {
@@ -777,10 +779,11 @@ impl WriterHolder {
         Self::Durability,
         Self::Rewind,
         Self::Violations,
+        Self::Summary,
     ];
 
     /// How many there are; the width of every per-holder array.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
 
     /// The word a metric label and a log line name this holder by.
     ///
@@ -804,6 +807,7 @@ impl WriterHolder {
             Self::Durability => "durability",
             Self::Rewind => "rewind",
             Self::Violations => "violations",
+            Self::Summary => "summary",
         }
     }
 
@@ -992,8 +996,8 @@ pub struct WriterHoldSnapshot {
 /// A burial made inside a transaction and not yet committed; see
 /// [`Engine::bury_in_txn`].
 pub(crate) struct Burial {
-    /// The parent's shadow, buried with it.
-    shadow: Option<String>,
+    /// Dependent shadows buried with the collection.
+    shadows: Vec<String>,
     /// Every id buried, whose rows are the purger's once committed.
     buried: Vec<CollectionId>,
     /// The entry to publish once committed, for a local drop.
@@ -7410,6 +7414,12 @@ impl Engine {
                 logical: logical.to_string(),
             });
         }
+        if target.as_ref().is_some_and(|t| t.summary.is_some()) {
+            return Err(StorageError::OutTargetHasSummaries {
+                db: db.to_string(),
+                logical: logical.to_string(),
+            });
+        }
         if let Some(target) = &target
             && target.merge_policy != policy
         {
@@ -7546,7 +7556,7 @@ impl Engine {
             )?;
             let read = meta.clone();
             meta.merge_policy = row.merge_policy;
-            if !vector_meta::is_shadow(name) {
+            if !kimmy_core::summary_meta::is_any_shadow(name) {
                 meta.merge_policy_at = Some(row.at);
             }
             // R, K, and append_only follow the creation that wins, as the policy does.
@@ -7879,7 +7889,7 @@ impl Engine {
             // is already `None` above, so an `OUT_LATE_FROM` row on `id` (or on its absent base
             // parent for a vector shadow) means the physical was permanently buried and compacted.
             if crate::out_loss::has_late_from_write(txn, id)?
-                || kimmy_core::vector_meta::base_name(name).is_some_and(|parent| {
+                || kimmy_core::summary_meta::parent_chain(name).into_iter().any(|parent| {
                     collections.get((db, parent)).ok().flatten().is_none()
                         && crate::out_loss::has_late_from_write(
                             txn,
@@ -7912,10 +7922,11 @@ impl Engine {
             // only a record is held. Without it a new shadow took no floor from its parent, and took in the dropped
             // life's vector rows from a member that was behind: search answered with text the client had deleted. A
             // shadow from elsewhere made at or before the bound is of a life the drop ended, and is not made.
-            let parent_bound = match vector_meta::base_name(name) {
-                Some(base) => crate::vector_source::bound_in(txn, &collections, db, base)?,
-                None => None,
-            };
+            let mut parent_bound = None;
+            for ancestor in kimmy_core::summary_meta::parent_chain(name) {
+                let bound = crate::vector_source::bound_in(txn, &collections, db, ancestor)?;
+                parent_bound = crate::ended_marks::later_floor(parent_bound, bound);
+            }
             let parent_floor = match parent_bound {
                 // Parent ended by the register: refuse the shadow as history and never store `Hlc::MAX` as a floor.
                 Some(crate::ended_marks::Floor::Ended) => return Ok(InTxn::History),
@@ -7932,22 +7943,19 @@ impl Engine {
             };
             let incarnation_floor = incarnation_floor.max(parent_floor);
 
-            // A vector shadow from elsewhere whose parent this node has buried
+            // A shadow from elsewhere whose parent (or ancestor) this node has buried
             // since the shadow was created is a life that drop ended, though
             // the shadow holds no tombstone of its own: a node that never held
-            // the shadow buries none. A snapshot page brings a shadow on its
-            // own (ADR-178), from a peer that can be behind on the parent's
-            // drop, and created here it stood parentless (ADR-138). Judged
-            // under the writer for the reason `history` is. Only under a
-            // tombstone: a parent absent with none has not arrived yet, and the
-            // shadow is created.
+            // the shadow buries none.
             if !log
                 && let Some(created) = origin
-                && let Some(base) = kimmy_core::vector_meta::base_name(name)
-                && collections.get((db, base))?.is_none()
-                && let Some(buried) =
-                    crate::ended_marks::ended_at(txn, CollectionId::derive(db, base))?
-                && created <= buried.hlc
+                && kimmy_core::summary_meta::parent_chain(name).into_iter().any(|base| {
+                    collections.get((db, base)).ok().flatten().is_none()
+                        && crate::ended_marks::ended_at(txn, CollectionId::derive(db, base))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|buried| created <= buried.hlc)
+                })
             {
                 return Ok(InTxn::History);
             }
@@ -8119,8 +8127,8 @@ impl Engine {
             // tombstone is what the existence half reads and a whole page carries.
             if let Some(at) = database_dropped {
                 let mut ids = vec![id];
-                if !vector_meta::is_shadow(name) {
-                    ids.push(CollectionId::derive(db, &vector_meta::shadow_name(name)));
+                for shadow in kimmy_core::summary_meta::dependent_shadow_names(name) {
+                    ids.push(CollectionId::derive(db, &shadow));
                 }
                 for id in ids {
                     let _ = crate::ended_marks::record_collection_drop_in(
@@ -8706,6 +8714,20 @@ impl Engine {
             });
         }
 
+        // Summary re-check (ADR-290): refuse and abandon if target gained summaries.
+        if target_now.as_ref().is_some_and(|m| m.summary.is_some()) {
+            let entry =
+                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+            txn.commit()?;
+            self.stage_book.settle(db, physical);
+            *settled = true;
+            self.publish(vec![entry]);
+            return Err(StorageError::OutTargetHasSummaries {
+                db: db.to_string(),
+                logical: logical.to_string(),
+            });
+        }
+
         // Append-only re-check: refuse and abandon if target became append_only before bind.
         if target_now.as_ref().is_some_and(|m| m.append_only) {
             let entry =
@@ -8973,29 +8995,23 @@ impl Engine {
         for (phys_id, superseded, db, logical) in covered {
             let found = {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
-                let mut hit: Option<(CollectionMeta, Option<CollectionMeta>)> = None;
+                let mut hit: Option<(CollectionMeta, Vec<CollectionMeta>)> = None;
                 for row in collections.iter()? {
                     let (_, value) = row?;
                     let meta: CollectionMeta = serde_json::from_slice(value.value())?;
                     if meta.id == *phys_id {
-                        let shadow = if vector_meta::is_shadow(&meta.name) {
-                            None
-                        } else {
-                            collections
-                                .get((
-                                    meta.db.as_str(),
-                                    vector_meta::shadow_name(&meta.name).as_str(),
-                                ))?
-                                .map(|v| serde_json::from_slice(v.value()))
-                                .transpose()?
-                        };
-                        hit = Some((meta, shadow));
+                        let shadows = Self::read_dependent_shadows_in_txn(
+                            &collections,
+                            &meta.db,
+                            &meta.name,
+                        )?;
+                        hit = Some((meta, shadows));
                         break;
                     }
                 }
                 hit
             };
-            let Some((meta, shadow)) = found else {
+            let Some((meta, shadows)) = found else {
                 crate::out_loss::promote_buried_in(txn, *phys_id)?;
                 continue;
             };
@@ -9015,20 +9031,20 @@ impl Engine {
                 continue;
             }
             let physical = meta.name.clone();
-            let shadow_id = shadow.as_ref().map(|s| s.id);
+            let shadow_ids: Vec<CollectionId> = shadows.iter().map(|s| s.id).collect();
             let buried = self.bury_standing_in_txn(
                 txn,
                 db,
                 &physical,
                 meta,
-                shadow,
+                shadows,
                 Some(*superseded),
                 crate::ended_marks::Cause::Register,
             )?;
-            // Record a durable parent-drop mark for any buried vector shadow so `owed_purges()`
+            // Record a durable parent-drop mark for any buried dependent shadow so `owed_purges()`
             // and retention's `owed_ids` rediscover unpurged shadow rows across restarts
             // (`OUT_LATE_FROM` carries the parent physical id itself).
-            if let Some(sid) = shadow_id {
+            for sid in shadow_ids {
                 let _ = crate::ended_marks::record_collection_drop_in(
                     txn,
                     crate::ended_marks::Cause::Parent,
@@ -9279,7 +9295,7 @@ impl Engine {
         let mut row_written = false;
         let mut buried_dropped_stage = false;
         for (physical, at, cause, has_own_event, count_as_swap) in to_bury {
-            let (meta, shadow) = {
+            let (meta, shadows) = {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
                 let read = |name: &str| -> Result<Option<CollectionMeta>> {
                     collections
@@ -9288,12 +9304,8 @@ impl Engine {
                         .transpose()
                 };
                 let Some(meta) = read(physical.as_str())? else { continue };
-                let shadow = if vector_meta::is_shadow(&physical) {
-                    None
-                } else {
-                    read(&vector_meta::shadow_name(&physical))?
-                };
-                (meta, shadow)
+                let shadows = Self::read_dependent_shadows_in_txn(&collections, db, &physical)?;
+                (meta, shadows)
             };
             let join_into = match (&visible, cause) {
                 (
@@ -9317,7 +9329,7 @@ impl Engine {
                 db,
                 &physical,
                 meta,
-                shadow,
+                shadows,
                 Some(at),
                 crate::ended_marks::Cause::Register,
             )?;
@@ -9932,6 +9944,7 @@ impl Engine {
                 all.iter()
                     .filter(|c| {
                         kimmy_core::vector_meta::base_name(&c.name)
+                            .or_else(|| kimmy_core::summary_meta::base_name(&c.name))
                             .is_some_and(|base| present.contains(&(c.db.as_str(), base)))
                     })
                     .map(|c| c.id)
@@ -10134,6 +10147,21 @@ impl Engine {
     /// A transaction of its own for a drop, and a vector removal's own for
     /// its shadow, so that turning vectors off with `drop_vectors` is one
     /// commit (ADR-192).
+    /// Read every standing dependent shadow of `(db, name)` in burial order.
+    pub(crate) fn read_dependent_shadows_in_txn(
+        collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+        db: &str,
+        name: &str,
+    ) -> Result<Vec<CollectionMeta>> {
+        let mut shadows = Vec::new();
+        for shadow_name in kimmy_core::summary_meta::dependent_shadow_names(name) {
+            if let Some(raw) = collections.get((db, shadow_name.as_str()))? {
+                shadows.push(serde_json::from_slice(raw.value())?);
+            }
+        }
+        Ok(shadows)
+    }
+
     pub(crate) fn bury_in_txn(
         &self,
         txn: &WriteTxn<'_>,
@@ -10142,17 +10170,6 @@ impl Engine {
         replicated: Option<Stamp>,
         cause: crate::ended_marks::Cause,
     ) -> Result<Option<Burial>> {
-        // What is buried is what stands under the name **now**, read under the
-        // writer, and not what the read above found. Between the two, another
-        // burial of the name can land, or a burial and a recreation with
-        // writes into the new incarnation: burying by name alone then removed
-        // the recreation and its documents, on an apply that returned `Ok`
-        // and witnessed the window that carried them. So a replicated drop is
-        // held here to the incarnation rule its caller applies before it
-        // (`aims_at_a_previous_incarnation`, ADR-148): aimed at a life that is
-        // gone, it buries nothing, and the caller records its tombstone as it
-        // does for any drop of a previous life. A local drop mints its stamp
-        // below, ahead of everything, and takes whatever stands.
         let standing = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let read = |n: &str| -> Result<Option<CollectionMeta>> {
@@ -10167,23 +10184,19 @@ impl Engine {
                         !crate::sync::aims_at_a_previous_incarnation(&current, stamp.hlc)
                     }) =>
                 {
-                    let shadow = if vector_meta::is_shadow(name) {
-                        None
-                    } else {
-                        read(&vector_meta::shadow_name(name))?
-                    };
-                    Some((current, shadow))
+                    let shadows = Self::read_dependent_shadows_in_txn(&collections, db, name)?;
+                    Some((current, shadows))
                 }
                 _ => None,
             }
         };
-        let Some((meta, shadow)) = standing else {
+        let Some((meta, shadows)) = standing else {
             return Ok(None);
         };
-        self.bury_standing_in_txn(txn, db, name, meta, shadow, replicated, cause).map(Some)
+        self.bury_standing_in_txn(txn, db, name, meta, shadows, replicated, cause).map(Some)
     }
 
-    /// [`Self::bury_in_txn`] for a collection (and its shadow) the caller has
+    /// [`Self::bury_in_txn`] for a collection (and its dependent shadows) the caller has
     /// already read under the writer and judged the drop's to bury: the part
     /// after that judgement. A life re-dated above its drop is buried through
     /// here when the sweep leaves it empty, since the incarnation rule would
@@ -10195,31 +10208,16 @@ impl Engine {
         db: &str,
         name: &str,
         meta: CollectionMeta,
-        shadow: Option<CollectionMeta>,
+        shadows: Vec<CollectionMeta>,
         replicated: Option<Stamp>,
         cause: crate::ended_marks::Cause,
     ) -> Result<Burial> {
         let log = replicated.is_none();
         let meta_id = meta.id;
-        // Under the writer, as `create_collection_inner` mints (ADR-148), and a
-        // local drop **above the life it buries**, whatever the clock says
-        // (ADR-236), as a change to a stamped thing is minted above its stamp
-        // (ADR-226). A creation a page stored without witnessing it (the sender's
-        // coverage did not name it, ADR-233's trade) can stand above this
-        // member's clock; a drop minted below it is judged, on every member that
-        // holds the life, as aimed at a life that ended before this one, and the
-        // life comes back here by entries over the acknowledged drop.
         let stamp = match replicated {
             Some(stamp) => stamp,
             None => self.next_stamp_above(Some(Stamp::new(meta.created, self.node_id, self.epoch))),
         };
-        // The purge that follows removes every record of the life, and the life can hold a
-        // tombstone stamped **after** the drop (a delete of a write made after it): that is
-        // above the drop tombstone's floor, so nothing covers it, and a collected tombstone
-        // that raised no horizon lets the young-stamp rule write the deleted document back
-        // (repair design 13.1; the young-stamp model test's YS1). Raise the horizon to the
-        // highest stamp the life held, in this commit, when it is above the drop; a local drop
-        // mints above everything and raises nothing.
         {
             let rows = txn.open_table(tables::LIVE_DIGESTS)?;
             let highest = crate::live_digest::kept_row(&rows, meta.id.0)?
@@ -10235,37 +10233,22 @@ impl Engine {
             if let Some(logical) = kimmy_core::swap::logical_of_stage(name) {
                 txn.note_unbound_stage_logical(db, logical);
             }
-            if let Some(shadow) = &shadow {
+            for shadow in &shadows {
                 collections.remove((db, shadow.name.as_str()))?;
                 txn.note_collection_id_removed(shadow.id);
             }
             collections.range((db, "")..=(db, "\u{10FFFF}"))?.next().is_none()
         };
-        // A collection leaves: the stored visibility row of its name goes with it (the reader also checks the physical is alive)
         crate::register::forget_visible_row(txn, db, name)?;
-        // A database exists while it has collections — creation is implicit
-        // in the first one, so removal is implicit in the last. Decided here,
-        // inside the drop, because drops replicate and database rows do not:
-        // every member applies the same last drop and reaches the same
-        // answer, where a separate "drop database" step would leave the empty
-        // name listed on every peer that never heard it.
         if database_emptied {
             let mut dbs = txn.open_table(tables::DATABASES)?;
             dbs.remove(db)?;
         }
-        // The refusal hints of a collection that is gone, with it and its shadow
-        // (B3 half 2). A hint is never trusted without being re-derived, so this
-        // is hygiene and not correctness; at the burial and not the purge's end,
-        // because a purge of an empty collection ends without a chunk.
         Self::clear_refusal_hints_in(txn, meta.id)?;
-        if let Some(shadow) = &shadow {
+        for shadow in &shadows {
             Self::clear_refusal_hints_in(txn, shadow.id)?;
         }
         let buried = {
-            // Same transaction as the definition, so there is no instant in
-            // which the collection is gone with no record that it was dropped
-            // — the state a peer re-seeds it from.
-            // **Recorded** under the shadow's id held or not; **buried** are the ids held (ADR-231).
             for id in crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
                 let _ = crate::ended_marks::record_collection_drop_in(
                     txn,
@@ -10275,7 +10258,7 @@ impl Engine {
                     &stamp,
                 )?;
             }
-            [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect()
+            std::iter::once(meta.id).chain(shadows.iter().map(|s| s.id)).collect()
         };
 
         let logged = if log {
@@ -10290,30 +10273,24 @@ impl Engine {
         } else {
             None
         };
-        // The swap loss records that waited for this physical's burial enter this member's state in the burial's own transaction
-        // (ADR-272, decision 8)
         crate::out_loss::promote_buried_in(txn, meta_id)?;
-        Ok(Burial { shadow: shadow.map(|s| s.name), buried, logged })
+        Ok(Burial { shadows: shadows.into_iter().map(|s| s.name).collect(), buried, logged })
     }
 
     /// What follows a burial's commit: its entry published, expiry cursors
     /// forgotten, and the rows handed to the purger. Returns the ids buried.
     pub(crate) fn finish_burial(&self, db: &str, name: &str, burial: Burial) -> Vec<CollectionId> {
-        let Burial { shadow, buried, logged } = burial;
+        let Burial { shadows, buried, logged } = burial;
         if let Some(entry) = logged {
             self.publish(vec![entry]);
         }
-        // After the commit, so a pass that reads a cursor from here on finds
-        // the collection gone. A recreation lands on the same ids.
         for id in &buried {
             self.forget_expiry_cursors(*id, None);
         }
-        // Durable first, handed over second: a crash between the two leaves
-        // ADR-158's state, which the purger's owed check finds again.
         self.hand_over_purges(&buried);
 
-        if let Some(shadow) = &shadow {
-            info!(db, collection = name, shadow = %shadow, "dropped collection and its vectors");
+        if !shadows.is_empty() {
+            info!(db, collection = name, shadows = ?shadows, "dropped collection and its shadows");
         } else {
             info!(db, collection = name, "dropped collection");
         }

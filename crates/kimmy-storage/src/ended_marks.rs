@@ -35,7 +35,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kimmy_core::register_function::{FoldEvent, FoldFact, FoldKind, fold};
-use kimmy_core::{CollectionId, RegisterEvent, Stamp, database_drop_id, vector_meta};
+use kimmy_core::{CollectionId, RegisterEvent, Stamp, database_drop_id};
 use redb::ReadableTable;
 
 use crate::error::{Result, StorageError};
@@ -303,10 +303,15 @@ fn raise(
     Ok(true)
 }
 
-fn shadow_id(db: &str, name: &str) -> Option<CollectionId> {
+fn shadow_ids(db: &str, name: &str) -> Vec<CollectionId> {
     // a database's drop is filed under a name of its own, which has no shadow
-    (!vector_meta::is_shadow(name) && name != kimmy_core::DATABASE_DROP_NAME)
-        .then(|| CollectionId::derive(db, &vector_meta::shadow_name(name)))
+    if name == kimmy_core::DATABASE_DROP_NAME {
+        return Vec::new();
+    }
+    kimmy_core::summary_meta::dependent_shadow_names(name)
+        .into_iter()
+        .map(|shadow| CollectionId::derive(db, &shadow))
+        .collect()
 }
 
 /// The names of the id `id` where the caller knows the names of a collection and its shadow: the collection's own, or the shadow's
@@ -355,10 +360,10 @@ pub(crate) fn record_collection_drop_in(
         Cause::Register => return Ok(false),
         Cause::Drop => {
             wrote |= write_fact(txn, id, stamp, names)?;
-            if let Some((db, name)) = names
-                && let Some(shadow) = shadow_id(db, name)
-            {
-                wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_parent)?;
+            if let Some((db, name)) = names {
+                for shadow in shadow_ids(db, name) {
+                    wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_parent)?;
+                }
             }
         }
         Cause::Database => wrote |= raise(txn, id, stamp, |marks| &mut marks.by_database)?,
@@ -385,10 +390,10 @@ pub(crate) fn record_register_mark_in(
     stamp: &Stamp,
 ) -> Result<bool> {
     let mut wrote = raise(txn, id, stamp, |marks| &mut marks.by_register)?;
-    if let Some((db, name)) = names
-        && let Some(shadow) = shadow_id(db, name)
-    {
-        wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_register)?;
+    if let Some((db, name)) = names {
+        for shadow in shadow_ids(db, name) {
+            wrote |= raise(txn, shadow, stamp, |marks| &mut marks.by_register)?;
+        }
     }
     Ok(wrote)
 }
@@ -999,14 +1004,19 @@ pub(crate) fn never_swapped_drop_facts(
         {
             continue;
         }
-        if let Ok(Some((db, name))) = fact_names(value.value())
-            && let Some(parent) = vector_meta::base_name(&name)
-        {
-            let parent_id = CollectionId::derive(&db, parent);
-            if owned.contains(&parent_id)
-                || register_mark_present(txn, parent_id)?
-                || crate::out_loss::has_late_from_read(txn, parent_id)?
-            {
+        if let Ok(Some((db, name))) = fact_names(value.value()) {
+            let mut ancestor_held = false;
+            for parent in kimmy_core::summary_meta::parent_chain(&name) {
+                let parent_id = CollectionId::derive(&db, parent);
+                if owned.contains(&parent_id)
+                    || register_mark_present(txn, parent_id)?
+                    || crate::out_loss::has_late_from_read(txn, parent_id)?
+                {
+                    ancestor_held = true;
+                    break;
+                }
+            }
+            if ancestor_held {
                 continue;
             }
         }
@@ -1149,7 +1159,7 @@ pub(crate) fn record_carried_drop_fact_in(
         }
     }
     if let Some((db, name)) = &fact.names {
-        if let Some(shadow) = shadow_id(db, name) {
+        for shadow in shadow_ids(db, name) {
             let before = marks_in(&txn.open_table(tables::ENDED_MARKS)?, shadow)?;
             raise(txn, shadow, &fact.stamp, |marks| &mut marks.by_parent)?;
             let after = marks_in(&txn.open_table(tables::ENDED_MARKS)?, shadow)?;
@@ -1324,7 +1334,7 @@ pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> R
             answer.dead.get(physical).copied()
         };
         ids.insert(CollectionId::derive(db, physical), stamp);
-        if let Some(shadow) = shadow_id(db, physical) {
+        for shadow in shadow_ids(db, physical) {
             ids.insert(shadow, stamp);
         }
     }
@@ -1550,7 +1560,7 @@ pub(crate) fn write_settled_marks_and_drops(
         if let Some(at) = abandoned {
             abandoned_at.insert(id, at);
         }
-        if let Some(shadow) = shadow_id(db, physical) {
+        for shadow in shadow_ids(db, physical) {
             ids.insert(shadow, stamp);
             if let Some(at) = abandoned {
                 abandoned_at.insert(shadow, at);

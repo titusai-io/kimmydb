@@ -4244,6 +4244,13 @@ pub(crate) fn plan_sink(
         }
         .into());
     }
+    if replacing && existing.as_ref().is_some_and(|meta| meta.summary.is_some()) {
+        return Err(kimmy_storage::StorageError::OutTargetHasSummaries {
+            db: target_db.into(),
+            logical: target_coll.into(),
+        }
+        .into());
+    }
     Ok(Some(SinkPlan {
         db: target_db.into(),
         coll: target_coll.into(),

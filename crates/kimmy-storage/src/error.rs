@@ -129,6 +129,14 @@ pub enum StorageError {
     )]
     SwappedNameKeepsNoVectors { db: String, logical: String, change: &'static str },
 
+    /// A summary configuration change refused because a replacing `$out` has swapped the name
+    /// (ADR-272, decision 12; ADR-290): a swapped name keeps no summary configuration.
+    #[error(
+        "summaries cannot be {change} `{db}`.`{logical}`: a replacing `$out` has swapped this name, \
+         and a swapped name keeps no summary configuration"
+    )]
+    SwappedNameKeepsNoSummaries { db: String, logical: String, change: &'static str },
+
     /// A point-in-time rewind could not put back the vectors of one or more documents in a
     /// collection the server does not embed (`byo`, vectors turned off, or a vector collection
     /// without a standing parent). Nothing was written, and every affected document is listed.
@@ -259,6 +267,13 @@ pub enum StorageError {
          and a swapped name keeps no vector configuration in this release (ADR-272, decision 12)"
     )]
     OutTargetHasVectors { db: String, logical: String },
+
+    /// A replacing `$out` refused because its target collection has summaries configured (ADR-290).
+    #[error(
+        "cannot run a replacing $out into `{db}`.`{logical}`: the target has summaries configured, \
+         and a swapped name keeps no summary configuration"
+    )]
+    OutTargetHasSummaries { db: String, logical: String },
 
     /// A replacing `$out` refused because its target collection is `append_only`: replacing
     /// an append-only collection is not allowed.

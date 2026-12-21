@@ -538,6 +538,13 @@ pub struct CollectionState {
     /// a stamped local value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_changed: Option<Stamp>,
+    /// The collection's summary configuration (`CollectionMeta::summary`, ADR-290).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<kimmy_core::SummaryConfig>,
+    /// The stamp of the latest change to `summary`, following the same LWW semantics as
+    /// `vector_changed` and `validator_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_changed: Option<Stamp>,
     /// The collection's merge policy (`CollectionMeta::merge_policy`), fixed at creation. No
     /// serde default: a page without it does not decode.
     pub merge_policy: kimmy_core::MergePolicy,
@@ -572,6 +579,8 @@ impl From<CollectionMeta> for CollectionState {
             stage: meta.stage,
             validator: meta.validator,
             validator_changed: meta.validator_changed,
+            summary: meta.summary,
+            summary_changed: meta.summary_changed,
             merge_policy: meta.merge_policy,
             merge_policy_at: meta.merge_policy_at,
             join_retention_ms: meta.join_retention_ms,
@@ -597,6 +606,7 @@ fn state_fact(state: &CollectionState, versions: &VersionVector) -> Option<Hlc> 
         .filter_map(|index| index.created)
         .chain(state.vector_changed)
         .chain(state.validator_changed)
+        .chain(state.summary_changed)
         .map(|stamp| stamp.hlc)
         .filter(|hlc| hlc_is_named(*hlc, versions))
         .max()
@@ -1916,17 +1926,23 @@ impl Engine {
     ) -> Result<()> {
         let rows =
             page.carried.iter().map(|row| (row.table, row.key.as_slice(), row.value.as_slice()));
-        if let Some((db, name)) = crate::register::database_and_name_of(rows)
-            && !kimmy_core::vector_meta::is_shadow(&name)
-        {
-            let owned = {
-                let txn = self.db().begin_read()?;
-                crate::register::owns_id(&txn, id)?
-            };
-            if !owned {
-                let shadow =
-                    CollectionId::derive(&db, &kimmy_core::vector_meta::shadow_name(&name));
-                self.record_ids_at(&[shadow], stamp, crate::ended_marks::Cause::Parent, None)?;
+        if let Some((db, name)) = crate::register::database_and_name_of(rows) {
+            let shadows = kimmy_core::summary_meta::dependent_shadow_names(&name);
+            if !shadows.is_empty() {
+                let owned = {
+                    let txn = self.db().begin_read()?;
+                    crate::register::owns_id(&txn, id)?
+                };
+                if !owned {
+                    let shadow_ids: Vec<CollectionId> =
+                        shadows.iter().map(|s| CollectionId::derive(&db, s)).collect();
+                    self.record_ids_at(
+                        &shadow_ids,
+                        stamp,
+                        crate::ended_marks::Cause::Parent,
+                        None,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2920,6 +2936,7 @@ impl Engine {
             stamps.push(named(state.created));
             stamps.extend(state.vector_changed);
             stamps.extend(state.validator_changed);
+            stamps.extend(state.summary_changed);
             stamps.extend(
                 [state.merge_policy_at, state.incarnation_floor, state.definition_floor]
                     .into_iter()
@@ -3113,7 +3130,7 @@ impl Engine {
             );
             // A vector shadow the page named and this member did not make, for being history by its parent, leaves a
             // record under its id (ADR-231).
-            if restored.is_ok() && kimmy_core::vector_meta::is_shadow(&state.name) {
+            if restored.is_ok() && kimmy_core::summary_meta::is_any_shadow(&state.name) {
                 self.record_a_shadow_refused_as_history(&state.db, &state.name, state.created)?;
             }
             match restored {
@@ -5404,7 +5421,10 @@ impl Engine {
         current: &crate::meta::CollectionMeta,
         dropped: Stamp,
     ) -> Result<bool> {
-        let target = kimmy_core::vector_meta::base_name(&current.name).unwrap_or(&current.name);
+        let target = kimmy_core::summary_meta::parent_chain(&current.name)
+            .last()
+            .copied()
+            .unwrap_or(&current.name);
         if kimmy_core::is_hidden_name(target) {
             return Ok(true);
         }
@@ -5475,6 +5495,7 @@ impl Engine {
             .filter_map(|index| index.created)
             .chain(state.vector_changed)
             .chain(state.validator_changed)
+            .chain(state.summary_changed)
             .filter(|stamp| stamp.hlc > dropped.hlc)
             .collect())
     }
@@ -5680,14 +5701,15 @@ impl Engine {
         // has no parent to serve, and made here it would stand beside a name whose configuration this very page discards. Before the flip the
         // identity still stands with its vectors, and its shadow is legitimate. It is not made, and the page
         // reports it orphaned (`shadows_orphaned`), so that the pull planned for it is cancelled.
-        if let Some(parent) = kimmy_core::vector_meta::base_name(&state.name)
+        if kimmy_core::summary_meta::parent_chain(&state.name)
+            .into_iter()
+            .any(|parent| self.parent_is_swapped_and_absent(&state.db, parent).unwrap_or(false))
             && self.get_collection(&state.db, &state.name).is_err()
-            && self.parent_is_swapped_and_absent(&state.db, parent)?
         {
             debug!(
                 db = %state.db,
                 collection = %state.name,
-                "ignored a vector shadow of a swapped name"
+                "ignored a shadow of a swapped name"
             );
             return Ok(Restored::Done(0));
         }
@@ -6038,6 +6060,16 @@ impl Engine {
         {
             return Ok(Restored::Gone);
         }
+        let summary_of_the_life_before = match state.summary_changed {
+            Some(changed) => self.definition_of_an_ended_life(&standing, changed)?,
+            None => false,
+        };
+        if !summary_of_the_life_before {
+            match self.restore_summary_state(state, versions)? {
+                Restored::Done(skipped) => refused += skipped,
+                Restored::Gone => return Ok(Restored::Gone),
+            }
+        }
         Ok(Restored::Done(refused))
     }
 
@@ -6057,18 +6089,26 @@ impl Engine {
     /// [`Self::name_has_events`] for the name that decides it: a vector shadow is judged by its parent's name, which is swapped by the
     /// shadow rule's own test, left as it was.
     fn name_or_parent_is_swapped(&self, db: &str, name: &str) -> Result<bool> {
-        match kimmy_core::vector_meta::base_name(name) {
-            Some(parent) => self.parent_is_swapped_and_absent(db, parent),
-            None => self.name_has_events(db, name),
+        let ancestors = kimmy_core::summary_meta::parent_chain(name);
+        if ancestors.is_empty() {
+            return self.name_has_events(db, name);
         }
+        for parent in ancestors {
+            if self.parent_is_swapped_and_absent(db, parent)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Whether `name` is a vector shadow whose parent's name is swapped here and whose parent is not held.
+    /// Whether `name` is any shadow whose parent/ancestor name is swapped here and absent.
     fn is_a_shadow_of_a_swapped_name(&self, db: &str, name: &str) -> Result<bool> {
-        match kimmy_core::vector_meta::base_name(name) {
-            Some(parent) => self.parent_is_swapped_and_absent(db, parent),
-            None => Ok(false),
+        for parent in kimmy_core::summary_meta::parent_chain(name) {
+            if self.parent_is_swapped_and_absent(db, parent)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
 
     /// Whether a shadow's parent `parent` is swapped here AND its identity is not held. A name is swapped as soon as a stage of it is held or
@@ -6305,6 +6345,80 @@ impl Engine {
         }
     }
 
+    /// The summary configuration a page describes, applied by the stamp it carries (ADR-290).
+    fn restore_summary_state(
+        &self,
+        state: &CollectionState,
+        versions: &VersionVector,
+    ) -> Result<Restored> {
+        if Self::unless_gone(self.get_collection(&state.db, &state.name))?.is_none() {
+            return Ok(Restored::Gone);
+        }
+        let Some(stamp) = state.summary_changed else {
+            return Ok(Restored::Done(0));
+        };
+        if stamp.hlc > versions.get(stamp.origin()) {
+            warn!(
+                db = %state.db,
+                collection = %state.name,
+                stamp = ?stamp,
+                covered_to = ?versions.get(stamp.origin()),
+                "a snapshot page changed a summary configuration at a stamp its sender's own \
+                 coverage does not name; ignored"
+            );
+            return Ok(Restored::Done(0));
+        }
+        self.witness(&stamp);
+        if kimmy_core::Error::refuse_stage_name(&state.name).is_err() {
+            warn!(
+                db = %state.db,
+                collection = %state.name,
+                "skipped a summary configuration in a snapshot for a hidden physical"
+            );
+            return Ok(Restored::Done(1));
+        }
+        let history = |standing: &CollectionMeta| self.definition_of_an_ended_life(standing, stamp);
+        let history: &dyn Fn(&CollectionMeta) -> Result<bool> = &history;
+        let by = crate::summaries::SummaryConfigured::FromSnapshot { stamp };
+        let applied = match &state.summary {
+            Some(config) => crate::sync::settle(self.configure_summaries_inner(
+                &state.db,
+                &state.name,
+                config.clone(),
+                by,
+                history,
+            ))?
+            .map(|_| ()),
+            None => crate::sync::settle(self.disable_summaries_inner(
+                &state.db,
+                &state.name,
+                false,
+                by,
+                history,
+            ))?
+            .map(|_| ()),
+        };
+        match applied {
+            crate::sync::Ddl::Applied(()) => Ok(Restored::Done(0)),
+            crate::sync::Ddl::Gone => Ok(Restored::Gone),
+            crate::sync::Ddl::PurgePending(_) => Err(crate::StorageError::CollectionPurging {
+                db: state.db.clone(),
+                name: state.name.clone(),
+                id: CollectionId::derive(&state.db, &state.name),
+            }),
+            crate::sync::Ddl::Refused(reason) => {
+                warn!(
+                    db = %state.db,
+                    collection = %state.name,
+                    reason = %reason,
+                    "skipped a summary configuration in a snapshot this node cannot apply; \
+                     counted in kimmy_sync_ddl_refused_total"
+                );
+                Ok(Restored::Done(1))
+            }
+        }
+    }
+
     /// `None` for a collection that is gone, the error otherwise. Not `settle`: a
     /// collection waiting on the drop purger is not gone, and a page reading it fails and
     /// retries rather than skipping what it cannot place (unreachable for a read today).
@@ -6388,29 +6502,43 @@ impl Engine {
     /// to what this page restored, and cost nothing.
     fn shadows_missing(&self, page: &SnapshotPage) -> Result<Vec<CollectionId>> {
         let mut missing = Vec::new();
-        for state in page.collections.iter().filter(|state| state.vector.is_some()) {
-            let shadow = kimmy_core::vector_meta::shadow_name(&state.name);
-            if page.collections.iter().any(|s| s.db == state.db && s.name == shadow) {
-                continue;
+        for state in &page.collections {
+            let mut wanted = Vec::new();
+            if state.vector.is_some() {
+                wanted.push((true, kimmy_core::vector_meta::shadow_name(&state.name)));
             }
-            let configured = match self.get_collection(&state.db, &state.name) {
-                Ok(standing) => standing.vector.is_some(),
-                Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-                    ..
-                })) => false,
-                Err(e) => return Err(e),
-            };
-            if !configured {
-                continue;
+            if state.summary.is_some() {
+                wanted.push((false, kimmy_core::summary_meta::shadow_name(&state.name)));
             }
-            match self.get_collection(&state.db, &shadow) {
-                Ok(_) => {}
-                Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-                    ..
-                })) => {
-                    missing.push(CollectionId::derive(&state.db, &shadow));
+            for (is_vector, shadow) in wanted {
+                if page.collections.iter().any(|s| s.db == state.db && s.name == shadow) {
+                    continue;
                 }
-                Err(e) => return Err(e),
+                let configured = match self.get_collection(&state.db, &state.name) {
+                    Ok(standing) => {
+                        if is_vector {
+                            standing.vector.is_some()
+                        } else {
+                            standing.summary.is_some()
+                        }
+                    }
+                    Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                        ..
+                    })) => false,
+                    Err(e) => return Err(e),
+                };
+                if !configured {
+                    continue;
+                }
+                match self.get_collection(&state.db, &shadow) {
+                    Ok(_) => {}
+                    Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                        ..
+                    })) => {
+                        missing.push(CollectionId::derive(&state.db, &shadow));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(missing)
@@ -6438,19 +6566,23 @@ impl Engine {
     /// Answered cheaply here; `create_collection_in_txn` judges it again
     /// under the writer.
     fn parent_buried_since(&self, db: &str, name: &str, created: Hlc) -> Result<bool> {
-        let Some(base) = kimmy_core::vector_meta::base_name(name) else {
-            return Ok(false);
-        };
-        match self.get_collection(db, base) {
-            Ok(_) => return Ok(false),
-            Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => {}
-            Err(e) => return Err(e),
+        for base in kimmy_core::summary_meta::parent_chain(name) {
+            match self.get_collection(db, base) {
+                Ok(_) => continue,
+                Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                    ..
+                })) => {}
+                Err(e) => return Err(e),
+            }
+            let parent_id = CollectionId::derive(db, base);
+            if self.the_register_marks(parent_id)?
+                || self.is_compacted_buried(db, base, parent_id)?
+                || self.ended_at(parent_id)?.is_some_and(|buried| created <= buried.hlc)
+            {
+                return Ok(true);
+            }
         }
-        let parent_id = CollectionId::derive(db, base);
-        if self.the_register_marks(parent_id)? || self.is_compacted_buried(db, base, parent_id)? {
-            return Ok(true);
-        }
-        Ok(self.ended_at(parent_id)?.is_some_and(|buried| created <= buried.hlc))
+        Ok(false)
     }
 
     /// Whether a peer asking from `from` can be served from the oplog.

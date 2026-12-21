@@ -202,7 +202,7 @@ impl crate::Engine {
         let id = standing.id;
         // A vector shadow is its own collection and is not repaired here: embedding is not
         // started by a repair.
-        if kimmy_core::vector_meta::is_shadow(&state.name) {
+        if kimmy_core::summary_meta::is_any_shadow(&state.name) {
             return Ok(out);
         }
         let own_horizon = self.tombstone_horizon()?;

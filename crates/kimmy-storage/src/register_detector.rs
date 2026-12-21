@@ -921,7 +921,7 @@ fn collection_owes_sweep_read(
         return Ok(true);
     }
     let mut ids = vec![collection.id, database_drop_id(&collection.db)];
-    if let Some(parent) = kimmy_core::vector_meta::base_name(&collection.name) {
+    for parent in kimmy_core::summary_meta::parent_chain(&collection.name) {
         ids.push(CollectionId::derive(&collection.db, parent));
     }
     for id in ids {
@@ -1002,7 +1002,7 @@ fn hash_db_state(
             && name != kimmy_core::DATABASE_DROP_NAME
             && !kimmy_core::swap::is_stage_name(name)
             && !kimmy_core::swap::is_recreation_name(name)
-            && !kimmy_core::vector_meta::is_shadow(name)
+            && !kimmy_core::summary_meta::is_any_shadow(name)
     };
     if let Some(colls) = standing {
         for name in colls.keys() {

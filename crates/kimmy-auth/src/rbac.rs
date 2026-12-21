@@ -292,7 +292,26 @@ impl Principal {
         if db == crate::users::SYSTEM_DB {
             return self.system_access(action, collection);
         }
-        self.grants.iter().any(|g| g.covers(db, collection, action))
+        if self.grants.iter().any(|g| g.covers(db, collection, action)) {
+            return true;
+        }
+        if let Some(name) = collection {
+            // Source-collection RBAC inheritance for summary shadows (ADR-290):
+            // `{coll}.__summaries` inherits read/search/watch/ddl from `{coll}`.
+            if let Some(base) = kimmy_core::summary_meta::base_name(name)
+                && matches!(action, Action::Read | Action::Search | Action::Watch | Action::Ddl)
+            {
+                return self.grants.iter().any(|g| g.covers(db, Some(base), action));
+            }
+            // `{coll}.__summaries.__vectors` inherits read/search/watch from `{coll}`.
+            if let Some(mid) = kimmy_core::vector_meta::base_name(name)
+                && let Some(base) = kimmy_core::summary_meta::base_name(mid)
+                && matches!(action, Action::Read | Action::Search | Action::Watch)
+            {
+                return self.grants.iter().any(|g| g.covers(db, Some(base), action));
+            }
+        }
+        false
     }
 
     /// Authorization for the system database.
@@ -576,5 +595,67 @@ mod tests {
     fn a_grant_without_a_collection_defaults_to_the_whole_database() {
         let g: Grant = serde_json::from_str(r#"{"db":"sales","actions":["read"]}"#).unwrap();
         assert_eq!(g.collection, "*");
+    }
+
+    #[test]
+    fn summary_shadow_inherits_read_search_watch_and_ddl_only_from_source() {
+        let reader = Principal::new(
+            "reader",
+            vec![Grant::new("app", "chats", vec![Action::Read, Action::Search, Action::Watch])],
+        );
+        // Inherited on `{coll}.__summaries`
+        assert!(reader.can(Action::Read, "app", Some("chats.__summaries")));
+        assert!(reader.can(Action::Search, "app", Some("chats.__summaries")));
+        assert!(reader.can(Action::Watch, "app", Some("chats.__summaries")));
+        assert!(!reader.can(Action::Ddl, "app", Some("chats.__summaries")));
+        assert!(!reader.can(Action::Write, "app", Some("chats.__summaries")));
+        assert!(!reader.can(Action::Webhook, "app", Some("chats.__summaries")));
+        assert!(!reader.can(Action::Admin, "app", Some("chats.__summaries")));
+
+        // Inherited on `{coll}.__summaries.__vectors`
+        assert!(reader.can(Action::Read, "app", Some("chats.__summaries.__vectors")));
+        assert!(reader.can(Action::Search, "app", Some("chats.__summaries.__vectors")));
+        assert!(reader.can(Action::Watch, "app", Some("chats.__summaries.__vectors")));
+        assert!(!reader.can(Action::Ddl, "app", Some("chats.__summaries.__vectors")));
+        assert!(!reader.can(Action::Write, "app", Some("chats.__summaries.__vectors")));
+
+        // Scoped to the right database & collection
+        assert!(!reader.can(Action::Read, "other", Some("chats.__summaries")));
+        assert!(!reader.can(Action::Read, "app", Some("orders.__summaries")));
+
+        // `ddl` on source inherits to `{coll}.__summaries` (e.g. configure vectors / indexes)
+        // but NOT to `{coll}.__summaries.__vectors`.
+        let ddl = Principal::new("ddl", vec![Grant::new("app", "chats", vec![Action::Ddl])]);
+        assert!(ddl.can(Action::Ddl, "app", Some("chats.__summaries")));
+        assert!(!ddl.can(Action::Ddl, "app", Some("chats.__summaries.__vectors")));
+        assert!(!ddl.can(Action::Read, "app", Some("chats.__summaries")));
+    }
+
+    #[test]
+    fn summary_shadow_never_escalates_write_webhook_admin_or_system_db() {
+        let writer = Principal::new(
+            "writer",
+            vec![Grant::new("app", "chats", vec![Action::Write, Action::Webhook])],
+        );
+        assert!(!writer.can(Action::Write, "app", Some("chats.__summaries")));
+        assert!(!writer.can(Action::Webhook, "app", Some("chats.__summaries")));
+        assert!(!writer.can(Action::Write, "app", Some("chats.__summaries.__vectors")));
+        assert!(!writer.can(Action::Webhook, "app", Some("chats.__summaries.__vectors")));
+
+        // Narrow `admin` on `app.chats` grants read/search/watch/ddl (which admin implies)
+        // on `app.chats.__summaries`, but NEVER inherits `admin` or `webhook`.
+        let narrow_admin =
+            Principal::new("admin", vec![Grant::new("app", "chats", vec![Action::Admin])]);
+        assert!(narrow_admin.can(Action::Read, "app", Some("chats.__summaries")));
+        assert!(narrow_admin.can(Action::Ddl, "app", Some("chats.__summaries")));
+        assert!(!narrow_admin.can(Action::Admin, "app", Some("chats.__summaries")));
+        assert!(!narrow_admin.can(Action::Webhook, "app", Some("chats.__summaries")));
+        assert!(!narrow_admin.can(Action::Admin, "app", Some("chats.__summaries.__vectors")));
+
+        // System DB remains strictly isolated even for wildcard data-plane grants.
+        let wildcard =
+            Principal::new("wild", vec![Grant::new("*", "*", vec![Action::Read, Action::Ddl])]);
+        assert!(!wildcard.can(Action::Read, crate::users::SYSTEM_DB, Some("__users.__summaries")));
+        assert!(!wildcard.can(Action::Ddl, crate::users::SYSTEM_DB, Some("__users.__summaries")));
     }
 }

@@ -153,6 +153,22 @@ impl Identity for Member {
     }
 }
 
+/// Strict majority visibility reading for spend-guarded background work (ADR-290).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MajorityStatus {
+    /// Count of live members visible from this node, including this node itself (`1 + live peers`).
+    pub visible_live: usize,
+    /// Estimated or configured total cluster size (`N`).
+    pub cluster_size: usize,
+    /// `true` iff `visible_live * 2 > cluster_size`.
+    pub has_majority: bool,
+}
+
+/// Strict majority predicate: `visible_live * 2 > cluster_size` (ADR-290).
+pub const fn has_majority(visible_live: usize, cluster_size: usize) -> bool {
+    visible_live.saturating_mul(2) > cluster_size
+}
+
 /// Live members, shared with the replication loop and the webhook dispatcher.
 ///
 /// A snapshot rather than a channel: replication asks "who is up *now*" once
@@ -175,6 +191,14 @@ impl std::fmt::Debug for Members {
 #[derive(Default)]
 struct MembersInner {
     live: RwLock<BTreeMap<SocketAddr, NodeId>>,
+    /// Every peer seen live via SWIM, keyed by address and deduplicated by `NodeId` on IP changes
+    /// (never removed on `MemberDown`), used for strict majority visibility (ADR-290).
+    known_by_addr: RwLock<BTreeMap<SocketAddr, NodeId>>,
+    /// Discovered/static peer addresses excluding this node's own advertise and self addresses
+    /// (ADR-290).
+    discovered_peer_addrs: RwLock<BTreeSet<SocketAddr>>,
+    /// This node's advertise address, excluded from `discovered_peer_addrs` and `cluster_size`.
+    own_advertise_addr: RwLock<Option<SocketAddr>>,
     /// Each address's generation: the value of `next` when it was last
     /// inserted. Kept when the address is removed, so a generation only ever
     /// moves forward (ADR-191).
@@ -403,12 +427,93 @@ impl Members {
         let generation = self.0.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.0.generations.write().insert(addr, generation);
         self.0.live.write().insert(addr, node);
+        {
+            let mut known = self.0.known_by_addr.write();
+            // Evict any stale old IP for this NodeId (e.g. K8s pod reschedule) before inserting.
+            known.retain(|a, n| *n != node || *a == addr);
+            known.insert(addr, node);
+        }
         self.live_changed_now();
         self.0.up_since.lock().entry(node).or_insert_with(Instant::now);
         self.publish(&table);
         // Nothing is dropped here: a block that arrived before SWIM's insert
         // (the contact can win the race) is the peer's, and a peer SWIM declared
         // down had its block dropped then, in `remove`.
+    }
+
+    /// Record this node's own advertise address so majority-visibility math never counts self
+    /// among peer addresses (even when `cluster.bind` is `0.0.0.0`).
+    pub fn set_own_advertise_addr(&self, addr: SocketAddr) {
+        *self.0.own_advertise_addr.write() = Some(addr);
+        self.0.discovered_peer_addrs.write().remove(&addr);
+    }
+
+    /// Seed initial peer addresses from static seed sources, excluding `own_advertise`.
+    pub fn seed_static_peers(
+        &self,
+        sources: &[crate::discovery::SeedSource],
+        own_advertise: SocketAddr,
+    ) {
+        self.set_own_advertise_addr(own_advertise);
+        let mut discovered = self.0.discovered_peer_addrs.write();
+        for source in sources {
+            if let crate::discovery::SeedSource::Static(addrs) = source {
+                for &addr in addrs {
+                    if addr != own_advertise {
+                        discovered.insert(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Update the set of discovered peer addresses, excluding `own_advertise_addr` and any
+    /// addresses known to resolve back to this node (`self_addrs`).
+    pub fn record_discovered_peers(
+        &self,
+        addrs: impl IntoIterator<Item = SocketAddr>,
+        self_addrs: &BTreeSet<SocketAddr>,
+    ) {
+        let own = *self.0.own_advertise_addr.read();
+        let mut discovered = self.0.discovered_peer_addrs.write();
+        discovered.clear();
+        for addr in addrs {
+            if own != Some(addr) && !self_addrs.contains(&addr) {
+                discovered.insert(addr);
+            }
+        }
+    }
+
+    /// Compute strict majority visibility for spend-guarded background work (ADR-290).
+    ///
+    /// - `visible_live = 1 + live_swim_peers`
+    /// - When `expected_members` is `Some(expected)`: `cluster_size = expected.max(visible_live)`
+    /// - When `expected_members` is `None`: derives `cluster_size` from the union of
+    ///   `known_by_addr` (deduplicated by `NodeId` on IP changes) and `discovered_peer_addrs`
+    ///   (excluding own advertise and self addresses).
+    pub fn majority_status(&self, expected_members: Option<usize>) -> MajorityStatus {
+        let visible_live = 1usize.saturating_add(self.node_ids().len());
+        let cluster_size = match expected_members {
+            Some(expected) => expected.max(visible_live),
+            None => {
+                let own = *self.0.own_advertise_addr.read();
+                let known = self.0.known_by_addr.read();
+                let discovered = self.0.discovered_peer_addrs.read();
+                let mut known_addrs: BTreeSet<SocketAddr> = known.keys().copied().collect();
+                known_addrs.extend(discovered.iter().copied());
+                if let Some(self_addr) = own {
+                    known_addrs.remove(&self_addr);
+                }
+                let known_nodes: BTreeSet<NodeId> = known.values().copied().collect();
+                let known_total = 1usize.saturating_add(known_addrs.len().max(known_nodes.len()));
+                known_total.max(visible_live).max(1)
+            }
+        };
+        MajorityStatus {
+            visible_live,
+            cluster_size,
+            has_majority: has_majority(visible_live, cluster_size),
+        }
     }
 
     fn remove(&self, addr: &SocketAddr) {
@@ -2014,5 +2119,143 @@ mod tests {
 
         assert_eq!(members.node_ids(), before, "the node is the same node");
         assert_ne!(members.snapshot(), BTreeSet::from([addr(7901)]));
+    }
+
+    #[test]
+    fn has_majority_strict_boundary() {
+        assert!(has_majority(1, 1));
+        assert!(!has_majority(1, 2));
+        assert!(has_majority(2, 2));
+        assert!(!has_majority(1, 3));
+        assert!(has_majority(2, 3));
+        assert!(has_majority(3, 3));
+        assert!(!has_majority(2, 4));
+        assert!(has_majority(3, 4));
+        assert!(!has_majority(2, 5));
+        assert!(has_majority(3, 5));
+        assert!(has_majority(5, 5));
+    }
+
+    #[test]
+    fn majority_status_across_topologies_partitions_cold_boot_and_ip_reschedule() {
+        // 1-node (no peers, no seeds) -> always has majority (1/1).
+        let single = Members::default();
+        assert_eq!(
+            single.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 1, has_majority: true }
+        );
+
+        // 2-node split: 1 visible out of 2 -> false; 2 visible out of 2 -> true.
+        let two = Members::default();
+        two.seed_static_peers(
+            &[crate::discovery::SeedSource::Static(vec![addr(7900), addr(7901)])],
+            addr(7900),
+        );
+        assert_eq!(
+            two.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 2, has_majority: false }
+        );
+        two.insert(addr(7901), node(1));
+        assert_eq!(
+            two.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 2, has_majority: true }
+        );
+
+        // 3-node static cold-boot-alone (2 unreachable static peers) -> 1/3 -> deferred!
+        let three = Members::default();
+        three.seed_static_peers(
+            &[crate::discovery::SeedSource::Static(vec![addr(7900), addr(7901), addr(7902)])],
+            addr(7900),
+        );
+        assert_eq!(
+            three.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 3, has_majority: false }
+        );
+
+        // Healthy 3-node -> 3/3 -> true.
+        three.insert(addr(7901), node(1));
+        three.insert(addr(7902), node(2));
+        assert_eq!(
+            three.majority_status(None),
+            MajorityStatus { visible_live: 3, cluster_size: 3, has_majority: true }
+        );
+
+        // 1 node goes down -> majority side sees 2/3 -> true.
+        three.remove(&addr(7902));
+        assert_eq!(
+            three.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 3, has_majority: true }
+        );
+
+        // Second node goes down -> isolated minority sees 1/3 -> false.
+        three.remove(&addr(7901));
+        assert_eq!(
+            three.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 3, has_majority: false }
+        );
+
+        // K8s pod IP reschedule on 3-node cluster:
+        // node(1) moves from 7901 -> 7911 (same NodeId, new IP).
+        // `known_by_addr.retain` MUST evict 7901 so cluster_size stays 3 (not 4)!
+        // Then node(2) goes down -> remaining 2 live nodes MUST still have majority (2/3)!
+        let k8s = Members::default();
+        k8s.set_own_advertise_addr(addr(7900));
+        k8s.insert(addr(7901), node(1));
+        k8s.insert(addr(7902), node(2));
+        assert_eq!(
+            k8s.majority_status(None),
+            MajorityStatus { visible_live: 3, cluster_size: 3, has_majority: true }
+        );
+        k8s.remove(&addr(7901));
+        k8s.insert(addr(7911), node(1));
+        k8s.remove(&addr(7902));
+        assert_eq!(
+            k8s.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 3, has_majority: true },
+            "pod IP reschedule must not inflate cluster_size and break majority"
+        );
+
+        // Dynamic join 3 -> 5 (expected_members = None):
+        let five = Members::default();
+        five.set_own_advertise_addr(addr(7900));
+        for i in 1..=4u8 {
+            five.insert(addr(7900 + u16::from(i)), node(i));
+        }
+        assert_eq!(
+            five.majority_status(None),
+            MajorityStatus { visible_live: 5, cluster_size: 5, has_majority: true }
+        );
+        // Partition {1,2,3} | {4,5}:
+        five.remove(&addr(7903));
+        five.remove(&addr(7904));
+        assert_eq!(
+            five.majority_status(None),
+            MajorityStatus { visible_live: 3, cluster_size: 5, has_majority: true }
+        );
+        five.remove(&addr(7902));
+        assert_eq!(
+            five.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 5, has_majority: false }
+        );
+
+        // Explicit expected_members overrides inferred size, floored by visible_live.
+        assert_eq!(
+            five.majority_status(Some(5)),
+            MajorityStatus { visible_live: 2, cluster_size: 5, has_majority: false }
+        );
+        assert_eq!(
+            five.majority_status(Some(1)),
+            MajorityStatus { visible_live: 2, cluster_size: 2, has_majority: true }
+        );
+
+        // Discovered peer addresses exclude own_advertise_addr and self_addrs (e.g. 0.0.0.0 bind).
+        let self_check = Members::default();
+        self_check.set_own_advertise_addr(addr(7900));
+        let self_addrs = BTreeSet::from([addr(7990)]);
+        self_check.record_discovered_peers([addr(7900), addr(7990), addr(7901)], &self_addrs);
+        assert_eq!(
+            self_check.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 2, has_majority: false }
+        );
     }
 }

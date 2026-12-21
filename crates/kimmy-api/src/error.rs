@@ -1346,14 +1346,18 @@ impl From<StorageError> for ApiError {
             e @ StorageError::OutTargetChanged { .. } => {
                 ApiError::new(StatusCode::CONFLICT, ErrorCode::OutTargetChanged, e.to_string())
             }
-            // A replacing `$out` targeting a collection with a vector configuration (ADR-272, decision 12): 400.
-            e @ StorageError::OutTargetHasVectors { .. } => ApiError::bad_request(e.to_string()),
+            // A replacing `$out` targeting a collection with a vector or summary configuration (ADR-272, decision 12; ADR-290): 400.
+            e @ StorageError::OutTargetHasVectors { .. }
+            | e @ StorageError::OutTargetHasSummaries { .. } => {
+                ApiError::bad_request(e.to_string())
+            }
             e @ StorageError::OutTargetAppendOnly { .. } => {
                 ApiError::append_only_collection(e.to_string())
             }
             // A vector configuration change of a swapped name: permanent for the name, a 400 whose message is the sentence as written (it is
             // not a query, so it does not carry the query refusal's prefix).
-            e @ StorageError::SwappedNameKeepsNoVectors { .. } => {
+            e @ StorageError::SwappedNameKeepsNoVectors { .. }
+            | e @ StorageError::SwappedNameKeepsNoSummaries { .. } => {
                 ApiError::bad_request(e.to_string())
             }
             // Offline rewind only: never reaches an HTTP route.

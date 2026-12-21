@@ -90,16 +90,24 @@ pub const SCHEMA_13_RELEASE: &str = "0.63.0";
 /// release that wrote the schema one step older than what this build upgrades from.
 pub const SCHEMA_14_RELEASE: &str = "0.64.0";
 
+/// The release line that wrote storage schema 15 (one step older than schema 16, which this build upgrades from).
+pub const SCHEMA_15_RELEASE: &str = "0.66.0";
+
 /// The release that introduced storage schema 16: collections can carry an optional `append_only` flag (defaulting to
 /// `false` on upgrade from schema 15 with zero row rewrites). The refusal of a peer that keeps another storage schema
 /// names this release.
 pub const SCHEMA_16_RELEASE: &str = "0.67.0";
 
+/// The release that introduced storage schema 17: LLM-maintained summary shadows (`{coll}.__summaries`),
+/// oplog kind `ConfigureSummaries` (tag 20), and read-only enforcement / name reservation on `*.__summaries`.
+/// The refusal of a peer that keeps another storage schema names this release.
+pub const SCHEMA_17_RELEASE: &str = "0.69.0";
+
 /// The first release of the line whose stores and backups this build upgrades: the previous minor, every patch of which
 /// writes storage schema `kimmy_storage::migrate::UPGRADES_FROM`. A store or backup any of them wrote is upgraded at the
-/// open and at the restore (ADR-286); an older one is refused, naming this line (`0.66.x`). `scripts/previous-release`
+/// open and at the restore (ADR-286); an older one is refused, naming this line (`0.68.x`). `scripts/previous-release`
 /// names the newest patch of the line, for the upgrade test that seeds a store with its published binary.
-pub const UPGRADES_FROM_RELEASE: &str = "0.66.0";
+pub const UPGRADES_FROM_RELEASE: &str = "0.68.0";
 
 /// Short commit hash, with no decoration; `unknown` without git.
 pub const COMMIT: &str = env!("KIMMY_BUILD_COMMIT");

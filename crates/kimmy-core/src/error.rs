@@ -344,6 +344,8 @@ impl Error {
             Some("the mark `.__rc.` is reserved for the physical collection of a recreated name")
         } else if crate::vector_meta::is_shadow(name) {
             Some("the suffix `.__vectors` is reserved for the vector shadow of a collection")
+        } else if crate::summary_meta::is_reserved_name(name) {
+            Some("the suffix `.__summaries` is reserved for the summary shadow of a collection")
         } else {
             None
         };
@@ -486,6 +488,10 @@ mod tests {
             "a\0b",
             "orders.__vectors",
             ".__vectors",
+            "orders.__summaries",
+            ".__summaries",
+            "orders.__summaries.foo",
+            "orders.__summaries.__vectors",
         ] {
             assert!(Error::validate_name(name).is_err(), "{name:?} should be rejected");
         }

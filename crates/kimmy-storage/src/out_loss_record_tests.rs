@@ -352,7 +352,7 @@ fn a_burial_that_does_not_commit_puts_no_record_in_effect() {
     let record = Record::of_entry(&from_a).unwrap();
     let meta = b.get_collection(DB, NAME).unwrap();
     let txn = b.begin_write(WriterHolder::Ddl).unwrap();
-    b.bury_standing_in_txn(&txn, DB, NAME, meta, None, None, crate::ended_marks::Cause::Drop)
+    b.bury_standing_in_txn(&txn, DB, NAME, meta, Vec::new(), None, crate::ended_marks::Cause::Drop)
         .unwrap();
     assert!(
         crate::out_loss::holds_in_effect(&txn, &record.key).unwrap(),

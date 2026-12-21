@@ -100,7 +100,9 @@ pub use facts::{
     PerClass, StallCause, TtlHeld, Yielding, facts_undecodable_total,
 };
 pub use health::{DEFAULT_FANOUT, MAX_BACKOFF, PeerHealth, WARN_INTERVAL};
-pub use membership::{Member, Members, PeerView, SeedFeed, ViewBlock};
+pub use membership::{
+    MajorityStatus, Member, Members, PeerView, SeedFeed, ViewBlock, has_majority,
+};
 pub use peers::{
     ContactEnd, DEFAULT_DIGEST_STALL, DEFAULT_DISCOVERY_INTERVAL, DEFAULT_SYNC_INTERVAL,
     ENTRY_WAIT_BUCKETS_US, Histogram, LagVectors, MAX_PULLS_PER_CONTACT, PULL_BUCKETS_US,

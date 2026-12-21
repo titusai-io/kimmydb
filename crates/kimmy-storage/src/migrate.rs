@@ -164,12 +164,20 @@ use crate::tables;
 /// records that a build of 0.67.0 opened the store and 0.66.x refuses it, and a backup taken of it, as a newer build's.
 /// This build upgrades a store or backup of schema 15 only: one of schema 14 (0.64.x) is upgraded by starting 0.66.x on it
 /// first.
-pub const SCHEMA_VERSION: u8 = 16;
+/// **17 (ADR-290) adds LLM-maintained summary shadows (`{coll}.__summaries`), oplog kind
+/// `ConfigureSummaries` (tag 20), and read-only enforcement / name reservation on `*.__summaries`
+/// and `*.__summaries.*`.** Existing collections from a store or backup of schema 16 omit `summary`
+/// and `summary_changed` (defaulting to `None`), so the step to 17 rewrites no rows. Any pre-existing
+/// collection whose name matches `*.__summaries` or `*.__summaries.*` is refused so no user collection
+/// is silently turned read-only, undroppable, and hidden. 0.68.x does not know tag 20 or read-only
+/// summary shadow rules, so the step records that a build of 0.69.0 opened the store and 0.68.x
+/// refuses it, and a backup taken of it, as a newer build's.
+pub const SCHEMA_VERSION: u8 = 17;
 
-/// The oldest schema this build upgrades: the schema of the previous release, 0.66.x (every patch of it, and 0.65.x which
+/// The oldest schema this build upgrades: the schema of the previous release, 0.68.x (every patch of it, and 0.67.x which
 /// wrote the same schema). A store or backup of this schema, or of any between it and [`SCHEMA_VERSION`], is brought to
 /// [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
-pub const UPGRADES_FROM: u8 = 15;
+pub const UPGRADES_FROM: u8 = 16;
 
 // A build upgrades a schema older than its own.
 const _: () = assert!(UPGRADES_FROM < SCHEMA_VERSION);
@@ -189,12 +197,69 @@ pub(crate) struct Step {
 
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
-    to: 16,
-    what: "records that 0.67.0 opened the store, whose collections may carry an optional append_only flag (existing \
-           collections default to append_only = false); no row changes",
+    to: 17,
+    what: "records that 0.69.0 opened the store, adding summary shadow configuration and reserving `.__summaries` names; \
+           no row changes",
     rewrites: false,
-    run: |_| Ok(()),
+    run: refuse_reserved_summary_names_in_txn,
 }];
+
+fn format_reserved_summary_names_refusal(reserved: &[String]) -> StorageError {
+    let listed =
+        reserved.iter().take(RESERVED_LISTED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = match reserved.len().checked_sub(RESERVED_LISTED) {
+        Some(left) if left > 0 => format!(", and {left} more"),
+        _ => String::new(),
+    };
+    StorageError::RefusedStore {
+        kind: RefusedKind::Other,
+        why: format!(
+            "this store holds {} collection(s) whose names KimmyDB {} reserves for summary shadows \
+             ({listed}{more}): a name ending in `.__summaries` or containing `.__summaries.` is reserved \
+             for read-only summary shadows. Nothing was changed; start on 0.68.x, copy each collection \
+             to a new name, drop the original, and upgrade again",
+            reserved.len(),
+            kimmy_core::build::SCHEMA_17_RELEASE
+        ),
+    }
+}
+
+fn collect_reserved_summary_names(
+    collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+) -> Result<Vec<String>> {
+    let mut reserved = Vec::new();
+    for entry in collections.iter()? {
+        let (key, _) = entry?;
+        let (db, name) = key.value();
+        if kimmy_core::summary_meta::is_reserved_name(name) {
+            reserved.push(format!("{db}.{name}"));
+        }
+    }
+    Ok(reserved)
+}
+
+fn refuse_reserved_summary_names_before_upgrade(db: &Database) -> Result<()> {
+    let txn = db.begin_read()?;
+    let collections = match txn.open_table(tables::COLLECTIONS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let reserved = collect_reserved_summary_names(&collections)?;
+    if !reserved.is_empty() {
+        return Err(format_reserved_summary_names_refusal(&reserved));
+    }
+    Ok(())
+}
+
+fn refuse_reserved_summary_names_in_txn(txn: &redb::WriteTransaction) -> Result<()> {
+    let collections = txn.open_table(tables::COLLECTIONS)?;
+    let reserved = collect_reserved_summary_names(&collections)?;
+    if !reserved.is_empty() {
+        return Err(format_reserved_summary_names_refusal(&reserved));
+    }
+    Ok(())
+}
 
 /// Whether a build of `build`'s versions upgrades a store or backup of schema `found`.
 pub(crate) fn upgrades(found: u8, build: &crate::format::BuildVersions) -> bool {
@@ -303,7 +368,11 @@ pub(crate) fn upgrade(
         return Ok(None);
     }
     // Refused before anything is written, the sidecar included.
-    if steps_from(found, build)?.iter().any(|step| step.rewrites) {
+    let steps = steps_from(found, build)?;
+    if steps.iter().any(|step| step.to == 17) {
+        refuse_reserved_summary_names_before_upgrade(db)?;
+    }
+    if steps.iter().any(|step| step.rewrites) {
         refuse_without_room(path, std::fs::metadata(path)?.len(), available_bytes(path))?;
     }
     crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Upgrading);
@@ -341,7 +410,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
     }
     let line = |release: &'static str| release.rsplit_once('.').map_or(release, |(line, _)| line);
     let previous = line(kimmy_core::build::UPGRADES_FROM_RELEASE);
-    let before = line(kimmy_core::build::SCHEMA_14_RELEASE);
+    let before = line(kimmy_core::build::SCHEMA_15_RELEASE);
     format!(
         "This build upgrades a store or backup that {previous}.x wrote (storage schema {UPGRADES_FROM}), and none older. This one is \
          {before}.x's (storage schema {found}), which {previous}.x upgrades: stop every member, start each on {previous}.x until it \
@@ -351,7 +420,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
 }
 
 // The release that wrote the schema before the previous release's, named by `no_upgrade_of`.
-const _: () = assert!(UPGRADES_FROM - 1 == 14);
+const _: () = assert!(UPGRADES_FROM - 1 == 15);
 
 /// How many reserved names a refusal lists before it says how many more there are.
 const RESERVED_LISTED: usize = 20;
@@ -835,7 +904,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
     }
@@ -957,7 +1026,7 @@ mod tests {
     fn a_store_one_release_too_old_is_sent_to_the_previous_release_and_an_older_one_to_the_wipe() {
         let one_back = no_upgrade_of(UPGRADES_FROM - 1);
         assert!(one_back.contains(&format!("storage schema {}", UPGRADES_FROM - 1)), "{one_back}");
-        assert!(one_back.contains("start each on 0.66.x"), "{one_back}");
+        assert!(one_back.contains("start each on 0.68.x"), "{one_back}");
         assert!(one_back.contains("Nothing is wiped"), "{one_back}");
         assert!(!one_back.contains("wipe this data directory"), "{one_back}");
         assert_eq!(
@@ -977,7 +1046,7 @@ mod tests {
         let one_back = BuildVersions {
             schema: UPGRADES_FROM - 1,
             upgrades_from: UPGRADES_FROM - 1,
-            written_by: kimmy_core::build::SCHEMA_14_RELEASE.into(),
+            written_by: kimmy_core::build::SCHEMA_15_RELEASE.into(),
             ..BuildVersions::ours()
         };
         {
@@ -1291,5 +1360,71 @@ mod tests {
         let left: Vec<_> =
             std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(left.is_empty(), "nothing is written: {left:?}");
+    }
+
+    /// Schema 16 -> 17 refuses a store containing pre-existing collections matching
+    /// `*.__summaries` or `*.__summaries.*`, before touching the sidecar or store, so 0.68.x
+    /// can still open it and rename/drop them.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn schema_16_to_17_refuses_preexisting_reserved_summary_names_without_touching_store() {
+        let (_dir, path) = a_previous_release_store();
+        // Inject a pre-existing user collection named `chats.__summaries` and `logs.__summaries.v1`
+        // directly into the schema-16 store's COLLECTIONS table (which 0.68.x allowed).
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut colls = txn.open_table(tables::COLLECTIONS).unwrap();
+                for name in ["chats.__summaries", "logs.__summaries.v1"] {
+                    let meta = crate::meta::CollectionMeta::new(
+                        kimmy_core::CollectionId::derive("shop", name),
+                        "shop",
+                        name,
+                        kimmy_core::Hlc::new(100, 0),
+                        None,
+                    );
+                    colls
+                        .insert(("shop", name), serde_json::to_vec(&meta).unwrap().as_slice())
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        // Capture store + sidecar before attempting upgrade.
+        let before = snapshot(&path);
+        match Engine::open(&path) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Other, why }) => {
+                assert!(why.contains("shop.chats.__summaries"), "{why}");
+                assert!(why.contains("shop.logs.__summaries.v1"), "{why}");
+                assert!(why.contains("0.68.x"), "{why}");
+                assert!(why.contains("Nothing was changed"), "{why}");
+            }
+            Err(other) => panic!("expected RefusedStore, got {other}"),
+            Ok(_) => panic!("schema 16 store with pre-existing .__summaries must be refused"),
+        }
+        assert_eq!(
+            snapshot(&path).1,
+            before.1,
+            "refused upgrade must leave the sidecar completely untouched"
+        );
+        assert_eq!(meta_schema(&path), Some(UPGRADES_FROM));
+        assert_eq!(read_sidecar(&path).unwrap().schema, UPGRADES_FROM);
+
+        // And a backup taken of that schema-16 store is also refused at restore time.
+        let mut backup = Vec::new();
+        {
+            let engine = Engine::open_as(&path, None, &previous()).unwrap();
+            engine.backup_to(&mut backup, crate::WalkScope::Request).unwrap();
+        }
+        let restore_dir = tempfile::tempdir().unwrap();
+        let restored = restore_dir.path().join("kimmy.redb");
+        match crate::backup::restore(&restored, &mut backup.as_slice()) {
+            Err(StorageError::RefusedStore { kind: RefusedKind::Other, why }) => {
+                assert!(why.contains("shop.chats.__summaries"), "{why}");
+            }
+            other => panic!("expected RefusedStore on backup restore, got {other:?}"),
+        }
     }
 }

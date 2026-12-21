@@ -2189,6 +2189,7 @@ pub(crate) fn defines_a_later_life(entry: &OplogEntry, dropped: Stamp) -> bool {
         entry.kind,
         OpKind::CreateIndex
             | OpKind::ConfigureVectors
+            | OpKind::ConfigureSummaries
             | OpKind::ConfigureValidator
             | OpKind::CreateCollection
     ) && entry.stamp.hlc > dropped.hlc
@@ -2367,7 +2368,7 @@ pub(crate) enum Ddl<T> {
 }
 
 impl<T> Ddl<T> {
-    fn map<U>(self, f: impl FnOnce(T) -> U) -> Ddl<U> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Ddl<U> {
         match self {
             Ddl::Applied(value) => Ddl::Applied(f(value)),
             Ddl::Gone => Ddl::Gone,
@@ -2737,12 +2738,17 @@ impl Engine {
             OpKind::CreateCollection => {
                 bson::deserialize_from_slice::<kimmy_core::CollectionCreate>(body)
                     .ok()
-                    .filter(|target| kimmy_core::vector_meta::is_shadow(&target.name))
+                    .filter(|target| kimmy_core::summary_meta::is_any_shadow(&target.name))
                     .map(|target| (target.db, target.name))
             }
             OpKind::ConfigureVectors => {
                 bson::deserialize_from_slice::<kimmy_core::VectorSet>(body).ok().map(|target| {
                     (target.db, kimmy_core::vector_meta::shadow_name(&target.collection))
+                })
+            }
+            OpKind::ConfigureSummaries => {
+                bson::deserialize_from_slice::<kimmy_core::SummarySet>(body).ok().map(|target| {
+                    (target.db, kimmy_core::summary_meta::shadow_name(&target.collection))
                 })
             }
             _ => None,
@@ -3714,14 +3720,14 @@ impl Engine {
                 // The originating stamp, not a local one: the tombstone has to
                 // sort before any recreation that legitimately followed the
                 // drop, or the name becomes unusable on this node forever.
-                let shadow_name = kimmy_core::vector_meta::shadow_name(&target.name);
-                let is_shadow = kimmy_core::vector_meta::is_shadow(&target.name);
-                let shadow_held =
-                    !is_shadow && self.get_collection(&target.db, &shadow_name).is_ok();
-                // A life with writes stamped after the drop keeps them (ADR-231,
-                // extended): it is re-dated, not buried. Nothing stamped after
-                // it, which is nearly every drop, is the burial it always was.
-                // Decided in the transaction that buries.
+                let dependent_shadows: Vec<(String, bool)> =
+                    kimmy_core::summary_meta::dependent_shadow_names(&target.name)
+                        .into_iter()
+                        .map(|s| {
+                            let held = self.get_collection(&target.db, &s).is_ok();
+                            (s, held)
+                        })
+                        .collect();
                 let buried = matches!(
                     self.drop_keeping_later_writes_as(
                         &target.db,
@@ -3733,20 +3739,11 @@ impl Engine {
                     )?,
                     crate::late_drop::Dropped::Buried(true)
                 );
-                // Recorded even when the collection was already gone: the
-                // tombstone is what stops a *later* replay from recreating it,
-                // and a node that never had the collection still needs it.
-                //
-                // And the shadow's, unless a burial has just written it (a burial
-                // records both ids when the shadow exists to be buried): a
-                // collection that is held without its shadow, or never held,
-                // has vector chunks arriving from another origin that are
-                // judged by the shadow's id, and with no tombstone for it the
-                // first of them stopped the batch until a snapshot. In one
-                // commit with the parent's, and none when it is held already.
                 let mut ids = vec![entry.collection];
-                if !is_shadow && !(buried && shadow_held) {
-                    ids.push(CollectionId::derive(&target.db, &shadow_name));
+                for (shadow_name, held) in dependent_shadows {
+                    if !(buried && held) {
+                        ids.push(CollectionId::derive(&target.db, &shadow_name));
+                    }
                 }
                 // Written with the entry's append, in its commit, and not in
                 // one of their own: the same tombstones at the same stamp, one
@@ -4095,6 +4092,65 @@ impl Engine {
                             refused_config.as_ref(),
                             entry.stamp,
                         )?;
+                        return Ok(DdlOutcome::Refused);
+                    }
+                    Ddl::PurgePending(name) => return Ok(DdlOutcome::PurgePending(name)),
+                }
+            }
+            OpKind::ConfigureSummaries => {
+                let target: kimmy_core::SummarySet = bson::deserialize_from_slice(body)?;
+                if self.refuse_a_schema_change_of_a_hidden_physical(
+                    &target.db,
+                    &target.collection,
+                    "a replicated summary configuration",
+                ) {
+                    return Ok(DdlOutcome::Refused);
+                }
+                if self.vector_entry_is_for_a_swapped_name(&target.db, &target.collection)? {
+                    warn!(
+                        db = %target.db,
+                        collection = %target.collection,
+                        configured = target.config.is_some(),
+                        "discarded a replicated summary configuration: a replacing $out has \
+                         swapped this name, and a swapped name keeps no summary configuration"
+                    );
+                    self.release_ddl_mark_if_held(&entry.stamp, position)?;
+                    return Ok(DdlOutcome::Applied);
+                }
+                let applied = match target.config {
+                    Some(config) => settle(self.configure_summaries_inner(
+                        &target.db,
+                        &target.collection,
+                        config,
+                        crate::summaries::SummaryConfigured::FromEntry(entry.stamp),
+                        &|standing| self.definition_of_an_ended_life(standing, entry.stamp),
+                    ))?
+                    .map(|_| ()),
+                    None => settle(self.disable_summaries_inner(
+                        &target.db,
+                        &target.collection,
+                        false,
+                        crate::summaries::SummaryConfigured::FromEntry(entry.stamp),
+                        &|standing| self.definition_of_an_ended_life(standing, entry.stamp),
+                    ))?
+                    .map(|_| ()),
+                };
+                match applied {
+                    Ddl::Applied(()) => {}
+                    Ddl::Gone => {
+                        return Ok(DdlOutcome::UnknownCollection(format!(
+                            "{}.{}",
+                            target.db, target.collection
+                        )));
+                    }
+                    Ddl::Refused(reason) => {
+                        warn!(
+                            db = %target.db,
+                            collection = %target.collection,
+                            reason = %reason,
+                            "skipped a replicated summary configuration this node cannot apply; \
+                             the divergence is counted in kimmy_sync_ddl_refused_total"
+                        );
                         return Ok(DdlOutcome::Refused);
                     }
                     Ddl::PurgePending(name) => return Ok(DdlOutcome::PurgePending(name)),

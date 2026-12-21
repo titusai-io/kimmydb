@@ -21,7 +21,7 @@ use crate::metrics::YieldReading;
 pub struct YieldHandle {
     pub published: Arc<Published>,
     /// The classes' cells, in `OwnerClass::ALL` order.
-    pub cells: [&'static ClassCell; 3],
+    pub cells: [&'static ClassCell; 4],
     pub clock: Arc<RealClock>,
     /// The tick, which the staleness rule is a multiple of.
     pub e: Duration,

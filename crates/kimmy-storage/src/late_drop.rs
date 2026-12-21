@@ -815,14 +815,16 @@ impl Engine {
         // its database's, or a sweep it owes, at or above this time. A drop of the shadow alone (vectors turned off
         // with their vectors dropped) says nothing of the parent's documents, and sweeping the parent at its time would
         // remove documents no drop of the parent ended.
-        if !recheck_shadow
-            && let Some(parent) = kimmy_core::vector_meta::base_name(name)
-            && let Ok(standing) = self.get_collection(db, parent)
-            && owes_a_sweep(&standing, dropped.hlc)
-            && self.the_parents_life_is_ended_at(&standing, dropped.hlc)?
-        {
-            // A page's hold for the shadow says nothing about whether the parent stands.
-            self.sweep_until_with(db, parent, dropped, stop, PageHold::none())?;
+        if !recheck_shadow {
+            for parent in kimmy_core::summary_meta::parent_chain(name).into_iter().rev() {
+                if let Ok(standing) = self.get_collection(db, parent)
+                    && owes_a_sweep(&standing, dropped.hlc)
+                    && self.the_parents_life_is_ended_at(&standing, dropped.hlc)?
+                {
+                    // A page's hold for the shadow says nothing about whether the parent stands.
+                    self.sweep_until_with(db, parent, dropped, stop, PageHold::none())?;
+                }
+            }
         }
         let mut survived = true;
         let mut removed = 0usize;
@@ -970,7 +972,7 @@ impl Engine {
                             db,
                             name,
                             standing.clone(),
-                            None,
+                            Vec::new(),
                             Some(dropped),
                             cause,
                         )?);
@@ -1086,27 +1088,34 @@ impl Engine {
             }
             after = chunk.last;
         }
-        // The shadow this sweep marked is swept before it returns.
-        if !recheck_shadow && !kimmy_core::vector_meta::is_shadow(name) {
-            let shadow = kimmy_core::vector_meta::shadow_name(name);
-            if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow))?
-                .and_then(|standing| standing.sweep_owed)
-            {
-                // Forward only the shadow's own page hold, never the parent's.
-                removed += self
-                    .sweep_until_with(
-                        db,
-                        &shadow,
-                        owed,
-                        stop,
-                        PageHold::self_only(shadow_kept_by_the_page),
-                    )?
-                    .removed;
+        // The shadows this sweep marked are swept before it returns.
+        if !recheck_shadow {
+            for shadow in kimmy_core::summary_meta::dependent_shadow_names(name) {
+                if let Some(owed) = Self::unless_gone(self.get_collection(db, &shadow))?
+                    .and_then(|standing| standing.sweep_owed)
+                {
+                    let hold_for_shadow = if kimmy_core::vector_meta::is_shadow(&shadow)
+                        && kimmy_core::vector_meta::base_name(&shadow) == Some(name)
+                    {
+                        shadow_kept_by_the_page
+                    } else {
+                        false
+                    };
+                    removed += self
+                        .sweep_until_with(
+                            db,
+                            &shadow,
+                            owed,
+                            stop,
+                            PageHold::self_only(hold_for_shadow),
+                        )?
+                        .removed;
+                }
             }
-            // And whether or not the shadow owed a sweep of its own: the pass over its rows by what they were made
-            // from, after which the collection's record is cleared.
-            removed +=
-                self.finish_the_pass_over_the_shadow(db, name, stop, shadow_kept_by_the_page)?;
+            if !kimmy_core::vector_meta::is_shadow(name) {
+                removed +=
+                    self.finish_the_pass_over_the_shadow(db, name, stop, shadow_kept_by_the_page)?;
+            }
         }
         if skipped > 0 {
             warn!(
@@ -1207,6 +1216,22 @@ impl Engine {
             #[cfg(test)]
             hooks::after_a_definition_commit()?;
         }
+        // And a summary configuration of the life before, turned off at its own stamp where
+        // that sorts above the drop's (ADR-290).
+        if standing.summary.is_some()
+            && let Some(changed) =
+                standing.summary_changed.filter(|changed| changed.hlc <= dropped.hlc)
+        {
+            self.disable_summaries_inner(
+                db,
+                name,
+                false,
+                crate::summaries::SummaryConfigured::Swept(dropped.max(changed)),
+                &|_| Ok(false),
+            )?;
+            #[cfg(test)]
+            hooks::after_a_definition_commit()?;
+        }
         Ok(())
     }
 
@@ -1239,22 +1264,22 @@ impl Engine {
         // and it is buried at the sweep's end only if it is left empty with no vector configuration on the parent. It is
         // then marked, in every commit that records or raises its parent's, so that a start finds it if the parent's
         // sweep ends and its own has not.
-        if !kimmy_core::vector_meta::is_shadow(name)
-            && let Some(mut shadow) =
-                read_collection(&txn, db, &kimmy_core::vector_meta::shadow_name(name))?
-        {
-            let mut moved = false;
-            if shadow.created <= owed.hlc {
-                redate(&mut shadow, owed.hlc);
-                moved = true;
-            }
-            if owes_a_sweep(&shadow, owed.hlc) && shadow.sweep_owed.is_none_or(|own| own < owed) {
-                shadow.sweep_owed = Some(owed);
-                moved = true;
-            }
-            if moved {
-                Engine::put_collection_meta(&txn, &shadow)?;
-                changed = true;
+        for shadow_name in kimmy_core::summary_meta::dependent_shadow_names(name) {
+            if let Some(mut shadow) = read_collection(&txn, db, &shadow_name)? {
+                let mut moved = false;
+                if shadow.created <= owed.hlc {
+                    redate(&mut shadow, owed.hlc);
+                    moved = true;
+                }
+                if owes_a_sweep(&shadow, owed.hlc) && shadow.sweep_owed.is_none_or(|own| own < owed)
+                {
+                    shadow.sweep_owed = Some(owed);
+                    moved = true;
+                }
+                if moved {
+                    Engine::put_collection_meta(&txn, &shadow)?;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1703,8 +1728,7 @@ impl Engine {
         hold: PageHold,
         cause: crate::ended_marks::Cause,
     ) -> Result<Dropped> {
-        let is_shadow = kimmy_core::vector_meta::is_shadow(name);
-        let shadow_name = (!is_shadow).then(|| kimmy_core::vector_meta::shadow_name(name));
+        let dependent_names = kimmy_core::summary_meta::dependent_shadow_names(name);
         // Nothing to bury, answered without taking the writer. Only that: what is
         // buried is read again under the writer below.
         match self.get_collection(db, name) {
@@ -1727,10 +1751,12 @@ impl Engine {
             crate::sync::race_hooks::absorbed(crate::sync::race_hooks::Race::Burial);
             return Ok(Dropped::Buried(false));
         };
-        let mut shadow = match shadow_name.as_deref() {
-            Some(shadow_name) => read_collection(&txn, db, shadow_name)?,
-            None => None,
-        };
+        let mut shadows = Vec::new();
+        for shadow_name in &dependent_names {
+            if let Some(s) = read_collection(&txn, db, shadow_name)? {
+                shadows.push(s);
+            }
+        }
         // A stage never takes the survivors path (ADR-272, decision 9): a row stamped after the drop kept the
         // stage and its stage meta, the author's valid binding then made a partial output visible, and divergence repair spread it.
         // It is buried whole at the drop, whatever it holds. This is the one place every route to a drop passes: the sweep of a
@@ -1748,7 +1774,7 @@ impl Engine {
         if meta.stage.is_some() || kept == Kept::Nothing {
             let a_stage = meta.stage.is_some();
             let burial =
-                self.bury_standing_in_txn(&txn, db, name, meta, shadow, Some(dropped), cause)?;
+                self.bury_standing_in_txn(&txn, db, name, meta, shadows, Some(dropped), cause)?;
             #[cfg(test)]
             crate::sync::race_hooks::before_stage_burial_commit()?;
             txn.commit()?;
@@ -1762,7 +1788,7 @@ impl Engine {
             return Ok(Dropped::Buried(true));
         }
         let ids: Vec<CollectionId> =
-            [Some(meta.id), shadow.as_ref().map(|s| s.id)].into_iter().flatten().collect();
+            std::iter::once(meta.id).chain(shadows.iter().map(|s| s.id)).collect();
         for id in &crate::vector_source::ids_a_drop_is_recorded_under(db, name, meta.id) {
             let _ = crate::ended_marks::record_collection_drop_in(
                 &txn,
@@ -1782,12 +1808,12 @@ impl Engine {
                 meta.created = at;
                 meta.redated = None;
                 Engine::put_collection_meta(&txn, &meta)?;
-                if let Some(shadow) = shadow.as_mut()
-                    && what_a_shadow_owes(&txn, shadow)?.is_none_or(|owes| at > owes)
-                {
-                    shadow.created = at;
-                    shadow.redated = None;
-                    Engine::put_collection_meta(&txn, shadow)?;
+                for shadow in &mut shadows {
+                    if what_a_shadow_owes(&txn, shadow)?.is_none_or(|owes| at > owes) {
+                        shadow.created = at;
+                        shadow.redated = None;
+                        Engine::put_collection_meta(&txn, shadow)?;
+                    }
                 }
             }
             // Kept because a fact is stamped above the drop: the life is re-dated to the drop's successor, with the marker.
@@ -1799,12 +1825,13 @@ impl Engine {
                 Engine::put_collection_meta(&txn, &meta)?;
                 // A shadow with a drop of its own above this one is not moved to or below what it owes: moved there,
                 // it would never be swept at its own.
-                if let Some(shadow) = shadow.as_mut()
-                    && what_a_shadow_owes(&txn, shadow)?
+                for shadow in &mut shadows {
+                    if what_a_shadow_owes(&txn, shadow)?
                         .is_none_or(|owes| dropped.hlc.successor() > owes)
-                {
-                    redate(shadow, dropped.hlc);
-                    Engine::put_collection_meta(&txn, shadow)?;
+                    {
+                        redate(shadow, dropped.hlc);
+                        Engine::put_collection_meta(&txn, shadow)?;
+                    }
                 }
             }
         }
@@ -1813,18 +1840,25 @@ impl Engine {
         hooks::took_the_survivors_path();
         notify.buried(self, db, name, &ids);
         let end = self.sweep_until_with(db, name, dropped, stop, hold)?;
-        if end.survived
-            && let Some(shadow_name) = shadow_name.as_deref()
-            && self.get_collection(db, shadow_name).is_ok()
-        {
-            // Forward only the shadow's own page hold, never the parent's.
-            self.sweep_until_with(
-                db,
-                shadow_name,
-                dropped,
-                stop,
-                PageHold::self_only(hold.shadow_kept),
-            )?;
+        if end.survived {
+            for shadow_name in &dependent_names {
+                if self.get_collection(db, shadow_name).is_ok() {
+                    let hold_for_shadow = if kimmy_core::vector_meta::is_shadow(shadow_name)
+                        && kimmy_core::vector_meta::base_name(shadow_name) == Some(name)
+                    {
+                        hold.shadow_kept
+                    } else {
+                        false
+                    };
+                    self.sweep_until_with(
+                        db,
+                        shadow_name,
+                        dropped,
+                        stop,
+                        PageHold::self_only(hold_for_shadow),
+                    )?;
+                }
+            }
         }
         // Two lines, because the survivors path is taken whenever the collection might
         // hold something stamped after the drop (its digest row is above it, or absent),
@@ -1914,20 +1948,18 @@ impl Engine {
         standing: &CollectionMeta,
         dropped: Stamp,
     ) -> Result<crate::engine::Burial> {
-        let shadow = match kimmy_core::vector_meta::is_shadow(&standing.name) {
-            true => None,
-            false => read_collection(
-                txn,
-                &standing.db,
-                &kimmy_core::vector_meta::shadow_name(&standing.name),
-            )?,
-        };
+        let mut shadows = Vec::new();
+        for shadow_name in kimmy_core::summary_meta::dependent_shadow_names(&standing.name) {
+            if let Some(s) = read_collection(txn, &standing.db, &shadow_name)? {
+                shadows.push(s);
+            }
+        }
         self.bury_standing_in_txn(
             txn,
             &standing.db,
             &standing.name,
             standing.clone(),
-            shadow,
+            shadows,
             Some(dropped),
             crate::ended_marks::Cause::Drop,
         )
@@ -1964,8 +1996,7 @@ impl Engine {
         dropped: Stamp,
     ) -> Result<()> {
         self.sweep_late_drop(&current.db, &current.name, dropped)?;
-        if !kimmy_core::vector_meta::is_shadow(&current.name) {
-            let shadow = kimmy_core::vector_meta::shadow_name(&current.name);
+        for shadow in kimmy_core::summary_meta::dependent_shadow_names(&current.name) {
             if self.get_collection(&current.db, &shadow).is_ok() {
                 self.sweep_late_drop(&current.db, &shadow, dropped)?;
             }
@@ -2347,7 +2378,7 @@ impl Engine {
                             db,
                             name,
                             shadow.clone(),
-                            None,
+                            Vec::new(),
                             Some(floor_stamp),
                             cause,
                         )?);
@@ -2495,7 +2526,7 @@ impl Engine {
                     &parent.db,
                     shadow_name,
                     shadow,
-                    None,
+                    Vec::new(),
                     Some(floor_stamp),
                     cause,
                 )?;
@@ -2790,6 +2821,7 @@ fn holds_a_definition_stamped_after(standing: &CollectionMeta, dropped: Hlc) -> 
     standing.indexes.iter().any(|index| index.created.is_some_and(|c| c.hlc > dropped))
         || standing.vector_changed.is_some_and(|changed| changed.hlc > dropped)
         || standing.validator_changed.is_some_and(|changed| changed.hlc > dropped)
+        || standing.summary_changed.is_some_and(|changed| changed.hlc > dropped)
 }
 
 /// The collection `db.name` as `txn` sees it.

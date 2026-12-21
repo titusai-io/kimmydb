@@ -942,6 +942,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // What the lease on a peer's block is derived from (ADR-201).
     if let Some(members) = &config.members {
         members.configure_lease(config.sync_interval, config.fanout);
+        members.seed_static_peers(&config.seeds, config.local);
     }
     // The immediate facts exchanges membership asks for (ADR-247), run beside
     // this loop, never in it: an ask that came while a tick drained would wait
@@ -1136,6 +1137,14 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 let fresh = found != discovered;
                 discovered = found;
                 *discovered_shared.lock() = discovered.clone();
+                if let Some(members) = &config.members {
+                    let self_set: BTreeSet<SocketAddr> = self_addresses
+                        .keys()
+                        .copied()
+                        .chain(std::iter::once(config.local))
+                        .collect();
+                    members.record_discovered_peers(discovered.iter().copied(), &self_set);
+                }
                 discoveries += 1;
                 debug!(count = discovered.len(), "resolved peers");
                 // A round goes to the members that membership lists, whenever it lists any, so a
@@ -2131,6 +2140,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                         }
                         Err(crate::protocol::ProtocolError::SelfContact) => {
                             self_addresses.insert(peer, Instant::now());
+                            if let Some(members) = &config.members {
+                                let self_set: BTreeSet<SocketAddr> = self_addresses
+                                    .keys()
+                                    .copied()
+                                    .chain(std::iter::once(config.local))
+                                    .collect();
+                                members
+                                    .record_discovered_peers(discovered.iter().copied(), &self_set);
+                            }
                             debug!(%peer, "left out: the peer at this address is this node");
                             slowest_contact =
                                 slower(slowest_contact, contact.peer, contact.total_took + took);

@@ -21,6 +21,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::index_meta::IndexMeta;
+use crate::summary_meta::SummaryConfig;
 use crate::validator::ValidatorSpec;
 use crate::vector_meta::VectorConfig;
 
@@ -95,9 +96,9 @@ impl MergePolicy {
     }
 
     /// The policy a collection of this name really gets: system collections (`__` prefix) and
-    /// vector shadows are always `Document`, whatever was asked.
+    /// shadow collections (`*.__vectors`, `*.__summaries`) are always `Document`, whatever was asked.
     pub fn fixed_for(self, name: &str) -> MergePolicy {
-        if name.starts_with("__") || crate::vector_meta::is_shadow(name) {
+        if name.starts_with("__") || crate::summary_meta::is_any_shadow(name) {
             MergePolicy::Document
         } else {
             self
@@ -106,9 +107,13 @@ impl MergePolicy {
 }
 
 /// Whether `append_only` stands for a collection of this name: system collections (`__` prefix)
-/// and vector shadows are never append-only, whatever was asked.
+/// and shadow collections (`*.__vectors`, `*.__summaries`) are never append-only, whatever was asked.
 pub fn append_only_fixed_for(append_only: bool, name: &str) -> bool {
-    if name.starts_with("__") || crate::vector_meta::is_shadow(name) { false } else { append_only }
+    if name.starts_with("__") || crate::summary_meta::is_any_shadow(name) {
+        false
+    } else {
+        append_only
+    }
 }
 
 impl std::fmt::Display for MergePolicy {
@@ -247,6 +252,15 @@ pub struct VectorSet {
     pub config: Option<VectorConfig>,
 }
 
+/// LLM-maintained summary shadows being configured, or turned off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummarySet {
+    pub db: String,
+    pub collection: String,
+    /// `None` disables summaries.
+    pub config: Option<SummaryConfig>,
+}
+
 /// A collection's validator being set, replaced or removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorSet {
@@ -339,6 +353,14 @@ mod tests {
         assert_eq!(MergePolicy::Field.fixed_for("orders"), MergePolicy::Field);
         assert_eq!(MergePolicy::Field.fixed_for("__webhooks"), MergePolicy::Document);
         assert_eq!(MergePolicy::Field.fixed_for("orders.__vectors"), MergePolicy::Document);
+        assert_eq!(MergePolicy::Field.fixed_for("orders.__summaries"), MergePolicy::Document);
+        assert_eq!(
+            MergePolicy::Field.fixed_for("orders.__summaries.__vectors"),
+            MergePolicy::Document
+        );
+        assert!(!append_only_fixed_for(true, "orders.__summaries"));
+        assert!(!append_only_fixed_for(true, "orders.__summaries.__vectors"));
+        assert!(append_only_fixed_for(true, "orders"));
         assert_eq!(MergePolicy::parse("field"), Some(MergePolicy::Field));
         assert_eq!(MergePolicy::parse("Field"), None);
         assert_eq!(MergePolicy::DEFAULT, MergePolicy::Field);
@@ -405,5 +427,33 @@ mod tests {
         let back: VectorSet = bson::deserialize_from_slice(&bytes).unwrap();
         assert_eq!(back.config, None);
         assert_eq!(back, off);
+    }
+
+    #[test]
+    fn summary_set_round_trips_on_and_off_through_bson() {
+        let on = SummarySet {
+            db: "d".into(),
+            collection: "chats".into(),
+            config: Some(SummaryConfig {
+                group_by: Some("conv".into()),
+                order_by: None,
+                fields: Some(vec!["body".into()]),
+                instructions: Some("Be factual.".into()),
+                output_schema: Some(bson::doc! {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } }
+                }),
+                provider: crate::SummaryProviderConfig::Profile { name: "fast".into() },
+                compaction: crate::SummaryCompactionConfig::default(),
+            }),
+        };
+        let bytes = bson::serialize_to_vec(&on).unwrap();
+        assert_eq!(bson::deserialize_from_slice::<SummarySet>(&bytes).unwrap(), on);
+
+        let off = SummarySet { db: "d".into(), collection: "chats".into(), config: None };
+        let bytes = bson::serialize_to_vec(&off).unwrap();
+        let back: SummarySet = bson::deserialize_from_slice(&bytes).unwrap();
+        assert_eq!(back, off);
+        assert_eq!(back.config, None);
     }
 }

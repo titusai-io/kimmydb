@@ -52,7 +52,12 @@ impl Inputs for Fake {
             webhooks.since_beat = Duration::from_secs(3600);
             webhooks.since_phase = Duration::from_secs(3600);
         }
-        PerClass { ttl: ClassSample::at_rest(0), webhooks, embeddings: ClassSample::at_rest(0) }
+        PerClass {
+            ttl: ClassSample::at_rest(0),
+            webhooks,
+            embeddings: ClassSample::at_rest(0),
+            summaries: ClassSample::at_rest(0),
+        }
     }
 
     fn owned_ttl(&self) -> Option<Vec<kimmy_core::CollectionId>> {

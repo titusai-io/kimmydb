@@ -503,7 +503,8 @@ pub fn is_a_touch(kind: OpKind) -> bool {
         | OpKind::CreateIndex
         | OpKind::DropIndex
         | OpKind::ConfigureValidator
-        | OpKind::ConfigureVectors => true,
+        | OpKind::ConfigureVectors
+        | OpKind::ConfigureSummaries => true,
         OpKind::Collection
         | OpKind::UniqueViolation
         | OpKind::CreateCollection

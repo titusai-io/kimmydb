@@ -318,11 +318,13 @@ fn a_full_block_round_trips() {
             ttl: ClassState::Ok,
             webhooks: ClassState::Suspect,
             embeddings: ClassState::Stalled,
+            summaries: ClassState::Idle,
         }),
         class_cause: Some(PerClass {
             ttl: StallCause::Unknown,
             webhooks: StallCause::Runtime,
             embeddings: StallCause::Probation,
+            summaries: StallCause::Unknown,
         }),
         responsive: Some(true),
         started_ms: Some(42),

@@ -1061,18 +1061,16 @@ fn name_from_store(
     if !kimmy_core::is_hidden_name(&physical) {
         return Named::As(db, physical);
     }
-    let base = kimmy_core::vector_meta::base_name(&physical);
-    let parent = base.unwrap_or(&physical);
-    let logical = kimmy_core::swap::logical_of_stage(parent)
-        .or_else(|| kimmy_core::logical_of_recreation(parent));
+    let base_chain = kimmy_core::summary_meta::parent_chain(&physical);
+    let root = base_chain.last().copied().unwrap_or(&physical);
+    let logical = kimmy_core::swap::logical_of_stage(root)
+        .or_else(|| kimmy_core::logical_of_recreation(root));
     match logical {
         Some(logical)
-            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == parent) =>
+            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == root) =>
         {
-            let named = match base {
-                Some(_) => kimmy_core::vector_meta::shadow_name(logical),
-                None => logical.to_string(),
-            };
+            let suffix = &physical[root.len()..];
+            let named = format!("{logical}{suffix}");
             Named::As(db, named)
         }
         _ => Named::Hidden,
@@ -1202,6 +1200,7 @@ fn operation_name(kind: kimmy_core::OpKind) -> &'static str {
         kimmy_core::OpKind::CreateIndex => "createIndex",
         kimmy_core::OpKind::DropIndex => "dropIndex",
         kimmy_core::OpKind::ConfigureVectors => "configureVectors",
+        kimmy_core::OpKind::ConfigureSummaries => "configureSummaries",
         kimmy_core::OpKind::ConfigureValidator => "configureValidator",
         kimmy_core::OpKind::UniqueViolation => "uniqueViolation",
         kimmy_core::OpKind::UnkeyedDocument => "unkeyedDocument",

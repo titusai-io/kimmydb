@@ -119,7 +119,7 @@ pub(crate) enum GoneLoss {
 fn is_remakable(row: &BaseOptions) -> bool {
     row.stage.is_none()
         && !kimmy_core::is_hidden_name(&row.name)
-        && !kimmy_core::vector_meta::is_shadow(&row.name)
+        && !kimmy_core::summary_meta::is_any_shadow(&row.name)
 }
 
 impl Engine {

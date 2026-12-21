@@ -1033,6 +1033,7 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // A client's vector configuration refused because the name was swapped, or has a swap in flight (ADR-272, decision 12):
         // nobody's failure, and never an apply's.
         | E::SwappedNameKeepsNoVectors { .. }
+        | E::SwappedNameKeepsNoSummaries { .. }
         | E::MissingVectors(_)
         | E::SwapInFlight { .. }
         // A client's vector put or delete refused because this member lacks the version of the document its vectors
@@ -1052,6 +1053,7 @@ fn is_local_failure(e: &kimmy_storage::StorageError) -> bool {
         // A replacing `$out` refused because its target changed or carries vectors: a client's answer, never an apply's.
         E::OutTargetChanged { .. }
         | E::OutTargetHasVectors { .. }
+        | E::OutTargetHasSummaries { .. }
         | E::OutTargetAppendOnly { .. } => false,
     }
 }
@@ -12479,6 +12481,8 @@ mod tests {
                 stage: None,
                 validator: None,
                 validator_changed: None,
+                summary: None,
+                summary_changed: None,
                 merge_policy: kimmy_core::MergePolicy::Document,
                 merge_policy_at: None,
                 join_retention_ms: None,

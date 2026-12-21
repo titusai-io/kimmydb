@@ -32,6 +32,7 @@ pub mod record;
 pub mod regex;
 pub mod register_function;
 pub mod register_state;
+pub mod summary_meta;
 pub mod swap;
 pub mod type_names;
 pub mod validator;
@@ -50,8 +51,8 @@ pub use cursor::{
 };
 pub use ddl::{
     CollectionCreate, CollectionRef, DATABASE_DROP_NAME, FIELD_POLICY_BYTES_PER_FIELD,
-    FIELD_POLICY_STEERING_FIELDS, IndexCreate, IndexDrop, LossLimits, MergePolicy, ValidatorSet,
-    VectorSet, append_only_fixed_for, database_drop_id, merge_policy_steering,
+    FIELD_POLICY_STEERING_FIELDS, IndexCreate, IndexDrop, LossLimits, MergePolicy, SummarySet,
+    ValidatorSet, VectorSet, append_only_fixed_for, database_drop_id, merge_policy_steering,
 };
 pub use doc_version::{DocVersion, StateHash};
 pub use error::{Error, Result};
@@ -62,6 +63,7 @@ pub use oplog::{Issued, MAX_TOKEN_ORIGINS, OpKind, OplogEntry, ResumeToken};
 pub use origin::{Epoch, Origin};
 pub use partial::{PartialFilter, PartialOp};
 pub use record::DocRecord;
+pub use summary_meta::{SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig};
 pub use swap::{
     CollectionBind, CollectionReplacedDetail, MAX_PHYSICAL_NAME_LEN, OutCell, OutLoss,
     RECREATE_NAME_MARK, RegisterDecodeError, RegisterEvent, STAGE_NAME_MARK, StageAbandon,

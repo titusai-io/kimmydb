@@ -417,6 +417,7 @@ impl Engine {
             .filter_map(|i| i.created.as_ref())
             .chain(meta.vector_changed.as_ref())
             .chain(meta.validator_changed.as_ref())
+            .chain(meta.summary_changed.as_ref())
             .find(|stamp| above(stamp))
         {
             return Ok(Some(stamp.origin()));
@@ -656,7 +657,9 @@ impl Engine {
                 DefinitionKind::Index => pair.name.clone(),
                 // A validator is never refused (ADR-257), so no hint is about one; named
                 // for the match to be total.
-                DefinitionKind::Vector | DefinitionKind::Validator => String::new(),
+                DefinitionKind::Vector | DefinitionKind::Validator | DefinitionKind::Summary => {
+                    String::new()
+                }
             };
             let key = DefinitionKey { kind: pair.hint.definition(), name };
             let valid = if pair.hint.is_drop() {

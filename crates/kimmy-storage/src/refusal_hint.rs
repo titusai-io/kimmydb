@@ -119,7 +119,9 @@ impl RefusalHint {
         let name = match kind.definition() {
             DefinitionKind::Index => name.into(),
             // A validator is never refused (ADR-257), so no hint is about one.
-            DefinitionKind::Vector | DefinitionKind::Validator => String::new(),
+            DefinitionKind::Vector | DefinitionKind::Validator | DefinitionKind::Summary => {
+                String::new()
+            }
         };
         Self { collection, kind, name, stamp, version: env!("CARGO_PKG_VERSION").to_string(), hash }
     }
@@ -375,7 +377,7 @@ impl Engine {
         let kinds: &[HintKind] = match definition.kind {
             DefinitionKind::Index => &[HintKind::Index, HintKind::DropIndex],
             DefinitionKind::Vector => &[HintKind::Vector, HintKind::DropVector],
-            DefinitionKind::Validator => &[],
+            DefinitionKind::Validator | DefinitionKind::Summary => &[],
         };
         for kind in kinds.iter().copied() {
             let key = format!("{PREFIX}{}:{}:{}", collection.0, kind.as_str(), definition.name);

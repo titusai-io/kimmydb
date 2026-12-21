@@ -334,20 +334,20 @@ pub const YIELD_FAULT_KINDS: [&str; 3] = ["local", "remote", "config"];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YieldReading {
     /// An index into [`YIELD_STATES`], or 4 for `unknown`.
-    pub state: [usize; 3],
+    pub state: [usize; kimmy_cluster::OwnerClass::ALL.len()],
     /// 0 for none, else 1 + an index into [`YIELD_CAUSES`].
-    pub cause: [usize; 3],
+    pub cause: [usize; kimmy_cluster::OwnerClass::ALL.len()],
     /// The advertised yield bits.
-    pub yielding: [bool; 3],
-    pub owned: [u64; 3],
+    pub yielding: [bool; kimmy_cluster::OwnerClass::ALL.len()],
+    pub owned: [u64; kimmy_cluster::OwnerClass::ALL.len()],
     /// Per class, by [`YIELD_FAULT_KINDS`].
-    pub faults: [[u64; 3]; 3],
+    pub faults: [[u64; 3]; kimmy_cluster::OwnerClass::ALL.len()],
     /// Per class, by direction: yield, reclaim, withdraw.
-    pub transitions: [[u64; 3]; 3],
+    pub transitions: [[u64; 3]; kimmy_cluster::OwnerClass::ALL.len()],
     /// Per class, by suppression reason: switched_off, shared_fault, no_target, cap.
-    pub suppressed: [[bool; 4]; 3],
+    pub suppressed: [[bool; 4]; kimmy_cluster::OwnerClass::ALL.len()],
     /// Per class, by verdict: good, bad, idle, neutral, void.
-    pub observations: [[u64; 5]; 3],
+    pub observations: [[u64; 5]; kimmy_cluster::OwnerClass::ALL.len()],
     pub ticks: u64,
     pub responsive: bool,
     /// The runtime stalled within the last judged ticks, as `responsive` is false
@@ -3940,13 +3940,13 @@ mod tests {
     /// A yield reading with a different number in every cell, so a value rendered under
     /// another label cannot match the golden (ADR-213). The states are one-hot, so those
     /// are chosen by position instead: webhooks is stalled by cause `runtime`, ttl is
-    /// `suspect`, embeddings is `ok`.
+    /// `suspect`, embeddings is `ok`, summaries is `idle`.
     fn distinct_yield() -> YieldReading {
         let mut y = YieldReading {
-            state: [2, 3, 0],
-            cause: [0, 2, 0],
-            yielding: [false, true, false],
-            owned: [1_601, 1_602, 1_603],
+            state: [2, 3, 0, 1],
+            cause: [0, 2, 0, 0],
+            yielding: [false, true, false, false],
+            owned: [1_601, 1_602, 1_603, 1_604],
             ticks: 1_699,
             responsive: true,
             runtime_stalled: false,
@@ -3957,7 +3957,7 @@ mod tests {
             ..YieldReading::default()
         };
         let mut n = 1_700u64;
-        for class in 0..3 {
+        for class in 0..kimmy_cluster::OwnerClass::ALL.len() {
             for slot in &mut y.faults[class] {
                 *slot = n;
                 n += 1;
@@ -3971,7 +3971,7 @@ mod tests {
                 n += 1;
             }
         }
-        y.suppressed = [[false; 4], [false, false, true, false], [false; 4]];
+        y.suppressed = [[false; 4], [false, false, true, false], [false; 4], [false; 4]];
         y
     }
 
@@ -4104,7 +4104,7 @@ mod tests {
             snapshot_pull_ages_ms: Vec::new(),
             ownership: OwnershipReading {
                 peers: [1_501, 1_502, 1_503, 1_504, 1_505],
-                unconfirmed: [1_511, 1_512, 1_513],
+                unconfirmed: [1_511, 1_512, 1_513, 1_514],
                 undecodable: 1_531,
                 ttl_collections: [1_521, 1_522, 1_523, 1_524],
                 // `restored`, so the golden shows one 1 among the zeros.
@@ -4417,6 +4417,16 @@ kimmy_write_lock_held_seconds_bucket{holder=\"violations\",le=\"300\"} 15
 kimmy_write_lock_held_seconds_bucket{holder=\"violations\",le=\"+Inf\"} 16
 kimmy_write_lock_held_seconds_sum{holder=\"violations\"} 21
 kimmy_write_lock_held_seconds_count{holder=\"violations\"} 16
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"0.001\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"0.01\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"0.1\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"1\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"5\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"30\"} 15
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"300\"} 16
+kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"+Inf\"} 17
+kimmy_write_lock_held_seconds_sum{holder=\"summary\"} 22.5
+kimmy_write_lock_held_seconds_count{holder=\"summary\"} 17
 # HELP kimmy_write_lock_held_component_seconds_total Seconds holds of the storage writer spent, by holder and by what the holding thread was doing. read, write, sync: inside the storage file's page reads, page writes and fsyncs. cpu: on the CPU outside those - B-tree work over cached pages, encoding, index keys, bookkeeping. off_cpu: the rest - off the CPU outside any file call, which is scheduler delay or a wait on a lock inside the storage engine. The five add up to kimmy_write_lock_held_seconds_sum. off_cpu is a residual, so anything the other four fail to capture lands there too; read it beside kimmy_write_lock_held_write_estimated_seconds_total. cpu and off_cpu leave out holds counted in kimmy_write_lock_held_cpu_unmeasured_total.
 # TYPE kimmy_write_lock_held_component_seconds_total counter
 kimmy_write_lock_held_component_seconds_total{holder=\"write\",component=\"read\"} 0.101
@@ -4489,6 +4499,11 @@ kimmy_write_lock_held_component_seconds_total{holder=\"violations\",component=\"
 kimmy_write_lock_held_component_seconds_total{holder=\"violations\",component=\"sync\"} 1.403
 kimmy_write_lock_held_component_seconds_total{holder=\"violations\",component=\"cpu\"} 1.404
 kimmy_write_lock_held_component_seconds_total{holder=\"violations\",component=\"off_cpu\"} 1.405
+kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"read\"} 1.501
+kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"write\"} 1.502
+kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"sync\"} 1.503
+kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"cpu\"} 1.504
+kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"off_cpu\"} 1.505
 # HELP kimmy_write_lock_held_phase_seconds_total Seconds holds of the storage writer spent, by holder and by where in the transaction. work: from taking the writer to asking to commit, the whole hold of one that aborted. counts: writing the collections' live document counts, once per transaction. commit: the storage engine's commit, its page writes and fsync, to letting go. The three add up to kimmy_write_lock_held_seconds_sum.
 # TYPE kimmy_write_lock_held_phase_seconds_total counter
 kimmy_write_lock_held_phase_seconds_total{holder=\"write\",phase=\"work\"} 0.111
@@ -4533,6 +4548,9 @@ kimmy_write_lock_held_phase_seconds_total{holder=\"rewind\",phase=\"commit\"} 1.
 kimmy_write_lock_held_phase_seconds_total{holder=\"violations\",phase=\"work\"} 1.411
 kimmy_write_lock_held_phase_seconds_total{holder=\"violations\",phase=\"counts\"} 1.412
 kimmy_write_lock_held_phase_seconds_total{holder=\"violations\",phase=\"commit\"} 1.413
+kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"work\"} 1.511
+kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"counts\"} 1.512
+kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"commit\"} 1.513
 # HELP kimmy_write_lock_held_io_bytes_total Bytes holds of the storage writer read from and wrote to the storage file, by holder. Beside the read and write components: more bytes is more pages, and the same bytes in more seconds is slower pages.
 # TYPE kimmy_write_lock_held_io_bytes_total counter
 kimmy_write_lock_held_io_bytes_total{holder=\"write\",io=\"read\"} 1001
@@ -4563,6 +4581,8 @@ kimmy_write_lock_held_io_bytes_total{holder=\"rewind\",io=\"read\"} 13001
 kimmy_write_lock_held_io_bytes_total{holder=\"rewind\",io=\"write\"} 13002
 kimmy_write_lock_held_io_bytes_total{holder=\"violations\",io=\"read\"} 14001
 kimmy_write_lock_held_io_bytes_total{holder=\"violations\",io=\"write\"} 14002
+kimmy_write_lock_held_io_bytes_total{holder=\"summary\",io=\"read\"} 15001
+kimmy_write_lock_held_io_bytes_total{holder=\"summary\",io=\"write\"} 15002
 # HELP kimmy_write_lock_held_write_estimated_seconds_total Seconds of page writes, inside holds of the storage writer, whose CPU time was estimated from a sample rather than read. The most by which cpu and off_cpu in kimmy_write_lock_held_component_seconds_total can be misattributed between each other, in either direction; 0 for a hold of 32 page writes or fewer, which is measured exactly.
 # TYPE kimmy_write_lock_held_write_estimated_seconds_total counter
 kimmy_write_lock_held_write_estimated_seconds_total{holder=\"write\"} 0.121
@@ -4579,6 +4599,7 @@ kimmy_write_lock_held_write_estimated_seconds_total{holder=\"embedding\"} 1.121
 kimmy_write_lock_held_write_estimated_seconds_total{holder=\"durability\"} 1.221
 kimmy_write_lock_held_write_estimated_seconds_total{holder=\"rewind\"} 1.321
 kimmy_write_lock_held_write_estimated_seconds_total{holder=\"violations\"} 1.421
+kimmy_write_lock_held_write_estimated_seconds_total{holder=\"summary\"} 1.521
 # HELP kimmy_write_lock_held_overcounted_total Holds of the storage writer whose measured components came to more than the hold, past the clocks' tolerance: something was counted twice. Should read 0; it cannot see a component that was missed, which lands in off_cpu instead.
 # TYPE kimmy_write_lock_held_overcounted_total counter
 kimmy_write_lock_held_overcounted_total{holder=\"write\"} 61
@@ -4595,6 +4616,7 @@ kimmy_write_lock_held_overcounted_total{holder=\"embedding\"} 71
 kimmy_write_lock_held_overcounted_total{holder=\"durability\"} 72
 kimmy_write_lock_held_overcounted_total{holder=\"rewind\"} 73
 kimmy_write_lock_held_overcounted_total{holder=\"violations\"} 74
+kimmy_write_lock_held_overcounted_total{holder=\"summary\"} 75
 # HELP kimmy_write_lock_held_cpu_unmeasured_total Holds of the storage writer, of any holder, whose thread CPU time could not be read, so they are not in the cpu and off_cpu components. Rises on every hold on a platform without a per-thread CPU clock; 0 on Linux and macOS.
 # TYPE kimmy_write_lock_held_cpu_unmeasured_total counter
 kimmy_write_lock_held_cpu_unmeasured_total 99
@@ -5297,6 +5319,7 @@ kimmy_ownership_peers{state=\"stale\"} 1505
 kimmy_yield_unconfirmed_peers{class=\"ttl\"} 1511
 kimmy_yield_unconfirmed_peers{class=\"webhooks\"} 1512
 kimmy_yield_unconfirmed_peers{class=\"embeddings\"} 1513
+kimmy_yield_unconfirmed_peers{class=\"summaries\"} 1514
 # HELP kimmy_owner_class_state How this member's own class of owned work stands, one-hot over ok (owns work in the class and does it), idle (owns none, nothing wrong), suspect (bad evidence now, not yet enough to yield: out of target eligibility at once) and stalled (enough bad evidence to yield it, by its cause: local for an overdue class or failing cycles, runtime for the runtime's stalls, probation for a start after an unclean end). Only the stalled series carries a cause label. The state last decided, not read at the scrape: kimmy_task_progress_age_seconds{task=\"yield_evaluator\"} says how old that is.
 # TYPE kimmy_owner_class_state gauge
 kimmy_owner_class_state{class=\"ttl\",state=\"ok\"} 0
@@ -5317,16 +5340,24 @@ kimmy_owner_class_state{class=\"embeddings\",state=\"suspect\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"local\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"runtime\"} 0
 kimmy_owner_class_state{class=\"embeddings\",state=\"stalled\",cause=\"probation\"} 0
+kimmy_owner_class_state{class=\"summaries\",state=\"ok\"} 0
+kimmy_owner_class_state{class=\"summaries\",state=\"idle\"} 1
+kimmy_owner_class_state{class=\"summaries\",state=\"suspect\"} 0
+kimmy_owner_class_state{class=\"summaries\",state=\"stalled\",cause=\"local\"} 0
+kimmy_owner_class_state{class=\"summaries\",state=\"stalled\",cause=\"runtime\"} 0
+kimmy_owner_class_state{class=\"summaries\",state=\"stalled\",cause=\"probation\"} 0
 # HELP kimmy_owner_class_owned Items of the class this member owned at its last owner check: owned subscriptions, owned embedding collections, TTL collections it expires. 0 while the class is yielded or gated, and the last value it had while its task is stuck (a stalled class does not update it). Read it beside the state: a negative test that nothing owned work proves nothing. For embeddings the count is set by the worker's loop, so while a provider call is held it lags until the call ends; the class is judged by its heartbeat meanwhile.
 # TYPE kimmy_owner_class_owned gauge
 kimmy_owner_class_owned{class=\"ttl\"} 1601
 kimmy_owner_class_owned{class=\"webhooks\"} 1602
 kimmy_owner_class_owned{class=\"embeddings\"} 1603
+kimmy_owner_class_owned{class=\"summaries\"} 1604
 # HELP kimmy_yielding Whether this member advertises that it yields the class (0 or 1): the bit its peers read. Advertised, not effective: this member keeps owning the class until every live peer has echoed the block that says so, which kimmy_yield_unconfirmed_peers counts.
 # TYPE kimmy_yielding gauge
 kimmy_yielding{class=\"ttl\"} 0
 kimmy_yielding{class=\"webhooks\"} 1
 kimmy_yielding{class=\"embeddings\"} 0
+kimmy_yielding{class=\"summaries\"} 0
 # HELP kimmy_yield_transitions_total Times this member changed what it yields: yield (set the bit), reclaim (took the class back after good ticks) and withdraw (took it back while still stalled, for the shared-fault latch or the tie-break). A fault that follows the data costs one yield and one withdraw, then today's behaviour.
 # TYPE kimmy_yield_transitions_total counter
 kimmy_yield_transitions_total{class=\"ttl\",direction=\"yield\"} 1703
@@ -5338,6 +5369,9 @@ kimmy_yield_transitions_total{class=\"webhooks\",direction=\"withdraw\"} 1716
 kimmy_yield_transitions_total{class=\"embeddings\",direction=\"yield\"} 1725
 kimmy_yield_transitions_total{class=\"embeddings\",direction=\"reclaim\"} 1726
 kimmy_yield_transitions_total{class=\"embeddings\",direction=\"withdraw\"} 1727
+kimmy_yield_transitions_total{class=\"summaries\",direction=\"yield\"} 1736
+kimmy_yield_transitions_total{class=\"summaries\",direction=\"reclaim\"} 1737
+kimmy_yield_transitions_total{class=\"summaries\",direction=\"withdraw\"} 1738
 # HELP kimmy_yield_suppressed Why a stalled class is not yielding (0 or 1 per reason): switched_off (KIMMY_OWNERSHIP_YIELD=off), shared_fault (two members are stalled locally in the class: the latch), no_target (no fresh, responsive peer is ok or idle in it) and cap (the class's yielders are at the cap). At most one is 1, the first that applies in that order.
 # TYPE kimmy_yield_suppressed gauge
 kimmy_yield_suppressed{class=\"ttl\",reason=\"switched_off\"} 0
@@ -5352,6 +5386,10 @@ kimmy_yield_suppressed{class=\"embeddings\",reason=\"switched_off\"} 0
 kimmy_yield_suppressed{class=\"embeddings\",reason=\"shared_fault\"} 0
 kimmy_yield_suppressed{class=\"embeddings\",reason=\"no_target\"} 0
 kimmy_yield_suppressed{class=\"embeddings\",reason=\"cap\"} 0
+kimmy_yield_suppressed{class=\"summaries\",reason=\"switched_off\"} 0
+kimmy_yield_suppressed{class=\"summaries\",reason=\"shared_fault\"} 0
+kimmy_yield_suppressed{class=\"summaries\",reason=\"no_target\"} 0
+kimmy_yield_suppressed{class=\"summaries\",reason=\"cap\"} 0
 # HELP kimmy_yield_observations_total What each evaluator tick counted a class as: good (owned work and made progress), bad (overdue, a failing cycle, or the runtime stalled), idle (owns nothing and nothing is wrong), neutral (gated, switched off, stopping, or nothing to say) and void (the tick judged nothing because a pause of the whole process delayed it). A rise in good, idle or neutral beside a rise in ticks is what says a quiet cluster was really watched.
 # TYPE kimmy_yield_observations_total counter
 kimmy_yield_observations_total{class=\"ttl\",verdict=\"good\"} 1706
@@ -5369,6 +5407,11 @@ kimmy_yield_observations_total{class=\"embeddings\",verdict=\"bad\"} 1729
 kimmy_yield_observations_total{class=\"embeddings\",verdict=\"idle\"} 1730
 kimmy_yield_observations_total{class=\"embeddings\",verdict=\"neutral\"} 1731
 kimmy_yield_observations_total{class=\"embeddings\",verdict=\"void\"} 1732
+kimmy_yield_observations_total{class=\"summaries\",verdict=\"good\"} 1739
+kimmy_yield_observations_total{class=\"summaries\",verdict=\"bad\"} 1740
+kimmy_yield_observations_total{class=\"summaries\",verdict=\"idle\"} 1741
+kimmy_yield_observations_total{class=\"summaries\",verdict=\"neutral\"} 1742
+kimmy_yield_observations_total{class=\"summaries\",verdict=\"void\"} 1743
 # HELP kimmy_yield_evaluator_ticks_total Ticks the yield evaluator has made, one every five seconds. Never rises while it is frozen for a stop, and stops rising if the evaluator thread is wedged, which kimmy_task_progress_age_seconds{task=\"yield_evaluator\"} shows and which makes this member advertise every class as unknown.
 # TYPE kimmy_yield_evaluator_ticks_total counter
 kimmy_yield_evaluator_ticks_total 1699
@@ -5383,6 +5426,9 @@ kimmy_yield_faults_total{class=\"webhooks\",kind=\"config\"} 1713
 kimmy_yield_faults_total{class=\"embeddings\",kind=\"local\"} 1722
 kimmy_yield_faults_total{class=\"embeddings\",kind=\"remote\"} 1723
 kimmy_yield_faults_total{class=\"embeddings\",kind=\"config\"} 1724
+kimmy_yield_faults_total{class=\"summaries\",kind=\"local\"} 1733
+kimmy_yield_faults_total{class=\"summaries\",kind=\"remote\"} 1734
+kimmy_yield_faults_total{class=\"summaries\",kind=\"config\"} 1735
 # HELP kimmy_runtime_responsive Whether this member's async runtime has not stalled for the last six judged evaluator ticks (0 or 1): quick to 0, slow to 1. Only a responsive member is a target for a peer's yield.
 # TYPE kimmy_runtime_responsive gauge
 kimmy_runtime_responsive 1
@@ -6343,12 +6389,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + 1
                 // One-hot over the catching-up marker's states (ADR-202).
                 + kimmy_cluster::catchup::STATES.len()
-                // The yield evaluator's series (ADR-213), for the three classes:
+                // The yield evaluator's series (ADR-213), for the owner classes:
                 // the class state's three plain states and three causes of
                 // stalled, owned, yielding, three transitions, four suppression
                 // reasons, five verdicts and three fault kinds; then the ticks, the
                 // responsive flag, the off switch and probation.
-                + 3 * (3 + 3 + 1 + 1 + 3 + 4 + 5 + 3)
+                + kimmy_cluster::OwnerClass::ALL.len() * (3 + 3 + 1 + 1 + 3 + 4 + 5 + 3)
                 + 4
                 // And the writer's wedge flag and the age of the hold it judges
                 // (ADR-220).

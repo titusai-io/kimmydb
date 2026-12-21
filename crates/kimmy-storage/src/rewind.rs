@@ -277,6 +277,7 @@ impl Engine {
                         | OpKind::CreateIndex
                         | OpKind::DropIndex
                         | OpKind::ConfigureVectors
+                        | OpKind::ConfigureSummaries
                         | OpKind::ConfigureValidator
                         | OpKind::BindCollection
                         | OpKind::AbandonStage
@@ -384,6 +385,7 @@ impl Engine {
                     | OpKind::CreateIndex
                     | OpKind::DropIndex
                     | OpKind::ConfigureVectors
+                    | OpKind::ConfigureSummaries
                     | OpKind::ConfigureValidator
                     | OpKind::BindCollection
                     | OpKind::AbandonStage

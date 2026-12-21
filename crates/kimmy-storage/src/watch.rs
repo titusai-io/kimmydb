@@ -2181,7 +2181,7 @@ enum Woken {
 /// name is the name it was made for. A vector shadow (`<name>.__vectors`) is a collection of its own that a stream can be opened on, and
 /// it is no collection a lost write was addressed to: it hears none, as it hears none of its base's document events.
 pub(crate) fn told_name_of(db: String, name: &str) -> Option<(String, String)> {
-    if kimmy_core::vector_meta::is_shadow(name) {
+    if kimmy_core::summary_meta::is_any_shadow(name) {
         return None;
     }
     let logical = kimmy_core::swap::logical_of_stage(name)
@@ -3363,7 +3363,8 @@ impl Engine {
         txn: &redb::ReadTransaction,
         row: &CollectionMeta,
     ) -> Result<Option<Stamp>> {
-        let physical = kimmy_core::vector_meta::base_name(&row.name).unwrap_or(&row.name);
+        let physical =
+            kimmy_core::summary_meta::parent_chain(&row.name).last().copied().unwrap_or(&row.name);
         let Some(logical) = kimmy_core::swap::logical_of_stage(physical)
             .or_else(|| kimmy_core::logical_of_recreation(physical))
         else {

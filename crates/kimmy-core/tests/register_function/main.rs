@@ -759,6 +759,7 @@ fn a_touch_is_a_document_write_a_delete_or_a_change_of_definitions() {
         (OpKind::DropIndex, true),
         (OpKind::ConfigureValidator, true),
         (OpKind::ConfigureVectors, true),
+        (OpKind::ConfigureSummaries, true),
         (OpKind::Collection, false),
         (OpKind::UniqueViolation, false),
         (OpKind::CreateCollection, false),

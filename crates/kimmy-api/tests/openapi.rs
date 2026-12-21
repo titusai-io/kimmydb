@@ -2284,7 +2284,7 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
     };
     state.metrics.set_yield_handle(Arc::new(kimmy_api::yielding::YieldHandle {
         published,
-        cells: [cell(), cell(), cell()],
+        cells: [cell(), cell(), cell(), cell()],
         clock,
         e: std::time::Duration::from_secs(5),
         enabled: true,
@@ -2307,6 +2307,7 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
                 ttl: ClassState::Ok,
                 webhooks: ClassState::Stalled,
                 embeddings: ClassState::Unknown,
+                summaries: ClassState::Unknown,
             }),
             ..Facts::default()
         },
@@ -2357,16 +2358,30 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
     };
     let this = entry(me);
     assert_eq!(this["self"], true);
-    assert_eq!(this["yielding"], json!(["ttl", "webhooks", "embeddings"]), "probation yields all");
+    assert_eq!(
+        this["yielding"],
+        json!(["ttl", "webhooks", "embeddings", "summaries"]),
+        "probation yields all"
+    );
     assert_eq!(
         this["classState"],
-        json!({ "ttl": "stalled", "webhooks": "stalled", "embeddings": "stalled" })
+        json!({
+            "ttl": "stalled",
+            "webhooks": "stalled",
+            "embeddings": "stalled",
+            "summaries": "stalled"
+        })
     );
     let modern = entry(modern);
     assert_eq!(modern["yielding"], json!(["webhooks"]));
     assert_eq!(
         modern["classState"],
-        json!({ "ttl": "ok", "webhooks": "stalled", "embeddings": "unknown" }),
+        json!({
+            "ttl": "ok",
+            "webhooks": "stalled",
+            "embeddings": "unknown",
+            "summaries": "unknown"
+        }),
         "a class the block does not name reads unknown, never idle"
     );
     let older = entry(older);
@@ -2400,7 +2415,7 @@ async fn topology_says_degraded_only_while_a_member_cannot_serve() {
     };
     state.metrics.set_yield_handle(Arc::new(kimmy_api::yielding::YieldHandle {
         published: Arc::clone(&published),
-        cells: [cell(), cell(), cell()],
+        cells: [cell(), cell(), cell(), cell()],
         clock: Arc::new(RealClock::new()),
         e: std::time::Duration::from_secs(5),
         enabled: true,

@@ -247,6 +247,17 @@ impl crate::Engine {
                     reason: "vectors cannot be configured on a shadow collection",
                 }));
             }
+            // Summary shadows are read-only to clients, so client-supplied (`byo`) vectors
+            // can never be written; require a server-side embedding provider (ADR-290).
+            if kimmy_core::summary_meta::is_shadow(collection)
+                && !config.provider.embeds_server_side()
+            {
+                return Err(StorageError::Core(CoreError::InvalidQuery(
+                    "client-supplied (byo) vectors cannot be configured on a summary shadow \
+                     collection; use a server-side embedding provider"
+                        .into(),
+                )));
+            }
 
             let mut meta = self.get_collection(db, collection)?;
             let read = meta.clone();

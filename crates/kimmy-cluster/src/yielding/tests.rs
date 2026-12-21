@@ -40,7 +40,7 @@ fn stalled_peer(cause: StallCause) -> Facts {
 
 fn yielding_peer() -> Facts {
     Facts {
-        yielding: Yielding { ttl: true, webhooks: true, embeddings: true },
+        yielding: Yielding { ttl: true, webhooks: true, embeddings: true, summaries: true },
         ..peer_facts(ClassState::Stalled, true)
     }
 }
@@ -158,6 +158,7 @@ impl Rig {
             OwnerClass::Ttl => &mut self.cs.ttl,
             OwnerClass::Webhooks => &mut self.cs.webhooks,
             OwnerClass::Embeddings => &mut self.cs.embeddings,
+            OwnerClass::Summaries => &mut self.cs.summaries,
         }
     }
 
@@ -1277,8 +1278,11 @@ fn probation_yields_from_its_first_block_without_a_target() {
             (ClassState::Stalled, Some(StallCause::Probation), true)
         );
     }
-    assert_eq!(start.yielding(), Yielding { ttl: true, webhooks: true, embeddings: true });
-    assert_eq!(events_of(&start, |e| matches!(e, Event::Yielded { .. })), 3);
+    assert_eq!(
+        start.yielding(),
+        Yielding { ttl: true, webhooks: true, embeddings: true, summaries: true }
+    );
+    assert_eq!(events_of(&start, |e| matches!(e, Event::Yielded { .. })), 4);
     // It stays yielded through ordinary ticks with no target in sight.
     let mut rig = Rig::with(probation_config(5));
     rig.peer(1, peer_facts(ClassState::Suspect, false));
@@ -1328,9 +1332,12 @@ fn every_way_of_not_being_a_target_is_named() {
 #[test]
 fn probation_skips_a_class_that_is_switched_off() {
     let mut config = probation_config(5);
-    config.off = PerClass { ttl: false, webhooks: false, embeddings: true };
+    config.off = PerClass { ttl: false, webhooks: false, embeddings: true, summaries: true };
     let (_, start) = Evaluator::start(config, base());
-    assert_eq!(start.yielding(), Yielding { ttl: true, webhooks: true, embeddings: false });
+    assert_eq!(
+        start.yielding(),
+        Yielding { ttl: true, webhooks: true, embeddings: false, summaries: false }
+    );
     assert_eq!(start.classes.embeddings.state, ClassState::Idle);
     assert_eq!(start.classes.embeddings.cause, None);
     assert_eq!(start.classes.ttl.state, ClassState::Stalled);
@@ -1359,7 +1366,7 @@ fn the_tie_break_applies_to_a_probation_yield() {
     assert!(!rig.yielding(W), "{d:?}");
     assert_eq!(
         events_of(&d, |e| matches!(e, Event::Withdrew { reason: WithdrawReason::TieBreak, .. })),
-        3
+        OwnerClass::ALL.len()
     );
     // This member is node 2: it stays.
     let mut rig = Rig::with(probation_config(2));

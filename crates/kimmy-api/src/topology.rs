@@ -203,7 +203,7 @@ fn add_class_view(
         ClassState::Stalled => "stalled",
         ClassState::Unknown => "unknown",
     };
-    let (yielding, states): (Vec<&str>, Option<[ClassState; 3]>) = if is_me {
+    let (yielding, states): (Vec<&str>, Option<[ClassState; 4]>) = if is_me {
         let Some(handle) = state.metrics.yield_handle() else { return };
         let current = handle.published.current();
         (
@@ -235,6 +235,7 @@ fn add_class_view(
             "ttl": label(states[0]),
             "webhooks": label(states[1]),
             "embeddings": label(states[2]),
+            "summaries": label(states[3]),
         });
     }
 }

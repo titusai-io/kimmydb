@@ -90,16 +90,19 @@ pub enum OwnerClass {
     Webhooks,
     /// Embedding a collection's documents.
     Embeddings,
+    /// Maintaining LLM summary shadows for collections.
+    Summaries,
 }
 
 impl OwnerClass {
-    pub const ALL: [Self; 3] = [Self::Ttl, Self::Webhooks, Self::Embeddings];
+    pub const ALL: [Self; 4] = [Self::Ttl, Self::Webhooks, Self::Embeddings, Self::Summaries];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ttl => "ttl",
             Self::Webhooks => "webhooks",
             Self::Embeddings => "embeddings",
+            Self::Summaries => "summaries",
         }
     }
 }
@@ -115,6 +118,8 @@ pub struct Yielding {
     pub webhooks: bool,
     #[serde(default)]
     pub embeddings: bool,
+    #[serde(default)]
+    pub summaries: bool,
 }
 
 impl Yielding {
@@ -123,11 +128,12 @@ impl Yielding {
             OwnerClass::Ttl => self.ttl,
             OwnerClass::Webhooks => self.webhooks,
             OwnerClass::Embeddings => self.embeddings,
+            OwnerClass::Summaries => self.summaries,
         }
     }
 
     pub const fn any(&self) -> bool {
-        self.ttl || self.webhooks || self.embeddings
+        self.ttl || self.webhooks || self.embeddings || self.summaries
     }
 
     pub fn set(&mut self, class: OwnerClass, value: bool) {
@@ -135,6 +141,7 @@ impl Yielding {
             OwnerClass::Ttl => self.ttl = value,
             OwnerClass::Webhooks => self.webhooks = value,
             OwnerClass::Embeddings => self.embeddings = value,
+            OwnerClass::Summaries => self.summaries = value,
         }
     }
 }
@@ -174,6 +181,8 @@ pub struct Facts {
     pub ttl_disabled: bool,
     #[serde(default)]
     pub embeddings_disabled: bool,
+    #[serde(default)]
+    pub summaries_disabled: bool,
     /// Every collection this member holds a TTL index on, up to
     /// [`MAX_TTL_COLLECTIONS`], in collection-id order.
     #[serde(default)]
@@ -230,11 +239,12 @@ pub struct PerClass<T> {
     pub ttl: T,
     pub webhooks: T,
     pub embeddings: T,
+    pub summaries: T,
 }
 
 impl<T: Copy> PerClass<T> {
     pub const fn all(value: T) -> Self {
-        Self { ttl: value, webhooks: value, embeddings: value }
+        Self { ttl: value, webhooks: value, embeddings: value, summaries: value }
     }
 
     pub const fn of(&self, class: OwnerClass) -> T {
@@ -242,6 +252,7 @@ impl<T: Copy> PerClass<T> {
             OwnerClass::Ttl => self.ttl,
             OwnerClass::Webhooks => self.webhooks,
             OwnerClass::Embeddings => self.embeddings,
+            OwnerClass::Summaries => self.summaries,
         }
     }
 
@@ -250,6 +261,7 @@ impl<T: Copy> PerClass<T> {
             OwnerClass::Ttl => self.ttl = value,
             OwnerClass::Webhooks => self.webhooks = value,
             OwnerClass::Embeddings => self.embeddings = value,
+            OwnerClass::Summaries => self.summaries = value,
         }
     }
 }
@@ -367,6 +379,7 @@ where
                 ttl: read("ttl"),
                 webhooks: read("webhooks"),
                 embeddings: read("embeddings"),
+                summaries: read("summaries"),
             })
         }
         Some(_) => Some(PerClass::all(T::UNKNOWN)),
@@ -755,6 +768,7 @@ pub(crate) fn may_own(
         }
         OwnerClass::Webhooks => true,
         OwnerClass::Embeddings => !facts.embeddings_disabled,
+        OwnerClass::Summaries => !facts.summaries_disabled,
     }
 }
 
@@ -1477,5 +1491,40 @@ mod tests {
         assert!(!members.note_undecodable(node(1), t0 + Duration::from_secs(10)));
         assert!(members.note_undecodable(node(2), t0), "another peer");
         assert!(members.note_undecodable(node(1), t0 + crate::health::WARN_INTERVAL));
+    }
+
+    #[test]
+    fn summaries_owner_class_eligibility_and_backward_compat_decode() {
+        let mut f = Facts::default();
+        assert!(may_own(Some(&f), OwnerClass::Summaries, None, None, false, true));
+
+        f.summaries_disabled = true;
+        assert!(!may_own(Some(&f), OwnerClass::Summaries, None, None, false, true));
+        assert!(
+            may_own(Some(&f), OwnerClass::Embeddings, None, None, false, true),
+            "disabling summaries does not gate embeddings"
+        );
+        f.summaries_disabled = false;
+
+        f.yielding.summaries = true;
+        assert!(!may_own(Some(&f), OwnerClass::Summaries, None, None, false, true));
+        assert!(f.yielding.any());
+        f.yielding.summaries = false;
+
+        // A 0.68 peer's block omits `summaries` from `class_state`, `yielding`, and `summaries_disabled`.
+        let older_doc = bson::doc! {
+            "boot": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1; 16] },
+            "yielding": { "ttl": false, "webhooks": false, "embeddings": false },
+            "class_state": { "ttl": "ok", "webhooks": "idle", "embeddings": "ok" },
+        };
+        let older: Facts =
+            bson::deserialize_from_slice(&bson::serialize_to_vec(&older_doc).unwrap()).unwrap();
+        assert!(!older.summaries_disabled);
+        assert!(!older.yielding.summaries);
+        assert_eq!(
+            older.class_state.unwrap().of(OwnerClass::Summaries),
+            ClassState::Unknown,
+            "missing summaries class_state from an older peer must read Unknown, never Idle"
+        );
     }
 }

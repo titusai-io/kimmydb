@@ -394,6 +394,7 @@ fn op_kind_tag(kind: OpKind) -> u8 {
         OpKind::OutLossRecord => 17,
         OpKind::OutReplaced => 18,
         OpKind::CollectionReplaced => 19,
+        OpKind::ConfigureSummaries => 20,
     }
 }
 
@@ -418,6 +419,7 @@ fn op_kind_from_tag(tag: u8) -> Result<OpKind> {
         17 => OpKind::OutLossRecord,
         18 => OpKind::OutReplaced,
         19 => OpKind::CollectionReplaced,
+        20 => OpKind::ConfigureSummaries,
         other => return Err(corrupt(&format!("unknown op kind {other}"))),
     })
 }
