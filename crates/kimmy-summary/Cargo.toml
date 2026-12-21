@@ -1,0 +1,36 @@
+[package]
+name = "kimmy-summary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "LLM-maintained summary shadows for KimmyDB"
+
+[dependencies]
+kimmy-core.workspace = true
+kimmy-storage.workspace = true
+kimmy-cluster.workspace = true
+kimmy-egress.workspace = true
+kimmy-task.workspace = true
+bson.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
+
+[features]
+# Seed SummaryMetrics with chosen values for another crate's metrics tests.
+# Off by default; dev-dependencies enable it when needed.
+test-hooks = []
+
+[dev-dependencies]
+kimmy-storage = { workspace = true, features = ["test-hooks"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
