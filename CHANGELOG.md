@@ -10,6 +10,30 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## 0.69.0 - 2026-12-21
+
+**Read before upgrading**
+
+- **0.69.0 upgrades a 0.68.x store in place: stop every member, copy each data directory aside, start every member on 0.69.0. No wipe, no reseed.** A cluster still runs one release — stop every member before starting them on 0.69.0. See [Upgrades](docs/operations.md#upgrades).
+- **Storage schema moves 16 -> 17** (in-place, zero-rewrite upgrade from 0.68.x — and 0.67.x, which also writes schema 16 — adding optional `summary` collection metadata; existing collections default to `summary: null`). Startup refuses any pre-existing collection whose name ends in `.__summaries` or contains `.__summaries.` without modifying the store; rename or drop any colliding collection on 0.68.x before upgrading. There is no downgrade: 0.68.x refuses an upgraded schema-17 store or backup taken after the upgrade, writing nothing to it; rollback restores a pre-upgrade 0.68.x backup on 0.68.x.
+- **Cluster protocol stays 8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**.
+- **New optional `[summary]` configuration section and `--disable-summary-worker` flag** ([Configuration](docs/operations.md#configuration), [Summaries](docs/summaries.md)): controls worker enablement, per-node concurrency (`max_concurrent_calls`), majority-visibility spend guard (`require_majority`, default `true`), provider egress policy (`allowed_key_env`, `allowed_hosts`, `endpoints_locked`), and server-side `[summary.providers.<name>]` profiles.
+- **Fourteen new Prometheus metrics** (`kimmy_summary_*`, with matching OTLP instruments) plus `summary_worker` task progress and supervision series.
+
+### Added
+
+- **LLM-maintained summary shadows (`{coll}.__summaries`) with coverage-verified hybrid compaction and majority-visibility spend guard** ([ADR-290](docs/decisions.md), [Summaries](docs/summaries.md), [HTTP API](docs/http-api.md), [MCP](docs/mcp.md)).
+  - **Shadow collection and grouping:** Enabling summaries on a collection via `POST /v1/db/{db}/coll/{coll}/summary` atomically creates and maintains a read-only replicated shadow collection `{coll}.__summaries` (`MergePolicy::Document`, `appendOnly: false`), inspected via `GET /v1/db/{db}/coll/{coll}/summary` and `GET /v1/db/{db}/coll/{coll}/summary/status` and disabled via `DELETE /v1/db/{db}/coll/{coll}/summary[?drop_summaries=true]`. Optional `group_by` groups source documents into one summary document per distinct valid `DocId` value (whole-collection summaries use `_id: "__all"`), with deterministic `order_by` + write-stamp ordering.
+  - **Hybrid compaction and `MergePolicy::Field`-aware coverage algebra:** Each summary carries `configFingerprint` and `coverage` (`sourceCount`, `sourceDigest` 128-bit XOR over `live_digest::term_of`, `versionVector`, `maxHlc`). Purely additive arrivals run incremental updates up to `compaction.full_recompact_every` (default `20`), while edits (including older-stamp `field`-policy merges), deletes, TTL expirations, `group_by` moves, config changes, remote LWW regressions, and partition heals trigger deterministic full recompaction (or clean summary deletion when a group becomes empty).
+  - **Structured outputs and bounded hierarchical folding:** Optional pure-JSON `output_schema` validates LLM output with one corrective retry before marking a permanent error. Oversized inputs fold recursively within explicit depth and call budgets rather than silently truncating.
+  - **Majority-visibility spend guard and ownership:** Summary work is owned per collection via rendezvous hashing across live members. By default (`summary.require_majority = true`), a minority partition pauses outbound LLM calls while advancing the worker's oplog cursor and reconciles automatically when majority visibility returns.
+  - **Nested vector indexing and inherited RBAC:** `{coll}.__summaries` supports server-side vector indexing (`{coll}.__summaries.__vectors`) with atomic cascading burial and HNSW cache invalidation when dropped. Summary shadows inherit the source collection's read/search/watch grants and refuse direct client writes, deletes, drops, validators, TTL/unique indexes, BYO vectors, and `$out`/`$merge` targets.
+  - **MCP and observability:** Added the `get_summary_status` MCP tool, summary status fields on `describe_briefly` / collection resources, `[summary]` daemon configuration and provider profiles, and 14 `kimmy_summary_*` Prometheus metrics with matching OTLP instruments.
+
+### Changed
+
+- **Dependency updates:** Updated `rustls` to `0.23.49` (migrating `ServerConfig::builder()` and `ClientConfig::builder()` to `builder_with_provider()` with zero deprecation warnings), `tokio` to `1.55.0` (with `mio` `1.2.6`), `rand` to `0.10.5`, `fastembed` to `7.8.2`, `socket2` to `0.6.7`, `jsonschema` to `0.66`, and `taiki-e/install-action` to `v2.91.1`.
+
 ## 0.68.0 - 2026-12-20
 
 **Read before upgrading**
