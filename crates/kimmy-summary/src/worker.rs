@@ -739,6 +739,9 @@ impl SummaryWorker {
                         Some(ChangeEvent::Invalidate { reason }) => {
                             join_set.shutdown().await;
                             in_flight_tasks.clear();
+                            for st in self.collections.values_mut() {
+                                st.in_flight.clear();
+                            }
                             if let Some(tok) = pending_token.take() {
                                 kimmy_storage::blocking(|| {
                                     self.engine.put_consumer_position(CONSUMER, tok)
@@ -749,6 +752,9 @@ impl SummaryWorker {
                         None => {
                             join_set.shutdown().await;
                             in_flight_tasks.clear();
+                            for st in self.collections.values_mut() {
+                                st.in_flight.clear();
+                            }
                             if self.shutdown.has_begun()
                                 || self.engine.walk_stop(WalkScope::Background).is_some()
                             {
