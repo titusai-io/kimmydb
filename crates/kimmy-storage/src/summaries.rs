@@ -589,8 +589,16 @@ impl crate::Engine {
     /// 1. Standing `source_meta` exists with matching `(id, created)`.
     /// 2. `source_meta.summary` has matching `config_fingerprint`.
     /// 3. Standing `shadow_meta` exists with matching `(id, created)`.
-    /// 4. Standing `S_now` does not already have `configFingerprint == fp && status == "current"`
-    ///    with equal `sourceDigest` or a `versionVector` that strictly dominates `new_vv`.
+    /// 4. Standing `S_now` concurrency guard using `expected_standing_stamp` (the live standing
+    ///    summary stamp observed before calling the LLM, or `None` if absent):
+    ///    - When `standing_stamp == expected_standing_stamp`: skip only if writing `"current"`
+    ///      over an already-`"current"` summary with matching fingerprint and equal `sourceDigest`
+    ///      (so delete/TTL/`group_by`-move full recompactions where `new_vv < now_vv` and
+    ///      `"current" -> "stale"/"error"` transitions preserving `coverage` commit cleanly).
+    ///    - When `standing_stamp != expected_standing_stamp`: skip if the incoming write is not
+    ///      `"current"` (never clobber a newer summary with a stale `"stale"`/`"error"` write),
+    ///      or if standing `S_now` is `"current"` with matching fingerprint and either equal
+    ///      `sourceDigest` or a `versionVector` that strictly dominates `new_vv`.
     #[allow(clippy::too_many_arguments)]
     pub fn put_summary_if_current(
         &self,
@@ -598,12 +606,17 @@ impl crate::Engine {
         collection: &str,
         guard: &SummaryGuard,
         group_id: &DocId,
+        expected_standing_stamp: Option<Stamp>,
         doc: Document,
         new_source_digest: &str,
         new_vv: &VersionVector,
     ) -> Result<SummaryWriteOutcome> {
+        if self.caps_apply() {
+            kimmy_core::limits::check_id(group_id)?;
+        }
         let key = doc_key(group_id)?;
         let fp_hex = format!("{:016x}", guard.config_fingerprint);
+        let is_current_write = doc.get_str("status").ok() == Some("current");
         let txn = self.begin_write(WriterHolder::Summary)?;
         let Some(shadow_meta) = verify_guard_in_txn(&txn, db, collection, guard)? else {
             txn.abort()?;
@@ -616,7 +629,8 @@ impl crate::Engine {
             match docs.get((shadow_meta.id.0, key.as_slice()))? {
                 Some(raw) => {
                     let record = codec::decode_doc_record(raw.value())?;
-                    if !record.deleted
+                    let standing_stamp = (!record.deleted).then_some(record.stamp);
+                    let (standing_is_current_with_fp, same_digest, dominated) = if !record.deleted
                         && let Ok(s_now) = bson::deserialize_from_slice::<Document>(&record.body)
                         && s_now.get_str("configFingerprint").ok() == Some(fp_hex.as_str())
                         && s_now.get_str("status").ok() == Some("current")
@@ -628,12 +642,18 @@ impl crate::Engine {
                             .and_then(|c| c.get_document("versionVector").ok())
                             .and_then(parse_coverage_vv)
                             .is_some_and(|now_vv| vv_strictly_dominates(&now_vv, new_vv));
-                        same_digest || dominated
+                        (true, same_digest, dominated)
                     } else {
-                        false
+                        (false, false, false)
+                    };
+                    if standing_stamp == expected_standing_stamp {
+                        is_current_write && standing_is_current_with_fp && same_digest
+                    } else {
+                        !is_current_write
+                            || (standing_is_current_with_fp && (same_digest || dominated))
                     }
                 }
-                None => false,
+                None => expected_standing_stamp.is_some() && !is_current_write,
             }
         };
         if skip {
@@ -831,7 +851,8 @@ mod tests {
         let err = engine.configure_summaries("app", "orders.__stg.a1", cfg.clone()).unwrap_err();
         assert!(matches!(err, StorageError::Core(CoreError::StageCollection { .. })), "{err:?}");
 
-        // Guard 2: system DB and system collections refused.
+        // Guard 2: system DB and system collections refused (even when physically created).
+        engine.create_system_collection("__kimmy", "__users").unwrap();
         let err = engine.configure_summaries("__kimmy", "__users", cfg.clone()).unwrap_err();
         assert!(matches!(err, StorageError::Core(CoreError::InvalidName { .. })), "{err:?}");
         let err = engine.configure_summaries("app", "__sys", cfg.clone()).unwrap_err();
@@ -1044,10 +1065,10 @@ mod tests {
         let mut vv2 = VersionVector::new();
         vv2.insert(origin, Hlc::new(2_000, 0));
 
-        let make_doc = |digest: &str, vv: &VersionVector| {
+        let make_doc = |status: &str, digest: &str, vv: &VersionVector| {
             doc! {
                 "_id": "tenant-a",
-                "status": "current",
+                "status": status,
                 "configFingerprint": &fp_hex,
                 "coverage": {
                     "sourceDigest": digest,
@@ -1057,16 +1078,25 @@ mod tests {
             }
         };
 
-        // 1. Happy path commits.
+        // 1. Happy path commits when absent (`expected_standing_stamp = None`).
         let s1 = match engine
-            .put_summary_if_current("app", "orders", &guard, &gid, make_doc("d1", &vv1), "d1", &vv1)
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                None,
+                make_doc("current", "d1", &vv1),
+                "d1",
+                &vv1,
+            )
             .unwrap()
         {
             SummaryWriteOutcome::Committed(s) => s,
             SummaryWriteOutcome::Skipped => panic!("expected initial commit"),
         };
 
-        // 2. Duplicate digest while current -> Skipped.
+        // 2. Duplicate `"current"` digest while current -> Skipped (whether expected matches or not).
         assert_eq!(
             engine
                 .put_summary_if_current(
@@ -1074,7 +1104,8 @@ mod tests {
                     "orders",
                     &guard,
                     &gid,
-                    make_doc("d1", &vv2),
+                    Some(s1),
+                    make_doc("current", "d1", &vv2),
                     "d1",
                     &vv2
                 )
@@ -1084,7 +1115,16 @@ mod tests {
 
         // 3. Advance to vv2 with digest d2 -> Committed.
         let s2 = match engine
-            .put_summary_if_current("app", "orders", &guard, &gid, make_doc("d2", &vv2), "d2", &vv2)
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                Some(s1),
+                make_doc("current", "d2", &vv2),
+                "d2",
+                &vv2,
+            )
             .unwrap()
         {
             SummaryWriteOutcome::Committed(s) => s,
@@ -1092,7 +1132,8 @@ mod tests {
         };
         assert!(s2 > s1);
 
-        // 4. Stale vv1 with different digest -> Skipped because standing vv2 strictly dominates vv1.
+        // 4a. Stale concurrent write (`expected = Some(s1)`, standing = `Some(s2)`) with
+        // dominated vv1 -> Skipped because standing vv2 strictly dominates vv1.
         assert_eq!(
             engine
                 .put_summary_if_current(
@@ -1100,12 +1141,127 @@ mod tests {
                     "orders",
                     &guard,
                     &gid,
-                    make_doc("d3", &vv1),
+                    Some(s1),
+                    make_doc("current", "d3", &vv1),
                     "d3",
                     &vv1
                 )
                 .unwrap(),
             SummaryWriteOutcome::Skipped
+        );
+
+        // 4b. MUST-1: Delete/TTL/`group_by`-move full recompaction where `new_vv` (`vv1`) is
+        // strictly dominated by standing `now_vv` (`vv2`), observing standing `Some(s2)` -> MUST commit!
+        let s_recomp = match engine
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                Some(s2),
+                make_doc("current", "d_after_delete", &vv1),
+                "d_after_delete",
+                &vv1,
+            )
+            .unwrap()
+        {
+            SummaryWriteOutcome::Committed(s) => s,
+            SummaryWriteOutcome::Skipped => {
+                panic!("delete-induced full recompaction with matching standing stamp must commit")
+            }
+        };
+        assert!(s_recomp > s2);
+
+        // 4c. MUST-1: `"current" -> "stale"` and `"current" -> "error"` transitions preserving
+        // `coverage.sourceDigest` MUST commit when `expected_standing_stamp` matches, and MUST skip
+        // if another summary landed concurrently (`expected_standing_stamp != standing_stamp`).
+        assert_eq!(
+            engine
+                .put_summary_if_current(
+                    "app",
+                    "orders",
+                    &guard,
+                    &gid,
+                    Some(s2), // stale stamp: s_recomp already landed!
+                    make_doc("error", "d_after_delete", &vv1),
+                    "d_after_delete",
+                    &vv1,
+                )
+                .unwrap(),
+            SummaryWriteOutcome::Skipped,
+            "stale concurrent error write must not clobber newer standing summary"
+        );
+        let s_stale = match engine
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                Some(s_recomp),
+                make_doc("stale", "d_after_delete", &vv1),
+                "d_after_delete",
+                &vv1,
+            )
+            .unwrap()
+        {
+            SummaryWriteOutcome::Committed(s) => s,
+            SummaryWriteOutcome::Skipped => {
+                panic!("current -> stale preserving coverage.sourceDigest must commit")
+            }
+        };
+        let s_err = match engine
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                Some(s_stale),
+                make_doc("error", "d_after_delete", &vv1),
+                "d_after_delete",
+                &vv1,
+            )
+            .unwrap()
+        {
+            SummaryWriteOutcome::Committed(s) => s,
+            SummaryWriteOutcome::Skipped => {
+                panic!("stale -> error preserving coverage.sourceDigest must commit")
+            }
+        };
+        // Restore to current at s_cur with d2/vv2 for delete_summary_if_current tests below.
+        let s_cur = match engine
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                Some(s_err),
+                make_doc("current", "d2", &vv2),
+                "d2",
+                &vv2,
+            )
+            .unwrap()
+        {
+            SummaryWriteOutcome::Committed(s) => s,
+            SummaryWriteOutcome::Skipped => panic!("expected recovery to current"),
+        };
+
+        // 4d. SHOULD-2: oversized group_id is refused by ADR-250 cap check before acquiring writer.
+        let oversized_id = DocId::String("x".repeat(kimmy_core::limits::MAX_ID_BYTES + 1));
+        assert!(
+            matches!(
+                engine.put_summary_if_current(
+                    "app",
+                    "orders",
+                    &guard,
+                    &oversized_id,
+                    None,
+                    make_doc("current", "d_big", &vv2),
+                    "d_big",
+                    &vv2,
+                ),
+                Err(StorageError::Core(CoreError::IdTooLarge { .. }))
+            ),
+            "oversized group_id must be refused by check_id"
         );
 
         // 5. NIT-1 delete_summary_if_current guards: stale stamp or wrong digest must skip!
@@ -1118,7 +1274,7 @@ mod tests {
         );
         assert_eq!(
             engine
-                .delete_summary_if_current("app", "orders", &guard, &gid, s2, Some("d1"))
+                .delete_summary_if_current("app", "orders", &guard, &gid, s_cur, Some("d1"))
                 .unwrap(),
             SummaryWriteOutcome::Skipped,
             "mismatched digest must not delete standing summary"
@@ -1126,7 +1282,7 @@ mod tests {
         // Matching stamp & digest deletes cleanly.
         assert!(matches!(
             engine
-                .delete_summary_if_current("app", "orders", &guard, &gid, s2, Some("d2"))
+                .delete_summary_if_current("app", "orders", &guard, &gid, s_cur, Some("d2"))
                 .unwrap(),
             SummaryWriteOutcome::Committed(_)
         ));
@@ -1134,7 +1290,16 @@ mod tests {
 
         // 6. Re-commit then verify config change invalidates old guard.
         let s3 = match engine
-            .put_summary_if_current("app", "orders", &guard, &gid, make_doc("d4", &vv2), "d4", &vv2)
+            .put_summary_if_current(
+                "app",
+                "orders",
+                &guard,
+                &gid,
+                None,
+                make_doc("current", "d4", &vv2),
+                "d4",
+                &vv2,
+            )
             .unwrap()
         {
             SummaryWriteOutcome::Committed(s) => s,
@@ -1149,7 +1314,8 @@ mod tests {
                     "orders",
                     &guard,
                     &gid,
-                    make_doc("d5", &vv2),
+                    Some(s3),
+                    make_doc("current", "d5", &vv2),
                     "d5",
                     &vv2
                 )
@@ -1178,7 +1344,8 @@ mod tests {
                     "orders",
                     &guard,
                     &gid,
-                    make_doc("d6", &vv2),
+                    None,
+                    make_doc("current", "d6", &vv2),
                     "d6",
                     &vv2
                 )
@@ -1186,6 +1353,98 @@ mod tests {
             SummaryWriteOutcome::Skipped,
             "drop+recreate with identical config must invalidate old guard"
         );
+    }
+
+    #[test]
+    fn swapped_name_refuses_replicated_summary_shadows_and_marks_compacted_burial() {
+        let (engine, _dir) = test_engine();
+        engine.create_collection("app", "items").unwrap();
+        let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+        let stage =
+            engine.create_stage("app", "items.__stg.s1", MergePolicy::Document, deadline).unwrap();
+        let bound_stamp =
+            engine.bind_out_stage_raw_for_test("app", "items", &stage.name, true).unwrap();
+
+        // MUST-2a: Replicated creation of `items.__summaries` or `items.__summaries.__vectors`
+        // for a swapped logical name must be treated as history and NOT create an orphan shadow.
+        let peer_origin = NodeId::from_bytes([8; 16]);
+        for (i, shadow_name) in
+            ["items.__summaries", "items.__summaries.__vectors"].into_iter().enumerate()
+        {
+            let stamp = Stamp::new(
+                Hlc::new(bound_stamp.hlc.wall_ms + 10 + i as u64, 0),
+                peer_origin,
+                kimmy_core::Epoch::ZERO,
+            );
+            let body = bson::serialize_to_vec(&kimmy_core::CollectionCreate {
+                db: "app".into(),
+                name: shadow_name.into(),
+                merge_policy: MergePolicy::Document,
+                join_retention_ms: None,
+                loss_limits: None,
+                validator: None,
+                validator_changed: None,
+                indexes: Vec::new(),
+                stage: None,
+                append_only: false,
+            })
+            .unwrap();
+            let entry = OplogEntry {
+                stamp,
+                kind: OpKind::CreateCollection,
+                collection: CollectionId::derive("app", shadow_name),
+                doc_id: None,
+                body: Some(body),
+                meta: None,
+            };
+            engine.apply_batch(&[entry]).unwrap();
+            assert!(
+                engine.get_collection("app", shadow_name).is_err(),
+                "replicated shadow {shadow_name} must not be created for a swapped base name"
+            );
+        }
+
+        // MUST-2b: `is_compacted_buried_in_read` and `is_compacted_buried_in_write` must walk
+        // `parent_chain` so `.__summaries` and `.__summaries.__vectors` see an ancestor's
+        // `OUT_LATE_FROM` mark.
+        let base_id = CollectionId::derive("app", "items");
+        let summary_id = CollectionId::derive("app", "items.__summaries");
+        let nested_id = CollectionId::derive("app", "items.__summaries.__vectors");
+        let rtxn = engine.db().begin_read().unwrap();
+        assert!(
+            Engine::is_compacted_buried_in_read(&rtxn, "app", "items.__summaries", summary_id)
+                .unwrap(),
+            "read path must recognize summary shadow of compacted-buried swap physical"
+        );
+        assert!(
+            Engine::is_compacted_buried_in_read(
+                &rtxn,
+                "app",
+                "items.__summaries.__vectors",
+                nested_id
+            )
+            .unwrap(),
+            "read path must recognize nested vector shadow of compacted-buried swap physical"
+        );
+        drop(rtxn);
+
+        let wtxn = engine.db().begin_write().unwrap();
+        assert!(
+            Engine::is_compacted_buried_in_write(&wtxn, "app", "items.__summaries", summary_id)
+                .unwrap()
+        );
+        assert!(
+            Engine::is_compacted_buried_in_write(
+                &wtxn,
+                "app",
+                "items.__summaries.__vectors",
+                nested_id
+            )
+            .unwrap()
+        );
+        // Sanity check: base_id itself has the late-from mark.
+        assert!(crate::out_loss::has_late_from_write(&wtxn, base_id).unwrap());
+        wtxn.abort().unwrap();
     }
 
     #[test]

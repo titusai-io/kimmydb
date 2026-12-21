@@ -415,7 +415,7 @@ impl SummaryConfig {
             } => {
                 h.write_u8(1);
                 h.write_str(model);
-                h.write_opt_str(endpoint.as_deref());
+                h.write_str(endpoint.as_deref().unwrap_or(OPENAI_ENDPOINT));
                 match max_output_tokens {
                     None => h.write_u8(0),
                     Some(n) => {
@@ -832,6 +832,13 @@ mod tests {
         }
         assert_eq!(tuned.fingerprint(), fp);
 
+        // Explicit default OpenAI endpoint canonicalizes to the same fingerprint as None.
+        let mut explicit_default = a.clone();
+        if let SummaryProviderConfig::OpenAi { endpoint, .. } = &mut explicit_default.provider {
+            *endpoint = Some(OPENAI_ENDPOINT.into());
+        }
+        assert_eq!(explicit_default.fingerprint(), fp);
+
         // Changing semantic fields DOES change fingerprint.
         let mut diff_group = a.clone();
         diff_group.group_by = None;
@@ -870,6 +877,6 @@ mod tests {
 
         // Pin exact value so accidental encoding drift is caught immediately (ADR-203).
         assert_eq!(a.fingerprint_hex().len(), 16);
-        assert_eq!(fp, 0x0205_7dd3_a6fc_acb8_u64);
+        assert_eq!(fp, 0x4c65_6a38_e008_ac01_u64);
     }
 }

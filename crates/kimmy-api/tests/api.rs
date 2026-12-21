@@ -12444,14 +12444,26 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
     ))
     // The yield evaluator's series (ADR-213), in the order the page renders them:
     // each class's three plain states and three causes of stalled, then the rest.
-    .chain(std::iter::repeat_n("kimmy_owner_class_state", 3 * (3 + 3)))
-    .chain(std::iter::repeat_n("kimmy_owner_class_owned", 3))
-    .chain(std::iter::repeat_n("kimmy_yielding", 3))
-    .chain(std::iter::repeat_n("kimmy_yield_transitions_total", 3 * 3))
-    .chain(std::iter::repeat_n("kimmy_yield_suppressed", 3 * 4))
-    .chain(std::iter::repeat_n("kimmy_yield_observations_total", 3 * 5))
+    .chain(std::iter::repeat_n(
+        "kimmy_owner_class_state",
+        kimmy_cluster::OwnerClass::ALL.len() * (3 + 3),
+    ))
+    .chain(std::iter::repeat_n("kimmy_owner_class_owned", kimmy_cluster::OwnerClass::ALL.len()))
+    .chain(std::iter::repeat_n("kimmy_yielding", kimmy_cluster::OwnerClass::ALL.len()))
+    .chain(std::iter::repeat_n(
+        "kimmy_yield_transitions_total",
+        kimmy_cluster::OwnerClass::ALL.len() * 3,
+    ))
+    .chain(std::iter::repeat_n("kimmy_yield_suppressed", kimmy_cluster::OwnerClass::ALL.len() * 4))
+    .chain(std::iter::repeat_n(
+        "kimmy_yield_observations_total",
+        kimmy_cluster::OwnerClass::ALL.len() * 5,
+    ))
     .chain(["kimmy_yield_evaluator_ticks_total"])
-    .chain(std::iter::repeat_n("kimmy_yield_faults_total", 3 * 3))
+    .chain(std::iter::repeat_n(
+        "kimmy_yield_faults_total",
+        kimmy_cluster::OwnerClass::ALL.len() * 3,
+    ))
     .chain([
         "kimmy_runtime_responsive",
         "kimmy_writer_wedged",

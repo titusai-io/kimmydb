@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use kimmy_core::vector_meta;
 use kimmy_core::{
     CollectionId, DocId, Error as CoreError, Hlc, HlcClock, NodeId, OpKind, OplogEntry, Stamp,
-    vector_meta,
 };
 use parking_lot::{Condvar, Mutex};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -7160,9 +7161,10 @@ impl Engine {
                 Err(e) => Err(Self::partly_dropped(dropped, head_landed, Some(collection), e)),
             }
         };
+        // 3-pass sweep matching `database_tombstone.rs` (ADR-290):
+        // Pass 1: non-shadows (each buries its paired .__vectors, .__summaries, and .__summaries.__vectors).
         for collection in &self.list_collections(name)? {
-            // Shadows go with their parents, in the parent's transaction.
-            if vector_meta::is_shadow(&collection.name) {
+            if kimmy_core::summary_meta::is_any_shadow(&collection.name) {
                 continue;
             }
             if head_stamp.is_some_and(|head| collection.created > head.hlc) {
@@ -7171,13 +7173,21 @@ impl Engine {
             bury(&mut dropped, &collection.name)?;
         }
 
-        // What the parent loop leaves behind is a shadow with no parent to
-        // take it: the residue ADR-138 describes, where a parent's drop was
-        // applied before the shadow's create arrived. Skipped, it outlives
-        // the database row and the `true` this answers, and the next create
-        // in the database brings it back with its chunks. Listed again rather
-        // than remembered from the first pass, so only what is still here is
-        // named.
+        // Pass 2: orphaned summary shadows (each buries its paired .__summaries.__vectors atomically).
+        let orphaned_summaries = self
+            .list_collections(name)
+            .map_err(|e| Self::partly_dropped(&dropped, head_landed, None, e))?;
+        for orphan in orphaned_summaries {
+            if !kimmy_core::summary_meta::is_shadow(&orphan.name) {
+                continue;
+            }
+            if head_stamp.is_some_and(|head| orphan.created > head.hlc) {
+                continue;
+            }
+            bury(&mut dropped, &orphan.name)?;
+        }
+
+        // Pass 3: any remaining orphaned shadows (e.g. orphaned .__vectors).
         let orphans = self
             .list_collections(name)
             .map_err(|e| Self::partly_dropped(&dropped, head_landed, None, e))?;
@@ -7960,16 +7970,18 @@ impl Engine {
                 return Ok(InTxn::History);
             }
 
-            // And one whose parent's NAME is swapped here: the swap discarded the parent's vector configuration, so the shadow has no
-            // parent to serve. Judged under the writer, by the parent's name, with the catalogue already open (a table opened twice in a write
-            // transaction is an error in redb).
-            if !log
-                && origin.is_some()
-                && let Some(base) = kimmy_core::vector_meta::base_name(name)
-                && collections.get((db, base))?.is_none()
-                && crate::register::is_swapped_with(txn, &collections, db, base)?
-            {
-                return Ok(InTxn::History);
+            // And one whose parent (or ancestor) NAME is swapped here: the swap discarded the
+            // parent's vector/summary configuration, so the shadow has no parent to serve. Judged
+            // under the writer, walking `parent_chain` with the catalogue already open (a table
+            // opened twice in a write transaction is an error in redb).
+            if !log && origin.is_some() {
+                for base in kimmy_core::summary_meta::parent_chain(name) {
+                    if collections.get((db, base))?.is_none()
+                        && crate::register::is_swapped_with(txn, &collections, db, base)?
+                    {
+                        return Ok(InTxn::History);
+                    }
+                }
             }
 
             // The derivation is a 64-bit hash, so a collision is possible in
@@ -9084,7 +9096,8 @@ impl Engine {
 
     /// Two-sided `buried_here` predicate for compacted swap physicals (read transaction):
     /// true iff `(db, name)` is NOT standing in `COLLECTIONS` and either `OUT_LATE_FROM[id]` is
-    /// present or `name` is a vector shadow whose absent parent has `OUT_LATE_FROM[parent_id]`.
+    /// present or `name` is a shadow (including nested `.__summaries.__vectors`) with an absent
+    /// ancestor having `OUT_LATE_FROM[ancestor_id]`.
     pub(crate) fn is_compacted_buried_in_read(
         txn: &redb::ReadTransaction,
         db: &str,
@@ -9098,11 +9111,12 @@ impl Engine {
         if crate::out_loss::has_late_from_read(txn, id)? {
             return Ok(true);
         }
-        if let Some(parent) = kimmy_core::vector_meta::base_name(name)
-            && collections.get((db, parent))?.is_none()
-            && crate::out_loss::has_late_from_read(txn, CollectionId::derive(db, parent))?
-        {
-            return Ok(true);
+        for parent in kimmy_core::summary_meta::parent_chain(name) {
+            if collections.get((db, parent))?.is_none()
+                && crate::out_loss::has_late_from_read(txn, CollectionId::derive(db, parent))?
+            {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -9122,11 +9136,12 @@ impl Engine {
         if crate::out_loss::has_late_from_write(txn, id)? {
             return Ok(true);
         }
-        if let Some(parent) = kimmy_core::vector_meta::base_name(name)
-            && txn.open_table(tables::COLLECTIONS)?.get((db, parent))?.is_none()
-            && crate::out_loss::has_late_from_write(txn, CollectionId::derive(db, parent))?
-        {
-            return Ok(true);
+        for parent in kimmy_core::summary_meta::parent_chain(name) {
+            if txn.open_table(tables::COLLECTIONS)?.get((db, parent))?.is_none()
+                && crate::out_loss::has_late_from_write(txn, CollectionId::derive(db, parent))?
+            {
+                return Ok(true);
+            }
         }
         Ok(false)
     }

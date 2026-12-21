@@ -443,23 +443,31 @@ impl Members {
 
     /// Record this node's own advertise address so majority-visibility math never counts self
     /// among peer addresses (even when `cluster.bind` is `0.0.0.0`).
+    ///
+    /// Never overwrites an already-recorded concrete (non-unspecified) advertise address with an
+    /// unspecified bind address (`0.0.0.0` or `::`).
     pub fn set_own_advertise_addr(&self, addr: SocketAddr) {
-        *self.0.own_advertise_addr.write() = Some(addr);
-        self.0.discovered_peer_addrs.write().remove(&addr);
+        let mut slot = self.0.own_advertise_addr.write();
+        if addr.ip().is_unspecified() && slot.is_some_and(|cur| !cur.ip().is_unspecified()) {
+            return;
+        }
+        *slot = Some(addr);
+        drop(slot);
+        if !addr.ip().is_unspecified() {
+            self.0.discovered_peer_addrs.write().remove(&addr);
+        }
     }
 
-    /// Seed initial peer addresses from static seed sources, excluding `own_advertise`.
-    pub fn seed_static_peers(
-        &self,
-        sources: &[crate::discovery::SeedSource],
-        own_advertise: SocketAddr,
-    ) {
-        self.set_own_advertise_addr(own_advertise);
+    /// Seed initial peer addresses from static seed sources, excluding both `own` and any
+    /// previously recorded concrete `own_advertise_addr`.
+    pub fn seed_static_peers(&self, sources: &[crate::discovery::SeedSource], own: SocketAddr) {
+        self.set_own_advertise_addr(own);
+        let advertise = *self.0.own_advertise_addr.read();
         let mut discovered = self.0.discovered_peer_addrs.write();
         for source in sources {
             if let crate::discovery::SeedSource::Static(addrs) = source {
                 for &addr in addrs {
-                    if addr != own_advertise {
+                    if addr != own && advertise != Some(addr) {
                         discovered.insert(addr);
                     }
                 }
@@ -1405,6 +1413,9 @@ pub async fn run(
     shutdown: kimmy_task::Shutdown,
 ) {
     let identity = Member::identified(local, node, incarnation.current());
+    // Record the concrete advertised address before seeding or discovery can see an unspecified
+    // listener address (ADR-290).
+    members.set_own_advertise_addr(local);
     // Before anything is sent or asked: every block from here says which of this
     // member's identities it was built under (ADR-247).
     members.stamp_own_blocks(&incarnation);
@@ -2256,6 +2267,35 @@ mod tests {
         assert_eq!(
             self_check.majority_status(None),
             MajorityStatus { visible_live: 1, cluster_size: 2, has_majority: false }
+        );
+
+        // 0.0.0.0 bind + concrete advertise addr with static seeds containing self:
+        // seeding with `0.0.0.0:7900` must NOT clobber the concrete `own_advertise_addr` or count
+        // self as a peer, in either call order.
+        let unspec: SocketAddr = "0.0.0.0:7900".parse().unwrap();
+        let seeds =
+            vec![crate::discovery::SeedSource::Static(vec![addr(7900), addr(7901), addr(7902)])];
+        let bind_first = Members::default();
+        bind_first.set_own_advertise_addr(addr(7900));
+        bind_first.seed_static_peers(&seeds, unspec);
+        assert_eq!(
+            bind_first.majority_status(None),
+            MajorityStatus { visible_live: 1, cluster_size: 3, has_majority: false }
+        );
+        bind_first.insert(addr(7901), node(1));
+        assert_eq!(
+            bind_first.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 3, has_majority: true }
+        );
+
+        // Reverse order: seed runs before concrete advertise address arrives.
+        let seed_first = Members::default();
+        seed_first.seed_static_peers(&seeds, unspec);
+        seed_first.set_own_advertise_addr(addr(7900));
+        seed_first.insert(addr(7901), node(1));
+        assert_eq!(
+            seed_first.majority_status(None),
+            MajorityStatus { visible_live: 2, cluster_size: 3, has_majority: true }
         );
     }
 }

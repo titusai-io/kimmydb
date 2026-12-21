@@ -3082,6 +3082,8 @@ async fn spawn_cluster(
             .with_context(|| format!("binding the membership socket on {}", config.cluster.bind))?;
 
         let live = live.clone().expect("made above when membership is on");
+        let advertise = advertised(local);
+        live.set_own_advertise_addr(advertise);
         let (tx, feed) = kimmy_cluster::SeedFeed::channel();
         // One above the incarnation the last process here reached, recorded
         // before the task can send anything, so the peers take this member's
@@ -3094,7 +3096,7 @@ async fn spawn_cluster(
         // set that webhook ownership is computed over (ADR-053).
         let membership = kimmy_cluster::membership::run(
             socket,
-            advertised(local),
+            advertise,
             engine.node_id(),
             incarnation,
             secret.clone(),
