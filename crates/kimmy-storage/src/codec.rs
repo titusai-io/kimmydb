@@ -533,8 +533,9 @@ mod tests {
     }
 
     /// Every kind and the tag it is stored under. The numbers are the stored format (storage schema
-    /// 12 added 15, 16 and 17, schema 15 added 18 and 19) and are never renumbered or reused.
-    const OP_KIND_TAGS: [(OpKind, u8); 19] = [
+    /// 12 added 15, 16 and 17, schema 15 added 18 and 19, schema 17 added 20) and are never
+    /// renumbered or reused.
+    const OP_KIND_TAGS: [(OpKind, u8); 20] = [
         (OpKind::Insert, 1),
         (OpKind::Update, 2),
         (OpKind::Replace, 3),
@@ -554,6 +555,7 @@ mod tests {
         (OpKind::OutLossRecord, 17),
         (OpKind::OutReplaced, 18),
         (OpKind::CollectionReplaced, 19),
+        (OpKind::ConfigureSummaries, 20),
     ];
 
     #[test]
