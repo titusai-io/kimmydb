@@ -72,9 +72,10 @@ fn the_op_kind_tag_is_14_and_the_first_tag_no_kind_has_is_refused() {
     let back = codec::decode_oplog_entry(&codec::oplog_key(&entry.stamp), &bytes).unwrap();
     assert_eq!(back, entry);
 
-    // 15, 16 and 17 are the swap's kinds (ADR-272), and 18 and 19 are the swap observations; 20 is the first tag no build knows.
+    // 15, 16 and 17 are the swap's kinds (ADR-272), 18 and 19 are the swap observations, and 20 is
+    // ConfigureSummaries (ADR-290); 21 is the first tag no build knows.
     let mut next = bytes.clone();
-    next[1] = 20;
+    next[1] = 21;
     let refused = codec::decode_oplog_entry(&codec::oplog_key(&entry.stamp), &next);
     assert!(refused.is_err(), "a kind no build knows is refused, not read as another");
     assert!(refused.unwrap_err().to_string().contains("unknown op kind"));

@@ -1171,10 +1171,12 @@ mod tests {
             "premise: the log holds no entry of either"
         );
 
-        // No rows are owed under that one, so it alone is collected.
+        // No rows are owed under the dependent shadows (`.__vectors`, `.__summaries`,
+        // `.__summaries.__vectors`), so all three are collected while the base collection stays.
+        let expected_shadows = kimmy_core::summary_meta::dependent_shadow_names("orders").len();
         assert_eq!(
             engine.collect_dropped_collections(cutoff, cutoff).unwrap(),
-            1,
+            expected_shadows,
             "rows still owed"
         );
         assert!(engine.collection_dropped_at(shadow).unwrap().is_none());

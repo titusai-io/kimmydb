@@ -1072,12 +1072,12 @@ mod tests {
             engine.all_collection_ids().unwrap(),
             "the same set, the same walk"
         );
-        // A drop is recorded under the collection's id and under its vector shadow's, held or not (ADR-231).
-        let shadow = CollectionId::derive("app", &kimmy_core::vector_meta::shadow_name("notes"));
-        assert_eq!(
-            engine.collection_tombstones().unwrap(),
-            [(notes.id, dropped.hlc), (shadow, dropped.hlc)].into_iter().collect()
-        );
+        // A drop is recorded under the collection's id and under each dependent shadow's, held or not (ADR-231, ADR-290).
+        let mut expected = std::collections::BTreeMap::from([(notes.id, dropped.hlc)]);
+        for shadow_name in kimmy_core::summary_meta::dependent_shadow_names("notes") {
+            expected.insert(CollectionId::derive("app", &shadow_name), dropped.hlc);
+        }
+        assert_eq!(engine.collection_tombstones().unwrap(), expected);
     }
 
     fn id(n: u64) -> CollectionId {

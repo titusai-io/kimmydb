@@ -1428,7 +1428,7 @@ mod tests {
         );
         drop(rtxn);
 
-        let wtxn = engine.db().begin_write().unwrap();
+        let wtxn = engine.begin_write(WriterHolder::Ddl).unwrap();
         assert!(
             Engine::is_compacted_buried_in_write(&wtxn, "app", "items.__summaries", summary_id)
                 .unwrap()
