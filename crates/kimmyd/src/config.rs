@@ -729,14 +729,17 @@ pub struct StorageConfig {
     /// flight. Must be between 1 and 10,000 — the same ceiling
     /// `find_and_modify` holds the writer for.
     pub multi_chunk_docs: usize,
-    /// How a commit becomes durable (ADR-088): `durable` (every commit
-    /// fsyncs before it returns; the default) or `coalesced` (a commit
-    /// waits for the next shared fsync, one per `commit_coalesce_ms`
-    /// window, so concurrent writers share it). Both are durable when the
-    /// response returns; there is deliberately no class that is not.
+    /// How a commit becomes durable (ADR-088, ADR-291): `coalesced` (the
+    /// default; commits skip their own fsync and share a barrier flush that
+    /// runs immediately when uncontended and groups concurrent writers up to
+    /// `commit_coalesce_ms`) or `durable` (every commit fsyncs on its own
+    /// before it returns). Both are durable when the response returns; there
+    /// is deliberately no class that is not.
     pub durability: String,
-    /// The coalescing window, in milliseconds, for `durability = "coalesced"`.
-    /// Ignored under `durable`. 1 to 1000.
+    /// Maximum coalescing wait cap, in milliseconds, for
+    /// `durability = "coalesced"` under sustained contention (ADR-291).
+    /// Uncontended writers flush immediately without sleeping. Ignored under
+    /// `durable`. 1 to 1000.
     pub commit_coalesce_ms: u64,
 }
 
@@ -1528,10 +1531,10 @@ impl Default for StorageConfig {
             // scans for accuracy no caller can observe.
             ttl_interval_secs: 60,
             multi_chunk_docs: kimmy_storage::modify::DEFAULT_MULTI_CHUNK_DOCS,
-            durability: "durable".into(),
-            // A few milliseconds: long enough that concurrent writers land
-            // in the same window, short enough to be invisible next to the
-            // fsync it replaces.
+            durability: "coalesced".into(),
+            // Maximum coalescing wait cap under sustained contention (ADR-291):
+            // uncontended writers flush immediately without sleeping, while
+            // concurrent waves flush as soon as the queue drains or at this cap.
             commit_coalesce_ms: 5,
         }
     }
@@ -2679,9 +2682,12 @@ mod tests {
     #[test]
     fn the_durability_class_is_one_of_two_and_the_window_is_bounded() {
         let mut cfg = valid();
+        assert_eq!(cfg.storage.durability, "coalesced", "default is adaptive group commit");
         cfg.storage.durability = "fast".into();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("acknowledged write"), "{err}");
+        cfg.storage.durability = "durable".into();
+        cfg.validate().unwrap();
         cfg.storage.durability = "coalesced".into();
         cfg.validate().unwrap();
         cfg.storage.commit_coalesce_ms = 0;

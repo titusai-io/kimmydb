@@ -1229,10 +1229,18 @@ async fn a_write_whose_own_fsync_fails_is_not_answered_as_failed_and_is_there_af
     // For a red to be readable: the store's length before and after the failing run says whether the watched commit had to grow the file.
     let length_before = length();
 
-    let mut failing = Run::spawn_with(
+    // `sync_data@write` fires only inside a client write's own fsync, which
+    // requires `durable` (under the default `coalesced`, commits fsync on the
+    // shared barrier outside the write's commit).
+    let mut failing = Run::spawn_full(
         dir.path(),
         "write-fsync-fails",
+        0,
         &[("KIMMY_TEST_FAIL_STORAGE", "sync_data@write")],
+        "durability = \"durable\"",
+        None,
+        false,
+        "",
     );
     failing.wait_ready(&client).await;
     let body: serde_json::Value = login(&failing).await.unwrap().json().await.unwrap();

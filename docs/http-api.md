@@ -1586,7 +1586,7 @@ curl localhost:7878/v1/version
                    "hybrid-search", "partial-indexes", "token-refresh", "topology",
                    "ttl-indexes", "vector-search", "webhooks", "conditional-writes",
                    "local-embeddings"],
-  "durability": "durable" }
+  "durability": "coalesced" }
 ```
 
 That is the complete list, in the order the server emits it. Every entry but
@@ -1600,11 +1600,12 @@ server's enum, that table and this list to one set.
 `commit` and `durability` are fields, not capabilities. `commit` is the short
 git commit the binary was built from — `unknown` for a build made without git,
 which is a supported build — and is for the operator who needs the exact build
-a node runs when two nodes claim the same `version`. `durability`
-is how this node makes a commit durable, `durable` or `coalesced`; both are
-durable when a write returns, and the value is a fact about the node's
-configuration rather than its build, which is why it is not in the capability
-list ([Storage](storage.md#durability-classes), [ADR-088](decisions.md)).
+a node runs when two nodes claim the same `version`. `durability` is how this node makes a commit durable, `coalesced` (the default
+in `kimmyd`, adaptive group commit) or `durable`; both are durable when a write
+returns, and the value is a fact about the node's configuration rather than its
+build, which is why it is not in the capability list
+([Storage](storage.md#durability-classes), [ADR-088](decisions.md),
+[ADR-291](decisions.md)).
 
 **Branch on `capabilities`, not on `version`.** A version number only answers
 "can I use this" if the client also carries a table mapping versions to

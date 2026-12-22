@@ -6125,7 +6125,7 @@ async fn a_pull_whose_commit_is_slow_says_so_in_apply() {
     let (a, b) = a_source_holding(50).await;
     // Every commit on the puller waits `PHASE_SLOW` for the shared flush:
     // work the batch does after taking the writer, not a wait for it.
-    b.engine.set_durability(kimmy_storage::DurabilityClass::Coalesced, PHASE_SLOW);
+    b.engine.set_durability_fixed_window(PHASE_SLOW);
 
     let (_, pull, took) = pull_measured(&b.engine, a.addr).await;
 

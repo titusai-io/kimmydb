@@ -941,10 +941,10 @@ async fn start_and_serve(
     apply_clock_bound(&engine, &config.storage);
     apply_purge_deferral(&engine, &config.server);
     apply_join_retention(&engine, &config.storage);
-    // Validation already refused anything else; the fallback is only so a
-    // future class name cannot silently mean "durable".
+    // Validation already refused anything else; fallback matches the default
+    // class (`coalesced`, ADR-291).
     let class = kimmy_storage::DurabilityClass::parse(&config.storage.durability)
-        .unwrap_or(kimmy_storage::DurabilityClass::Durable);
+        .unwrap_or(kimmy_storage::DurabilityClass::Coalesced);
     engine.set_durability(class, Duration::from_millis(config.storage.commit_coalesce_ms));
     // Version and commit together, because during a rolling upgrade or an
     // incident the question is "which build is this exactly", and a version
