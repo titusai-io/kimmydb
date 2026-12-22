@@ -3728,7 +3728,14 @@ impl Engine {
 
     /// The halt this host is in, if any: `None` when it was never halted, and `None` when the
     /// store's halt row names another epoch (a backup of a halted host, restored).
+    ///
+    /// Checks [`Self::halted_flag`] with `Acquire` first so the common unhalted
+    /// HTTP hot path (`catching_up_gate`) avoids locking [`Self::halt_info`] on
+    /// every request (ADR-293).
     pub fn halted(&self) -> Option<crate::containment::Halt> {
+        if !self.halted_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         *self.halt_info.lock()
     }
 

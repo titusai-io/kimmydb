@@ -189,6 +189,9 @@ pub fn state_with_all_policies(
         max_semantic_subscriptions: std::sync::OnceLock::new(),
         semantic_watches: Default::default(),
         semantic_cap_lock: parking_lot::Mutex::new(()),
+        walk_permits: Arc::new(tokio::sync::Semaphore::new(
+            std::thread::available_parallelism().map(usize::from).unwrap_or(4).max(2),
+        )),
     }))
 }
 

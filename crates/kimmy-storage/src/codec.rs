@@ -301,6 +301,42 @@ pub fn doc_record_version(record: &DocRecord, raw: &[u8]) -> kimmy_core::DocVers
     }
 }
 
+/// Header-only [`doc_record_seen`]: reads the record's version identity and optional `covers`
+/// answers directly from `raw` without copying or decoding the BSON body.
+pub fn doc_record_seen_raw(raw: &[u8], asked: &[Stamp]) -> Result<crate::docs::Seen> {
+    let mut input = raw;
+    let has_meta = check_version_meta(&mut input)?;
+    let stamp = take_stamp(&mut input)?;
+    take(&mut input, 1)?;
+    let meta = if has_meta {
+        let len = take_varint(&mut input)?;
+        Some(take(&mut input, len)?)
+    } else {
+        None
+    };
+    let version =
+        match meta.and_then(|m| kimmy_core::merge_state::MergeState::loss_free_hash_of(m).ok()) {
+            Some(hash) => kimmy_core::DocVersion::Etag(stamp, hash),
+            None => kimmy_core::DocVersion::Stamp(stamp),
+        };
+    let covers = match (asked.is_empty(), meta) {
+        (true, _) => Vec::new(),
+        (false, None) => asked.iter().map(|s| stamp >= *s).collect(),
+        (false, Some(meta)) => {
+            let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
+                .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}")))?;
+            asked
+                .iter()
+                .map(|s| {
+                    let writer = kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
+                    state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                })
+                .collect()
+        }
+    };
+    Ok(crate::docs::Seen { version, covers })
+}
+
 /// The raw BSON body of an encoded live document record, borrowed with zero
 /// allocations: `Ok(None)` for a tombstone, `Ok(Some(body))` for a live record.
 ///
@@ -993,6 +1029,48 @@ mod tests {
         v3[0] = META_FORMAT_VERSION + 1;
         assert!(matches!(
             doc_record_live_body(&v3),
+            Err(StorageError::UnsupportedFormat { found: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn doc_record_seen_raw_matches_doc_record_seen_for_v1_and_v2_records() {
+        let doc = bson::doc! { "_id": 1i64, "k": "value" };
+        let body = bson::serialize_to_vec(&doc).unwrap();
+        let s1 = stamp(100, 1);
+        let s2 = stamp(200, 2);
+        let s3 = stamp(50, 1);
+        let asked_lists: &[&[Stamp]] = &[&[], &[s1], &[s3, s1, s2]];
+
+        // v1 record (document merge policy).
+        let v1_rec = DocRecord::live(s1, body.clone());
+        let v1_raw = encode_doc_record(&v1_rec);
+        for asked in asked_lists {
+            let expected = doc_record_seen(&v1_rec, &v1_raw, asked).unwrap();
+            let got = doc_record_seen_raw(&v1_raw, asked).unwrap();
+            assert_eq!(got, expected);
+        }
+
+        // v2 record (field merge policy with real MergeState).
+        let mut state = kimmy_core::merge_state::MergeState::default();
+        state
+            .vv
+            .insert(kimmy_core::merge_state::WriterId { node: s1.node, epoch: s1.epoch }, s1.hlc);
+        let meta = state.encode_compact();
+        let v2_rec = DocRecord::live(s1, body).with_meta(meta);
+        let v2_raw = encode_doc_record(&v2_rec);
+        for asked in asked_lists {
+            let expected = doc_record_seen(&v2_rec, &v2_raw, asked).unwrap();
+            let got = doc_record_seen_raw(&v2_raw, asked).unwrap();
+            assert_eq!(got, expected);
+        }
+
+        // Truncated header and unsupported version fail cleanly.
+        assert!(doc_record_seen_raw(&v1_raw[..10], &[]).is_err());
+        let mut v3 = v1_raw;
+        v3[0] = META_FORMAT_VERSION + 1;
+        assert!(matches!(
+            doc_record_seen_raw(&v3, &[]),
             Err(StorageError::UnsupportedFormat { found: 3, .. })
         ));
     }
