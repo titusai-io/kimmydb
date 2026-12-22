@@ -96,6 +96,12 @@ without decoding text and metadata would move the exact path by an order of
 magnitude and change where every line above sits. Not done — recorded because
 the measurement is what makes it visible.
 
+> **Done in 0.70.0.** Raw-BSON vector scanning, single-transaction batched HNSW
+> candidate hydration, and single-pass SIMD similarity scoring moved exact scans
+> down from ~31–38 µs/vector to **~3.1 µs/vector** (**10.1×–12.5×** faster) and
+> accelerated all 15 vector search and HNSW build cells. See
+> [0.70.0 performance baseline](#0700-performance-baseline) below.
+
 ### What a resident graph costs, and what parallel insertion would buy
 
 Measured on 2026-08-30 for [ADR-103](decisions.md), with a scratch harness
@@ -279,11 +285,10 @@ real one embedded was 12,789 documents in 12,829 chunks — this change saves
 nothing per document; what it saves there is at the worker, whose batch of
 ~32 documents plus its position is now one commit rather than 33.
 
-`scripts/bench-baseline.json` still holds the one- and four-chunk medians
-from before the change, recorded on its own machine, and has no 32-chunk
-entry; a `check` there will report the four-chunk case as `FASTER`, beyond
-the tolerance band, and the 32-chunk case as new, until the next `record` on
-that machine replaces them.
+`scripts/bench-baseline.json` originally held the one- and four-chunk medians
+from before the change; it was refreshed on 2026-12-22 with the
+[0.70.0 performance baseline](#0700-performance-baseline), including the
+32-chunk entry.
 
 ---
 
@@ -417,6 +422,13 @@ four writers up, the fsync is shared**: sixteen concurrent writers land
 one fsync each. Every one of those documents was on disk when its call
 returned — the class changes who pays for the fsync, not whether it happens.
 
+> **Superseded in 0.70.0 ([ADR-291](decisions.md#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode)).**
+> Adaptive group commit replaces the unconditional 5 ms sleep with a
+> queue-aware condvar wait that flushes immediately when no other writer is
+> queued, bringing solo HTTP writes to parity with `durable` and making
+> `coalesced` the default `storage.durability` mode in `kimmyd`. See
+> [0.70.0 performance baseline](#0700-performance-baseline) below.
+
 ## Batching into one commit — 176×
 
 Taken 2026-08-11 on the same machine (`cargo bench -p kimmy-storage --bench
@@ -525,6 +537,12 @@ costs a client nothing but a loop. At thirty-two clients it is 24,400/s.
 **`count` is a collection scan.** 30 requests a second over 10,000 documents,
 and it is the one read that barely scales. A client that polls a count is
 asking the server to read everything, every time.
+
+> **Superseded in 0.70.0.** Whole-collection `count` now reads the O(1) live
+> document count ([ADR-174](decisions.md#adr-174--a-collection-keeps-its-live-document-count-and-the-divergence-check-reads-it))
+> and index-covered filters count index keys without reading document bodies,
+> raising whole-collection HTTP `count` to 5,598–56,875 req/s (**233×–257×**
+> faster). See [0.70.0 performance baseline](#0700-performance-baseline) below.
 
 ### The write gap, explained
 
@@ -939,6 +957,172 @@ the same member (`durable`, active WebSocket subscriber on Member 2):
 | Quiet (no publish traffic on `events`) | 18.9 docs/s | **42.1 ms** | 108.3 ms | 111.5 ms |
 | During 4× single-doc publish burst on `events` (249 docs) | 3.4 docs/s | **284.4 ms** | 441.6 ms | 543.8 ms |
 | During continuous `bulk-100` burst on `events` (6,300 docs) | 4.4 docs/s | **222.6 ms** | 313.7 ms | 426.8 ms |
+
+---
+
+## 0.70.0 performance baseline
+
+Before-and-after measurements comparing `0.69.2` against `0.70.0` on the same
+machine with identical fixtures, covering O(1) live count and index-covered
+`count`, queue-aware adaptive group commit and the `coalesced` default
+([ADR-291](decisions.md#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode)),
+and raw-BSON vector scanning with batched HNSW hydration and SIMD similarity
+scoring.
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4, `cargo bench` release profile |
+| Date | 2026-12-22 |
+| Comparison | `0.69.2` vs `0.70.0` (all `0.70.0` storage, query, vector, and durability changes combined), run back-to-back on the same host |
+| Suites | `kimmy-storage` (`query_path`, `write_path`, `concurrent_writes`), `kimmy-vector` (`vector_index`, 384-d cosine, `k = 10`), `kimmyd` (`http`, 10,000 docs, 2 s/cell after 200 warm-up requests), and controlled writer-fairness (`tmpfs` and NVMe ext4, 5 s/cell) |
+
+### O(1) live count and index-covered `count`
+
+Unfiltered `count` now reads the collection's maintained `liveCount` in O(1)
+time instead of scanning every document, and equality/range filters covered by
+a secondary index count matching index keys directly without reading or
+decoding document bodies.
+
+**Storage engine (`count_10k`, 10,000 documents, Criterion medians):**
+
+| Query shape | Scan path | Fast path (`0.70.0`) | Speedup |
+|---|---:|---:|---:|
+| Unfiltered (`live_count` vs `unfiltered_scan`) | 7.207 ms | **0.485 µs** | **14,860×** |
+| Index-covered, 1 matching document | 9.387 ms | **3.76 µs** | **2,497×** |
+| Index-covered, 100 matching documents | 9.022 ms | **9.55 µs** | **945×** |
+| Index-covered, 1,000 matching documents | 8.124 ms | **63.66 µs** | **128×** |
+| Index-covered, 5,000 matching documents (50% selectivity) | 9.409 ms | **300.25 µs** | **31.3×** |
+
+Because covered `count` never touches document records, it beats a full scan by
+**31×** even at 50% selectivity (where `find` crosses over at ~50%).
+
+**Over HTTP (`count`, whole collection, 10,000 documents):**
+
+| Transport | Clients | `0.69.2` req/s | `0.70.0` req/s | Speedup | p50 (`0.69.2` → `0.70.0`) | p99 (`0.69.2` → `0.70.0`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Plaintext | 1 | 24 | **5,598** | **233×** | 45.16 → **0.19 ms** | 53.54 → **0.33 ms** |
+| Plaintext | 8 | 170 | **34,170** | **201×** | 47.68 → **0.22 ms** | 73.11 → **0.47 ms** |
+| Plaintext | 32 | 222 | **56,875** | **256×** | 140.69 → **0.52 ms** | 277.01 → **1.23 ms** |
+| TLS | 1 | 25 | **6,414** | **257×** | 44.83 → **0.11 ms** | 54.06 → **0.34 ms** |
+| TLS | 8 | 171 | **30,409** | **178×** | 46.51 → **0.24 ms** | 66.23 → **0.51 ms** |
+| TLS | 32 | 225 | **50,256** | **223×** | 136.58 → **0.60 ms** | 246.00 → **1.36 ms** |
+
+### Adaptive group commit and `coalesced` default (ADR-291)
+
+[ADR-291](decisions.md#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode)
+replaces `coalesced`'s fixed 5 ms idle sleep with a queue-aware condvar wait
+that flushes as soon as `active_writers` drops to zero (bounding continuous
+contention to `commit_coalesce_ms = 5`) and makes `coalesced` the default
+`storage.durability` mode in `kimmyd`.
+
+**Storage engine (`concurrent_writes`, 10 inserts per writer per iteration):**
+
+| Writers | `0.69.2` `coalesced` | `0.70.0` `coalesced` | `0.70.0` vs `0.69.2` | `0.70.0` `durable` |
+|---:|---:|---:|---:|---:|
+| 1 | 99.1 elem/s | **137.2 elem/s** | **1.38×** | 268.7 elem/s |
+| 2 | 170.3 elem/s | **189.5 elem/s** | **1.11×** | 256.4 elem/s |
+| 4 | 418.9 elem/s | **746.0 elem/s** | **1.78×** | 255.5 elem/s |
+| 8 | 793.0 elem/s | **941.8 elem/s** | **1.19×** | 285.3 elem/s |
+| 16 | 915.7 elem/s | **1,661.0 elem/s** | **1.81×** | 184.5 elem/s |
+
+In a bare tight storage loop, `writers_coalesced/1` improves by **38.5%** over
+`0.69.2` by removing the 5 ms sleep, while remaining below `writers/1` because
+an uncontended coalesced commit still runs two redb transactions (write +
+barrier marker) for its single fsync. Over HTTP, solo `coalesced` matches
+`durable` directly (see the control rows in
+[Writer fairness under competing 500-document bulk ingest](#writer-fairness-under-competing-500-document-bulk-ingest):
+**179.1 vs 180.4 req/s** on NVMe and **603.1 vs 587.4 req/s** on `tmpfs`).
+
+**Out-of-the-box HTTP writes (`kimmyd` default config: `durable` in `0.69.2` → `coalesced` in `0.70.0`):**
+
+| Scenario | Transport | Clients | `0.69.2` req/s | `0.70.0` req/s | Ratio | p50 (`0.69.2` → `0.70.0`) | p99 (`0.69.2` → `0.70.0`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `insert one` | Plaintext | 1 | 210 | 188 | 0.90× | 4.62 → 5.17 ms | 6.47 → 7.37 ms |
+| `insert one` | Plaintext | 8 | 446 | **879** | **1.97×** | 24.83 → **10.48 ms** | 36.10 → **16.89 ms** |
+| `insert one` | Plaintext | 32 | 705 | **2,081** | **2.95×** | 4.17 → 23.93 ms | 138.46 → **34.87 ms** |
+| `insert one` | TLS | 1 | 205 | 185 | 0.90× | 4.78 → 5.28 ms | 6.29 → 8.58 ms |
+| `insert one` | TLS | 8 | 433 | **866** | **2.00×** | 31.77 → **10.61 ms** | 37.94 → **18.85 ms** |
+| `insert one` | TLS | 32 | 641 | **2,061** | **3.22×** | 2.87 → 24.05 ms | 140.95 → **34.04 ms** |
+| `bulk insert 100` | Plaintext | 1 | 14 | **39** | **2.79×** | 38.33 → **25.80 ms** | 692.14 → **27.62 ms** |
+| `bulk insert 100` | Plaintext | 8 | 42 | **86** | **2.05×** | 279.41 → **150.68 ms** | 359.26 → **191.28 ms** |
+| `bulk insert 100` | Plaintext | 32 | 59 | **132** | **2.24×** | 71.64 → **8.40 ms** | 1,175.09 → **961.46 ms** |
+| `bulk insert 100` | TLS | 1 | 12 | **38** | **3.17×** | 33.78 → **26.19 ms** | 1,632.80 → **31.61 ms** |
+| `bulk insert 100` | TLS | 8 | 47 | **85** | **1.81×** | 225.03 → **117.70 ms** | 251.86 → **189.00 ms** |
+| `bulk insert 100` | TLS | 32 | 76 | **130** | **1.71×** | 32.85 → **7.69 ms** | 913.88 → **611.19 ms** |
+
+Concurrent `insert one` throughput increases **1.97×–3.22×** out of the box
+with p99 dropping from `138–141 ms` to `34–35 ms` at 32 clients, and
+`bulk insert 100` increases **1.71×–3.17×** across 1–32 clients (up to 13,200
+docs/s at 32 clients).
+
+### Raw-BSON vector scan, batched HNSW hydration, and SIMD similarity
+
+Zero-copy live record slicing, single-pass raw-BSON vector validation and
+scoring with snapshot-consistent top-k hydration (`scan_vectors_and_hydrate`),
+batched HNSW candidate loading (`get_vectors_by_ids`), raw vector iteration for
+graph builds (`for_each_vector_raw`), and 4-way unrolled single-pass similarity
+scoring improved **15 of 15** cells in `kimmy-vector` (384-d cosine, `k = 10`):
+
+| Vectors | Exact (`0.69.2` → `0.70.0`) | Exact speedup | HNSW (`0.69.2` → `0.70.0`) | HNSW speedup | Build (`0.69.2` → `0.70.0`) | Build speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | 8.17 → **0.812 ms** | **10.1×** | 1.93 → **0.812 ms** | **2.38×** | 78.5 → **65.3 ms** | **1.20×** |
+| 500 | 19.23 → **1.539 ms** | **12.5×** | 1.94 → **0.949 ms** | **2.05×** | 236.0 → **200.8 ms** | **1.18×** |
+| 1,000 | 34.54 → **3.227 ms** | **10.7×** | 2.28 → **1.275 ms** | **1.79×** | 813.0 → **599.5 ms** | **1.36×** |
+| 2,000 | 74.61 → **6.270 ms** | **11.9×** | 2.69 → **1.847 ms** | **1.46×** | 2,765.8 → **1,978.9 ms** | **1.40×** |
+| 4,000 | 152.57 → **12.423 ms** | **12.3×** | 3.50 → **2.551 ms** | **1.37×** | 8,434.8 → **6,326.2 ms** | **1.33×** |
+
+Exact scan cost dropped from `~35–38 µs` per vector to **`~3.1 µs` per vector**.
+At 250 vectors, exact scan now matches HNSW (`0.812 ms` each); from 500 vectors
+up, HNSW remains faster (`0.95 ms` vs `1.54 ms` at 500; `2.55 ms` vs `12.42 ms`
+at 4,000), keeping `MIN_VECTORS_FOR_INDEX = 500` well-placed.
+
+### Writer fairness under competing 500-document bulk ingest
+
+Controlled single-node measurement: one foreground client sends sequential
+single-document `POST /docs` requests for 5 s, both alone (`control`) and while
+a second client fires continuous 500-document `POST /bulk` batches to another
+collection (`under_bulk_500`). Run on both NVMe ext4 and `tmpfs` (which
+isolates writer-gate scheduling from disk fsync cost):
+
+| Backing | Durability | Cell | `0.69.2` req/s | `0.70.0` req/s | Throughput | p50 (`0.69.2` → `0.70.0`) | p99 (`0.69.2` → `0.70.0`) |
+|---|---|---|---:|---:|---:|---:|---:|
+| NVMe ext4 | `durable` | `control` | 169.1 | **180.4** | 1.07× | 5.01 → 5.37 ms | 23.22 → **7.86 ms** |
+| NVMe ext4 | `durable` | `under_bulk_500` | 6.5 | **25.1** | **3.87×** | 158.32 → **44.91 ms** (−71.6%) | 266.83 → **82.00 ms** (−69.3%) |
+| NVMe ext4 | `coalesced` (5 ms) | `control` | 62.7 | **179.1** | **2.86×** | 15.06 → **5.26 ms** (−65.1%) | 38.15 → **9.47 ms** (−75.2%) |
+| NVMe ext4 | `coalesced` (5 ms) | `under_bulk_500` | 9.9 | **33.6** | **3.41×** | 139.44 → **7.89 ms** (**−94.3%**) | 429.64 → **72.64 ms** (**−83.1%**) |
+| `tmpfs` | `durable` | `control` | 633.4 | 587.4 | 0.93× | 1.55 → 1.68 ms | 1.94 → 1.95 ms |
+| `tmpfs` | `durable` | `under_bulk_500` | 55.5 | **59.6** | 1.07× | 1.88 → 1.77 ms | 75.27 → **68.89 ms** |
+| `tmpfs` | `coalesced` (5 ms) | `control` | 146.9 | **603.1** | **4.10×** | 6.81 → **1.73 ms** (−74.5%) | 7.19 → **2.03 ms** (−71.8%) |
+| `tmpfs` | `coalesced` (5 ms) | `under_bulk_500` | 27.0 | **61.2** | **2.27×** | 49.25 → **2.43 ms** (**−95.1%**) | 76.35 → **66.18 ms** (−13.3%) |
+
+Three conclusions fall out:
+
+- **Solo parity holds on both media.** Under `control`, `0.70.0` `coalesced`
+  matches `durable` on NVMe (`179.1` vs `180.4 req/s`, p50 `5.26` vs `5.37 ms`)
+  and `tmpfs` (`603.1` vs `587.4 req/s`, p50 `1.73` vs `1.68 ms`).
+- **Competing foreground writes recover dramatically on NVMe.** Under
+  continuous 500-document bulk load, NVMe `coalesced` foreground throughput
+  rose **3.41×** (`9.9 → 33.6 req/s`), p50 dropped **−94.3%** (`139.44 → 7.89
+  ms`), and p99 dropped **−83.1%** (`429.64 → 72.64 ms`), while the competing
+  bulk stream simultaneously rose from 25 batches (12,500 docs) to 69 batches
+  (34,500 docs) in the same 5 s window (`245` commits in `171` fsyncs).
+- **The residual `~66–73 ms` p99 is the atomic bulk transaction hold.** On
+  both `tmpfs` (`66.2 ms` foreground p99 vs `65.5 ms` bulk p50) and NVMe
+  (`72.6 ms` foreground p99 vs `74.2 ms` bulk p50), a single-document write
+  that arrives just after a 500-document `POST /bulk` acquires redb's single
+  writer waits for that atomic batch transaction to finish.
+
+### Non-regression summary
+
+Paths not targeted by `0.70.0` remained stable or improved on the same host:
+
+| Workload | `0.69.2` | `0.70.0` | Notes |
+|---|---:|---:|---|
+| HTTP point read by `_id` (1 / 8 / 32 clients, plaintext) | 2,945 / 15,480 / 28,643 req/s | **7,581 / 28,318 / 49,723 req/s** | TLS: 6,001 / 20,045 / 36,537 → **7,061 / 24,715 / 43,773 req/s** |
+| HTTP `find`, page of 100 (1 / 8 / 32 clients, plaintext) | 501 / 3,637 / 5,331 req/s | **583 / 5,270 / 6,951 req/s** | TLS: 518 / 4,316 / 6,180 → **534 / 4,909 / 6,853 req/s** |
+| Engine `find_10k/indexed` (1 / 100 / 1,000 / 5,000) | 5.84 µs / 115.5 µs / 1.102 ms / 7.02 ms | **5.76 µs / 113.8 µs / 1.098 ms / 5.27 ms** | `find_10k_concurrent/indexed/1000x8`: 5.44 → **4.67 ms**; scans flat at 8.05–8.17 ms |
+| Engine `insert/secondary_indexes` (0 / 1 / 2 indexes) | 5.35 / 3.78 / 3.64 ms | **3.77 / 3.80 / 3.87 ms** | Secondary indexes remain flat within noise |
+| Engine `bulk/batch_size` (100 / 1,000 docs) | 10.07 / 46.09 ms | **9.73 / 32.45 ms** | `bulk/1000` at 30.8k docs/s; `put_vectors/chunks/{1,4,32}`: 7.17 / 12.06 / 17.41 → **5.55 / 6.37 / 14.39 ms** |
 
 ---
 
