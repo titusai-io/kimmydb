@@ -39,11 +39,13 @@ spine:
    operational erasure, and permits TTL expiry.
    See [HTTP API](http-api.md).
 4. **Push-notify cross-member sync.** On local commit, members send a
-   best-effort authenticated `Notify` wake-up hint (debounced by
-   `cluster.push_notify_debounce_ms`, default `25 ms`, at most one hint in
-   flight per peer) so live peers wake their pull loops immediately instead of
-   waiting for the `cluster.sync_interval_secs` timer (default `5 s`). Periodic
-   pull anti-entropy remains the sole correctness guarantee.
+   best-effort authenticated `Notify` wake-up hint immediately on the leading
+   edge when idle and coalesce follow-up burst commits within a trailing-edge
+   `cluster.push_notify_debounce_ms` window (default `25 ms`, at most one hint
+   in flight per peer, [ADR-292](decisions.md)) so live peers wake their pull
+   loops immediately instead of waiting for the `cluster.sync_interval_secs`
+   timer (default `5 s`). Periodic pull anti-entropy remains the sole
+   correctness guarantee.
    See [Operations](operations.md#configuration).
 5. **Collection-scoped semantic subscriptions (`semanticMatch`).** Push vector
    matching on both WebSocket `watch` and webhooks at collection scope.

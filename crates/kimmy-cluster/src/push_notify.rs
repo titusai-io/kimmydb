@@ -24,7 +24,7 @@ use crate::membership::Members;
 use crate::protocol::{Message, ProtocolError, write_frame};
 use crate::transport::{close, dial};
 
-/// Default debounce window for coalescing local commits before notifying peers.
+/// Default trailing-edge coalescing window after a leading-edge `Notify` hint.
 pub const DEFAULT_PUSH_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(25);
 
 /// Maximum configurable `cluster.push_notify_debounce_ms` (ten seconds).
@@ -196,6 +196,87 @@ pub(crate) async fn send_notify(
     .unwrap_or_else(|_| Err(ProtocolError::TimedOut("push notify".into())))
 }
 
+/// Outcome of deciding whether to dispatch a pending local HLC immediately
+/// (leading edge) or wait for the trailing-edge coalescing deadline.
+#[derive(Debug, PartialEq, Eq)]
+enum DebounceAction {
+    /// Dispatch this HLC to live peers immediately.
+    DispatchNow(Hlc),
+    /// Nothing ready yet, or a trailing-edge timer is armed at `flush_at`.
+    Wait,
+}
+
+/// Leading-edge wakeup / trailing-edge burst coalescer for local commits (ADR-292).
+///
+/// When idle (no dispatch within `window`, or `window` is zero), the first local
+/// commit dispatches immediately with zero artificial delay. Follow-up commits
+/// arriving inside `window` of `last_dispatched_at` fold into `pending_hlc` via
+/// `max` and flush once at the fixed trailing edge `last_dispatched_at + window`.
+#[derive(Debug)]
+struct BurstDebouncer {
+    window: Duration,
+    last_dispatched_at: Option<tokio::time::Instant>,
+    pending_hlc: Option<Hlc>,
+    flush_at: Option<tokio::time::Instant>,
+}
+
+impl BurstDebouncer {
+    fn new(window: Duration) -> Self {
+        Self { window, last_dispatched_at: None, pending_hlc: None, flush_at: None }
+    }
+
+    fn flush_at(&self) -> Option<tokio::time::Instant> {
+        self.flush_at
+    }
+
+    /// Record a local commit HLC (plus any already-skipped lag count) and return
+    /// how many notifications were coalesced into `pending_hlc`.
+    fn record(&mut self, hlc: Hlc, extra_coalesced: u64) -> u64 {
+        if hlc == Hlc::ZERO {
+            return 0;
+        }
+        if let Some(prev) = self.pending_hlc {
+            self.pending_hlc = Some(prev.max(hlc));
+            extra_coalesced.saturating_add(1)
+        } else {
+            self.pending_hlc = Some(hlc);
+            extra_coalesced
+        }
+    }
+
+    /// Dispatch `pending_hlc` immediately if idle (`window == 0` or at least
+    /// `window` has elapsed since `last_dispatched_at`); otherwise arm the
+    /// fixed trailing-edge flush at `last_dispatched_at + window`.
+    fn take_ready_or_arm(&mut self, now: tokio::time::Instant) -> DebounceAction {
+        let Some(hlc) = self.pending_hlc else {
+            return DebounceAction::Wait;
+        };
+        let can_fire_now = self.window.is_zero()
+            || self
+                .last_dispatched_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+        if !can_fire_now
+            && let Some(deadline) =
+                self.last_dispatched_at.and_then(|last| last.checked_add(self.window))
+        {
+            self.flush_at = Some(deadline);
+            return DebounceAction::Wait;
+        }
+        self.pending_hlc = None;
+        self.flush_at = None;
+        self.last_dispatched_at = Some(now);
+        DebounceAction::DispatchNow(hlc)
+    }
+
+    /// Handle the trailing-edge timer firing at `now`.
+    fn on_timer(&mut self, now: tokio::time::Instant) -> Option<Hlc> {
+        self.flush_at = None;
+        let hlc = self.pending_hlc.take()?;
+        self.last_dispatched_at = Some(now);
+        Some(hlc)
+    }
+}
+
 /// Per-peer coalescing and in-flight bound state. Memory is strictly O(1) per
 /// live peer: at most one send task in flight and one coalesced follow-up HLC.
 #[derive(Debug, Default)]
@@ -324,6 +405,57 @@ impl Drop for Driver {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_hlc(
+    engine: &Arc<Engine>,
+    local_node: NodeId,
+    secret: &str,
+    local: SocketAddr,
+    members: Option<&Members>,
+    discovered: &parking_lot::Mutex<BTreeSet<SocketAddr>>,
+    on_coalesced: &Option<PushNotifyCountHook>,
+    self_addresses: &mut BTreeMap<SocketAddr, Instant>,
+    peer_states: &mut HashMap<SocketAddr, PeerNotifyState>,
+    in_flight: &mut tokio::task::JoinSet<(SocketAddr, Hlc, Result<(), ProtocolError>)>,
+    task_peers: &mut HashMap<tokio::task::Id, SocketAddr>,
+    hlc: Hlc,
+) {
+    self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
+    let peers = target_peers(members, discovered, local, self_addresses);
+    peer_states.retain(|peer, state| state.in_flight || peers.contains(peer));
+    let now = Instant::now();
+    for peer in peers {
+        let state = peer_states.entry(peer).or_default();
+        match state.offer(hlc, now) {
+            PeerAction::AlreadySent => {}
+            PeerAction::Coalesced => {
+                record_count(on_coalesced, 1);
+            }
+            PeerAction::Send(send_hlc) => {
+                let engine = Arc::clone(engine);
+                let secret = secret.to_owned();
+                let members = members.cloned();
+                // UNSUPERVISED: one best-effort notify send owned by this
+                // driver's JoinSet and aborted when the driver drops.
+                let handle = in_flight.spawn(async move {
+                    let res = send_notify(
+                        &engine,
+                        peer,
+                        &secret,
+                        members.as_ref(),
+                        local_node,
+                        send_hlc,
+                        NOTIFY_TIMEOUT,
+                    )
+                    .await;
+                    (peer, send_hlc, res)
+                });
+                task_peers.insert(handle.id(), peer);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     engine: Arc<Engine>,
     mut events: tokio::sync::broadcast::Receiver<Arc<kimmy_core::OplogEntry>>,
@@ -338,38 +470,20 @@ async fn run(
 ) {
     let local_node = engine.node_id();
     let mut last_observed_local_hlc = initial_local_hlc;
-    let mut pending_hlc: Option<Hlc> = None;
-    let mut debounce_until: Option<tokio::time::Instant> = None;
+    let mut debouncer = BurstDebouncer::new(debounce);
     let mut peer_states: HashMap<SocketAddr, PeerNotifyState> = HashMap::new();
     let mut self_addresses: BTreeMap<SocketAddr, Instant> = BTreeMap::new();
     let mut in_flight: tokio::task::JoinSet<(SocketAddr, Hlc, Result<(), ProtocolError>)> =
         tokio::task::JoinSet::new();
     let mut task_peers: HashMap<tokio::task::Id, SocketAddr> = HashMap::new();
 
-    let note_local_hlc =
-        |hlc: Hlc,
-         coalesced_extra: u64,
-         pending_hlc: &mut Option<Hlc>,
-         debounce_until: &mut Option<tokio::time::Instant>| {
-            if hlc == Hlc::ZERO {
-                return;
-            }
-            let mut coalesced = coalesced_extra;
-            if let Some(prev) = *pending_hlc {
-                coalesced = coalesced.saturating_add(1);
-                *pending_hlc = Some(prev.max(hlc));
-            } else {
-                *pending_hlc = Some(hlc);
-                *debounce_until = Some(tokio::time::Instant::now() + debounce);
-            }
-            record_count(&on_coalesced, coalesced);
-        };
+    let note_local_hlc = |hlc: Hlc, coalesced_extra: u64, debouncer: &mut BurstDebouncer| {
+        let coalesced = debouncer.record(hlc, coalesced_extra);
+        record_count(&on_coalesced, coalesced);
+    };
 
     let handle_lagged =
-        |skipped: u64,
-         last_observed_local_hlc: &mut Hlc,
-         pending_hlc: &mut Option<Hlc>,
-         debounce_until: &mut Option<tokio::time::Instant>| {
+        |skipped: u64, last_observed_local_hlc: &mut Hlc, debouncer: &mut BurstDebouncer| {
             // Only notify/coalesce on ring lag if our own local watermark actually
             // advanced; a burst of replicated peer entries can overflow the shared
             // broadcast ring without any local commit having occurred.
@@ -377,14 +491,14 @@ async fn run(
                 let hlc = max_hlc_for_node(&witnessed, local_node);
                 if hlc > *last_observed_local_hlc {
                     *last_observed_local_hlc = hlc;
-                    note_local_hlc(hlc, skipped.saturating_sub(1), pending_hlc, debounce_until);
+                    note_local_hlc(hlc, skipped.saturating_sub(1), debouncer);
                 }
             }
         };
 
     loop {
         let debounce_sleep = async {
-            match debounce_until {
+            match debouncer.flush_at() {
                 Some(until) => tokio::time::sleep_until(until).await,
                 None => std::future::pending().await,
             }
@@ -396,85 +510,70 @@ async fn run(
                     Ok(entry) => {
                         if entry_notifies_peers(&entry, local_node) {
                             last_observed_local_hlc = last_observed_local_hlc.max(entry.stamp.hlc);
-                            note_local_hlc(entry.stamp.hlc, 0, &mut pending_hlc, &mut debounce_until);
+                            note_local_hlc(entry.stamp.hlc, 0, &mut debouncer);
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => {
-                        handle_lagged(
-                            skipped,
-                            &mut last_observed_local_hlc,
-                            &mut pending_hlc,
-                            &mut debounce_until,
-                        );
+                        handle_lagged(skipped, &mut last_observed_local_hlc, &mut debouncer);
                     }
                     Err(RecvError::Closed) => return,
                 }
-                // Drain additional ready events in a bounded batch so rapid bursts
-                // coalesce without spinning the select loop.
+                // Drain additional ready events in a bounded batch BEFORE deciding
+                // whether to dispatch, so already-queued bursts collapse into a single
+                // max_hlc with zero split leading/trailing sends.
                 for _ in 0..MAX_DRAIN_PER_WAKE {
                     match events.try_recv() {
                         Ok(entry) => {
                             if entry_notifies_peers(&entry, local_node) {
                                 last_observed_local_hlc =
                                     last_observed_local_hlc.max(entry.stamp.hlc);
-                                note_local_hlc(
-                                    entry.stamp.hlc,
-                                    0,
-                                    &mut pending_hlc,
-                                    &mut debounce_until,
-                                );
+                                note_local_hlc(entry.stamp.hlc, 0, &mut debouncer);
                             }
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
-                            handle_lagged(
-                                skipped,
-                                &mut last_observed_local_hlc,
-                                &mut pending_hlc,
-                                &mut debounce_until,
-                            );
+                            handle_lagged(skipped, &mut last_observed_local_hlc, &mut debouncer);
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
                     }
                 }
+                if let DebounceAction::DispatchNow(hlc) =
+                    debouncer.take_ready_or_arm(tokio::time::Instant::now())
+                {
+                    dispatch_hlc(
+                        &engine,
+                        local_node,
+                        &secret,
+                        local,
+                        members.as_ref(),
+                        &discovered,
+                        &on_coalesced,
+                        &mut self_addresses,
+                        &mut peer_states,
+                        &mut in_flight,
+                        &mut task_peers,
+                        hlc,
+                    );
+                }
             }
             () = debounce_sleep => {
-                debounce_until = None;
-                let Some(hlc) = pending_hlc.take() else { continue };
-                self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
-                let peers = target_peers(members.as_ref(), &discovered, local, &self_addresses);
-                peer_states.retain(|peer, state| state.in_flight || peers.contains(peer));
-                let now = Instant::now();
-                for peer in peers {
-                    let state = peer_states.entry(peer).or_default();
-                    match state.offer(hlc, now) {
-                        PeerAction::AlreadySent => {}
-                        PeerAction::Coalesced => {
-                            record_count(&on_coalesced, 1);
-                        }
-                        PeerAction::Send(send_hlc) => {
-                            let engine = Arc::clone(&engine);
-                            let secret = secret.clone();
-                            let members = members.clone();
-                            // UNSUPERVISED: one best-effort notify send owned by this
-                            // driver's JoinSet and aborted when the driver drops.
-                            let handle = in_flight.spawn(async move {
-                                let res = send_notify(
-                                    &engine,
-                                    peer,
-                                    &secret,
-                                    members.as_ref(),
-                                    local_node,
-                                    send_hlc,
-                                    NOTIFY_TIMEOUT,
-                                )
-                                .await;
-                                (peer, send_hlc, res)
-                            });
-                            task_peers.insert(handle.id(), peer);
-                        }
-                    }
-                }
+                let Some(hlc) = debouncer.on_timer(tokio::time::Instant::now()) else {
+                    continue;
+                };
+                dispatch_hlc(
+                    &engine,
+                    local_node,
+                    &secret,
+                    local,
+                    members.as_ref(),
+                    &discovered,
+                    &on_coalesced,
+                    &mut self_addresses,
+                    &mut peer_states,
+                    &mut in_flight,
+                    &mut task_peers,
+                    hlc,
+                );
             }
             Some(joined) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
                 let (peer, sent_hlc, res) = match joined {
@@ -1002,5 +1101,236 @@ mod tests {
 
         assert_eq!(sent.load(Ordering::Relaxed), 0, "self-contact must never count as sent");
         serve_a.abort();
+    }
+
+    #[test]
+    fn burst_debouncer_fires_leading_edge_when_idle_and_coalesces_burst_to_trailing_edge() {
+        let window = Duration::from_millis(25);
+        let mut debouncer = BurstDebouncer::new(window);
+        let t0 = tokio::time::Instant::now();
+
+        // Empty state waits without arming a timer, and Hlc::ZERO is ignored.
+        assert_eq!(debouncer.take_ready_or_arm(t0), DebounceAction::Wait);
+        assert_eq!(debouncer.flush_at(), None);
+        assert_eq!(debouncer.record(Hlc::ZERO, 5), 0);
+        assert_eq!(debouncer.take_ready_or_arm(t0), DebounceAction::Wait);
+
+        // Idle leading edge dispatches immediately without waiting `window`.
+        assert_eq!(debouncer.record(Hlc::new(10, 0), 0), 0);
+        assert_eq!(debouncer.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(10, 0)));
+        assert_eq!(debouncer.flush_at(), None);
+
+        // Follow-up burst inside `window` folds via `max` and anchors `flush_at` to `t0 + window`.
+        assert_eq!(debouncer.record(Hlc::new(11, 0), 0), 0);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t0 + Duration::from_millis(5)),
+            DebounceAction::Wait
+        );
+        assert_eq!(debouncer.flush_at(), Some(t0 + window));
+
+        assert_eq!(debouncer.record(Hlc::new(15, 0), 0), 1);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t0 + Duration::from_millis(12)),
+            DebounceAction::Wait
+        );
+        assert_eq!(
+            debouncer.flush_at(),
+            Some(t0 + window),
+            "subsequent burst entries must not slide the trailing deadline"
+        );
+
+        assert_eq!(debouncer.record(Hlc::new(13, 0), 2), 3);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t0 + Duration::from_millis(18)),
+            DebounceAction::Wait
+        );
+        assert_eq!(debouncer.flush_at(), Some(t0 + window));
+
+        // Trailing-edge timer fires with the highest pending HLC and clears `flush_at`.
+        let t_trail = t0 + window;
+        assert_eq!(debouncer.on_timer(t_trail), Some(Hlc::new(15, 0)));
+        assert_eq!(debouncer.flush_at(), None);
+        assert_eq!(debouncer.on_timer(t_trail + Duration::from_millis(1)), None);
+
+        // Return to idle (`now - last_dispatched_at >= window`) fires leading edge again.
+        let t_idle = t_trail + window;
+        assert_eq!(debouncer.record(Hlc::new(20, 0), 0), 0);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t_idle),
+            DebounceAction::DispatchNow(Hlc::new(20, 0))
+        );
+        assert_eq!(debouncer.flush_at(), None);
+
+        // Timer-starvation guard: if a trailing flush is armed and another event arrives
+        // at or past `flush_at` before the timer branch wins `select!`, dispatch immediately
+        // and clear `flush_at`.
+        assert_eq!(debouncer.record(Hlc::new(21, 0), 0), 0);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t_idle + Duration::from_millis(10)),
+            DebounceAction::Wait
+        );
+        assert_eq!(debouncer.flush_at(), Some(t_idle + window));
+
+        let t_past_flush = t_idle + window;
+        assert_eq!(debouncer.record(Hlc::new(22, 0), 0), 1);
+        assert_eq!(
+            debouncer.take_ready_or_arm(t_past_flush),
+            DebounceAction::DispatchNow(Hlc::new(22, 0))
+        );
+        assert_eq!(debouncer.flush_at(), None);
+
+        // A follow-up after that starvation-guard dispatch is anchored to `t_past_flush + window`,
+        // even if a non-monotonic clock sample `now < last_dispatched_at` is observed.
+        assert_eq!(debouncer.record(Hlc::new(23, 0), 0), 0);
+        assert_eq!(debouncer.take_ready_or_arm(t_idle), DebounceAction::Wait);
+        assert_eq!(debouncer.flush_at(), Some(t_past_flush + window));
+        assert_eq!(
+            debouncer.take_ready_or_arm(t_past_flush + Duration::from_millis(5)),
+            DebounceAction::Wait
+        );
+        assert_eq!(debouncer.flush_at(), Some(t_past_flush + window));
+
+        // Recording `extra_coalesced > 0` from empty `pending_hlc` returns `extra_coalesced`
+        // verbatim, and `Duration::MAX` overflow falls back to immediate dispatch without panic.
+        let mut huge = BurstDebouncer::new(Duration::MAX);
+        assert_eq!(huge.record(Hlc::new(1, 0), 3), 3);
+        assert_eq!(huge.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(1, 0)));
+        assert_eq!(huge.flush_at(), None);
+        assert_eq!(huge.record(Hlc::new(2, 0), 0), 0);
+        assert_eq!(
+            huge.take_ready_or_arm(t0 + Duration::from_millis(1)),
+            DebounceAction::DispatchNow(Hlc::new(2, 0)),
+            "checked_add overflow must fall back to immediate dispatch without panicking"
+        );
+        assert_eq!(huge.flush_at(), None);
+
+        // Zero window always dispatches immediately on every wake without arming a timer.
+        let mut zero = BurstDebouncer::new(Duration::ZERO);
+        assert_eq!(zero.record(Hlc::new(1, 0), 0), 0);
+        assert_eq!(zero.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(1, 0)));
+        assert_eq!(zero.flush_at(), None);
+        assert_eq!(zero.record(Hlc::new(2, 0), 0), 0);
+        assert_eq!(zero.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(2, 0)));
+        assert_eq!(zero.flush_at(), None);
+        // Pre-drained batch with zero window still collapses into one dispatch.
+        assert_eq!(zero.record(Hlc::new(3, 0), 0), 0);
+        assert_eq!(zero.record(Hlc::new(4, 0), 0), 1);
+        assert_eq!(zero.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(4, 0)));
+        assert_eq!(zero.flush_at(), None);
+    }
+
+    #[tokio::test]
+    async fn driver_fires_idle_commit_immediately_without_waiting_full_debounce() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+        let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let wake_b = PullWake::new();
+        let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+            Arc::clone(&engine_b),
+            listener_b,
+            SECRET.into(),
+            None,
+            None,
+            None,
+            Arc::new(crate::tls::ClusterTls::new().unwrap()),
+            None,
+            Some(wake_b.clone()),
+        ));
+
+        // Create collection before starting the driver so the first test write is a clean
+        // single idle commit.
+        let coll = engine_a.create_collection("app", "events").unwrap();
+
+        let members_a = Members::default();
+        members_a.insert_for_test(addr_b, engine_b.node_id());
+        let discovered = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
+        let sent = Arc::new(AtomicU64::new(0));
+        let coalesced = Arc::new(AtomicU64::new(0));
+        let debounce = Duration::from_millis(1_500);
+        let _driver = Driver::start(
+            Arc::clone(&engine_a),
+            SECRET.into(),
+            "127.0.0.1:1".parse().unwrap(),
+            Some(members_a),
+            discovered,
+            debounce,
+            Some(Arc::new({
+                let sent = Arc::clone(&sent);
+                move |n| {
+                    sent.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+            Some(Arc::new({
+                let coalesced = Arc::clone(&coalesced);
+                move |n| {
+                    coalesced.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        );
+        tokio::task::yield_now().await;
+
+        // 1. Single idle commit wakes peer immediately (< 700 ms) despite 1500 ms debounce.
+        engine_a.insert(&coll, bson::doc! { "seq": 0 }).unwrap();
+        let t_idle = Instant::now();
+        tokio::time::timeout(Duration::from_millis(700), wake_b.wait())
+            .await
+            .expect("idle commit must wake peer immediately ahead of 1500 ms debounce");
+        let idle_elapsed = t_idle.elapsed();
+        assert!(
+            idle_elapsed < Duration::from_millis(700),
+            "idle leading-edge wake took {idle_elapsed:?}"
+        );
+        let hints = wake_b.drain();
+        assert!(hints.contains_key(&engine_a.node_id()), "wake hint names origin A: {hints:?}");
+
+        // 2. Immediate follow-up 10-doc burst coalesces into a single trailing notify.
+        for i in 1..=10 {
+            engine_a.insert(&coll, bson::doc! { "seq": i }).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let expected_hlc =
+            max_hlc_for_node(&engine_a.witnessed_figure().unwrap(), engine_a.node_id());
+
+        let mut seen_hlc = Hlc::ZERO;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen_hlc < expected_hlc {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("coalesced burst must deliver final HLC via trailing notify");
+            tokio::time::timeout(remaining, wake_b.wait())
+                .await
+                .expect("coalesced burst must fire trailing notify after 1500 ms window");
+            if let Some(&hlc) = wake_b.drain().get(&engine_a.node_id()) {
+                seen_hlc = seen_hlc.max(hlc);
+            }
+        }
+        assert!(
+            seen_hlc >= expected_hlc,
+            "trailing notify must carry final burst HLC: seen={seen_hlc:?}, expected={expected_hlc:?}"
+        );
+
+        // Wait briefly for the in-flight send task to finish and record `on_sent`.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while sent.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let total_sent = sent.load(Ordering::Relaxed);
+        let total_coalesced = coalesced.load(Ordering::Relaxed);
+        assert!(
+            total_coalesced >= 8,
+            "10-doc follow-up burst must coalesce: coalesced={total_coalesced}, sent={total_sent}"
+        );
+        assert!(
+            total_sent <= 2,
+            "idle commit + 10-doc burst must emit at most 2 notifies: sent={total_sent}, coalesced={total_coalesced}"
+        );
+
+        serve_b.abort();
     }
 }

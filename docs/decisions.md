@@ -33302,6 +33302,29 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ---
 
+## ADR-292 — Leading-edge `push_notify` wakeup with trailing-edge burst coalescing
+
+**Status:** accepted, for 0.71.0.
+
+**Decision.**
+1. **Leading-edge dispatch with fixed trailing-edge burst coalescing.** The outbound push-notify driver (`crates/kimmy-cluster/src/push_notify.rs`) replaces unconditional pre-send debounce sleeping with a `BurstDebouncer` state machine parameterized by `cluster.push_notify_debounce_ms` (default `25 ms`, unchanged):
+   - On each wakeup of `events.recv()`, the driver drains all immediately ready local-commit events from the broadcast channel (up to `MAX_DRAIN_PER_WAKE`) into `debouncer.record(...)` before deciding whether to dispatch, collapsing any already-queued burst into one `max_hlc` with zero split leading/trailing sends.
+   - If the driver is idle (`window == 0`, no prior dispatch, or `now - last_dispatched_at >= window`), `take_ready_or_arm(now)` dispatches `pending_hlc` immediately on the leading edge (`0 ms` debounce sleep) and records `last_dispatched_at = Some(now)`.
+   - If a follow-up commit arrives while `now - last_dispatched_at < window`, `take_ready_or_arm(now)` folds it into `pending_hlc` via `max` and arms a fixed trailing-edge timer at `last_dispatched_at + window` (without sliding the deadline on additional burst arrivals). When the timer fires (`on_timer`), it dispatches the coalesced `max_hlc` and updates `last_dispatched_at`. If another event arrives at or past `flush_at` before the timer branch wins `tokio::select!`, `take_ready_or_arm(now)` dispatches immediately and clears `flush_at`, preventing timer starvation under sustained write rates.
+2. **Receiver-side pull wake unchanged.** `peers::wait_for_pull_wake` already fires immediately on the leading edge when idle, enforces `min_gap = push_notify_debounce` between consecutive wake-triggered pull ticks, and pauses early wakes while `drop_purger` is active. It stays untouched.
+3. **Wire, schema, config, and metric stability.** Cluster protocol (`8`), storage schema (`17`), configuration key and default (`cluster.push_notify_debounce_ms = 25`), and Prometheus/OTLP metric names (`kimmy_cluster_push_notify_sent_total`, `kimmy_cluster_push_notify_coalesced_total`, `kimmy_cluster_push_notify_woke_pull_total`) do not change. Periodic pull anti-entropy remains the sole correctness mechanism.
+
+**Why.** Previously, the sender waited the full `cluster.push_notify_debounce_ms` (`25 ms`) before sending even the very first `Notify` hint after an idle period. Single interactive writes, cross-member watch/messaging deliveries, and infrequent events paid an avoidable `25 ms` floor on every idle commit even though no burst followed. Firing immediately on the leading edge removes that full `25 ms` idle tax while preserving identical burst coalescing (`<= 1` notify per `window` during sustained write bursts) and the existing per-peer in-flight bound (`1` in-flight send per peer).
+
+**Alternatives rejected.**
+- *Lowering `cluster.push_notify_debounce_ms` to `0` by default:* removes idle latency at the cost of sending a `Notify` frame on every commit during sequential write bursts.
+- *Sliding trailing-edge debounce (`now + window` on every burst arrival):* starves peers of wake-ups during continuous write streams until the burst stops or `cluster.sync_interval_secs` fires.
+
+**Costs.**
+- A write burst starting from idle now sends two hints across the first window (one leading-edge hint for the first commit or initial drained batch, plus one trailing-edge hint at `last_dispatched_at + window` covering the rest of the burst) instead of one; sustained bursts thereafter remain bounded to at most one hint per `window` (and at most one in flight per peer).
+
+---
+
 ## ADR-293 — Bounded inline covered exact-key `find` fast path, zero-copy raw-BSON JSON streaming, and bounded `walk_permits` for general scans
 
 **Status:** accepted, for 0.71.0. Amends [ADR-153](#adr-153--a-reads-walk-runs-under-block_in_place-a-primary-key-probe-stays-on-the-worker).
