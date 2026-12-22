@@ -56,14 +56,20 @@ async fn a_task_spawned_during_a_count_is_polled_before_the_count_finishes() {
 
     // The count, on the one worker. `started` is raised on the worker just
     // before the scan begins and nothing between the two yields, so once it
-    // is seen the worker is inside the scan.
+    // is seen the worker is inside the scan. Unfiltered `count({})` is O(1)
+    // via `liveCount` without walking documents, so pass an unindexed filter
+    // to exercise the blocking collection scan.
     let started = Arc::new(AtomicBool::new(false));
     let counting = tokio::spawn({
         let state = state.clone();
         let started = Arc::clone(&started);
         async move {
             started.store(true, Ordering::SeqCst);
-            let body = exec::count(&state, &root(), "app", "docs", FindParams::default()).unwrap();
+            let params = FindParams {
+                filter: Some(serde_json::json!({ "n": { "$gte": 0 } })),
+                ..FindParams::default()
+            };
+            let body = exec::count(&state, &root(), "app", "docs", params).unwrap();
             let finished = Instant::now();
             assert_eq!(body["count"], N as u64);
             finished
