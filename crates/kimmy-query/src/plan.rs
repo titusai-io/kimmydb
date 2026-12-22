@@ -2590,23 +2590,31 @@ mod sort_plan_tests {
         assert_eq!(covered(doc! { "a": 5, "c": 1 }, &[idx_abc]), None);
 
         // `$in` deduplicates cross-type numeric duplicates (`3`, `3i64`, `3.0`).
-        let p = covered(doc! { "a": { "$in": [3i32, 3i64, 3.0f64, 7i32] } }, &[idx_a.clone()])
-            .expect("covered $in");
+        let p = covered(
+            doc! { "a": { "$in": [3i32, 3i64, 3.0f64, 7i32] } },
+            std::slice::from_ref(&idx_a),
+        )
+        .expect("covered $in");
         assert_eq!(p.ranges.len(), 2, "numeric duplicates must collapse to one probe");
 
         // Empty `$in` yields a covered plan with zero ranges (-> count 0).
-        let p = covered(doc! { "a": { "$in": [] } }, &[idx_a.clone()]).expect("empty $in");
+        let p =
+            covered(doc! { "a": { "$in": [] } }, std::slice::from_ref(&idx_a)).expect("empty $in");
         assert!(p.ranges.is_empty());
 
         // Contradictory range bounds yield empty ranges (-> count 0).
-        let p = covered(doc! { "a": { "$gt": 5, "$lt": 3 } }, &[idx_a.clone()]).expect("empty");
+        let p = covered(doc! { "a": { "$gt": 5, "$lt": 3 } }, std::slice::from_ref(&idx_a))
+            .expect("empty");
         assert!(p.ranges.is_empty());
-        let p = covered(doc! { "a": { "$gte": 5, "$lt": 5 } }, &[idx_a.clone()]).expect("empty");
+        let p = covered(doc! { "a": { "$gte": 5, "$lt": 5 } }, std::slice::from_ref(&idx_a))
+            .expect("empty");
         assert!(p.ranges.is_empty());
-        let p = covered(doc! { "a": { "$gt": 5, "$lte": 5 } }, &[idx_a.clone()]).expect("empty");
+        let p = covered(doc! { "a": { "$gt": 5, "$lte": 5 } }, std::slice::from_ref(&idx_a))
+            .expect("empty");
         assert!(p.ranges.is_empty());
         // Single-point inclusive range `[$gte: 5, $lte: 5]` is non-empty.
-        let p = covered(doc! { "a": { "$gte": 5, "$lte": 5 } }, &[idx_a.clone()]).expect("point");
+        let p = covered(doc! { "a": { "$gte": 5, "$lte": 5 } }, std::slice::from_ref(&idx_a))
+            .expect("point");
         assert_eq!(p.ranges.len(), 1);
 
         // Compound equality prefix + descending range.
@@ -2621,42 +2629,43 @@ mod sort_plan_tests {
     fn covered_count_rejects_unsafe_types_nan_ranges_multikey_and_operators() {
         let idx_a = index(1, vec![field("a", false)]);
         let mk_a = multikey(2, vec![field("a", false)]);
+        let only_a = std::slice::from_ref(&idx_a);
 
         // Unfiltered `{}` is handled by `live_count`, not covered index count.
-        assert_eq!(covered(doc! {}, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! {}, only_a), None);
         // Multikey index is never eligible.
         assert_eq!(covered(doc! { "a": 1 }, &[mk_a]), None);
 
         // Forbidden operand types: Null, Document, Array, MinKey, MaxKey, Regex.
-        assert_eq!(covered(doc! { "a": Bson::Null }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$in": [1, Bson::Null] } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$eq": { "x": 1 } } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$eq": [1, 2] } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": Bson::MinKey }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": Bson::MaxKey }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$gt": Bson::MinKey } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$lte": Bson::MaxKey } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$gte": Bson::Null } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": Bson::Null }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$in": [1, Bson::Null] } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$eq": { "x": 1 } } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$eq": [1, 2] } }, only_a), None);
+        assert_eq!(covered(doc! { "a": Bson::MinKey }, only_a), None);
+        assert_eq!(covered(doc! { "a": Bson::MaxKey }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$gt": Bson::MinKey } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$lte": Bson::MaxKey } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$gte": Bson::Null } }, only_a), None);
 
         // NaN is allowed in `Eq`/`In`, forbidden in ranges.
-        assert!(covered(doc! { "a": f64::NAN }, &[idx_a.clone()]).is_some());
-        assert!(covered(doc! { "a": { "$in": [f64::NAN, 1] } }, &[idx_a.clone()]).is_some());
-        assert_eq!(covered(doc! { "a": { "$gt": f64::NAN } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$lte": f64::NAN } }, &[idx_a.clone()]), None);
+        assert!(covered(doc! { "a": f64::NAN }, only_a).is_some());
+        assert!(covered(doc! { "a": { "$in": [f64::NAN, 1] } }, only_a).is_some());
+        assert_eq!(covered(doc! { "a": { "$gt": f64::NAN } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$lte": f64::NAN } }, only_a), None);
         let dec_nan: bson::Decimal128 = "NaN".parse().unwrap();
-        assert!(covered(doc! { "a": dec_nan }, &[idx_a.clone()]).is_some());
-        assert_eq!(covered(doc! { "a": { "$gte": dec_nan } }, &[idx_a.clone()]), None);
+        assert!(covered(doc! { "a": dec_nan }, only_a).is_some());
+        assert_eq!(covered(doc! { "a": { "$gte": dec_nan } }, only_a), None);
 
         // Cross-type-group range bounds bail safely.
-        assert_eq!(covered(doc! { "a": { "$gt": 5, "$lt": "z" } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$gt": 5, "$lt": "z" } }, only_a), None);
 
         // Disallowed operators: `$ne`, `$exists`, `$type`, `$or`, `$nor`, `$not`, `$regex`.
-        assert_eq!(covered(doc! { "a": { "$ne": 1 } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$exists": true } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$type": "int" } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "$or": [{ "a": 1 }, { "a": 2 }] }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$not": { "$eq": 1 } } }, &[idx_a.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$regex": "^foo" } }, &[idx_a]), None);
+        assert_eq!(covered(doc! { "a": { "$ne": 1 } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$exists": true } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$type": "int" } }, only_a), None);
+        assert_eq!(covered(doc! { "$or": [{ "a": 1 }, { "a": 2 }] }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$not": { "$eq": 1 } } }, only_a), None);
+        assert_eq!(covered(doc! { "a": { "$regex": "^foo" } }, only_a), None);
     }
 
     #[test]
@@ -2665,65 +2674,228 @@ mod sort_plan_tests {
             partial_filter: Some(doc! { "a": { "$gt": 0 } }),
             ..index(1, vec![field("a", false)])
         };
+        let only_partial = std::slice::from_ref(&partial);
         // Contained by partial filter AND fully covered by index fields -> eligible.
-        assert!(covered(doc! { "a": 5 }, &[partial.clone()]).is_some());
-        assert!(covered(doc! { "a": { "$gte": 10 } }, &[partial.clone()]).is_some());
+        assert!(covered(doc! { "a": 5 }, only_partial).is_some());
+        assert!(covered(doc! { "a": { "$gte": 10 } }, only_partial).is_some());
         // Not contained by partial filter -> rejected.
-        assert_eq!(covered(doc! { "a": -1 }, &[partial.clone()]), None);
-        assert_eq!(covered(doc! { "a": { "$lt": 5 } }, &[partial]), None);
+        assert_eq!(covered(doc! { "a": -1 }, only_partial), None);
+        assert_eq!(covered(doc! { "a": { "$lt": 5 } }, only_partial), None);
     }
 
     #[test]
     fn covered_count_range_bounds_match_canonical_keys_in_both_directions() {
         // Verify that one-sided and two-sided clamped ranges accept and exclude
-        // exact boundary keys (including NaN exclusion on numbers and type-tag
-        // boundaries on strings) for both ascending and descending compound indexes.
+        // exact boundary keys (including NaN exclusion on numbers, open type-tag
+        // boundaries on strings/binaries, and exact min/max clamping on ObjectId
+        // and Timestamp) for both ascending and descending key and trailing fields.
         for desc in [false, true] {
-            let idx = index(1, vec![field("k", desc), field("tail", false)]);
-            let encode_key = |v: Bson, tail: i32| {
-                keyenc::encode_compound_ordered(&[(v, desc), (Bson::Int32(tail), false)]).unwrap()
-            };
-            let in_range = |plan: &CoveredCountPlan, v: Bson, tail: i32| {
-                let k = encode_key(v, tail);
-                plan.ranges.iter().any(|(lo, hi)| k >= *lo && k < *hi)
-            };
+            for tail_desc in [false, true] {
+                let idx = index(1, vec![field("k", desc), field("tail", tail_desc)]);
+                let only_idx = std::slice::from_ref(&idx);
+                let encode_key = |v: Bson, tail: Bson| {
+                    keyenc::encode_compound_ordered(&[(v, desc), (tail, tail_desc)]).unwrap()
+                };
+                let in_range = |plan: &CoveredCountPlan, v: Bson, tail: Bson| {
+                    let k = encode_key(v, tail);
+                    plan.ranges.iter().any(|(lo, hi)| k >= *lo && k < *hi)
+                };
+                // A descending `MinKey` tail starts with `!TAG_MIN_KEY == 0xFE`,
+                // exercising the tightest possible byte below `ABOVE_ANY_CONTINUATION (0xFF)`.
+                let max_tail = Bson::MinKey;
+                let zero = Bson::Int32(0);
 
-            // Numeric one-sided `$lt: 5`: must include `-Inf`, `-1`, `4.9`, and
-            // MUST exclude `NaN`, `5`, `5.0`, `Null`, `"a"`.
-            let lt5 = covered(doc! { "k": { "$lt": 5 } }, &[idx.clone()]).unwrap();
-            assert!(!in_range(&lt5, Bson::Double(f64::NAN), 0), "desc={desc}: NaN excluded");
-            assert!(
-                in_range(&lt5, Bson::Double(f64::NEG_INFINITY), 0),
-                "desc={desc}: -Inf included"
-            );
-            assert!(in_range(&lt5, Bson::Int32(-1), 99), "desc={desc}: -1 included");
-            assert!(in_range(&lt5, Bson::Double(4.9), 0), "desc={desc}: 4.9 included");
-            assert!(!in_range(&lt5, Bson::Int32(5), 0), "desc={desc}: 5 excluded");
-            assert!(!in_range(&lt5, Bson::Double(5.0), 99), "desc={desc}: 5.0 excluded");
-            assert!(!in_range(&lt5, Bson::Null, 0), "desc={desc}: Null excluded");
-            assert!(!in_range(&lt5, Bson::String("a".into()), 0), "desc={desc}: String excluded");
+                // Numeric one-sided `$lt: 5`: must include `-Inf`, `-1`, `4.9`, and
+                // MUST exclude `NaN`, `5`, `5.0`, `Null`, `"a"`.
+                let lt5 = covered(doc! { "k": { "$lt": 5 } }, only_idx).unwrap();
+                assert!(
+                    !in_range(&lt5, Bson::Double(f64::NAN), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: NaN excluded"
+                );
+                assert!(
+                    in_range(&lt5, Bson::Double(f64::NEG_INFINITY), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: -Inf included"
+                );
+                assert!(
+                    in_range(&lt5, Bson::Int32(-1), Bson::Int32(99)),
+                    "desc={desc} tail_desc={tail_desc}: -1 included"
+                );
+                assert!(
+                    in_range(&lt5, Bson::Double(4.9), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 4.9 included"
+                );
+                assert!(
+                    !in_range(&lt5, Bson::Int32(5), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 5 excluded"
+                );
+                assert!(
+                    !in_range(&lt5, Bson::Double(5.0), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 5.0 excluded"
+                );
+                assert!(
+                    !in_range(&lt5, Bson::Null, zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: Null excluded"
+                );
+                assert!(
+                    !in_range(&lt5, Bson::String("a".into()), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: String excluded"
+                );
 
-            // Numeric `$gt: 5` with trailing key component: must exclude `(5, any tail)`.
-            let gt5 = covered(doc! { "k": { "$gt": 5 } }, &[idx.clone()]).unwrap();
-            assert!(!in_range(&gt5, Bson::Double(f64::NAN), 0), "desc={desc}: NaN excluded");
-            assert!(!in_range(&gt5, Bson::Int32(5), i32::MIN), "desc={desc}: (5, MIN) excluded");
-            assert!(!in_range(&gt5, Bson::Int32(5), i32::MAX), "desc={desc}: (5, MAX) excluded");
-            assert!(in_range(&gt5, Bson::Double(5.1), 0), "desc={desc}: 5.1 included");
-            assert!(in_range(&gt5, Bson::Double(f64::INFINITY), 0), "desc={desc}: +Inf included");
-            assert!(!in_range(&gt5, Bson::String("a".into()), 0), "desc={desc}: String excluded");
+                // Numeric `$gt: 5` with trailing key component: must exclude `(5, any tail)`
+                // including `tail = MinKey` (whose descending byte is `0xFE < 0xFF`).
+                let gt5 = covered(doc! { "k": { "$gt": 5 } }, only_idx).unwrap();
+                assert!(
+                    !in_range(&gt5, Bson::Double(f64::NAN), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: NaN excluded"
+                );
+                assert!(
+                    !in_range(&gt5, Bson::Int32(5), Bson::Int32(i32::MIN)),
+                    "desc={desc} tail_desc={tail_desc}: (5, MIN) excluded"
+                );
+                assert!(
+                    !in_range(&gt5, Bson::Int32(5), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: (5, MinKey) excluded"
+                );
+                assert!(
+                    in_range(&gt5, Bson::Double(5.1), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 5.1 included"
+                );
+                assert!(
+                    in_range(&gt5, Bson::Double(f64::INFINITY), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: +Inf included"
+                );
+                assert!(
+                    !in_range(&gt5, Bson::String("a".into()), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: String excluded"
+                );
 
-            // String one-sided `$gt: "b"`: must include `"ba"`, `"z"`, exclude `"b"` (any tail),
-            // `"a"`, numbers, and documents.
-            let gtb = covered(doc! { "k": { "$gt": "b" } }, &[idx.clone()]).unwrap();
-            assert!(!in_range(&gtb, Bson::String("a".into()), 0), "desc={desc}: 'a' excluded");
-            assert!(
-                !in_range(&gtb, Bson::String("b".into()), i32::MAX),
-                "desc={desc}: 'b' excluded"
-            );
-            assert!(in_range(&gtb, Bson::String("ba".into()), 0), "desc={desc}: 'ba' included");
-            assert!(in_range(&gtb, Bson::String("zzz".into()), 0), "desc={desc}: 'zzz' included");
-            assert!(!in_range(&gtb, Bson::Int32(99), 0), "desc={desc}: number excluded");
-            assert!(!in_range(&gtb, Bson::Document(doc! {}), 0), "desc={desc}: document excluded");
+                // String one-sided `$gt: "b"`: must include `"ba"`, `"z"`, exclude `"b"` (any tail),
+                // `"a"`, numbers, and documents.
+                let gtb = covered(doc! { "k": { "$gt": "b" } }, only_idx).unwrap();
+                assert!(
+                    !in_range(&gtb, Bson::String("a".into()), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 'a' excluded"
+                );
+                assert!(
+                    !in_range(&gtb, Bson::String("b".into()), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 'b' excluded"
+                );
+                assert!(
+                    in_range(&gtb, Bson::String("ba".into()), max_tail.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 'ba' included"
+                );
+                assert!(
+                    in_range(&gtb, Bson::String("zzz".into()), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: 'zzz' included"
+                );
+                assert!(
+                    !in_range(&gtb, Bson::Int32(99), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: number excluded"
+                );
+                assert!(
+                    !in_range(&gtb, Bson::Document(doc! {}), zero.clone()),
+                    "desc={desc} tail_desc={tail_desc}: document excluded"
+                );
+
+                // Binary one-sided ranges (subtypes 0x00 and 0xFF, 0xFF payload bytes).
+                let bin = |subtype: u8, bytes: Vec<u8>| {
+                    Bson::Binary(bson::Binary {
+                        subtype: bson::spec::BinarySubtype::from(subtype),
+                        bytes,
+                    })
+                };
+                let bin_empty_0 = bin(0x00, vec![]);
+                let bin_empty_ff = bin(0xFF, vec![]);
+                let bin_one_0 = bin(0x00, vec![0x00]);
+                let bin_one_ff = bin(0xFF, vec![0xFF]);
+                let bin_two_ff = bin(0xFF, vec![0xFF, 0xFF]);
+
+                let bin_gt = covered(doc! { "k": { "$gt": bin_one_0.clone() } }, only_idx).unwrap();
+                assert!(!in_range(&bin_gt, bin_empty_0.clone(), zero.clone()));
+                assert!(!in_range(&bin_gt, bin_empty_ff.clone(), zero.clone()));
+                assert!(!in_range(&bin_gt, bin_one_0.clone(), max_tail.clone()));
+                assert!(in_range(&bin_gt, bin_one_ff.clone(), max_tail.clone()));
+                assert!(in_range(&bin_gt, bin_two_ff.clone(), max_tail.clone()));
+                assert!(!in_range(&bin_gt, Bson::Array(vec![]), zero.clone()));
+                assert!(!in_range(
+                    &bin_gt,
+                    Bson::ObjectId(bson::oid::ObjectId::from_bytes([0x00; 12])),
+                    zero.clone()
+                ));
+
+                let bin_lt =
+                    covered(doc! { "k": { "$lt": bin_one_ff.clone() } }, only_idx).unwrap();
+                assert!(in_range(&bin_lt, bin_empty_0.clone(), max_tail.clone()));
+                assert!(in_range(&bin_lt, bin_empty_ff.clone(), max_tail.clone()));
+                assert!(in_range(&bin_lt, bin_one_0.clone(), max_tail.clone()));
+                assert!(!in_range(&bin_lt, bin_one_ff.clone(), max_tail.clone()));
+                assert!(!in_range(&bin_lt, bin_two_ff.clone(), zero.clone()));
+                assert!(!in_range(&bin_lt, Bson::Array(vec![]), zero.clone()));
+
+                let bin_lt_min =
+                    covered(doc! { "k": { "$lt": bin_empty_0.clone() } }, only_idx).unwrap();
+                assert!(bin_lt_min.ranges.is_empty());
+
+                // ObjectId one-sided ranges covering `[0x00; 12]` and `[0xFF; 12]`.
+                let oid_min = Bson::ObjectId(bson::oid::ObjectId::from_bytes([0x00; 12]));
+                let oid_mid = Bson::ObjectId(bson::oid::ObjectId::from_bytes([0x80; 12]));
+                let oid_max = Bson::ObjectId(bson::oid::ObjectId::from_bytes([0xFF; 12]));
+
+                let oid_gt = covered(doc! { "k": { "$gt": oid_min.clone() } }, only_idx).unwrap();
+                assert!(!in_range(&oid_gt, oid_min.clone(), max_tail.clone()));
+                assert!(in_range(&oid_gt, oid_mid.clone(), max_tail.clone()));
+                assert!(in_range(&oid_gt, oid_max.clone(), max_tail.clone()));
+                assert!(!in_range(&oid_gt, bin_two_ff.clone(), zero.clone()));
+                assert!(!in_range(&oid_gt, Bson::Boolean(false), zero.clone()));
+
+                let oid_lt = covered(doc! { "k": { "$lt": oid_max.clone() } }, only_idx).unwrap();
+                assert!(in_range(&oid_lt, oid_min.clone(), max_tail.clone()));
+                assert!(in_range(&oid_lt, oid_mid.clone(), max_tail.clone()));
+                assert!(!in_range(&oid_lt, oid_max.clone(), max_tail.clone()));
+                assert!(!in_range(&oid_lt, bin_empty_0.clone(), zero.clone()));
+                assert!(!in_range(&oid_lt, Bson::Boolean(false), zero.clone()));
+
+                assert!(
+                    covered(doc! { "k": { "$lt": oid_min } }, only_idx).unwrap().ranges.is_empty()
+                );
+                assert!(
+                    covered(doc! { "k": { "$gt": oid_max } }, only_idx).unwrap().ranges.is_empty()
+                );
+
+                // Timestamp one-sided ranges covering `(0, 0)` and `(u32::MAX, u32::MAX)`.
+                let ts_min = Bson::Timestamp(bson::Timestamp { time: 0, increment: 0 });
+                let ts_mid = Bson::Timestamp(bson::Timestamp { time: 100, increment: 1 });
+                let ts_max =
+                    Bson::Timestamp(bson::Timestamp { time: u32::MAX, increment: u32::MAX });
+
+                let ts_gt = covered(doc! { "k": { "$gt": ts_min.clone() } }, only_idx).unwrap();
+                assert!(!in_range(&ts_gt, ts_min.clone(), max_tail.clone()));
+                assert!(in_range(&ts_gt, ts_mid.clone(), max_tail.clone()));
+                assert!(in_range(&ts_gt, ts_max.clone(), max_tail.clone()));
+                assert!(!in_range(
+                    &ts_gt,
+                    Bson::DateTime(bson::DateTime::from_millis(i64::MAX)),
+                    zero.clone()
+                ));
+                assert!(!in_range(&ts_gt, Bson::MaxKey, zero.clone()));
+
+                let ts_lt = covered(doc! { "k": { "$lt": ts_max.clone() } }, only_idx).unwrap();
+                assert!(in_range(&ts_lt, ts_min.clone(), max_tail.clone()));
+                assert!(in_range(&ts_lt, ts_mid.clone(), max_tail.clone()));
+                assert!(!in_range(&ts_lt, ts_max.clone(), max_tail.clone()));
+                assert!(!in_range(
+                    &ts_lt,
+                    Bson::DateTime(bson::DateTime::from_millis(0)),
+                    zero.clone()
+                ));
+
+                assert!(
+                    covered(doc! { "k": { "$lt": ts_min } }, only_idx).unwrap().ranges.is_empty()
+                );
+                assert!(
+                    covered(doc! { "k": { "$gt": ts_max } }, only_idx).unwrap().ranges.is_empty()
+                );
+            }
         }
     }
 }
