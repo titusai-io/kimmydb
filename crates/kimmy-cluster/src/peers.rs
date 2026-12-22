@@ -651,8 +651,10 @@ pub struct ReplicationConfig {
     /// hints on local commit and wakes its pull loop early on inbound `Notify` hints.
     /// Periodic anti-entropy (`sync_interval`) remains the sole correctness mechanism.
     pub push_notify_enabled: bool,
-    /// `cluster.push_notify_debounce_ms`: debounce window for coalescing local commits before
-    /// sending `Notify` hints and minimum spacing between wake-triggered pull ticks.
+    /// `cluster.push_notify_debounce_ms`: trailing-edge burst coalescing window after a
+    /// leading-edge `Notify` hint (an idle local commit fires immediately; follow-up commits
+    /// within this window coalesce into one trailing hint at `last_dispatched_at + window`),
+    /// and minimum spacing between wake-triggered pull ticks.
     pub push_notify_debounce: Duration,
     /// Shared wake handle wired from `transport::serve_with_wake` to wake this loop when an
     /// authenticated `Message::Notify` arrives ahead of our witnessed watermark.
@@ -8591,6 +8593,175 @@ mod definition_fold_tests {
 
             purger_b.abort();
             let _ = purger_b.await;
+            loop_a.abort();
+            loop_b.abort();
+            serve_a.abort();
+            serve_b.abort();
+        }
+
+        #[tokio::test]
+        async fn push_notify_leading_edge_wakes_idle_peer_ahead_of_large_debounce_and_coalesces_follow_up_burst()
+         {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+            let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+            let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+
+            let wake_a = crate::push_notify::PullWake::new();
+            let wake_b = crate::push_notify::PullWake::new();
+            let members_a = Members::default();
+            members_a.insert_for_test(addr_b, engine_b.node_id());
+            let members_b = Members::default();
+            members_b.insert_for_test(addr_a, engine_a.node_id());
+
+            let serve_a = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_a),
+                listener_a,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_a.clone()),
+                Some(wake_a.clone()),
+            ));
+            let serve_b = tokio::spawn(crate::transport::serve_with_wake(
+                Arc::clone(&engine_b),
+                listener_b,
+                SECRET.into(),
+                None,
+                None,
+                None,
+                Arc::new(crate::tls::ClusterTls::new().unwrap()),
+                Some(members_b.clone()),
+                Some(wake_b.clone()),
+            ));
+
+            // Create and sync the collection before starting the push-notify loops so both
+            // sender debouncer and receiver pull-wake pacing start completely idle.
+            let coll_a = engine_a.create_collection("app", "leading").unwrap();
+            crate::transport::sync_once(&engine_b, addr_a, SECRET, None).await.unwrap();
+            let coll_b = engine_b.get_collection("app", "leading").unwrap();
+
+            let sent_a = Arc::new(AtomicU64::new(0));
+            let coalesced_a = Arc::new(AtomicU64::new(0));
+            let woke_b = Arc::new(AtomicU64::new(0));
+
+            let debounce = Duration::from_millis(1_500);
+            let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
+            cfg_a.sync_interval = Duration::from_secs(60);
+            cfg_a.members = Some(members_a);
+            cfg_a.push_notify_enabled = true;
+            cfg_a.push_notify_debounce = debounce;
+            cfg_a.pull_wake = Some(wake_a);
+            cfg_a.on_push_notify_sent = Some(Arc::new({
+                let sent_a = Arc::clone(&sent_a);
+                move |n| {
+                    sent_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+            cfg_a.on_push_notify_coalesced = Some(Arc::new({
+                let coalesced_a = Arc::clone(&coalesced_a);
+                move |n| {
+                    coalesced_a.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let mut cfg_b = ReplicationConfig::new(vec![], SECRET.into(), addr_b);
+            cfg_b.sync_interval = Duration::from_secs(60);
+            cfg_b.members = Some(members_b);
+            cfg_b.push_notify_enabled = true;
+            cfg_b.push_notify_debounce = debounce;
+            cfg_b.pull_wake = Some(wake_b);
+            cfg_b.on_push_notify_woke_pull = Some(Arc::new({
+                let woke_b = Arc::clone(&woke_b);
+                move |n| {
+                    woke_b.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+
+            let loop_a = tokio::spawn(replicate(Arc::clone(&engine_a), cfg_a));
+            let loop_b = tokio::spawn(replicate(Arc::clone(&engine_b), cfg_b));
+
+            // Let initial startup tick settle so the 60s sync timer is idle.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(woke_b.load(Ordering::Relaxed), 0);
+
+            // 1. Idle write converges via leading edge (< 700 ms) despite 1500 ms debounce.
+            engine_a.insert(&coll_a, bson::doc! { "seq": 0 }).unwrap();
+            let t_idle1 = Instant::now();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) < 1 {
+                assert!(Instant::now() < deadline, "peer B did not converge on first idle write");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let elapsed1 = t_idle1.elapsed();
+            assert!(
+                elapsed1 < Duration::from_millis(700),
+                "first idle write must converge ahead of 1500 ms debounce; took {elapsed1:?}"
+            );
+            // Wait briefly for A's in-flight send task to finish and increment `sent_a`
+            // before snapshotting `sent_before_burst`.
+            let sent_deadline = Instant::now() + Duration::from_millis(500);
+            while sent_a.load(Ordering::Relaxed) == 0 && Instant::now() < sent_deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(sent_a.load(Ordering::Relaxed) >= 1, "A sent leading-edge Notify");
+            assert!(woke_b.load(Ordering::Relaxed) >= 1, "B woke on leading-edge Notify");
+
+            // 2. Immediate follow-up burst of 10 writes coalesces into the trailing window.
+            let sent_before_burst = sent_a.load(Ordering::Relaxed);
+            let coalesced_before_burst = coalesced_a.load(Ordering::Relaxed);
+            let woke_before_burst = woke_b.load(Ordering::Relaxed);
+            for i in 1..=10 {
+                engine_a.insert(&coll_a, bson::doc! { "seq": i }).unwrap();
+                tokio::task::yield_now().await;
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) < 11 {
+                assert!(Instant::now() < deadline, "peer B did not converge on 10-doc burst");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let burst_sent = sent_a.load(Ordering::Relaxed) - sent_before_burst;
+            let burst_coalesced = coalesced_a.load(Ordering::Relaxed) - coalesced_before_burst;
+            let burst_woke = woke_b.load(Ordering::Relaxed) - woke_before_burst;
+            assert!(
+                burst_coalesced >= 8,
+                "follow-up burst of 10 must coalesce: coalesced={burst_coalesced}, sent={burst_sent}"
+            );
+            assert!(
+                burst_sent <= 2,
+                "follow-up burst must collapse into trailing notify: sent={burst_sent}, coalesced={burst_coalesced}"
+            );
+            assert!(
+                (1..=2).contains(&burst_woke),
+                "peer B should wake cleanly once or twice for the coalesced burst: woke={burst_woke}"
+            );
+
+            // 3. After going idle (debounce + 150 ms), another single write again converges
+            // via the leading edge (< 700 ms).
+            tokio::time::sleep(debounce + Duration::from_millis(150)).await;
+            engine_a.insert(&coll_a, bson::doc! { "seq": 11 }).unwrap();
+            let t_idle2 = Instant::now();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) < 12 {
+                assert!(Instant::now() < deadline, "peer B did not converge on second idle write");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let elapsed2 = t_idle2.elapsed();
+            assert!(
+                elapsed2 < Duration::from_millis(700),
+                "second idle write must converge via leading edge ahead of 1500 ms debounce; took {elapsed2:?}"
+            );
+
             loop_a.abort();
             loop_b.abort();
             serve_a.abort();
