@@ -86,9 +86,12 @@ const T_VECTOR_ASIDE: u8 = 26;
 const T_VECTOR_ASIDE_DOCS: u8 = 27;
 
 /// The META rows a start of another build writes on its own, and so the only records of a backup that may differ across
-/// the upgrade: the schema (the upgrade's own mark), and the tombstone horizon, which a start under another build than the
-/// one that last wrote the store resets to the start's time (it never lowers).
-const MAY_DIFFER: &[(u8, &str)] = &[(T_META, "format_version"), (T_META, "gc:tombstone_horizon")];
+/// the upgrade: the schema (the upgrade's own mark), the tombstone horizon (which a start under another build than the
+/// one that last wrote the store resets to the start's time; it never lowers), and `durability_flush`, which a node
+/// starting under the default `coalesced` durability (ADR-291) writes on its first barrier flush when upgrading from a
+/// previous release that defaulted to `durable`.
+const MAY_DIFFER: &[(u8, &str)] =
+    &[(T_META, "format_version"), (T_META, "gc:tombstone_horizon"), (T_META, "durability_flush")];
 
 /// The META rows a restore does not carry: the epoch, which the restored store's first open mints again, and the epoch the
 /// store was founded with (ADR-274).
