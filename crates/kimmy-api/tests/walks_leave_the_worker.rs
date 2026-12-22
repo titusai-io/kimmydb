@@ -123,7 +123,7 @@ const WALKING_FUNCTIONS: [&str; 10] = [
 /// Walks allowed outside a `blocking(` in their own file, per file, each
 /// bounded by something other than the data a client stored or run under a
 /// `blocking` at a caller this scan does not follow.
-const BOUNDED: [(&str, usize, &str); 7] = [
+const BOUNDED: [(&str, usize, &str); 6] = [
     ("topology.rs", 1, "the node registry: one document per member"),
     (
         "dispatch.rs",
@@ -150,7 +150,6 @@ const BOUNDED: [(&str, usize, &str); 7] = [
          `WALKING_FUNCTIONS`",
     ),
     ("schema.rs", 1, "sample_documents stops at its limit"),
-    ("vectors.rs", 1, "the emptiness check stops at the first live vector"),
 ];
 
 /// A line with string and character literals and a trailing `//` comment

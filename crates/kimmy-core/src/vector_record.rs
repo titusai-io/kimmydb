@@ -654,18 +654,58 @@ pub fn similarity(a: &[f32], b: &[f32], metric: crate::vector_meta::Metric) -> f
     }
 }
 
+/// L2 norm (`||v||_2`) of `v`, computed with the same 8-lane reduction tree
+/// as [`similarity`] so [`cosine_with_norms`] agrees bit-for-bit with
+/// `similarity(a, b, Metric::Cosine)` for equal-length vectors.
+pub fn vector_norm(v: &[f32]) -> f32 {
+    let (chunks, rem) = v.as_chunks::<8>();
+    let mut s = [0.0f32; 8];
+    for c in chunks {
+        s[0] += c[0] * c[0];
+        s[1] += c[1] * c[1];
+        s[2] += c[2] * c[2];
+        s[3] += c[3] * c[3];
+        s[4] += c[4] * c[4];
+        s[5] += c[5] * c[5];
+        s[6] += c[6] * c[6];
+        s[7] += c[7] * c[7];
+    }
+    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for &x in rem {
+        sum += x * x;
+    }
+    sum.sqrt()
+}
+
+/// Cosine similarity between `a` and `b` using precomputed L2 norms
+/// (`a_norm = vector_norm(a)`, `b_norm = vector_norm(b)`).
+///
+/// Uses the exact same 8-lane dot reduction and denominator calculation as
+/// [`similarity`] so cached-norm scans agree bit-for-bit with exact scans.
+pub fn cosine_with_norms(a: &[f32], a_norm: f32, b: &[f32], b_norm: f32) -> f32 {
+    let denominator = a_norm * b_norm;
+    if denominator == 0.0 {
+        return 0.0;
+    }
+    dot(a, b) / denominator
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
-    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
+    let mut s = [0.0f32; 8];
     for (ac, bc) in a_chunks.iter().zip(b_chunks) {
-        s0 += ac[0] * bc[0];
-        s1 += ac[1] * bc[1];
-        s2 += ac[2] * bc[2];
-        s3 += ac[3] * bc[3];
+        s[0] += ac[0] * bc[0];
+        s[1] += ac[1] * bc[1];
+        s[2] += ac[2] * bc[2];
+        s[3] += ac[3] * bc[3];
+        s[4] += ac[4] * bc[4];
+        s[5] += ac[5] * bc[5];
+        s[6] += ac[6] * bc[6];
+        s[7] += ac[7] * bc[7];
     }
-    let mut sum = (s0 + s1) + (s2 + s3);
+    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
     for (&x, &y) in a_rem.iter().zip(b_rem) {
         sum += x * y;
     }
@@ -674,30 +714,23 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
-    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
-    let (mut dot0, mut dot1, mut dot2, mut dot3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut na0, mut na1, mut na2, mut na3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut nb0, mut nb1, mut nb2, mut nb3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
+    let mut d = [0.0f32; 8];
+    let mut na = [0.0f32; 8];
+    let mut nb = [0.0f32; 8];
     for (ac, bc) in a_chunks.iter().zip(b_chunks) {
-        let (a0, a1, a2, a3) = (ac[0], ac[1], ac[2], ac[3]);
-        let (b0, b1, b2, b3) = (bc[0], bc[1], bc[2], bc[3]);
-        dot0 += a0 * b0;
-        dot1 += a1 * b1;
-        dot2 += a2 * b2;
-        dot3 += a3 * b3;
-        na0 += a0 * a0;
-        na1 += a1 * a1;
-        na2 += a2 * a2;
-        na3 += a3 * a3;
-        nb0 += b0 * b0;
-        nb1 += b1 * b1;
-        nb2 += b2 * b2;
-        nb3 += b3 * b3;
+        for i in 0..8 {
+            let x = ac[i];
+            let y = bc[i];
+            d[i] += x * y;
+            na[i] += x * x;
+            nb[i] += y * y;
+        }
     }
-    let mut dot_sum = (dot0 + dot1) + (dot2 + dot3);
-    let mut na_sum = (na0 + na1) + (na2 + na3);
-    let mut nb_sum = (nb0 + nb1) + (nb2 + nb3);
+    let mut dot_sum = ((d[0] + d[1]) + (d[2] + d[3])) + ((d[4] + d[5]) + (d[6] + d[7]));
+    let mut na_sum = ((na[0] + na[1]) + (na[2] + na[3])) + ((na[4] + na[5]) + (na[6] + na[7]));
+    let mut nb_sum = ((nb[0] + nb[1]) + (nb[2] + nb[3])) + ((nb[4] + nb[5]) + (nb[6] + nb[7]));
     for (&x, &y) in a_rem.iter().zip(b_rem) {
         dot_sum += x * y;
         na_sum += x * x;
@@ -723,20 +756,16 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 fn euclidean(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
-    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
+    let mut s = [0.0f32; 8];
     for (ac, bc) in a_chunks.iter().zip(b_chunks) {
-        let d0 = ac[0] - bc[0];
-        let d1 = ac[1] - bc[1];
-        let d2 = ac[2] - bc[2];
-        let d3 = ac[3] - bc[3];
-        s0 += d0 * d0;
-        s1 += d1 * d1;
-        s2 += d2 * d2;
-        s3 += d3 * d3;
+        for i in 0..8 {
+            let d = ac[i] - bc[i];
+            s[i] += d * d;
+        }
     }
-    let mut sum = (s0 + s1) + (s2 + s3);
+    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
     for (&x, &y) in a_rem.iter().zip(b_rem) {
         let d = x - y;
         sum += d * d;
@@ -1633,5 +1662,27 @@ mod tests {
         let em_doc = bson::serialize_to_document(&em).unwrap();
         assert!(!em_doc.contains_key("marker"));
         assert_eq!(bson::deserialize_from_document::<VectorRecord>(em_doc).unwrap(), em);
+    }
+
+    #[test]
+    fn cosine_with_norms_matches_similarity_bit_for_bit() {
+        for dim in [0usize, 1, 3, 7, 8, 9, 15, 16, 384, 1536] {
+            let a: Vec<f32> = (0..dim).map(|i| ((i as f32 * 0.37).sin()) * 1.3 - 0.2).collect();
+            let b: Vec<f32> = (0..dim).map(|i| ((i as f32 * 0.73).cos()) * 0.9 + 0.1).collect();
+            let direct = similarity(&a, &b, Metric::Cosine);
+            let cached = cosine_with_norms(&a, vector_norm(&a), &b, vector_norm(&b));
+            assert_eq!(
+                direct.to_bits(),
+                cached.to_bits(),
+                "bit-for-bit mismatch at dim={dim}: direct={direct} cached={cached}"
+            );
+        }
+        // Zero vector yields 0.0 identically.
+        let z = vec![0.0f32; 13];
+        let v = vec![1.0f32; 13];
+        assert_eq!(
+            similarity(&z, &v, Metric::Cosine).to_bits(),
+            cosine_with_norms(&z, vector_norm(&z), &v, vector_norm(&v)).to_bits()
+        );
     }
 }

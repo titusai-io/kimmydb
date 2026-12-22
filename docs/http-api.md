@@ -69,6 +69,7 @@ has been incomplete before.
 | `GET` `POST` `DELETE` | `/v1/db/{db}/coll/{coll}/summary` | `read` / `ddl` / `ddl` — inspect, configure, or disable LLM-maintained summaries ([Summaries](summaries.md)) |
 | `GET` | `/v1/db/{db}/coll/{coll}/summary/status` | `read` — materialized summary group counts, local ownership, and spend-guard state ([Summaries](summaries.md)) |
 | `GET` `PUT` `DELETE` | `/v1/db/{db}/coll/{coll}/docs/{id}/vectors` | `read` / `write` / `write` |
+| `POST` | `/v1/db/{db}/coll/{coll}/vectors/bulk` | `write` ([Vectors](vectors.md#supplying-your-own-vectors)) |
 | `POST` | `/v1/db/{db}/coll/{coll}/vector_search` | `search` ([Vectors](vectors.md)) |
 | `POST` | `/v1/db/{db}/coll/{coll}/hybrid_search` | `search` ([Vectors](vectors.md)) |
 | `GET` `POST` | `/v1/db/{db}/coll/{coll}/webhooks` | `webhook` ([Webhooks](webhooks.md)) |

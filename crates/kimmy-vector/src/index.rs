@@ -10,6 +10,8 @@
 //! search first.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hnsw_rs::prelude::{DistCosine, DistL2, Hnsw};
 use kimmy_core::{DocId, Hlc, Metric, VectorRecord, similarity};
@@ -18,6 +20,16 @@ use tracing::debug;
 
 use crate::error::{Result, VectorError};
 use crate::search::{Hit, SearchOptions};
+
+/// Minimum vector count before HNSW insertion fans out across worker threads.
+/// Below this threshold insertion stays sequential, preserving deterministic
+/// graph shape for small-fixture tests.
+const PARALLEL_BUILD_MIN_VECTORS: usize = 500;
+/// Upper bound on threads used by a single HNSW build (`available_parallelism - 1`,
+/// clamped to `1..=MAX_BUILD_THREADS`).
+const MAX_BUILD_THREADS: usize = 4;
+/// Number of points each parallel build worker claims per atomic fetch.
+const BUILD_CHUNK_SIZE: usize = 16;
 
 /// Graph tuning. These are the values the HNSW paper and most
 /// implementations use as defaults; they trade build time and memory for
@@ -320,13 +332,16 @@ impl Layer0 {
             return Self { no_edge_in: Vec::new(), outside: Vec::new(), edges: Vec::new() };
         }
         let mut level = vec![0u8; n];
+        let mut rank_in_layer = vec![i32::MAX; n];
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         for point in graph.get_point_indexation() {
             let at = point.get_origin_id();
             if at >= n {
                 continue;
             }
-            level[at] = point.get_point_id().0;
+            let pid = point.get_point_id();
+            level[at] = pid.0;
+            rank_in_layer[at] = pid.1;
             edges[at] = point.get_neighborhood_id()[0].iter().map(|e| e.d_id).collect();
         }
         let mut into = vec![false; n];
@@ -339,7 +354,10 @@ impl Layer0 {
         }
         let top = level.iter().copied().max().unwrap_or(0);
         let mut reached = vec![false; n];
-        if let Some(entry) = (0..n).find(|&i| level[i] == top) {
+        let entry = (0..n)
+            .find(|&i| level[i] == top && rank_in_layer[i] == 0)
+            .or_else(|| (0..n).find(|&i| level[i] == top));
+        if let Some(entry) = entry {
             // The entry point needs no edge into it: every search starts there.
             into[entry] = true;
             reached[entry] = true;
@@ -639,11 +657,57 @@ fn insertion_order<T>(items: &mut [T], attempt: usize) {
     }
 }
 
+/// Collect direct `Arc<Point>` handles indexed by `origin_id` for zero-copy
+/// in-RAM re-scoring via `Point::get_v()`.
+fn collect_points(graph: &Graph, n: usize) -> Vec<Option<Arc<hnsw_rs::hnsw::Point<'static, f32>>>> {
+    let mut points = vec![None; n];
+    if n == 0 {
+        return points;
+    }
+    match graph {
+        Graph::Cosine(g) => {
+            for point in g.get_point_indexation() {
+                let at = point.get_origin_id();
+                if at < n {
+                    points[at] = Some(point);
+                }
+            }
+        }
+        Graph::Euclidean(g) => {
+            for point in g.get_point_indexation() {
+                let at = point.get_origin_id();
+                if at < n {
+                    points[at] = Some(point);
+                }
+            }
+        }
+    }
+    points
+}
+
 /// An approximate index over one collection's vectors.
 pub struct HnswIndex {
+    /// Direct handles to the points stored inside `graph`, indexed by graph id
+    /// (`origin_id`), for zero-copy in-RAM re-scoring when the graph is fresh.
+    ///
+    /// **MUST remain declared before `graph`** so every `Arc<Point>` clone held
+    /// here drops before `graph` drops its own `PointIndexation` (zero `Arc`
+    /// cycle retention).
+    points: Vec<Option<Arc<hnsw_rs::hnsw::Point<'static, f32>>>>,
     graph: Graph,
     /// Graph ids are dense integers, so this maps them back to chunk keys.
     keys: Vec<String>,
+    /// Source document id per graph id, parallel to `keys` (populated for
+    /// in-process builds; empty for reloaded disk snapshots).
+    sources: Vec<DocId>,
+    /// Chunk index per graph id, parallel to `keys`.
+    chunks: Vec<u32>,
+    /// Whether any source document in this build had more than one chunk (or
+    /// chunk index > 0); conservative `true` for reloaded snapshots.
+    has_multi_chunk: bool,
+    /// Shadow vector generation captured before the build walk (`Some(gen)`
+    /// for in-process builds; `None` for reloaded disk snapshots).
+    built_generation: Option<u64>,
     metric: Metric,
     dim: usize,
     /// The shadow collection incarnation this was built from. Persisted, and
@@ -801,10 +865,16 @@ impl HnswIndex {
         // the key by construction. A record stored under an id that is not
         // a String (a client's insert into the shadow) has no key a load
         // can name, and is left out.
-        // Read before the walk, so a move that lands during it makes the
-        // graph read as behind, never as fresh.
+        // Read before the walk, so a write or move that lands during it makes
+        // the graph read as behind, never as fresh.
+        let built_generation = engine.vector_generation(shadow.id);
         let renames = engine.vector_renames(shadow.id)?;
-        let mut records: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut raw_keys: Vec<String> = Vec::new();
+        let mut raw_sources: Vec<Option<DocId>> = Vec::new();
+        let mut raw_chunks: Vec<u32> = Vec::new();
+        let mut flat_vectors: Vec<f32> = Vec::new();
+        let mut seen_sources: HashSet<DocId> = HashSet::new();
+        let mut has_multi_chunk = false;
         let mut scratch: Vec<f32> = Vec::with_capacity(dim);
         // A builder's walk, off every request (ADR-241), which the node's
         // stop ends.
@@ -815,7 +885,17 @@ impl HnswIndex {
             // A wrong width belongs to a different model and would corrupt
             // every distance the graph computes.
             match raw.decode_vector_into(Some(dim), &mut scratch) {
-                Ok(true) => records.push((key.to_owned(), scratch.clone())),
+                Ok(true) => {
+                    let source = raw.source();
+                    let chunk = raw.chunk();
+                    if chunk > 0 || !seen_sources.insert(source.clone()) {
+                        has_multi_chunk = true;
+                    }
+                    raw_keys.push(key.to_owned());
+                    raw_sources.push(Some(source));
+                    raw_chunks.push(chunk);
+                    flat_vectors.extend_from_slice(&scratch);
+                }
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(
@@ -828,11 +908,27 @@ impl HnswIndex {
             }
             Ok(true)
         })?;
+        drop(seen_sources);
+
+        let n = raw_keys.len();
         // The library draws every level from one fixed seed, so the order is
         // the only thing that tells two attempts apart ([`insertion_order`]).
-        insertion_order(&mut records, attempt);
+        let mut order: Vec<usize> = (0..n).collect();
+        insertion_order(&mut order, attempt);
 
-        let expected = records.len().max(1);
+        let mut keys = Vec::with_capacity(n);
+        let mut sources = Vec::with_capacity(n);
+        let mut chunks = Vec::with_capacity(n);
+        for &src in &order {
+            keys.push(std::mem::take(&mut raw_keys[src]));
+            sources.push(raw_sources[src].take().expect("unique index in permutation"));
+            chunks.push(raw_chunks[src]);
+        }
+        drop(raw_keys);
+        drop(raw_sources);
+        drop(raw_chunks);
+
+        let expected = n.max(1);
         let graph = match metric {
             Metric::Cosine => Graph::Cosine(Hnsw::new(
                 MAX_CONNECTIONS,
@@ -854,53 +950,97 @@ impl HnswIndex {
 
         // The probe below needs a few vectors to query with. They are copied
         // out now — a spread sample of at most `REACHABILITY_SAMPLE` — so
-        // that the rest can be released as they go in, rather than the whole
-        // collection staying resident until the probe has run.
-        let n = records.len();
+        // `flat_vectors` can be dropped immediately after insertion finishes.
         let probes: Vec<(usize, Vec<f32>)> = if n >= REACHABILITY_SAMPLE {
             let stride = (n / REACHABILITY_SAMPLE).max(1);
             (0..n)
                 .step_by(stride)
                 .take(REACHABILITY_SAMPLE)
-                .map(|i| (i, records[i].1.clone()))
+                .map(|i| {
+                    let src = order[i];
+                    (i, flat_vectors[src * dim..(src + 1) * dim].to_vec())
+                })
                 .collect()
         } else {
             Vec::new()
         };
 
-        // Sequential, deliberately. `hnsw_rs` offers `parallel_insert` over
-        // rayon's global pool, and it was measured rather than assumed away
-        // ([Benchmarks](../../../docs/benchmarks.md)): on a ten-core host at
-        // 4,000 × 384 it built in 1.1 s on every core and 1.4 s confined to
-        // four threads against 4.3 s sequential, and at 20,000 × 384 in 13 s
-        // on four threads against 45 s — with recall and reachability
-        // indistinguishable from the sequential graph. It is not used, for
-        // now, because the win is bounded by contention inside the graph
-        // (four threads get most of what ten do) while the cost is not: a
-        // four-thread pool is every core of the hosts this project runs on,
-        // which puts the multi-second stall back on the request path in a
-        // different suit, and a pool bounded to half the cores is one thread
-        // on those hosts anyway. It would also need rayon as a direct
-        // dependency, and the reachability constants above were sized over
-        // hundreds of sequential builds, not three parallel ones. The build
-        // is off the cache lock and paid at most once per staleness window;
-        // revisit with a measured rebuild backlog on a host with cores to
-        // spare.
-        //
-        // `into_iter`, not `iter`: the graph copies each vector in, so the
-        // collected one is freed the moment it has been inserted and the
-        // build's peak is one copy plus the graph's bookkeeping, not two.
-        let mut keys = Vec::with_capacity(n);
-        for (key, vector) in records {
-            // A builder's work, which the node's stop ends.
-            engine.check_walk(kimmy_storage::WalkScope::Background)?;
-            let id = keys.len();
-            match &graph {
-                Graph::Cosine(g) => g.insert((vector.as_slice(), id)),
-                Graph::Euclidean(g) => g.insert((vector.as_slice(), id)),
+        // Bounded parallel insertion via `std::thread::scope` above
+        // `PARALLEL_BUILD_MIN_VECTORS` (ADR-294); sequential below 500 to keep
+        // small-fixture graphs 100% deterministic.
+        let build_threads = if n >= PARALLEL_BUILD_MIN_VECTORS {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .clamp(1, MAX_BUILD_THREADS)
+        } else {
+            1
+        };
+
+        if build_threads == 1 || n < PARALLEL_BUILD_MIN_VECTORS {
+            for (id, &src) in order.iter().enumerate() {
+                engine.check_walk(kimmy_storage::WalkScope::Background)?;
+                let slice = &flat_vectors[src * dim..(src + 1) * dim];
+                match &graph {
+                    Graph::Cosine(g) => g.insert((slice, id)),
+                    Graph::Euclidean(g) => g.insert((slice, id)),
+                }
             }
-            keys.push(key);
+        } else {
+            // Seed point 0 sequentially so `entry_point` is established before
+            // worker threads begin inserting concurrently.
+            engine.check_walk(kimmy_storage::WalkScope::Background)?;
+            {
+                let src = order[0];
+                let slice = &flat_vectors[src * dim..(src + 1) * dim];
+                match &graph {
+                    Graph::Cosine(g) => g.insert((slice, 0)),
+                    Graph::Euclidean(g) => g.insert((slice, 0)),
+                }
+            }
+            let next_id = AtomicUsize::new(1);
+            let stopped = AtomicBool::new(false);
+            let stop_err: parking_lot::Mutex<Option<kimmy_storage::StorageError>> =
+                parking_lot::Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..build_threads {
+                    scope.spawn(|| {
+                        loop {
+                            if stopped.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Err(e) = engine.check_walk(kimmy_storage::WalkScope::Background)
+                            {
+                                stopped.store(true, Ordering::Relaxed);
+                                let mut slot = stop_err.lock();
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                return;
+                            }
+                            let start = next_id.fetch_add(BUILD_CHUNK_SIZE, Ordering::Relaxed);
+                            if start >= n {
+                                return;
+                            }
+                            let end = (start + BUILD_CHUNK_SIZE).min(n);
+                            for (id, &src) in order.iter().enumerate().take(end).skip(start) {
+                                let slice = &flat_vectors[src * dim..(src + 1) * dim];
+                                match &graph {
+                                    Graph::Cosine(g) => g.insert((slice, id)),
+                                    Graph::Euclidean(g) => g.insert((slice, id)),
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = stop_err.into_inner() {
+                return Err(e.into());
+            }
         }
+        drop(flat_vectors);
+        drop(order);
 
         // Link what the insertion left where no search reaches (ADR-241).
         #[cfg(test)]
@@ -924,11 +1064,17 @@ impl HnswIndex {
         #[cfg(test)]
         BUILD_ATTEMPTS.with(|n| n.set(n.get() + 1));
 
-        debug!(vectors = keys.len(), linked, "built HNSW index");
+        debug!(vectors = keys.len(), linked, build_threads, "built HNSW index");
+        let points = collect_points(&graph, keys.len());
         let bytes = estimate_bytes(&keys, dim);
         let index = Self {
+            points,
             graph,
             keys,
+            sources,
+            chunks,
+            has_multi_chunk,
+            built_generation: Some(built_generation),
             metric,
             dim,
             created: shadow.created,
@@ -1161,8 +1307,13 @@ impl HnswIndex {
         debug!(vectors = meta.keys.len(), ?dir, "loaded HNSW snapshot");
         let bytes = estimate_bytes(&meta.keys, dim);
         Ok(Self {
+            points: Vec::new(),
             graph,
             keys: meta.keys,
+            sources: Vec::new(),
+            chunks: Vec::new(),
+            has_multi_chunk: true,
+            built_generation: None,
             metric,
             dim,
             created: meta.created,
@@ -1188,6 +1339,23 @@ impl HnswIndex {
             Graph::Euclidean(g) => g.search(query, k, ef),
         };
         Ok(neighbours.into_iter().filter_map(|n| self.keys.get(n.d_id).cloned()).collect())
+    }
+
+    /// Internal graph walk returning valid graph ids (`< self.keys.len()`)
+    /// with an explicit beam width `ef`.
+    fn search_ids_with_ef(&self, query: &[f32], width: usize, ef: usize) -> Result<Vec<usize>> {
+        if query.len() != self.dim {
+            return Err(VectorError::DimensionMismatch { expected: self.dim, found: query.len() });
+        }
+        if self.keys.is_empty() || width == 0 {
+            return Ok(Vec::new());
+        }
+        let ef = ef.max(width);
+        let neighbours = match &self.graph {
+            Graph::Cosine(g) => g.search(query, width, ef),
+            Graph::Euclidean(g) => g.search(query, width, ef),
+        };
+        Ok(neighbours.into_iter().map(|n| n.d_id).filter(|&id| id < self.keys.len()).collect())
     }
 
     /// Approximate search returning full hits.
@@ -1269,8 +1437,15 @@ impl HnswIndex {
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<Hit>> {
         let Some(allowed) = allowed else {
-            let walked =
-                self.walk(engine, shadow, query, options, None, walk_width(options.k, false))?;
+            let fresh =
+                self.built_generation.is_some_and(|g| g == engine.vector_generation(shadow.id));
+            let width = if fresh && !self.has_multi_chunk {
+                (options.k * 2).max(16)
+            } else {
+                walk_width(options.k, false)
+            };
+            let ef = (options.k * 8).max(80).max(width);
+            let walked = self.walk(engine, shadow, query, options, None, width, ef)?;
             return Ok(walked.hits);
         };
         // As many as the admitted documents can give: the per-document cap
@@ -1278,7 +1453,8 @@ impl HnswIndex {
         let wanted = options.k.min(allowed.len().saturating_mul(options.per_document.max(1)));
         let cap = cap.max(walk_width(options.k, true));
         let first = first.clamp(walk_width(options.k, true), cap);
-        let walked = self.walk(engine, shadow, query, options, Some(allowed), first)?;
+        let walked =
+            self.walk(engine, shadow, query, options, Some(allowed), first, first.max(80))?;
         if walked.hits.len() >= wanted {
             return Ok(walked.hits);
         }
@@ -1286,7 +1462,8 @@ impl HnswIndex {
         FILTERED_RETRIES.with(|n| n.set(n.get() + 1));
         let wider = retry_width(options.k, first, &walked, cap);
         if wider > first {
-            let walked = self.walk(engine, shadow, query, options, Some(allowed), wider)?;
+            let walked =
+                self.walk(engine, shadow, query, options, Some(allowed), wider, wider.max(80))?;
             if walked.hits.len() >= wanted {
                 return Ok(walked.hits);
             }
@@ -1297,8 +1474,16 @@ impl HnswIndex {
         crate::search::vector_search_among_until(engine, shadow, query, options, &ids, deadline)
     }
 
-    /// One walk of `width` candidates, admitted and ranked, with how many of
-    /// its candidates the filter admitted.
+    /// One walk of `width` candidates with beam width `ef`, admitted and
+    /// ranked, with how many of its candidates the filter admitted.
+    ///
+    /// When the graph is fresh (`self.built_generation == Some(current_gen)`),
+    /// candidates are re-scored directly in RAM via `Point::get_v()` and only
+    /// the winning `<= k` rows are hydrated from storage in a single
+    /// generation-checked read transaction. If a write raced, or the graph is
+    /// stale or reloaded from a disk snapshot, falls back to raw-BSON
+    /// candidate scoring and lightweight winner hydration.
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         engine: &Engine,
@@ -1307,32 +1492,168 @@ impl HnswIndex {
         options: &SearchOptions,
         allowed: Option<&HashSet<DocId>>,
         width: usize,
+        ef: usize,
     ) -> Result<Walked> {
-        let keys = self.search_keys(query, width)?;
-        let candidates = keys.len();
+        let candidate_ids = self.search_ids_with_ef(query, width, ef)?;
+        let candidates = candidate_ids.len();
 
-        let ids: Vec<DocId> = keys
-            .into_iter()
-            .filter(|key| allowed.is_none_or(|a| may_hold(a, key)))
-            .map(DocId::String)
-            .collect();
-        let records = engine.get_vectors_by_ids(shadow, &ids)?;
-
-        let mut hits = Vec::with_capacity(records.len());
-        for record in records.into_iter().flatten() {
-            if !crate::search::admitted(allowed, &record) {
-                continue;
+        let fresh_gen = self.built_generation.filter(|&g| g == engine.vector_generation(shadow.id));
+        if let Some(built_gen) = fresh_gen
+            && self.points.len() == self.keys.len()
+            && self.sources.len() == self.keys.len()
+            && self.chunks.len() == self.keys.len()
+        {
+            struct InRamCandidate {
+                graph_id: usize,
+                source: DocId,
+                chunk: u32,
+                score: f32,
             }
-            hits.push(Hit {
-                score: similarity(query, &record.vector, self.metric),
-                id: record.source,
-                chunk: record.chunk,
-                text: record.text,
-                source_oldest: record.source_oldest,
-            });
+            impl crate::search::Rankable for InRamCandidate {
+                fn score(&self) -> f32 {
+                    self.score
+                }
+                fn source(&self) -> &DocId {
+                    &self.source
+                }
+                fn chunk(&self) -> u32 {
+                    self.chunk
+                }
+            }
+
+            let mut top: crate::search::TopK<InRamCandidate> = crate::search::TopK::new(options);
+            let mut admitted = 0usize;
+            for &id in &candidate_ids {
+                if let Some(allowed) = allowed
+                    && !allowed.contains(&self.sources[id])
+                {
+                    continue;
+                }
+                let Some(point) = self.points[id].as_deref() else {
+                    continue;
+                };
+                admitted += 1;
+                let score = similarity(query, point.get_v(), self.metric);
+                if !top.would_consider(score) {
+                    continue;
+                }
+                top.offer(InRamCandidate {
+                    graph_id: id,
+                    source: self.sources[id].clone(),
+                    chunk: self.chunks[id],
+                    score,
+                });
+            }
+            let winners = top.into_items();
+            let winner_ids: Vec<DocId> =
+                winners.iter().map(|c| DocId::String(self.keys[c.graph_id].clone())).collect();
+            if let Some(hydrated) =
+                engine.hydrate_vector_hits_by_ids(shadow, &winner_ids, Some(built_gen))?
+            {
+                let mut hits = Vec::with_capacity(hydrated.len());
+                for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
+                    if let Some(hit) = maybe_hit {
+                        hits.push(Hit {
+                            id: hit.source,
+                            score: winner.score,
+                            chunk: hit.chunk,
+                            text: hit.text,
+                            source_oldest: hit.source_oldest,
+                        });
+                    }
+                }
+                return Ok(Walked { hits, admitted, candidates });
+            }
         }
-        let admitted = hits.len();
-        Ok(Walked { hits: crate::search::rank_hits(hits, options), admitted, candidates })
+
+        // Stale, reloaded from snapshot, or concurrent write raced: score
+        // candidates via raw BSON and hydrate only the winning `<= k` rows.
+        struct FallbackCandidate {
+            stored_key: Vec<u8>,
+            source: DocId,
+            chunk: u32,
+            score: f32,
+        }
+        impl crate::search::Rankable for FallbackCandidate {
+            fn score(&self) -> f32 {
+                self.score
+            }
+            fn source(&self) -> &DocId {
+                &self.source
+            }
+            fn chunk(&self) -> u32 {
+                self.chunk
+            }
+        }
+        struct FallbackState {
+            top: crate::search::TopK<FallbackCandidate>,
+            scratch: Vec<f32>,
+            admitted: usize,
+        }
+
+        let ids: Vec<DocId> = candidate_ids
+            .into_iter()
+            .filter_map(|id| self.keys.get(id))
+            .filter(|key| allowed.is_none_or(|a| may_hold(a, key)))
+            .map(|key| DocId::String(key.clone()))
+            .collect();
+
+        let state = FallbackState {
+            top: crate::search::TopK::new(options),
+            scratch: Vec::with_capacity(query.len()),
+            admitted: 0,
+        };
+        let (admitted, hydrated) = engine.score_vectors_by_ids_and_hydrate(
+            shadow,
+            &ids,
+            state,
+            |state, raw| {
+                if !raw.is_admitted(allowed) {
+                    return Ok(true);
+                }
+                match raw.decode_vector_into(Some(query.len()), &mut state.scratch) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(true),
+                    Err(e) => {
+                        tracing::warn!(
+                            collection = %shadow.name,
+                            document = %raw.display_id(),
+                            error = %e,
+                            "skipping a document in a vector collection that is not a vector record"
+                        );
+                        return Ok(true);
+                    }
+                }
+                state.admitted += 1;
+                let score = similarity(query, &state.scratch, self.metric);
+                if !state.top.would_consider(score) {
+                    return Ok(true);
+                }
+                state.top.offer(FallbackCandidate {
+                    stored_key: raw.stored_key().to_vec(),
+                    source: raw.source(),
+                    chunk: raw.chunk(),
+                    score,
+                });
+                Ok(true)
+            },
+            |state| {
+                let winners: Vec<(Vec<u8>, f32)> =
+                    state.top.into_items().into_iter().map(|c| (c.stored_key, c.score)).collect();
+                Ok((state.admitted, winners))
+            },
+        )?;
+        let hits = hydrated
+            .into_iter()
+            .map(|(score, hit)| Hit {
+                id: hit.source,
+                score,
+                chunk: hit.chunk,
+                text: hit.text,
+                source_oldest: hit.source_oldest,
+            })
+            .collect();
+        Ok(Walked { hits, admitted, candidates })
     }
 }
 
@@ -2220,7 +2541,7 @@ mod tests {
 
         let allowed: HashSet<DocId> = (0..50).map(|i| DocId::Int64(i * 100)).collect();
         let fixed = index
-            .walk(&engine, &shadow, &pseudo_random(90_000, DIM), &options, Some(&allowed), 320)
+            .walk(&engine, &shadow, &pseudo_random(90_000, DIM), &options, Some(&allowed), 320, 320)
             .unwrap()
             .hits;
         assert!(fixed.len() < 10, "the precondition: a fixed walk is short here ({})", fixed.len());
@@ -2286,7 +2607,7 @@ mod tests {
                 let allowed: HashSet<DocId> =
                     (0..admitted).map(|i| DocId::Int64((i * step) as i64)).collect();
                 let hits = index
-                    .walk(&engine, &shadow, &query, &options, Some(&allowed), 320)
+                    .walk(&engine, &shadow, &query, &options, Some(&allowed), 320, 320)
                     .unwrap()
                     .hits
                     .len();
@@ -2332,7 +2653,8 @@ mod tests {
         .collect();
         let mut allowed: HashSet<DocId> = ranked[..3].iter().cloned().collect();
         allowed.extend(ranked[1_400..].iter().cloned());
-        let walked = index.walk(&engine, &shadow, &query, &options, Some(&allowed), 320).unwrap();
+        let walked =
+            index.walk(&engine, &shadow, &query, &options, Some(&allowed), 320, 320).unwrap();
         assert!((1..10).contains(&walked.admitted), "the precondition: {}", walked.admitted);
         let (retries, fallbacks) =
             (FILTERED_RETRIES.with(|n| n.get()), KEYED_FALLBACKS.with(|n| n.get()));
@@ -2376,7 +2698,8 @@ mod tests {
         .collect();
         let allowed: HashSet<DocId> =
             (0..COUNT as i64).map(DocId::Int64).filter(|id| !nearest.contains(id)).collect();
-        let walked = index.walk(&engine, &shadow, &query, &options, Some(&allowed), 1_280).unwrap();
+        let walked =
+            index.walk(&engine, &shadow, &query, &options, Some(&allowed), 1_280, 1_280).unwrap();
         assert_eq!(
             walked.admitted, 0,
             "the precondition: four times the floor finds none admitted"
@@ -2479,7 +2802,7 @@ mod tests {
         .map(|h| h.id)
         .collect();
         let far: HashSet<DocId> = allowed.difference(&nearest).cloned().collect();
-        let walked = index.walk(&engine, &shadow, &query, &options, Some(&far), 320).unwrap();
+        let walked = index.walk(&engine, &shadow, &query, &options, Some(&far), 320, 320).unwrap();
         assert_eq!(walked.admitted, 0, "the precondition: the walk finds none admitted");
         let late =
             index.search_with(&engine, &shadow, &query, &options, Some(&far), 0, 0, Some(passed));
@@ -2789,8 +3112,53 @@ mod tests {
                 "{name}: {before} points cut off before linking; points with no layer-0 edge \
                  into them, and points outside the entry point's component, after it"
             );
-            assert!(reach.linked >= before, "{name}: {before} cut off, {} edges", reach.linked);
+            // Below `PARALLEL_BUILD_MIN_VECTORS`, insertion is deterministic and
+            // matches `cut_by_insertion` edge-for-edge; above it, parallel
+            // insertion may itself leave fewer (or zero) cut-off points before
+            // `link_cut_off` runs, while `cut_off(&index) == (0, 0)` still holds.
+            if count < PARALLEL_BUILD_MIN_VECTORS {
+                assert!(reach.linked >= before, "{name}: {before} cut off, {} edges", reach.linked);
+            }
         }
+        // Also verify linking under the parallel build path (`>= PARALLEL_BUILD_MIN_VECTORS`):
+        // 600 identical vectors always cut points off during insertion and must all be linked.
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine.create_collection("app", "docs").unwrap();
+        engine.configure_vectors("app", "docs", config(4)).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+        engine
+            .write_batch(kimmy_storage::WriterHolder::Embedding, |scope| {
+                for i in 0..600 {
+                    let source = DocId::Int64(i as i64);
+                    let record = VectorRecord {
+                        source: source.clone(),
+                        chunk: 0,
+                        source_hlc: Hlc::new(1, 0),
+                        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                        source_epoch: kimmy_core::Epoch::ZERO,
+                        source_lives: Vec::new(),
+                        marker: false,
+                        set: Hlc::new(1, 0),
+                        source_oldest: None,
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        text: String::new(),
+                        config: None,
+                        text_fp: None,
+                    };
+                    let write = kimmy_storage::VectorWrite::encode(
+                        &source,
+                        &ChunkSource::from(&source),
+                        &[record],
+                    )?;
+                    scope.put_vectors(&shadow, write)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (index, reach) = HnswIndex::build_once(&engine, &shadow, Metric::Cosine, 4, 0).unwrap();
+        assert_eq!(cut_off(&index), (0, 0), "parallel repeated vectors must leave 0 cut off");
+        assert!(reach.linked > 0, "parallel repeated vectors should require layer-0 linking");
     }
 
     /// The origin id of `graph`'s entry point, as the library itself dumps
@@ -3425,5 +3793,57 @@ mod tests {
         ] {
             assert_eq!(may_hold(&allowed, &key), expected, "{key}");
         }
+    }
+
+    #[test]
+    fn in_ram_rescoring_falls_back_on_write_and_snapshot_reload() {
+        let (engine, shadow, dir) = setup_bulk(600, 16, 0);
+        let index = HnswIndex::build(&engine, &shadow, Metric::Cosine, 16).unwrap();
+        assert!(index.built_generation.is_some());
+        assert_eq!(index.points.len(), 600);
+        assert!(!index.has_multi_chunk);
+        assert_eq!(cut_off(&index), (0, 0), "parallel build must leave zero cut-off points");
+
+        let options = SearchOptions { k: 5, metric: Metric::Cosine, per_document: 1 };
+        let query = pseudo_random(1, 16); // matches doc 0 exactly
+        let fresh = index.search(&engine, &shadow, &query, &options, None).unwrap();
+        let exact = crate::search::vector_search(&engine, &shadow, &query, &options, None).unwrap();
+        assert_eq!(fresh[0].id, DocId::Int64(0));
+        assert_eq!(fresh[0].score.to_bits(), exact[0].score.to_bits());
+
+        // Reloaded snapshot has `built_generation == None` and uses raw-BSON fallback.
+        let snap = dir.path().join("snap");
+        index.save(&snap).unwrap();
+        let loaded = HnswIndex::load(&snap, Metric::Cosine, 16, shadow.created).unwrap();
+        assert!(loaded.built_generation.is_none());
+        let from_snap = loaded.search(&engine, &shadow, &query, &options, None).unwrap();
+        assert_eq!(from_snap[0].id, DocId::Int64(0));
+        assert_eq!(from_snap[0].score.to_bits(), exact[0].score.to_bits());
+
+        // Overwrite doc 0 with the negated vector -> generation bumps -> fresh in-RAM path
+        // must NOT be used; stale fallback recomputes from storage.
+        let neg_query: Vec<f32> = query.iter().map(|x| -x).collect();
+        let source0 = DocId::Int64(0);
+        let updated = VectorRecord {
+            source: source0.clone(),
+            chunk: 0,
+            source_hlc: Hlc::new(10, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: kimmy_core::Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
+            set: Hlc::new(10, 0),
+            source_oldest: None,
+            vector: neg_query,
+            text: "negated".into(),
+            config: None,
+            text_fp: None,
+        };
+        engine.put_vectors(&shadow, &source0, &[updated]).unwrap();
+        let after_write = index.search(&engine, &shadow, &query, &options, None).unwrap();
+        assert!(
+            after_write.iter().all(|h| h.id != source0 || h.score < 0.0),
+            "stale HNSW graph must re-score updated vector from storage, got: {after_write:?}"
+        );
     }
 }

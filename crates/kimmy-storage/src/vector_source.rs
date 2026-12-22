@@ -783,6 +783,51 @@ impl Engine {
         Ok(Some(SourceRead { stamp: record.stamp, document, oldest, lives }))
     }
 
+    /// [`Self::read_source`] over a batch of document ids in a single read
+    /// transaction, preserving input order.
+    pub fn read_sources(
+        &self,
+        coll: &CollectionMeta,
+        ids: &[DocId],
+        paths: &[String],
+    ) -> Result<Vec<Option<SourceRead>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let field_options = match coll.merge_policy {
+            MergePolicy::Document => None,
+            MergePolicy::Field => Some(self.field_writer(coll)?.options()),
+        };
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = crate::docs::doc_key(id)?;
+            let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
+                out.push(None);
+                continue;
+            };
+            let (record, oldest, lives) = match coll.merge_policy {
+                MergePolicy::Document => {
+                    let record = codec::decode_doc_record(raw.value())?;
+                    let oldest = Some(record.stamp.hlc);
+                    (record, oldest, Vec::new())
+                }
+                MergePolicy::Field => {
+                    let record = codec::decode_doc_record_with_meta(raw.value())?;
+                    let state = field_write::load(record.meta.as_deref())?;
+                    let oldest = source_oldest(&state, paths);
+                    let options = field_options.as_ref().expect("field policy options");
+                    let lives = state.alive(options).into_iter().map(life_stamp).collect();
+                    (record, oldest, lives)
+                }
+            };
+            let document = record.document()?;
+            out.push(Some(SourceRead { stamp: record.stamp, document, oldest, lives }));
+        }
+        Ok(out)
+    }
+
     /// Read the stored merge state of `source` in `parent` inside `txn`, for the ended-life test
     /// and life inspection. Works for both live documents and tombstones (a `field` tombstone keeps
     /// its merge state). Returns `None` for a `document` collection, a missing record, or a bare

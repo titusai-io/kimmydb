@@ -716,6 +716,27 @@ impl Engine {
         }
     }
 
+    /// Whether each document in `ids` is currently live (present and not
+    /// tombstoned), answered in a single read transaction from record headers
+    /// without copying or decoding document bodies.
+    pub fn are_documents_live(&self, coll: &CollectionMeta, ids: &[&DocId]) -> Result<Vec<bool>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let mut live = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = doc_key(id)?;
+            let is_live = match docs.get((coll.id.0, key.as_slice()))? {
+                Some(raw) => codec::doc_record_is_live(raw.value())?,
+                None => false,
+            };
+            live.push(is_live);
+        }
+        Ok(live)
+    }
+
     pub fn count(&self, coll: &CollectionMeta, scope: WalkScope) -> Result<u64> {
         let mut n = 0;
         self.for_each_doc(coll, scope, |_, _| {
