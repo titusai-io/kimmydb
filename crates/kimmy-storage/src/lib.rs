@@ -604,8 +604,9 @@ pub use hold_meter::{
     ServeSnapshot, ServeWalk, WalkPath,
 };
 pub use index::{
-    CandidateOrder, CoveredIndexScan, Dropped, IndexScan, IndexScanOutcome, KeyHold, ScanExtras,
-    UnkeyedPage,
+    CandidateOrder, CoveredExactKey, CoveredExactPageOutcome, CoveredExactPageParams,
+    CoveredIndexScan, Dropped, INLINE_COVERED_FIND_CAP, INLINE_COVERED_FIND_MAX_SCANNED, IndexScan,
+    IndexScanOutcome, KeyHold, ScanExtras, UnkeyedPage,
 };
 pub use join::FloorAdopted;
 pub use late_drop::{

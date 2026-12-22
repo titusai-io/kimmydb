@@ -1274,9 +1274,9 @@ async fn find_docs(
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
     QueryParams(q): QueryParams<FindQuery>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let params = exec::FindParams { limit: q.limit, skip: q.skip, ..Default::default() };
-    Ok(Json(exec::find(&state, &auth, &db, &coll, params)?))
+    exec::find_response(&state, &auth, &db, &coll, params).await
 }
 
 async fn find_docs_post(
@@ -1284,8 +1284,8 @@ async fn find_docs_post(
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<FindRequest>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(exec::find(&state, &auth, &db, &coll, body.into())?))
+) -> Result<Response, ApiError> {
+    exec::find_response(&state, &auth, &db, &coll, body.into()).await
 }
 
 async fn count_docs(
@@ -1294,7 +1294,7 @@ async fn count_docs(
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<FindRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(exec::count(&state, &auth, &db, &coll, body.into())?))
+    Ok(Json(exec::count_async(&state, &auth, &db, &coll, body.into()).await?))
 }
 
 #[derive(Deserialize)]

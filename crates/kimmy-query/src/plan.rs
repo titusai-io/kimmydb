@@ -1272,6 +1272,86 @@ pub fn plan_covered_count(filter: &Filter, indexes: &[IndexMeta]) -> Option<Cove
     best.map(|(plan, _, _)| plan)
 }
 
+/// An exact single-key, covered-filter plan over a secondary index for `find`
+/// (ADR-293).
+///
+/// Every filter clause is an equality on a lossless scalar covering **all**
+/// fields of a single non-multikey index (zero range predicates, zero `$in`,
+/// zero residual predicates). Because `INDEX_ENTRIES` keys are
+/// `(coll_id, index_id, key, doc_key)`, all entries under this single complete
+/// `key` are strictly ordered by `doc_key` (`_id` ascending) and every live
+/// document under that key is guaranteed to match the filter without decoding
+/// the BSON document — provided the storage snapshot re-verifies
+/// `!index.multikey` and absence of `UNKEYED` sentinel entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveredExactFindPlan {
+    pub index_id: u32,
+    pub index_name: String,
+    /// Single encoded complete index key (all fields of `index_id` in order).
+    pub key: Vec<u8>,
+    /// Number of index fields constrained (`== index.fields.len()`).
+    pub fields_used: usize,
+}
+
+/// Plan a bounded, exact single-key covered `find` over a secondary index, or
+/// return `None` when a document filter recheck or multi-key merge is required.
+///
+/// Reuses [`extract_covered_predicates`] and [`usable_partial`] with the strict
+/// requirement: a single non-multikey index whose full field list is pinned by
+/// equality predicates (`prefix.len() == predicates.len() == index.fields.len()`),
+/// yielding one exact key whose entries are already in `_id` ascending order.
+pub fn plan_covered_exact_find(
+    filter: &Filter,
+    indexes: &[IndexMeta],
+) -> Option<CoveredExactFindPlan> {
+    if indexes.is_empty() {
+        return None;
+    }
+    let predicates = extract_covered_predicates(filter)?;
+    if !predicates.values().all(|p| matches!(p, CoveredPredicate::Eq(_))) {
+        return None;
+    }
+    let proven = containment_predicates(filter);
+
+    let mut best: Option<(CoveredExactFindPlan, bool)> = None;
+    for index in indexes {
+        if index.multikey
+            || index.fields.len() != predicates.len()
+            || !usable_partial(index, &proven)
+        {
+            continue;
+        }
+        let mut prefix: Vec<(Bson, bool)> = Vec::with_capacity(index.fields.len());
+        for field in &index.fields {
+            match predicates.get(field.path.as_str()) {
+                Some(CoveredPredicate::Eq(v)) => prefix.push((v.clone(), field.descending)),
+                _ => break,
+            }
+        }
+        if prefix.len() != index.fields.len() {
+            continue;
+        }
+        let Ok(key) = keyenc::encode_compound_ordered(&prefix) else {
+            continue;
+        };
+        let plan = CoveredExactFindPlan {
+            index_id: index.id,
+            index_name: index.name.clone(),
+            key,
+            fields_used: index.fields.len(),
+        };
+        let non_partial = index.partial_filter.is_none();
+        let rank = (non_partial, std::cmp::Reverse(plan.index_id));
+        if best
+            .as_ref()
+            .is_none_or(|(b, b_non_partial)| rank > (*b_non_partial, std::cmp::Reverse(b.index_id)))
+        {
+            best = Some((plan, non_partial));
+        }
+    }
+    best.map(|(plan, _)| plan)
+}
+
 #[cfg(test)]
 mod tests {
     use bson::doc;
@@ -2897,5 +2977,61 @@ mod sort_plan_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn covered_exact_find_plans_single_complete_key_and_rejects_partial_prefix_range_in_multikey() {
+        let idx_a = index(1, vec![field("a", false)]);
+        let idx_ab = index(2, vec![field("a", false), field("b", true)]);
+        let idx_mk = multikey(3, vec![field("m", false)]);
+        let mut idx_partial = index(4, vec![field("p", false)]);
+        idx_partial.partial_filter = Some(doc! { "p": { "$gt": 0 } });
+        let indexes = vec![idx_a.clone(), idx_ab.clone(), idx_mk, idx_partial];
+
+        let exact = |q: bson::Document, idxs: &[IndexMeta]| {
+            plan_covered_exact_find(&crate::filter::parse(&q).unwrap(), idxs)
+        };
+
+        // Single-field exact equality matches idx_a.
+        let p = exact(doc! { "a": "hot" }, &indexes).expect("covered exact");
+        assert_eq!(p.index_id, 1);
+        assert_eq!(p.fields_used, 1);
+        assert_eq!(
+            p.key,
+            keyenc::encode_compound_ordered(&[(Bson::String("hot".into()), false)]).unwrap()
+        );
+
+        // Compound exact equality matches idx_ab (regardless of filter field order).
+        let p2 = exact(doc! { "b": 7i64, "a": "x" }, &indexes).expect("compound exact");
+        assert_eq!(p2.index_id, 2);
+        assert_eq!(p2.fields_used, 2);
+        assert_eq!(
+            p2.key,
+            keyenc::encode_compound_ordered(&[
+                (Bson::String("x".into()), false),
+                (Bson::Int64(7), true),
+            ])
+            .unwrap()
+        );
+
+        // Prefix-only query on compound index (when no single-field index exists) is rejected
+        // because entries under a prefix are ordered by trailing field, not `_id`.
+        assert!(exact(doc! { "a": "x" }, std::slice::from_ref(&idx_ab)).is_none());
+
+        // Range, `$in`, residual predicates, null, array, document, empty filter, and multikey
+        // are all rejected.
+        assert!(exact(doc! { "a": { "$gte": "a" } }, &indexes).is_none());
+        assert!(exact(doc! { "a": { "$in": ["x", "y"] } }, &indexes).is_none());
+        assert!(exact(doc! { "a": "x", "extra": 1 }, &indexes).is_none());
+        assert!(exact(doc! { "a": Bson::Null }, &indexes).is_none());
+        assert!(exact(doc! { "a": [1, 2] }, &indexes).is_none());
+        assert!(exact(doc! { "a": { "nested": 1 } }, &indexes).is_none());
+        assert!(exact(doc! {}, &indexes).is_none());
+        assert!(exact(doc! { "m": 1 }, &indexes).is_none());
+
+        // Partial index is used only when the filter proves containment.
+        assert!(exact(doc! { "p": 5 }, &indexes).is_some());
+        assert!(exact(doc! { "p": 0 }, &indexes).is_none());
+        assert!(exact(doc! { "p": -1 }, &indexes).is_none());
     }
 }

@@ -920,6 +920,29 @@ mod tests {
                 let scan = crate::CoveredIndexScan { index_id: index.id, ranges: &ranges };
                 e.count_index_covered(c, &scan, WalkScope::Request).map(drop)
             }),
+            // covers: index::Engine::read_covered_exact_page, index::has_entries_at
+            ("read_covered_exact_page", |e, c| {
+                let index = c.index("by_u").unwrap();
+                let key = kimmy_core::keyenc::encode(&bson::Bson::Int64(1)).unwrap();
+                let params = crate::CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: 10,
+                    stamps: false,
+                    asked: &[],
+                    continuable: true,
+                };
+                e.read_covered_exact_page(
+                    "shop",
+                    "orders",
+                    params,
+                    WalkScope::Request,
+                    |_| Some(crate::CoveredExactKey { index_id: index.id, key }),
+                    |_, _, _| Ok(()),
+                )
+                .map(drop)
+            }),
             // covers: index::has_entries_at, index::Walk::in_reverse_index_order
             ("in_reverse_index_order", |e, c| {
                 candidates(

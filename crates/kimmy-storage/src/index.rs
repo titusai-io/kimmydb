@@ -2681,6 +2681,65 @@ pub struct CoveredIndexScan<'a> {
     pub ranges: &'a [(Vec<u8>, Vec<u8>)],
 }
 
+/// Hard cap on `skip + limit` for the inline covered exact-key `find` fast path
+/// (ADR-293). Queries above this window fall back to the general `blocking(...)`
+/// scan path so a Tokio worker is never held for a large page.
+pub const INLINE_COVERED_FIND_CAP: usize = 256;
+
+/// Maximum `INDEX_ENTRIES` rows [`Engine::read_covered_exact_page`] may scan
+/// (including tombstones or gaps) before bailing out cleanly to the general
+/// `blocking(...)` path.
+pub const INLINE_COVERED_FIND_MAX_SCANNED: usize = 4 * INLINE_COVERED_FIND_CAP;
+
+/// The single complete index key chosen by a caller's planner inside
+/// [`Engine::read_covered_exact_page`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveredExactKey {
+    pub index_id: u32,
+    /// Single encoded complete index key covering all fields of `index_id`.
+    pub key: Vec<u8>,
+}
+
+/// Parameters for [`Engine::read_covered_exact_page`].
+#[derive(Clone, Copy, Debug)]
+pub struct CoveredExactPageParams<'a> {
+    /// Exclusive `_id` document-key bound from a cursor, if resuming.
+    pub after: Option<&'a [u8]>,
+    /// Swap-register binding stamp carried by the cursor, if any. When `after`
+    /// is `Some` and this disagrees with `resolved.visible`, the fast path bails
+    /// out so the caller's cursor-standing check produces the exact `400`/`503`.
+    pub cursor_bound_at: Option<Stamp>,
+    /// Number of matching live documents to skip before emitting to the visitor.
+    pub skip: usize,
+    /// Maximum number of live documents to emit to the visitor.
+    pub limit: usize,
+    /// Whether to compute header-only [`crate::docs::Seen`] metadata per emitted document.
+    pub stamps: bool,
+    /// Write stamps requested by `covers` (consulted only when `stamps` is `true`).
+    pub asked: &'a [Stamp],
+    /// Whether the caller needs `last_doc_key` for `nextCursor` (when `count == limit`).
+    pub continuable: bool,
+}
+
+/// Outcome of [`Engine::read_covered_exact_page`].
+#[derive(Debug)]
+pub enum CoveredExactPageOutcome {
+    /// Fast path completed inside a single read snapshot.
+    Served {
+        resolved: crate::Resolved,
+        /// Number of live documents emitted to the visitor (`<= limit`).
+        count: usize,
+        /// Encoded `doc_key` of the last emitted document, captured once when
+        /// `continuable && count == limit` so `nextCursor` avoids re-encoding `_id`.
+        last_doc_key: Option<Vec<u8>>,
+    },
+    /// Fast path declined or bailed out (no covering exact index, multikey,
+    /// unkeyed entries present, vector shadow, mismatched cursor binding, window
+    /// above cap, or scanned-entry cap exceeded). Carries the already-resolved
+    /// collection so the caller can fall back without a second `resolve`.
+    Fallback(crate::Resolved),
+}
+
 /// The order an index scan delivers its candidates in.
 #[derive(Clone, Copy, Debug)]
 pub enum CandidateOrder<'a> {
@@ -3577,6 +3636,119 @@ impl crate::Engine {
             }
         }
         Ok(Some(total))
+    }
+
+    /// Execute a bounded, single-snapshot, covered exact-key `find` page directly
+    /// from `INDEX_ENTRIES` and `DOCS` without copying or decoding `bson::Document`s
+    /// (ADR-293).
+    ///
+    /// Opens ONE `ReadTransaction`, resolves `(db, coll)` via [`Self::resolve_in`],
+    /// asks `plan` for a single complete key against that exact snapshot's
+    /// [`crate::CollectionMeta`], re-verifies `!index.multikey` and absence of
+    /// `SENTINELS` (`UNKEYED`), and streams live raw BSON slices (`&[u8]`) directly
+    /// into `visit` in ascending `doc_key` (`_id`) order.
+    ///
+    /// Returns [`CoveredExactPageOutcome::Fallback`] with the already-resolved
+    /// collection if any precondition fails or if more than
+    /// [`INLINE_COVERED_FIND_MAX_SCANNED`] entries are scanned (for example due to
+    /// tombstones), so the caller falls back cleanly to the general `blocking(...)`
+    /// path without a second collection resolve.
+    pub fn read_covered_exact_page<P, F>(
+        &self,
+        db: &str,
+        coll: &str,
+        params: CoveredExactPageParams<'_>,
+        scope: WalkScope,
+        plan: P,
+        mut visit: F,
+    ) -> Result<CoveredExactPageOutcome>
+    where
+        P: FnOnce(&crate::CollectionMeta) -> Option<CoveredExactKey>,
+        F: FnMut(&[u8], &[u8], Option<crate::docs::Seen>) -> Result<()>,
+    {
+        use std::ops::Bound;
+
+        let window = params.skip.saturating_add(params.limit);
+        let txn = self.db().begin_read()?;
+        let resolved = self.resolve_in(&txn, db, coll)?;
+
+        if window > INLINE_COVERED_FIND_CAP
+            || kimmy_core::vector_meta::is_shadow(&resolved.meta.name)
+            || (params.after.is_some() && params.cursor_bound_at != resolved.visible)
+        {
+            return Ok(CoveredExactPageOutcome::Fallback(resolved));
+        }
+
+        let Some(spec) = plan(&resolved.meta) else {
+            return Ok(CoveredExactPageOutcome::Fallback(resolved));
+        };
+
+        let Some(index) = resolved.meta.index_by_id(spec.index_id) else {
+            return Ok(CoveredExactPageOutcome::Fallback(resolved));
+        };
+        if index.multikey {
+            return Ok(CoveredExactPageOutcome::Fallback(resolved));
+        }
+
+        let entries = open_walk_table(&txn, tables::INDEX_ENTRIES, self.walk(scope))?;
+        for sentinel in SENTINELS {
+            if has_entries_at(&entries, resolved.meta.id, spec.index_id, sentinel)? {
+                return Ok(CoveredExactPageOutcome::Fallback(resolved));
+            }
+        }
+
+        if params.limit == 0 {
+            return Ok(CoveredExactPageOutcome::Served { resolved, count: 0, last_doc_key: None });
+        }
+
+        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        let coll_id = resolved.meta.id.0;
+        let next_key = key_after(&spec.key);
+        let start = match params.after {
+            Some(after) => Bound::Excluded((coll_id, spec.index_id, spec.key.as_slice(), after)),
+            None => Bound::Included((coll_id, spec.index_id, spec.key.as_slice(), [].as_slice())),
+        };
+        let end = Bound::Excluded((coll_id, spec.index_id, next_key.as_slice(), [].as_slice()));
+
+        let mut scanned = 0usize;
+        let mut seen_live = 0usize;
+        let mut page_count = 0usize;
+        let mut last_doc_key: Option<Vec<u8>> = None;
+
+        for entry in entries.range((start, end))? {
+            let (found, _) = entry?;
+            scanned += 1;
+            if scanned > INLINE_COVERED_FIND_MAX_SCANNED {
+                return Ok(CoveredExactPageOutcome::Fallback(resolved));
+            }
+            let (_, _, _, doc_key) = found.value();
+            let Some(raw) = docs.get((coll_id, doc_key))? else {
+                continue;
+            };
+            let raw_bytes = raw.value();
+            let Some(body) = crate::codec::doc_record_live_body(raw_bytes)? else {
+                continue;
+            };
+            seen_live += 1;
+            if seen_live <= params.skip {
+                continue;
+            }
+            let doc_seen = if params.stamps {
+                Some(crate::codec::doc_record_seen_raw(raw_bytes, params.asked)?)
+            } else {
+                None
+            };
+            visit(doc_key, body, doc_seen)?;
+            page_count += 1;
+            if page_count == params.limit {
+                if params.continuable {
+                    last_doc_key = Some(doc_key.to_vec());
+                }
+                break;
+            }
+        }
+
+        Ok(CoveredExactPageOutcome::Served { resolved, count: page_count, last_doc_key })
     }
 }
 
@@ -7372,5 +7544,206 @@ mod clearing {
             txn.commit().unwrap();
         }
         assert_eq!(engine.count_index_covered(&coll2, &scan2, WalkScope::Request).unwrap(), None);
+    }
+
+    #[test]
+    fn read_covered_exact_page_streams_raw_bson_handles_cursors_stamps_and_bails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine.create_collection("app", "events").unwrap();
+        let idx = engine
+            .create_index(
+                "app",
+                "events",
+                vec![IndexField { path: "tenant".into(), descending: false }],
+                false,
+                None,
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "events").unwrap();
+        for i in 0..10i64 {
+            let tenant = if i % 2 == 0 { "acme" } else { "other" };
+            engine.insert(&coll, doc! { "_id": i, "tenant": tenant, "v": i * 10 }).unwrap();
+        }
+        // Delete one matching doc so a tombstone sits in `DOCS` if any stale entry exists.
+        engine.delete(&coll, &DocId::Int64(4)).unwrap();
+
+        let key_acme = keyenc::encode(&Bson::String("acme".into())).unwrap();
+
+        // Page 1: limit 2, continuable, with stamps. Live matching ids are [0, 2, 6, 8].
+        let mut page1_ids = Vec::new();
+        let mut page1_stamps = Vec::new();
+        let outcome = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: 2,
+                    stamps: true,
+                    asked: &[],
+                    continuable: true,
+                },
+                WalkScope::Request,
+                |meta| {
+                    meta.index_by_id(idx.id)
+                        .map(|_| CoveredExactKey { index_id: idx.id, key: key_acme.clone() })
+                },
+                |_doc_key, body, seen| {
+                    let doc: Document = bson::deserialize_from_slice(body).unwrap();
+                    page1_ids.push(doc.get_i64("_id").unwrap());
+                    page1_stamps.push(seen.expect("stamps requested"));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let last_key = match outcome {
+            CoveredExactPageOutcome::Served { count, last_doc_key, .. } => {
+                assert_eq!(count, 2);
+                last_doc_key.expect("continuable full page emits last_doc_key")
+            }
+            CoveredExactPageOutcome::Fallback(_) => panic!("expected fast path"),
+        };
+        assert_eq!(page1_ids, vec![0, 2]);
+        assert_eq!(page1_stamps.len(), 2);
+
+        // Page 2 resuming strictly after `last_key`: yields [6, 8] and `last_doc_key`.
+        let mut page2_ids = Vec::new();
+        let outcome2 = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: Some(&last_key),
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: 5,
+                    stamps: false,
+                    asked: &[],
+                    continuable: true,
+                },
+                WalkScope::Request,
+                |_| Some(CoveredExactKey { index_id: idx.id, key: key_acme.clone() }),
+                |_doc_key, body, seen| {
+                    assert!(seen.is_none());
+                    let doc: Document = bson::deserialize_from_slice(body).unwrap();
+                    page2_ids.push(doc.get_i64("_id").unwrap());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        match outcome2 {
+            CoveredExactPageOutcome::Served { count, last_doc_key, .. } => {
+                assert_eq!(count, 2);
+                assert!(last_doc_key.is_none(), "short page emits no cursor");
+            }
+            CoveredExactPageOutcome::Fallback(_) => panic!("expected fast path"),
+        }
+        assert_eq!(page2_ids, vec![6, 8]);
+
+        // Skip + limit within cap works; window > cap bails to Fallback.
+        let mut skipped_ids = Vec::new();
+        let outcome_skip = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 1,
+                    limit: 2,
+                    stamps: false,
+                    asked: &[],
+                    continuable: false,
+                },
+                WalkScope::Request,
+                |_| Some(CoveredExactKey { index_id: idx.id, key: key_acme.clone() }),
+                |_doc_key, body, _| {
+                    let doc: Document = bson::deserialize_from_slice(body).unwrap();
+                    skipped_ids.push(doc.get_i64("_id").unwrap());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome_skip, CoveredExactPageOutcome::Served { count: 2, .. }));
+        assert_eq!(skipped_ids, vec![2, 6]);
+
+        let over_cap = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: INLINE_COVERED_FIND_CAP + 1,
+                    stamps: false,
+                    asked: &[],
+                    continuable: true,
+                },
+                WalkScope::Request,
+                |_| Some(CoveredExactKey { index_id: idx.id, key: key_acme.clone() }),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(over_cap, CoveredExactPageOutcome::Fallback(_)));
+
+        // Pathological stale/tombstone entries past INLINE_COVERED_FIND_MAX_SCANNED bail cleanly.
+        {
+            let txn = engine.begin_write(WriterHolder::Write).unwrap();
+            {
+                let mut entries = txn.open_table(tables::INDEX_ENTRIES).unwrap();
+                for n in 1000..(1000 + INLINE_COVERED_FIND_MAX_SCANNED as i64 + 5) {
+                    let dk = doc_key_for(&DocId::Int64(n)).unwrap();
+                    entries
+                        .insert((coll.id.0, idx.id, key_acme.as_slice(), dk.as_slice()), ())
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let bailed_cap = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: 10,
+                    stamps: false,
+                    asked: &[],
+                    continuable: true,
+                },
+                WalkScope::Request,
+                |_| Some(CoveredExactKey { index_id: idx.id, key: key_acme.clone() }),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(bailed_cap, CoveredExactPageOutcome::Fallback(_)));
+
+        // Flipping index to multikey causes immediate Fallback.
+        engine.insert(&coll, doc! { "_id": 50i64, "tenant": ["acme", "beta"] }).unwrap();
+        let bailed_mk = engine
+            .read_covered_exact_page(
+                "app",
+                "events",
+                CoveredExactPageParams {
+                    after: None,
+                    cursor_bound_at: None,
+                    skip: 0,
+                    limit: 2,
+                    stamps: false,
+                    asked: &[],
+                    continuable: true,
+                },
+                WalkScope::Request,
+                |_| Some(CoveredExactKey { index_id: idx.id, key: key_acme.clone() }),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(bailed_mk, CoveredExactPageOutcome::Fallback(_)));
     }
 }
