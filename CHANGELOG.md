@@ -10,6 +10,14 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## 0.70.1 - 2026-12-22
+
+A no-wipe patch: the storage schema stays **17**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. Upgrades in place from 0.70.0, 0.69.x, or 0.68.x (0.68.x performs the schema 16 -> 17 upgrade on startup). Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
+
+### Fixed
+
+- **Inline `Durability::Immediate` commits for uncontended and wave-tail writers under `storage.durability = "coalesced"` ([ADR-291](docs/decisions.md#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode)).** In `0.70.0`, every `coalesced` transaction committed non-durably (`Durability::None`) and immediately opened a second `Durability::Immediate` `META` flush transaction (`durability_flush`) even when no other writer was active or queued, emitting extra CoW pages per fsync and roughly doubling disk write I/O on low-concurrency workloads and sequential drop purges. `WriteTxn::commit` now upgrades the transaction inline to `Durability::Immediate` whenever `!force_full_window` and `active_writers == 1`, eliminating the synthetic `META` transaction for solo writes and draining the tail of concurrent waves in one durable commit that carries all pending non-durable tickets (`<= c.issued`) to disk before releasing `writer_gate` and waking waiters. Closed two barrier-leader races in `wait_for_flush` and `flush_now` so a leader whose ticket was already flushed inline returns immediately without running a redundant `META` transaction, while preserving `kimmy_commits_grouped_total` for commits that skipped their own fsync and rode a shared flush.
+
 ## 0.70.0 - 2026-12-22
 
 **Read before upgrading**

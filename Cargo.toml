@@ -26,7 +26,7 @@ members = [
 exclude = ["fuzz", "vendor/hnsw_rs"]
 
 [workspace.package]
-version = "0.70.0"
+version = "0.70.1"
 edition = "2024"
 rust-version = "1.99"
 license = "AGPL-3.0-only"
