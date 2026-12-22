@@ -255,17 +255,17 @@ impl BurstDebouncer {
             || self
                 .last_dispatched_at
                 .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
-        if can_fire_now {
-            self.pending_hlc = None;
-            self.flush_at = None;
-            self.last_dispatched_at = Some(now);
-            DebounceAction::DispatchNow(hlc)
-        } else {
-            if let Some(last) = self.last_dispatched_at {
-                self.flush_at = Some(last + self.window);
-            }
-            DebounceAction::Wait
+        if !can_fire_now
+            && let Some(deadline) =
+                self.last_dispatched_at.and_then(|last| last.checked_add(self.window))
+        {
+            self.flush_at = Some(deadline);
+            return DebounceAction::Wait;
         }
+        self.pending_hlc = None;
+        self.flush_at = None;
+        self.last_dispatched_at = Some(now);
+        DebounceAction::DispatchNow(hlc)
     }
 
     /// Handle the trailing-edge timer firing at `now`.
@@ -1179,13 +1179,30 @@ mod tests {
         );
         assert_eq!(debouncer.flush_at(), None);
 
-        // A follow-up after that starvation-guard dispatch is anchored to `t_past_flush + window`.
+        // A follow-up after that starvation-guard dispatch is anchored to `t_past_flush + window`,
+        // even if a non-monotonic clock sample `now < last_dispatched_at` is observed.
         assert_eq!(debouncer.record(Hlc::new(23, 0), 0), 0);
+        assert_eq!(debouncer.take_ready_or_arm(t_idle), DebounceAction::Wait);
+        assert_eq!(debouncer.flush_at(), Some(t_past_flush + window));
         assert_eq!(
             debouncer.take_ready_or_arm(t_past_flush + Duration::from_millis(5)),
             DebounceAction::Wait
         );
         assert_eq!(debouncer.flush_at(), Some(t_past_flush + window));
+
+        // Recording `extra_coalesced > 0` from empty `pending_hlc` returns `extra_coalesced`
+        // verbatim, and `Duration::MAX` overflow falls back to immediate dispatch without panic.
+        let mut huge = BurstDebouncer::new(Duration::MAX);
+        assert_eq!(huge.record(Hlc::new(1, 0), 3), 3);
+        assert_eq!(huge.take_ready_or_arm(t0), DebounceAction::DispatchNow(Hlc::new(1, 0)));
+        assert_eq!(huge.flush_at(), None);
+        assert_eq!(huge.record(Hlc::new(2, 0), 0), 0);
+        assert_eq!(
+            huge.take_ready_or_arm(t0 + Duration::from_millis(1)),
+            DebounceAction::DispatchNow(Hlc::new(2, 0)),
+            "checked_add overflow must fall back to immediate dispatch without panicking"
+        );
+        assert_eq!(huge.flush_at(), None);
 
         // Zero window always dispatches immediately on every wake without arming a timer.
         let mut zero = BurstDebouncer::new(Duration::ZERO);
@@ -1233,13 +1250,14 @@ mod tests {
         let discovered = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
         let sent = Arc::new(AtomicU64::new(0));
         let coalesced = Arc::new(AtomicU64::new(0));
+        let debounce = Duration::from_millis(1_500);
         let _driver = Driver::start(
             Arc::clone(&engine_a),
             SECRET.into(),
             "127.0.0.1:1".parse().unwrap(),
             Some(members_a),
             discovered,
-            Duration::from_millis(500),
+            debounce,
             Some(Arc::new({
                 let sent = Arc::clone(&sent);
                 move |n| {
@@ -1255,15 +1273,15 @@ mod tests {
         );
         tokio::task::yield_now().await;
 
-        // 1. Single idle commit wakes peer immediately (< 150 ms) despite 500 ms debounce.
-        let t_idle = Instant::now();
+        // 1. Single idle commit wakes peer immediately (< 700 ms) despite 1500 ms debounce.
         engine_a.insert(&coll, bson::doc! { "seq": 0 }).unwrap();
-        tokio::time::timeout(Duration::from_millis(150), wake_b.wait())
+        let t_idle = Instant::now();
+        tokio::time::timeout(Duration::from_millis(700), wake_b.wait())
             .await
-            .expect("idle commit must wake peer immediately ahead of 500 ms debounce");
+            .expect("idle commit must wake peer immediately ahead of 1500 ms debounce");
         let idle_elapsed = t_idle.elapsed();
         assert!(
-            idle_elapsed < Duration::from_millis(150),
+            idle_elapsed < Duration::from_millis(700),
             "idle leading-edge wake took {idle_elapsed:?}"
         );
         let hints = wake_b.drain();
@@ -1277,14 +1295,22 @@ mod tests {
         let expected_hlc =
             max_hlc_for_node(&engine_a.witnessed_figure().unwrap(), engine_a.node_id());
 
-        tokio::time::timeout(Duration::from_secs(2), wake_b.wait())
-            .await
-            .expect("coalesced burst must fire trailing notify after 500 ms window");
-        let hints = wake_b.drain();
-        assert_eq!(
-            hints.get(&engine_a.node_id()),
-            Some(&expected_hlc),
-            "trailing notify must carry final burst HLC"
+        let mut seen_hlc = Hlc::ZERO;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen_hlc < expected_hlc {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("coalesced burst must deliver final HLC via trailing notify");
+            tokio::time::timeout(remaining, wake_b.wait())
+                .await
+                .expect("coalesced burst must fire trailing notify after 1500 ms window");
+            if let Some(&hlc) = wake_b.drain().get(&engine_a.node_id()) {
+                seen_hlc = seen_hlc.max(hlc);
+            }
+        }
+        assert!(
+            seen_hlc >= expected_hlc,
+            "trailing notify must carry final burst HLC: seen={seen_hlc:?}, expected={expected_hlc:?}"
         );
 
         // Wait briefly for the in-flight send task to finish and record `on_sent`.

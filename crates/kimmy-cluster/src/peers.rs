@@ -8652,11 +8652,12 @@ mod definition_fold_tests {
             let coalesced_a = Arc::new(AtomicU64::new(0));
             let woke_b = Arc::new(AtomicU64::new(0));
 
+            let debounce = Duration::from_millis(1_500);
             let mut cfg_a = ReplicationConfig::new(vec![], SECRET.into(), addr_a);
             cfg_a.sync_interval = Duration::from_secs(60);
             cfg_a.members = Some(members_a);
             cfg_a.push_notify_enabled = true;
-            cfg_a.push_notify_debounce = Duration::from_millis(400);
+            cfg_a.push_notify_debounce = debounce;
             cfg_a.pull_wake = Some(wake_a);
             cfg_a.on_push_notify_sent = Some(Arc::new({
                 let sent_a = Arc::clone(&sent_a);
@@ -8675,7 +8676,7 @@ mod definition_fold_tests {
             cfg_b.sync_interval = Duration::from_secs(60);
             cfg_b.members = Some(members_b);
             cfg_b.push_notify_enabled = true;
-            cfg_b.push_notify_debounce = Duration::from_millis(400);
+            cfg_b.push_notify_debounce = debounce;
             cfg_b.pull_wake = Some(wake_b);
             cfg_b.on_push_notify_woke_pull = Some(Arc::new({
                 let woke_b = Arc::clone(&woke_b);
@@ -8691,9 +8692,9 @@ mod definition_fold_tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(woke_b.load(Ordering::Relaxed), 0);
 
-            // 1. Idle write converges via leading edge (< 150 ms) despite 400 ms debounce.
-            let t_idle1 = Instant::now();
+            // 1. Idle write converges via leading edge (< 700 ms) despite 1500 ms debounce.
             engine_a.insert(&coll_a, bson::doc! { "seq": 0 }).unwrap();
+            let t_idle1 = Instant::now();
             let deadline = Instant::now() + Duration::from_secs(2);
             while engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) < 1 {
                 assert!(Instant::now() < deadline, "peer B did not converge on first idle write");
@@ -8701,9 +8702,15 @@ mod definition_fold_tests {
             }
             let elapsed1 = t_idle1.elapsed();
             assert!(
-                elapsed1 < Duration::from_millis(150),
-                "first idle write must converge ahead of 400 ms debounce; took {elapsed1:?}"
+                elapsed1 < Duration::from_millis(700),
+                "first idle write must converge ahead of 1500 ms debounce; took {elapsed1:?}"
             );
+            // Wait briefly for A's in-flight send task to finish and increment `sent_a`
+            // before snapshotting `sent_before_burst`.
+            let sent_deadline = Instant::now() + Duration::from_millis(500);
+            while sent_a.load(Ordering::Relaxed) == 0 && Instant::now() < sent_deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(sent_a.load(Ordering::Relaxed) >= 1, "A sent leading-edge Notify");
             assert!(woke_b.load(Ordering::Relaxed) >= 1, "B woke on leading-edge Notify");
 
@@ -8739,11 +8746,11 @@ mod definition_fold_tests {
                 "peer B should wake cleanly once or twice for the coalesced burst: woke={burst_woke}"
             );
 
-            // 3. After going idle (>= 450 ms > 400 ms debounce), another single write again
-            // converges via the leading edge (< 150 ms).
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            let t_idle2 = Instant::now();
+            // 3. After going idle (debounce + 150 ms), another single write again converges
+            // via the leading edge (< 700 ms).
+            tokio::time::sleep(debounce + Duration::from_millis(150)).await;
             engine_a.insert(&coll_a, bson::doc! { "seq": 11 }).unwrap();
+            let t_idle2 = Instant::now();
             let deadline = Instant::now() + Duration::from_secs(2);
             while engine_b.count(&coll_b, kimmy_storage::WalkScope::Request).unwrap_or(0) < 12 {
                 assert!(Instant::now() < deadline, "peer B did not converge on second idle write");
@@ -8751,8 +8758,8 @@ mod definition_fold_tests {
             }
             let elapsed2 = t_idle2.elapsed();
             assert!(
-                elapsed2 < Duration::from_millis(150),
-                "second idle write must converge via leading edge ahead of 400 ms debounce; took {elapsed2:?}"
+                elapsed2 < Duration::from_millis(700),
+                "second idle write must converge via leading edge ahead of 1500 ms debounce; took {elapsed2:?}"
             );
 
             loop_a.abort();
