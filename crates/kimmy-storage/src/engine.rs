@@ -399,6 +399,12 @@ pub struct Engine {
     /// `flush_now` does not touch this counter so the barrier leader can tell
     /// whether any other writer is still active or queued.
     active_writers: std::sync::atomic::AtomicUsize,
+    /// Whether multi-writer single-transaction group commit (`WriteCombiner`, ADR-295) is active:
+    /// `true` only under adaptive `DurabilityClass::Coalesced` (`!force_full_window`), `false`
+    /// under `DurabilityClass::Durable` or `set_durability_fixed_window`.
+    combiner_enabled: std::sync::atomic::AtomicBool,
+    /// Multi-writer single-transaction group commit queue and leader state (ADR-295).
+    combiner: crate::combiner::WriteCombiner,
     /// Test builds only: flushes started, numbered as each takes the writer,
     /// and the highest such number among flushes that succeeded. A coalesced
     /// commit notes the first at its commit, under the writer; if it is
@@ -1020,6 +1026,10 @@ pub(crate) struct Burial {
 pub(crate) enum Continuing {
     No,
     Yes,
+    /// Called by [`crate::combiner::WriteCombiner`]'s leader: honors `write_wait_budget()`
+    /// like `No`, but skips incrementing `active_writers` because every enqueued combiner
+    /// caller already holds its own [`ActiveWriterGuard`].
+    Combiner,
 }
 
 tokio::task_local! {
@@ -1087,7 +1097,7 @@ pub async fn with_write_wait_budget<F: std::future::Future>(
 }
 
 /// What is left of the budget the current task set, if any.
-fn write_wait_budget() -> Option<std::time::Duration> {
+pub(crate) fn write_wait_budget() -> Option<std::time::Duration> {
     WRITE_WAIT_DEADLINE
         .try_with(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
         .ok()
@@ -1256,7 +1266,7 @@ pub fn metered_writer_wait<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration)
 
 /// Add a wait for the writer to the meter this thread is running under, if
 /// any.
-fn meter_writer_wait(waited: std::time::Duration) {
+pub(crate) fn meter_writer_wait(waited: std::time::Duration) {
     WRITER_WAIT_METER.with(|m| {
         if let Some(sofar) = m.get() {
             m.set(Some(sofar + waited));
@@ -1389,7 +1399,7 @@ impl Drop for Leading<'_> {
 /// dropped strictly after the writer gate is released so that when the last
 /// writer drains (`active_writers` transitions `1 -> 0`), a coalescer leader
 /// woken by `notify_all()` immediately finds the writer gate free.
-struct ActiveWriterGuard<'a> {
+pub(crate) struct ActiveWriterGuard<'a> {
     engine: &'a Engine,
 }
 
@@ -1422,6 +1432,11 @@ pub(crate) struct WriteTxn<'a> {
     /// Whether this transaction was opened without its own fsync and must
     /// wait at the barrier after committing.
     coalesced: bool,
+    /// When `Some(ops)`, this transaction is a combined multi-writer batch of `ops` logical
+    /// commits (`WriteCombiner`, ADR-295): commits inline with `Durability::Immediate`,
+    /// carries any prior non-durable barrier tickets, and records `ops` commits, `1` fsync,
+    /// and `ops - 1` grouped commits.
+    combined_ops: Option<u64>,
     /// The place in the writer queue (ADR-151). `None` once released, which
     /// `commit` does before waiting at the coalescing barrier — the flush
     /// leader takes the gate for its own transaction.
@@ -1556,6 +1571,21 @@ pub(crate) struct WriteTxn<'a> {
 }
 
 impl WriteTxn<'_> {
+    /// Mark this transaction as a combined multi-writer batch of `ops` logical commits
+    /// (`WriteCombiner`, ADR-295).
+    pub(crate) fn set_combined_inline(&mut self, ops: u64) {
+        debug_assert!(ops >= 1, "an empty combined batch must abort instead of committing");
+        self.combined_ops = Some(ops);
+    }
+
+    /// Update the holder attribution for this transaction while holding the writer gate.
+    pub(crate) fn set_holder(&mut self, holder: WriterHolder) {
+        if self.holder != holder {
+            self.holder = holder;
+            self.engine.writer_hold.publish(holder);
+        }
+    }
+
     /// Make this transaction's commit flush to the disk on its own, whatever the durability class (ADR-272, ADR-088): it does not
     /// wait at the coalescing barrier, and it is visible to a reader, and so to a peer, only once it is durable. Every local commit
     /// that mints one of a swap's kinds (a stage's creation, a binding, an abandon, the drop or the recreation of a swapped name,
@@ -1905,6 +1935,7 @@ impl WriteTxn<'_> {
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Commit);
         let engine = self.engine;
         let coalesced = self.coalesced;
+        let combined_ops = self.combined_ops;
         let is_write = self.holder == WriterHolder::Write;
         // The standing lives this transaction buried by a seed or a replicated drop: counted and reported once the inner commit has landed,
         // and by nothing else
@@ -1921,16 +1952,26 @@ impl WriteTxn<'_> {
                 Solo,
                 Carry { generation: u64, covered: u64 },
             }
-            // Inline durable commit (ADR-291 addendum): when running under
-            // adaptive `coalesced` (`!force_full_window`) and no other writer
-            // is active or queued (`active_writers == 1`), upgrade this
-            // transaction directly to `Durability::Immediate` instead of
-            // committing non-durably and opening a second `META` flush
-            // transaction. This eliminates double-transaction CoW write
-            // amplification on uncontended writes and drains the tail of any
-            // concurrent wave in one durable commit that also carries every
-            // prior non-durable ticket `<= c.issued` to disk.
-            let inline_flush = if coalesced
+            // Inline durable commit (ADR-291 addendum, ADR-295):
+            // - A `WriteCombiner` batch (`combined_ops.is_some()`) ALWAYS commits inline with
+            //   `Durability::Immediate` in one transaction, carrying any prior non-durable
+            //   coalescer tickets `<= c.issued` along.
+            // - Otherwise, under adaptive `coalesced` (`!force_full_window`) when no other writer
+            //   is active or queued (`active_writers == 1`), upgrade inline to
+            //   `Durability::Immediate` to avoid double-transaction CoW write amplification.
+            let inline_flush = if combined_ops.is_some() {
+                if coalesced {
+                    txn.set_durability(redb::Durability::Immediate)
+                        .expect("an immediate commit is always allowed");
+                }
+                let guard = engine.coalescer.lock();
+                match guard.as_ref() {
+                    Some(c) if c.issued > c.flushed => {
+                        Some(InlineFlush::Carry { generation: c.generation, covered: c.issued })
+                    }
+                    _ => Some(InlineFlush::Solo),
+                }
+            } else if coalesced
                 && engine.active_writers.load(std::sync::atomic::Ordering::Acquire) == 1
             {
                 let guard = engine.coalescer.lock();
@@ -1980,7 +2021,9 @@ impl WriteTxn<'_> {
                     e.into()
                 });
             }
-            engine.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            engine
+                .commits
+                .fetch_add(combined_ops.unwrap_or(1), std::sync::atomic::Ordering::Relaxed);
             if append_only_mutations != 0 {
                 engine
                     .append_only_replicated_mutations
@@ -2172,7 +2215,14 @@ impl WriteTxn<'_> {
             #[cfg(test)]
             barrier_hooks::reach(barrier_hooks::Point::Released);
             if inline_flush.is_some() {
-                // Already durably synced inline and accounted for above.
+                // Already durably synced inline and accounted for above. For a combined
+                // multi-writer transaction of `ops` logical commits, `ops - 1` skipped
+                // their own fsync and shared this commit's single fsync (ADR-295).
+                if let Some(ops) = combined_ops
+                    && ops > 1
+                {
+                    engine.grouped_commits.fetch_add(ops - 1, std::sync::atomic::Ordering::Relaxed);
+                }
             } else if coalesced {
                 engine.grouped_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // This commit is visible and not yet durable; a flush that
@@ -2861,6 +2911,8 @@ impl Engine {
             coalescer: Mutex::new(None),
             coalesce_woken: Condvar::new(),
             active_writers: std::sync::atomic::AtomicUsize::new(0),
+            combiner_enabled: std::sync::atomic::AtomicBool::new(false),
+            combiner: crate::combiner::WriteCombiner::new(),
             #[cfg(test)]
             flush_starts: Default::default(),
             #[cfg(test)]
@@ -3321,7 +3373,7 @@ impl Engine {
         WriterHold::new(self, gate, holder)
     }
 
-    fn record_writer_wait(&self, waited: std::time::Duration) {
+    pub(crate) fn record_writer_wait(&self, waited: std::time::Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
         if let Some(slot) = WRITER_WAIT_BUCKETS_US.iter().position(|upper| us <= *upper) {
@@ -3329,6 +3381,31 @@ impl Engine {
         }
         self.writer_wait_count.fetch_add(1, Relaxed);
         self.writer_wait_sum_us.fetch_add(us, Relaxed);
+    }
+
+    pub(crate) fn record_writer_wait_timeout(&self) {
+        self.writer_wait_timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn enter_active_writer(&self) -> ActiveWriterGuard<'_> {
+        self.active_writers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ActiveWriterGuard { engine: self }
+    }
+
+    pub(crate) fn combiner_enabled(&self) -> bool {
+        self.combiner_enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn combiner(&self) -> &crate::combiner::WriteCombiner {
+        &self.combiner
+    }
+
+    pub(crate) fn is_writes_closed(&self) -> bool {
+        self.writes_closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_halted(&self) -> bool {
+        self.halted_flag.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Record a hold that has just been let go: its length and holder
@@ -3610,6 +3687,7 @@ impl Engine {
     pub fn close_writes(&self, cap: std::time::Duration) -> bool {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
         self.writes_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.combiner.notify_all();
         // Taking the writer proves no transaction holds it; the flag above,
         // read under the writer by every `begin_write` and by a barrier's
         // flush, keeps it that way.
@@ -3677,6 +3755,7 @@ impl Engine {
             halt
         };
         self.halted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.combiner.notify_all();
         self.halt_watch.send_replace(true);
         let waited_from = std::time::Instant::now();
         let gate = blocking(|| self.writer_gate.lock());
@@ -6799,6 +6878,12 @@ impl Engine {
         self.begin_write_as(holder, Continuing::No)
     }
 
+    /// Begin a write transaction on behalf of [`crate::combiner::WriteCombiner`]'s leader.
+    /// Honors `write_wait_budget()` without double-counting `active_writers`.
+    pub(crate) fn begin_write_for_combiner(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
+        self.begin_write_as(holder, Continuing::Combiner)
+    }
+
     /// Begin a later transaction of a request that has already committed one
     /// (ADR-192).
     ///
@@ -6826,7 +6911,7 @@ impl Engine {
             }
         }
         let budget = match continuing {
-            Continuing::No => write_wait_budget(),
+            Continuing::No | Continuing::Combiner => write_wait_budget(),
             Continuing::Yes => None,
         };
         #[cfg(test)]
@@ -6841,8 +6926,12 @@ impl Engine {
         // Track active/queued write transactions BEFORE locking the gate so a
         // coalescer leader sees queued writers, and declare the guard before
         // `gate` so any early return drops `gate` before decrementing (ADR-291).
-        self.active_writers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let active_writer = ActiveWriterGuard { engine: self };
+        // Combiner leaders already hold an `ActiveWriterGuard` from enqueue.
+        let active_writer = if continuing == Continuing::Combiner {
+            None
+        } else {
+            Some(self.enter_active_writer())
+        };
         let gate = crate::class_step::around_gate(|| {
             blocking(|| match budget {
                 Some(budget) => self.writer_gate.try_lock_for(budget),
@@ -6903,8 +6992,9 @@ impl Engine {
             txn: Some(txn),
             engine: self,
             coalesced,
+            combined_ops: None,
             gate: Some(gate),
-            active_writer: Some(active_writer),
+            active_writer,
             held_from: std::time::Instant::now(),
             meter: Some(crate::hold_meter::Scope::hold()),
             commit_from: None,
@@ -6970,7 +7060,13 @@ impl Engine {
             DurabilityClass::Durable => None,
             DurabilityClass::Coalesced => Some(Coalescer::new(window)),
         };
+        self.combiner_enabled
+            .store(class == DurabilityClass::Coalesced, std::sync::atomic::Ordering::Release);
         drop(coalescer);
+        self.combiner.set_window(match class {
+            DurabilityClass::Durable => None,
+            DurabilityClass::Coalesced => Some(window),
+        });
         self.coalesce_woken.notify_all();
     }
 
@@ -6981,7 +7077,9 @@ impl Engine {
     pub fn set_durability_fixed_window(&self, window: std::time::Duration) {
         let mut coalescer = self.coalescer.lock();
         *coalescer = Some(Coalescer::new_fixed_window(window));
+        self.combiner_enabled.store(false, std::sync::atomic::Ordering::Release);
         drop(coalescer);
+        self.combiner.set_window(None);
         self.coalesce_woken.notify_all();
     }
 
@@ -11800,46 +11898,88 @@ impl<'txn> BulkWriteTables<'txn> {
         })
     }
 
-    /// Maintain secondary indexes for a local insert, reading `COLLECTIONS` once per distinct
-    /// `(db, name)` in this transaction and opening `INDEX_ENTRIES` lazily only when needed.
-    pub(crate) fn maintain_indexes_for_insert(
+    /// Resolve (or load and cache) the index cache slot for `(coll.db, coll.name)`.
+    fn ensure_indexes_cached(
+        &mut self,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+    ) -> Result<usize> {
+        if let Some(pos) = self
+            .indexes_cache
+            .iter()
+            .position(|((db, name), _)| db == &coll.db && name == &coll.name)
+        {
+            return Ok(pos);
+        }
+        let indexes = crate::index::current_indexes(txn, coll)?;
+        self.indexes_cache.push(((coll.db.clone(), coll.name.clone()), indexes));
+        Ok(self.indexes_cache.len() - 1)
+    }
+
+    /// Whether `coll` has at least one unique secondary index in this transaction.
+    pub(crate) fn has_unique_index(
+        &mut self,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+    ) -> Result<bool> {
+        let pos = self.ensure_indexes_cached(txn, coll)?;
+        Ok(self.indexes_cache[pos].1.iter().any(|idx| idx.unique))
+    }
+
+    /// Read-only Phase 1 index validation for a local insert: validates unkeyed refusals and
+    /// unique constraints (against `INDEX_ENTRIES` and optional `intra_batch_unique`) without
+    /// mutating redb or `indexes_cache`. Returns `None` if `coll` has no secondary indexes.
+    pub(crate) fn plan_indexes_for_insert(
         &mut self,
         engine: &Engine,
         txn: &'txn WriteTxn<'_>,
         coll: &crate::meta::CollectionMeta,
         doc: &bson::Document,
         doc_key: &[u8],
-    ) -> Result<()> {
-        let pos = match self
-            .indexes_cache
-            .iter()
-            .position(|((db, name), _)| db == &coll.db && name == &coll.name)
-        {
-            Some(pos) => pos,
-            None => {
-                let indexes = crate::index::current_indexes(txn, coll)?;
-                self.indexes_cache.push(((coll.db.clone(), coll.name.clone()), indexes));
-                self.indexes_cache.len() - 1
-            }
-        };
+        intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+    ) -> Result<Option<(usize, crate::index::PlannedInsertIndexes)>> {
+        let pos = self.ensure_indexes_cached(txn, coll)?;
         if self.indexes_cache[pos].1.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let table = match self.index_entries.as_mut() {
+        let table = match self.index_entries.as_ref() {
             Some(table) => table,
-            None => self.index_entries.insert(crate::walk::open_walk_table_in(
+            None => &*self.index_entries.insert(crate::walk::open_walk_table_in(
                 txn,
                 tables::INDEX_ENTRIES,
                 crate::walk::WalkStop::in_write(),
             )?),
         };
-        let newly_multikey = crate::index::maintain_insert_with_table(
+        let planned = crate::index::plan_insert_indexes_with_table(
             engine,
             table,
             coll,
-            &mut self.indexes_cache[pos].1,
+            &self.indexes_cache[pos].1,
             doc,
             doc_key,
+            intra_batch_unique,
+        )?;
+        Ok(Some((pos, planned)))
+    }
+
+    /// Phase 2 index write for a local insert planned by [`Self::plan_indexes_for_insert`].
+    pub(crate) fn apply_planned_indexes_for_insert(
+        &mut self,
+        coll: &crate::meta::CollectionMeta,
+        cache_pos: usize,
+        doc_key: &[u8],
+        planned: crate::index::PlannedInsertIndexes,
+    ) -> Result<()> {
+        let table = self
+            .index_entries
+            .as_mut()
+            .expect("INDEX_ENTRIES was opened by plan_indexes_for_insert");
+        let newly_multikey = crate::index::apply_planned_insert_indexes_with_table(
+            table,
+            coll,
+            &mut self.indexes_cache[cache_pos].1,
+            doc_key,
+            planned,
         )?;
         if !newly_multikey.is_empty() {
             if let Some((_, existing)) = self
@@ -11855,6 +11995,24 @@ impl<'txn> BulkWriteTables<'txn> {
             } else {
                 self.pending_multikey.push(((coll.db.clone(), coll.name.clone()), newly_multikey));
             }
+        }
+        Ok(())
+    }
+
+    /// Maintain secondary indexes for a local insert, reading `COLLECTIONS` once per distinct
+    /// `(db, name)` in this transaction and opening `INDEX_ENTRIES` lazily only when needed.
+    pub(crate) fn maintain_indexes_for_insert(
+        &mut self,
+        engine: &Engine,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+        doc: &bson::Document,
+        doc_key: &[u8],
+    ) -> Result<()> {
+        if let Some((pos, planned)) =
+            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None)?
+        {
+            self.apply_planned_indexes_for_insert(coll, pos, doc_key, planned)?;
         }
         Ok(())
     }

@@ -544,20 +544,25 @@ fn maintain_local(
     apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key)
 }
 
-/// Maintain indexes for a local **insert** using an already-open `INDEX_ENTRIES` handle and
-/// cached `indexes` (which are mutated in place if an index becomes multikey so later documents in
-/// the same transaction do not report it again). Returns the ids of indexes newly made multikey.
-pub(crate) fn maintain_insert_with_table(
+/// Planned index entries for a single local insert: `(index_position, encoded_keys, multikey)`.
+pub(crate) type PlannedInsertIndexes = Vec<(usize, Vec<Vec<u8>>, bool)>;
+
+/// Read-only Phase 1 index validation for a local insert using an already-open `INDEX_ENTRIES`
+/// handle and cached `indexes`.
+///
+/// Mutates neither redb nor `indexes`. Checks unkeyed refusals and unique constraints against
+/// both the stored `INDEX_ENTRIES` table and any optional `intra_batch_unique` keys already
+/// validated for earlier documents in the same operation.
+pub(crate) fn plan_insert_indexes_with_table(
     engine: &crate::Engine,
-    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
-    indexes: &mut [IndexMeta],
+    indexes: &[IndexMeta],
     doc: &Document,
     doc_key: &[u8],
-) -> Result<Vec<u32>> {
-    // Check every constraint and derive keys once per index before writing anything: failing
-    // halfway through would leave entries describing a rejected insert.
-    let mut planned: Vec<(usize, Vec<Vec<u8>>, bool)> = Vec::with_capacity(indexes.len());
+    intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+) -> Result<PlannedInsertIndexes> {
+    let mut planned: PlannedInsertIndexes = Vec::with_capacity(indexes.len());
     for (idx_pos, index) in indexes.iter().enumerate() {
         match document_keys(index, doc)? {
             DocumentKeys::Unkeyed { reason, cause, .. } => {
@@ -574,6 +579,14 @@ pub(crate) fn maintain_insert_with_table(
             DocumentKeys::Keyed { keys, multikey } => {
                 if index.unique {
                     for key in &keys {
+                        if let Some(seen) = intra_batch_unique.as_deref()
+                            && seen.contains(&(index.id, key.clone()))
+                        {
+                            return Err(StorageError::Core(CoreError::UniqueViolation {
+                                index: index.name.clone(),
+                                detail: "another document already holds this value".into(),
+                            }));
+                        }
                         for holder in holders_of(table, coll.id, index.id, key, None)? {
                             if holder != doc_key {
                                 return Err(StorageError::Core(CoreError::UniqueViolation {
@@ -588,7 +601,28 @@ pub(crate) fn maintain_insert_with_table(
             }
         }
     }
+    if let Some(seen) = intra_batch_unique {
+        for (idx_pos, keys, _) in &planned {
+            let index = &indexes[*idx_pos];
+            if index.unique {
+                for key in keys {
+                    seen.insert((index.id, key.clone()));
+                }
+            }
+        }
+    }
+    Ok(planned)
+}
 
+/// Phase 2 index write for a local insert validated by [`plan_insert_indexes_with_table`].
+/// Updates `indexes[idx_pos].multikey` in place and returns the ids of indexes newly made multikey.
+pub(crate) fn apply_planned_insert_indexes_with_table(
+    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: &crate::CollectionMeta,
+    indexes: &mut [IndexMeta],
+    doc_key: &[u8],
+    planned: PlannedInsertIndexes,
+) -> Result<Vec<u32>> {
     let mut newly_multikey = Vec::new();
     for (idx_pos, keys, multikey) in planned {
         let index = &mut indexes[idx_pos];
@@ -601,6 +635,21 @@ pub(crate) fn maintain_insert_with_table(
         }
     }
     Ok(newly_multikey)
+}
+
+/// Maintain indexes for a local **insert** using an already-open `INDEX_ENTRIES` handle and
+/// cached `indexes` (which are mutated in place if an index becomes multikey so later documents in
+/// the same transaction do not report it again). Returns the ids of indexes newly made multikey.
+pub(crate) fn maintain_insert_with_table(
+    engine: &crate::Engine,
+    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: &crate::CollectionMeta,
+    indexes: &mut [IndexMeta],
+    doc: &Document,
+    doc_key: &[u8],
+) -> Result<Vec<u32>> {
+    let planned = plan_insert_indexes_with_table(engine, table, coll, indexes, doc, doc_key, None)?;
+    apply_planned_insert_indexes_with_table(table, coll, indexes, doc_key, planned)
 }
 
 /// The index definitions as this transaction sees them.

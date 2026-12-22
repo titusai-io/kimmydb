@@ -79,7 +79,7 @@ pub struct BulkInsertError {
 
 impl BulkInsertError {
     /// A failure of the transaction rather than of a document.
-    fn transaction(e: impl Into<StorageError>) -> Self {
+    pub(crate) fn transaction(e: impl Into<StorageError>) -> Self {
         Self { index: None, source: e.into() }
     }
 }
@@ -392,15 +392,24 @@ pub(crate) struct Condition {
     pub state: Option<kimmy_core::StateHash>,
 }
 
+/// How a local `Field` insert encodes its merge state in [`Engine::write_insert`].
+pub(crate) enum InsertMode<'a> {
+    /// Standard insert (fresh fast path or tombstone resurrection).
+    Plain,
+    /// Upsert creation with typed effects (`$inc`, `$setOnInsert`, etc.).
+    Upsert(&'a kimmy_core::effects::UpsertEffects),
+    /// Fresh insert already validated in Phase 1 (`WriteCombiner`, ADR-295).
+    PreparedFresh(kimmy_core::merge_state::PreparedFreshInsert<'a>),
+}
+
 /// An insert that has passed every check and is not yet written: its id, its
-/// key, its normalized document, its encoded body, and any prior tombstone
-/// merge state read during the existence check.
-struct CheckedInsert {
-    id: DocId,
-    key: Vec<u8>,
-    doc: Document,
-    body: Vec<u8>,
-    prior_meta: Option<Vec<u8>>,
+/// key, its encoded body, and any prior tombstone merge state read during the
+/// existence check.
+pub(crate) struct CheckedInsert {
+    pub(crate) id: DocId,
+    pub(crate) key: Vec<u8>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) prior_meta: Option<Vec<u8>>,
 }
 
 impl Engine {
@@ -792,11 +801,15 @@ impl Engine {
         coll: &CollectionMeta,
         doc: Document,
     ) -> Result<(DocId, kimmy_core::DocVersion)> {
+        if self.combiner_enabled() {
+            return self.submit_combined_insert(coll, doc);
+        }
         let txn = self.begin_write(WriterHolder::Write)?;
         let result = (|| {
             let mut tables = BulkWriteTables::open_for_write(&txn)?;
-            let checked = self.check_insert(&txn, &mut tables, coll, doc, None)?;
-            let out = self.write_insert(&txn, &mut tables, coll, checked, None)?;
+            let (doc, checked) = self.check_insert(&txn, &mut tables, coll, doc, None)?;
+            let out =
+                self.write_insert(&txn, &mut tables, coll, &doc, checked, InsertMode::Plain)?;
             tables.finish(&txn)?;
             Ok(out)
         })();
@@ -861,6 +874,9 @@ impl Engine {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
+        if self.combiner_enabled() {
+            return self.submit_combined_insert_many(coll, docs);
+        }
 
         let txn = self.begin_write(WriterHolder::Bulk).map_err(BulkInsertError::transaction)?;
 
@@ -890,9 +906,9 @@ impl Engine {
             // Then each is written, and takes its own stamp, in submission order.
             let mut ids = Vec::with_capacity(pending.len());
             let mut entries = Vec::with_capacity(pending.len());
-            for (index, checked) in pending.into_iter().enumerate() {
+            for (index, (doc, checked)) in pending.into_iter().enumerate() {
                 let (id, entry, version) = self
-                    .write_insert(&txn, &mut tables, coll, checked, None)
+                    .write_insert(&txn, &mut tables, coll, &doc, checked, InsertMode::Plain)
                     .map_err(|source| BulkInsertError { index: Some(index), source })?;
                 ids.push((id, version));
                 entries.push(entry);
@@ -941,8 +957,12 @@ impl Engine {
         creation: Option<&kimmy_core::effects::UpsertEffects>,
     ) -> Result<(DocId, OplogEntry)> {
         let mut tables = BulkWriteTables::open_for_write(txn)?;
-        let checked = self.check_insert(txn, &mut tables, coll, doc, None)?;
-        let (id, entry, _) = self.write_insert(txn, &mut tables, coll, checked, creation)?;
+        let (doc, checked) = self.check_insert(txn, &mut tables, coll, doc, None)?;
+        let mode = match creation {
+            Some(effects) => InsertMode::Upsert(effects),
+            None => InsertMode::Plain,
+        };
+        let (id, entry, _) = self.write_insert(txn, &mut tables, coll, &doc, checked, mode)?;
         tables.finish(txn)?;
         Ok((id, entry))
     }
@@ -959,7 +979,7 @@ impl Engine {
         coll: &CollectionMeta,
         doc: Document,
         seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
-    ) -> Result<CheckedInsert> {
+    ) -> Result<(Document, CheckedInsert)> {
         // The value the client wrote is kept as written, so an `Int32` id
         // stays an `Int32` rather than passing through `DocId` and back.
         let (id, id_value) = match doc.get(ID_FIELD) {
@@ -1018,20 +1038,21 @@ impl Engine {
         // anything is minted, and the caller aborts, which discards the index
         // entries with the rest.
         tables.maintain_indexes_for_insert(self, txn, coll, &doc, &key)?;
-        Ok(CheckedInsert { id, key, doc, body, prior_meta })
+        Ok((doc, CheckedInsert { id, key, body, prior_meta }))
     }
 
     /// The half of an insert that writes: the stamp, the record and the oplog
     /// entry, for a document [`Self::check_insert`] has passed.
-    fn write_insert<'txn>(
+    pub(crate) fn write_insert<'txn>(
         &self,
         txn: &'txn WriteTxn<'_>,
         tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
+        doc: &Document,
         checked: CheckedInsert,
-        creation: Option<&kimmy_core::effects::UpsertEffects>,
+        mode: InsertMode<'_>,
     ) -> Result<(DocId, OplogEntry, kimmy_core::DocVersion)> {
-        let CheckedInsert { id, key, doc, body, prior_meta } = checked;
+        let CheckedInsert { id, key, body, prior_meta } = checked;
         let has_prior = prior_meta.is_some();
         // A field collection keeps the document's merge state with it: a fresh
         // insert uses the 1-pass compact encoder without allocating a
@@ -1039,20 +1060,25 @@ impl Engine {
         // or a typed upsert creation goes through the full writer.
         let (field, body) = if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
-            let image = match (creation, prior_meta) {
-                (None, None) => {
-                    field_write::insert_fresh(writer, &doc, body, &mut || self.next_stamp())?
+            let image = match (mode, prior_meta) {
+                (InsertMode::PreparedFresh(prepared), None) => {
+                    field_write::encode_prepared_fresh(writer, prepared, body, &mut || {
+                        self.next_stamp()
+                    })?
                 }
-                (Some(creation), prior_meta) => {
+                (InsertMode::Plain, None) => {
+                    field_write::insert_fresh(writer, doc, body, &mut || self.next_stamp())?
+                }
+                (InsertMode::Upsert(creation), prior_meta) => {
                     let prior = match prior_meta {
                         Some(m) => Some(field_write::load(Some(&m))?),
                         None => None,
                     };
-                    field_write::upsert(writer, prior, creation, &doc, &mut || self.next_stamp())?
+                    field_write::upsert(writer, prior, creation, doc, &mut || self.next_stamp())?
                 }
-                (None, Some(prior_meta)) => {
+                (InsertMode::Plain | InsertMode::PreparedFresh(_), Some(prior_meta)) => {
                     let prior = Some(field_write::load(Some(&prior_meta))?);
-                    field_write::insert(writer, prior, &doc, &mut || self.next_stamp())?
+                    field_write::insert(writer, prior, doc, &mut || self.next_stamp())?
                 }
             }
             .ok_or_else(|| StorageError::Corrupt("an insert over a live field document".into()))?;
@@ -3525,7 +3551,7 @@ fn replace_id_value<'a>(id: &DocId, stored: Option<&'a Bson>, body: Option<&'a B
 /// back with `_id` last while the same body inserted read back with it first.
 /// A body whose `_id` is already first is patched in place rather than
 /// rebuilt; `Document::insert` on a present key keeps its position.
-fn with_id_first(mut doc: Document, id: Bson) -> Document {
+pub(crate) fn with_id_first(mut doc: Document, id: Bson) -> Document {
     if doc.keys().next().is_some_and(|key| key == ID_FIELD) {
         doc.insert(ID_FIELD, id);
         return doc;

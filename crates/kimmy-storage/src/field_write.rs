@@ -252,6 +252,64 @@ pub(crate) fn insert(
     write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))
 }
 
+/// Validate a `Field` insert without mutating state or minting a stamp (Phase 1 of combined
+/// writes, preserving ADR-208 non-minting across multi-doc batches).
+///
+/// For fresh inserts (`prior_meta.is_none()`), returns `Ok(Some(prepared))` on the 1-pass compact
+/// fast path, or `Ok(None)` if the full bridge accepts the document via the fallback writer.
+/// For tombstone resurrections (`prior_meta.is_some()`), loads the prior merge state and dry-runs
+/// `insert` with a provisional stamp so `Unsupported`, `Corrupt`, and `WriterCap` failures are
+/// surfaced before any redb mutation.
+pub(crate) fn validate_insert<'a>(
+    writer: impl Into<FieldWriter>,
+    prior_meta: Option<&[u8]>,
+    doc: &'a Document,
+) -> Result<Option<kimmy_core::merge_state::PreparedFreshInsert<'a>>> {
+    let writer = writer.into();
+    match prior_meta {
+        None => match MergeState::prepare_fresh_insert(doc) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(_) => {
+                // Surface the exact error message `insert` would produce on refused values.
+                let _ = document_to_fields(doc).map_err(|e| refused("the document", e))?;
+                Ok(None)
+            }
+        },
+        Some(meta) => {
+            let prior = load(Some(meta))?;
+            let probe = provisional(writer.writer, &prior);
+            let _ = insert(writer, Some(prior), doc, &mut || probe)?.ok_or_else(|| {
+                StorageError::Corrupt("an insert over a live field document".into())
+            })?;
+            Ok(None)
+        }
+    }
+}
+
+/// Encode an already-validated [`kimmy_core::merge_state::PreparedFreshInsert`] with a freshly
+/// minted stamp, reusing the caller's serialized BSON `body`.
+pub(crate) fn encode_prepared_fresh(
+    writer: impl Into<FieldWriter>,
+    prepared: kimmy_core::merge_state::PreparedFreshInsert<'_>,
+    body: Vec<u8>,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<Image>> {
+    let writer = writer.into();
+    let stamp = mint();
+    let mstamp = m_stamp(stamp);
+    if mstamp.writer != writer.writer {
+        return Err(stamp_error(StampError::OtherWriter {
+            writer: writer.writer,
+            stamp: mstamp.writer,
+        }));
+    }
+    if mstamp.hlc <= Hlc::ZERO {
+        return Err(stamp_error(StampError::NotAbove { top: Hlc::ZERO, stamp: mstamp.hlc }));
+    }
+    let (meta, hash) = prepared.encode_compact(mstamp.writer, mstamp.hlc);
+    Ok(Some(Image { meta, body, alive: true, stamp: Some(stamp), hash: Some(hash) }))
+}
+
 /// Fast path for a fresh insert (`prior == None`) when the caller already holds `doc` and its
 /// serialized BSON `body`.
 ///
@@ -269,19 +327,7 @@ pub(crate) fn insert_fresh(
     let Ok(prepared) = MergeState::prepare_fresh_insert(doc) else {
         return insert(writer, None, doc, mint);
     };
-    let stamp = mint();
-    let mstamp = m_stamp(stamp);
-    if mstamp.writer != writer.writer {
-        return Err(stamp_error(StampError::OtherWriter {
-            writer: writer.writer,
-            stamp: mstamp.writer,
-        }));
-    }
-    if mstamp.hlc <= Hlc::ZERO {
-        return Err(stamp_error(StampError::NotAbove { top: Hlc::ZERO, stamp: mstamp.hlc }));
-    }
-    let (meta, hash) = prepared.encode_compact(mstamp.writer, mstamp.hlc);
-    Ok(Some(Image { meta, body, alive: true, stamp: Some(stamp), hash: Some(hash) }))
+    encode_prepared_fresh(writer, prepared, body, mint)
 }
 
 /// A replace: the fields that changed are set, the ones that are gone are unset, as one write.

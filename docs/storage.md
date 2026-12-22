@@ -550,13 +550,13 @@ pub fn next_index_id(&self) -> u32 {
 ### Durability classes
 
 How a commit reaches the disk is `storage.durability` ([ADR-088](decisions.md),
-[ADR-291](decisions.md)), and it is queryable: `GET /v1/version` reports it as
+[ADR-291](decisions.md), [ADR-295](decisions.md)), and it is queryable: `GET /v1/version` reports it as
 `durability`, and a collection's `describe` repeats it as `nodeDurability` —
 per node, whichever collection is asked about.
 
 | Class | Mechanism | Durable when the response returns? | What a crash can lose | Cost |
 |---|---|---|---|---|
-| `coalesced` (default in `kimmyd`) | When no other writer is active or queued (uncontended or wave tail), the commit upgrades inline to `Durability::Immediate` in one transaction (carrying any pending non-durable commits along); under concurrency, commits skip their own fsync and **wait** at the shared barrier until the wave tail flushes inline or `commit_coalesce_ms` (default 5) elapses as a max cap | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; up to `commit_coalesce_ms` wait cap under sustained contention; N concurrent writers share one fsync |
+| `coalesced` (default in `kimmyd`) | Concurrent local inserts combine into a single `Durability::Immediate` write transaction with per-request error isolation ([ADR-295](decisions.md)); other write paths upgrade inline to `Durability::Immediate` when uncontended or at wave tail, and share a barrier flush up to `commit_coalesce_ms` (default 5) under contention ([ADR-291](decisions.md)) | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; concurrent inserts share one transaction and one fsync; up to `commit_coalesce_ms` wait cap under sustained contention |
 | `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
 
 There is deliberately no third class. A "fast" class — respond before the

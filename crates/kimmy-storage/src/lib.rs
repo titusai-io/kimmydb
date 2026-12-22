@@ -17,6 +17,7 @@ pub mod check;
 pub mod class_step;
 pub mod clock_bound;
 pub mod codec;
+mod combiner;
 pub mod containment;
 mod database_tombstone;
 pub mod definition_digest;
