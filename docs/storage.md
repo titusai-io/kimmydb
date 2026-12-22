@@ -556,7 +556,7 @@ per node, whichever collection is asked about.
 
 | Class | Mechanism | Durable when the response returns? | What a crash can lose | Cost |
 |---|---|---|---|---|
-| `coalesced` (default in `kimmyd`) | A commit is written without its own fsync and **waits** at the shared barrier; flushes immediately when no other writer is active or queued, or groups concurrent writers into one shared fsync as soon as the queue drains or `commit_coalesce_ms` (default 5) elapses as a max cap | Yes | Nothing acknowledged | Zero idle wait for a lone writer; up to `commit_coalesce_ms` wait cap under sustained contention; N concurrent writers share one fsync |
+| `coalesced` (default in `kimmyd`) | When no other writer is active or queued (uncontended or wave tail), the commit upgrades inline to `Durability::Immediate` in one transaction (carrying any pending non-durable commits along); under concurrency, commits skip their own fsync and **wait** at the shared barrier until the wave tail flushes inline or `commit_coalesce_ms` (default 5) elapses as a max cap | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; up to `commit_coalesce_ms` wait cap under sustained contention; N concurrent writers share one fsync |
 | `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
 
 There is deliberately no third class. A "fast" class — respond before the

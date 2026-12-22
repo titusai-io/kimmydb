@@ -164,7 +164,7 @@ fn a_late_write_found_here_mints_one_record_in_effect_told_once_and_counted_at_t
 #[test]
 fn a_finding_transaction_that_minted_a_record_commits_with_its_own_flush() {
     let (a, _da) = engine();
-    a.set_durability(crate::DurabilityClass::Coalesced, std::time::Duration::from_millis(20));
+    a.set_durability_fixed_window(std::time::Duration::from_millis(20));
     let (grouped, flushes) = (a.grouped_commits(), a.fsyncs());
     assert!(mint(&a, loss(identity(), lost(50))).is_some());
     assert_eq!(a.grouped_commits(), grouped, "the mint's commit did not wait at the barrier");

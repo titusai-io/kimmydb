@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn a_durability_flush_is_a_published_hold() {
         let (engine, _dir) = engine();
-        engine.set_durability(crate::DurabilityClass::Coalesced, Duration::from_millis(1));
+        engine.set_durability_fixed_window(Duration::from_millis(1));
         let word = engine.writer_hold_word();
         let coll = engine.create_collection("app", "flushed").unwrap();
         let seen = std::sync::atomic::AtomicBool::new(false);

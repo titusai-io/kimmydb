@@ -1099,7 +1099,7 @@ mod tests {
     use bson::doc;
 
     use super::*;
-    use crate::engine::{DurabilityClass, Engine};
+    use crate::engine::Engine;
 
     fn fresh() -> (Engine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1325,7 +1325,7 @@ mod tests {
         assert!(durable.write_bytes > 0, "{durable:?}");
 
         let (engine, _dir) = fresh();
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(2));
+        engine.set_durability_fixed_window(Duration::from_millis(2));
         let coll = grown(&engine);
         let before = engine.writer_hold_decomposition();
         let write = during(&engine, WriterHolder::Write, || inserts_into(&engine, &coll, 10));
@@ -1497,7 +1497,7 @@ mod tests {
         for phase in Phase::ALL {
             let row = eventually_attributed(|| {
                 let (engine, _dir) = fresh();
-                engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(2));
+                engine.set_durability_fixed_window(Duration::from_millis(2));
                 let coll = engine.create_collection("shop", "orders").unwrap();
                 let mut sleeps = [Duration::ZERO; Phase::COUNT];
                 sleeps[phase.slot()] = Duration::from_millis(60);
