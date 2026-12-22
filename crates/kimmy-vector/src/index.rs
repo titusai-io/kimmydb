@@ -354,6 +354,10 @@ impl Layer0 {
         }
         let top = level.iter().copied().max().unwrap_or(0);
         let mut reached = vec![false; n];
+        // Under parallel insertion, the entry point is the first point placed on
+        // the top layer (`rank_in_layer == 0`), not necessarily the smallest
+        // `origin_id`. The 128-probe reachability check after `link_cut_off`
+        // independently backstops connectivity from the library's own entry point.
         let entry = (0..n)
             .find(|&i| level[i] == top && rank_in_layer[i] == 0)
             .or_else(|| (0..n).find(|&i| level[i] == top));
@@ -1551,18 +1555,26 @@ impl HnswIndex {
                 engine.hydrate_vector_hits_by_ids(shadow, &winner_ids, Some(built_gen))?
             {
                 let mut hits = Vec::with_capacity(hydrated.len());
+                let mut complete = true;
                 for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
-                    if let Some(hit) = maybe_hit {
-                        hits.push(Hit {
-                            id: hit.source,
-                            score: winner.score,
-                            chunk: hit.chunk,
-                            text: hit.text,
-                            source_oldest: hit.source_oldest,
-                        });
-                    }
+                    let Some(hit) = maybe_hit else {
+                        // A winning row vanished or failed raw hydration despite matching
+                        // generation; fall through to storage re-scoring rather than
+                        // silently returning fewer than `k` hits.
+                        complete = false;
+                        break;
+                    };
+                    hits.push(Hit {
+                        id: hit.source,
+                        score: winner.score,
+                        chunk: hit.chunk,
+                        text: hit.text,
+                        source_oldest: hit.source_oldest,
+                    });
                 }
-                return Ok(Walked { hits, admitted, candidates });
+                if complete {
+                    return Ok(Walked { hits, admitted, candidates });
+                }
             }
         }
 
@@ -3845,5 +3857,16 @@ mod tests {
             after_write.iter().all(|h| h.id != source0 || h.score < 0.0),
             "stale HNSW graph must re-score updated vector from storage, got: {after_write:?}"
         );
+
+        // If a winning row vanishes without a generation bump (simulated direct delete),
+        // fresh in-RAM hydration detects the `None` slot and falls back to storage
+        // re-scoring so all `k` remaining live hits are still returned.
+        let index2 = HnswIndex::build(&engine, &shadow, Metric::Cosine, 16).unwrap();
+        let top1 = index2.search(&engine, &shadow, &query, &options, None).unwrap()[0].id.clone();
+        let chunk_id = VectorRecord::id(&ChunkSource::from(&top1), 0);
+        assert!(engine.delete(&shadow, &chunk_id).unwrap());
+        let after_vanished = index2.search(&engine, &shadow, &query, &options, None).unwrap();
+        assert_eq!(after_vanished.len(), options.k);
+        assert!(after_vanished.iter().all(|h| h.id != top1));
     }
 }

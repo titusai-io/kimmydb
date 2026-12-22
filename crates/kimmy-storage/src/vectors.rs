@@ -5293,4 +5293,62 @@ mod tests {
         assert!(engine.get_vectors(&shadow, &d1).unwrap().is_empty());
         assert_eq!(engine.get_vectors(&shadow, &d2).unwrap()[0].text, "d2-hi");
     }
+
+    #[test]
+    fn vector_generation_bumps_before_coalesced_wait_for_flush_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            std::sync::Arc::new(crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        engine.create_collection("app", "docs").unwrap();
+        engine.configure_vectors("app", "docs", config(2)).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        let source = DocId::Int64(1);
+        let initial = record(0, 10, "before");
+        engine.put_vectors(&shadow, &source, &[initial]).unwrap();
+        let gen_before = engine.vector_generation(shadow.id);
+
+        // Hold the coalesced barrier open for 500ms so `put_vectors` commits in redb
+        // and releases `writer_gate` long before `wait_for_flush` returns.
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(500));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let engine = std::sync::Arc::clone(&engine);
+            let shadow = shadow.clone();
+            let source = source.clone();
+            let done = std::sync::Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut updated = record(0, 20, "after");
+                updated.source = source.clone();
+                let res = engine.put_vectors(&shadow, &source, &[updated]);
+                done.store(true, std::sync::atomic::Ordering::Release);
+                res
+            })
+        };
+
+        // Poll until the committed row is visible to readers; at that exact instant,
+        // `vector_generation` must ALREADY have bumped even though `put_vectors` is
+        // still blocked inside `wait_for_flush`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_visible_before_return = false;
+        while std::time::Instant::now() < deadline {
+            let rows = engine.get_vectors(&shadow, &source).unwrap();
+            if rows.first().is_some_and(|r| r.text == "after") {
+                assert!(
+                    engine.vector_generation(shadow.id) > gen_before,
+                    "vector_generation must bump before writer_gate release / wait_for_flush"
+                );
+                if !done.load(std::sync::atomic::Ordering::Acquire) {
+                    saw_visible_before_return = true;
+                }
+                break;
+            }
+            std::thread::yield_now();
+        }
+        writer.join().unwrap().unwrap();
+        assert!(
+            saw_visible_before_return,
+            "expected to observe the committed row while put_vectors was still waiting on the coalesced barrier"
+        );
+    }
 }

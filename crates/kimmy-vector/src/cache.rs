@@ -924,11 +924,17 @@ impl Shared {
         generation: u64,
     ) -> Option<Arc<PackedVectors>> {
         let mut entries = self.entries.lock();
+        let stale = entries.packed.get(&shadow.id).is_some_and(|e| {
+            e.vectors.created != shadow.created || e.vectors.generation != generation
+        });
+        if stale {
+            if let Some(dead) = entries.packed.remove(&shadow.id) {
+                entries.resident -= dead.vectors.bytes;
+            }
+            return None;
+        }
         let entry = entries.packed.get_mut(&shadow.id)?;
-        if entry.vectors.created != shadow.created
-            || entry.vectors.dim != dim
-            || entry.vectors.generation != generation
-        {
+        if entry.vectors.dim != dim {
             return None;
         }
         entry.last_used = Instant::now();
@@ -952,6 +958,12 @@ impl Shared {
         }
         if budget > 0 {
             if bytes > budget / 2 {
+                return;
+            }
+            // Verify the entry can fit without touching HNSW graphs *before*
+            // evicting any other warm packed entries.
+            let evictable_packed: usize = entries.packed.values().map(|p| p.vectors.bytes).sum();
+            if entries.resident.saturating_sub(evictable_packed) + bytes > budget {
                 return;
             }
             while entries.resident + bytes > budget {
@@ -4255,5 +4267,29 @@ mod tests {
         assert!(cache.resident_bytes() > 0);
         cache.invalidate(small.id);
         assert_eq!(cache.resident_bytes(), 0);
+
+        // An un-fittable PackedEntry must NOT evict another warm PackedEntry behind HNSW graphs.
+        let small2 = add_collection(&engine, "small2", 18);
+        cache.set_max_bytes(0);
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        let small_bytes = cache.resident_bytes();
+        cache.invalidate(small.id);
+        let _ = cache.exact_search_until(&engine, &small2, &query, &options, None, None).unwrap();
+        let small2_bytes = cache.resident_bytes();
+        assert!(small2_bytes > small_bytes);
+        cache.invalidate(small2.id);
+
+        let tight_budget = big_bytes + small_bytes;
+        assert!(small2_bytes <= tight_budget / 2);
+        cache.set_max_bytes(tight_budget);
+        graph(&cache, &engine, &big);
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert!(cache.entries.lock().packed.contains_key(&small.id));
+        let _ = cache.exact_search_until(&engine, &small2, &query, &options, None, None).unwrap();
+        assert!(
+            cache.entries.lock().packed.contains_key(&small.id),
+            "oversized packed install must not evict other warm packed caches before failing to fit"
+        );
+        assert!(!cache.entries.lock().packed.contains_key(&small2.id));
     }
 }

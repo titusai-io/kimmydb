@@ -138,6 +138,13 @@ impl PackedVectors {
         if query.len() != self.dim {
             return Ok(None);
         }
+        // A new phase of work starts with a deadline check (ADR-266), so even
+        // warm packed searches over `< DEADLINE_STRIDE` rows honour an already-
+        // passed deadline.
+        kimmy_core::deadline::check()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(VectorError::DeadlineExceeded);
+        }
         let query_norm =
             if matches!(options.metric, Metric::Cosine) { vector_norm(query) } else { 0.0 };
         let mut top: TopK<PackedCandidate> = TopK::new(options);
@@ -184,15 +191,19 @@ impl PackedVectors {
         };
         let mut hits = Vec::with_capacity(hydrated.len());
         for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
-            if let Some(hit) = maybe_hit {
-                hits.push(Hit {
-                    id: hit.source,
-                    score: winner.score,
-                    chunk: hit.chunk,
-                    text: hit.text,
-                    source_oldest: hit.source_oldest,
-                });
-            }
+            let Some(hit) = maybe_hit else {
+                // A winning row vanished or failed raw hydration despite matching
+                // generation; fall back to a storage scan rather than silently
+                // returning fewer than `k` hits.
+                return Ok(None);
+            };
+            hits.push(Hit {
+                id: hit.source,
+                score: winner.score,
+                chunk: hit.chunk,
+                text: hit.text,
+                source_oldest: hit.source_oldest,
+            });
         }
         Ok(Some(hits))
     }
@@ -280,10 +291,16 @@ impl PackedBuilder {
         true
     }
 
-    fn finish(self, generation: u64, created: Hlc) -> Option<PackedVectors> {
+    fn finish(mut self, generation: u64, created: Hlc) -> Option<PackedVectors> {
         if self.norms.is_empty() {
             return None;
         }
+        self.data.shrink_to_fit();
+        self.norms.shrink_to_fit();
+        self.key_bytes.shrink_to_fit();
+        self.key_offsets.shrink_to_fit();
+        self.sources.shrink_to_fit();
+        self.chunks.shrink_to_fit();
         Some(PackedVectors {
             data: self.data,
             norms: self.norms,

@@ -783,21 +783,21 @@ pub async fn put_vectors_bulk(
         .vector_collection(&db, &coll)?
         .ok_or_else(|| ApiError::not_found("vector collection is missing"))?;
 
-    // Pre-encode all VectorWrites outside the write lock (ADR-149).
+    // Pre-encode all VectorWrites off the async worker and outside the write
+    // lock (ADR-149), then commit every document's chunk set in one atomic txn.
     let doc_count = doc_ids.len();
-    let mut writes = Vec::with_capacity(doc_count);
-    for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
-        let set = state.engine.new_vector_set();
-        let records = build_client_records(&doc_id, &read, &config, set, chunks);
-        let write = kimmy_storage::VectorWrite::encode(
-            &doc_id,
-            &kimmy_core::ChunkSource::from(&doc_id),
-            &records,
-        )?;
-        writes.push(write);
-    }
-
     let stored = kimmy_storage::blocking(|| {
+        let mut writes = Vec::with_capacity(doc_count);
+        for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
+            let set = state.engine.new_vector_set();
+            let records = build_client_records(&doc_id, &read, &config, set, chunks);
+            let write = kimmy_storage::VectorWrite::encode(
+                &doc_id,
+                &kimmy_core::ChunkSource::from(&doc_id),
+                &records,
+            )?;
+            writes.push(write);
+        }
         state.engine.put_vectors_of_a_client_many(&meta, &shadow, writes)
     })?;
 
