@@ -180,7 +180,8 @@ use super::counter::Num;
 use super::ord::{Cand, FieldOrd, Floor, OrdAt};
 use super::state::{Gen, Life, LifeKind, MAX_TOTAL, MergeState, ObsKey, Pair, Reg, Slot, Vv};
 use super::types::{
-    Epoch, LossAt, LossKey, LossKind, LossValue, MAX_LOSS_CAP, MStamp, Path, Value, WriterId,
+    Epoch, InvalidValue, LossAt, LossKey, LossKind, LossValue, MAX_LOSS_CAP, MStamp, Path, Value,
+    WriterId,
 };
 use crate::hlc::Hlc;
 use crate::ids::NodeId;
@@ -288,6 +289,12 @@ impl W {
     fn path(&mut self, p: &Path) {
         self.len(p.segments().len());
         for s in p.segments() {
+            self.str(s);
+        }
+    }
+    fn path_segs(&mut self, segs: &[&str]) {
+        self.len(segs.len());
+        for s in segs {
             self.str(s);
         }
     }
@@ -722,6 +729,41 @@ impl MergeState {
         }
         out.extend_from_slice(&self.write_compact_body());
         out
+    }
+
+    /// Validate `doc` and collect its borrowed cells for a 1-pass fresh-insert compact encoding,
+    /// without allocating a [`MergeState`], [`Path`], or [`Value`].
+    ///
+    /// Call this before minting a stamp so a refused document never moves the clock (ADR-208),
+    /// then call [`PreparedFreshInsert::encode_compact`] with the minted `(writer, hlc)`.
+    pub fn prepare_fresh_insert<'a>(
+        doc: &'a bson::Document,
+    ) -> Result<PreparedFreshInsert<'a>, InvalidValue> {
+        let mut prefix: Vec<&'a str> = Vec::with_capacity(8);
+        let mut seg_pool: Vec<&'a str> = Vec::with_capacity(doc.len());
+        let mut cells: Vec<FreshCell<'a>> = Vec::with_capacity(doc.len());
+        walk_fresh_doc(doc, &mut prefix, &mut seg_pool, &mut cells)?;
+        let mut sorted: Vec<usize> = (0..cells.len()).collect();
+        sorted.sort_unstable_by(|&a, &b| {
+            let ca = &cells[a];
+            let cb = &cells[b];
+            let sa = &seg_pool[ca.seg_start..ca.seg_start + ca.seg_len];
+            let sb = &seg_pool[cb.seg_start..cb.seg_start + cb.seg_len];
+            sa.cmp(sb)
+        });
+        Ok(PreparedFreshInsert { seg_pool, cells, sorted })
+    }
+
+    /// Direct 1-pass canonical compact encoding for a fresh `MergePolicy::Field` insert
+    /// (`prior == None`), returning `(compact_bytes, loss_free_hash)` bit-for-bit identical to
+    /// `Writer::insert_stamped` followed by [`MergeState::encode_compact`] and
+    /// [`MergeState::loss_free_hash`], without constructing a `MergeState` or `BTreeMap`s.
+    pub fn encode_fresh_insert_compact(
+        writer: WriterId,
+        hlc: Hlc,
+        doc: &bson::Document,
+    ) -> Result<(Vec<u8>, [u8; 16]), InvalidValue> {
+        Ok(Self::prepare_fresh_insert(doc)?.encode_compact(writer, hlc))
     }
 
     /// The state hash of an encoded state (what [`MergeState::compact_hash`] gives for the state
@@ -1294,6 +1336,516 @@ impl R<'_> {
                 Ok(LossValue::CutFields(f))
             }
             t => Err(DecodeError::BadTag(t)),
+        }
+    }
+}
+
+// ---- direct 1-pass fresh-insert compact encoder ----------------------------
+
+/// One expanded cell of a fresh insert, borrowing its path segments and BSON value directly from
+/// the caller's [`bson::Document`].
+struct FreshCell<'a> {
+    seg_start: usize,
+    seg_len: usize,
+    pos: u64,
+    /// `None` for a sub-document (`Value::Map`), `Some(b)` for a leaf scalar or array.
+    bson: Option<&'a bson::Bson>,
+}
+
+/// A validated BSON document prepared for 1-pass fresh-insert compact encoding
+/// ([`MergeState::prepare_fresh_insert`]).
+pub struct PreparedFreshInsert<'a> {
+    seg_pool: Vec<&'a str>,
+    cells: Vec<FreshCell<'a>>,
+    /// Indices into `cells` sorted in canonical [`Path`] order (for sections 6 and 10).
+    sorted: Vec<usize>,
+}
+
+impl PreparedFreshInsert<'_> {
+    /// Emit canonical `QMS` v2 compact bytes and their `loss_free_hash` (`hash128` of the body)
+    /// for a fresh insert by `writer` at `hlc` (`prior == None`).
+    pub fn encode_compact(&self, writer: WriterId, hlc: Hlc) -> (Vec<u8>, [u8; 16]) {
+        let mut w = W {
+            out: Vec::with_capacity(64 + self.cells.len() * 48),
+            scan: false,
+            seen_writers: BTreeSet::new(),
+            seen_lives: BTreeSet::new(),
+            writers: BTreeMap::new(),
+            lives: BTreeMap::new(),
+        };
+        let hlc_bytes = hlc.to_bytes();
+
+        // Header: MAGIC || VERSION (2: no loss records)
+        w.out.extend_from_slice(&MAGIC);
+        w.u8(VERSION);
+
+        // Section 1: writer table (1 writer at index 0)
+        w.u8(1);
+        w.out.extend_from_slice(&writer.node.to_bytes());
+        w.out.extend_from_slice(&writer.epoch.0);
+
+        // Section 2: life table (1 life at index 0: hlc || writer 0)
+        w.u8(1);
+        w.out.extend_from_slice(&hlc_bytes);
+        w.u8(0);
+
+        // Section 3: lives (1 insert life: life=0, seen=0, DFS cell paths, kind=Insert(0))
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        w.len(self.cells.len());
+        for cell in &self.cells {
+            w.path_segs(&self.seg_pool[cell.seg_start..cell.seg_start + cell.seg_len]);
+        }
+        w.u8(0);
+
+        // Section 4: dead (0)
+        w.u8(0);
+        // Section 5: deletes (0)
+        w.u8(0);
+
+        // Section 6: regs (sorted by canonical Path order)
+        w.len(self.sorted.len());
+        for &idx in &self.sorted {
+            let cell = &self.cells[idx];
+            w.u8(0); // life index 0
+            w.path_segs(&self.seg_pool[cell.seg_start..cell.seg_start + cell.seg_len]);
+            let numeric = bson_is_numeric(cell.bson);
+            // FLAG_STAMP_IS_LIFE, plus FLAG_GEN_OWN when non-numeric (generation with empty obs).
+            w.u8(if numeric { FLAG_STAMP_IS_LIFE } else { FLAG_STAMP_IS_LIFE | FLAG_GEN_OWN });
+            match cell.bson {
+                None => w.u8(5), // Value::Map
+                Some(b) => write_bson_value(&mut w, b),
+            }
+            if !numeric {
+                w.u8(0); // g.seen count = 0
+            }
+        }
+
+        // Section 7: slots (0)
+        w.u8(0);
+
+        // Section 8: version vector (1 entry: writer 0 -> hlc)
+        w.u8(1);
+        w.u8(0);
+        w.out.extend_from_slice(&hlc_bytes);
+
+        // Section 9: losses (0)
+        w.u8(0);
+
+        // Section 10: order state (sorted by canonical Path order, matching regs)
+        w.len(self.sorted.len());
+        for &idx in &self.sorted {
+            let cell = &self.cells[idx];
+            w.u8(0); // life index 0
+            w.path_segs(&self.seg_pool[cell.seg_start..cell.seg_start + cell.seg_len]);
+            w.u8(0); // floor = None
+            w.u8(1); // firsts count = 1
+            w.u8(0); // writer index 0
+            w.out.extend_from_slice(&hlc_bytes);
+            w.u8(0); // cand stamp writer 0
+            w.varint(u128::from(cell.pos));
+            w.u8(1); // flags: last present (bit 0), lvl absent (bit 1)
+            w.out.extend_from_slice(&hlc_bytes);
+            w.u8(0); // last stamp writer 0
+            w.varint(u128::from(cell.pos));
+        }
+
+        let hash = hash128(&w.out[4..]);
+        (w.out, hash)
+    }
+}
+
+fn unsupported_bson(b: &bson::Bson) -> Option<&'static str> {
+    match b {
+        bson::Bson::JavaScriptCode(_) => Some("javascript"),
+        bson::Bson::JavaScriptCodeWithScope(_) => Some("javascriptWithScope"),
+        bson::Bson::Symbol(_) => Some("symbol"),
+        bson::Bson::DbPointer(_) => Some("dbPointer"),
+        bson::Bson::MinKey => Some("minKey"),
+        bson::Bson::MaxKey => Some("maxKey"),
+        bson::Bson::Undefined => Some("undefined"),
+        _ => None,
+    }
+}
+
+fn bson_is_numeric(b: Option<&bson::Bson>) -> bool {
+    matches!(b, Some(bson::Bson::Int32(_) | bson::Bson::Int64(_) | bson::Bson::Decimal128(_)))
+}
+
+fn check_bson_element(b: &bson::Bson, depth: usize) -> Result<(), InvalidValue> {
+    if let Some(name) = unsupported_bson(b) {
+        return Err(InvalidValue::UnsupportedType(name));
+    }
+    match b {
+        bson::Bson::Array(items) => {
+            if depth >= MAX_VALUE_DEPTH {
+                return Err(InvalidValue::TooDeep);
+            }
+            for x in items {
+                check_bson_element(x, depth + 1)?;
+            }
+            Ok(())
+        }
+        bson::Bson::Document(d) => {
+            if depth >= MAX_VALUE_DEPTH {
+                return Err(InvalidValue::TooDeep);
+            }
+            for (_, x) in d {
+                check_bson_element(x, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn walk_fresh_doc<'a>(
+    doc: &'a bson::Document,
+    prefix: &mut Vec<&'a str>,
+    seg_pool: &mut Vec<&'a str>,
+    cells: &mut Vec<FreshCell<'a>>,
+) -> Result<(), InvalidValue> {
+    for (pos, (name, value)) in doc.iter().enumerate() {
+        if name.contains('\0') {
+            return Err(InvalidValue::BadFieldName);
+        }
+        if let Some(ty) = unsupported_bson(value) {
+            return Err(InvalidValue::UnsupportedType(ty));
+        }
+        prefix.push(name.as_str());
+        let seg_start = seg_pool.len();
+        seg_pool.extend_from_slice(prefix);
+        let seg_len = prefix.len();
+        match value {
+            bson::Bson::Document(sub) => {
+                if seg_len >= MAX_VALUE_DEPTH {
+                    return Err(InvalidValue::TooDeep);
+                }
+                cells.push(FreshCell { seg_start, seg_len, pos: pos as u64, bson: None });
+                walk_fresh_doc(sub, prefix, seg_pool, cells)?;
+            }
+            bson::Bson::Array(_) => {
+                check_bson_element(value, seg_len)?;
+                cells.push(FreshCell { seg_start, seg_len, pos: pos as u64, bson: Some(value) });
+            }
+            _ => {
+                cells.push(FreshCell { seg_start, seg_len, pos: pos as u64, bson: Some(value) });
+            }
+        }
+        prefix.pop();
+    }
+    Ok(())
+}
+
+fn write_bson_value(w: &mut W, b: &bson::Bson) {
+    match b {
+        bson::Bson::Null => w.u8(15),
+        bson::Bson::Int64(i) => {
+            w.u8(1);
+            w.i64(*i);
+        }
+        bson::Bson::Double(d) => {
+            w.u8(2);
+            w.out.extend_from_slice(&d.to_bits().to_be_bytes());
+        }
+        bson::Bson::String(s) => {
+            w.u8(3);
+            w.str(s);
+        }
+        bson::Bson::Array(items) => {
+            w.u8(4);
+            w.len(items.len());
+            for x in items {
+                write_bson_value(w, x);
+            }
+        }
+        bson::Bson::Document(d) => {
+            w.u8(16);
+            w.len(d.len());
+            for (name, x) in d {
+                w.str(name);
+                write_bson_value(w, x);
+            }
+        }
+        bson::Bson::Int32(i) => {
+            w.u8(7);
+            w.out.extend_from_slice(&i.to_be_bytes());
+        }
+        bson::Bson::Decimal128(d) => {
+            w.u8(8);
+            w.out.extend_from_slice(&d.bytes());
+        }
+        bson::Bson::Boolean(v) => {
+            w.u8(9);
+            w.u8(u8::from(*v));
+        }
+        bson::Bson::DateTime(d) => {
+            w.u8(10);
+            w.i64(d.timestamp_millis());
+        }
+        bson::Bson::ObjectId(o) => {
+            w.u8(11);
+            w.out.extend_from_slice(&o.bytes());
+        }
+        bson::Bson::Binary(bin) => {
+            w.u8(12);
+            w.u8(u8::from(bin.subtype));
+            w.len(bin.bytes.len());
+            w.out.extend_from_slice(&bin.bytes);
+        }
+        bson::Bson::Timestamp(t) => {
+            w.u8(13);
+            w.out.extend_from_slice(&t.time.to_be_bytes());
+            w.out.extend_from_slice(&t.increment.to_be_bytes());
+        }
+        bson::Bson::RegularExpression(r) => {
+            w.u8(14);
+            w.str(r.pattern.as_str());
+            w.str(r.options.as_str());
+        }
+        _ => unreachable!("unsupported BSON types were rejected during preparation"),
+    }
+}
+
+#[cfg(test)]
+mod fresh_insert_tests {
+    use bson::{Bson, Document, doc, oid::ObjectId};
+
+    use super::*;
+    use crate::merge_state::bridge::document_to_fields;
+    use crate::merge_state::{JoinOptions, Writer};
+
+    fn wid(n: u8, epoch: u64) -> WriterId {
+        WriterId { node: NodeId::from_bytes([n; 16]), epoch: Epoch::from_u64(epoch) }
+    }
+
+    fn assert_matches_writer(writer: WriterId, hlc: Hlc, doc: &Document) {
+        let fields = document_to_fields(doc).expect("valid fields");
+        let mut w = Writer::new(writer, JoinOptions::default());
+        let st = MStamp { hlc, writer };
+        w.insert_stamped(&fields, &mut || st)
+            .expect("stamp accepted")
+            .expect("fresh insert succeeds");
+        let expected_bytes = w.state.encode_compact();
+        let expected_hash = w.state.loss_free_hash();
+
+        let (fast_bytes, fast_hash) =
+            MergeState::encode_fresh_insert_compact(writer, hlc, doc).expect("fast encode");
+
+        assert_eq!(fast_bytes, expected_bytes, "compact bytes mismatch for {doc:?}");
+        assert_eq!(fast_hash, expected_hash, "loss_free_hash mismatch for {doc:?}");
+        assert_eq!(
+            MergeState::loss_free_hash_of(&fast_bytes).unwrap(),
+            fast_hash,
+            "loss_free_hash_of mismatch"
+        );
+        let decoded = MergeState::decode_compact(&fast_bytes).expect("canonical decode");
+        assert_eq!(decoded, w.state, "decoded MergeState mismatch for {doc:?}");
+    }
+
+    #[test]
+    fn fresh_insert_fast_path_matches_writer_across_all_bson_types_and_shapes() {
+        let w = wid(7, 42);
+        let hlc = Hlc::new(1_700_000_000_123, 9);
+
+        let docs = vec![
+            // Empty document
+            doc! {},
+            // Single _id only
+            doc! { "_id": ObjectId::from_bytes([1; 12]) },
+            // Out-of-order keys (z before a before _)
+            doc! { "_id": 1i32, "z": "last", "m": 2i64, "a": true, "_": Bson::Null },
+            // Every supported BSON type including NaN, -0.0, Decimal128, Binary subtypes, Regex, Timestamp, Date
+            doc! {
+                "_id": "all-types",
+                "null": Bson::Null,
+                "i32": -42i32,
+                "i64": 1i64 << 50,
+                "neg_zero": -0.0f64,
+                "nan": f64::NAN,
+                "inf": f64::INFINITY,
+                "dec": Bson::Decimal128(bson::Decimal128::from_bytes([0x30; 16])),
+                "str": "hello 世界 🚀",
+                "bool_t": true,
+                "bool_f": false,
+                "date": Bson::DateTime(bson::DateTime::from_millis(-12345)),
+                "oid": ObjectId::from_bytes([0xab; 12]),
+                "bin": Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::UserDefined(0x90),
+                    bytes: vec![0, 1, 2, 255],
+                }),
+                "ts": Bson::Timestamp(bson::Timestamp { time: 100, increment: 7 }),
+                "re": Bson::RegularExpression(bson::Regex {
+                    pattern: "a.*b".try_into().unwrap(),
+                    options: "im".try_into().unwrap(),
+                }),
+                "empty_arr": [],
+                "empty_doc": {},
+            },
+            // Deeply nested documents, empty subdocs, out-of-order sibling keys
+            doc! {
+                "_id": 2i64,
+                "b": {
+                    "z": { "inner": 1, "empty": {} },
+                    "a": { "d": "x", "c": [1, 2, { "z": 1, "a": 2 }] },
+                },
+                "a": { "k": "v" },
+            },
+            // Arrays with nested arrays and documents in non-sorted key order
+            doc! {
+                "_id": 3,
+                "arr": [
+                    1,
+                    "two",
+                    Bson::Null,
+                    [true, false, [3.5, { "z": [1, {}], "a": "first" }]],
+                    { "y": 1, "x": { "nested_in_arr": [1, 2] } },
+                ],
+            },
+            // Special keys: dots, dollar-prefixed, empty key, unicode, prefix collisions
+            doc! {
+                "_id": "special-keys",
+                "a.b": 1,
+                "a": { "b": 2, "b.c": 3 },
+                "$meta": "dollar",
+                "": "empty-key",
+                "日本語": { "é": "accent", "🚀": 99i32 },
+                "prefix": { "x": 1 },
+                "prefix_longer": 2,
+            },
+        ];
+
+        for d in &docs {
+            assert_matches_writer(w, hlc, d);
+        }
+    }
+
+    #[test]
+    fn fresh_insert_fast_path_matches_depth_limit_and_refusals() {
+        let w = wid(1, 0);
+        let hlc = Hlc::new(100, 0);
+
+        // Exactly 100 segments deep with a scalar leaf is accepted.
+        let mut at_100 = doc! { "k100": 1i32 };
+        for i in (1..100).rev() {
+            let mut outer = Document::new();
+            outer.insert(format!("k{i}"), at_100);
+            at_100 = outer;
+        }
+        assert_matches_writer(w, hlc, &at_100);
+
+        // 100 segments deep with a document (even empty) is TooDeep.
+        let mut doc_at_100 = doc! { "k100": {} };
+        for i in (1..100).rev() {
+            let mut outer = Document::new();
+            outer.insert(format!("k{i}"), doc_at_100);
+            doc_at_100 = outer;
+        }
+        assert_eq!(
+            MergeState::encode_fresh_insert_compact(w, hlc, &doc_at_100),
+            Err(InvalidValue::TooDeep)
+        );
+
+        // 100 segments deep with an array is TooDeep.
+        let mut arr_at_100 = doc! { "k100": [1] };
+        for i in (1..100).rev() {
+            let mut outer = Document::new();
+            outer.insert(format!("k{i}"), arr_at_100);
+            arr_at_100 = outer;
+        }
+        assert_eq!(
+            MergeState::encode_fresh_insert_compact(w, hlc, &arr_at_100),
+            Err(InvalidValue::TooDeep)
+        );
+
+        // Unsupported BSON types refused at top level, in subdoc, and in array.
+        assert_eq!(
+            MergeState::encode_fresh_insert_compact(w, hlc, &doc! { "x": Bson::MinKey }),
+            Err(InvalidValue::UnsupportedType("minKey"))
+        );
+        assert_eq!(
+            MergeState::encode_fresh_insert_compact(
+                w,
+                hlc,
+                &doc! { "a": { "b": [Bson::Undefined] } }
+            ),
+            Err(InvalidValue::UnsupportedType("undefined"))
+        );
+
+        // NUL byte in field name refused.
+        let mut nul_doc = Document::new();
+        nul_doc.insert("a\0b", 1);
+        assert_eq!(
+            MergeState::encode_fresh_insert_compact(w, hlc, &nul_doc),
+            Err(InvalidValue::BadFieldName)
+        );
+    }
+
+    #[test]
+    fn fresh_insert_fast_path_differential_random_documents() {
+        let w = wid(3, 9);
+        let hlc = Hlc::new(500_000, 3);
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let keys = ["_id", "z", "a", "m", "a.b", "$x", "", "é", "k1", "k2", "k10", "b"];
+        fn rand_val(next: &mut impl FnMut() -> u64, keys: &[&str], depth: usize) -> Bson {
+            let kind = (next() >> 32) % if depth >= 3 { 11 } else { 13 };
+            match kind {
+                0 => Bson::Null,
+                1 => Bson::Int32((next() >> 16) as i32),
+                2 => Bson::Int64(next() as i64),
+                3 => Bson::Double(f64::from_bits(next())),
+                4 => Bson::Boolean(next() & 1 == 1),
+                5 => Bson::String(format!("s{}", next() % 10_000)),
+                6 => Bson::DateTime(bson::DateTime::from_millis((next() as i64) % 1_000_000)),
+                7 => Bson::ObjectId(ObjectId::from_bytes(
+                    (next() as u128).to_le_bytes()[..12].try_into().unwrap(),
+                )),
+                8 => Bson::Decimal128(bson::Decimal128::from_bytes((next() as u128).to_le_bytes())),
+                9 => Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::from((next() & 0xff) as u8),
+                    bytes: vec![(next() & 0xff) as u8; ((next() >> 8) % 5) as usize],
+                }),
+                10 => Bson::Timestamp(bson::Timestamp {
+                    time: (next() >> 32) as u32,
+                    increment: next() as u32,
+                }),
+                11 => {
+                    let n = ((next() >> 16) % 4) as usize;
+                    let mut items = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        items.push(rand_val(next, keys, depth + 1));
+                    }
+                    Bson::Array(items)
+                }
+                _ => {
+                    let n = ((next() >> 16) % 4) as usize;
+                    let mut d = Document::new();
+                    for _ in 0..n {
+                        let k = keys[((next() >> 20) as usize) % keys.len()];
+                        d.insert(k, rand_val(next, keys, depth + 1));
+                    }
+                    Bson::Document(d)
+                }
+            }
+        }
+
+        for i in 0..200 {
+            let mut d = Document::new();
+            d.insert("_id", i as i64);
+            let n = ((next() >> 16) % 8) as usize;
+            for _ in 0..n {
+                let k = keys[((next() >> 20) as usize) % keys.len()];
+                if k != "_id" {
+                    d.insert(k, rand_val(&mut next, &keys, 1));
+                }
+            }
+            assert_matches_writer(w, hlc, &d);
         }
     }
 }

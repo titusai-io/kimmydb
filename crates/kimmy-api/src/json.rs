@@ -472,9 +472,305 @@ pub fn document_to_json(doc: &Document) -> Value {
     Value::Object(map)
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn oid_hex_stack(oid: bson::oid::ObjectId) -> [u8; 24] {
+    let bytes = oid.bytes();
+    let mut out = [0u8; 24];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[2 * i] = HEX_LOWER[(b >> 4) as usize];
+        out[2 * i + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+    out
+}
+
+#[inline]
+fn subtype_hex_stack(subtype: bson::spec::BinarySubtype) -> [u8; 2] {
+    let b = u8::from(subtype);
+    [HEX_LOWER[(b >> 4) as usize], HEX_LOWER[(b & 0x0f) as usize]]
+}
+
+#[inline]
+fn serialize_single_entry_map<S, V>(serializer: S, key: &str, value: &V) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    V: serde::Serialize + ?Sized,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry(key, value)?;
+    map.end()
+}
+
+fn serialize_double<S: serde::Serializer>(f: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if f.is_finite() {
+        serializer.serialize_f64(f)
+    } else {
+        serialize_single_entry_map(serializer, "$numberDouble", non_finite_spelling(f))
+    }
+}
+
+fn serialize_oid<S: serde::Serializer>(
+    oid: bson::oid::ObjectId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let hex = oid_hex_stack(oid);
+    let hex_str = std::str::from_utf8(&hex).expect("ascii hex");
+    serialize_single_entry_map(serializer, "$oid", hex_str)
+}
+
+fn serialize_datetime<S: serde::Serializer>(
+    dt: bson::DateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_single_entry_map(serializer, "$date", &dt.timestamp_millis())
+}
+
+fn serialize_binary<S: serde::Serializer>(
+    bytes: &[u8],
+    subtype: bson::spec::BinarySubtype,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use base64::Engine as _;
+    struct BinaryInner<'a> {
+        bytes: &'a [u8],
+        subtype: bson::spec::BinarySubtype,
+    }
+    impl serde::Serialize for BinaryInner<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(self.bytes);
+            let sub = subtype_hex_stack(self.subtype);
+            let sub_str = std::str::from_utf8(&sub).expect("ascii hex");
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("base64", &b64)?;
+            map.serialize_entry("subType", sub_str)?;
+            map.end()
+        }
+    }
+    serialize_single_entry_map(serializer, "$binary", &BinaryInner { bytes, subtype })
+}
+
+fn serialize_regex<S: serde::Serializer>(
+    pattern: &str,
+    options: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    struct RegexInner<'a> {
+        pattern: &'a str,
+        options: &'a str,
+    }
+    impl serde::Serialize for RegexInner<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("pattern", self.pattern)?;
+            map.serialize_entry("options", self.options)?;
+            map.end()
+        }
+    }
+    serialize_single_entry_map(serializer, "$regularExpression", &RegexInner { pattern, options })
+}
+
+fn serialize_timestamp<S: serde::Serializer>(
+    ts: bson::Timestamp,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    struct TsInner(bson::Timestamp);
+    impl serde::Serialize for TsInner {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("t", &self.0.time)?;
+            map.serialize_entry("i", &self.0.increment)?;
+            map.end()
+        }
+    }
+    serialize_single_entry_map(serializer, "$timestamp", &TsInner(ts))
+}
+
+fn serialize_decimal128<S: serde::Serializer>(
+    d: bson::Decimal128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_single_entry_map(serializer, "$numberDecimal", &d.to_string())
+}
+
+/// Zero-copy streaming JSON serializer for a borrowed [`bson::RawDocument`]
+/// (ADR-293).
+///
+/// Streams directly into any `serde::Serializer` (such as `serde_json::Serializer`)
+/// with byte-for-byte parity with [`document_to_json`] / [`bson_to_json`]:
+/// preserves BSON key order (ADR-120), Extended JSON v2 wrappers, non-finite
+/// double spellings, and `serde_json` string/float formatting without decoding
+/// a `bson::Document` or building an intermediate `serde_json::Value` DOM.
+pub struct RawDocJson<'a>(pub &'a bson::RawDocument);
+
+struct RawArrayJson<'a>(&'a bson::RawArray);
+struct RawBsonJson<'a>(bson::raw::RawBsonRef<'a>);
+
+impl serde::Serialize for RawDocJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap};
+        let mut map = serializer.serialize_map(None)?;
+        for elem in self.0.iter_elements() {
+            let elem = elem.map_err(S::Error::custom)?;
+            let key = elem.key().as_str();
+            let val = elem.value().map_err(S::Error::custom)?;
+            map.serialize_entry(key, &RawBsonJson(val))?;
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for RawArrayJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeSeq};
+        let mut seq = serializer.serialize_seq(None)?;
+        for item in self.0 {
+            let item = item.map_err(S::Error::custom)?;
+            seq.serialize_element(&RawBsonJson(item))?;
+        }
+        seq.end()
+    }
+}
+
+impl serde::Serialize for RawBsonJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use bson::raw::RawBsonRef;
+        use serde::ser::SerializeMap;
+        match self.0 {
+            RawBsonRef::Null | RawBsonRef::Undefined | RawBsonRef::DbPointer(_) => {
+                serializer.serialize_unit()
+            }
+            RawBsonRef::Boolean(b) => serializer.serialize_bool(b),
+            RawBsonRef::String(s) | RawBsonRef::Symbol(s) => serializer.serialize_str(s),
+            RawBsonRef::Int32(i) => serializer.serialize_i32(i),
+            RawBsonRef::Int64(i) => serializer.serialize_i64(i),
+            RawBsonRef::Double(f) => serialize_double(f, serializer),
+            RawBsonRef::Array(arr) => RawArrayJson(arr).serialize(serializer),
+            RawBsonRef::Document(doc) => RawDocJson(doc).serialize(serializer),
+            RawBsonRef::ObjectId(oid) => serialize_oid(oid, serializer),
+            RawBsonRef::DateTime(dt) => serialize_datetime(dt, serializer),
+            RawBsonRef::Binary(b) => serialize_binary(b.bytes, b.subtype, serializer),
+            RawBsonRef::RegularExpression(re) => {
+                serialize_regex(re.pattern.as_str(), re.options.as_str(), serializer)
+            }
+            RawBsonRef::Timestamp(ts) => serialize_timestamp(ts, serializer),
+            RawBsonRef::Decimal128(d) => serialize_decimal128(d, serializer),
+            RawBsonRef::MinKey => serialize_single_entry_map(serializer, "$minKey", &1i32),
+            RawBsonRef::MaxKey => serialize_single_entry_map(serializer, "$maxKey", &1i32),
+            RawBsonRef::JavaScriptCode(c) => serialize_single_entry_map(serializer, "$code", c),
+            RawBsonRef::JavaScriptCodeWithScope(c) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("$code", c.code)?;
+                map.serialize_entry("$scope", &RawDocJson(c.scope))?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// Direct streaming JSON serializer for a borrowed [`bson::Document`] (ADR-293).
+///
+/// Byte-for-byte identical to [`document_to_json`] / [`bson_to_json`] without
+/// allocating an intermediate `serde_json::Value` DOM.
+pub struct DocJson<'a>(pub &'a Document);
+
+struct BsonJson<'a>(&'a Bson);
+
+impl serde::Serialize for DocJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            map.serialize_entry(key.as_str(), &BsonJson(value))?;
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for BsonJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Bson::Null | Bson::Undefined | Bson::DbPointer(_) => serializer.serialize_unit(),
+            Bson::Boolean(b) => serializer.serialize_bool(*b),
+            Bson::String(s) | Bson::Symbol(s) => serializer.serialize_str(s),
+            Bson::Int32(i) => serializer.serialize_i32(*i),
+            Bson::Int64(i) => serializer.serialize_i64(*i),
+            Bson::Double(f) => serialize_double(*f, serializer),
+            Bson::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&BsonJson(item))?;
+                }
+                seq.end()
+            }
+            Bson::Document(doc) => DocJson(doc).serialize(serializer),
+            Bson::ObjectId(oid) => serialize_oid(*oid, serializer),
+            Bson::DateTime(dt) => serialize_datetime(*dt, serializer),
+            Bson::Binary(b) => serialize_binary(&b.bytes, b.subtype, serializer),
+            Bson::RegularExpression(re) => {
+                serialize_regex(re.pattern.as_str(), re.options.as_str(), serializer)
+            }
+            Bson::Timestamp(ts) => serialize_timestamp(*ts, serializer),
+            Bson::Decimal128(d) => serialize_decimal128(*d, serializer),
+            Bson::MinKey => serialize_single_entry_map(serializer, "$minKey", &1i32),
+            Bson::MaxKey => serialize_single_entry_map(serializer, "$maxKey", &1i32),
+            Bson::JavaScriptCode(c) => serialize_single_entry_map(serializer, "$code", c.as_str()),
+            Bson::JavaScriptCodeWithScope(c) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("$code", c.code.as_str())?;
+                map.serialize_entry("$scope", &DocJson(&c.scope))?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// Convert an owned JSON value into BSON, honouring Extended JSON wrappers and
+/// moving strings and object keys instead of cloning them.
+pub fn json_to_bson_owned(value: Value) -> Result<Bson, ApiError> {
+    Ok(match value {
+        Value::Null => Bson::Null,
+        Value::Bool(b) => Bson::Boolean(b),
+        Value::String(s) => Bson::String(s),
+        Value::Number(n) => number_to_bson(&n)?,
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_bson_owned(item)?);
+            }
+            Bson::Array(out)
+        }
+        Value::Object(map) => {
+            if let Some(bson) = extended_json(&map)? {
+                bson
+            } else {
+                let mut doc = Document::new();
+                for (key, value) in map {
+                    doc.insert(key, json_to_bson_owned(value)?);
+                }
+                Bson::Document(doc)
+            }
+        }
+    })
+}
+
 /// Convert a JSON object into a BSON document, rejecting anything else.
 pub fn json_to_document(value: &Value) -> Result<Document, ApiError> {
     match json_to_bson(value)? {
+        Bson::Document(doc) => Ok(doc),
+        _ => Err(ApiError::bad_request("expected a JSON object")),
+    }
+}
+
+/// Convert an owned JSON object into a BSON document, rejecting anything else,
+/// moving strings and object keys instead of cloning them.
+pub fn json_to_document_owned(value: Value) -> Result<Document, ApiError> {
+    match json_to_bson_owned(value)? {
         Bson::Document(doc) => Ok(doc),
         _ => Err(ApiError::bad_request("expected a JSON object")),
     }
@@ -881,5 +1177,184 @@ mod tests {
     fn non_objects_are_rejected_where_a_document_is_required() {
         assert!(json_to_document(&json!([1, 2])).is_err());
         assert!(json_to_document(&json!("text")).is_err());
+    }
+
+    #[test]
+    fn owned_conversion_matches_borrowed_across_values_key_order_and_errors() {
+        let oid = bson::oid::ObjectId::new();
+        let valid: Vec<Value> = vec![
+            serde_json::from_str(r#"{"zeta":1,"alpha":{"y":2,"x":1},"mid":3}"#).unwrap(),
+            json!({
+                "null": null,
+                "bool": true,
+                "i32": 42,
+                "i64": 3_000_000_000i64,
+                "f64": 1.25,
+                "str": "hello 世界",
+                "arr": [1, "two", null, { "z": 1, "a": { "$oid": oid.to_hex() } }],
+                "oid": { "$oid": oid.to_hex() },
+                "date_ms": { "$date": 1_700_000_000_000i64 },
+                "date_str": { "$date": "2023-11-14T22:13:20Z" },
+                "date_long": { "$date": { "$numberLong": "1700000000000" } },
+                "n_long": { "$numberLong": "9007199254740993" },
+                "n_int": { "$numberInt": "7" },
+                "n_dbl": { "$numberDouble": "Infinity" },
+                "n_dec": { "$numberDecimal": "1.50" },
+                "bin": { "$binary": { "base64": "AQIDBA==", "subType": "04" } },
+                "re": { "$regularExpression": { "pattern": "a+b", "options": "xi" } },
+                "ts": { "$timestamp": { "t": 100, "i": 3 } },
+                "min": { "$minKey": 1 },
+                "max": { "$maxKey": 1 },
+                "plain_dollar": { "$unknown": 1 },
+                "single": { "total": 1 },
+            }),
+        ];
+
+        for v in valid {
+            let borrowed = json_to_document(&v).unwrap();
+            let owned = json_to_document_owned(v).unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(
+                bson::serialize_to_vec(&owned).unwrap(),
+                bson::serialize_to_vec(&borrowed).unwrap(),
+                "BSON bytes and field order must match identically"
+            );
+        }
+
+        let invalid: Vec<Value> = vec![
+            json!([1, 2]),
+            json!("text"),
+            json!(null),
+            json!(42),
+            json!({ "$oid": "not-hex" }),
+            json!({ "a": { "$oid": "not-hex" } }),
+            json!({ "a": { "$numberLong": "abc" } }),
+            json!({ "a": { "$date": true } }),
+            json!({ "a": { "$numberDecimal": "1E+6145" } }),
+            json!({ "a": { "$binary": { "base64": "AA==", "subType": "zz" } } }),
+            json!({ "a": { "$regularExpression": { "pattern": "a\0b", "options": "" } } }),
+            json!({ "a": { "$timestamp": { "t": -1, "i": 1 } } }),
+        ];
+
+        for v in invalid {
+            let err_b = json_to_document(&v).unwrap_err();
+            let err_o = json_to_document_owned(v).unwrap_err();
+            assert_eq!(err_o.status, err_b.status);
+            assert_eq!(err_o.code, err_b.code);
+            assert_eq!(err_o.message, err_b.message);
+        }
+    }
+
+    #[test]
+    fn raw_doc_json_and_doc_json_match_document_to_json_byte_for_byte_across_all_bson_types() {
+        let oid = bson::oid::ObjectId::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40,
+        ]);
+        let neg_nan = f64::from_bits(f64::NAN.to_bits() | (1u64 << 63));
+        let subnormal = f64::from_bits(0x000f_ffff_ffff_ffff_u64);
+        let mut doc = Document::new();
+        // Deliberately non-alphabetical key order to verify ADR-120 order preservation.
+        doc.insert("z_null", Bson::Null);
+        doc.insert("a_undef", Bson::Undefined);
+        doc.insert("b_true", Bson::Boolean(true));
+        doc.insert("b_false", Bson::Boolean(false));
+        doc.insert(
+            "s_escapes",
+            Bson::String(
+                "quote\"slash\\ctrl\x00\x08\x0c\n\r\t\x1f/unicode:\u{00e9}\u{4e2d}\u{1f680}".into(),
+            ),
+        );
+        doc.insert("sym", Bson::Symbol("sym_val".into()));
+        doc.insert("i32_min", Bson::Int32(i32::MIN));
+        doc.insert("i32_max", Bson::Int32(i32::MAX));
+        doc.insert("i64_min", Bson::Int64(i64::MIN));
+        doc.insert("i64_big", Bson::Int64(9_007_199_254_740_993));
+        doc.insert("f_zero", Bson::Double(0.0));
+        doc.insert("f_neg_zero", Bson::Double(-0.0));
+        doc.insert("f_subnormal", Bson::Double(subnormal));
+        doc.insert("f_pi", Bson::Double(std::f64::consts::PI));
+        doc.insert("f_min", Bson::Double(f64::MIN));
+        doc.insert("f_max", Bson::Double(f64::MAX));
+        doc.insert("f_nan", Bson::Double(f64::NAN));
+        doc.insert("f_neg_nan", Bson::Double(neg_nan));
+        doc.insert("f_inf", Bson::Double(f64::INFINITY));
+        doc.insert("f_neg_inf", Bson::Double(f64::NEG_INFINITY));
+        doc.insert("oid", Bson::ObjectId(oid));
+        doc.insert("dt_neg", Bson::DateTime(bson::DateTime::from_millis(-123_456)));
+        doc.insert("dt_pos", Bson::DateTime(bson::DateTime::from_millis(1_700_000_000_000)));
+        doc.insert(
+            "bin_generic",
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![0, 1, 2, 255],
+            }),
+        );
+        doc.insert(
+            "bin_uuid",
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Uuid,
+                bytes: vec![0xaa; 16],
+            }),
+        );
+        doc.insert(
+            "bin_user",
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::UserDefined(0xde),
+                bytes: Vec::new(),
+            }),
+        );
+        doc.insert(
+            "regex",
+            Bson::RegularExpression(bson::Regex {
+                pattern: bson::raw::CString::try_from("ab+c\"\\").unwrap(),
+                options: bson::raw::CString::try_from("imsx").unwrap(),
+            }),
+        );
+        doc.insert("ts", Bson::Timestamp(bson::Timestamp { time: 1_700_000_000, increment: 42 }));
+        doc.insert("dec_val", Bson::Decimal128("123.4500".parse().unwrap()));
+        doc.insert("dec_nan", Bson::Decimal128("NaN".parse().unwrap()));
+        doc.insert("dec_inf", Bson::Decimal128("Infinity".parse().unwrap()));
+        doc.insert("min_k", Bson::MinKey);
+        doc.insert("max_k", Bson::MaxKey);
+        doc.insert("js", Bson::JavaScriptCode("function() { return 1; }".into()));
+        let mut scope = Document::new();
+        scope.insert("y", Bson::Int32(2));
+        scope.insert("x", Bson::ObjectId(oid));
+        doc.insert(
+            "js_scope",
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "function() { return x + y; }".into(),
+                scope,
+            }),
+        );
+        doc.insert(
+            "nested",
+            bson::doc! {
+                "zeta": 1i32,
+                "alpha": [
+                    Bson::Null,
+                    Bson::ObjectId(oid),
+                    Bson::Double(f64::INFINITY),
+                    bson::doc! { "k\n\"1": "v\t2", "empty_arr": [], "empty_doc": {} }
+                ],
+                "mid": true,
+            },
+        );
+
+        let expected = serde_json::to_string(&document_to_json(&doc)).unwrap();
+        let from_doc = serde_json::to_string(&DocJson(&doc)).unwrap();
+        let raw_bytes = bson::serialize_to_vec(&doc).unwrap();
+        let raw_doc = bson::RawDocument::from_bytes(&raw_bytes).unwrap();
+        let from_raw = serde_json::to_string(&RawDocJson(raw_doc)).unwrap();
+
+        assert_eq!(from_doc, expected, "DocJson diverged from document_to_json");
+        assert_eq!(from_raw, expected, "RawDocJson diverged from document_to_json");
+
+        // Also check empty document.
+        let empty = Document::new();
+        let empty_raw_bytes = bson::serialize_to_vec(&empty).unwrap();
+        let empty_raw = bson::RawDocument::from_bytes(&empty_raw_bytes).unwrap();
+        assert_eq!(serde_json::to_string(&DocJson(&empty)).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&RawDocJson(empty_raw)).unwrap(), "{}");
     }
 }

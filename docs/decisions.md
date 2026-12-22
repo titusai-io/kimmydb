@@ -33325,6 +33325,45 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ---
 
+## ADR-293 — Bounded inline covered exact-key `find` fast path, zero-copy raw-BSON JSON streaming, and bounded `walk_permits` for general scans
+
+**Status:** accepted, for 0.71.0. Amends [ADR-153](#adr-153--a-reads-walk-runs-under-block_in_place-a-primary-key-probe-stays-on-the-worker).
+
+**Context.** Under high-concurrency indexed pagination (`indexed_find_page_100` at 32+ concurrent clients), every HTTP `POST .../find` paid five compounding per-request overheads:
+1. Unconditional `kimmy_storage::blocking(...)` (`tokio::task::block_in_place`) on every secondary-index read, causing 32 concurrent clients to park and respawn Tokio worker threads even when returning a bounded 100-document page from a single exact index key.
+2. Two separate redb read transactions and two `COLLECTIONS` JSON metadata parses per request (`authorize_resolved` followed by `visit_index_candidates*`).
+3. Full `Vec<u8>` body copy, `bson::Document` deserialization, filter re-evaluation, and intermediate `Vec<serde_json::Value>` DOM materialization for every returned document even when an exact non-multikey index key already proves filter membership and `_id` order.
+4. A redundant `json_to_document` filter conversion for `shape::is_one_by_id` on unsorted / `_id: 1` requests where `is_id_order` is already `true`.
+5. Unconditional `halt_info` mutex acquisition in `Engine::halted()` on every HTTP request via `catching_up_gate`, plus unbounded concurrency when general `blocking(...)` scans run simultaneously.
+
+**Decision.**
+1. **Bounded single-snapshot inline covered exact-key fast path.**
+   - `kimmy_query::plan::plan_covered_exact_find` reuses `extract_covered_predicates` and `usable_partial` to select a single non-multikey index whose complete field list is pinned by lossless scalar equalities (`prefix.len() == predicates.len() == index.fields.len()`, zero ranges, zero `$in`, zero residual predicates), guaranteeing that `INDEX_ENTRIES` under that single key are strictly ordered by `doc_key` (`_id` ascending) and require no filter recheck.
+   - `kimmy_storage::Engine::read_covered_exact_page` executes inside **one** `ReadTransaction`: it calls `resolve_in(&txn, db, coll)` once, plans against that snapshot's `CollectionMeta`, verifies `!index.multikey` and absence of `SENTINELS` (`UNKEYED`), opens `INDEX_ENTRIES` and `DOCS` via `open_walk_table(..., WalkScope::Request)` (preserving `WalkStop` and `deadline::tick()` on every row), enforces hard bounds `skip + limit <= INLINE_COVERED_FIND_CAP` (`256`) and `scanned <= 4 * INLINE_COVERED_FIND_CAP` (`1024`), and streams borrowed raw BSON slices (`codec::doc_record_live_body`) plus optional header-only `codec::doc_record_seen_raw` metadata directly into a caller callback, capturing `last_doc_key` once when `page_count == limit`. Any eligibility failure or cap exceedance returns `CoveredExactPageOutcome::Fallback(resolved)` cleanly (reusing `resolved` without a second `resolve`) so the caller falls back to the general `blocking(...)` scan path.
+   - `exec::find_response` (used by `GET` and `POST` `find` routes) runs `read_covered_exact_page` inline on the Tokio worker when `is_id_order && projection.is_none() && !explain && skip + limit <= INLINE_COVERED_FIND_CAP`, streaming raw BSON directly into a pre-sized `Vec<u8>` JSON response buffer. `explain: true` requests always take the general path so `explain` output remains unchanged (`strategy: "index"`, `documentsExamined`, `documentsMatched`, `indexEntriesRead`, `unkeyedCandidates`).
+2. **Zero-copy raw-BSON and `Document` JSON streaming.**
+   - `kimmy_api::json::RawDocJson<'a>(&'a bson::RawDocument)` and `DocJson<'a>(&'a bson::Document)` implement `serde::Serialize` directly into `serde_json::Serializer` with byte-for-byte parity with `document_to_json` / `bson_to_json` (ADR-120 key order, `float_roundtrip`, stack `[u8; 24]` hex for `ObjectId`, and all Extended JSON v2 wrappers).
+   - Both the inline fast path (`RawDocJson`) and the general HTTP `find_response` path (`DocJson`) stream JSON directly into `Vec<u8>` without constructing an intermediate `Vec<serde_json::Value>` DOM. `exec::find(...) -> Result<Value, ApiError>` remains unchanged for `kimmy-mcp` and Rust callers, and `one_by_id` is guarded behind `!is_id_order`.
+3. **Bounded `walk_permits` semaphore for general `blocking(...)` scans.**
+   - `AppState` holds `walk_permits: Arc<tokio::sync::Semaphore>` sized to `available_parallelism().unwrap_or(4).max(2)`.
+   - Async HTTP handlers (`find_docs`, `find_docs_post`, `count_docs`) acquire a permit via `walk_permits.acquire().await` **only** when entering a general `blocking(...)` scan — never on `IdLookup`, never on the inline covered exact-key fast path, and never on O(1) `live_count`. Waiting futures cancel cleanly under `enforce_timeout` with zero leaked permits.
+4. **Lock-free `Engine::halted()` fast path.**
+   - `Engine::halted()` checks `halted_flag` with `Ordering::Acquire` before locking `halt_info`, eliminating per-request mutex contention in `catching_up_gate` on unhalted nodes.
+
+**Why.** Bounded single-key covered pages touch at most 256 live documents (capped at 1,024 index entries) with zero BSON DOM decoding and zero JSON DOM allocation, completing in microseconds inline without Tokio worker parking or cross-thread handoff. Bounding general `blocking(...)` scans with `walk_permits` prevents multi-client scan bursts from oversubscribing OS threads and thrashing redb read-transaction/page caches while keeping `enforce_timeout` and ADR-153 worker-yield guarantees intact.
+
+**Alternatives rejected.**
+- *Removing `block_in_place` for all index scans:* unbounded range scans or high-tombstone scans can hold a Tokio worker for seconds and stall `/metrics` or point reads (violating ADR-153).
+- *Caching `CollectionMeta` outside redb transactions:* introduces staleness/invalidation hazards across swaps and concurrent `multikey` transitions; single-snapshot `resolve_in` eliminates the duplicate read with zero TOCTOU.
+- *Changing `explain` output to report `indexCovered: true` for `find`:* `find` still reads `DOCS` for every returned document; keeping `explain: true` on the general path preserves the exact `v0.70.1` explain contract.
+
+**Costs.**
+- `AppState` carries one semaphore; heavy concurrent non-covered scans wait asynchronously for a permit (bounded by `server.request_timeout_secs`) rather than immediately spawning an OS thread per client.
+- `RawDocJson` and `DocJson` must remain byte-for-byte consistent with `bson_to_json`; an exhaustive differential unit test across all BSON types enforces parity.
+- Storage schema, cluster protocol, and HTTP/MCP wire contracts are unchanged.
+
+---
+
 ## ADR-294 — Vector fast path: generation-pinned packed f32 cache, zero-copy in-RAM HNSW re-scoring, bounded parallel build, and bulk BYO vector ingest
 
 **Status.** Accepted (0.71.0).

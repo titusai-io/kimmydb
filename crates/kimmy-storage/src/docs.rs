@@ -18,7 +18,9 @@ use redb::{ReadableDatabase, ReadableTable};
 use tracing::warn;
 
 use crate::codec;
-use crate::engine::{Engine, Position, WriteTxn, WriterHolder, append_oplog, doc_range_after};
+use crate::engine::{
+    BulkWriteTables, Engine, Position, WriteTxn, WriterHolder, append_oplog, doc_range_after,
+};
 use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::index;
@@ -387,11 +389,14 @@ pub(crate) struct Condition {
 }
 
 /// An insert that has passed every check and is not yet written: its id, its
-/// key and its encoded body.
+/// key, its normalized document, its encoded body, and any prior tombstone
+/// merge state read during the existence check.
 struct CheckedInsert {
     id: DocId,
     key: Vec<u8>,
+    doc: Document,
     body: Vec<u8>,
+    prior_meta: Option<Vec<u8>>,
 }
 
 impl Engine {
@@ -795,19 +800,7 @@ impl Engine {
     /// [`Engine::insert`], also returning the stamp the write produced — the
     /// version a caller needs for a conditional write that follows.
     pub fn insert_stamped(&self, coll: &CollectionMeta, doc: Document) -> Result<(DocId, Stamp)> {
-        let txn = self.begin_write(WriterHolder::Write)?;
-        let (id, entry) = match self.insert_in_txn(&txn, coll, doc) {
-            Ok(pair) => pair,
-            Err(e) => {
-                txn.abort()?;
-                return Err(e);
-            }
-        };
-        txn.commit()?;
-        let stamp = entry.stamp;
-        self.publish(vec![entry]);
-
-        Ok((id, stamp))
+        self.insert_versioned(coll, doc).map(|(id, version)| (id, version.stamp()))
     }
 
     /// [`Engine::insert_stamped`] answering with the version identity the insert produced.
@@ -817,15 +810,21 @@ impl Engine {
         doc: Document,
     ) -> Result<(DocId, kimmy_core::DocVersion)> {
         let txn = self.begin_write(WriterHolder::Write)?;
-        let (id, entry) = match self.insert_in_txn(&txn, coll, doc) {
-            Ok(pair) => pair,
+        let result = (|| {
+            let mut tables = BulkWriteTables::open_for_write(&txn)?;
+            let checked = self.check_insert(&txn, &mut tables, coll, doc, None)?;
+            let out = self.write_insert(&txn, &mut tables, coll, checked, None)?;
+            tables.finish(&txn)?;
+            Ok(out)
+        })();
+        let (id, entry, version) = match result {
+            Ok(out) => out,
             Err(e) => {
                 txn.abort()?;
                 return Err(e);
             }
         };
         txn.commit()?;
-        let version = version_of_entry(&entry);
         self.publish(vec![entry]);
         Ok((id, version))
     }
@@ -882,43 +881,51 @@ impl Engine {
 
         let txn = self.begin_write(WriterHolder::Bulk).map_err(BulkInsertError::transaction)?;
 
-        // First every document is checked, in order, against the stored state
-        // and against the ones before it in the batch, and filed in the
-        // indexes: all that can refuse it. Nothing is minted until the whole
-        // batch is certain, so a batch that fails at a later document leaves
-        // the clock where it was, as a lone refused insert does.
-        let mut seen = std::collections::HashSet::with_capacity(docs.len());
-        let mut pending = Vec::with_capacity(docs.len());
-        for (index, doc) in docs.into_iter().enumerate() {
-            // Each document is checked against this transaction's own
-            // uncommitted writes, so two documents colliding *within* the batch
-            // are caught by exactly the checks that catch a collision with
-            // stored state — redb reads see the writes of their own txn, and
-            // the ids seen so far stand in for the records not yet written.
-            match self.check_insert(&txn, coll, doc, Some(&mut seen)) {
-                Ok(checked) => pending.push(checked),
-                Err(source) => {
-                    txn.abort().map_err(BulkInsertError::transaction)?;
-                    return Err(BulkInsertError { index: Some(index), source });
-                }
-            }
-        }
+        let result: std::result::Result<_, BulkInsertError> = (|| {
+            let mut tables =
+                BulkWriteTables::open_for_write(&txn).map_err(BulkInsertError::transaction)?;
 
-        // Then each is written, and takes its own stamp, in submission order.
-        let mut ids = Vec::with_capacity(pending.len());
-        let mut entries = Vec::with_capacity(pending.len());
-        for (index, checked) in pending.into_iter().enumerate() {
-            match self.write_insert(&txn, coll, checked, None) {
-                Ok((id, entry)) => {
-                    ids.push((id, version_of_entry(&entry)));
-                    entries.push(entry);
-                }
-                Err(source) => {
-                    txn.abort().map_err(BulkInsertError::transaction)?;
-                    return Err(BulkInsertError { index: Some(index), source });
-                }
+            // First every document is checked, in order, against the stored state
+            // and against the ones before it in the batch, and filed in the
+            // indexes: all that can refuse it. Nothing is minted until the whole
+            // batch is certain, so a batch that fails at a later document leaves
+            // the clock where it was, as a lone refused insert does.
+            let mut seen = std::collections::HashSet::with_capacity(docs.len());
+            let mut pending = Vec::with_capacity(docs.len());
+            for (index, doc) in docs.into_iter().enumerate() {
+                // Each document is checked against this transaction's own
+                // uncommitted writes, so two documents colliding *within* the batch
+                // are caught by exactly the checks that catch a collision with
+                // stored state — redb reads see the writes of their own txn, and
+                // the ids seen so far stand in for the records not yet written.
+                let checked = self
+                    .check_insert(&txn, &mut tables, coll, doc, Some(&mut seen))
+                    .map_err(|source| BulkInsertError { index: Some(index), source })?;
+                pending.push(checked);
             }
-        }
+
+            // Then each is written, and takes its own stamp, in submission order.
+            let mut ids = Vec::with_capacity(pending.len());
+            let mut entries = Vec::with_capacity(pending.len());
+            for (index, checked) in pending.into_iter().enumerate() {
+                let (id, entry, version) = self
+                    .write_insert(&txn, &mut tables, coll, checked, None)
+                    .map_err(|source| BulkInsertError { index: Some(index), source })?;
+                ids.push((id, version));
+                entries.push(entry);
+            }
+
+            tables.finish(&txn).map_err(BulkInsertError::transaction)?;
+            Ok((ids, entries))
+        })();
+
+        let (ids, entries) = match result {
+            Ok(out) => out,
+            Err(e) => {
+                txn.abort().map_err(BulkInsertError::transaction)?;
+                return Err(e);
+            }
+        };
 
         txn.commit().map_err(BulkInsertError::transaction)?;
         self.publish(entries);
@@ -937,8 +944,7 @@ impl Engine {
         coll: &CollectionMeta,
         doc: Document,
     ) -> Result<(DocId, OplogEntry)> {
-        let checked = self.check_insert(txn, coll, doc, None)?;
-        self.write_insert(txn, coll, checked, None)
+        self.insert_created_in_txn(txn, coll, doc, None)
     }
 
     /// [`Self::insert_in_txn`] for the document an upsert creates: for a field collection the
@@ -951,8 +957,11 @@ impl Engine {
         doc: Document,
         creation: Option<&kimmy_core::effects::UpsertEffects>,
     ) -> Result<(DocId, OplogEntry)> {
-        let checked = self.check_insert(txn, coll, doc, None)?;
-        self.write_insert(txn, coll, checked, creation)
+        let mut tables = BulkWriteTables::open_for_write(txn)?;
+        let checked = self.check_insert(txn, &mut tables, coll, doc, None)?;
+        let (id, entry, _) = self.write_insert(txn, &mut tables, coll, checked, creation)?;
+        tables.finish(txn)?;
+        Ok((id, entry))
     }
 
     /// The half of an insert that can refuse it: the id, the stored state, the
@@ -960,9 +969,10 @@ impl Engine {
     /// indexes, filed in the transaction. Nothing is minted, written to the
     /// document table or logged, so a refusal leaves the clock alone and an
     /// abort discards the index entries with the rest.
-    fn check_insert(
+    fn check_insert<'txn>(
         &self,
-        txn: &WriteTxn<'_>,
+        txn: &'txn WriteTxn<'_>,
+        tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         doc: Document,
         seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
@@ -992,13 +1002,27 @@ impl Engine {
         self.check_validation(coll, None, &doc)?;
 
         // A tombstone may still occupy the key; overwriting it is a
-        // legitimate resurrection, but a live document is a conflict.
-        let occupied = {
-            let docs = txn.open_table(tables::DOCS)?;
-            match docs.get((coll.id.0, key.as_slice()))? {
-                Some(raw) => codec::decode_doc_record(raw.value())?.is_live(),
-                None => false,
+        // legitimate resurrection, but a live document is a conflict. For a
+        // field collection, capture the tombstone's merge state here so
+        // `write_insert` does not need a second `DOCS` lookup.
+        let (occupied, prior_meta) = match tables.docs.get((coll.id.0, key.as_slice()))? {
+            Some(raw) => {
+                let bytes = raw.value();
+                if codec::doc_record_is_live(bytes)? {
+                    (true, None)
+                } else if coll.merge_policy == MergePolicy::Field {
+                    let meta =
+                        codec::decode_doc_record_with_meta(bytes)?.meta.ok_or_else(|| {
+                            StorageError::Corrupt(
+                                "a record of a field collection carries no merge state".into(),
+                            )
+                        })?;
+                    (false, Some(meta))
+                } else {
+                    (false, None)
+                }
             }
+            None => (false, None),
         };
         if occupied || seen.is_some_and(|seen| !seen.insert(key.clone())) {
             // Named by the value sent, not by the key's `Display`, which says
@@ -1010,50 +1034,48 @@ impl Engine {
         // a state that never existed. A unique violation returns here, before
         // anything is minted, and the caller aborts, which discards the index
         // entries with the rest.
-        let newly_multikey = index::maintain(self, txn, coll, None, Some(&doc), &key)?;
-        index::mark_multikey(txn, &coll.db, &coll.name, &newly_multikey)?;
-        Ok(CheckedInsert { id, key, body })
+        tables.maintain_indexes_for_insert(self, txn, coll, &doc, &key)?;
+        Ok(CheckedInsert { id, key, doc, body, prior_meta })
     }
 
     /// The half of an insert that writes: the stamp, the record and the oplog
     /// entry, for a document [`Self::check_insert`] has passed.
-    fn write_insert(
+    fn write_insert<'txn>(
         &self,
-        txn: &WriteTxn<'_>,
+        txn: &'txn WriteTxn<'_>,
+        tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         checked: CheckedInsert,
         creation: Option<&kimmy_core::effects::UpsertEffects>,
-    ) -> Result<(DocId, OplogEntry)> {
-        let CheckedInsert { id, key, body } = checked;
-        // A field collection keeps the document's merge state with it: the writer renders the
-        // body and the state, from what a tombstone at the key still holds.
-        let field = if coll.merge_policy == MergePolicy::Field {
-            let prior = {
-                let docs = txn.open_table(tables::DOCS)?;
-                match docs.get((coll.id.0, key.as_slice()))? {
-                    Some(raw) => Some(field_write::load(
-                        codec::decode_doc_record_with_meta(raw.value())?.meta.as_deref(),
-                    )?),
-                    None => None,
+    ) -> Result<(DocId, OplogEntry, kimmy_core::DocVersion)> {
+        let CheckedInsert { id, key, doc, body, prior_meta } = checked;
+        let has_prior = prior_meta.is_some();
+        // A field collection keeps the document's merge state with it: a fresh
+        // insert uses the 1-pass compact encoder without allocating a
+        // `MergeState` or re-serializing BSON; a resurrection over a tombstone
+        // or a typed upsert creation goes through the full writer.
+        let (field, body) = if coll.merge_policy == MergePolicy::Field {
+            let writer = self.field_writer(coll)?;
+            let image = match (creation, prior_meta) {
+                (None, None) => {
+                    field_write::insert_fresh(writer, &doc, body, &mut || self.next_stamp())?
                 }
-            };
-            let doc: Document = bson::deserialize_from_slice(&body)?;
-            let image = match creation {
-                Some(creation) => field_write::upsert(
-                    self.field_writer(coll)?,
-                    prior,
-                    creation,
-                    &doc,
-                    &mut || self.next_stamp(),
-                )?,
-                None => field_write::insert(self.field_writer(coll)?, prior, &doc, &mut || {
-                    self.next_stamp()
-                })?,
+                (Some(creation), prior_meta) => {
+                    let prior = match prior_meta {
+                        Some(m) => Some(field_write::load(Some(&m))?),
+                        None => None,
+                    };
+                    field_write::upsert(writer, prior, creation, &doc, &mut || self.next_stamp())?
+                }
+                (None, Some(prior_meta)) => {
+                    let prior = Some(field_write::load(Some(&prior_meta))?);
+                    field_write::insert(writer, prior, &doc, &mut || self.next_stamp())?
+                }
             }
             .ok_or_else(|| StorageError::Corrupt("an insert over a live field document".into()))?;
-            Some(image)
+            (Some(image), Vec::new())
         } else {
-            None
+            (None, body)
         };
         // Minted once the write is certain to be made, under the writer
         // (ADR-148): a refused insert is not an event, so it does not tick
@@ -1062,24 +1084,59 @@ impl Engine {
             Some(image) => image.stamp.expect("an insert mints a stamp"),
             None => self.next_stamp(),
         };
-        let (body, meta, entered) = match field {
+        let (body, meta, hash, entered) = match field {
             Some(image) => {
-                let (meta, entered) = self.fold_parked_records(txn, coll, &key, image.meta)?;
-                (image.body, Some(meta), entered)
+                if tables.loss_pending_empty || !crate::loss_pending::any(txn, coll.id.0, &key)? {
+                    (image.body, Some(image.meta), image.hash, Vec::new())
+                } else {
+                    let (meta, entered) = self.fold_parked_records(txn, coll, &key, image.meta)?;
+                    (image.body, Some(meta), None, entered)
+                }
             }
-            None => (body, None, Vec::new()),
+            None => (body, None, None, Vec::new()),
         };
         {
-            let mut docs = txn.open_table(tables::DOCS)?;
             let mut record = DocRecord::live(stamp, body.clone());
             record.meta = meta.clone();
-            crate::live_count::put_record(
-                txn,
-                &mut docs,
-                coll.id.0,
-                &key,
-                &codec::encode_doc_record(&record),
-            )?;
+            let encoded = codec::encode_doc_record(&record);
+            match (coll.merge_policy, hash) {
+                (MergePolicy::Document, _) => {
+                    let view = codec::RecordView::plain(stamp, true);
+                    crate::live_count::put_record_with_view(
+                        txn,
+                        &mut tables.docs,
+                        coll.id.0,
+                        &key,
+                        &encoded,
+                        &view,
+                    )?;
+                }
+                (MergePolicy::Field, Some(h)) if !has_prior && entered.is_empty() => {
+                    let view = codec::RecordView {
+                        stamp,
+                        live: true,
+                        state: Some(h),
+                        origins: vec![(stamp.origin(), stamp.hlc)],
+                    };
+                    crate::live_count::put_record_with_view(
+                        txn,
+                        &mut tables.docs,
+                        coll.id.0,
+                        &key,
+                        &encoded,
+                        &view,
+                    )?;
+                }
+                _ => {
+                    crate::live_count::put_record(
+                        txn,
+                        &mut tables.docs,
+                        coll.id.0,
+                        &key,
+                        &encoded,
+                    )?;
+                }
+            }
         }
 
         let entry = OplogEntry {
@@ -1090,11 +1147,19 @@ impl Engine {
             body: Some(body),
             meta,
         };
-        append_oplog(txn, &entry)?;
+        tables.append_local_oplog(txn, &entry)?;
         // After the entry of the write that stored the state: a stream reads the change before the news of the loss.
-        self.append_own_loss_entries(txn, coll, &id, entered)?;
+        if !entered.is_empty() {
+            self.append_own_loss_entries_with(txn, coll, &id, entered, |entry| {
+                tables.append_local_oplog(txn, entry)
+            })?;
+        }
+        let version = match (coll.merge_policy, hash) {
+            (MergePolicy::Field, Some(h)) => kimmy_core::DocVersion::Etag(stamp, h),
+            _ => version_of_entry(&entry),
+        };
 
-        Ok((id, entry))
+        Ok((id, entry, version))
     }
 
     /// Replace a document wholesale.
@@ -2332,6 +2397,17 @@ impl Engine {
         id: &DocId,
         records: Vec<(kimmy_core::merge_state::LossKey, kimmy_core::merge_state::LossValue)>,
     ) -> Result<Vec<OplogEntry>> {
+        self.append_own_loss_entries_with(txn, coll, id, records, |entry| append_oplog(txn, entry))
+    }
+
+    fn append_own_loss_entries_with(
+        &self,
+        txn: &WriteTxn<'_>,
+        coll: &CollectionMeta,
+        id: &DocId,
+        records: Vec<(kimmy_core::merge_state::LossKey, kimmy_core::merge_state::LossValue)>,
+        mut append: impl FnMut(&OplogEntry) -> Result<()>,
+    ) -> Result<Vec<OplogEntry>> {
         if records.is_empty() {
             return Ok(Vec::new());
         }
@@ -2353,7 +2429,7 @@ impl Engine {
                 )),
                 meta: None,
             };
-            append_oplog(txn, &entry)?;
+            append(&entry)?;
             entries.push(entry);
         }
         Ok(entries)
@@ -5168,5 +5244,103 @@ mod tests {
         assert_eq!(stored_id(&engine, &coll, &DocId::Int64(1 << 40)), Bson::Int64(1 << 40));
         // The body's own `_id` is kept as written, as an insert keeps it.
         assert_eq!(stored_id(&engine, &coll, &DocId::Int64(8)), Bson::Int64(8));
+    }
+
+    #[test]
+    fn field_bulk_insert_fast_path_preserves_records_etags_indexes_counts_and_atomicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine
+            .create_collection_with_policy("app", "field_bulk", MergePolicy::Field, None)
+            .unwrap();
+        engine
+            .create_index(
+                "app",
+                "field_bulk",
+                vec![crate::meta::IndexField { path: "code".into(), descending: false }],
+                true,
+                None,
+            )
+            .unwrap();
+        engine
+            .create_index(
+                "app",
+                "field_bulk",
+                vec![crate::meta::IndexField { path: "tags".into(), descending: false }],
+                false,
+                None,
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "field_bulk").unwrap();
+
+        // Insert 100 docs in one bulk batch, including nested docs and arrays (making `tags` multikey).
+        let batch: Vec<Document> = (0..100i64)
+            .map(|i| {
+                let tags = if i % 10 == 0 {
+                    Bson::Array(vec![Bson::String(format!("t{i}")), Bson::String("shared".into())])
+                } else {
+                    Bson::String(format!("single-{i}"))
+                };
+                doc! {
+                    "_id": format!("doc-{i:03}"),
+                    "code": i,
+                    "tags": tags,
+                    "nested": { "z": i, "a": format!("v-{i}") },
+                }
+            })
+            .collect();
+
+        let versions = engine.insert_many_versioned(&coll, batch).unwrap();
+        assert_eq!(versions.len(), 100);
+        // Every returned DocVersion::Etag matches `get_versioned` on disk.
+        for (id, version) in &versions {
+            let (stored_ver, stored_doc) = engine.get_versioned(&coll, id).unwrap().unwrap();
+            assert_eq!(stored_ver, *version, "etag mismatch for {id}");
+            assert!(matches!(stored_ver, kimmy_core::DocVersion::Etag(..)));
+            assert_eq!(
+                stored_doc.keys().collect::<Vec<_>>(),
+                vec!["_id", "code", "tags", "nested"]
+            );
+        }
+        // Deferred multikey marking persisted once at batch end.
+        let refreshed = engine.get_collection("app", "field_bulk").unwrap();
+        let tags_idx = refreshed.indexes.iter().find(|i| i.name == "tags_1").unwrap();
+        assert!(tags_idx.multikey, "tags_1 index must be marked multikey");
+        let code_idx = refreshed.indexes.iter().find(|i| i.name == "code_1").unwrap();
+        assert!(!code_idx.multikey, "code_1 index must remain non-multikey");
+        // Counts, digests, and version vector match an exact walk.
+        crate::live_count::test_support::assert_counts_exact(&engine, "100-doc field bulk insert");
+        assert_eq!(engine.live_count(&coll).unwrap(), 100);
+        let vv = engine.version_vector().unwrap();
+        let last_stamp = versions.last().unwrap().1.stamp();
+        assert_eq!(vv.get(last_stamp.origin()), last_stamp.hlc);
+
+        // Delete one document and resurrect it alongside fresh inserts in one batch.
+        assert!(engine.delete(&coll, &DocId::String("doc-005".into())).unwrap());
+        let mixed = vec![
+            doc! { "_id": "doc-005", "code": 500i64, "tags": "resurrected" },
+            doc! { "_id": "doc-100", "code": 100i64, "tags": "fresh" },
+        ];
+        let mixed_versions = engine.insert_many_versioned(&coll, mixed).unwrap();
+        assert_eq!(mixed_versions.len(), 2);
+        for (id, version) in &mixed_versions {
+            let (stored_ver, _) = engine.get_versioned(&coll, id).unwrap().unwrap();
+            assert_eq!(stored_ver, *version);
+        }
+        crate::live_count::test_support::assert_counts_exact(&engine, "mixed resurrect + fresh");
+        assert_eq!(engine.live_count(&coll).unwrap(), 101);
+
+        // A failing batch (unique violation at index 1) aborts atomically and mints zero stamps.
+        let vv_before = engine.version_vector().unwrap();
+        let failing = vec![
+            doc! { "_id": "doc-200", "code": 200i64, "tags": "ok" },
+            doc! { "_id": "doc-201", "code": 0i64, "tags": "dup-code" },
+        ];
+        let err = engine.insert_many_versioned(&coll, failing).unwrap_err();
+        assert_eq!(err.index, Some(1));
+        assert!(matches!(err.source, StorageError::Core(CoreError::UniqueViolation { .. })));
+        assert_eq!(engine.get(&coll, &DocId::String("doc-200".into())).unwrap(), None);
+        assert_eq!(engine.version_vector().unwrap(), vv_before);
+        crate::live_count::test_support::assert_counts_exact(&engine, "aborted field bulk insert");
     }
 }

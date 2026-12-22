@@ -66,6 +66,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "index::Engine::backfill_index_in_txn",
     "index::Engine::count_index_covered",
     "index::Engine::index_keyed_entries_after",
+    "index::Engine::read_covered_exact_page",
     "index::Walk::in_index_order",
     "index::Walk::in_index_order_flip_ties",
     "index::Walk::in_key_order",
@@ -1018,9 +1019,11 @@ const DELEGATES: &[(&str, &str)] = &[
 /// the stop, so every use is listed here.
 const IN_WRITE_SITES: &[&str] = &[
     // A write's index maintenance: its unique checks. `maintain` and the
-    // rewind's form are one body, `maintain_local`.
+    // rewind's form are one body, `maintain_local`; batched inserts reuse one
+    // handle opened lazily in `BulkWriteTables::maintain_indexes_for_insert`.
     "index::maintain_local",
     "index::maintain_remote",
+    "engine::BulkWriteTables::maintain_indexes_for_insert",
     // An index drop's removal of its entries, in the drop's write.
     "index::Engine::drop_index_inner",
 ];

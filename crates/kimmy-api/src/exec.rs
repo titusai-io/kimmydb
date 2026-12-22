@@ -20,7 +20,7 @@ use kimmy_storage::CollectionMeta;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::json::{document_to_json, json_to_bson, json_to_document};
+use crate::json::{document_to_json, json_to_bson, json_to_document, json_to_document_owned};
 use crate::state::{Auth, SharedState};
 
 /// Default page size, so an unbounded `find` cannot be used to pull an entire
@@ -280,6 +280,27 @@ pub(crate) fn collection_for_write(
     collection_via(state, db, coll, true).map(|resolved| resolved.meta)
 }
 
+/// Map a storage error from collection resolution with the cluster `Retry::Elsewhere` hint.
+fn map_collection_err(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+    err: kimmy_storage::StorageError,
+) -> ApiError {
+    match err {
+        kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })
+            if state.members().is_some_and(|m| !m.is_empty()) =>
+        {
+            ApiError::not_found(format!(
+                "collection \"{db}\".\"{coll}\" not found on this member; if it was just \
+                 created, another member has it and this one will within a sync round"
+            ))
+            .with_retry(crate::error::Retry::Elsewhere)
+        }
+        other => other.into(),
+    }
+}
+
 /// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10), returning the
 /// full [`kimmy_storage::Resolved`] record.
 fn collection_via(
@@ -316,14 +337,7 @@ fn collection_via(
             Err(ApiError::vectors_settling(db, coll))
         }
         Ok(resolved) => Ok(resolved),
-        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-            ..
-        })) if state.members().is_some_and(|m| !m.is_empty()) => Err(ApiError::not_found(format!(
-            "collection \"{db}\".\"{coll}\" not found on this member; if it was just \
-                 created, another member has it and this one will within a sync round"
-        ))
-        .with_retry(crate::error::Retry::Elsewhere)),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(map_collection_err(state, db, coll, e)),
     }
 }
 
@@ -540,17 +554,42 @@ pub struct FindParams {
     pub covers: Option<String>,
 }
 
-pub fn find(
+/// Parsed and validated state for a `find` execution, shared between [`find`]
+/// (returns `serde_json::Value` for MCP and Rust callers) and [`find_response`]
+/// (streams JSON bytes directly for HTTP routes).
+enum ResumeCursor {
+    None,
+    Id(kimmy_core::Cursor),
+    Sorted(kimmy_core::SortedCursor),
+}
+
+struct PreparedFind {
+    filter: filter::Filter,
+    sort: Vec<shape::SortKey>,
+    projection: Option<shape::FindProjection>,
+    limit: usize,
+    skip: usize,
+    asked: Vec<kimmy_core::Stamp>,
+    resume_cursor: ResumeCursor,
+    sorted: bool,
+    window: usize,
+    continuable: bool,
+}
+
+struct FindOutput {
+    page_stamps: Vec<kimmy_storage::Seen>,
+    page_docs: Vec<bson::Document>,
+    stats: QueryStats,
+    next: Option<kimmy_core::CursorToken>,
+}
+
+fn prepare_find(
     state: &SharedState,
-    auth: &Auth,
+    resolved: &kimmy_storage::Resolved,
     db: &str,
     coll: &str,
-    params: FindParams,
-) -> Result<Value, ApiError> {
-    let _span = op_span("find", db, Some(coll)).entered();
-    let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
-    let meta = &resolved.meta;
-
+    params: &FindParams,
+) -> Result<PreparedFind, ApiError> {
     let filter = parse_filter(params.filter.as_ref())?;
     let sort = match &params.sort {
         Some(v) => shape::parse_sort(&json_to_document(v)?)?,
@@ -579,11 +618,6 @@ pub fn find(
     // Cursors resume either in `_id` order (raw keyenc or `[0xFF, 0x01]`) or in an index-backed
     // sort order (`[0xFF, 0x02]`). Combining `cursor` with `skip`, or mixing an `_id` cursor with
     // a sorted query (or vice versa), is refused rather than silently honoured in the wrong order.
-    enum ResumeCursor {
-        None,
-        Id(kimmy_core::Cursor),
-        Sorted(kimmy_core::SortedCursor),
-    }
     let resume_cursor = match &params.cursor {
         Some(raw) => {
             if skip > 0 {
@@ -595,7 +629,7 @@ pub fn find(
             let decoded = kimmy_core::CursorToken::decode(raw)?;
             match (is_id_order, decoded) {
                 (true, kimmy_core::CursorToken::Id(id_cursor)) => {
-                    check_cursor_binding(state, &id_cursor, &resolved, db, coll)?;
+                    check_cursor_binding(state, &id_cursor, resolved, db, coll)?;
                     ResumeCursor::Id(id_cursor)
                 }
                 (true, kimmy_core::CursorToken::Sorted(_)) => {
@@ -611,7 +645,7 @@ pub fn find(
                     ));
                 }
                 (false, kimmy_core::CursorToken::Sorted(sorted_cursor)) => {
-                    check_cursor_standing(state, sorted_cursor.bound_at(), &resolved, db, coll)?;
+                    check_cursor_standing(state, sorted_cursor.bound_at(), resolved, db, coll)?;
                     ResumeCursor::Sorted(sorted_cursor)
                 }
             }
@@ -624,12 +658,14 @@ pub fn find(
     // the scan can stop once it has `skip + limit` matches.
     // A filter that is exactly one key `_id` with a literal value reads the one document by its
     // key and sorts nothing ([`shape::is_one_by_id`]): a document with parallel arrays among the
-    // sort keys is returned (q7s4k 103, q7s4l, q7s4m).
-    let one_by_id = params
-        .filter
-        .as_ref()
-        .and_then(|f| json_to_document(f).ok())
-        .is_some_and(|f| shape::is_one_by_id(&f));
+    // sort keys is returned (q7s4k 103, q7s4l, q7s4m). Guarded behind `!is_id_order` so unsorted
+    // and `_id: 1` reads skip the redundant `json_to_document` conversion (ADR-293).
+    let one_by_id = !is_id_order
+        && params
+            .filter
+            .as_ref()
+            .and_then(|f| json_to_document(f).ok())
+            .is_some_and(|f| shape::is_one_by_id(&f));
     let sorted = !is_id_order && (!one_by_id || matches!(resume_cursor, ResumeCursor::Sorted(_)));
     let window = skip.saturating_add(limit);
 
@@ -646,6 +682,41 @@ pub fn find(
     // may drop `_id` or sort fields from the page (ADR-150).
     let continuable = skip == 0 && (is_id_order || sorted);
 
+    Ok(PreparedFind {
+        filter,
+        sort,
+        projection,
+        limit,
+        skip,
+        asked,
+        resume_cursor,
+        sorted,
+        window,
+        continuable,
+    })
+}
+
+fn execute_find(
+    state: &SharedState,
+    resolved: &kimmy_storage::Resolved,
+    prepared: &PreparedFind,
+) -> Result<FindOutput, ApiError> {
+    let meta = &resolved.meta;
+    let PreparedFind {
+        filter,
+        sort,
+        projection,
+        limit,
+        skip,
+        asked,
+        resume_cursor,
+        sorted,
+        window,
+        continuable,
+    } = prepared;
+    let (limit, skip, sorted, window, continuable) =
+        (*limit, *skip, *sorted, *window, *continuable);
+
     // The `_id` of the last document put into an `_id`-ordered page, kept
     // beside it rather than read back out of it (ADR-150).
     let mut last_id: Option<bson::Bson> = None;
@@ -658,7 +729,7 @@ pub fn find(
     // each branch says which.
     let (page_stamps, page_docs, stats): (Vec<kimmy_storage::Seen>, Vec<bson::Document>, _) =
         if sorted {
-            let sorted_cursor = match &resume_cursor {
+            let sorted_cursor = match resume_cursor {
                 ResumeCursor::Sorted(c) => Some(c),
                 _ => None,
             };
@@ -682,19 +753,18 @@ pub fn find(
             // that the unkeyed run is empty inside its read snapshot; `None` falls
             // through to `TopK` on page 1 (no `nextCursor`) or refuses with `400` when
             // continuing a sorted cursor.
-            let index_ordered = plan_sort_access(&filter, &sort, &meta.indexes);
+            let index_ordered = plan_sort_access(filter, sort, &meta.indexes);
             let streamed = if let Some((p, sort_order)) = index_ordered {
-                let expected_fp = meta
-                    .index_by_id(p.index_id)
-                    .zip(plan::normalize_sort(&sort))
-                    .map(|(idx, norm)| {
+                let expected_fp = meta.index_by_id(p.index_id).zip(plan::normalize_sort(sort)).map(
+                    |(idx, norm)| {
                         kimmy_core::sort_fingerprint(
                             idx,
                             &norm,
                             sort_order.reverse,
                             sort_order.tie_descending,
                         )
-                    });
+                    },
+                );
                 if let Some(sc) = sorted_cursor {
                     let Some(fp) = expected_fp else {
                         return Err(ApiError::bad_request(
@@ -733,13 +803,13 @@ pub fn find(
                         &scan,
                         delivery,
                         kimmy_storage::WalkScope::Request,
-                        kimmy_storage::ScanExtras { hold: None, asked: &asked },
+                        kimmy_storage::ScanExtras { hold: None, asked },
                         |index_key, doc_key, version, doc| {
                             if matched == window {
                                 return Ok(false);
                             }
                             examined += 1;
-                            if filter::matches(&filter, &doc)? {
+                            if filter::matches(filter, &doc)? {
                                 matched += 1;
                                 seen += 1;
                                 if seen > skip {
@@ -748,7 +818,7 @@ pub fn find(
                                     }
                                     let shaped = match projection.as_ref() {
                                         None => Ok(doc),
-                                        Some(projection) => projection.project(&filter, &doc),
+                                        Some(projection) => projection.project(filter, &doc),
                                     };
                                     match shaped {
                                         Ok(shaped) => {
@@ -816,17 +886,17 @@ pub fn find(
                 // Ties are broken by `_id`, which is the order the scan used to
                 // feed a stable sort — so the page is the one the full sort gave,
                 // whatever order the matches arrive in.
-                let order = with_id_tiebreak(&sort);
-                let mut top = TopK::new(window, &order, projection.as_ref(), &filter);
+                let order = with_id_tiebreak(sort);
+                let mut top = TopK::new(window, &order, projection.as_ref(), filter);
                 // A sort key that reads a position beside a field of that name is refused, with the
                 // keys of every match taken before any is compared (the reference's 16746).
                 let stats = visit_matching_versions_until(
                     state,
                     meta,
-                    &filter,
+                    filter,
                     Order::Any,
                     None,
-                    &asked,
+                    asked,
                     |seen, doc| {
                         top.offer(seen, doc)?;
                         Ok(true)
@@ -861,16 +931,16 @@ pub fn find(
                 stop_after: Some(window),
                 want: Some(window),
                 hold: Some(&keys),
-                asked: &asked,
+                asked,
             };
-            let id_after = match &resume_cursor {
+            let id_after = match resume_cursor {
                 ResumeCursor::Id(c) => Some(c.key()),
                 _ => None,
             };
             let stats = visit_matching_bounded(
                 state,
                 meta,
-                &filter,
+                filter,
                 Order::ById { after: id_after },
                 bounds,
                 |found, doc| {
@@ -885,7 +955,7 @@ pub fn find(
                         // document it was handed.
                         let shaped = match projection.as_ref() {
                             None => Ok(doc),
-                            Some(projection) => projection.project(&filter, &doc),
+                            Some(projection) => projection.project(filter, &doc),
                         };
                         match shaped {
                             Ok(shaped) => {
@@ -917,27 +987,321 @@ pub fn find(
         None
     };
 
-    let page: Vec<Value> = page_docs.iter().map(document_to_json).collect();
+    Ok(FindOutput { page_stamps, page_docs, stats, next })
+}
 
+pub fn find(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    params: FindParams,
+) -> Result<Value, ApiError> {
+    let _span = op_span("find", db, Some(coll)).entered();
+    let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
+    let prepared = prepare_find(state, &resolved, db, coll, &params)?;
+    let output = execute_find(state, &resolved, &prepared)?;
+
+    let page: Vec<Value> = output.page_docs.iter().map(document_to_json).collect();
     let mut body = json!({ "documents": page, "count": page.len() });
     if params.stamps {
         // Parallel to `documents` rather than a field inside each one: the
         // document is the caller's data and comes back exactly as stored.
-        let stamps: Vec<String> = page_stamps.iter().map(|s| s.version.encode()).collect();
+        let stamps: Vec<String> = output.page_stamps.iter().map(|s| s.version.encode()).collect();
         body["stamps"] = json!(stamps);
         // For each document, per write asked, whether this member's copy has seen it: read from
         // the record the document came from.
-        if !asked.is_empty() {
-            body["covers"] = json!(page_stamps.iter().map(|s| &s.covers).collect::<Vec<_>>());
+        if !prepared.asked.is_empty() {
+            body["covers"] =
+                json!(output.page_stamps.iter().map(|s| &s.covers).collect::<Vec<_>>());
         }
     }
-    if let Some(next) = next {
+    if let Some(next) = output.next {
         body["nextCursor"] = json!(next.encode());
     }
     if params.explain {
-        body["explain"] = stats.to_json();
+        body["explain"] = output.stats.to_json();
     }
     Ok(body)
+}
+
+fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
+    let len = body.len();
+    let mut response = axum::response::Response::new(axum::body::Body::from(body));
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(axum::http::header::CONTENT_LENGTH, len.into());
+    response
+}
+
+/// HTTP `find` handler body with:
+/// 1. Bounded single-snapshot inline covered exact-key fast path streaming raw
+///    BSON slices directly through [`crate::json::RawDocJson`] (zero
+///    `block_in_place`, zero `bson::Document`, zero `serde_json::Value`).
+/// 2. Bounded `walk_permits` semaphore for general `blocking(...)` scans (NOT
+///    acquired on `IdLookup` or on the inline covered exact-key fast path).
+/// 3. Direct [`crate::json::DocJson`] JSON streaming on the general path so
+///    non-covered / projected / sorted `find` avoids building a `Vec<Value>` DOM
+///    (ADR-293).
+pub async fn find_response(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    params: FindParams,
+) -> Result<axum::response::Response, ApiError> {
+    use tracing::Instrument;
+    find_response_inner(state, auth, db, coll, params)
+        .instrument(op_span("find", db, Some(coll)))
+        .await
+}
+
+async fn find_response_inner(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    params: FindParams,
+) -> Result<axum::response::Response, ApiError> {
+    auth.require(Action::Read, db, Some(coll))?;
+    if kimmy_core::is_hidden_name(coll) {
+        return Err(kimmy_core::Error::CollectionNotFound {
+            db: db.to_string(),
+            collection: coll.to_string(),
+        }
+        .into());
+    }
+
+    // Attempt the single-snapshot inline covered exact-key fast path when all
+    // cheap preconditions hold. Any parse error on query parameters skips the
+    // fast path so missing collections still report `404` ahead of `400`.
+    let mut pre_resolved: Option<kimmy_storage::Resolved> = None;
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let skip = params.skip.unwrap_or(0);
+    if params.projection.is_none()
+        && !params.explain
+        && !kimmy_core::vector_meta::is_shadow(coll)
+        && skip.saturating_add(limit) <= kimmy_storage::INLINE_COVERED_FIND_CAP
+        && let Some((filter, asked, id_cursor)) = try_prepare_inline_covered(&params, skip)
+    {
+        let continuable = skip == 0;
+        let mut buf = Vec::with_capacity(64 + limit.min(256) * 256);
+        buf.extend_from_slice(b"{\"documents\":[");
+        let mut page_stamps: Vec<kimmy_storage::Seen> =
+            if params.stamps { Vec::with_capacity(limit) } else { Vec::new() };
+        let mut first = true;
+        let page_params = kimmy_storage::CoveredExactPageParams {
+            after: id_cursor.as_ref().map(|c| c.key()),
+            cursor_bound_at: id_cursor.as_ref().and_then(|c| c.bound_at()),
+            skip,
+            limit,
+            stamps: params.stamps,
+            asked: &asked,
+            continuable,
+        };
+        let outcome = {
+            let _deadline = crate::limits::deadline_scope();
+            state.engine.read_covered_exact_page(
+                db,
+                coll,
+                page_params,
+                kimmy_storage::WalkScope::Request,
+                |meta| {
+                    plan::plan_covered_exact_find(&filter, &meta.indexes).map(|p| {
+                        kimmy_storage::CoveredExactKey { index_id: p.index_id, key: p.key }
+                    })
+                },
+                |_doc_key, raw_bson, doc_seen| {
+                    let raw_doc = bson::RawDocument::from_bytes(raw_bson).map_err(|e| {
+                        kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
+                    })?;
+                    if !first {
+                        buf.push(b',');
+                    }
+                    first = false;
+                    serde_json::to_writer(&mut buf, &crate::json::RawDocJson(raw_doc)).map_err(
+                        |e| {
+                            kimmy_storage::StorageError::Corrupt(format!(
+                                "json serialization failed: {e}"
+                            ))
+                        },
+                    )?;
+                    if let Some(seen) = doc_seen {
+                        page_stamps.push(seen);
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .map_err(|e| map_collection_err(state, db, coll, e))?;
+
+        match outcome {
+            kimmy_storage::CoveredExactPageOutcome::Served { resolved, count, last_doc_key } => {
+                use std::io::Write as _;
+                buf.extend_from_slice(b"],\"count\":");
+                let _ = write!(&mut buf, "{count}");
+                if params.stamps {
+                    buf.extend_from_slice(b",\"stamps\":[");
+                    for (i, s) in page_stamps.iter().enumerate() {
+                        if i > 0 {
+                            buf.push(b',');
+                        }
+                        serde_json::to_writer(&mut buf, &s.version.encode()).map_err(|e| {
+                            ApiError::internal(format!("could not write the answer: {e}"))
+                        })?;
+                    }
+                    buf.push(b']');
+                    if !asked.is_empty() {
+                        buf.extend_from_slice(b",\"covers\":[");
+                        for (i, s) in page_stamps.iter().enumerate() {
+                            if i > 0 {
+                                buf.push(b',');
+                            }
+                            serde_json::to_writer(&mut buf, &s.covers).map_err(|e| {
+                                ApiError::internal(format!("could not write the answer: {e}"))
+                            })?;
+                        }
+                        buf.push(b']');
+                    }
+                }
+                if let Some(key) = last_doc_key {
+                    let next = kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
+                        key,
+                        resolved.visible,
+                    ));
+                    buf.extend_from_slice(b",\"nextCursor\":");
+                    serde_json::to_writer(&mut buf, &next.encode()).map_err(|e| {
+                        ApiError::internal(format!("could not write the answer: {e}"))
+                    })?;
+                }
+                buf.push(b'}');
+                return Ok(json_bytes_response(buf));
+            }
+            kimmy_storage::CoveredExactPageOutcome::Fallback(resolved) => {
+                if state
+                    .engine
+                    .vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)?
+                {
+                    return Err(ApiError::vectors_settling(db, coll));
+                }
+                pre_resolved = Some(resolved);
+            }
+        }
+    }
+
+    let resolved = match pre_resolved {
+        Some(resolved) => resolved,
+        None => collection_via(state, db, coll, false)?,
+    };
+    let prepared = prepare_find(state, &resolved, db, coll, &params)?;
+    if prepared.sorted && prepared.window > MAX_SORT_WINDOW {
+        return Err(ApiError::bad_request(format!(
+            "a sorted find holds `skip + limit` documents while it sorts, which may not exceed \
+             {MAX_SORT_WINDOW} (got {}). To page deeper, sort by {{\"_id\": 1}} and follow \
+             `nextCursor`, or narrow the filter on the sort field to where the last page ended",
+            prepared.window
+        )));
+    }
+
+    // Bound concurrent blocking scans via `walk_permits`. Primary-key lookups
+    // (`IdLookup`) run inline without `blocking(...)` and bypass the semaphore.
+    let _permit = if plan::choose_primary_key(&prepared.filter).is_none() {
+        Some(
+            state
+                .walk_permits
+                .acquire()
+                .await
+                .map_err(|_| ApiError::internal("walk permit semaphore closed"))?,
+        )
+    } else {
+        None
+    };
+
+    let output = execute_find(state, &resolved, &prepared)?;
+    let bytes =
+        encode_find_output(&output, params.stamps, !prepared.asked.is_empty(), params.explain)?;
+    Ok(json_bytes_response(bytes))
+}
+
+/// Optimistically parse the fields needed by the inline covered exact-key fast
+/// path. Returns `None` on any syntax error or ineligible shape so the caller
+/// falls through to the general path (which preserves `404`-before-`400` order).
+fn try_prepare_inline_covered(
+    params: &FindParams,
+    skip: usize,
+) -> Option<(filter::Filter, Vec<kimmy_core::Stamp>, Option<kimmy_core::Cursor>)> {
+    if let Some(sort_val) = &params.sort {
+        let sort_doc = json_to_document(sort_val).ok()?;
+        let sort = shape::parse_sort(&sort_doc).ok()?;
+        if !sort.is_empty() && !sort_is_id_ascending(&sort) {
+            return None;
+        }
+    }
+    let filter = parse_filter(params.filter.as_ref()).ok()?;
+    if filter.is_unfiltered() || plan::choose_primary_key(&filter).is_some() {
+        return None;
+    }
+    let asked = match params.covers.as_deref() {
+        None => Vec::new(),
+        Some(_) if !params.stamps => return None,
+        Some(raw) => parse_covers(raw).ok()?,
+    };
+    let id_cursor = match &params.cursor {
+        None => None,
+        Some(_) if skip > 0 => return None,
+        Some(raw) => match kimmy_core::CursorToken::decode(raw).ok()? {
+            kimmy_core::CursorToken::Id(c) => Some(c),
+            kimmy_core::CursorToken::Sorted(_) => return None,
+        },
+    };
+    Some((filter, asked, id_cursor))
+}
+
+fn encode_find_output(
+    output: &FindOutput,
+    include_stamps: bool,
+    include_covers: bool,
+    include_explain: bool,
+) -> Result<Vec<u8>, ApiError> {
+    struct DocsJson<'a>(&'a [bson::Document]);
+    impl serde::Serialize for DocsJson<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for doc in self.0 {
+                seq.serialize_element(&crate::json::DocJson(doc))?;
+            }
+            seq.end()
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct FindEnvelope<'a> {
+        documents: DocsJson<'a>,
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stamps: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        covers: Option<Vec<&'a [bool]>>,
+        #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        explain: Option<Value>,
+    }
+
+    let envelope = FindEnvelope {
+        documents: DocsJson(&output.page_docs),
+        count: output.page_docs.len(),
+        stamps: include_stamps
+            .then(|| output.page_stamps.iter().map(|s| s.version.encode()).collect()),
+        covers: (include_stamps && include_covers)
+            .then(|| output.page_stamps.iter().map(|s| s.covers.as_slice()).collect()),
+        next_cursor: output.next.as_ref().map(kimmy_core::CursorToken::encode),
+        explain: include_explain.then(|| output.stats.to_json()),
+    };
+    serde_json::to_vec(&envelope)
+        .map_err(|e| ApiError::internal(format!("could not write the answer: {e}")))
 }
 
 /// A caller's `if_stamp`, decoded against the collection it is for: a stamp token for a `document`
@@ -1145,10 +1509,49 @@ pub fn count(
     let _span = op_span("count", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Read, db, coll)?;
     let filter = parse_filter(params.filter.as_ref())?;
+    count_resolved(state, &meta, &filter, params.explain)
+}
 
+/// Async HTTP `count` handler body: bounds concurrent blocking storage scans
+/// via `state.walk_permits`, while O(1) `live_count` and primary-key `IdLookup`
+/// bypass the semaphore (ADR-293).
+pub async fn count_async(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    params: FindParams,
+) -> Result<Value, ApiError> {
+    use tracing::Instrument;
+    async move {
+        let meta = authorize(state, auth, Action::Read, db, coll)?;
+        let filter = parse_filter(params.filter.as_ref())?;
+        let _permit = if !filter.is_unfiltered() && plan::choose_primary_key(&filter).is_none() {
+            Some(
+                state
+                    .walk_permits
+                    .acquire()
+                    .await
+                    .map_err(|_| ApiError::internal("walk permit semaphore closed"))?,
+            )
+        } else {
+            None
+        };
+        count_resolved(state, &meta, &filter, params.explain)
+    }
+    .instrument(op_span("count", db, Some(coll)))
+    .await
+}
+
+fn count_resolved(
+    state: &SharedState,
+    meta: &CollectionMeta,
+    filter: &filter::Filter,
+    explain: bool,
+) -> Result<Value, ApiError> {
     let stats = if filter.is_unfiltered() {
         // O(1) point lookup from the kept `LIVE_COUNTS` table (no collection walk).
-        let count = state.engine.live_count(&meta)?;
+        let count = state.engine.live_count(meta)?;
         QueryStats {
             index: None,
             fields_used: 0,
@@ -1162,14 +1565,14 @@ pub fn count(
             live_count: true,
             index_covered: false,
         }
-    } else if plan::choose_primary_key(&filter).is_none()
-        && let Some(covered) = plan::plan_covered_count(&filter, &meta.indexes)
+    } else if plan::choose_primary_key(filter).is_none()
+        && let Some(covered) = plan::plan_covered_count(filter, &meta.indexes)
     {
         let scan =
             kimmy_storage::CoveredIndexScan { index_id: covered.index_id, ranges: &covered.ranges };
         let counted = kimmy_storage::blocking(|| {
             let _deadline = crate::limits::deadline_scope();
-            state.engine.count_index_covered(&meta, &scan, kimmy_storage::WalkScope::Request)
+            state.engine.count_index_covered(meta, &scan, kimmy_storage::WalkScope::Request)
         })?;
         match counted {
             Some(n) => QueryStats {
@@ -1185,7 +1588,7 @@ pub fn count(
                 live_count: false,
                 index_covered: true,
             },
-            None => visit_matching(state, &meta, &filter, Order::Any, None, |_, _| {})?,
+            None => visit_matching(state, meta, filter, Order::Any, None, |_, _| {})?,
         }
     } else {
         // No early exit — a count must see every match — and nothing kept: each
@@ -1193,11 +1596,11 @@ pub fn count(
         // order the access path finds cheapest. Counting used to collect every
         // matching document first, so a count over a large collection cost the
         // memory of the collection (ADR-098).
-        visit_matching(state, &meta, &filter, Order::Any, None, |_, _| {})?
+        visit_matching(state, meta, filter, Order::Any, None, |_, _| {})?
     };
 
     let mut body = json!({ "count": stats.matched });
-    if params.explain {
+    if explain {
         body["explain"] = stats.to_json();
     }
     Ok(body)
@@ -1778,11 +2181,11 @@ pub fn insert(
     auth: &Auth,
     db: &str,
     coll: &str,
-    document: &Value,
+    document: Value,
 ) -> Result<Value, ApiError> {
     let _span = op_span("insert", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
-    let doc = json_to_document(document)?;
+    let doc = json_to_document_owned(document)?;
     let sent = doc.get(kimmy_storage::ID_FIELD).cloned();
     let (id, version) = state.engine.insert_versioned(&meta, doc)?;
     let mut body = json!({ "insertedId": crate::json::bson_to_json(&inserted_id(sent, &id)) });
@@ -1808,7 +2211,7 @@ pub fn insert_many(
     auth: &Auth,
     db: &str,
     coll: &str,
-    documents: &[Value],
+    documents: Vec<Value>,
 ) -> Result<Value, ApiError> {
     let _span = op_span("insert_many", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
@@ -1823,9 +2226,9 @@ pub fn insert_many(
     // Convert everything before opening a transaction, so a malformed document
     // is a 400 that never touched the engine.
     let docs = documents
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, value)| json_to_document(value).map_err(|e| at_index(i, e)))
+        .map(|(i, value)| json_to_document_owned(value).map_err(|e| at_index(i, e)))
         .collect::<Result<Vec<_>, _>>()?;
     let sent: Vec<_> = docs.iter().map(|doc| doc.get(kimmy_storage::ID_FIELD).cloned()).collect();
 

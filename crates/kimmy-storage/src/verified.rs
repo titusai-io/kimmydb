@@ -960,8 +960,11 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 19] = [
+    const AUDITED_FNS: [(&str, &str); 20] = [
         ("engine.rs", "append_row"),
+        // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
+        // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
+        ("engine.rs", "append_local_oplog"),
         ("engine.rs", "decide_violations_ready"),
         ("violations_table.rs", "record_violations_backfill"),
         ("violations_table.rs", "advance_violations_through"),

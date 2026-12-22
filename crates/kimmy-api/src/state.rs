@@ -183,6 +183,12 @@ pub struct AppState {
     /// across `POST /webhooks`, `PATCH /webhooks/{id}`, and WebSocket semantic `watch` handshakes.
     /// Never held across `.await`.
     pub(crate) semantic_cap_lock: parking_lot::Mutex<()>,
+    /// Bounds concurrent blocking storage scans (`find`, `count`) so bursts of
+    /// multi-client scan requests queue asynchronously instead of spawning
+    /// unbounded `block_in_place` threads (ADR-293). Point lookups (`IdLookup`),
+    /// O(1) `live_count`, and bounded inline covered exact-key `find` queries
+    /// bypass this semaphore.
+    pub walk_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// A peer that has been away longer than tombstone retention.

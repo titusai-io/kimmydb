@@ -40,6 +40,9 @@ pub(crate) struct Image {
     pub alive: bool,
     /// The stamp the write used, when it made one. `None` for a write that changed nothing.
     pub stamp: Option<Stamp>,
+    /// Pre-computed `MergeState::loss_free_hash` when the encoder already produced it (e.g.
+    /// [`insert_fresh`]), avoiding a redundant `xxh3_128` pass on the write path.
+    pub hash: Option<[u8; 16]>,
 }
 
 /// The default join retention `R` of a `field` collection created on a member whose tombstone retention
@@ -170,7 +173,7 @@ fn write(
         )?,
         None => Vec::new(),
     };
-    Ok(Some(Image { meta: w.state.encode_compact(), body, alive, stamp: minted }))
+    Ok(Some(Image { meta: w.state.encode_compact(), body, alive, stamp: minted, hash: None }))
 }
 
 /// What joining a remote entry's state into the stored one leaves for the caller to store.
@@ -247,6 +250,38 @@ pub(crate) fn insert(
 ) -> Result<Option<Image>> {
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
     write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))
+}
+
+/// Fast path for a fresh insert (`prior == None`) when the caller already holds `doc` and its
+/// serialized BSON `body`.
+///
+/// Emits bit-for-bit identical `meta`, `body`, `stamp`, and `loss_free_hash` as [`insert`]
+/// without constructing a [`MergeState`], running `ordered_document`, or re-serializing BSON.
+/// Falls back to [`insert`] if `doc` contains any value the fast encoder refuses, preserving
+/// exact error types, messages, and ADR-208 non-minting behavior.
+pub(crate) fn insert_fresh(
+    writer: impl Into<FieldWriter>,
+    doc: &Document,
+    body: Vec<u8>,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<Image>> {
+    let writer = writer.into();
+    let Ok(prepared) = MergeState::prepare_fresh_insert(doc) else {
+        return insert(writer, None, doc, mint);
+    };
+    let stamp = mint();
+    let mstamp = m_stamp(stamp);
+    if mstamp.writer != writer.writer {
+        return Err(stamp_error(StampError::OtherWriter {
+            writer: writer.writer,
+            stamp: mstamp.writer,
+        }));
+    }
+    if mstamp.hlc <= Hlc::ZERO {
+        return Err(stamp_error(StampError::NotAbove { top: Hlc::ZERO, stamp: mstamp.hlc }));
+    }
+    let (meta, hash) = prepared.encode_compact(mstamp.writer, mstamp.hlc);
+    Ok(Some(Image { meta, body, alive: true, stamp: Some(stamp), hash: Some(hash) }))
 }
 
 /// A replace: the fields that changed are set, the ones that are gone are unset, as one write.
@@ -495,5 +530,67 @@ mod tests {
         assert!(!origins.contains(&own), "the live origin is skipped: {origins:?}");
         assert!(origins.contains(&older), "an older epoch of the same node is not: {origins:?}");
         assert!(origins.contains(&other), "nor is another node: {origins:?}");
+    }
+
+    #[test]
+    fn insert_fresh_matches_insert_byte_for_byte_and_preserves_refusals() {
+        let w = wid(5);
+        let cases = [
+            doc! { "_id": 1, "z": 1, "a": { "y": 2, "b": 3 }, "m": [1, 2, { "k": "v", "a": 0 }] },
+            doc! { "_id": "empty-sub", "e": {}, "arr": [] },
+            doc! {
+                "_id": bson::oid::ObjectId::from_bytes([7; 12]),
+                "null": bson::Bson::Null,
+                "i32": 7i32,
+                "i64": 1i64 << 42,
+                "dbl": -0.0f64,
+                "dec": bson::Bson::Decimal128(bson::Decimal128::from_bytes([0x11; 16])),
+                "s": "unicode café 🦀",
+                "b": true,
+                "d": bson::Bson::DateTime(bson::DateTime::from_millis(123456)),
+                "bin": bson::Bson::Binary(bson::Binary {
+                    subtype: bson::spec::BinarySubtype::Uuid,
+                    bytes: vec![1; 16],
+                }),
+                "ts": bson::Bson::Timestamp(bson::Timestamp { time: 9, increment: 2 }),
+                "re": bson::Bson::RegularExpression(bson::Regex {
+                    pattern: "^foo".try_into().unwrap(),
+                    options: "i".try_into().unwrap(),
+                }),
+                "a.b": { "$c": 1, "": 2 },
+            },
+        ];
+
+        for d in &cases {
+            let mut c1 = Clock::new(w);
+            let mut c2 = Clock::new(w);
+            let slow = insert(w, None, d, &mut || c1.mint()).unwrap().unwrap();
+            let fast = insert_fresh(w, d, bytes(d), &mut || c2.mint()).unwrap().unwrap();
+            assert_eq!(fast.meta, slow.meta, "meta mismatch for {d:?}");
+            assert_eq!(fast.body, slow.body, "body mismatch for {d:?}");
+            assert_eq!(fast.alive, slow.alive);
+            assert_eq!(fast.stamp, slow.stamp);
+            assert_eq!(c2.calls, 1);
+            assert_eq!(
+                fast.hash,
+                Some(MergeState::loss_free_hash_of(&slow.meta).unwrap()),
+                "hash mismatch for {d:?}"
+            );
+        }
+
+        // Unsupported BSON type falls back cleanly and mints nothing.
+        let mut c = Clock::new(w);
+        let bad = doc! { "_id": 1, "x": bson::Bson::MinKey };
+        let err = insert_fresh(w, &bad, bytes(&bad), &mut || c.mint()).unwrap_err();
+        assert!(matches!(err, StorageError::Core(CoreError::Unsupported(_))));
+        assert_eq!(c.calls, 0, "refused insert_fresh must not mint a stamp");
+
+        // Zero HLC stamp is refused as Corrupt, matching Writer::tick_to.
+        let good = doc! { "_id": 1 };
+        let mut zero = || Stamp::new(Hlc::ZERO, w.node, w.epoch);
+        assert!(matches!(
+            insert_fresh(w, &good, bytes(&good), &mut zero),
+            Err(StorageError::Corrupt(_))
+        ));
     }
 }
