@@ -789,6 +789,8 @@ pub fn find(
                         unkeyed: Some(outcome.unkeyed),
                         id_lookup: false,
                         sort_by_index: true,
+                        live_count: false,
+                        index_covered: false,
                     };
                     Some((stamps, docs, stats))
                 } else if sorted_cursor.is_some() {
@@ -1144,12 +1146,55 @@ pub fn count(
     let meta = authorize(state, auth, Action::Read, db, coll)?;
     let filter = parse_filter(params.filter.as_ref())?;
 
-    // No early exit — a count must see every match — and nothing kept: each
-    // match is counted as it passes the recheck and dropped, in whatever
-    // order the access path finds cheapest. Counting used to collect every
-    // matching document first, so a count over a large collection cost the
-    // memory of the collection (ADR-098).
-    let stats = visit_matching(state, &meta, &filter, Order::Any, None, |_, _| {})?;
+    let stats = if filter.is_unfiltered() {
+        // O(1) point lookup from the kept `LIVE_COUNTS` table (no collection walk).
+        let count = state.engine.live_count(&meta)?;
+        QueryStats {
+            index: None,
+            fields_used: 0,
+            examined: 0,
+            matched: count as usize,
+            probes: 0,
+            index_entries: None,
+            unkeyed: None,
+            id_lookup: false,
+            sort_by_index: false,
+            live_count: true,
+            index_covered: false,
+        }
+    } else if plan::choose_primary_key(&filter).is_none()
+        && let Some(covered) = plan::plan_covered_count(&filter, &meta.indexes)
+    {
+        let scan =
+            kimmy_storage::CoveredIndexScan { index_id: covered.index_id, ranges: &covered.ranges };
+        let counted = kimmy_storage::blocking(|| {
+            let _deadline = crate::limits::deadline_scope();
+            state.engine.count_index_covered(&meta, &scan, kimmy_storage::WalkScope::Request)
+        })?;
+        match counted {
+            Some(n) => QueryStats {
+                index: Some(covered.index_name),
+                fields_used: covered.fields_used,
+                examined: 0,
+                matched: n,
+                probes: covered.ranges.len(),
+                index_entries: Some(n),
+                unkeyed: Some(0),
+                id_lookup: false,
+                sort_by_index: false,
+                live_count: false,
+                index_covered: true,
+            },
+            None => visit_matching(state, &meta, &filter, Order::Any, None, |_, _| {})?,
+        }
+    } else {
+        // No early exit — a count must see every match — and nothing kept: each
+        // match is counted as it passes the recheck and dropped, in whatever
+        // order the access path finds cheapest. Counting used to collect every
+        // matching document first, so a count over a large collection cost the
+        // memory of the collection (ADR-098).
+        visit_matching(state, &meta, &filter, Order::Any, None, |_, _| {})?
+    };
 
     let mut body = json!({ "count": stats.matched });
     if params.explain {
@@ -1254,18 +1299,29 @@ pub struct QueryStats {
     /// Whether the query's `sort` was satisfied directly by the index scan,
     /// streaming candidates in sort order and stopping after `skip + limit`.
     pub sort_by_index: bool,
+    /// Whether an unfiltered `count` was answered in O(1) from the kept
+    /// `LIVE_COUNTS` table without walking the collection.
+    pub live_count: bool,
+    /// Whether a filtered `count` was answered directly from `INDEX_ENTRIES`
+    /// without reading or decoding any documents from `DOCS`.
+    pub index_covered: bool,
 }
 
 impl QueryStats {
     pub fn to_json(&self) -> Value {
-        let strategy = match (&self.index, self.probes) {
-            _ if self.id_lookup => "idLookup",
-            (None, _) => "collectionScan",
-            // A union of equality probes is a different shape of work from
-            // one range scan, and the difference is what `$in` planning
-            // bought — so it is named rather than folded into "index".
-            (Some(_), n) if n > 1 => "indexUnion",
-            (Some(_), _) => "index",
+        let strategy = if self.live_count {
+            "liveCount"
+        } else if self.id_lookup {
+            "idLookup"
+        } else {
+            match (&self.index, self.probes) {
+                (None, _) => "collectionScan",
+                // A union of equality probes is a different shape of work from
+                // one range scan, and the difference is what `$in` planning
+                // bought — so it is named rather than folded into "index".
+                (Some(_), n) if n > 1 => "indexUnion",
+                (Some(_), _) => "index",
+            }
         };
         let mut out = json!({
             "strategy": strategy,
@@ -1285,6 +1341,9 @@ impl QueryStats {
         }
         if self.sort_by_index {
             out["sortByIndex"] = json!(true);
+        }
+        if self.index_covered {
+            out["indexCovered"] = json!(true);
         }
         out
     }
@@ -1441,6 +1500,8 @@ impl QueryStats {
             unkeyed: None,
             id_lookup: false,
             sort_by_index: false,
+            live_count: false,
+            index_covered: false,
         };
         match access {
             Access::IdLookup(pk) => {
@@ -1621,6 +1682,8 @@ where
             unkeyed: None,
             id_lookup: true,
             sort_by_index: false,
+            live_count: false,
+            index_covered: false,
         });
     }
 
@@ -1701,6 +1764,8 @@ where
         unkeyed,
         id_lookup: false,
         sort_by_index: false,
+        live_count: false,
+        index_covered: false,
     })
 }
 
@@ -3829,6 +3894,8 @@ fn try_index_ordered_pipeline(
             unkeyed: Some(outcome.unkeyed),
             id_lookup: false,
             sort_by_index: true,
+            live_count: false,
+            index_covered: false,
         };
         Ok(Some((docs, held, stats)))
     } else {
@@ -3888,6 +3955,8 @@ fn try_index_ordered_pipeline(
             unkeyed: Some(outcome.unkeyed),
             id_lookup: false,
             sort_by_index: true,
+            live_count: false,
+            index_covered: false,
         };
         Ok(Some((docs, held, stats)))
     }
@@ -5440,6 +5509,8 @@ mod tests {
             unkeyed: None,
             id_lookup: false,
             sort_by_index: false,
+            live_count: false,
+            index_covered: false,
         }
     }
 
@@ -5450,6 +5521,17 @@ mod tests {
         assert_eq!(stats(None, 0).to_json()["strategy"], "collectionScan");
         assert_eq!(stats(Some("i"), 1).to_json()["strategy"], "index");
         assert_eq!(stats(Some("i"), 2).to_json()["strategy"], "indexUnion");
+        let live = QueryStats { live_count: true, matched: 42, ..stats(None, 0) };
+        let live_json = live.to_json();
+        assert_eq!(live_json["strategy"], "liveCount");
+        assert_eq!(live_json["documentsExamined"], 0);
+        assert_eq!(live_json["documentsMatched"], 42);
+        assert!(live_json.get("indexCovered").is_none());
+
+        let covered = QueryStats { index_covered: true, matched: 7, ..stats(Some("i"), 1) };
+        let covered_json = covered.to_json();
+        assert_eq!(covered_json["strategy"], "index");
+        assert_eq!(covered_json["indexCovered"], true);
     }
 
     #[test]

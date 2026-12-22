@@ -57,6 +57,16 @@ pub enum Filter {
 }
 
 impl Filter {
+    /// Whether this filter matches every document unconditionally: `{}` or an
+    /// `$and` whose branches are all unfiltered.
+    pub fn is_unfiltered(&self) -> bool {
+        match self {
+            Filter::AlwaysTrue => true,
+            Filter::And(branches) => branches.iter().all(Filter::is_unfiltered),
+            _ => false,
+        }
+    }
+
     /// Whether matching draws a random number anywhere in the filter: a `$sampleRate`, or an
     /// `$expr` holding `$rand`. Such a filter is not a function of the document, so what it
     /// decides for one document may not be reused for another (a `$lookup` sub-pipeline's

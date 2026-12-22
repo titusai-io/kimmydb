@@ -63,10 +63,13 @@ const TAG_MIN_KEY: u8 = 0x01;
 pub const LEAST_KEY_TAG: u8 = TAG_MIN_KEY;
 const TAG_NULL: u8 = 0x10;
 const TAG_NUMBER: u8 = 0x20;
-const TAG_STRING: u8 = 0x30;
+/// Type tag for `String` and `Symbol` keys, exported so covered range clamping
+/// derives its open-upper bound from the tag table rather than duplicating a literal.
+pub const TAG_STRING: u8 = 0x30;
 const TAG_DOCUMENT: u8 = 0x40;
 const TAG_ARRAY: u8 = 0x50;
-const TAG_BINARY: u8 = 0x60;
+/// Type tag for `Binary` keys, exported for covered range clamping.
+pub const TAG_BINARY: u8 = 0x60;
 const TAG_OBJECT_ID: u8 = 0x70;
 const TAG_BOOL: u8 = 0x80;
 const TAG_DATE: u8 = 0x90;

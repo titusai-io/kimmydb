@@ -2609,6 +2609,19 @@ pub struct IndexScan<'a> {
     pub exact: bool,
 }
 
+/// One index-covered count scan, as the planner describes it.
+///
+/// Ranges are half-open `[lower, upper)` bounds on the encoded index key
+/// (`lower <= k < upper`), disjoint and sorted. Every entry inside those ranges
+/// is counted directly from `INDEX_ENTRIES` with zero `DOCS` reads, provided
+/// the index is not multikey, has not changed definition, and holds no entries
+/// in any sentinel run (`UNKEYED`).
+#[derive(Clone, Copy, Debug)]
+pub struct CoveredIndexScan<'a> {
+    pub index_id: u32,
+    pub ranges: &'a [(Vec<u8>, Vec<u8>)],
+}
+
 /// The order an index scan delivers its candidates in.
 #[derive(Clone, Copy, Debug)]
 pub enum CandidateOrder<'a> {
@@ -3439,6 +3452,72 @@ impl crate::Engine {
             }
         }
         Ok(Some(walk.outcome))
+    }
+
+    /// Count matching documents directly from `INDEX_ENTRIES` without reading
+    /// or decoding `DOCS`.
+    ///
+    /// Re-verifies inside the same read snapshot that the collection still
+    /// stands with the same physical id, that `scan.index_id` still exists
+    /// with `!multikey` and matching `fields` and `partial_filter`, and that
+    /// no sentinel (`UNKEYED`) entries exist. Returns `Ok(None)` if any check
+    /// fails so the caller falls back to a full candidate scan with recheck.
+    pub fn count_index_covered(
+        &self,
+        coll: &crate::CollectionMeta,
+        scan: &CoveredIndexScan<'_>,
+        scope: WalkScope,
+    ) -> Result<Option<usize>> {
+        use std::ops::Bound;
+
+        let txn = self.db().begin_read()?;
+        {
+            let collections = open_walk_table(&txn, tables::COLLECTIONS, self.walk(scope))?;
+            let fresh: crate::CollectionMeta =
+                match collections.get((coll.db.as_str(), coll.name.as_str()))? {
+                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    None => return Ok(Some(0)),
+                };
+            if fresh.id != coll.id {
+                return Ok(Some(0));
+            }
+            match fresh.index_by_id(scan.index_id) {
+                Some(index) if !index.multikey => {
+                    let Some(planned) = coll.index_by_id(scan.index_id) else {
+                        return Ok(None);
+                    };
+                    if index.fields != planned.fields
+                        || kimmy_core::index_meta::stored_filter::compared(&index.partial_filter)
+                            != kimmy_core::index_meta::stored_filter::compared(
+                                &planned.partial_filter,
+                            )
+                    {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        let entries = open_walk_table(&txn, tables::INDEX_ENTRIES, self.walk(scope))?;
+        for sentinel in SENTINELS {
+            if has_entries_at(&entries, coll.id, scan.index_id, sentinel)? {
+                return Ok(None);
+            }
+        }
+        let mut total = 0usize;
+        for (lower, upper) in scan.ranges {
+            if lower >= upper {
+                continue;
+            }
+            let start =
+                Bound::Included((coll.id.0, scan.index_id, lower.as_slice(), [].as_slice()));
+            let end = Bound::Excluded((coll.id.0, scan.index_id, upper.as_slice(), [].as_slice()));
+            for entry in entries.range((start, end))? {
+                let _ = entry?;
+                total += 1;
+            }
+        }
+        Ok(Some(total))
     }
 }
 
@@ -7143,5 +7222,96 @@ mod clearing {
         assert_eq!(remaining_after(true, false, &k30, &dk7), vec![8, 4, 5, 1, 3]);
         assert_eq!(remaining_after(true, true, &k30, &dk7), vec![6, 5, 4, 3, 1]);
         let _ = k20;
+    }
+
+    #[test]
+    fn count_index_covered_counts_exact_ranges_and_bails_on_multikey_or_unkeyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine.create_collection("app", "items").unwrap();
+        let idx = engine
+            .create_index(
+                "app",
+                "items",
+                vec![IndexField { path: "qty".into(), descending: false }],
+                false,
+                None,
+            )
+            .unwrap();
+        let coll = engine.get_collection("app", "items").unwrap();
+
+        for i in 0..10i64 {
+            engine.insert(&coll, doc! { "_id": i, "qty": i % 3 }).unwrap();
+        }
+        let k0 = keyenc::encode(&Bson::Int64(0)).unwrap();
+        let mut k0_end = k0.clone();
+        k0_end.push(0xFF);
+        let k1 = keyenc::encode(&Bson::Int64(1)).unwrap();
+        let mut k1_end = k1.clone();
+        k1_end.push(0xFF);
+
+        // Single exact key probe: qty == 0 -> ids 0, 3, 6, 9 (4 docs).
+        let ranges = vec![(k0.clone(), k0_end.clone())];
+        let scan = CoveredIndexScan { index_id: idx.id, ranges: &ranges };
+        assert_eq!(engine.count_index_covered(&coll, &scan, WalkScope::Request).unwrap(), Some(4));
+
+        // Disjoint multi-probe: qty in [0, 1] -> 4 + 3 = 7 docs.
+        let union = vec![(k0.clone(), k0_end.clone()), (k1.clone(), k1_end.clone())];
+        let scan_union = CoveredIndexScan { index_id: idx.id, ranges: &union };
+        assert_eq!(
+            engine.count_index_covered(&coll, &scan_union, WalkScope::Request).unwrap(),
+            Some(7)
+        );
+
+        // Empty ranges -> 0.
+        let empty: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let scan_empty = CoveredIndexScan { index_id: idx.id, ranges: &empty };
+        assert_eq!(
+            engine.count_index_covered(&coll, &scan_empty, WalkScope::Request).unwrap(),
+            Some(0)
+        );
+
+        // Stale `coll` still says `!multikey`, but writing an array flips `multikey`
+        // in `COLLECTIONS` -> `count_index_covered` must re-read and return `None`.
+        engine.insert(&coll, doc! { "_id": 99i64, "qty": [0i64, 1i64] }).unwrap();
+        assert_eq!(engine.count_index_covered(&coll, &scan, WalkScope::Request).unwrap(), None);
+
+        // Unkeyed sentinel entry on a non-multikey compound index must also return `None`.
+        engine.create_collection("app", "unkeyed_test").unwrap();
+        let idx2 = engine
+            .create_index(
+                "app",
+                "unkeyed_test",
+                vec![
+                    IndexField { path: "a".into(), descending: false },
+                    IndexField { path: "b".into(), descending: false },
+                ],
+                false,
+                None,
+            )
+            .unwrap();
+        let coll2 = engine.get_collection("app", "unkeyed_test").unwrap();
+        engine.insert(&coll2, doc! { "_id": 1i64, "a": 1i64, "b": 1i64 }).unwrap();
+        let ka = keyenc::encode(&Bson::Int64(1)).unwrap();
+        let mut ka_end = ka.clone();
+        ka_end.push(0xFF);
+        let r2 = vec![(ka, ka_end)];
+        let scan2 = CoveredIndexScan { index_id: idx2.id, ranges: &r2 };
+        assert_eq!(
+            engine.count_index_covered(&coll2, &scan2, WalkScope::Request).unwrap(),
+            Some(1)
+        );
+        // Inject a sentinel entry under `UNKEYED` directly (simulating a replicated
+        // unkeyable document) while keeping `multikey == false`.
+        {
+            let txn = engine.begin_write(WriterHolder::Write).unwrap();
+            {
+                let mut entries = txn.open_table(tables::INDEX_ENTRIES).unwrap();
+                let dk = doc_key_for(&DocId::Int64(2)).unwrap();
+                entries.insert((coll2.id.0, idx2.id, UNKEYED, dk.as_slice()), ()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(engine.count_index_covered(&coll2, &scan2, WalkScope::Request).unwrap(), None);
     }
 }

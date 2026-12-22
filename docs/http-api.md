@@ -998,15 +998,20 @@ an index was used (and to `aggregate` to see its plan without running it: below)
 ```
 
 `strategy` is `collectionScan`, `index`, `indexUnion` (a `$in` union of
-probes) or `idLookup` (the filter pinned `_id`, answered through the primary
-key with no index). Treat an unrecognized value as an access path this client
-does not know about — new names are additive. `indexEntriesRead` appears when
-an index answered a read: how much of the index was touched, as distinct from
-how many documents were examined — an equality stopped by `limit` reads as
-many entries as it returns, a range put in `_id` order reads the whole range.
+probes), `idLookup` (the filter pinned `_id`, answered through the primary
+key with no index), or `liveCount` (an unfiltered `count` answered in O(1)
+from the kept live document count with `documentsExamined: 0`). Treat an
+unrecognized value as an access path this client does not know about — new
+names are additive. `indexEntriesRead` appears when an index answered a read:
+how much of the index was touched, as distinct from how many documents were
+examined — an equality stopped by `limit` reads as many entries as it returns,
+a range put in `_id` order reads the whole range. `indexCovered: true` appears
+on `count` when a non-multikey index with no unkeyed documents answered the
+filter directly from index entries with `documentsExamined: 0`.
 
-`count` visits every match and holds none of them: its cost is the time of
-the scan, not the memory of the result.
+Unfiltered `count` is O(1) via `liveCount`, and covered filtered `count` reads
+only index entries; other `count` queries visit every match and hold none of
+them, so their cost is the time of the scan, not the memory of the result.
 
 **On `aggregate`, `explain: true` plans and runs nothing**
 ([ADR-221](decisions.md), [Aggregation](aggregation.md#performance)). It answers

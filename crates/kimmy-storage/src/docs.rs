@@ -725,6 +725,23 @@ impl Engine {
         Ok(n)
     }
 
+    /// The live document count of `coll`, answered in O(1) from the kept
+    /// `LIVE_COUNTS` table (ADR-174).
+    ///
+    /// Falls back to a walking [`Self::count`] under
+    /// `--cfg kimmy_bench_no_live_counts`.
+    pub fn live_count(&self, coll: &CollectionMeta) -> Result<u64> {
+        #[cfg(kimmy_bench_no_live_counts)]
+        {
+            return self.count(coll, WalkScope::Request);
+        }
+        #[cfg(not(kimmy_bench_no_live_counts))]
+        {
+            let txn = self.db().begin_read()?;
+            crate::live_count::live_count(&txn, coll.id)
+        }
+    }
+
     /// The stored bytes (key and value lengths across `DOCS`, deleted records included) of one physical collection, inside the
     /// caller's read transaction. Reads no record's content, so a record that does not decode is counted and never fails the walk.
     ///

@@ -907,6 +907,15 @@ mod tests {
             ("in_index_order", |e, c| {
                 candidates(e, c, doc! { "_id": { "$gte": 2 } }, crate::CandidateOrder::Any)
             }),
+            // covers: index::Engine::count_index_covered, index::has_entries_at
+            ("count_index_covered", |e, c| {
+                let index = c.index("by_n").unwrap();
+                let lo = kimmy_core::keyenc::encode(&bson::Bson::Int64(0)).unwrap();
+                let hi = kimmy_core::keyenc::encode(&bson::Bson::Int64(200)).unwrap();
+                let ranges = vec![(lo, hi)];
+                let scan = crate::CoveredIndexScan { index_id: index.id, ranges: &ranges };
+                e.count_index_covered(c, &scan, WalkScope::Request).map(drop)
+            }),
             // covers: index::has_entries_at, index::Walk::in_reverse_index_order
             ("in_reverse_index_order", |e, c| {
                 candidates(

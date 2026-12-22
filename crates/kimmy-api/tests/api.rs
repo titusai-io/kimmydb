@@ -9277,10 +9277,16 @@ async fn count_agrees_on_every_access_path_and_says_which_it_took() {
         assert_eq!(after["count"], before["count"], "{after} vs {before}");
         assert_eq!(after["explain"]["documentsMatched"], before["explain"]["documentsMatched"]);
     }
-    // The index narrowed the work, and the count says how far into it went.
-    assert_eq!(indexed.0["explain"]["documentsExamined"], 9);
+    // Covered count answers plain equality and `$in` directly from index entries
+    // without examining documents; the residual filter still rechecks candidates.
+    assert_eq!(indexed.0["explain"]["documentsExamined"], 0);
     assert_eq!(indexed.0["explain"]["indexEntriesRead"], 9);
     assert_eq!(indexed.0["explain"]["unkeyedCandidates"], 0, "every document was keyable");
+    assert_eq!(indexed.0["explain"]["indexCovered"], true);
+    assert_eq!(indexed.1["explain"]["documentsExamined"], 9);
+    assert!(indexed.1["explain"].get("indexCovered").is_none());
+    assert_eq!(indexed.2["explain"]["documentsExamined"], 0);
+    assert_eq!(indexed.2["explain"]["indexCovered"], true);
     assert!(scanned.0["explain"].get("indexEntriesRead").is_none(), "a scan read no index");
     assert!(scanned.0["explain"].get("unkeyedCandidates").is_none(), "no index, no run");
 
@@ -27118,7 +27124,6 @@ async fn summary_http_end_to_end_lifecycle_and_recompaction() {
     shutdown.begin();
     worker_task.await.unwrap();
 }
-
 #[tokio::test]
 async fn summary_shadow_vector_indexing_and_cascading_drop() {
     let server = Server::start().await;
@@ -27649,4 +27654,296 @@ async fn summary_majority_spend_guard_pauses_minority_and_heals_on_rejoin() {
 
     shutdown.begin();
     worker_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn unfiltered_count_uses_live_count_across_mutations() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/app/collections", Some(&token), json!({ "name": "live" })).await;
+
+    let count_explain = |filter: Value| {
+        let server = &server;
+        let token = &token;
+        async move {
+            let res = server
+                .post(
+                    "/v1/db/app/coll/live/count",
+                    Some(token),
+                    json!({ "filter": filter, "explain": true }),
+                )
+                .await;
+            assert_eq!(res.status, 200, "{:?}", res.body);
+            res.body
+        }
+    };
+
+    // Empty collection.
+    let empty = count_explain(json!({})).await;
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["explain"]["strategy"], "liveCount");
+    assert_eq!(empty["explain"]["documentsExamined"], 0);
+    assert_eq!(empty["explain"]["documentsMatched"], 0);
+    assert!(empty["explain"]["index"].is_null());
+
+    // Insert 5 documents.
+    for i in 1..=5 {
+        let r = server
+            .post("/v1/db/app/coll/live/docs", Some(&token), json!({ "_id": i, "v": i }))
+            .await;
+        assert_eq!(r.status, 200, "{:?}", r.body);
+    }
+    let after_insert = count_explain(json!({})).await;
+    assert_eq!(after_insert["count"], 5);
+    assert_eq!(after_insert["explain"]["strategy"], "liveCount");
+    assert_eq!(after_insert["explain"]["documentsExamined"], 0);
+    assert_eq!(after_insert["explain"]["documentsMatched"], 5);
+
+    // `$and` of unfiltered clauses also takes `liveCount`.
+    let and_unfiltered = count_explain(json!({ "$and": [{}, {}] })).await;
+    assert_eq!(and_unfiltered["count"], 5);
+    assert_eq!(and_unfiltered["explain"]["strategy"], "liveCount");
+
+    // Replace does not change live count.
+    let rep = server
+        .put("/v1/db/app/coll/live/docs/1", Some(&token), json!({ "_id": 1, "v": 100 }))
+        .await;
+    assert_eq!(rep.status, 200, "{:?}", rep.body);
+    assert_eq!(count_explain(json!({})).await["count"], 5);
+
+    // Delete creates tombstones; live count decreases.
+    let del1 = server.delete("/v1/db/app/coll/live/docs/2", Some(&token)).await;
+    assert_eq!(del1.status, 200, "{:?}", del1.body);
+    let del2 = server.delete("/v1/db/app/coll/live/docs/4", Some(&token)).await;
+    assert_eq!(del2.status, 200, "{:?}", del2.body);
+    assert_eq!(count_explain(json!({})).await["count"], 3);
+
+    // Re-inserting over a tombstone increments live count back.
+    let reins =
+        server.post("/v1/db/app/coll/live/docs", Some(&token), json!({ "_id": 2, "v": 200 })).await;
+    assert_eq!(reins.status, 200, "{:?}", reins.body);
+    assert_eq!(count_explain(json!({})).await["count"], 4);
+
+    // `describe` agrees via `live_count`.
+    let desc = server.get("/v1/db/app/coll/live/describe", Some(&token)).await;
+    assert_eq!(desc.status, 200, "{:?}", desc.body);
+    assert_eq!(desc.body["documentCount"], 4);
+}
+
+#[tokio::test]
+async fn covered_count_matches_unindexed_scan_across_shapes_and_traps() {
+    use bson::{Bson, DateTime, Decimal128, doc};
+    use kimmy_core::{Epoch, Hlc, NodeId, OpKind, OplogEntry, Stamp};
+
+    let server = Server::start().await;
+    let token = server.root().await;
+
+    server
+        .post(
+            "/v1/db/diff/collections",
+            Some(&token),
+            json!({ "name": "control", "mergePolicy": "document" }),
+        )
+        .await;
+    server
+        .post(
+            "/v1/db/diff/collections",
+            Some(&token),
+            json!({ "name": "indexed", "mergePolicy": "document" }),
+        )
+        .await;
+
+    // Create single asc, single desc, compound asc/desc, nested `a.b`, partial, and type indexes.
+    for body in [
+        json!({ "fields": [{ "path": "n" }] }),
+        json!({ "fields": [{ "path": "nd", "descending": true }] }),
+        json!({ "fields": [{ "path": "cat" }, { "path": "score", "descending": true }] }),
+        json!({ "fields": [{ "path": "s" }] }),
+        json!({ "fields": [{ "path": "sd", "descending": true }] }),
+        json!({ "fields": [{ "path": "flag" }] }),
+        json!({ "fields": [{ "path": "ts" }] }),
+        json!({ "fields": [{ "path": "a.b" }] }),
+        json!({
+            "fields": [{ "path": "pos" }],
+            "partialFilterExpression": { "pos": { "$gt": 0 } }
+        }),
+    ] {
+        let r = server.post("/v1/db/diff/coll/indexed/indexes", Some(&token), body).await;
+        assert_eq!(r.status, 200, "{:?}", r.body);
+    }
+
+    let control_meta = server.state.engine.get_collection("diff", "control").unwrap();
+    let indexed_meta = server.state.engine.get_collection("diff", "indexed").unwrap();
+
+    // Seed identical diverse documents into both collections (including NaN, -Inf, +Inf,
+    // Decimal128, negative numbers, strings, empty string, booleans, dates, nulls,
+    // missing fields, `{a: []}`, and mixed types on indexed fields).
+    let d3: Decimal128 = "3.00".parse().unwrap();
+    let d_nan: Decimal128 = "NaN".parse().unwrap();
+    let d_tenth: Decimal128 = "0.1".parse().unwrap();
+    let docs = vec![
+        doc! { "_id": 1, "n": -10, "nd": -10, "cat": "x", "score": 10, "s": "", "sd": "", "flag": false, "ts": DateTime::from_millis(-1000), "a": { "b": 1 }, "pos": -5 },
+        doc! { "_id": 2, "n": 0, "nd": 0, "cat": "x", "score": 20, "s": "a", "sd": "a", "flag": true, "ts": DateTime::from_millis(0), "a": { "b": Bson::Null }, "pos": 0 },
+        doc! { "_id": 3, "n": 3i32, "nd": 3i32, "cat": "x", "score": 20, "s": "b", "sd": "b", "flag": false, "ts": DateTime::from_millis(1000), "a": [], "pos": 1 },
+        doc! { "_id": 4, "n": 3.0f64, "nd": 3.0f64, "cat": "x", "score": 30, "s": "ba", "sd": "ba", "flag": true, "ts": DateTime::from_millis(2000), "a": {}, "pos": 5 },
+        doc! { "_id": 5, "n": d3, "nd": d3, "cat": "y", "score": 15, "s": "z", "sd": "z", "flag": true, "ts": DateTime::from_millis(3000), "pos": 10 },
+        doc! { "_id": 6, "n": 5i64, "nd": 5i64, "cat": "y", "score": 25, "s": "zz", "sd": "zz", "flag": false, "ts": DateTime::from_millis(4000), "pos": 10 },
+        doc! { "_id": 7, "n": d_tenth, "nd": d_tenth, "cat": "y", "score": 35, "s": 42, "sd": 42, "flag": "yes", "ts": 123, "pos": 20 },
+        doc! { "_id": 8, "n": 0.1f64, "nd": 0.1f64, "cat": "z", "score": 5, "s": Bson::Null, "sd": Bson::Null, "flag": Bson::Null, "ts": Bson::Null, "pos": 25 },
+        doc! { "_id": 9, "n": f64::NAN, "nd": f64::NAN, "cat": "z", "score": f64::NAN },
+        doc! { "_id": 10, "n": d_nan, "nd": d_nan, "cat": "z", "score": 100 },
+        doc! { "_id": 11, "n": f64::NEG_INFINITY, "nd": f64::NEG_INFINITY, "cat": "x", "score": -100 },
+        doc! { "_id": 12, "n": f64::INFINITY, "nd": f64::INFINITY, "cat": "x", "score": 100 },
+        doc! { "_id": 13, "n": Bson::Null, "nd": Bson::Null, "s": { "nested": 1 } },
+        doc! { "_id": 14, "n": "not-a-number", "nd": "not-a-number", "cat": "x" },
+        doc! { "_id": 15 },
+    ];
+    for doc in &docs {
+        server.state.engine.insert(&control_meta, doc.clone()).unwrap();
+        server.state.engine.insert(&indexed_meta, doc.clone()).unwrap();
+    }
+
+    let check = |label: &'static str, filter: Value, expect_covered: bool| {
+        let server = &server;
+        let token = &token;
+        async move {
+            let ctrl = server
+                .post(
+                    "/v1/db/diff/coll/control/count",
+                    Some(token),
+                    json!({ "filter": filter, "explain": true }),
+                )
+                .await;
+            let idx = server
+                .post(
+                    "/v1/db/diff/coll/indexed/count",
+                    Some(token),
+                    json!({ "filter": filter, "explain": true }),
+                )
+                .await;
+            assert_eq!(ctrl.status, 200, "{label}: {:?}", ctrl.body);
+            assert_eq!(idx.status, 200, "{label}: {:?}", idx.body);
+            assert_eq!(
+                idx.body["count"], ctrl.body["count"],
+                "{label}: indexed {} != control {} (explain={})",
+                idx.body["count"], ctrl.body["count"], idx.body["explain"]
+            );
+            assert_eq!(
+                idx.body["explain"]["documentsMatched"], idx.body["count"],
+                "{label}: documentsMatched mismatch"
+            );
+            if expect_covered {
+                assert_eq!(
+                    idx.body["explain"]["indexCovered"], true,
+                    "{label}: expected indexCovered=true, got {}",
+                    idx.body["explain"]
+                );
+                assert_eq!(
+                    idx.body["explain"]["documentsExamined"], 0,
+                    "{label}: covered count must examine 0 documents"
+                );
+            } else {
+                assert!(
+                    idx.body["explain"].get("indexCovered").is_none(),
+                    "{label}: expected fallback (no indexCovered), got {}",
+                    idx.body["explain"]
+                );
+            }
+        }
+    };
+
+    // Single equality (asc & desc), cross-type numeric equality, compound equality & prefix.
+    check("eq 3 asc", json!({ "n": 3 }), true).await;
+    check("eq 3.0 desc", json!({ "nd": 3.0 }), true).await;
+    check("eq decimal 0.1", json!({ "n": { "$numberDecimal": "0.1" } }), true).await;
+    check("compound prefix only", json!({ "cat": "x" }), true).await;
+    check("compound eq+eq", json!({ "cat": "x", "score": 20 }), true).await;
+
+    // `$in` (normal, empty, duplicate values, cross-type numeric duplicates).
+    check("in normal", json!({ "n": { "$in": [-10, 0, 5] } }), true).await;
+    check("in empty", json!({ "n": { "$in": [] } }), true).await;
+    check("in numeric dupes", json!({ "n": { "$in": [3, 3.0, 5, 5] } }), true).await;
+    check("compound prefix + in", json!({ "cat": "x", "score": { "$in": [10, 20, 999] } }), true)
+        .await;
+
+    // Numeric ranges (asc & desc): one-sided, two-sided, strict vs inclusive, negative, NaN exclusion.
+    check("asc lt 5", json!({ "n": { "$lt": 5 } }), true).await;
+    check("asc lte 5", json!({ "n": { "$lte": 5 } }), true).await;
+    check("asc gt 0", json!({ "n": { "$gt": 0 } }), true).await;
+    check("asc gte -10", json!({ "n": { "$gte": -10 } }), true).await;
+    check("asc two-sided", json!({ "n": { "$gt": 0, "$lte": 5 } }), true).await;
+    check("asc single-point", json!({ "n": { "$gte": 3, "$lte": 3 } }), true).await;
+    check("desc lt 5", json!({ "nd": { "$lt": 5 } }), true).await;
+    check("desc lte 3", json!({ "nd": { "$lte": 3 } }), true).await;
+    check("desc gt -10", json!({ "nd": { "$gt": -10 } }), true).await;
+    check("desc two-sided", json!({ "nd": { "$gte": 0, "$lt": 5 } }), true).await;
+    check(
+        "compound prefix + desc range",
+        json!({ "cat": "x", "score": { "$gt": 10, "$lte": 30 } }),
+        true,
+    )
+    .await;
+    check("compound prefix + open desc gt", json!({ "cat": "y", "score": { "$gt": 15 } }), true)
+        .await;
+
+    // Contradictory ranges -> covered with count 0.
+    check("contradictory gt>lt", json!({ "n": { "$gt": 5, "$lt": 3 } }), true).await;
+    check("contradictory gt==lt", json!({ "n": { "$gt": 3, "$lt": 3 } }), true).await;
+    check("contradictory gte==lt", json!({ "n": { "$gte": 3, "$lt": 3 } }), true).await;
+    check("contradictory gt==lte", json!({ "n": { "$gt": 3, "$lte": 3 } }), true).await;
+
+    // String, boolean, and DateTime ranges (asc & desc).
+    check("string asc gt", json!({ "s": { "$gt": "a" } }), true).await;
+    check("string asc gte empty", json!({ "s": { "$gte": "" } }), true).await;
+    check("string asc lt empty", json!({ "s": { "$lt": "" } }), true).await;
+    check("string asc two-sided", json!({ "s": { "$gte": "a", "$lt": "z" } }), true).await;
+    check("string desc gt", json!({ "sd": { "$gt": "b" } }), true).await;
+    check("string desc lte", json!({ "sd": { "$lte": "ba" } }), true).await;
+    check("bool eq false", json!({ "flag": false }), true).await;
+    check("bool gt false", json!({ "flag": { "$gt": false } }), true).await;
+    check("bool lt false", json!({ "flag": { "$lt": false } }), true).await;
+    check(
+        "date range",
+        json!({ "ts": { "$gte": { "$date": 0 }, "$lt": { "$date": 3000 } } }),
+        true,
+    )
+    .await;
+
+    // Partial index: contained query is covered; uncontained falls back.
+    check("partial contained eq", json!({ "pos": 10 }), true).await;
+    check("partial contained range", json!({ "pos": { "$gte": 5, "$lte": 20 } }), true).await;
+    check("partial uncontained", json!({ "pos": { "$lt": 10 } }), false).await;
+
+    // Trap cases: MUST fall back (`indexCovered` absent) and agree with control scan!
+    check("null eq trap", json!({ "n": null }), false).await;
+    check("nested a.b null trap with {a: []}", json!({ "a.b": null }), false).await;
+    check("nested a.b scalar covered", json!({ "a.b": 1 }), true).await;
+    check("residual clause", json!({ "n": 3, "cat": "x" }), false).await;
+    check("ne operator", json!({ "n": { "$ne": 3 } }), false).await;
+    check("exists operator", json!({ "n": { "$exists": true } }), false).await;
+    check("mixed type bounds", json!({ "n": { "$gt": 0, "$lt": "z" } }), false).await;
+
+    // Multikey flip: inserting an array on `n` flips `n_1` to multikey -> falls back cleanly
+    // and still matches `control`.
+    let arr_doc = doc! { "_id": 100, "n": [2, 4] };
+    server.state.engine.insert(&control_meta, arr_doc.clone()).unwrap();
+    server.state.engine.insert(&indexed_meta, arr_doc).unwrap();
+    check("post-multikey range", json!({ "n": { "$gt": 3, "$lt": 3 } }), false).await;
+    check("post-multikey eq", json!({ "n": 2 }), false).await;
+
+    // Unkeyed document (replicated parallel arrays on compound index `(cat, score)`)
+    // forces fallback even on a non-multikey-until-then check, and still matches `control`.
+    let unkeyed_body = doc! { "_id": 101, "cat": ["x", "y"], "score": [10, 20] };
+    let later = kimmy_storage::physical_now_ms() + 10_000;
+    let make_remote = |coll_id| OplogEntry {
+        stamp: Stamp::new(Hlc::new(later, 0), NodeId::generate(), Epoch::ZERO),
+        kind: OpKind::Insert,
+        collection: coll_id,
+        doc_id: Some(kimmy_core::DocId::Int64(101)),
+        body: Some(bson::serialize_to_vec(&unkeyed_body).unwrap()),
+        meta: None,
+    };
+    server.state.engine.apply_remote(&control_meta, &make_remote(control_meta.id)).unwrap();
+    server.state.engine.apply_remote(&indexed_meta, &make_remote(indexed_meta.id)).unwrap();
+    check("post-unkeyed compound", json!({ "cat": "x", "score": 20 }), false).await;
 }

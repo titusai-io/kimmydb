@@ -244,9 +244,7 @@ impl UserStore {
     }
 
     pub fn count(&self, engine: &Engine) -> Result<u64> {
-        engine
-            .count(&self.collection, kimmy_storage::WalkScope::Request)
-            .map_err(AuthError::Storage)
+        engine.live_count(&self.collection).map_err(AuthError::Storage)
     }
 
     pub fn create(

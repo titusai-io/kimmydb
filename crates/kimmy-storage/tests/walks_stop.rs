@@ -64,6 +64,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "violations_table::Engine::violations_backfill_scan",
     // An index build's fill, and every read of an index's entries.
     "index::Engine::backfill_index_in_txn",
+    "index::Engine::count_index_covered",
     "index::Engine::index_keyed_entries_after",
     "index::Walk::in_index_order",
     "index::Walk::in_index_order_flip_ties",

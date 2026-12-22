@@ -26,7 +26,7 @@ use bson::doc;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use kimmy_core::index_meta::IndexField;
 use kimmy_query::{Filter, filter, plan};
-use kimmy_storage::{CandidateOrder, CollectionMeta, Engine, IndexScan};
+use kimmy_storage::{CandidateOrder, CollectionMeta, CoveredIndexScan, Engine, IndexScan};
 
 /// Documents in the collection under test.
 const DOCS: i64 = 10_000;
@@ -174,5 +174,55 @@ fn concurrent_finds(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, find_paths, concurrent_finds);
+fn count_paths(c: &mut Criterion) {
+    let mut group = c.benchmark_group("count_10k");
+    group.sample_size(20);
+
+    // Unfiltered count: O(1) `live_count` vs walking `count`.
+    let (engine, coll, _dir) = fixture(10, true);
+    assert_eq!(engine.live_count(&coll).unwrap(), DOCS as u64);
+    assert_eq!(engine.count(&coll, kimmy_storage::WalkScope::Request).unwrap(), DOCS as u64);
+    group.bench_function("live_count", |b| {
+        b.iter(|| black_box(engine.live_count(&coll).unwrap()));
+    });
+    group.bench_function("unfiltered_scan", |b| {
+        b.iter(|| black_box(engine.count(&coll, kimmy_storage::WalkScope::Request).unwrap()));
+    });
+
+    // Filtered count: index-covered vs indexed doc-recheck vs collection scan.
+    for &buckets in &[10_000i64, 100, 10, 2] {
+        let matching = DOCS / buckets;
+        let (engine, coll, _dir) = fixture(buckets, true);
+        let parsed = filter::parse(&doc! { "bucket": 0i64 }).unwrap();
+        let covered_plan = plan::plan_covered_count(&parsed, &coll.indexes)
+            .expect("the planner must produce a covered count plan");
+        let covered_scan =
+            CoveredIndexScan { index_id: covered_plan.index_id, ranges: &covered_plan.ranges };
+
+        let via_covered = engine
+            .count_index_covered(&coll, &covered_scan, kimmy_storage::WalkScope::Request)
+            .unwrap()
+            .expect("covered count must succeed on scalar index");
+        let via_scan = scanned_find(&engine, &coll, &parsed);
+        assert_eq!(via_covered, via_scan);
+        assert_eq!(via_covered as i64, matching);
+
+        group.bench_with_input(BenchmarkId::new("covered", matching), &covered_scan, |b, scan| {
+            b.iter(|| {
+                black_box(
+                    engine
+                        .count_index_covered(&coll, scan, kimmy_storage::WalkScope::Request)
+                        .unwrap()
+                        .unwrap(),
+                )
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("scan", matching), &parsed, |b, parsed| {
+            b.iter(|| black_box(scanned_find(&engine, &coll, parsed)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, find_paths, concurrent_finds, count_paths);
 criterion_main!(benches);

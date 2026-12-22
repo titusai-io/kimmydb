@@ -44,7 +44,7 @@ pub mod version;
 #[cfg(test)]
 mod json_schema_tests;
 
-pub use cmp::{canonical_cmp, holds_decimal128};
+pub use cmp::{canonical_cmp, holds_decimal128, same_type_group};
 pub use conflict::{UniqueViolationDetail, UnkeyedDocumentDetail};
 pub use cursor::{
     Cursor, CursorStanding, CursorToken, SortFingerprint, SortedCursor, sort_fingerprint,

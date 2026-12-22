@@ -5338,7 +5338,7 @@ components:
       properties:
         strategy:
           type: string
-          enum: [collectionScan, index, indexUnion, idLookup]
+          enum: [collectionScan, index, indexUnion, idLookup, liveCount]
           description: |
             `indexUnion` is a union of equality probes — the shape `$in`
             planning produces — and is named rather than folded into `index`
@@ -5350,6 +5350,10 @@ components:
             null for it because none was used and none needs to exist. A
             filter naming `_id` inside an `$or`, or with a range rather than an
             equality, is not an `idLookup`.
+
+            `liveCount` means an unfiltered `count` was answered in O(1) from
+            the collection's kept live document count without walking documents
+            (`index: null`, `documentsExamined: 0`).
 
             A new strategy name is an additive change under the compatibility
             policy: treat an unrecognized value as "some access path this
@@ -5412,6 +5416,12 @@ components:
             Present and `true` when the index scan delivered the query's `sort`
             order directly without an in-memory sort, allowing `find` to stop
             after `skip + limit` matching documents. Absent otherwise.
+        indexCovered:
+          type: boolean
+          description: |
+            Present and `true` when a filtered `count` was answered directly
+            from secondary index entries without reading or decoding any
+            documents (`documentsExamined: 0`). Absent otherwise.
 
     ViolationGroup:
       type: object

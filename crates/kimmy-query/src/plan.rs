@@ -19,7 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use bson::Bson;
-use kimmy_core::{IndexMeta, PartialOp, canonical_cmp, keyenc};
+use kimmy_core::{IndexMeta, PartialOp, canonical_cmp, keyenc, matching, same_type_group};
 
 use crate::filter::{Condition, Filter};
 
@@ -753,6 +753,523 @@ fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<I
         exact: !ranged && used == index.fields.len(),
         sort_order: None,
     })
+}
+
+/// An exact, zero-document-read count plan over a secondary index.
+///
+/// Unlike [`IndexPlan`] — which may be wider than the filter because the
+/// executor rechecks every candidate against the document — every entry in
+/// [`Self::ranges`] is guaranteed to match the full filter when the index is
+/// not multikey and holds no unkeyed entries (both re-verified by the storage
+/// scan inside the same read snapshot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveredCountPlan {
+    pub index_id: u32,
+    pub index_name: String,
+    /// Disjoint, sorted half-open `[lower, upper)` encoded index key ranges
+    /// (`lower <= k < upper`). Empty when the filter is provably unsatisfiable
+    /// (such as an empty `$in` or contradictory range bounds).
+    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Number of leading index fields constrained by the filter.
+    pub fields_used: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RangeBound {
+    value: Bson,
+    inclusive: bool,
+}
+
+#[derive(Clone, Debug)]
+enum CoveredPredicate {
+    Eq(Bson),
+    In(Vec<Bson>),
+    Range { lower: Option<RangeBound>, upper: Option<RangeBound> },
+}
+
+/// Scalar BSON types whose `keyenc` encoding is bijective with
+/// `matching::value_equals` (excludes `Null`, `Undefined`, `DbPointer`,
+/// `Array`, `Document`, `RegularExpression`, `MinKey`, `MaxKey`,
+/// `JavaScriptCode`, and `JavaScriptCodeWithScope`).
+fn is_lossless_eq_scalar(value: &Bson) -> bool {
+    matches!(
+        value,
+        Bson::Int32(_)
+            | Bson::Int64(_)
+            | Bson::Double(_)
+            | Bson::Decimal128(_)
+            | Bson::String(_)
+            | Bson::Symbol(_)
+            | Bson::Boolean(_)
+            | Bson::ObjectId(_)
+            | Bson::DateTime(_)
+            | Bson::Timestamp(_)
+            | Bson::Binary(_)
+    )
+}
+
+/// Scalar BSON types valid as a covered range bound (`$gt`/`$gte`/`$lt`/`$lte`):
+/// the lossless equality scalar set minus `NaN` (`Double::is_nan` and decimal `NaN`).
+fn is_lossless_range_scalar(value: &Bson) -> bool {
+    is_lossless_eq_scalar(value) && !matching::is_nan(value)
+}
+
+/// Flatten top-level `$and` clauses into `(field_path, condition)` pairs.
+/// Returns `false` if any clause is outside the covered-count comparison subset
+/// (`Eq`, `In`, `Gt`, `Gte`, `Lt`, `Lte`).
+fn flatten_covered_clauses<'a>(
+    filter: &'a Filter,
+    out: &mut Vec<(&'a str, &'a Condition)>,
+) -> bool {
+    match filter {
+        Filter::AlwaysTrue => true,
+        Filter::And(branches) => branches.iter().all(|b| flatten_covered_clauses(b, out)),
+        Filter::Field { path, conditions } => {
+            if conditions.is_empty() {
+                return false;
+            }
+            for cond in conditions {
+                match cond {
+                    Condition::Eq(_)
+                    | Condition::In(_)
+                    | Condition::Gt(_)
+                    | Condition::Gte(_)
+                    | Condition::Lt(_)
+                    | Condition::Lte(_) => out.push((path.as_str(), cond)),
+                    _ => return false,
+                }
+            }
+            true
+        }
+        Filter::Or(_)
+        | Filter::Nor(_)
+        | Filter::Expr(_)
+        | Filter::JsonSchema(_)
+        | Filter::SampleRate(_) => false,
+    }
+}
+
+/// Tighten a covered range lower bound (`Gt` beats `Gte` on equal values).
+/// Returns `false` if the bounds belong to different BSON comparison type groups.
+fn tighten_covered_lower(held: &mut Option<RangeBound>, value: &Bson, inclusive: bool) -> bool {
+    match held {
+        None => {
+            *held = Some(RangeBound { value: value.clone(), inclusive });
+            true
+        }
+        Some(cur) => {
+            if !same_type_group(&cur.value, value) {
+                return false;
+            }
+            match canonical_cmp(value, &cur.value) {
+                Ordering::Greater => {
+                    *cur = RangeBound { value: value.clone(), inclusive };
+                }
+                Ordering::Equal => {
+                    cur.inclusive &= inclusive;
+                }
+                Ordering::Less => {}
+            }
+            true
+        }
+    }
+}
+
+/// Tighten a covered range upper bound (`Lt` beats `Lte` on equal values).
+/// Returns `false` if the bounds belong to different BSON comparison type groups.
+fn tighten_covered_upper(held: &mut Option<RangeBound>, value: &Bson, inclusive: bool) -> bool {
+    match held {
+        None => {
+            *held = Some(RangeBound { value: value.clone(), inclusive });
+            true
+        }
+        Some(cur) => {
+            if !same_type_group(&cur.value, value) {
+                return false;
+            }
+            match canonical_cmp(value, &cur.value) {
+                Ordering::Less => {
+                    *cur = RangeBound { value: value.clone(), inclusive };
+                }
+                Ordering::Equal => {
+                    cur.inclusive &= inclusive;
+                }
+                Ordering::Greater => {}
+            }
+            true
+        }
+    }
+}
+
+/// Extract per-field covered predicates from `filter`. Returns `None` if the
+/// filter is unfiltered, contains any unsupported operator or non-lossless
+/// scalar operand, or combines incompatible predicates on the same field.
+fn extract_covered_predicates(filter: &Filter) -> Option<HashMap<&str, CoveredPredicate>> {
+    let mut clauses = Vec::new();
+    if !flatten_covered_clauses(filter, &mut clauses) || clauses.is_empty() {
+        return None;
+    }
+
+    let mut by_field: HashMap<&str, CoveredPredicate> = HashMap::new();
+    for (path, cond) in clauses {
+        match cond {
+            Condition::Eq(v) => {
+                if !is_lossless_eq_scalar(v) {
+                    return None;
+                }
+                match by_field.get(path) {
+                    None => {
+                        by_field.insert(path, CoveredPredicate::Eq(v.clone()));
+                    }
+                    Some(CoveredPredicate::Eq(existing))
+                        if canonical_cmp(existing, v) == Ordering::Equal => {}
+                    _ => return None,
+                }
+            }
+            Condition::In(values) => {
+                if !values.iter().all(is_lossless_eq_scalar) {
+                    return None;
+                }
+                if by_field.contains_key(path) {
+                    return None;
+                }
+                by_field.insert(path, CoveredPredicate::In(values.clone()));
+            }
+            Condition::Gt(v) | Condition::Gte(v) => {
+                if !is_lossless_range_scalar(v) {
+                    return None;
+                }
+                let inclusive = matches!(cond, Condition::Gte(_));
+                match by_field.get_mut(path) {
+                    None => {
+                        by_field.insert(
+                            path,
+                            CoveredPredicate::Range {
+                                lower: Some(RangeBound { value: v.clone(), inclusive }),
+                                upper: None,
+                            },
+                        );
+                    }
+                    Some(CoveredPredicate::Range { lower, upper }) => {
+                        if let Some(u) = upper
+                            && !same_type_group(&u.value, v)
+                        {
+                            return None;
+                        }
+                        if !tighten_covered_lower(lower, v, inclusive) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Condition::Lt(v) | Condition::Lte(v) => {
+                if !is_lossless_range_scalar(v) {
+                    return None;
+                }
+                let inclusive = matches!(cond, Condition::Lte(_));
+                match by_field.get_mut(path) {
+                    None => {
+                        by_field.insert(
+                            path,
+                            CoveredPredicate::Range {
+                                lower: None,
+                                upper: Some(RangeBound { value: v.clone(), inclusive }),
+                            },
+                        );
+                    }
+                    Some(CoveredPredicate::Range { lower, upper }) => {
+                        if let Some(l) = lower
+                            && !same_type_group(&l.value, v)
+                        {
+                            return None;
+                        }
+                        if !tighten_covered_upper(upper, v, inclusive) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    Some(by_field)
+}
+
+/// The exact inclusive minimum value of the BSON comparison type group of
+/// `sample` (for numbers, `-Infinity`, excluding `NaN`).
+fn type_group_min_value(sample: &Bson) -> Option<Bson> {
+    match sample {
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_) => {
+            Some(Bson::Double(f64::NEG_INFINITY))
+        }
+        Bson::String(_) | Bson::Symbol(_) => Some(Bson::String(String::new())),
+        Bson::Binary(_) => Some(Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: Vec::new(),
+        })),
+        Bson::ObjectId(_) => Some(Bson::ObjectId(bson::oid::ObjectId::from_bytes([0x00; 12]))),
+        Bson::Boolean(_) => Some(Bson::Boolean(false)),
+        Bson::DateTime(_) => Some(Bson::DateTime(bson::DateTime::from_millis(i64::MIN))),
+        Bson::Timestamp(_) => Some(Bson::Timestamp(bson::Timestamp { time: 0, increment: 0 })),
+        _ => None,
+    }
+}
+
+/// Either an exact inclusive maximum value for the BSON type group, or the
+/// ascending `keyenc` tag byte of an unbounded-max type group (`String`/`Symbol`
+/// or `Binary`).
+enum TypeGroupMax {
+    Value(Bson),
+    OpenTag(u8),
+}
+
+fn type_group_max(sample: &Bson) -> Option<TypeGroupMax> {
+    match sample {
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_) => {
+            Some(TypeGroupMax::Value(Bson::Double(f64::INFINITY)))
+        }
+        Bson::String(_) | Bson::Symbol(_) => Some(TypeGroupMax::OpenTag(keyenc::TAG_STRING)),
+        Bson::Binary(_) => Some(TypeGroupMax::OpenTag(keyenc::TAG_BINARY)),
+        Bson::ObjectId(_) => {
+            Some(TypeGroupMax::Value(Bson::ObjectId(bson::oid::ObjectId::from_bytes([0xFF; 12]))))
+        }
+        Bson::Boolean(_) => Some(TypeGroupMax::Value(Bson::Boolean(true))),
+        Bson::DateTime(_) => {
+            Some(TypeGroupMax::Value(Bson::DateTime(bson::DateTime::from_millis(i64::MAX))))
+        }
+        Bson::Timestamp(_) => Some(TypeGroupMax::Value(Bson::Timestamp(bson::Timestamp {
+            time: u32::MAX,
+            increment: u32::MAX,
+        }))),
+        _ => None,
+    }
+}
+
+/// Append `ABOVE_ANY_CONTINUATION` (`0xFF`) to `key` to form the exclusive upper
+/// bound past `key` and every compound continuation sharing `key` as a prefix.
+fn past_prefix(mut key: Vec<u8>) -> Vec<u8> {
+    key.push(ABOVE_ANY_CONTINUATION);
+    key
+}
+
+/// Build the half-open `[start, end)` key range for a single-field covered range
+/// behind `prefix`. Returns `Some(None)` when the range is provably empty,
+/// `Some(Some((start, end)))` for a non-empty range, or `None` on encoding error.
+fn build_covered_range(
+    prefix: &[(Bson, bool)],
+    descending: bool,
+    lower: Option<&RangeBound>,
+    upper: Option<&RangeBound>,
+) -> Option<Option<(Vec<u8>, Vec<u8>)>> {
+    let sample = lower.map(|b| &b.value).or_else(|| upper.map(|b| &b.value))?;
+
+    // Clamp open lower end to the exact type-group minimum (for numbers, `-Inf`,
+    // excluding `NaN`).
+    let lo = match lower {
+        Some(b) => b.clone(),
+        None => RangeBound { value: type_group_min_value(sample)?, inclusive: true },
+    };
+
+    // Clamp open upper end to either the exact type-group maximum value or the
+    // open type tag (`String`/`Binary`).
+    enum UpperEnd {
+        Value(RangeBound),
+        OpenTag(u8),
+    }
+    let hi = match upper {
+        Some(b) => UpperEnd::Value(b.clone()),
+        None => match type_group_max(sample)? {
+            TypeGroupMax::Value(v) => UpperEnd::Value(RangeBound { value: v, inclusive: true }),
+            TypeGroupMax::OpenTag(tag) => UpperEnd::OpenTag(tag),
+        },
+    };
+
+    if let UpperEnd::Value(hi_bound) = &hi {
+        if !same_type_group(&lo.value, &hi_bound.value) {
+            return None;
+        }
+        match canonical_cmp(&lo.value, &hi_bound.value) {
+            Ordering::Greater => return Some(None),
+            Ordering::Equal if !(lo.inclusive && hi_bound.inclusive) => return Some(None),
+            _ => {}
+        }
+    }
+
+    let encode_with = |value: &Bson| -> Option<Vec<u8>> {
+        let mut components = prefix.to_vec();
+        components.push((value.clone(), descending));
+        keyenc::encode_compound_ordered(&components).ok()
+    };
+
+    let (start, end) = if !descending {
+        // Ascending: value-space lower -> key-space start; value-space upper -> key-space end.
+        let lo_bytes = encode_with(&lo.value)?;
+        let start = if lo.inclusive { lo_bytes } else { past_prefix(lo_bytes) };
+        let end = match &hi {
+            UpperEnd::Value(hi_bound) => {
+                let hi_bytes = encode_with(&hi_bound.value)?;
+                if hi_bound.inclusive { past_prefix(hi_bytes) } else { hi_bytes }
+            }
+            UpperEnd::OpenTag(tag) => {
+                let mut bytes = keyenc::encode_compound_ordered(prefix).ok()?;
+                bytes.push(tag + 1);
+                bytes
+            }
+        };
+        (start, end)
+    } else {
+        // Descending: bytes are bitwise-inverted, so value-space upper maps to
+        // key-space start and value-space lower maps to key-space end.
+        let start = match &hi {
+            UpperEnd::Value(hi_bound) => {
+                let hi_bytes = encode_with(&hi_bound.value)?;
+                if hi_bound.inclusive { hi_bytes } else { past_prefix(hi_bytes) }
+            }
+            UpperEnd::OpenTag(tag) => {
+                let mut bytes = keyenc::encode_compound_ordered(prefix).ok()?;
+                bytes.push(!tag);
+                bytes
+            }
+        };
+        let lo_bytes = encode_with(&lo.value)?;
+        let end = if lo.inclusive { past_prefix(lo_bytes) } else { lo_bytes };
+        (start, end)
+    };
+
+    if start >= end {
+        return Some(None);
+    }
+    Some(Some((start, end)))
+}
+
+/// Try to plan an exact, zero-document-read covered count over `index`.
+fn covered_plan_for(
+    index: &IndexMeta,
+    predicates: &HashMap<&str, CoveredPredicate>,
+) -> Option<CoveredCountPlan> {
+    if index.multikey {
+        return None;
+    }
+
+    // Consume leading equality prefix fields `0..k`.
+    let mut prefix: Vec<(Bson, bool)> = Vec::new();
+    for field in &index.fields {
+        match predicates.get(field.path.as_str()) {
+            Some(CoveredPredicate::Eq(v)) => prefix.push((v.clone(), field.descending)),
+            _ => break,
+        }
+    }
+
+    // Shape 1a: every filter field is consumed by the leading equality prefix.
+    if prefix.len() == predicates.len() {
+        let encoded = keyenc::encode_compound_ordered(&prefix).ok()?;
+        let upper = past_prefix(encoded.clone());
+        return Some(CoveredCountPlan {
+            index_id: index.id,
+            index_name: index.name.clone(),
+            ranges: vec![(encoded, upper)],
+            fields_used: prefix.len(),
+        });
+    }
+
+    // Otherwise, exactly one field must remain, matching `index.fields[prefix.len()]`.
+    if prefix.len() + 1 != predicates.len() {
+        return None;
+    }
+    let next_field = index.fields.get(prefix.len())?;
+    let next_pred = predicates.get(next_field.path.as_str())?;
+
+    match next_pred {
+        // Shape 1b: equality prefix `0..k` + `$in` on field `k`.
+        CoveredPredicate::In(values) => {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ranges = Vec::new();
+            for value in values {
+                let mut components = prefix.clone();
+                components.push((value.clone(), next_field.descending));
+                let encoded = keyenc::encode_compound_ordered(&components).ok()?;
+                if seen.insert(encoded.clone()) {
+                    let upper = past_prefix(encoded.clone());
+                    ranges.push((encoded, upper));
+                }
+            }
+            ranges.sort();
+            Some(CoveredCountPlan {
+                index_id: index.id,
+                index_name: index.name.clone(),
+                ranges,
+                fields_used: prefix.len() + 1,
+            })
+        }
+        // Shape 2: equality prefix `0..k` + range (`$gt`/`$gte`/`$lt`/`$lte`) on field `k`.
+        CoveredPredicate::Range { lower, upper } => {
+            let range = build_covered_range(
+                &prefix,
+                next_field.descending,
+                lower.as_ref(),
+                upper.as_ref(),
+            )?;
+            let ranges = range.into_iter().collect();
+            Some(CoveredCountPlan {
+                index_id: index.id,
+                index_name: index.name.clone(),
+                ranges,
+                fields_used: prefix.len() + 1,
+            })
+        }
+        CoveredPredicate::Eq(_) => unreachable!("equality prefix loop already consumed Eq"),
+    }
+}
+
+/// Plan an exact, index-covered count (zero `DOCS` reads) for `filter`, or
+/// return `None` when a document recheck is required.
+///
+/// # Soundness invariants
+///
+/// 1. Only conjunctions of simple scalar comparisons (`Eq`, `In`, `Gt`, `Gte`,
+///    `Lt`, `Lte`) over lossless scalar types (`keyenc` bijective with
+///    `matching`) are accepted; `Null`, `Undefined`, `Array`, `Document`,
+///    `MinKey`, `MaxKey`, regex/code types, and `NaN` in ranges are rejected.
+/// 2. Every clause in the filter must be consumed by the chosen index's leading
+///    fields `0..=k` with zero residual predicates.
+/// 3. Partial indexes must pass [`usable_partial`] containment in addition to
+///    full clause coverage.
+/// 4. Multikey indexes are excluded here and re-checked (alongside index
+///    definition identity and absence of unkeyed sentinel entries) inside the
+///    storage read snapshot.
+pub fn plan_covered_count(filter: &Filter, indexes: &[IndexMeta]) -> Option<CoveredCountPlan> {
+    if indexes.is_empty() {
+        return None;
+    }
+    let predicates = extract_covered_predicates(filter)?;
+    let proven = containment_predicates(filter);
+
+    let mut best: Option<(CoveredCountPlan, usize, bool)> = None;
+    for index in indexes {
+        if !usable_partial(index, &proven) {
+            continue;
+        }
+        let Some(plan) = covered_plan_for(index, &predicates) else {
+            continue;
+        };
+        // All covering indexes consume the exact same number of fields
+        // (`predicates.len()`). Prefer narrower indexes (shorter keys) and
+        // non-partial indexes on ties.
+        let key = (
+            std::cmp::Reverse(index.fields.len()),
+            index.partial_filter.is_none(),
+            std::cmp::Reverse(index.id),
+        );
+        if best.as_ref().is_none_or(|(b, b_len, b_non_partial)| {
+            key > (std::cmp::Reverse(*b_len), *b_non_partial, std::cmp::Reverse(b.index_id))
+        }) {
+            best = Some((plan, index.fields.len(), index.partial_filter.is_none()));
+        }
+    }
+    best.map(|(plan, _, _)| plan)
 }
 
 #[cfg(test)]
@@ -2037,5 +2554,176 @@ mod sort_plan_tests {
             chosen_rev.sort_order,
             Some(IndexSortOrder { reverse: true, tie_descending: true })
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Covered count planning
+    // -----------------------------------------------------------------------
+
+    fn covered(query: bson::Document, indexes: &[IndexMeta]) -> Option<CoveredCountPlan> {
+        plan_covered_count(&crate::filter::parse(&query).unwrap(), indexes)
+    }
+
+    #[test]
+    fn covered_count_plans_exact_eq_in_and_ranges_and_rejects_residuals() {
+        let idx_a = index(1, vec![field("a", false)]);
+        let idx_ab = index(2, vec![field("a", false), field("b", false)]);
+        let idx_ab_desc = index(3, vec![field("a", false), field("b", true)]);
+
+        // Single equality prefers narrower index `(a)` over `(a, b)`.
+        let p = covered(doc! { "a": 5 }, &[idx_ab.clone(), idx_a.clone()]).expect("covered");
+        assert_eq!(p.index_id, 1);
+        assert_eq!(p.fields_used, 1);
+        assert_eq!(p.ranges.len(), 1);
+
+        // Prefix-only equality on compound index when only `(a, b)` exists.
+        let p = covered(doc! { "a": 5 }, std::slice::from_ref(&idx_ab)).expect("prefix covered");
+        assert_eq!(p.index_id, 2);
+        assert_eq!(p.fields_used, 1);
+        assert_eq!(p.ranges.len(), 1);
+
+        // Residual clause on unindexed field is rejected.
+        assert_eq!(covered(doc! { "a": 5, "c": 1 }, &[idx_a.clone(), idx_ab.clone()]), None);
+
+        // Non-contiguous trailing field is rejected.
+        let idx_abc = index(4, vec![field("a", false), field("b", false), field("c", false)]);
+        assert_eq!(covered(doc! { "a": 5, "c": 1 }, &[idx_abc]), None);
+
+        // `$in` deduplicates cross-type numeric duplicates (`3`, `3i64`, `3.0`).
+        let p = covered(doc! { "a": { "$in": [3i32, 3i64, 3.0f64, 7i32] } }, &[idx_a.clone()])
+            .expect("covered $in");
+        assert_eq!(p.ranges.len(), 2, "numeric duplicates must collapse to one probe");
+
+        // Empty `$in` yields a covered plan with zero ranges (-> count 0).
+        let p = covered(doc! { "a": { "$in": [] } }, &[idx_a.clone()]).expect("empty $in");
+        assert!(p.ranges.is_empty());
+
+        // Contradictory range bounds yield empty ranges (-> count 0).
+        let p = covered(doc! { "a": { "$gt": 5, "$lt": 3 } }, &[idx_a.clone()]).expect("empty");
+        assert!(p.ranges.is_empty());
+        let p = covered(doc! { "a": { "$gte": 5, "$lt": 5 } }, &[idx_a.clone()]).expect("empty");
+        assert!(p.ranges.is_empty());
+        let p = covered(doc! { "a": { "$gt": 5, "$lte": 5 } }, &[idx_a.clone()]).expect("empty");
+        assert!(p.ranges.is_empty());
+        // Single-point inclusive range `[$gte: 5, $lte: 5]` is non-empty.
+        let p = covered(doc! { "a": { "$gte": 5, "$lte": 5 } }, &[idx_a.clone()]).expect("point");
+        assert_eq!(p.ranges.len(), 1);
+
+        // Compound equality prefix + descending range.
+        let p = covered(doc! { "a": 1, "b": { "$gt": 10, "$lte": 20 } }, &[idx_ab_desc])
+            .expect("compound desc range");
+        assert_eq!(p.fields_used, 2);
+        assert_eq!(p.ranges.len(), 1);
+        assert!(p.ranges[0].0 < p.ranges[0].1);
+    }
+
+    #[test]
+    fn covered_count_rejects_unsafe_types_nan_ranges_multikey_and_operators() {
+        let idx_a = index(1, vec![field("a", false)]);
+        let mk_a = multikey(2, vec![field("a", false)]);
+
+        // Unfiltered `{}` is handled by `live_count`, not covered index count.
+        assert_eq!(covered(doc! {}, &[idx_a.clone()]), None);
+        // Multikey index is never eligible.
+        assert_eq!(covered(doc! { "a": 1 }, &[mk_a]), None);
+
+        // Forbidden operand types: Null, Document, Array, MinKey, MaxKey, Regex.
+        assert_eq!(covered(doc! { "a": Bson::Null }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$in": [1, Bson::Null] } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$eq": { "x": 1 } } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$eq": [1, 2] } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": Bson::MinKey }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": Bson::MaxKey }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$gt": Bson::MinKey } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$lte": Bson::MaxKey } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$gte": Bson::Null } }, &[idx_a.clone()]), None);
+
+        // NaN is allowed in `Eq`/`In`, forbidden in ranges.
+        assert!(covered(doc! { "a": f64::NAN }, &[idx_a.clone()]).is_some());
+        assert!(covered(doc! { "a": { "$in": [f64::NAN, 1] } }, &[idx_a.clone()]).is_some());
+        assert_eq!(covered(doc! { "a": { "$gt": f64::NAN } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$lte": f64::NAN } }, &[idx_a.clone()]), None);
+        let dec_nan: bson::Decimal128 = "NaN".parse().unwrap();
+        assert!(covered(doc! { "a": dec_nan }, &[idx_a.clone()]).is_some());
+        assert_eq!(covered(doc! { "a": { "$gte": dec_nan } }, &[idx_a.clone()]), None);
+
+        // Cross-type-group range bounds bail safely.
+        assert_eq!(covered(doc! { "a": { "$gt": 5, "$lt": "z" } }, &[idx_a.clone()]), None);
+
+        // Disallowed operators: `$ne`, `$exists`, `$type`, `$or`, `$nor`, `$not`, `$regex`.
+        assert_eq!(covered(doc! { "a": { "$ne": 1 } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$exists": true } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$type": "int" } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "$or": [{ "a": 1 }, { "a": 2 }] }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$not": { "$eq": 1 } } }, &[idx_a.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$regex": "^foo" } }, &[idx_a]), None);
+    }
+
+    #[test]
+    fn covered_count_respects_partial_index_containment() {
+        let partial = IndexMeta {
+            partial_filter: Some(doc! { "a": { "$gt": 0 } }),
+            ..index(1, vec![field("a", false)])
+        };
+        // Contained by partial filter AND fully covered by index fields -> eligible.
+        assert!(covered(doc! { "a": 5 }, &[partial.clone()]).is_some());
+        assert!(covered(doc! { "a": { "$gte": 10 } }, &[partial.clone()]).is_some());
+        // Not contained by partial filter -> rejected.
+        assert_eq!(covered(doc! { "a": -1 }, &[partial.clone()]), None);
+        assert_eq!(covered(doc! { "a": { "$lt": 5 } }, &[partial]), None);
+    }
+
+    #[test]
+    fn covered_count_range_bounds_match_canonical_keys_in_both_directions() {
+        // Verify that one-sided and two-sided clamped ranges accept and exclude
+        // exact boundary keys (including NaN exclusion on numbers and type-tag
+        // boundaries on strings) for both ascending and descending compound indexes.
+        for desc in [false, true] {
+            let idx = index(1, vec![field("k", desc), field("tail", false)]);
+            let encode_key = |v: Bson, tail: i32| {
+                keyenc::encode_compound_ordered(&[(v, desc), (Bson::Int32(tail), false)]).unwrap()
+            };
+            let in_range = |plan: &CoveredCountPlan, v: Bson, tail: i32| {
+                let k = encode_key(v, tail);
+                plan.ranges.iter().any(|(lo, hi)| k >= *lo && k < *hi)
+            };
+
+            // Numeric one-sided `$lt: 5`: must include `-Inf`, `-1`, `4.9`, and
+            // MUST exclude `NaN`, `5`, `5.0`, `Null`, `"a"`.
+            let lt5 = covered(doc! { "k": { "$lt": 5 } }, &[idx.clone()]).unwrap();
+            assert!(!in_range(&lt5, Bson::Double(f64::NAN), 0), "desc={desc}: NaN excluded");
+            assert!(
+                in_range(&lt5, Bson::Double(f64::NEG_INFINITY), 0),
+                "desc={desc}: -Inf included"
+            );
+            assert!(in_range(&lt5, Bson::Int32(-1), 99), "desc={desc}: -1 included");
+            assert!(in_range(&lt5, Bson::Double(4.9), 0), "desc={desc}: 4.9 included");
+            assert!(!in_range(&lt5, Bson::Int32(5), 0), "desc={desc}: 5 excluded");
+            assert!(!in_range(&lt5, Bson::Double(5.0), 99), "desc={desc}: 5.0 excluded");
+            assert!(!in_range(&lt5, Bson::Null, 0), "desc={desc}: Null excluded");
+            assert!(!in_range(&lt5, Bson::String("a".into()), 0), "desc={desc}: String excluded");
+
+            // Numeric `$gt: 5` with trailing key component: must exclude `(5, any tail)`.
+            let gt5 = covered(doc! { "k": { "$gt": 5 } }, &[idx.clone()]).unwrap();
+            assert!(!in_range(&gt5, Bson::Double(f64::NAN), 0), "desc={desc}: NaN excluded");
+            assert!(!in_range(&gt5, Bson::Int32(5), i32::MIN), "desc={desc}: (5, MIN) excluded");
+            assert!(!in_range(&gt5, Bson::Int32(5), i32::MAX), "desc={desc}: (5, MAX) excluded");
+            assert!(in_range(&gt5, Bson::Double(5.1), 0), "desc={desc}: 5.1 included");
+            assert!(in_range(&gt5, Bson::Double(f64::INFINITY), 0), "desc={desc}: +Inf included");
+            assert!(!in_range(&gt5, Bson::String("a".into()), 0), "desc={desc}: String excluded");
+
+            // String one-sided `$gt: "b"`: must include `"ba"`, `"z"`, exclude `"b"` (any tail),
+            // `"a"`, numbers, and documents.
+            let gtb = covered(doc! { "k": { "$gt": "b" } }, &[idx.clone()]).unwrap();
+            assert!(!in_range(&gtb, Bson::String("a".into()), 0), "desc={desc}: 'a' excluded");
+            assert!(
+                !in_range(&gtb, Bson::String("b".into()), i32::MAX),
+                "desc={desc}: 'b' excluded"
+            );
+            assert!(in_range(&gtb, Bson::String("ba".into()), 0), "desc={desc}: 'ba' included");
+            assert!(in_range(&gtb, Bson::String("zzz".into()), 0), "desc={desc}: 'zzz' included");
+            assert!(!in_range(&gtb, Bson::Int32(99), 0), "desc={desc}: number excluded");
+            assert!(!in_range(&gtb, Bson::Document(doc! {}), 0), "desc={desc}: document excluded");
+        }
     }
 }

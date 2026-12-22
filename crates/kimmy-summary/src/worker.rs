@@ -2095,10 +2095,11 @@ mod tests {
         let mut worker =
             SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
         worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
         let handle = tokio::spawn(async move { worker.run().await });
 
-        // Give worker a moment to subscribe cleanly, then fire a burst of 10 writes.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait for the worker's change stream to subscribe, then fire a burst of 10 writes.
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
         for i in 0..10 {
             engine
                 .insert(
@@ -3141,6 +3142,162 @@ mod tests {
             }) == Some(4)
         })
         .await;
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn is_lost_position_matches_only_resume_token_expired() {
+        assert!(is_lost_position(&kimmy_storage::StorageError::Core(
+            kimmy_core::Error::ResumeTokenExpired,
+        )));
+        assert!(!is_lost_position(&kimmy_storage::StorageError::Core(
+            kimmy_core::Error::MalformedResumeToken,
+        )));
+        assert!(!is_lost_position(&kimmy_storage::StorageError::Core(
+            kimmy_core::Error::InvalidQuery("bad".into()),
+        )));
+        assert!(!is_lost_position(&kimmy_storage::StorageError::Corrupt("corrupt".into())));
+    }
+
+    #[tokio::test]
+    async fn startup_resume_token_expired_reopens_at_tail_and_reconciles_preexisting_docs() {
+        let (engine, _dir) = test_engine();
+        let chats = engine.create_collection("app", "chats").unwrap();
+        engine.configure_summaries("app", "chats", summary_config(None, 10, 20, 600)).unwrap();
+        let shadow = engine.summary_collection("app", "chats").unwrap().unwrap();
+
+        // Insert an initial doc and capture a valid resume token at that oplog entry.
+        engine.insert(&chats, doc! { "_id": "m1", "seq": 1, "text": "first" }).unwrap();
+        let mut probe = engine
+            .watch(
+                WatchScope::Cluster,
+                WatchOptions { start_at: Some(Hlc::ZERO), ..Default::default() },
+            )
+            .unwrap();
+        let mut token = None;
+        while let Some(ev) = probe.next(&engine).await {
+            if let ChangeEvent::Change { token: t, .. } = ev {
+                token = Some(t);
+                break;
+            }
+        }
+        let expired_token = token.expect("initial stream must yield a resume token");
+        drop(probe);
+        engine.put_consumer_position(CONSUMER, expired_token.clone()).unwrap();
+
+        // Advance oplog and run GC so the stored consumer position is expired.
+        engine.insert(&chats, doc! { "_id": "m2", "seq": 2, "text": "second" }).unwrap();
+        engine
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms() + 1_000_000_000,
+                kimmy_storage::RetentionPolicy::new(0, 0),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                engine.watch(
+                    WatchScope::Cluster,
+                    WatchOptions {
+                        resume_after: Some(expired_token),
+                        start_at: None,
+                        reader: Reader::WakeUp,
+                    },
+                ),
+                Err(kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeTokenExpired))
+            ),
+            "premise: stored consumer position must be expired before worker starts"
+        );
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        // Worker must recover from ResumeTokenExpired by reopening at tail (`resume_after: None`)
+        // and reconciling pre-existing docs (`m1` + `m2`).
+        let all_id = DocId::String("__all".into());
+        wait_until(Duration::from_secs(5), || {
+            engine.get(&shadow, &all_id).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            }) == Some(2)
+        })
+        .await;
+
+        {
+            let watches = opened.lock();
+            assert_eq!(watches.len(), 1);
+            assert_eq!(watches[0].resume_after, None);
+            assert_eq!(watches[0].start_at, None);
+        }
+
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_stream_invalidation_reopens_at_tail_and_reconciles_missed_docs() {
+        let (engine, _dir) = test_engine();
+        let chats = engine.create_collection("app", "chats").unwrap();
+        engine.configure_summaries("app", "chats", summary_config(None, 10, 20, 600)).unwrap();
+        let shadow = engine.summary_collection("app", "chats").unwrap().unwrap();
+
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
+        let handle = tokio::spawn(async move { worker.run().await });
+
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+        engine.insert(&chats, doc! { "_id": "m1", "seq": 1, "text": "initial" }).unwrap();
+        let all_id = DocId::String("__all".into());
+        wait_until(Duration::from_secs(5), || {
+            engine.get(&shadow, &all_id).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            }) == Some(1)
+        })
+        .await;
+        assert_eq!(opened.lock().len(), 1);
+
+        // Synchronously (without yielding to the worker task on this current_thread runtime)
+        // insert `m2` followed by `m3` (so `m2` is not the newest oplog entry and GC collects it)
+        // before the live stream can read `m2`, forcing
+        // `ChangeEvent::Invalidate { reason: ConsumerLagged }` -> `DriveExit::Invalidated`.
+        engine.insert(&chats, doc! { "_id": "m2", "seq": 2, "text": "missed-by-gc" }).unwrap();
+        engine.insert(&chats, doc! { "_id": "m3", "seq": 3, "text": "after-m2" }).unwrap();
+        engine
+            .collect_garbage_at(
+                kimmy_storage::physical_now_ms() + 1_000_000_000,
+                kimmy_storage::RetentionPolicy::new(0, 0),
+            )
+            .unwrap();
+
+        // Worker must reopen with `resume_after: None` and reconcile both `m2` and `m3` even
+        // though `m2`'s oplog entry was already collected.
+        wait_until(Duration::from_secs(5), || {
+            opened.lock().len() >= 2
+                && engine.get(&shadow, &all_id).unwrap().and_then(|d| {
+                    d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+                }) == Some(3)
+        })
+        .await;
+
+        {
+            let watches = opened.lock();
+            assert!(
+                watches.len() >= 2,
+                "expected reopen after invalidation, got {}",
+                watches.len()
+            );
+            assert_eq!(watches[1].resume_after, None);
+            assert_eq!(watches[1].start_at, None);
+        }
 
         shutdown.begin();
         handle.await.unwrap().unwrap();
