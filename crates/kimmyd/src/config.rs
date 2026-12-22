@@ -1184,9 +1184,11 @@ pub struct ClusterConfig {
     /// (`cluster.sync_interval_secs`). Periodic pull anti-entropy remains the sole
     /// correctness mechanism either way.
     pub push_notify_enabled: bool,
-    /// Debounce window (in milliseconds) for coalescing local commits before firing
-    /// best-effort `Notify` hints and minimum spacing between wake-triggered pull ticks.
-    /// Defaults to `25`. `0` fires immediately without waiting; at most `10000`.
+    /// Trailing-edge burst coalescing window (in milliseconds) for best-effort `Notify`
+    /// hints and minimum spacing between wake-triggered pull ticks. An idle local commit
+    /// notifies peers immediately (leading edge); follow-up commits within this window
+    /// coalesce into a single trailing hint. Defaults to `25`. `0` disables trailing
+    /// coalescing; at most `10000`.
     pub push_notify_debounce_ms: u64,
 }
 
