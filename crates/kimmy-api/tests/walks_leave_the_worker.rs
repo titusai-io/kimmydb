@@ -44,7 +44,7 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 30] = [
+const WALKS: [&str; 32] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
     ".for_each_doc_after(",
@@ -74,6 +74,8 @@ const WALKS: [&str; 30] = [
     ".read_oplog_",
     // Every stored vector of a collection.
     ".for_each_vector(",
+    ".for_each_vector_raw(",
+    ".scan_vectors_and_hydrate(",
     // A write over what a filter matches: with no usable index, or a multikey
     // range's fallback, the whole collection walked in the write transaction.
     ".modify_where(",

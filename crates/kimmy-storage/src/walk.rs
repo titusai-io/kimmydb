@@ -829,6 +829,10 @@ mod tests {
             ("for_each_doc_view", |e, c| {
                 e.for_each_doc_view(c, WalkScope::Request, |_, _, _, _| Ok(true))
             }),
+            // covers: vectors::Engine::scan_vectors_and_hydrate
+            ("scan_vectors_and_hydrate", |e, c| {
+                e.for_each_vector_raw(c, WalkScope::Request, |_| Ok(true))
+            }),
             // covers: docs::Engine::for_each_version_after
             ("count", |e, c| e.count(c, WalkScope::Request).map(drop)),
             // covers: docs::Engine::live_unique_violations_from_table

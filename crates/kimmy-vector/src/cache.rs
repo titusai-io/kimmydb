@@ -1711,7 +1711,16 @@ fn remove_snapshot(path: &std::path::Path, why: &'static str) -> bool {
 pub fn count_vectors(engine: &Engine, shadow: &CollectionMeta) -> Result<usize> {
     let mut n = 0;
     // A builder's walk (ADR-241), which the node's stop ends.
-    engine.for_each_vector(shadow, kimmy_storage::WalkScope::Background, |_, _| {
+    engine.for_each_vector_raw(shadow, kimmy_storage::WalkScope::Background, |raw| {
+        if let Err(e) = raw.validate_vector() {
+            tracing::warn!(
+                collection = %shadow.name,
+                document = %raw.display_id(),
+                error = %e,
+                "skipping a document in a vector collection that is not a vector record"
+            );
+            return Ok(true);
+        }
         n += 1;
         Ok(true)
     })?;
@@ -3941,5 +3950,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(graph(&cache, &engine, &a).len(), 60, "loaded from the snapshot, not rebuilt");
+    }
+
+    #[test]
+    fn count_vectors_skips_records_with_non_numeric_trailing_vector_elements() {
+        let (engine, shadow, _dir) = setup(3);
+        let mut valid_doc = bson::serialize_to_document(&VectorRecord {
+            source: DocId::Int64(999),
+            chunk: 0,
+            source_hlc: Hlc::new(1, 0),
+            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+            source_epoch: Epoch::ZERO,
+            source_lives: Vec::new(),
+            marker: false,
+            set: Hlc::new(1, 0),
+            source_oldest: None,
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: "malformed".into(),
+            config: None,
+            text_fp: None,
+        })
+        .unwrap();
+        valid_doc.insert("_id", "999#0");
+        valid_doc.insert("vector", vec![bson::Bson::Double(1.0), bson::Bson::String("bad".into())]);
+        engine.insert(&shadow, valid_doc).unwrap();
+        assert_eq!(
+            count_vectors(&engine, &shadow).unwrap(),
+            3,
+            "a record with a non-numeric trailing vector element must not be counted"
+        );
     }
 }
