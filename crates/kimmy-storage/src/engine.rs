@@ -14355,20 +14355,50 @@ mod tests {
         // `Instant::now().checked_add(Duration::MAX)` overflows to `None` and
         // must neither panic nor self-deadlock `Leading::drop` under `guard`.
         use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::MAX);
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
 
-        let started = std::time::Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability(DurabilityClass::Coalesced, Duration::MAX);
+
+        // 1. Lone writer commits inline with zero idle wait.
+        let started = Instant::now();
         engine.insert(&coll, doc! {"_id": 1}).unwrap();
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "lone writer with Duration::MAX window must flush immediately: {:?}",
+            started.elapsed() < Duration::from_millis(250),
+            "lone writer with Duration::MAX window must commit immediately: {:?}",
             started.elapsed()
         );
         assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
-        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 2. Contended writer enters `wait_for_flush` with `deadline = None`
+        // (`Instant::now().checked_add(Duration::MAX)`) and wakes promptly when
+        // the queued second writer aborts (`active_writers` `1 -> 0`).
+        let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
+        let w2 = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                txn2.abort().unwrap();
+            })
+        };
+        let poll_deadline = Instant::now() + Duration::from_secs(5);
+        while engine.active_writers.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < poll_deadline, "second writer never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        txn1.commit().unwrap();
+        w2.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "contended writer with Duration::MAX window stalled in wait_for_flush: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -14689,7 +14719,6 @@ mod tests {
 
     #[test]
     fn adaptive_coalescer_failed_inline_tail_does_not_mark_earlier_waiter_flushed() {
-        use bson::doc;
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
@@ -14700,18 +14729,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("kimmy.redb");
             let engine = Arc::new(Engine::open(&path).unwrap());
-            let coll = engine.create_collection("app", "c").unwrap();
             engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
 
-            let hold = engine.hold_writer(WriterHolder::Bulk);
-            let w1 = {
-                let (engine, coll) = (Arc::clone(&engine), coll.clone());
-                std::thread::spawn(move || engine.insert(&coll, doc! {"_id": 1}).unwrap())
-            };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while engine.active_writers.load(Ordering::Acquire) < 1 {
-                assert!(Instant::now() < deadline, "W1 never queued");
-                std::thread::sleep(Duration::from_millis(1));
+            let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
+            {
+                let mut meta = txn1.open_table(tables::META).unwrap();
+                meta.insert("test_inline_tail_abort", b"durable".as_slice()).unwrap();
             }
             let w2 = {
                 let engine = Arc::clone(&engine);
@@ -14721,6 +14744,7 @@ mod tests {
                     txn2.abort().unwrap();
                 })
             };
+            let deadline = Instant::now() + Duration::from_secs(5);
             while engine.active_writers.load(Ordering::Acquire) < 2 {
                 assert!(Instant::now() < deadline, "W2 never queued");
                 std::thread::sleep(Duration::from_millis(1));
@@ -14730,8 +14754,7 @@ mod tests {
             let holds_before = engine.writer_hold().count[durability];
             let fsyncs_before = engine.fsyncs();
             let started = Instant::now();
-            drop(hold);
-            w1.join().unwrap();
+            txn1.commit().unwrap();
             w2.join().unwrap();
 
             assert!(
@@ -14741,11 +14764,16 @@ mod tests {
             assert_eq!(engine.fsyncs() - fsyncs_before, 1);
             assert_eq!(engine.writer_hold().count[durability] - holds_before, 1);
             assert_eq!(engine.durability_violations.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
 
             drop(engine);
             let reopened = Engine::open(&path).unwrap();
-            let coll = reopened.get_collection("app", "c").unwrap();
-            assert!(reopened.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
+            let read_txn = reopened.db.begin_read().unwrap();
+            let meta = read_txn.open_table(tables::META).unwrap();
+            assert_eq!(
+                meta.get("test_inline_tail_abort").unwrap().map(|v| v.value().to_vec()),
+                Some(b"durable".to_vec())
+            );
         }
 
         // Part B: Tail writer's inline `Durability::Immediate` commit fails on
@@ -14804,14 +14832,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(20));
+        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(40));
 
         let durability = WriterHolder::Durability.slot();
         let holds_before = engine.writer_hold().count[durability];
         let fsyncs_before = engine.fsyncs();
         let grouped_before = engine.grouped_commits();
 
-        // Keep `active_writers > 1` throughout W1's 20 ms cap so W1's deadline
+        // Keep `active_writers > 1` throughout W1's 40 ms cap so W1's deadline
         // fires and `flush_now` groups W1..W3 in one barrier META flush ahead
         // of W4 (queued behind W1 in the fair `writer_gate` queue).
         let (w1_open_tx, w1_open_rx) = std::sync::mpsc::channel();
@@ -14830,12 +14858,14 @@ mod tests {
         };
         w1_open_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
+        // Spawn only W2 while W1 holds the gate so W2 is guaranteed to take
+        // `writer_gate` next (`active_writers == 2` when W1 commits).
         let w2 = {
             let engine = Arc::clone(&engine);
             std::thread::spawn(move || {
                 let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
                 w2_got_gate_tx.send(()).unwrap();
-                // Wait past W1's 20 ms cap and until W4 is also queued behind W1.
+                // Wait past W1's 40 ms cap and until W4 is parked behind W1.
                 w4_queued_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 txn2.commit().unwrap();
             })
@@ -14846,23 +14876,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
+        w1_go_tx.send(()).unwrap();
+        // Wait until W2 actually holds `writer_gate`, then spawn W3 so W3
+        // queues ahead of W1's `flush_now` (before W1's 40 ms cap expires).
+        w2_got_gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
         let w3 = {
             let engine = Arc::clone(&engine);
             std::thread::spawn(move || {
                 let txn3 = engine.begin_write(WriterHolder::Write).unwrap();
+                // Hold past GateGuard's 1 ms hand-over threshold so releasing
+                // `writer_gate` hands off fairly to W1's `flush_now` instead
+                // of letting W4 barge ahead.
+                std::thread::sleep(Duration::from_millis(5));
                 txn3.commit().unwrap();
             })
         };
-        while engine.active_writers.load(Ordering::Acquire) < 3 {
+        while engine.active_writers.load(Ordering::Acquire) < 2 {
             assert!(Instant::now() < deadline, "W3 never queued");
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        w1_go_tx.send(()).unwrap();
-        // Wait for W2 to acquire the gate, then sleep past W1's 20 ms cap so W1
-        // enters `flush_now` and queues behind W3 before W4 queues behind W1.
-        w2_got_gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(60));
+        // Sleep past W1's 40 ms cap so W1 enters `flush_now` and parks behind
+        // W3 on `writer_gate` before W4 is spawned.
+        std::thread::sleep(Duration::from_millis(80));
 
         let w4 = {
             let engine = Arc::clone(&engine);
@@ -14875,6 +14912,8 @@ mod tests {
             assert!(Instant::now() < deadline, "W4 never queued");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Give W4 a moment to enter `writer_gate.lock()` behind W1 before W2 releases.
+        std::thread::sleep(Duration::from_millis(10));
         w4_queued_tx.send(()).unwrap();
 
         w1.join().unwrap();
