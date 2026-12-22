@@ -1009,6 +1009,7 @@ impl HnswIndex {
                 parking_lot::Mutex::new(None);
             std::thread::scope(|scope| {
                 for _ in 0..build_threads {
+                    // UNSUPERVISED: short-lived std::thread::scope worker joined synchronously by build_once; any panic propagates to the supervised builder task
                     scope.spawn(|| {
                         loop {
                             if stopped.load(Ordering::Relaxed) {
