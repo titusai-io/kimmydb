@@ -272,12 +272,10 @@ fn a_flush_leader_asleep_through_the_halt_finds_it_and_commits_nothing() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use crate::DurabilityClass;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kimmy.redb");
     let engine = Arc::new(open(&path));
-    engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(800));
+    engine.set_durability_fixed_window(Duration::from_millis(800));
     let orders = engine.create_collection("shop", "orders").unwrap();
 
     let writer = {

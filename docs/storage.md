@@ -549,15 +549,15 @@ pub fn next_index_id(&self) -> u32 {
 
 ### Durability classes
 
-How a commit reaches the disk is `storage.durability` ([ADR-088](decisions.md)),
-and it is queryable: `GET /v1/version` reports it as `durability`, and a
-collection's `describe` repeats it as `nodeDurability` — per node, whichever
-collection is asked about.
+How a commit reaches the disk is `storage.durability` ([ADR-088](decisions.md),
+[ADR-291](decisions.md)), and it is queryable: `GET /v1/version` reports it as
+`durability`, and a collection's `describe` repeats it as `nodeDurability` —
+per node, whichever collection is asked about.
 
 | Class | Mechanism | Durable when the response returns? | What a crash can lose | Cost |
 |---|---|---|---|---|
-| `durable` (default) | Every commit fsyncs before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
-| `coalesced` | A commit is written without its own fsync and **waits** for the next shared fsync, one per `commit_coalesce_ms` window (default 5) | Yes | Nothing acknowledged | Up to one window of latency per write; N concurrent writers share one fsync |
+| `coalesced` (default in `kimmyd`) | A commit is written without its own fsync and **waits** at the shared barrier; flushes immediately when no other writer is active or queued, or groups concurrent writers into one shared fsync as soon as the queue drains or `commit_coalesce_ms` (default 5) elapses as a max cap | Yes | Nothing acknowledged | Zero idle wait for a lone writer; up to `commit_coalesce_ms` wait cap under sustained contention; N concurrent writers share one fsync |
+| `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
 
 There is deliberately no third class. A "fast" class — respond before the
 fsync — would make an acknowledged write losable, and because replication

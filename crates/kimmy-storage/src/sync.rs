@@ -6177,10 +6177,7 @@ mod tests {
         // and the meter must say so, not leave it to be read as applying.
         let (e, _d) = engine();
         let coll = e.create_collection("shop", "orders").unwrap();
-        e.set_durability(
-            crate::engine::DurabilityClass::Coalesced,
-            std::time::Duration::from_millis(300),
-        );
+        e.set_durability_fixed_window(std::time::Duration::from_millis(300));
 
         std::thread::scope(|scope| {
             let (started_tx, started_rx) = std::sync::mpsc::channel();

@@ -82,7 +82,7 @@ direct consequence of a leaderless, single-writer-per-member store.
 |---|---|
 | **Delivery** | **At-least-once everywhere** (WebSocket `watch`, durable cursors, semantic subscriptions, and webhooks). Deduplicate on `(documentKey, stamp)` or webhook `eventId`, on `(documentKey, vectorStamp)` for `semanticMatch`, or by publishing with a deterministic publisher-minted `_id`. |
 | **Ordering** | **Per-document causal / LWW order only** (and per-subscription, per-origin order on webhooks). No global total order and no cross-producer order across members. |
-| **Publish throughput** | Bounded by **one member's single redb writer** (~21 single durable inserts/s or ~681 docs/s in bulk-100 on a shared spinning SATA disk; higher on SSD/NVMe — see [Measured 3-node performance](#measured-3-node-performance)). Batching (`POST .../bulk`) and `storage.durability = "coalesced"` under concurrency are the throughput levers. |
+| **Publish throughput** | Bounded by **one member's single redb writer** (~21 single durable inserts/s or ~681 docs/s in bulk-100 on a shared spinning SATA disk; higher on SSD/NVMe — see [Measured 3-node performance](#measured-3-node-performance)). Batching (`POST .../bulk`) and adaptive group commit (`storage.durability = "coalesced"`, the default) under concurrency are the throughput levers. |
 | **Ack durability** | **One member's disk** at HTTP `200`/`201` acknowledgement. Replication to peers is asynchronous (accelerated by push-notify, guaranteed by periodic pull). There is no write quorum. |
 | **Retention & catch-up** | **24 h default oplog window** (`storage.oplog_retention_secs = 86400`, per member). Documents in an `appendOnly` event collection survive until TTL expiry (or explicit `ddl` delete), outliving the oplog. Consumers that outlive retention catch up with an index-ordered `find` sorted by time-ordered `_id` or indexed `created` timestamp using `nextCursor`, then open a fresh stream. |
 | **Failover** | **Uniform `503 resume_not_yet` — never silent skip.** Failing over to another member with a token naming a write that member has not received yet returns `503 resume_not_yet` (even on `appendOnly` collections). Retry with the same token once replication catches up, or catch up via `find` if the dead member is gone for good. |
@@ -133,12 +133,13 @@ directly:
    `cluster.push_notify_enabled = true`, or within `cluster.sync_interval_secs`
    under timer pull. If the accepting member loses its disk before peers pull,
    unreplicated writes are lost.
-2. **Batching beats concurrency.** Multiple concurrent single-message writers
-   under `durable` serialize on the single writer and yield flat aggregate
-   throughput with rising tail latency. Use `POST .../bulk` (up to 1,000
-   documents per commit) for high ingest rates, or set
-   `storage.durability = "coalesced"` when many independent clients write
-   concurrently.
+2. **Batching and adaptive group commit.** Under `storage.durability = "coalesced"`
+   (the default, [ADR-291](decisions.md)), lone writers flush immediately with
+   no idle wait while concurrent single-message writers share one fsync per
+   wave (capped at `storage.commit_coalesce_ms`). Under `durable`, concurrent
+   single-message writers serialize at one fsync each with flat aggregate
+   throughput. For maximum ingest throughput, batch with `POST .../bulk` (up to
+   1,000 documents per commit).
 3. **Isolate noisy publishers from latency-sensitive collections.** Because all
    collections on a member share one redb write transaction queue, an
    unthrottled publish burst to an event collection increases write latency on

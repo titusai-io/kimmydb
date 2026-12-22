@@ -644,12 +644,12 @@ paths:
                     type: string
                     enum: [durable, coalesced]
                     description: |
-                      How this node makes a commit durable (ADR-088). Both
-                      classes are durable when a write's response returns;
-                      `coalesced` shares one fsync among concurrent writers
-                      at the cost of a few milliseconds of latency. A fact
-                      about configuration rather than build, so a field
-                      rather than a capability.
+                      How this node makes a commit durable (ADR-088, ADR-291).
+                      Both classes are durable when a write's response returns;
+                      `coalesced` (the default) flushes immediately when
+                      uncontended and shares one fsync among concurrent writers
+                      up to `commit_coalesce_ms`. A fact about configuration
+                      rather than build, so a field rather than a capability.
         "400": { $ref: "#/components/responses/BadRequest" }
 
   /v1/auth/refresh:

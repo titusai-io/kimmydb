@@ -33263,3 +33263,32 @@ Unlike vector shadows (`{coll}.__vectors`), which fan out one source document in
 - Each summary-enabled collection adds one background oplog consumer (`"summary-worker"`), per-collection debounce/rate-limit state, and up to two additional shadow collections (`{coll}.__summaries` and optionally `{coll}.__summaries.__vectors`) managed by cascading burial, ended marks, register state, and tombstone sweeps.
 - Edits, deletes, and TTL expirations on large groups require a full recompaction (potentially multiple LLM calls under hierarchical folding, capped at `MAX_FOLD_CALLS = 64`) to guarantee deleted content is removed.
 - On a 2-node cluster with `summary.require_majority = true`, a 1-vs-1 split pauses LLM calls on both members until healed (operators needing single-survivor summarization on 2-node deployments can opt out with `summary.require_majority = false`).
+
+---
+
+## ADR-291 — Adaptive group commit (`coalesced`) flushes immediately when uncontended and is the default `storage.durability` mode
+
+**Status:** accepted, for 0.70.0. Amends [ADR-088](#adr-088--two-durability-classes-and-the-one-there-is-not).
+
+**Decision.**
+1. **Queue-aware adaptive leader wait.** `Engine` tracks active and queued `WriteTxn`s with an atomic `active_writers` counter: `begin_write_as` increments it and constructs an RAII `ActiveWriterGuard` *before* acquiring `writer_gate`, and `WriteTxn::release` (as well as `WriteTxn` drop order) releases `writer_gate` strictly *before* dropping `ActiveWriterGuard`. `flush_now()` does not increment `active_writers`. In `wait_for_flush`, the barrier leader replaces its unconditional `std::thread::sleep(window)` with a condvar wait loop (`coalesce_woken.wait_until(&mut guard, deadline)`) while holding `coalescer.lock()` that breaks immediately when:
+   - `active_writers == 0` (lone uncontended writer or drained concurrent wave),
+   - the barrier was replaced (`set_durability`), already flushed past this ticket, closed (`writes_closed`), or halted (`halted_flag`), or
+   - `deadline = now + window` elapses under sustained contention, bounding tail latency to `storage.commit_coalesce_ms`.
+   When `active_writers` transitions `1 -> 0`, `ActiveWriterGuard::drop` acquires and drops `coalescer.lock()` before calling `coalesce_woken.notify_all()` so no wakeup is lost against a leader inspecting `active_writers` under `coalescer.lock()`, while ensuring `writer_gate` is already free when the leader wakes. `Engine::set_durability` likewise calls `coalesce_woken.notify_all()` after dropping `coalescer.lock()` so a barrier replacement wakes any parked leader immediately.
+2. **`storage.durability = "coalesced"` is the default in `kimmyd`.** `StorageConfig::default().durability` changes from `"durable"` to `"coalesced"`, keeping `commit_coalesce_ms = 5` as the maximum wait cap under continuous contention. `Engine::open` continues to start in `DurabilityClass::Durable` for callers constructing an engine directly without `kimmyd` configuration. `storage.durability = "durable"` remains available as an explicit configuration choice (and is required when testing with `KIMMY_TEST_FAIL_STORAGE=sync_data@write`, which only fires inside a client write's own commit).
+3. **Preserved invariants.** Every acknowledged write remains fsynced before its response returns. Swap register mints (`commits_flushed`), ADR-188 `OutcomeUnknown`, ADR-192 `close_writes`, ADR-274 `halt`, `Leading` panic handoff, `WriterHolder::Durability`, `hold_meter`, and `kimmy_commits_grouped_total` remain unchanged.
+
+**Why.** Under ADR-088, `coalesced` slept unconditionally for `commit_coalesce_ms` (5 ms) on every flush wave. That hurt lone writers and solo background tasks (such as the embedding worker), which paid 5 ms of idle sleep per commit for company that never arrived, forcing `durable` to remain the default. With queue-aware adaptive waiting:
+- A lone uncontended writer observes `active_writers == 0` upon entering `wait_for_flush` and flushes immediately with 0 ms idle wait.
+- Under concurrency, while wave `k`'s `flush_now()` runs, wave `k+1` queues on `writer_gate` (`active_writers > 0`); once wave `k` finishes, wave `k+1` drains through fast non-durable commits and wakes the leader to fsync the entire wave in one flush the instant `active_writers` reaches `0` (or at `commit_coalesce_ms` under continuous saturation).
+
+**Alternatives rejected.**
+- *Keeping `durable` as the default:* leaves concurrent deployments serialized at one fsync per commit by default once the lone-writer latency penalty is eliminated.
+- *A fixed short sleep or heuristic moving-average delay:* still adds idle latency to uncontended writes and under-groups on slower disks whose fsync exceeds the heuristic.
+- *Tracking `active_writers` inside `flush_now()` or decrementing before releasing `writer_gate`:* would either make the leader wait on itself or wake the leader while `writer_gate` is still held.
+
+**Costs.**
+- One atomic increment/decrement per `WriteTxn` and, on the `1 -> 0` transition, an uncontended mutex lock/unlock plus condvar notify.
+- Under `coalesced`, an uncontended commit still executes two redb transactions (one non-durable write commit plus one immediate barrier marker flush) for its single fsync; workloads requiring a single transaction per write or testing `KIMMY_TEST_FAIL_STORAGE=sync_data@write` opt into `storage.durability = "durable"`.
+- Deterministic barrier-race tests that intentionally park a lone leader across a fixed window use the test-only `Engine::set_durability_fixed_window` helper.

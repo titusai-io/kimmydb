@@ -382,14 +382,21 @@ pub struct Engine {
     /// Armed by a test, for one use: the next validator a replicated creation carries for a collection already held is refused.
     #[cfg(test)]
     pub(crate) refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool,
-    /// How a commit becomes durable (ADR-088). `None` is the default class,
-    /// `durable`: every commit fsyncs before it returns. `Some` is
-    /// `coalesced`: commits skip their own fsync and wait at a shared barrier
-    /// that fsyncs once per window.
+    /// How a commit becomes durable (ADR-088, ADR-291). `None` is `durable`:
+    /// every commit fsyncs before it returns (`Engine::open` starts here;
+    /// `kimmyd` defaults to `coalesced`). `Some` is `coalesced`: commits skip
+    /// their own fsync and wait at a shared barrier that flushes immediately
+    /// when uncontended and groups concurrent writers up to the window cap.
     coalescer: Mutex<Option<Coalescer>>,
     /// Wakes committers waiting at the barrier; beside the mutex rather than
     /// inside it so a wait can re-acquire the lock it released.
     coalesce_woken: Condvar,
+    /// Writers currently queued on or holding `writer_gate` for a `WriteTxn`
+    /// (ADR-291). Incremented before locking `writer_gate` in `begin_write_as`
+    /// and decremented after releasing `writer_gate` via `ActiveWriterGuard`.
+    /// `flush_now` does not touch this counter so the barrier leader can tell
+    /// whether any other writer is still active or queued.
+    active_writers: std::sync::atomic::AtomicUsize,
     /// Test builds only: flushes started, numbered as each takes the writer,
     /// and the highest such number among flushes that succeeded. A coalesced
     /// commit notes the first at its commit, under the writer; if it is
@@ -1272,11 +1279,12 @@ pub struct CacheReading {
 ///
 /// No background thread and no handle to the engine: the committers
 /// themselves run it. The first committer to arrive after a flush becomes
-/// the *leader*, sleeps one window so others can join, then performs one
-/// durable commit and wakes everyone whose commit it covered. Later arrivals
-/// during the window are *followers* and only wait. A committer always
-/// waits for a flush that started after its own commit, which is what makes
-/// "durable when the call returns" hold.
+/// the *leader*, waits adaptively until either no other writers are active or
+/// queued (`active_writers == 0`) or `window` elapses as a latency cap
+/// (ADR-291), then performs one durable commit and wakes everyone whose commit
+/// it covered. Later arrivals during the wait are *followers* and only wait.
+/// A committer always waits for a flush that started after its own commit,
+/// which is what makes "durable when the call returns" hold.
 ///
 /// **Coverage is decided under the writer gate, on both sides.** A committer
 /// takes its ticket while it still holds the gate, after its commit has
@@ -1289,6 +1297,9 @@ pub struct CacheReading {
 /// so. That was present from 0.12.0 through 0.38.0.
 struct Coalescer {
     window: std::time::Duration,
+    /// When `true` (test helper only), the leader waits out the full `window`
+    /// even when `active_writers == 0`. Always `false` in production.
+    force_full_window: bool,
     /// Tells a ticket from a barrier replaced by [`Engine::set_durability`]
     /// apart from one of this barrier.
     generation: u64,
@@ -1308,9 +1319,18 @@ struct Coalescer {
 
 impl Coalescer {
     fn new(window: std::time::Duration) -> Self {
+        Self::with_mode(window, false)
+    }
+
+    fn new_fixed_window(window: std::time::Duration) -> Self {
+        Self::with_mode(window, true)
+    }
+
+    fn with_mode(window: std::time::Duration, force_full_window: bool) -> Self {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             window,
+            force_full_window,
             generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             issued: 0,
             flushed: 0,
@@ -1361,6 +1381,28 @@ impl Drop for Leading<'_> {
     }
 }
 
+/// RAII tracker for an active or queued `WriteTxn` (ADR-291).
+///
+/// Created before locking the writer gate in [`Engine::begin_write_as`] and
+/// dropped strictly after the writer gate is released so that when the last
+/// writer drains (`active_writers` transitions `1 -> 0`), a coalescer leader
+/// woken by `notify_all()` immediately finds the writer gate free.
+struct ActiveWriterGuard<'a> {
+    engine: &'a Engine,
+}
+
+impl Drop for ActiveWriterGuard<'_> {
+    fn drop(&mut self) {
+        if self.engine.active_writers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            // Lock and drop `coalescer` before notify_all to prevent lost wakeups
+            // with a leader checking `active_writers` under `coalescer.lock()`.
+            let _guard = self.engine.coalescer.lock();
+            drop(_guard);
+            self.engine.coalesce_woken.notify_all();
+        }
+    }
+}
+
 /// A write transaction that counts itself when it commits, and makes itself
 /// durable the way the engine's durability class says (ADR-088).
 ///
@@ -1382,6 +1424,9 @@ pub(crate) struct WriteTxn<'a> {
     /// `commit` does before waiting at the coalescing barrier — the flush
     /// leader takes the gate for its own transaction.
     gate: Option<GateGuard<'a>>,
+    /// Declared after `gate` so that even on drop/unwind, `gate` releases
+    /// before `active_writers` decrements (ADR-291).
+    active_writer: Option<ActiveWriterGuard<'a>>,
     /// When the writer was taken, for the hold measurement.
     held_from: std::time::Instant,
     /// What the hold is made of (ADR-176), metered from `held_from` to the
@@ -1703,6 +1748,9 @@ impl WriteTxn<'_> {
             // Cleared while the gate is still held (ADR-220).
             self.engine.writer_hold.clear();
             drop(self.gate.take());
+            // Decrement `active_writers` after `gate` is free so a woken
+            // coalescer leader acquires the writer gate immediately (ADR-291).
+            drop(self.active_writer.take());
             let released = std::time::Instant::now();
             let from = self.held_from;
             let commit_from = self.commit_from.unwrap_or(released);
@@ -1713,6 +1761,8 @@ impl WriteTxn<'_> {
                 self.meter.take(),
                 [commit_from - from, counted_at - commit_from, released - counted_at],
             );
+        } else {
+            drop(self.active_writer.take());
         }
     }
 
@@ -2739,6 +2789,7 @@ impl Engine {
             refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool::new(false),
             coalescer: Mutex::new(None),
             coalesce_woken: Condvar::new(),
+            active_writers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             flush_starts: Default::default(),
             #[cfg(test)]
@@ -6709,6 +6760,11 @@ impl Engine {
         // The class's phase is `WriterGate` for the wait, and its age is
         // re-stamped after (ADR-213): a legitimate long hold elsewhere is not a
         // stall of the class waiting behind it.
+        // Track active/queued write transactions BEFORE locking the gate so a
+        // coalescer leader sees queued writers, and declare the guard before
+        // `gate` so any early return drops `gate` before decrementing (ADR-291).
+        self.active_writers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let active_writer = ActiveWriterGuard { engine: self };
         let gate = crate::class_step::around_gate(|| {
             blocking(|| match budget {
                 Some(budget) => self.writer_gate.try_lock_for(budget),
@@ -6770,6 +6826,7 @@ impl Engine {
             engine: self,
             coalesced,
             gate: Some(gate),
+            active_writer: Some(active_writer),
             held_from: std::time::Instant::now(),
             meter: Some(crate::hold_meter::Scope::hold()),
             commit_from: None,
@@ -6822,18 +6879,32 @@ impl Engine {
         }
     }
 
-    /// Choose how commits become durable. `window` is the coalescing window
-    /// and is ignored for `Durable`. Set once at startup; switching while
-    /// writes are in flight is safe but pointless. Each transaction reads the
-    /// class when it opens, and a committer whose barrier has been replaced
-    /// flushes for itself. A leader of the old barrier records what its flush
-    /// covered only on the barrier it read that coverage from.
+    /// Choose how commits become durable. `window` is the maximum coalescing
+    /// wait cap under contention and is ignored for `Durable` (ADR-088,
+    /// ADR-291). Set once at startup; switching while writes are in flight is
+    /// safe but pointless. Each transaction reads the class when it opens, and
+    /// a committer whose barrier has been replaced flushes for itself. A leader
+    /// of the old barrier records what its flush covered only on the barrier it
+    /// read that coverage from.
     pub fn set_durability(&self, class: DurabilityClass, window: std::time::Duration) {
         let mut coalescer = self.coalescer.lock();
         *coalescer = match class {
             DurabilityClass::Durable => None,
             DurabilityClass::Coalesced => Some(Coalescer::new(window)),
         };
+        drop(coalescer);
+        self.coalesce_woken.notify_all();
+    }
+
+    /// Test-only helper: install a `Coalesced` barrier whose leader always
+    /// waits out the full `window` even when `active_writers == 0` (pre-ADR-291
+    /// behavior), for deterministic barrier-race tests.
+    #[doc(hidden)]
+    pub fn set_durability_fixed_window(&self, window: std::time::Duration) {
+        let mut coalescer = self.coalescer.lock();
+        *coalescer = Some(Coalescer::new_fixed_window(window));
+        drop(coalescer);
+        self.coalesce_woken.notify_all();
     }
 
     /// Times the disk was asked to make something durable: one per commit
@@ -6874,6 +6945,9 @@ impl Engine {
     /// in the same process; the rule does not depend on that, and a success
     /// here is never a wrong answer.
     fn wait_for_flush(&self, ticket: Option<Ticket>) -> std::result::Result<(), redb::CommitError> {
+        // Declared before `guard` so that on any unwind while `guard` is held,
+        // `guard` drops (releasing `coalescer`) BEFORE `Leading::drop` re-locks it.
+        let mut leading: Option<Leading<'_>> = None;
         let mut guard = self.coalescer.lock();
         loop {
             let Some(c) = guard.as_mut() else {
@@ -6902,14 +6976,51 @@ impl Engine {
                 continue;
             }
 
-            // Leader: give the window to whoever is about to commit, then
-            // flush. Every ticket issued before the flush holds the writer is
-            // covered by it, this one included.
+            // Leader: wait adaptively until no other writers are active/queued
+            // (`active_writers == 0`), the barrier is replaced/closed/halted,
+            // or `window` elapses as a latency cap (ADR-291), then flush.
+            // Every ticket issued before the flush holds the writer is covered
+            // by it, this one included.
             c.leader_running = true;
             let window = c.window;
-            let mut leading = Leading { engine: self, generation: c.generation, done: false };
+            let force_full = c.force_full_window;
+            let leading_gen = c.generation;
+            let _ = leading.insert(Leading { engine: self, generation: leading_gen, done: false });
+            let deadline = std::time::Instant::now().checked_add(window);
+            loop {
+                let still_active_barrier = guard
+                    .as_ref()
+                    .is_some_and(|c| c.generation == leading_gen && c.flushed < ticket.number);
+                if !still_active_barrier
+                    || self.writes_closed.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.halted_flag.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                if !force_full
+                    && self.active_writers.load(std::sync::atomic::Ordering::Acquire) == 0
+                {
+                    break;
+                }
+                if let Some(d) = deadline {
+                    if self.coalesce_woken.wait_until(&mut guard, d).timed_out() {
+                        break;
+                    }
+                } else {
+                    self.coalesce_woken.wait(&mut guard);
+                }
+            }
+            // If `set_durability` replaced or cleared our barrier while we
+            // waited, disarm `leading` and let the outer loop run a single
+            // self-flush instead of flushing once here and again on the next
+            // iteration.
+            if guard.as_ref().is_none_or(|c| c.generation != leading_gen) {
+                if let Some(mut l) = leading.take() {
+                    l.done = true;
+                }
+                continue;
+            }
             drop(guard);
-            std::thread::sleep(window);
             let result = self.flush_now();
             #[cfg(test)]
             barrier_hooks::reach(barrier_hooks::Point::FlushedBeforeBookkeeping);
@@ -6928,11 +7039,13 @@ impl Engine {
                         Some(e) => c.failed = Some((coverage.covered, e.to_string())),
                     }
                 }
-                if c.generation == leading.generation {
+                if c.generation == leading_gen {
                     c.leader_running = false;
                 }
             }
-            leading.done = true;
+            if let Some(mut l) = leading.take() {
+                l.done = true;
+            }
             self.coalesce_woken.notify_all();
             #[cfg(test)]
             barrier_hooks::reach(barrier_hooks::Point::AfterBookkeeping);
@@ -13509,7 +13622,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let meta = engine.create_collection("db", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(600));
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(600));
 
         let writer = {
             let engine = Arc::clone(&engine);
@@ -13716,10 +13829,7 @@ mod tests {
                     engine.coalescer.lock().as_ref().unwrap().issued >= 2,
                     "premise: barrier 1's count reaches D's ticket on barrier 2"
                 );
-                engine.set_durability(
-                    DurabilityClass::Coalesced,
-                    std::time::Duration::from_millis(500),
-                );
+                engine.set_durability_fixed_window(std::time::Duration::from_millis(500));
                 let c = {
                     let (engine, coll) = (Arc::clone(&engine), coll.clone());
                     std::thread::spawn(move || {
@@ -13779,7 +13889,7 @@ mod tests {
         use bson::doc;
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(200));
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(200));
         let coll = engine.create_collection("app", "c").unwrap();
 
         let leader = {
@@ -13957,7 +14067,7 @@ mod tests {
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let coll = engine.create_collection("app", "c").unwrap();
         grow_the_file_beyond_what_two_commits_need(&engine, &coll);
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(300));
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(300));
         assert!(engine.arm_test_storage_failure("sync_data"));
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -13987,6 +14097,292 @@ mod tests {
             leader.contains(cause) && cause.contains("os error 5"),
             "and it is the leader's failure, not one of its own: {leader} / {waiter}"
         );
+    }
+
+    #[test]
+    fn adaptive_coalescer_does_not_sleep_for_a_lone_writer() {
+        // ADR-291: with no other writer active or queued (`active_writers == 0`),
+        // the barrier leader flushes immediately instead of sleeping `window`.
+        use bson::doc;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
+
+        let grouped_before = engine.grouped_commits();
+        let fsyncs_before = engine.fsyncs();
+        let started = std::time::Instant::now();
+        for i in 0..5i64 {
+            engine.insert(&coll, doc! {"_id": i}).unwrap();
+        }
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "lone writer slept the 500 ms window instead of flushing immediately: took {elapsed:?}"
+        );
+        assert_eq!(engine.grouped_commits() - grouped_before, 5);
+        assert_eq!(engine.fsyncs() - fsyncs_before, 5);
+        assert_eq!(
+            engine.active_writers.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "active_writers counter leaked"
+        );
+    }
+
+    #[test]
+    fn adaptive_coalescer_groups_concurrent_writers_and_drains_promptly() {
+        // ADR-291: concurrent writers share fsyncs and flush immediately as
+        // each wave drains rather than sleeping out a 500 ms window per wave.
+        use bson::doc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let engine = Arc::new(Engine::open(&path).unwrap());
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
+
+        let fsyncs_before = engine.fsyncs();
+        let commits_before = engine.commits();
+        let grouped_before = engine.grouped_commits();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let started = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for w in 0..8i64 {
+            let (engine, coll, barrier) = (Arc::clone(&engine), coll.clone(), Arc::clone(&barrier));
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..5i64 {
+                    engine.insert(&coll, doc! {"_id": w * 100 + i, "w": w}).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = started.elapsed();
+
+        let commits = engine.commits() - commits_before;
+        let fsyncs = engine.fsyncs() - fsyncs_before;
+        let grouped = engine.grouped_commits() - grouped_before;
+        assert_eq!(commits, 40);
+        assert_eq!(grouped, 40);
+        assert!(
+            fsyncs < commits,
+            "expected concurrent writers to share fsyncs: {fsyncs} fsyncs for {commits} commits"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_000),
+            "expected prompt drain well below 5 * 500 ms: took {elapsed:?} ({fsyncs} fsyncs)"
+        );
+        assert_eq!(
+            engine.active_writers.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "active_writers counter leaked"
+        );
+
+        drop(engine);
+        let reopened = Engine::open(&path).unwrap();
+        let coll = reopened.get_collection("app", "c").unwrap();
+        assert_eq!(reopened.count(&coll, crate::WalkScope::Request).unwrap(), 40);
+    }
+
+    #[test]
+    fn set_durability_wakes_waiting_leader_promptly() {
+        // Switching durability while a leader is parked in `wait_for_flush`
+        // wakes it immediately rather than waiting out the old barrier's window.
+        use bson::doc;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability_fixed_window(std::time::Duration::from_secs(5));
+
+        let writer = {
+            let (engine, coll) = (Arc::clone(&engine), coll.clone());
+            std::thread::spawn(move || engine.insert(&coll, doc! {"_id": 1}).unwrap())
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !engine.coalescer.lock().as_ref().is_some_and(|c| c.issued == 1 && c.leader_running) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "premise: leader never parked on the barrier"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let fsyncs_before = engine.fsyncs();
+        let switched_at = std::time::Instant::now();
+        engine.set_durability(DurabilityClass::Durable, std::time::Duration::from_millis(5));
+        writer.join().unwrap();
+        let wake_elapsed = switched_at.elapsed();
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(500),
+            "set_durability did not wake the parked leader promptly: took {wake_elapsed:?}"
+        );
+        assert_eq!(
+            engine.fsyncs() - fsyncs_before,
+            1,
+            "switching durability while a leader is parked runs one flush, not two"
+        );
+        assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn adaptive_coalescer_handles_duration_max_without_panicking_or_deadlocking() {
+        // `Instant::now().checked_add(Duration::MAX)` overflows to `None` and
+        // must neither panic nor self-deadlock `Leading::drop` under `guard`.
+        use bson::doc;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::MAX);
+
+        let started = std::time::Instant::now();
+        engine.insert(&coll, doc! {"_id": 1}).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "lone writer with Duration::MAX window must flush immediately: {:?}",
+            started.elapsed()
+        );
+        assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
+        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn active_writers_recovers_after_abort_drop_and_writer_busy_timeout() {
+        // An aborted txn, a dropped txn, and a WriterBusy timeout must all
+        // release `ActiveWriterGuard` cleanly so later lone writers flush
+        // immediately with zero idle wait.
+        use bson::doc;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let coll = engine.create_collection("app", "c").unwrap();
+        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
+
+        // 1. Aborted WriteTxn.
+        engine.begin_write(WriterHolder::Write).unwrap().abort().unwrap();
+        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 2. Dropped WriteTxn without commit/abort.
+        drop(engine.begin_write(WriterHolder::Write).unwrap());
+        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 3. WriterBusy timeout while another holder keeps writer_gate.
+        let hold = engine.hold_writer(WriterHolder::Bulk);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let timed_out = rt
+            .block_on(with_write_wait_budget(std::time::Duration::from_millis(20), async {
+                engine.begin_write(WriterHolder::Write)
+            }))
+            .map(|_| ());
+        assert!(
+            matches!(timed_out, Err(StorageError::WriterBusy { .. })),
+            "expected WriterBusy, got: {timed_out:?}"
+        );
+        drop(hold);
+        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Verify a subsequent lone insert still flushes with zero idle wait.
+        let started = std::time::Instant::now();
+        engine.insert(&coll, doc! {"_id": 1}).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "leaked active_writers caused idle window wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn active_writers_tracks_blocked_writer_and_adaptive_wait_obeys_drain_and_deadline_cap() {
+        use bson::doc;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let coll = engine.create_collection("app", "c").unwrap();
+
+        // Part 1: `active_writers` increments BEFORE locking `writer_gate`, so
+        // a writer blocked on the gate is visible immediately.
+        let hold = engine.hold_writer(WriterHolder::Bulk);
+        let blocked = {
+            let (engine, coll) = (Arc::clone(&engine), coll.clone());
+            std::thread::spawn(move || engine.insert(&coll, doc! {"_id": 1}).unwrap())
+        };
+        let poll_deadline = Instant::now() + Duration::from_secs(5);
+        while engine.active_writers.load(Ordering::Acquire) < 1 {
+            assert!(
+                Instant::now() < poll_deadline,
+                "blocked writer never incremented active_writers"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(hold);
+        blocked.join().unwrap();
+        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
+
+        // Part 2: With `window = 500 ms` and another `WriteTxn` held for
+        // `120 ms` across `Point::Released`, the leader waits in `wait_until`
+        // (so its `flush_now` sees `writer_gate` already free: `waited < 50 ms`)
+        // and wakes immediately on `1 -> 0` (total elapsed well below 500 ms).
+        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
+        let holder = Arc::new(parking_lot::Mutex::new(None));
+        {
+            let (engine, holder) = (Arc::clone(&engine), Arc::clone(&holder));
+            barrier_hooks::at(barrier_hooks::Point::Released, move || {
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                *holder.lock() = Some(std::thread::spawn(move || {
+                    let txn = engine.begin_write(WriterHolder::Write).unwrap();
+                    ready_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(120));
+                    txn.abort().unwrap();
+                }));
+                ready_rx.recv().unwrap();
+            });
+        }
+        let started = Instant::now();
+        let (_, waited) = metered_writer_wait(|| {
+            engine.insert(&coll, doc! {"_id": 2}).unwrap();
+        });
+        let elapsed = started.elapsed();
+        holder.lock().take().expect("hook ran").join().unwrap();
+        assert!(
+            waited < Duration::from_millis(50),
+            "leader rushed into flush_now while active_writers == 1 instead of waiting on condvar: waited {waited:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "leader did not wake promptly when active_writers dropped to 0: elapsed {elapsed:?}"
+        );
+
+        // Part 3: With `window = 50 ms` and another `WriteTxn` held for
+        // `250 ms` across `Point::Released`, the deadline cap fires at ~50 ms
+        // even though `active_writers == 1` stays held, so the leader enters
+        // `flush_now` and waits ~200 ms on `writer_gate`.
+        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(50));
+        {
+            let (engine, holder) = (Arc::clone(&engine), Arc::clone(&holder));
+            barrier_hooks::at(barrier_hooks::Point::Released, move || {
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                *holder.lock() = Some(std::thread::spawn(move || {
+                    let txn = engine.begin_write(WriterHolder::Write).unwrap();
+                    ready_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(250));
+                    txn.abort().unwrap();
+                }));
+                ready_rx.recv().unwrap();
+            });
+        }
+        let (_, waited_cap) = metered_writer_wait(|| {
+            engine.insert(&coll, doc! {"_id": 3}).unwrap();
+        });
+        holder.lock().take().expect("hook ran").join().unwrap();
+        assert!(
+            waited_cap >= Duration::from_millis(100),
+            "deadline cap did not fire while active_writers == 1 remained held: waited {waited_cap:?}"
+        );
+        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
     }
 
     #[cfg(feature = "cache-metrics")]

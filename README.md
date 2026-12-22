@@ -243,13 +243,13 @@ That table is the authority when any other document disagrees with it.
 ### Durability classes
 
 `storage.durability` chooses how a commit reaches the disk
-([ADR-088](docs/decisions.md)). Both classes are durable when the response
-returns; there is deliberately no class that is not.
+([ADR-088](docs/decisions.md), [ADR-291](docs/decisions.md)). Both classes are
+durable when the response returns; there is deliberately no class that is not.
 
 | Class | Mechanism | Use it when |
 |---|---|---|
-| `durable` (default) | Every commit fsyncs before it returns | Always safe; a single ingest loop should stay here or batch |
-| `coalesced` | A commit waits for the next shared fsync, one per `commit_coalesce_ms` window (default 5 ms), so N concurrent writers pay one fsync rather than N | Many concurrent writers each insisting on their own commit |
+| `coalesced` (default) | Adaptive group commit: flushes immediately with zero idle wait when uncontended; under concurrency, N queued writers share one fsync as soon as the queue drains or `commit_coalesce_ms` (default 5 ms) elapses as a max cap | Default for both single-writer and concurrent workloads |
+| `durable` | Every commit fsyncs on its own before it returns | When you explicitly want one transaction per fsync |
 
 ### Write speed, as measured
 
@@ -261,11 +261,12 @@ method and machine; they are useful as ratios rather than absolutes.
   underneath it — zero, one and two secondary indexes cost the same. Through
   the HTTP API the same insert is **~7.0 ms** at one client, because the
   embedding worker's position record adds a second commit.
-- **Concurrency does not raise it.** One to eight concurrent writers under
-  `durable` land 296 → 304 docs/s — flat, because redb has one writer and they
-  share it cleanly. Under `coalesced`, sixteen writers go from 182 to
-  **1,114 docs/s** (6.1×); a lone writer is *slower* under `coalesced`
-  (79 vs 170/s), because it waits a window for company that never comes.
+- **Adaptive group commit scales concurrent writers without penalizing a lone
+  writer.** One to eight concurrent writers under `durable` land 296 → 304
+  docs/s — flat, because redb has one writer. Under `coalesced` (the default
+  from 0.70.0, [ADR-291](docs/decisions.md)), a lone writer flushes immediately
+  with zero idle wait, while concurrent writers share one fsync per wave (up to
+  the `commit_coalesce_ms` cap).
 - **Batching does.** A bulk insert of 1,000 documents commits once and lands
   **51,320 docs/s** at the engine — the marginal document costs ~13 µs. Over a
   socket, one client gets **143 inserts/s** one at a time and **7,300 docs/s**

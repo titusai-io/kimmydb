@@ -186,7 +186,7 @@ fn holds_the_database_drop(e: &Engine) -> bool {
 }
 
 fn coalesced(e: &Engine) {
-    e.set_durability(DurabilityClass::Coalesced, WINDOW);
+    e.set_durability_fixed_window(WINDOW);
     assert_eq!(e.durability(), DurabilityClass::Coalesced, "premise: the class is coalesced");
 }
 
@@ -346,7 +346,7 @@ fn an_immediate_mint_carries_an_earlier_coalesced_insert_to_the_disk(mint: Mint)
     let e = Arc::new(prepared(mint, dir.path()));
     let events = e.get_collection(DB, "events").unwrap();
     // a longer window than the others, so the barrier's own flush cannot be what carries the insert while the image is taken
-    e.set_durability(DurabilityClass::Coalesced, WINDOW * 3);
+    e.set_durability_fixed_window(WINDOW * 3);
     let grouped = e.grouped_commits();
     let writer = {
         let (e, events) = (Arc::clone(&e), events.clone());
@@ -415,7 +415,7 @@ fn a_database_drop_s_record_carries_an_earlier_coalesced_insert_to_the_disk() {
     let dir = tempfile::tempdir().unwrap();
     let e = Arc::new(prepared(mint, dir.path()));
     let events = e.get_collection(DB, "events").unwrap();
-    e.set_durability(DurabilityClass::Coalesced, WINDOW * 3);
+    e.set_durability_fixed_window(WINDOW * 3);
     let grouped = e.grouped_commits();
     let writer = {
         let (e, events) = (Arc::clone(&e), events.clone());
