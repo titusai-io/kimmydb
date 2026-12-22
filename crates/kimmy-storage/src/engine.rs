@@ -11734,6 +11734,206 @@ fn append_row(
     Ok(false)
 }
 
+/// Reusable redb table handles and per-transaction caches for local insert batches
+/// (`insert_many_versioned`, `insert_versioned`, `insert_in_txn`, and multi-write combiners).
+///
+/// Opens the hot tables (`DOCS`, `OPLOG`, `OPLOG_ARRIVAL`, `OPLOG_ARRIVAL_SEQ`, and lazily
+/// `INDEX_ENTRIES`) once per transaction instead of once per document, caches collection index
+/// definitions per `(db, name)`, tracks the monotonic arrival sequence in memory, probes cold
+/// tables (`OPLOG_HELD`, `OPLOG_UNAPPLIED`, `LOSS_PENDING`) once for emptiness, and defers
+/// `OPLOG_FIGURE`, `OPLOG_VERSIONS`, `OPLOG_WITNESSED`, `live_count::mark_of`, and
+/// `index::mark_multikey` updates to [`Self::finish`].
+pub(crate) struct BulkWriteTables<'txn> {
+    pub(crate) docs: crate::live_count::Docs<'txn>,
+    oplog: redb::Table<'txn, &'static [u8], &'static [u8]>,
+    arrival: redb::Table<'txn, u64, &'static [u8]>,
+    by_stamp: redb::Table<'txn, &'static [u8], u64>,
+    index_entries:
+        Option<crate::walk::WalkTable<'txn, redb::Table<'txn, tables::IndexKey<'static>, ()>>>,
+    next_arrival_seq: u64,
+    held_empty: bool,
+    unapplied_empty: bool,
+    pub(crate) loss_pending_empty: bool,
+    indexes_cache: Vec<((String, String), Vec<crate::meta::IndexMeta>)>,
+    pending_multikey: Vec<((String, String), Vec<u32>)>,
+    max_stamp: Option<Stamp>,
+    appended_any: bool,
+}
+
+impl<'txn> BulkWriteTables<'txn> {
+    /// Open the hot write tables and snapshot per-transaction empty flags and the next arrival
+    /// sequence. Cold tables (`META`, `OPLOG_HELD`, `OPLOG_UNAPPLIED`, `LOSS_PENDING`) are closed
+    /// immediately after probing so rare non-empty paths can open them without conflicting.
+    pub(crate) fn open_for_write(txn: &'txn WriteTxn<'_>) -> Result<Self> {
+        let docs = txn.open_table(tables::DOCS)?;
+        let oplog = txn.open_table(tables::OPLOG)?;
+        let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
+        let by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
+        let next_arrival_seq = crate::arrival_high_water::next_position(
+            arrival.last()?.map(|(seq, _)| seq.value()),
+            &txn.open_table(tables::META)?,
+        )?;
+        let held_empty = txn.open_table(tables::OPLOG_HELD)?.is_empty()?;
+        let unapplied_empty = txn.open_table(tables::OPLOG_UNAPPLIED)?.is_empty()?;
+        let loss_pending_empty = txn.open_table(tables::LOSS_PENDING)?.is_empty()?;
+        Ok(Self {
+            docs,
+            oplog,
+            arrival,
+            by_stamp,
+            index_entries: None,
+            next_arrival_seq,
+            held_empty,
+            unapplied_empty,
+            loss_pending_empty,
+            indexes_cache: Vec::new(),
+            pending_multikey: Vec::new(),
+            max_stamp: None,
+            appended_any: false,
+        })
+    }
+
+    /// Maintain secondary indexes for a local insert, reading `COLLECTIONS` once per distinct
+    /// `(db, name)` in this transaction and opening `INDEX_ENTRIES` lazily only when needed.
+    pub(crate) fn maintain_indexes_for_insert(
+        &mut self,
+        engine: &Engine,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+        doc: &bson::Document,
+        doc_key: &[u8],
+    ) -> Result<()> {
+        let pos = match self
+            .indexes_cache
+            .iter()
+            .position(|((db, name), _)| db == &coll.db && name == &coll.name)
+        {
+            Some(pos) => pos,
+            None => {
+                let indexes = crate::index::current_indexes(txn, coll)?;
+                self.indexes_cache.push(((coll.db.clone(), coll.name.clone()), indexes));
+                self.indexes_cache.len() - 1
+            }
+        };
+        if self.indexes_cache[pos].1.is_empty() {
+            return Ok(());
+        }
+        let table = match self.index_entries.as_mut() {
+            Some(table) => table,
+            None => self.index_entries.insert(crate::walk::open_walk_table_in(
+                txn,
+                tables::INDEX_ENTRIES,
+                crate::walk::WalkStop::in_write(),
+            )?),
+        };
+        let newly_multikey = crate::index::maintain_insert_with_table(
+            engine,
+            table,
+            coll,
+            &mut self.indexes_cache[pos].1,
+            doc,
+            doc_key,
+        )?;
+        if !newly_multikey.is_empty() {
+            if let Some((_, existing)) = self
+                .pending_multikey
+                .iter_mut()
+                .find(|((db, name), _)| db == &coll.db && name == &coll.name)
+            {
+                for id in newly_multikey {
+                    if !existing.contains(&id) {
+                        existing.push(id);
+                    }
+                }
+            } else {
+                self.pending_multikey.push(((coll.db.clone(), coll.name.clone()), newly_multikey));
+            }
+        }
+        Ok(())
+    }
+
+    /// Append one local, non-observation oplog entry under `Position::Raise` using the open
+    /// oplog/arrival tables and deferring version-vector/figure/mark updates to [`Self::finish`].
+    pub(crate) fn append_local_oplog(
+        &mut self,
+        txn: &WriteTxn<'_>,
+        entry: &OplogEntry,
+    ) -> Result<()> {
+        debug_assert!(
+            !entry.kind.is_local_observation(),
+            "BulkWriteTables::append_local_oplog is only for non-observation local writes"
+        );
+        debug_assert!(
+            entry.kind != OpKind::UniqueViolation,
+            "UniqueViolation entries belong in append_row"
+        );
+        let key = codec::oplog_key(&entry.stamp);
+        let existed = self
+            .oplog
+            .insert(key.as_slice(), codec::encode_oplog_entry(entry).as_slice())?
+            .is_some();
+        let moved = existed
+            && !self.unapplied_empty
+            && txn.open_table(tables::OPLOG_UNAPPLIED)?.remove(key.as_slice())?.is_some();
+        if existed && !moved {
+            return Ok(());
+        }
+        if !self.held_empty {
+            txn.open_table(tables::OPLOG_HELD)?.remove(key.as_slice())?;
+        }
+        if !existed && !self.unapplied_empty {
+            txn.open_table(tables::OPLOG_UNAPPLIED)?.remove(key.as_slice())?;
+        }
+        let next = self.next_arrival_seq;
+        self.next_arrival_seq += 1;
+        self.arrival.insert(next, key.as_slice())?;
+        let old = self.by_stamp.insert(key.as_slice(), next)?.map(|old| old.value());
+        if let Some(old) = old {
+            self.arrival.remove(old)?;
+        }
+        match self.max_stamp {
+            Some(cur) if cur.origin() == entry.stamp.origin() => {
+                if entry.stamp.hlc > cur.hlc {
+                    self.max_stamp = Some(entry.stamp);
+                }
+            }
+            None => {
+                self.max_stamp = Some(entry.stamp);
+            }
+            Some(prev) => {
+                note_figure(txn, &prev, false)?;
+                raise_version(txn, tables::OPLOG_VERSIONS, &prev)?;
+                raise_version(txn, tables::OPLOG_WITNESSED, &prev)?;
+                self.max_stamp = Some(entry.stamp);
+            }
+        }
+        self.appended_any = true;
+        Ok(())
+    }
+
+    /// Flush deferred per-batch metadata updates (`OPLOG_FIGURE`, `OPLOG_VERSIONS`,
+    /// `OPLOG_WITNESSED`, `live_count::mark_of`, and `index::mark_multikey`) once at batch end
+    /// and release all table handles before the transaction commits.
+    pub(crate) fn finish(self, txn: &WriteTxn<'_>) -> Result<()> {
+        if let Some(stamp) = self.max_stamp {
+            note_figure(txn, &stamp, false)?;
+            raise_version(txn, tables::OPLOG_VERSIONS, &stamp)?;
+            raise_version(txn, tables::OPLOG_WITNESSED, &stamp)?;
+        }
+        if self.appended_any {
+            #[cfg(not(kimmy_bench_no_live_counts))]
+            {
+                let mark = crate::live_count::mark_of(&self.arrival, &self.oplog)?;
+                txn.live_counts().lock().appended(mark);
+            }
+        }
+        for ((db, name), ids) in self.pending_multikey {
+            crate::index::mark_multikey(txn, &db, &name, &ids)?;
+        }
+        Ok(())
+    }
+}
+
 /// Append an entry a snapshot restore rebuilt (ADR-180), in the transaction
 /// that restores the state it describes — unless this node already holds an
 /// entry under its stamp. -> whether it was appended.

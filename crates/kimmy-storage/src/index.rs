@@ -544,6 +544,65 @@ fn maintain_local(
     apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key)
 }
 
+/// Maintain indexes for a local **insert** using an already-open `INDEX_ENTRIES` handle and
+/// cached `indexes` (which are mutated in place if an index becomes multikey so later documents in
+/// the same transaction do not report it again). Returns the ids of indexes newly made multikey.
+pub(crate) fn maintain_insert_with_table(
+    engine: &crate::Engine,
+    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: &crate::CollectionMeta,
+    indexes: &mut [IndexMeta],
+    doc: &Document,
+    doc_key: &[u8],
+) -> Result<Vec<u32>> {
+    // Check every constraint and derive keys once per index before writing anything: failing
+    // halfway through would leave entries describing a rejected insert.
+    let mut planned: Vec<(usize, Vec<Vec<u8>>, bool)> = Vec::with_capacity(indexes.len());
+    for (idx_pos, index) in indexes.iter().enumerate() {
+        match document_keys(index, doc)? {
+            DocumentKeys::Unkeyed { reason, cause, .. } => {
+                engine.count_unkeyed_refusal();
+                if index.unique {
+                    return Err(StorageError::Core(CoreError::InvalidQuery(format!(
+                        "{reason}; a unique index must be able to key every document it covers"
+                    ))));
+                }
+                return Err(StorageError::Core(CoreError::InvalidQuery(refusal_message(
+                    index, doc, cause, &reason,
+                ))));
+            }
+            DocumentKeys::Keyed { keys, multikey } => {
+                if index.unique {
+                    for key in &keys {
+                        for holder in holders_of(table, coll.id, index.id, key, None)? {
+                            if holder != doc_key {
+                                return Err(StorageError::Core(CoreError::UniqueViolation {
+                                    index: index.name.clone(),
+                                    detail: "another document already holds this value".into(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                planned.push((idx_pos, keys, multikey));
+            }
+        }
+    }
+
+    let mut newly_multikey = Vec::new();
+    for (idx_pos, keys, multikey) in planned {
+        let index = &mut indexes[idx_pos];
+        for key in keys {
+            table.insert((coll.id.0, index.id, key.as_slice(), doc_key), ())?;
+        }
+        if multikey && !index.multikey {
+            index.multikey = true;
+            newly_multikey.push(index.id);
+        }
+    }
+    Ok(newly_multikey)
+}
+
 /// The index definitions as this transaction sees them.
 ///
 /// Read here rather than trusted from the caller, because the caller's
@@ -553,7 +612,7 @@ fn maintain_local(
 /// the one place that can notice, since write transactions serialize. The
 /// caller's handle still names the collection; only the definitions are
 /// re-read.
-fn current_indexes(
+pub(crate) fn current_indexes(
     txn: &redb::WriteTransaction,
     coll: &crate::CollectionMeta,
 ) -> Result<Vec<IndexMeta>> {

@@ -1757,9 +1757,10 @@ fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
             if let Some(rest) = after_async.strip_prefix("fn ") {
                 function = Some(rest.split(['(', '<']).next().unwrap_or("").to_string());
             }
-            let writes = ["put_record(", "put_bare_tombstone(", "remove_record("]
-                .iter()
-                .any(|call| line.contains(&format!("live_count::{call}")));
+            let writes =
+                ["put_record(", "put_record_with_view(", "put_bare_tombstone(", "remove_record("]
+                    .iter()
+                    .any(|call| line.contains(&format!("live_count::{call}")));
             if writes && !trimmed.starts_with("//") && !trimmed.starts_with("pub") {
                 let key = format!("{name}::{}", function.clone().unwrap_or_default());
                 if !found.contains(&key) {

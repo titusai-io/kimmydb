@@ -743,7 +743,7 @@ impl KimmyMcp {
         let auth = principal(&ctx)?;
         render(
             &self.state,
-            exec::insert(&self.state, &auth, &args.database, &args.collection, &args.document),
+            exec::insert(&self.state, &auth, &args.database, &args.collection, args.document),
         )
     }
 
@@ -760,13 +760,7 @@ impl KimmyMcp {
         let auth = principal(&ctx)?;
         render(
             &self.state,
-            exec::insert_many(
-                &self.state,
-                &auth,
-                &args.database,
-                &args.collection,
-                &args.documents,
-            ),
+            exec::insert_many(&self.state, &auth, &args.database, &args.collection, args.documents),
         )
     }
 

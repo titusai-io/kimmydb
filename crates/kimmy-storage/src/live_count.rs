@@ -236,15 +236,46 @@ pub(crate) fn put_record(
     key: &[u8],
     record: &[u8],
 ) -> Result<()> {
+    let after = codec::doc_record_view(record)?;
+    put_record_inner(txn, docs, collection, key, record, &after)
+}
+
+/// [`put_record`] when the caller already holds the [`codec::RecordView`] of `record` (e.g. a
+/// local fresh insert whose stamp, liveness, loss-free state hash, and version vector are already
+/// known), skipping a redundant [`kimmy_core::merge_state::MergeState::decode_compact`] and
+/// `hash128`.
+pub(crate) fn put_record_with_view(
+    txn: &WriteTxn<'_>,
+    docs: &mut Docs<'_>,
+    collection: u64,
+    key: &[u8],
+    record: &[u8],
+    after: &codec::RecordView,
+) -> Result<()> {
+    debug_assert_eq!(
+        codec::doc_record_view(record).ok().as_ref(),
+        Some(after),
+        "caller-supplied RecordView must match the encoded record"
+    );
+    put_record_inner(txn, docs, collection, key, record, after)
+}
+
+fn put_record_inner(
+    txn: &WriteTxn<'_>,
+    docs: &mut Docs<'_>,
+    collection: u64,
+    key: &[u8],
+    record: &[u8],
+    after: &codec::RecordView,
+) -> Result<()> {
     let before = match docs.insert((collection, key), record)? {
         Some(previous) => Some(codec::doc_record_view(previous.value())?),
         None => None,
     };
-    let after = codec::doc_record_view(record)?;
     let mut pending = txn.live_counts().lock();
     pending.touch(collection);
     pending.moved(collection, before.as_ref().is_some_and(|v| v.live), after.live);
-    pending.wrote(collection, key, before.as_ref(), Some(&after));
+    pending.wrote(collection, key, before.as_ref(), Some(after));
     drop(pending);
     // A document's stored state is written here and nowhere else, so a record aside whose lives it makes heard of
     // is found from here (`crate::vector_aside`, AS-2).
@@ -1912,5 +1943,99 @@ mod tests {
         assert_counts_exact(&engine, "a wholly superseded batch");
         assert_eq!(engine.count_by_id(coll.id).unwrap(), Some(64));
         assert!(opened <= 2, "a wholly superseded batch opened the count tables {opened} times");
+    }
+
+    #[test]
+    fn put_record_with_view_matches_put_record_counts_and_digests_byte_for_byte() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Engine::open(&dir_a.path().join("kimmy.redb")).unwrap();
+        let b = Engine::open(&dir_b.path().join("kimmy.redb")).unwrap();
+
+        let doc_a = a.create_collection("app", "plain").unwrap();
+        let doc_b = b.create_collection("app", "plain").unwrap();
+        let fld_a = a
+            .create_collection_with_policy("app", "fields", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+        let fld_b = b
+            .create_collection_with_policy("app", "fields", kimmy_core::MergePolicy::Field, None)
+            .unwrap();
+
+        let node = NodeId::from_bytes([9; 16]);
+        let writer = kimmy_core::merge_state::WriterId { node, epoch: Epoch::ZERO };
+        let stamp_doc = Stamp::new(Hlc::new(1_000, 0), node, Epoch::ZERO);
+        let stamp_fld = Stamp::new(Hlc::new(2_000, 0), node, Epoch::ZERO);
+
+        let key = crate::docs::doc_key(&id("k1")).unwrap();
+        let plain_body = bson::serialize_to_vec(&doc! { "_id": "k1", "v": 1 }).unwrap();
+        let plain_rec =
+            codec::encode_doc_record(&kimmy_core::DocRecord::live(stamp_doc, plain_body.clone()));
+
+        let field_doc = doc! { "_id": "k1", "a": 1, "b": { "c": "x" } };
+        let field_body = bson::serialize_to_vec(&field_doc).unwrap();
+        let (meta, hash) = kimmy_core::merge_state::MergeState::encode_fresh_insert_compact(
+            writer,
+            stamp_fld.hlc,
+            &field_doc,
+        )
+        .unwrap();
+        let mut field_record = kimmy_core::DocRecord::live(stamp_fld, field_body);
+        field_record.meta = Some(meta);
+        let field_rec = codec::encode_doc_record(&field_record);
+
+        // Engine A uses `put_record` (decodes compact state).
+        {
+            let txn = a.begin_write(crate::engine::WriterHolder::Write).unwrap();
+            {
+                let mut tbl = txn.open_table(tables::DOCS).unwrap();
+                put_record(&txn, &mut tbl, doc_a.id.0, &key, &plain_rec).unwrap();
+                put_record(&txn, &mut tbl, fld_a.id.0, &key, &field_rec).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // Engine B uses `put_record_with_view` (passes precomputed RecordView directly).
+        {
+            let txn = b.begin_write(crate::engine::WriterHolder::Write).unwrap();
+            {
+                let mut tbl = txn.open_table(tables::DOCS).unwrap();
+                let plain_view = codec::RecordView::plain(stamp_doc, true);
+                let field_view = codec::RecordView {
+                    stamp: stamp_fld,
+                    live: true,
+                    state: Some(hash),
+                    origins: vec![(stamp_fld.origin(), stamp_fld.hlc)],
+                };
+                put_record_with_view(&txn, &mut tbl, doc_b.id.0, &key, &plain_rec, &plain_view)
+                    .unwrap();
+                put_record_with_view(&txn, &mut tbl, fld_b.id.0, &key, &field_rec, &field_view)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        // Exact parity on LIVE_COUNTS and raw LIVE_DIGESTS bytes for both collections.
+        let ra = a.db().begin_read().unwrap();
+        let rb = b.db().begin_read().unwrap();
+        for (ca, cb) in [(doc_a.id.0, doc_b.id.0), (fld_a.id.0, fld_b.id.0)] {
+            assert_eq!(
+                ra.open_table(tables::LIVE_COUNTS).unwrap().get(ca).unwrap().map(|v| v.value()),
+                rb.open_table(tables::LIVE_COUNTS).unwrap().get(cb).unwrap().map(|v| v.value()),
+            );
+            assert_eq!(
+                ra.open_table(tables::LIVE_DIGESTS)
+                    .unwrap()
+                    .get(ca)
+                    .unwrap()
+                    .map(|v| v.value().to_vec()),
+                rb.open_table(tables::LIVE_DIGESTS)
+                    .unwrap()
+                    .get(cb)
+                    .unwrap()
+                    .map(|v| v.value().to_vec()),
+            );
+        }
+        drop(ra);
+        drop(rb);
+        assert_counts_exact(&b, "put_record_with_view");
     }
 }

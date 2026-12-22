@@ -537,7 +537,7 @@ async fn mcp_shared_exec_enforces_append_only_and_metrics_exposes_replicated_mut
         &writer_auth,
         "shop",
         "events",
-        &json!({ "_id": "m1", "v": 1 }),
+        json!({ "_id": "m1", "v": 1 }),
     )
     .unwrap();
 

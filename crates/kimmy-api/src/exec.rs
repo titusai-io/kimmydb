@@ -20,7 +20,7 @@ use kimmy_storage::CollectionMeta;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::json::{document_to_json, json_to_bson, json_to_document};
+use crate::json::{document_to_json, json_to_bson, json_to_document, json_to_document_owned};
 use crate::state::{Auth, SharedState};
 
 /// Default page size, so an unbounded `find` cannot be used to pull an entire
@@ -1778,11 +1778,11 @@ pub fn insert(
     auth: &Auth,
     db: &str,
     coll: &str,
-    document: &Value,
+    document: Value,
 ) -> Result<Value, ApiError> {
     let _span = op_span("insert", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
-    let doc = json_to_document(document)?;
+    let doc = json_to_document_owned(document)?;
     let sent = doc.get(kimmy_storage::ID_FIELD).cloned();
     let (id, version) = state.engine.insert_versioned(&meta, doc)?;
     let mut body = json!({ "insertedId": crate::json::bson_to_json(&inserted_id(sent, &id)) });
@@ -1808,7 +1808,7 @@ pub fn insert_many(
     auth: &Auth,
     db: &str,
     coll: &str,
-    documents: &[Value],
+    documents: Vec<Value>,
 ) -> Result<Value, ApiError> {
     let _span = op_span("insert_many", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Write, db, coll)?;
@@ -1823,9 +1823,9 @@ pub fn insert_many(
     // Convert everything before opening a transaction, so a malformed document
     // is a 400 that never touched the engine.
     let docs = documents
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, value)| json_to_document(value).map_err(|e| at_index(i, e)))
+        .map(|(i, value)| json_to_document_owned(value).map_err(|e| at_index(i, e)))
         .collect::<Result<Vec<_>, _>>()?;
     let sent: Vec<_> = docs.iter().map(|doc| doc.get(kimmy_storage::ID_FIELD).cloned()).collect();
 

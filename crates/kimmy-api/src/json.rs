@@ -472,9 +472,47 @@ pub fn document_to_json(doc: &Document) -> Value {
     Value::Object(map)
 }
 
+/// Convert an owned JSON value into BSON, honouring Extended JSON wrappers and
+/// moving strings and object keys instead of cloning them.
+pub fn json_to_bson_owned(value: Value) -> Result<Bson, ApiError> {
+    Ok(match value {
+        Value::Null => Bson::Null,
+        Value::Bool(b) => Bson::Boolean(b),
+        Value::String(s) => Bson::String(s),
+        Value::Number(n) => number_to_bson(&n)?,
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_bson_owned(item)?);
+            }
+            Bson::Array(out)
+        }
+        Value::Object(map) => {
+            if let Some(bson) = extended_json(&map)? {
+                bson
+            } else {
+                let mut doc = Document::new();
+                for (key, value) in map {
+                    doc.insert(key, json_to_bson_owned(value)?);
+                }
+                Bson::Document(doc)
+            }
+        }
+    })
+}
+
 /// Convert a JSON object into a BSON document, rejecting anything else.
 pub fn json_to_document(value: &Value) -> Result<Document, ApiError> {
     match json_to_bson(value)? {
+        Bson::Document(doc) => Ok(doc),
+        _ => Err(ApiError::bad_request("expected a JSON object")),
+    }
+}
+
+/// Convert an owned JSON object into a BSON document, rejecting anything else,
+/// moving strings and object keys instead of cloning them.
+pub fn json_to_document_owned(value: Value) -> Result<Document, ApiError> {
+    match json_to_bson_owned(value)? {
         Bson::Document(doc) => Ok(doc),
         _ => Err(ApiError::bad_request("expected a JSON object")),
     }
@@ -881,5 +919,71 @@ mod tests {
     fn non_objects_are_rejected_where_a_document_is_required() {
         assert!(json_to_document(&json!([1, 2])).is_err());
         assert!(json_to_document(&json!("text")).is_err());
+    }
+
+    #[test]
+    fn owned_conversion_matches_borrowed_across_values_key_order_and_errors() {
+        let oid = bson::oid::ObjectId::new();
+        let valid: Vec<Value> = vec![
+            serde_json::from_str(r#"{"zeta":1,"alpha":{"y":2,"x":1},"mid":3}"#).unwrap(),
+            json!({
+                "null": null,
+                "bool": true,
+                "i32": 42,
+                "i64": 3_000_000_000i64,
+                "f64": 1.25,
+                "str": "hello 世界",
+                "arr": [1, "two", null, { "z": 1, "a": { "$oid": oid.to_hex() } }],
+                "oid": { "$oid": oid.to_hex() },
+                "date_ms": { "$date": 1_700_000_000_000i64 },
+                "date_str": { "$date": "2023-11-14T22:13:20Z" },
+                "date_long": { "$date": { "$numberLong": "1700000000000" } },
+                "n_long": { "$numberLong": "9007199254740993" },
+                "n_int": { "$numberInt": "7" },
+                "n_dbl": { "$numberDouble": "Infinity" },
+                "n_dec": { "$numberDecimal": "1.50" },
+                "bin": { "$binary": { "base64": "AQIDBA==", "subType": "04" } },
+                "re": { "$regularExpression": { "pattern": "a+b", "options": "xi" } },
+                "ts": { "$timestamp": { "t": 100, "i": 3 } },
+                "min": { "$minKey": 1 },
+                "max": { "$maxKey": 1 },
+                "plain_dollar": { "$unknown": 1 },
+                "single": { "total": 1 },
+            }),
+        ];
+
+        for v in valid {
+            let borrowed = json_to_document(&v).unwrap();
+            let owned = json_to_document_owned(v).unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(
+                bson::serialize_to_vec(&owned).unwrap(),
+                bson::serialize_to_vec(&borrowed).unwrap(),
+                "BSON bytes and field order must match identically"
+            );
+        }
+
+        let invalid: Vec<Value> = vec![
+            json!([1, 2]),
+            json!("text"),
+            json!(null),
+            json!(42),
+            json!({ "$oid": "not-hex" }),
+            json!({ "a": { "$oid": "not-hex" } }),
+            json!({ "a": { "$numberLong": "abc" } }),
+            json!({ "a": { "$date": true } }),
+            json!({ "a": { "$numberDecimal": "1E+6145" } }),
+            json!({ "a": { "$binary": { "base64": "AA==", "subType": "zz" } } }),
+            json!({ "a": { "$regularExpression": { "pattern": "a\0b", "options": "" } } }),
+            json!({ "a": { "$timestamp": { "t": -1, "i": 1 } } }),
+        ];
+
+        for v in invalid {
+            let err_b = json_to_document(&v).unwrap_err();
+            let err_o = json_to_document_owned(v).unwrap_err();
+            assert_eq!(err_o.status, err_b.status);
+            assert_eq!(err_o.code, err_b.code);
+            assert_eq!(err_o.message, err_b.message);
+        }
     }
 }
