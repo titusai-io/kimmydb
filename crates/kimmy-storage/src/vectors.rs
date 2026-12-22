@@ -1302,6 +1302,112 @@ impl crate::Engine {
         })
     }
 
+    /// Scan every valid non-empty vector in `shadow` via a zero-allocation
+    /// raw-BSON view, then hydrate only the winning keys selected by `select`
+    /// inside the **same** read transaction (zero TOCTOU between scoring and
+    /// hydration).
+    ///
+    /// Empty-set records are silently skipped. Malformed documents in the
+    /// shadow collection are logged at `warn` and skipped rather than failing
+    /// the scan.
+    pub fn scan_vectors_and_hydrate<S, O, K, F, H>(
+        &self,
+        shadow: &CollectionMeta,
+        scope: WalkScope,
+        mut state: S,
+        mut visit: F,
+        select: H,
+    ) -> Result<(O, Vec<(K, VectorRecord)>)>
+    where
+        F: FnMut(&mut S, &RawVector<'_>) -> Result<bool>,
+        H: FnOnce(S) -> Result<(O, Vec<(Vec<u8>, K)>)>,
+    {
+        let txn = self.db().begin_read()?;
+        let docs = crate::walk::open_walk_table(&txn, crate::tables::DOCS, self.walk(scope))?;
+        for entry in docs.range(crate::engine::doc_range(shadow.id))? {
+            let (key, value) = entry?;
+            let Some(body) = crate::codec::doc_record_live_body(value.value())? else {
+                continue;
+            };
+            let key_bytes = key.value().1;
+            let Some(raw_vec) = parse_or_warn_raw_vector(&shadow.name, key_bytes, body) else {
+                continue;
+            };
+            if !visit(&mut state, &raw_vec)? {
+                break;
+            }
+        }
+        let (output, selected) = select(state)?;
+        let mut hydrated = Vec::with_capacity(selected.len());
+        for (key_bytes, meta) in selected {
+            let Some(raw) = docs.get((shadow.id.0, key_bytes.as_slice()))? else {
+                continue;
+            };
+            let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
+                continue;
+            };
+            if let Some(record) = hydrate_vector_record(&shadow.name, &key_bytes, body) {
+                hydrated.push((meta, record));
+            }
+        }
+        Ok((output, hydrated))
+    }
+
+    /// Visit every valid non-empty vector in `shadow` via a zero-allocation
+    /// raw-BSON view, without allocating `bson::Document`, `text`, or decoding
+    /// float arrays unless the caller asks via [`RawVector::decode_vector_into`].
+    pub fn for_each_vector_raw<F>(
+        &self,
+        shadow: &CollectionMeta,
+        scope: WalkScope,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&RawVector<'_>) -> Result<bool>,
+    {
+        self.scan_vectors_and_hydrate(
+            shadow,
+            scope,
+            (),
+            |(), raw| f(raw),
+            |()| Ok(((), Vec::<(Vec<u8>, ())>::new())),
+        )?;
+        Ok(())
+    }
+
+    /// Fetch a bounded batch of vector records by their stored `_id`s in a
+    /// single read transaction, decoding directly from raw BSON bytes without
+    /// constructing intermediate `bson::Document`s.
+    ///
+    /// Missing rows, tombstones, empty-set records, and malformed documents
+    /// (logged at `warn`) return `None` in the corresponding slot, preserving
+    /// the input order of `ids`.
+    pub fn get_vectors_by_ids(
+        &self,
+        shadow: &CollectionMeta,
+        ids: &[DocId],
+    ) -> Result<Vec<Option<VectorRecord>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(crate::tables::DOCS)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = crate::docs::doc_key(id)?;
+            let Some(raw) = docs.get((shadow.id.0, key.as_slice()))? else {
+                out.push(None);
+                continue;
+            };
+            let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
+                out.push(None);
+                continue;
+            };
+            out.push(hydrate_vector_record(&shadow.name, &key, body));
+        }
+        Ok(out)
+    }
+
     /// Whether a document's vectors need making again (ADR-239's rules, each
     /// over the chunks [`Self::get_vectors`] reads):
     ///
@@ -2075,6 +2181,818 @@ fn rescan_key(collection: CollectionId) -> String {
 fn decode_vector(doc: bson::Document) -> Result<VectorRecord> {
     bson::deserialize_from_document(doc)
         .map_err(|e| StorageError::Corrupt(format!("decoding vector record: {e}")))
+}
+
+/// Borrowed form of [`DocId`] parsed directly from raw BSON without allocating
+/// for `ObjectId`, `Int64`, `Decimal128`, or when `String`/`Binary` is only
+/// inspected.
+#[derive(Clone, Copy, Debug)]
+enum RawDocId<'a> {
+    ObjectId(bson::oid::ObjectId),
+    String(&'a str),
+    Int64(i64),
+    Binary { subtype: u8, bytes: &'a [u8] },
+    Decimal128(kimmy_core::Decimal128Id),
+}
+
+impl RawDocId<'_> {
+    fn to_doc_id(self) -> DocId {
+        match self {
+            Self::ObjectId(oid) => DocId::ObjectId(oid),
+            Self::String(s) => DocId::String(s.to_owned()),
+            Self::Int64(v) => DocId::Int64(v),
+            Self::Binary { subtype, bytes } => DocId::Binary { subtype, bytes: bytes.to_vec() },
+            Self::Decimal128(d) => DocId::Decimal128(d),
+        }
+    }
+}
+
+/// Zero-allocation borrowed view of a validated, non-empty [`VectorRecord`]
+/// stored as raw BSON bytes in a shadow collection's `DOCS` table.
+pub struct RawVector<'a> {
+    stored_key: &'a [u8],
+    stored_id_str: Option<&'a str>,
+    source: RawDocId<'a>,
+    chunk: u32,
+    vector: &'a bson::RawArray,
+}
+
+impl<'a> RawVector<'a> {
+    /// Encoded `DOCS` table key bytes for this row, for snapshot-consistent
+    /// point lookups inside [`crate::Engine::scan_vectors_and_hydrate`].
+    pub fn stored_key(&self) -> &'a [u8] {
+        self.stored_key
+    }
+
+    /// The stored `_id` as a string slice when `_id` is a BSON string (all
+    /// normal chunk keys). `None` if a client inserted a non-string `_id` into
+    /// the shadow collection.
+    pub fn stored_id_str(&self) -> Option<&'a str> {
+        self.stored_id_str
+    }
+
+    /// The source document id (`VectorRecord::source`).
+    pub fn source(&self) -> DocId {
+        self.source.to_doc_id()
+    }
+
+    /// Whether `allowed` admits this chunk's source document. Avoids heap
+    /// allocation when `allowed` is `None` or for `ObjectId`, `Int64`, and
+    /// `Decimal128` sources.
+    pub fn is_admitted(&self, allowed: Option<&std::collections::HashSet<DocId>>) -> bool {
+        let Some(allowed) = allowed else {
+            return true;
+        };
+        allowed.contains(&self.source.to_doc_id())
+    }
+
+    /// The chunk index (`VectorRecord::chunk`).
+    pub fn chunk(&self) -> u32 {
+        self.chunk
+    }
+
+    /// A readable identifier for warning logs if deferred vector decoding fails.
+    pub fn display_id(&self) -> String {
+        match self.stored_id_str {
+            Some(s) => s.to_owned(),
+            None => hex_key(self.stored_key),
+        }
+    }
+
+    /// Decode the record's embedding floats into `buf`, reusing `buf`'s
+    /// capacity across rows.
+    ///
+    /// Accepts BSON `Double`, `Int32`, and `Int64` elements. When
+    /// `expected_dim` is `Some(d)`, returns `Ok(false)` early if the vector
+    /// width differs from `d`. Returns `Err` if any visited element is
+    /// non-numeric or malformed BSON so callers can warn-and-skip cleanly.
+    pub fn decode_vector_into(
+        &self,
+        expected_dim: Option<usize>,
+        buf: &mut Vec<f32>,
+    ) -> Result<bool> {
+        buf.clear();
+        if let Some(dim) = expected_dim {
+            buf.reserve(dim);
+        }
+        let bytes = self.vector.as_bytes();
+        if bytes.len() < 5 || bytes[bytes.len() - 1] != 0 {
+            return Err(StorageError::Corrupt("corrupt BSON vector array".into()));
+        }
+        let end = bytes.len() - 1;
+        let mut pos = 4usize;
+        while pos < end {
+            let tag = bytes[pos];
+            pos += 1;
+            let mut key_valid_ascii = true;
+            let mut found_nul = false;
+            while pos < end {
+                let b = bytes[pos];
+                pos += 1;
+                if b == 0 {
+                    found_nul = true;
+                    break;
+                }
+                if b >= 0x80 {
+                    key_valid_ascii = false;
+                }
+            }
+            if !found_nul {
+                return Err(StorageError::Corrupt("unterminated key in BSON vector array".into()));
+            }
+            if !key_valid_ascii {
+                return self.decode_vector_into_slow(expected_dim, buf);
+            }
+            let val = match tag {
+                // BSON Double
+                0x01 => {
+                    if pos + 8 > end {
+                        return Err(StorageError::Corrupt(
+                            "truncated double in BSON vector array".into(),
+                        ));
+                    }
+                    let bits = u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"));
+                    pos += 8;
+                    f64::from_bits(bits) as f32
+                }
+                // BSON Int32
+                0x10 => {
+                    if pos + 4 > end {
+                        return Err(StorageError::Corrupt(
+                            "truncated int32 in BSON vector array".into(),
+                        ));
+                    }
+                    let v = i32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes"));
+                    pos += 4;
+                    v as f32
+                }
+                // BSON Int64
+                0x12 => {
+                    if pos + 8 > end {
+                        return Err(StorageError::Corrupt(
+                            "truncated int64 in BSON vector array".into(),
+                        ));
+                    }
+                    let v = i64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"));
+                    pos += 8;
+                    v as f32
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "non-numeric element type {other:#x} in vector array"
+                    )));
+                }
+            };
+            if expected_dim.is_some_and(|dim| buf.len() == dim) {
+                return Ok(false);
+            }
+            buf.push(val);
+        }
+        Ok(expected_dim.is_none_or(|dim| buf.len() == dim))
+    }
+
+    fn decode_vector_into_slow(
+        &self,
+        expected_dim: Option<usize>,
+        buf: &mut Vec<f32>,
+    ) -> Result<bool> {
+        buf.clear();
+        for elem in self.vector.into_iter() {
+            let val = match elem
+                .map_err(|e| StorageError::Corrupt(format!("corrupt vector array: {e}")))?
+            {
+                bson::raw::RawBsonRef::Double(v) => v as f32,
+                bson::raw::RawBsonRef::Int32(v) => v as f32,
+                bson::raw::RawBsonRef::Int64(v) => v as f32,
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "non-numeric element {:?} in vector array",
+                        other.element_type()
+                    )));
+                }
+            };
+            if expected_dim.is_some_and(|dim| buf.len() == dim) {
+                return Ok(false);
+            }
+            buf.push(val);
+        }
+        Ok(expected_dim.is_none_or(|dim| buf.len() == dim))
+    }
+
+    /// Validate that every element in `vector` is a BSON numeric value
+    /// (`Double`, `Int32`, or `Int64`) without allocating or storing floats.
+    pub fn validate_vector(&self) -> Result<()> {
+        let bytes = self.vector.as_bytes();
+        if bytes.len() < 5 || bytes[bytes.len() - 1] != 0 {
+            return Err(StorageError::Corrupt("corrupt BSON vector array".into()));
+        }
+        let end = bytes.len() - 1;
+        let mut pos = 4usize;
+        while pos < end {
+            let tag = bytes[pos];
+            pos += 1;
+            let mut key_valid_ascii = true;
+            let mut found_nul = false;
+            while pos < end {
+                let b = bytes[pos];
+                pos += 1;
+                if b == 0 {
+                    found_nul = true;
+                    break;
+                }
+                if b >= 0x80 {
+                    key_valid_ascii = false;
+                }
+            }
+            if !found_nul {
+                return Err(StorageError::Corrupt("unterminated key in BSON vector array".into()));
+            }
+            if !key_valid_ascii {
+                return self.validate_vector_slow();
+            }
+            let width = match tag {
+                // BSON Double / Int64
+                0x01 | 0x12 => 8,
+                // BSON Int32
+                0x10 => 4,
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "non-numeric element type {other:#x} in vector array"
+                    )));
+                }
+            };
+            if pos + width > end {
+                return Err(StorageError::Corrupt(
+                    "truncated numeric element in BSON vector array".into(),
+                ));
+            }
+            pos += width;
+        }
+        Ok(())
+    }
+
+    fn validate_vector_slow(&self) -> Result<()> {
+        for elem in self.vector.into_iter() {
+            match elem.map_err(|e| StorageError::Corrupt(format!("corrupt vector array: {e}")))? {
+                bson::raw::RawBsonRef::Double(_)
+                | bson::raw::RawBsonRef::Int32(_)
+                | bson::raw::RawBsonRef::Int64(_) => {}
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "non-numeric element {:?} in vector array",
+                        other.element_type()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hex_key(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn warn_malformed_vector(
+    shadow_name: &str,
+    key_bytes: &[u8],
+    body: &[u8],
+    error: &dyn std::fmt::Display,
+) {
+    let doc_label = bson::RawDocument::from_bytes(body)
+        .ok()
+        .and_then(|raw| raw.get("_id").ok().flatten())
+        .and_then(|id| match id {
+            bson::raw::RawBsonRef::String(s) => Some(s.to_owned()),
+            bson::raw::RawBsonRef::Int64(v) => Some(v.to_string()),
+            bson::raw::RawBsonRef::Int32(v) => Some(v.to_string()),
+            bson::raw::RawBsonRef::ObjectId(oid) => Some(oid.to_hex()),
+            _ => None,
+        })
+        .unwrap_or_else(|| hex_key(key_bytes));
+    tracing::warn!(
+        collection = %shadow_name,
+        document = %doc_label,
+        error = %error,
+        "skipping a document in a vector collection that is not a vector record"
+    );
+}
+
+fn parse_or_warn_raw_vector<'a>(
+    shadow_name: &str,
+    key_bytes: &'a [u8],
+    body: &'a [u8],
+) -> Option<RawVector<'a>> {
+    match parse_raw_vector(key_bytes, body) {
+        Ok(view) => view,
+        Err(e) => {
+            warn_malformed_vector(shadow_name, key_bytes, body, &e);
+            None
+        }
+    }
+}
+
+fn hydrate_vector_record(shadow_name: &str, key_bytes: &[u8], body: &[u8]) -> Option<VectorRecord> {
+    match bson::deserialize_from_slice::<VectorRecord>(body) {
+        // An empty set stands for a document with no vectors: no reader shows it.
+        Ok(record) if !record.is_empty_set() => Some(record),
+        Ok(_) => None,
+        Err(e) => {
+            warn_malformed_vector(shadow_name, key_bytes, body, &e);
+            None
+        }
+    }
+}
+
+const VF_SOURCE: u16 = 1 << 0;
+const VF_CHUNK: u16 = 1 << 1;
+const VF_SOURCE_HLC: u16 = 1 << 2;
+const VF_SOURCE_NODE: u16 = 1 << 3;
+const VF_SOURCE_EPOCH: u16 = 1 << 4;
+const VF_SOURCE_LIVES: u16 = 1 << 5;
+const VF_SET: u16 = 1 << 6;
+const VF_VECTOR: u16 = 1 << 7;
+const VF_TEXT: u16 = 1 << 8;
+const VF_SOURCE_OLDEST: u16 = 1 << 9;
+const VF_TEXT_FP: u16 = 1 << 10;
+const VF_MARKER: u16 = 1 << 11;
+const VF_CONFIG: u16 = 1 << 12;
+
+const VF_REQUIRED: u16 = VF_SOURCE
+    | VF_CHUNK
+    | VF_SOURCE_HLC
+    | VF_SOURCE_NODE
+    | VF_SOURCE_EPOCH
+    | VF_SOURCE_LIVES
+    | VF_SET
+    | VF_VECTOR
+    | VF_TEXT
+    | VF_SOURCE_OLDEST
+    | VF_TEXT_FP;
+
+fn mark_field(seen: &mut u16, bit: u16, name: &str) -> Result<()> {
+    if *seen & bit != 0 {
+        return Err(StorageError::Corrupt(format!("duplicate field `{name}` in vector record")));
+    }
+    *seen |= bit;
+    Ok(())
+}
+
+fn validate_raw_hlc(doc: &bson::RawDocument) -> Result<()> {
+    let mut has_wall = false;
+    let mut has_counter = false;
+    for elem in doc.iter_elements() {
+        let elem = elem.map_err(|e| StorageError::Corrupt(format!("corrupt hlc bson: {e}")))?;
+        match elem.key().as_str() {
+            "wall_ms" => {
+                if has_wall {
+                    return Err(StorageError::Corrupt("duplicate hlc.wall_ms".into()));
+                }
+                match elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt hlc.wall_ms: {e}")))?
+                {
+                    bson::raw::RawBsonRef::Int64(v) if v >= 0 => {}
+                    bson::raw::RawBsonRef::Int32(v) if v >= 0 => {}
+                    _ => return Err(StorageError::Corrupt("invalid hlc.wall_ms".into())),
+                }
+                has_wall = true;
+            }
+            "counter" => {
+                if has_counter {
+                    return Err(StorageError::Corrupt("duplicate hlc.counter".into()));
+                }
+                match elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt hlc.counter: {e}")))?
+                {
+                    bson::raw::RawBsonRef::Int32(v) if u16::try_from(v).is_ok() => {}
+                    bson::raw::RawBsonRef::Int64(v) if u16::try_from(v).is_ok() => {}
+                    _ => return Err(StorageError::Corrupt("invalid hlc.counter".into())),
+                }
+                has_counter = true;
+            }
+            _ => {}
+        }
+    }
+    if has_wall && has_counter {
+        Ok(())
+    } else {
+        Err(StorageError::Corrupt("missing hlc fields".into()))
+    }
+}
+
+fn validate_raw_epoch(val: bson::raw::RawBsonRef<'_>) -> Result<()> {
+    match val {
+        bson::raw::RawBsonRef::String(s) if kimmy_core::Epoch::from_hex(s).is_some() => Ok(()),
+        bson::raw::RawBsonRef::Binary(b)
+            if b.subtype == bson::spec::BinarySubtype::Generic
+                && b.bytes.len() == kimmy_core::Epoch::LEN =>
+        {
+            Ok(())
+        }
+        _ => Err(StorageError::Corrupt("invalid epoch in vector record".into())),
+    }
+}
+
+fn validate_raw_stamp(doc: &bson::RawDocument) -> Result<()> {
+    let mut has_hlc = false;
+    let mut has_node = false;
+    let mut has_epoch = false;
+    for elem in doc.iter_elements() {
+        let elem = elem.map_err(|e| StorageError::Corrupt(format!("corrupt stamp bson: {e}")))?;
+        match elem.key().as_str() {
+            "hlc" => {
+                if has_hlc {
+                    return Err(StorageError::Corrupt("duplicate stamp.hlc".into()));
+                }
+                let bson::raw::RawBsonRef::Document(hlc) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt stamp.hlc: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("stamp.hlc must be a document".into()));
+                };
+                validate_raw_hlc(hlc)?;
+                has_hlc = true;
+            }
+            "node" => {
+                if has_node {
+                    return Err(StorageError::Corrupt("duplicate stamp.node".into()));
+                }
+                let bson::raw::RawBsonRef::String(s) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt stamp.node: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("stamp.node must be a string".into()));
+                };
+                s.parse::<kimmy_core::NodeId>()
+                    .map_err(|_| StorageError::Corrupt("invalid stamp.node".into()))?;
+                has_node = true;
+            }
+            "epoch" => {
+                if has_epoch {
+                    return Err(StorageError::Corrupt("duplicate stamp.epoch".into()));
+                }
+                let val = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt stamp.epoch: {e}")))?;
+                validate_raw_epoch(val)?;
+                has_epoch = true;
+            }
+            _ => {}
+        }
+    }
+    if has_hlc && has_node && has_epoch {
+        Ok(())
+    } else {
+        Err(StorageError::Corrupt("missing stamp fields".into()))
+    }
+}
+
+fn validate_raw_text_fp(val: bson::raw::RawBsonRef<'_>) -> Result<()> {
+    match val {
+        bson::raw::RawBsonRef::Null => Ok(()),
+        bson::raw::RawBsonRef::Binary(b)
+            if b.subtype == bson::spec::BinarySubtype::Generic && b.bytes.len() == 16 =>
+        {
+            Ok(())
+        }
+        bson::raw::RawBsonRef::Array(arr) => {
+            let mut count = 0usize;
+            for item in arr.into_iter() {
+                let ok = match item
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt text_fp array: {e}")))?
+                {
+                    bson::raw::RawBsonRef::Int32(v) => u8::try_from(v).is_ok(),
+                    bson::raw::RawBsonRef::Int64(v) => u8::try_from(v).is_ok(),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(StorageError::Corrupt("invalid byte in text_fp array".into()));
+                }
+                count += 1;
+            }
+            if count == 16 {
+                Ok(())
+            } else {
+                Err(StorageError::Corrupt("text_fp array must have 16 bytes".into()))
+            }
+        }
+        _ => Err(StorageError::Corrupt("invalid text_fp in vector record".into())),
+    }
+}
+
+fn parse_raw_doc_id(doc: &bson::RawDocument) -> Result<RawDocId<'_>> {
+    let mut iter = doc.iter_elements();
+    let elem = iter
+        .next()
+        .ok_or_else(|| StorageError::Corrupt("empty DocId document".into()))?
+        .map_err(|e| StorageError::Corrupt(format!("corrupt DocId bson: {e}")))?;
+    if iter.next().is_some() {
+        return Err(StorageError::Corrupt("DocId document has multiple variants".into()));
+    }
+    let val =
+        elem.value().map_err(|e| StorageError::Corrupt(format!("corrupt DocId value: {e}")))?;
+    match elem.key().as_str() {
+        "ObjectId" => match val {
+            bson::raw::RawBsonRef::ObjectId(oid) => Ok(RawDocId::ObjectId(oid)),
+            _ => Err(StorageError::Corrupt("DocId::ObjectId expects ObjectId".into())),
+        },
+        "String" => match val {
+            bson::raw::RawBsonRef::String(s) => Ok(RawDocId::String(s)),
+            _ => Err(StorageError::Corrupt("DocId::String expects String".into())),
+        },
+        "Int64" => match val {
+            bson::raw::RawBsonRef::Int64(v) => Ok(RawDocId::Int64(v)),
+            bson::raw::RawBsonRef::Int32(v) => Ok(RawDocId::Int64(i64::from(v))),
+            _ => Err(StorageError::Corrupt("DocId::Int64 expects integer".into())),
+        },
+        "Binary" => {
+            let bson::raw::RawBsonRef::Document(inner) = val else {
+                return Err(StorageError::Corrupt("DocId::Binary expects document".into()));
+            };
+            let mut subtype: Option<u8> = None;
+            let mut bytes: Option<&[u8]> = None;
+            for field in inner.iter_elements() {
+                let field = field
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt DocId::Binary: {e}")))?;
+                match field.key().as_str() {
+                    "subtype" => {
+                        if subtype.is_some() {
+                            return Err(StorageError::Corrupt(
+                                "duplicate DocId::Binary.subtype".into(),
+                            ));
+                        }
+                        let v = match field.value().map_err(|e| {
+                            StorageError::Corrupt(format!("corrupt DocId::Binary.subtype: {e}"))
+                        })? {
+                            bson::raw::RawBsonRef::Int32(n) => u8::try_from(n).ok(),
+                            bson::raw::RawBsonRef::Int64(n) => u8::try_from(n).ok(),
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            StorageError::Corrupt("invalid DocId::Binary.subtype".into())
+                        })?;
+                        subtype = Some(v);
+                    }
+                    "bytes" => {
+                        if bytes.is_some() {
+                            return Err(StorageError::Corrupt(
+                                "duplicate DocId::Binary.bytes".into(),
+                            ));
+                        }
+                        let bson::raw::RawBsonRef::Binary(b) = field.value().map_err(|e| {
+                            StorageError::Corrupt(format!("corrupt DocId::Binary.bytes: {e}"))
+                        })?
+                        else {
+                            return Err(StorageError::Corrupt(
+                                "DocId::Binary.bytes expects binary".into(),
+                            ));
+                        };
+                        if b.subtype != bson::spec::BinarySubtype::Generic {
+                            return Err(StorageError::Corrupt(
+                                "DocId::Binary.bytes expects generic binary subtype".into(),
+                            ));
+                        }
+                        bytes = Some(b.bytes);
+                    }
+                    _ => {}
+                }
+            }
+            match (subtype, bytes) {
+                (Some(subtype), Some(bytes)) => Ok(RawDocId::Binary { subtype, bytes }),
+                _ => Err(StorageError::Corrupt("missing DocId::Binary fields".into())),
+            }
+        }
+        "Decimal128" => {
+            let bson::raw::RawBsonRef::Binary(b) = val else {
+                return Err(StorageError::Corrupt("DocId::Decimal128 expects binary".into()));
+            };
+            if b.subtype != bson::spec::BinarySubtype::Generic {
+                return Err(StorageError::Corrupt(
+                    "DocId::Decimal128 expects generic binary subtype".into(),
+                ));
+            }
+            let id = kimmy_core::Decimal128Id::from_bytes(b.bytes).ok_or_else(|| {
+                StorageError::Corrupt("invalid canonical Decimal128 DocId".into())
+            })?;
+            Ok(RawDocId::Decimal128(id))
+        }
+        other => Err(StorageError::Corrupt(format!("unknown DocId variant `{other}`"))),
+    }
+}
+
+/// Parse and validate a raw BSON document as a [`VectorRecord`] in a single
+/// pass with zero allocations.
+///
+/// Returns `Ok(None)` for a valid empty-set record (`vector` is empty),
+/// `Ok(Some(RawVector))` for a valid non-empty vector record, and `Err(...)`
+/// for any document that does not conform to [`VectorRecord`]'s schema.
+fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<RawVector<'a>>> {
+    let raw_doc = bson::RawDocument::from_bytes(body)
+        .map_err(|e| StorageError::Corrupt(format!("corrupt BSON document: {e}")))?;
+
+    let mut seen: u16 = 0;
+    let mut stored_id_str: Option<&'a str> = None;
+    let mut source: Option<RawDocId<'a>> = None;
+    let mut chunk: Option<u32> = None;
+    let mut vector: Option<&'a bson::RawArray> = None;
+
+    for elem in raw_doc.iter_elements() {
+        let elem = elem.map_err(|e| StorageError::Corrupt(format!("corrupt BSON element: {e}")))?;
+        match elem.key().as_str() {
+            "_id" => {
+                if elem.element_type() == bson::spec::ElementType::String {
+                    let bson::raw::RawBsonRef::String(s) = elem
+                        .value()
+                        .map_err(|e| StorageError::Corrupt(format!("corrupt `_id`: {e}")))?
+                    else {
+                        return Err(StorageError::Corrupt("corrupt `_id`".into()));
+                    };
+                    stored_id_str = Some(s);
+                }
+            }
+            "source" => {
+                mark_field(&mut seen, VF_SOURCE, "source")?;
+                let bson::raw::RawBsonRef::Document(doc) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`source` must be a document".into()));
+                };
+                source = Some(parse_raw_doc_id(doc)?);
+            }
+            "chunk" => {
+                mark_field(&mut seen, VF_CHUNK, "chunk")?;
+                let val = match elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `chunk`: {e}")))?
+                {
+                    bson::raw::RawBsonRef::Int32(v) => u32::try_from(v).ok(),
+                    bson::raw::RawBsonRef::Int64(v) => u32::try_from(v).ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| StorageError::Corrupt("`chunk` must be a u32".into()))?;
+                chunk = Some(val);
+            }
+            "source_hlc" => {
+                mark_field(&mut seen, VF_SOURCE_HLC, "source_hlc")?;
+                let bson::raw::RawBsonRef::Document(doc) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source_hlc`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`source_hlc` must be a document".into()));
+                };
+                validate_raw_hlc(doc)?;
+            }
+            "source_node" => {
+                mark_field(&mut seen, VF_SOURCE_NODE, "source_node")?;
+                let bson::raw::RawBsonRef::String(s) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source_node`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`source_node` must be a string".into()));
+                };
+                s.parse::<kimmy_core::NodeId>()
+                    .map_err(|_| StorageError::Corrupt("invalid `source_node`".into()))?;
+            }
+            "source_epoch" => {
+                mark_field(&mut seen, VF_SOURCE_EPOCH, "source_epoch")?;
+                let val = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source_epoch`: {e}")))?;
+                validate_raw_epoch(val)?;
+            }
+            "source_lives" => {
+                mark_field(&mut seen, VF_SOURCE_LIVES, "source_lives")?;
+                let bson::raw::RawBsonRef::Array(arr) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source_lives`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`source_lives` must be an array".into()));
+                };
+                for item in arr.into_iter() {
+                    let bson::raw::RawBsonRef::Document(stamp_doc) = item.map_err(|e| {
+                        StorageError::Corrupt(format!("corrupt `source_lives` entry: {e}"))
+                    })?
+                    else {
+                        return Err(StorageError::Corrupt(
+                            "`source_lives` entries must be documents".into(),
+                        ));
+                    };
+                    validate_raw_stamp(stamp_doc)?;
+                }
+            }
+            "marker" => {
+                mark_field(&mut seen, VF_MARKER, "marker")?;
+                let bson::raw::RawBsonRef::Boolean(_) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `marker`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`marker` must be a boolean".into()));
+                };
+            }
+            "set" => {
+                mark_field(&mut seen, VF_SET, "set")?;
+                let bson::raw::RawBsonRef::Document(doc) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `set`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`set` must be a document".into()));
+                };
+                validate_raw_hlc(doc)?;
+            }
+            "vector" => {
+                mark_field(&mut seen, VF_VECTOR, "vector")?;
+                let bson::raw::RawBsonRef::Array(arr) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `vector`: {e}")))?
+                else {
+                    return Err(StorageError::Corrupt("`vector` must be an array".into()));
+                };
+                vector = Some(arr);
+            }
+            "text" => {
+                mark_field(&mut seen, VF_TEXT, "text")?;
+                if elem.element_type() != bson::spec::ElementType::String {
+                    return Err(StorageError::Corrupt("`text` must be a string".into()));
+                }
+            }
+            "config" => {
+                mark_field(&mut seen, VF_CONFIG, "config")?;
+                if !matches!(
+                    elem.element_type(),
+                    bson::spec::ElementType::Int64
+                        | bson::spec::ElementType::Int32
+                        | bson::spec::ElementType::Null
+                ) {
+                    return Err(StorageError::Corrupt("`config` must be int64 or null".into()));
+                }
+            }
+            "source_oldest" => {
+                mark_field(&mut seen, VF_SOURCE_OLDEST, "source_oldest")?;
+                match elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `source_oldest`: {e}")))?
+                {
+                    bson::raw::RawBsonRef::Null => {}
+                    bson::raw::RawBsonRef::Document(doc) => validate_raw_hlc(doc)?,
+                    _ => {
+                        return Err(StorageError::Corrupt(
+                            "`source_oldest` must be null or a document".into(),
+                        ));
+                    }
+                }
+            }
+            "text_fp" => {
+                mark_field(&mut seen, VF_TEXT_FP, "text_fp")?;
+                let val = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `text_fp`: {e}")))?;
+                validate_raw_text_fp(val)?;
+            }
+            _ => {}
+        }
+    }
+
+    if (seen & VF_REQUIRED) != VF_REQUIRED {
+        return Err(StorageError::Corrupt("missing required VectorRecord fields".into()));
+    }
+
+    let vector = vector.expect("VF_VECTOR checked");
+    // O(1) empty-set detection matching `VectorRecord::is_empty_set()`, plus a
+    // quick type sanity check on the first element so obvious junk like
+    // `vector: ["bad"]` is rejected even when callers only count rows.
+    match vector.into_iter().next() {
+        None => return Ok(None),
+        Some(Ok(
+            bson::raw::RawBsonRef::Double(_)
+            | bson::raw::RawBsonRef::Int32(_)
+            | bson::raw::RawBsonRef::Int64(_),
+        )) => {}
+        Some(Ok(other)) => {
+            return Err(StorageError::Corrupt(format!(
+                "non-numeric first element {:?} in `vector`",
+                other.element_type()
+            )));
+        }
+        Some(Err(e)) => {
+            return Err(StorageError::Corrupt(format!("corrupt `vector` array: {e}")));
+        }
+    }
+
+    Ok(Some(RawVector {
+        stored_key,
+        stored_id_str,
+        source: source.expect("VF_SOURCE checked"),
+        chunk: chunk.expect("VF_CHUNK checked"),
+        vector,
+    }))
 }
 
 /// How a live record of a vector shadow stamped above a sweep's floor is classified under Rules 1
@@ -3725,5 +4643,316 @@ mod tests {
     fn a_record_of_another_document_is_refused_in_a_debug_build() {
         let (x, y) = x_and_y();
         let _ = VectorWrite::encode(&x, &ChunkSource::from(&x), &[chunk_of(&y, 0, AT, "y")]);
+    }
+
+    #[test]
+    fn raw_vector_scan_matches_for_each_vector_across_all_doc_id_variants_and_wire_forms() {
+        let (engine, shadow, _dir) = with_vectors();
+        let oid = bson::oid::ObjectId::new();
+        let dec = DocId::try_from_bson(&bson::Bson::Decimal128("12.345".parse().unwrap())).unwrap();
+        let life = kimmy_core::Stamp::new(
+            Hlc::new(50, 1),
+            kimmy_core::NodeId::from_bytes([7; 16]),
+            kimmy_core::Epoch::from_u64(9),
+        );
+        let cases = [
+            (DocId::ObjectId(oid), Some(Hlc::new(5, 1)), Some([0xAA; 16]), Some(u64::MAX)),
+            (DocId::String("doc-alpha".into()), None, None, None),
+            (DocId::Int64(-42), Some(Hlc::new(9, 2)), None, Some(123)),
+            (DocId::Binary { subtype: 4, bytes: vec![1, 2, 3, 4] }, None, Some([0x11; 16]), None),
+            (dec, Some(Hlc::new(11, 0)), None, Some(0)),
+        ];
+        for (idx, (source, oldest, text_fp, cfg)) in cases.iter().enumerate() {
+            let rec = VectorRecord {
+                source: source.clone(),
+                chunk: idx as u32,
+                source_hlc: Hlc::new(100 + idx as u64, 3),
+                source_node: kimmy_core::NodeId::from_bytes([idx as u8 + 1; 16]),
+                source_epoch: kimmy_core::Epoch::from_u64(idx as u64 + 2),
+                source_lives: Vec::new(),
+                marker: false,
+                set: Hlc::new(200 + idx as u64, 0),
+                vector: vec![idx as f32 + 0.5, -1.25],
+                text: format!("text-{idx}"),
+                config: *cfg,
+                source_oldest: *oldest,
+                text_fp: *text_fp,
+            };
+            engine.put_vectors(&shadow, source, &[rec]).unwrap();
+        }
+
+        // Also test a record serialized with binary Epoch (via serialize_to_vec)
+        // and non-empty `source_lives` directly through `parse_raw_vector`.
+        let binary_epoch_rec = VectorRecord {
+            source: DocId::String("bin-epoch".into()),
+            chunk: 7,
+            source_hlc: Hlc::new(300, 1),
+            source_node: kimmy_core::NodeId::from_bytes([9; 16]),
+            source_epoch: kimmy_core::Epoch::from_u64(42),
+            source_lives: vec![life],
+            marker: true,
+            set: Hlc::new(301, 0),
+            vector: vec![1.0, 2.0, 3.0],
+            text: "field-policy chunk".into(),
+            config: Some(999),
+            source_oldest: Some(Hlc::new(50, 0)),
+            text_fp: Some([0x55; 16]),
+        };
+        let raw_bytes = bson::serialize_to_vec(&binary_epoch_rec).unwrap();
+        let parsed = parse_raw_vector(b"k", &raw_bytes).unwrap().expect("non-empty");
+        assert_eq!(parsed.source(), binary_epoch_rec.source);
+        assert_eq!(parsed.chunk(), 7);
+        let mut buf = Vec::new();
+        assert!(parsed.decode_vector_into(Some(3), &mut buf).unwrap());
+        assert_eq!(buf, vec![1.0, 2.0, 3.0]);
+
+        // Empty-set record in the shadow is silently skipped by both scans.
+        let empty_source = DocId::Int64(999);
+        let empty_rec = VectorRecord::empty_set(
+            empty_source.clone(),
+            life,
+            Hlc::new(500, 0),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        engine.put_vectors(&shadow, &empty_source, &[empty_rec]).unwrap();
+
+        let mut expected = Vec::new();
+        engine
+            .for_each_vector(&shadow, WalkScope::Request, |id, r| {
+                let DocId::String(k) = id else { panic!("expected string chunk key") };
+                expected.push((k.clone(), r.source, r.chunk, r.vector));
+                Ok(true)
+            })
+            .unwrap();
+
+        let mut got = Vec::new();
+        let mut scratch = Vec::new();
+        engine
+            .for_each_vector_raw(&shadow, WalkScope::Request, |raw| {
+                assert!(raw.decode_vector_into(Some(2), &mut scratch)?);
+                got.push((
+                    raw.stored_id_str().unwrap().to_owned(),
+                    raw.source(),
+                    raw.chunk(),
+                    scratch.clone(),
+                ));
+                Ok(true)
+            })
+            .unwrap();
+
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn raw_vector_rejects_malformed_docs_and_skips_them_cleanly() {
+        let (engine, shadow, _dir) = with_vectors();
+        engine.put_vectors(&shadow, &DocId::Int64(1), &[record(0, 10, "valid")]).unwrap();
+
+        let valid_doc = bson::serialize_to_document(&record(0, 10, "valid")).unwrap();
+        // Missing each required field one at a time.
+        for field in [
+            "source",
+            "chunk",
+            "source_hlc",
+            "source_node",
+            "source_epoch",
+            "source_lives",
+            "set",
+            "vector",
+            "text",
+            "source_oldest",
+            "text_fp",
+        ] {
+            let mut missing = valid_doc.clone();
+            missing.remove(field);
+            let bytes = bson::serialize_to_vec(&missing).unwrap();
+            assert!(parse_raw_vector(b"k", &bytes).is_err(), "missing `{field}` must be rejected");
+        }
+
+        // Invalid field types and out-of-range values.
+        let mut bad_chunk = valid_doc.clone();
+        bad_chunk.insert("chunk", -1i32);
+        let mut bad_chunk_hi = valid_doc.clone();
+        bad_chunk_hi.insert("chunk", i64::from(u32::MAX) + 1);
+        let mut bad_marker = valid_doc.clone();
+        bad_marker.insert("marker", "yes");
+        let mut bad_config = valid_doc.clone();
+        bad_config.insert("config", "not-int64");
+        let mut bad_vec_elem = valid_doc.clone();
+        bad_vec_elem.insert("vector", vec![bson::Bson::String("bad".into())]);
+        let mut bad_vec_late = valid_doc.clone();
+        bad_vec_late
+            .insert("vector", vec![bson::Bson::Double(1.0), bson::Bson::String("bad".into())]);
+        let mut bad_source = valid_doc.clone();
+        bad_source.insert("source", bson::doc! { "Unknown": 1 });
+
+        for (label, doc) in [
+            ("negative chunk", bad_chunk),
+            ("overflow chunk", bad_chunk_hi),
+            ("bad marker", bad_marker),
+            ("bad config", bad_config),
+            ("bad first vector elem", bad_vec_elem),
+            ("bad source variant", bad_source),
+        ] {
+            let bytes = bson::serialize_to_vec(&doc).unwrap();
+            assert!(parse_raw_vector(b"k", &bytes).is_err(), "{label} must be rejected");
+        }
+
+        // Empty-set records (both `marker: false` and `marker: true`) parse as `Ok(None)`, not `Err`.
+        let empty_plain = VectorRecord::empty_set(
+            DocId::Int64(1),
+            kimmy_core::Stamp::new(
+                Hlc::new(20, 0),
+                kimmy_core::NodeId::from_bytes([0; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
+            Hlc::new(20, 0),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        let empty_marker = VectorRecord::cleanup_marker(
+            DocId::Int64(1),
+            kimmy_core::Stamp::new(
+                Hlc::new(21, 0),
+                kimmy_core::NodeId::from_bytes([0; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
+            Hlc::new(21, 0),
+            Vec::new(),
+        );
+        for (label, empty_rec) in
+            [("plain empty_set", empty_plain), ("cleanup_marker", empty_marker)]
+        {
+            let bytes = bson::serialize_to_vec(&empty_rec).unwrap();
+            assert!(
+                parse_raw_vector(b"k", &bytes).unwrap().is_none(),
+                "{label} must parse as Ok(None)"
+            );
+        }
+
+        // Non-Generic binary subtypes must be rejected in all 4 binary positions,
+        // matching bson::deserialize_from_slice::<VectorRecord>.
+        let non_generic = |bytes: Vec<u8>| {
+            bson::Bson::Binary(bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes })
+        };
+        let mut bad_epoch_sub = valid_doc.clone();
+        bad_epoch_sub.insert("source_epoch", non_generic(vec![0u8; kimmy_core::Epoch::LEN]));
+        let mut bad_text_fp_sub = valid_doc.clone();
+        bad_text_fp_sub.insert("text_fp", non_generic(vec![0xAA; 16]));
+        let mut bad_bin_id_sub = valid_doc.clone();
+        bad_bin_id_sub.insert(
+            "source",
+            bson::doc! { "Binary": { "subtype": 4i32, "bytes": non_generic(vec![1; 16]) } },
+        );
+        let dec = DocId::try_from_bson(&bson::Bson::Decimal128("1.5".parse().unwrap())).unwrap();
+        let DocId::Decimal128(dec_id) = dec else { panic!("decimal") };
+        let mut bad_dec_id_sub = valid_doc.clone();
+        bad_dec_id_sub
+            .insert("source", bson::doc! { "Decimal128": non_generic(dec_id.to_bytes().to_vec()) });
+        for (label, doc) in [
+            ("non-generic source_epoch", bad_epoch_sub),
+            ("non-generic text_fp", bad_text_fp_sub),
+            ("non-generic DocId::Binary.bytes", bad_bin_id_sub),
+            ("non-generic DocId::Decimal128", bad_dec_id_sub),
+        ] {
+            let bytes = bson::serialize_to_vec(&doc).unwrap();
+            assert!(
+                bson::deserialize_from_slice::<VectorRecord>(&bytes).is_err(),
+                "serde baseline rejects {label}"
+            );
+            assert!(parse_raw_vector(b"k", &bytes).is_err(), "{label} must be rejected");
+        }
+
+        // Non-numeric element after element 0 fails both `decode_vector_into` and `validate_vector`.
+        let late_bytes = bson::serialize_to_vec(&bad_vec_late).unwrap();
+        let parsed = parse_raw_vector(b"k", &late_bytes).unwrap().unwrap();
+        let mut buf = Vec::new();
+        assert!(parsed.decode_vector_into(Some(2), &mut buf).is_err());
+        assert!(parsed.validate_vector().is_err());
+
+        // Int32 and Int64 elements decode and validate cleanly; early dim mismatch returns Ok(false).
+        let mut mixed_num = valid_doc;
+        mixed_num.insert(
+            "vector",
+            vec![bson::Bson::Double(1.5), bson::Bson::Int32(2), bson::Bson::Int64(-3)],
+        );
+        let mixed_bytes = bson::serialize_to_vec(&mixed_num).unwrap();
+        let parsed = parse_raw_vector(b"k", &mixed_bytes).unwrap().unwrap();
+        assert!(parsed.validate_vector().is_ok());
+        assert!(!parsed.decode_vector_into(Some(2), &mut buf).unwrap());
+        assert!(!parsed.decode_vector_into(Some(4), &mut buf).unwrap());
+        assert!(parsed.decode_vector_into(Some(3), &mut buf).unwrap());
+        assert_eq!(buf, vec![1.5, 2.0, -3.0]);
+
+        // Inserting arbitrary user junk into the shadow does not fail raw scan.
+        engine.insert(&shadow, bson::doc! { "_id": "junk", "foo": "bar" }).unwrap();
+        let mut count = 0;
+        engine
+            .for_each_vector_raw(&shadow, WalkScope::Request, |_| {
+                count += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn get_vectors_by_ids_returns_live_non_empty_records_in_order() {
+        let (engine, shadow, _dir) = with_vectors();
+        let a = DocId::Int64(1);
+        let b = DocId::Int64(2);
+        let empty = DocId::Int64(3);
+        let c = DocId::Int64(4);
+        let mut r2 = record(0, 10, "two");
+        r2.source = b.clone();
+        let mut r4 = record(0, 10, "four");
+        r4.source = c.clone();
+        engine.put_vectors(&shadow, &a, &[record(0, 10, "one")]).unwrap();
+        engine.put_vectors(&shadow, &b, &[r2]).unwrap();
+        engine.put_vectors(&shadow, &c, &[r4]).unwrap();
+        let empty_rec = VectorRecord::empty_set(
+            empty.clone(),
+            kimmy_core::Stamp::new(
+                Hlc::new(20, 0),
+                kimmy_core::NodeId::from_bytes([0; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
+            Hlc::new(20, 0),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        engine.put_vectors(&shadow, &empty, &[empty_rec]).unwrap();
+        // A malformed non-VectorRecord document in the shadow must yield `None`,
+        // not fail the whole batch with an error.
+        let id_junk = DocId::String("junk#0".into());
+        engine.insert(&shadow, bson::doc! { "_id": "junk#0", "not": "a vector record" }).unwrap();
+
+        let id_a = VectorRecord::id(&ChunkSource::from(&a), 0);
+        let id_b = VectorRecord::id(&ChunkSource::from(&b), 0);
+        let id_empty = VectorRecord::id(&ChunkSource::from(&empty), 0);
+        let id_c = VectorRecord::id(&ChunkSource::from(&c), 0);
+        let id_missing = DocId::String("missing#0".into());
+
+        // Tombstone `id_b` and verify `get_vectors_by_ids` returns `None` for it.
+        assert!(engine.delete(&shadow, &id_b).unwrap());
+
+        assert!(engine.get_vectors_by_ids(&shadow, &[]).unwrap().is_empty());
+        let batch = engine
+            .get_vectors_by_ids(&shadow, &[id_missing, id_a, id_b, id_empty, id_junk, id_c])
+            .unwrap();
+        assert_eq!(batch.len(), 6);
+        assert!(batch[0].is_none());
+        assert_eq!(batch[1].as_ref().map(|r| r.text.as_str()), Some("one"));
+        assert!(batch[2].is_none());
+        assert!(batch[3].is_none());
+        assert!(batch[4].is_none());
+        assert_eq!(batch[5].as_ref().map(|r| r.text.as_str()), Some("four"));
     }
 }

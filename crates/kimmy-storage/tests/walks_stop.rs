@@ -90,6 +90,8 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // The changes held under a mark at or below a removal's time, which a
     // webhook's drop notice waits for.
     "sync::Engine::held_stamps_through",
+    // Raw-BSON scan and snapshot-consistent hydration of a shadow collection's vectors.
+    "vectors::Engine::scan_vectors_and_hydrate",
     // Where a change stream starts, and what it replays.
     "watch::Engine::first_arrival_at_or_after",
     "watch::Engine::first_arrival_stamped_after",
@@ -988,6 +990,7 @@ const DELEGATES: &[(&str, &str)] = &[
     ("index::Engine::unkeyed_count", "holders_of"),
     // A shadow collection's vectors, decoded from its documents.
     ("vectors::Engine::for_each_vector", "Engine::for_each_doc"),
+    ("vectors::Engine::for_each_vector_raw", "Engine::scan_vectors_and_hydrate"),
     // The oplog window a peer is served, in each of its forms. The last one
     // reads by the arrival index's keys or linearly, both stop-aware; the
     // linear walk is named because every window can end up in it.

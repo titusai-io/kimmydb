@@ -1092,10 +1092,10 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/vectors.rs::classify_shadow_record",
     "kimmy-storage/src/vectors.rs::decode_vector",
     "kimmy-storage/src/vectors.rs::for_each_vector",
+    "kimmy-storage/src/vectors.rs::hydrate_vector_record",
     "kimmy-storage/src/vectors.rs::names",
     "kimmy-storage/src/vectors.rs::read",
     "kimmy-storage/src/vectors_owed.rs::pay_vectors_owed_batch",
-    "kimmy-vector/src/index.rs::load_record",
     "kimmy-vector/src/search.rs::hydrate_winners",
 ];
 

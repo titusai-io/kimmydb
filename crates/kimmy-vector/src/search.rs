@@ -74,6 +74,30 @@ thread_local! {
     pub(crate) static SCAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Compact candidate held during an exact scan so full `VectorRecord`s
+/// (including `text`) are hydrated only for the winning `<= k` rows inside the
+/// same read transaction.
+struct ExactCandidate {
+    stored_key: Vec<u8>,
+    source: DocId,
+    chunk: u32,
+    score: f32,
+}
+
+impl Rankable for ExactCandidate {
+    fn score(&self) -> f32 {
+        self.score
+    }
+
+    fn source(&self) -> &DocId {
+        &self.source
+    }
+
+    fn chunk(&self) -> u32 {
+        self.chunk
+    }
+}
+
 /// [`vector_search`], stopped at `deadline` with
 /// [`VectorError::DeadlineExceeded`] (ADR-245). For the scan that answers a
 /// search of a collection whose graph is being built: it holds a thread for
@@ -88,43 +112,89 @@ pub fn vector_search_until(
     allowed: Option<&HashSet<DocId>>,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<Hit>> {
-    let mut top = TopK::new(options);
-    let mut read = 0usize;
-    let mut late = false;
+    struct ScanState {
+        top: TopK<ExactCandidate>,
+        scratch: Vec<f32>,
+        read: usize,
+        late: bool,
+    }
 
-    engine.for_each_vector(shadow, kimmy_storage::WalkScope::Request, |_, record| {
-        read += 1;
-        #[cfg(test)]
-        SCAN_ROWS.with(|n| n.set(n.get() + 1));
-        if read.is_multiple_of(DEADLINE_STRIDE)
-            && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        {
-            late = true;
-            return Ok(false);
-        }
-        // A dimension mismatch means this vector was written under a different
-        // model. Scoring it would produce a meaningless number rather than an
-        // error, so it is skipped.
-        if record.vector.len() != query.len() {
-            return Ok(true);
-        }
-        if !admitted(allowed, &record) {
-            return Ok(true);
-        }
-        top.offer(Hit {
-            score: similarity(query, &record.vector, options.metric),
-            id: record.source,
-            chunk: record.chunk,
-            text: record.text,
-            source_oldest: record.source_oldest,
-        });
-        Ok(true)
-    })?;
+    let state = ScanState {
+        top: TopK::new(options),
+        scratch: Vec::with_capacity(query.len()),
+        read: 0,
+        late: false,
+    };
+
+    let (late, hydrated) = engine.scan_vectors_and_hydrate(
+        shadow,
+        kimmy_storage::WalkScope::Request,
+        state,
+        |state, raw| {
+            state.read += 1;
+            #[cfg(test)]
+            SCAN_ROWS.with(|n| n.set(n.get() + 1));
+            if state.read.is_multiple_of(DEADLINE_STRIDE)
+                && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                state.late = true;
+                return Ok(false);
+            }
+            if !raw.is_admitted(allowed) {
+                return Ok(true);
+            }
+            // A dimension mismatch means this vector was written under a different
+            // model. Scoring it would produce a meaningless number rather than an
+            // error, so it is skipped.
+            match raw.decode_vector_into(Some(query.len()), &mut state.scratch) {
+                Ok(true) => {}
+                Ok(false) => return Ok(true),
+                Err(e) => {
+                    tracing::warn!(
+                        collection = %shadow.name,
+                        document = %raw.display_id(),
+                        error = %e,
+                        "skipping a document in a vector collection that is not a vector record"
+                    );
+                    return Ok(true);
+                }
+            }
+            let score = similarity(query, &state.scratch, options.metric);
+            if !state.top.would_consider(score) {
+                return Ok(true);
+            }
+            state.top.offer(ExactCandidate {
+                stored_key: raw.stored_key().to_vec(),
+                source: raw.source(),
+                chunk: raw.chunk(),
+                score,
+            });
+            Ok(true)
+        },
+        |state| {
+            if state.late {
+                return Ok((true, Vec::new()));
+            }
+            let winners: Vec<(Vec<u8>, f32)> =
+                state.top.into_items().into_iter().map(|c| (c.stored_key, c.score)).collect();
+            Ok((false, winners))
+        },
+    )?;
 
     if late {
         return Err(VectorError::DeadlineExceeded);
     }
-    Ok(top.into_hits())
+
+    Ok(hydrated
+        .into_iter()
+        .map(|(score, record)| Hit {
+            id: record.source,
+            score,
+            chunk: record.chunk,
+            text: record.text,
+            source_oldest: record.source_oldest,
+        })
+        .collect())
 }
 
 /// Whether `vector` can be scored without overflowing: its squared length,
@@ -323,6 +393,22 @@ impl<T: Rankable> TopK<T> {
             ranked: BTreeMap::new(),
             per_doc: HashMap::new(),
         }
+    }
+
+    /// Fast pre-check before allocating an owned candidate: returns `false`
+    /// when `k == 0` or the set is full and `score` is strictly below the
+    /// current worst score.
+    pub(crate) fn would_consider(&self, score: f32) -> bool {
+        if self.k == 0 {
+            return false;
+        }
+        if self.ranked.len() >= self.k
+            && let Some((worst, _)) = self.ranked.first_key_value()
+            && score < worst.score
+        {
+            return false;
+        }
+        true
     }
 
     /// Consider one item. It is kept only if it belongs in the answer so far.
@@ -1062,6 +1148,21 @@ mod tests {
         assert_eq!(forwards, backwards);
         assert_eq!(ids(&forwards), vec![1, 1, 2]);
         assert_eq!(forwards[0].chunk, 0);
+    }
+
+    #[test]
+    fn exact_scan_considers_later_visited_tie_at_top_k_floor() {
+        // In `DOCS` key order, `"1#10"` sorts before `"1#2"`, so chunk 10 fills
+        // the `k = 1` slot first. Chunk 2 arrives later with an identical score
+        // and a smaller chunk number, so `TopK::would_consider` must admit the
+        // tie (`score == worst.score`) and let chunk 2 displace chunk 10.
+        let (engine, shadow, _dir) =
+            setup(&[(1, 10, [1.0, 0.0], "chunk ten"), (1, 2, [1.0, 0.0], "chunk two")]);
+        let options = SearchOptions { k: 1, per_document: 1, ..Default::default() };
+        let hits = vector_search(&engine, &shadow, &[1.0, 0.0], &options, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk, 2);
+        assert_eq!(hits[0].text, "chunk two");
     }
 
     #[test]

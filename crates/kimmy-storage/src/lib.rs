@@ -654,7 +654,7 @@ pub use sync::{
 pub use vector_source::{
     SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
 };
-pub use vectors::{RescanPut, VectorWrite, VectorsOff};
+pub use vectors::{RawVector, RescanPut, VectorWrite, VectorsOff};
 pub use watch::{
     ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Reader,
     ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,

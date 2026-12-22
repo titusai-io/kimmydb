@@ -655,26 +655,93 @@ pub fn similarity(a: &[f32], b: &[f32], metric: crate::vector_meta::Metric) -> f
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        sum += x * y;
+    }
+    sum
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let denominator = norm(a) * norm(b);
+    let n = a.len().min(b.len());
+    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
+    let (mut dot0, mut dot1, mut dot2, mut dot3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut na0, mut na1, mut na2, mut na3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut nb0, mut nb1, mut nb2, mut nb3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        let (a0, a1, a2, a3) = (ac[0], ac[1], ac[2], ac[3]);
+        let (b0, b1, b2, b3) = (bc[0], bc[1], bc[2], bc[3]);
+        dot0 += a0 * b0;
+        dot1 += a1 * b1;
+        dot2 += a2 * b2;
+        dot3 += a3 * b3;
+        na0 += a0 * a0;
+        na1 += a1 * a1;
+        na2 += a2 * a2;
+        na3 += a3 * a3;
+        nb0 += b0 * b0;
+        nb1 += b1 * b1;
+        nb2 += b2 * b2;
+        nb3 += b3 * b3;
+    }
+    let mut dot_sum = (dot0 + dot1) + (dot2 + dot3);
+    let mut na_sum = (na0 + na1) + (na2 + na3);
+    let mut nb_sum = (nb0 + nb1) + (nb2 + nb3);
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        dot_sum += x * y;
+        na_sum += x * x;
+        nb_sum += y * y;
+    }
+    for &x in &a[n..] {
+        na_sum += x * x;
+    }
+    for &y in &b[n..] {
+        nb_sum += y * y;
+    }
+    // Keep the two square roots separate so `na_sum * nb_sum` does not overflow
+    // f32 prematurely for large-magnitude vectors.
+    let denominator = na_sum.sqrt() * nb_sum.sqrt();
     // A zero vector has no direction, so no angle is defined. Zero is the
     // neutral answer — neither similar nor opposite — and avoids a NaN
     // propagating into the ranking.
     if denominator == 0.0 {
         return 0.0;
     }
-    dot(a, b) / denominator
-}
-
-fn norm(v: &[f32]) -> f32 {
-    dot(v, v).sqrt()
+    dot_sum / denominator
 }
 
 fn euclidean(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+    let n = a.len().min(b.len());
+    let (a_chunks, a_rem) = a[..n].as_chunks::<4>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        let d0 = ac[0] - bc[0];
+        let d1 = ac[1] - bc[1];
+        let d2 = ac[2] - bc[2];
+        let d3 = ac[3] - bc[3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        let d = x - y;
+        sum += d * d;
+    }
+    sum.sqrt()
 }
 
 #[cfg(test)]
@@ -1413,6 +1480,88 @@ mod tests {
         let identical = similarity(&[1.0, 2.0], &[1.0, 2.0], Metric::Euclidean);
         assert_eq!(identical, 0.0, "an exact match is the maximum euclidean score");
         assert!(similarity(&[0.0, 0.0], &[3.0, 4.0], Metric::Euclidean) < 0.0);
+    }
+
+    #[test]
+    fn similarity_matches_scalar_reference_across_lengths_and_edge_cases() {
+        let scalar_dot = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum::<f64>() as f32
+        };
+        let scalar_cosine = |a: &[f32], b: &[f32]| -> f32 {
+            let na: f64 = a.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+            let nb: f64 = b.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+            let denom = na.sqrt() * nb.sqrt();
+            if denom == 0.0 {
+                return 0.0;
+            }
+            let d: f64 = a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+            (d / denom) as f32
+        };
+        let scalar_euclid = |a: &[f32], b: &[f32]| -> f32 {
+            -(a.iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    let d = f64::from(*x) - f64::from(*y);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt() as f32)
+        };
+
+        let make = |seed: u64, n: usize| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) as f32 / (u32::MAX as f32)) - 0.5
+                })
+                .collect()
+        };
+
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 384, 1536] {
+            let a = make(17 + len as u64, len);
+            let b = make(91 + len as u64, len);
+            let tol = if len == 0 { 0.0 } else { 1e-4 };
+            assert!(
+                (similarity(&a, &b, Metric::Dot) - scalar_dot(&a, &b)).abs() <= tol,
+                "dot mismatch at len={len}"
+            );
+            assert!(
+                (similarity(&a, &b, Metric::Cosine) - scalar_cosine(&a, &b)).abs() <= 1e-5,
+                "cosine mismatch at len={len}"
+            );
+            assert!(
+                (similarity(&a, &b, Metric::Euclidean) - scalar_euclid(&a, &b)).abs() <= tol,
+                "euclidean mismatch at len={len}"
+            );
+        }
+
+        // Large magnitudes where `na_sum * nb_sum` would overflow f32, while
+        // `na_sum.sqrt() * nb_sum.sqrt()` stays finite.
+        let large_a = [1e15_f32, 0.0, 0.0, 0.0, 0.0];
+        let large_b = [1e15_f32, 0.0, 0.0, 0.0, 0.0];
+        let large_cos = similarity(&large_a, &large_b, Metric::Cosine);
+        assert!((large_cos - 1.0).abs() < 1e-6, "large_cos={large_cos}");
+
+        // Overflowing squares behave like the previous scalar implementation.
+        assert!(
+            similarity(&[3e38, 0.0, 0.0, 0.0], &[3e38, 0.0, 0.0, 0.0], Metric::Cosine).is_nan()
+        );
+        assert_eq!(similarity(&[1e20, 0.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0], Metric::Cosine), 0.0);
+
+        // Zero vectors and NaN inputs.
+        assert_eq!(similarity(&[0.0; 7], &[1.0; 7], Metric::Cosine), 0.0);
+        assert_eq!(similarity(&[1.0; 7], &[0.0; 7], Metric::Cosine), 0.0);
+        assert!(similarity(&[f32::NAN, 1.0, 0.0, 0.0, 0.0], &[1.0; 5], Metric::Cosine).is_nan());
+        assert!(similarity(&[f32::NAN, 1.0, 0.0, 0.0, 0.0], &[1.0; 5], Metric::Dot).is_nan());
+        assert!(similarity(&[f32::NAN, 1.0, 0.0, 0.0, 0.0], &[1.0; 5], Metric::Euclidean).is_nan());
+
+        // Mismatched lengths include tail components in each vector's own norm,
+        // matching `dot(a, b) / (norm(a) * norm(b))`.
+        let mismatched = similarity(&[3.0, 0.0], &[3.0, 0.0, 4.0], Metric::Cosine);
+        assert!((mismatched - 0.6).abs() < 1e-6, "mismatched={mismatched}");
+        let mismatched_rev = similarity(&[3.0, 0.0, 4.0], &[3.0, 0.0], Metric::Cosine);
+        assert!((mismatched_rev - 0.6).abs() < 1e-6, "mismatched_rev={mismatched_rev}");
     }
 
     #[test]

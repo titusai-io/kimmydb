@@ -805,15 +805,26 @@ impl HnswIndex {
         // graph read as behind, never as fresh.
         let renames = engine.vector_renames(shadow.id)?;
         let mut records: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut scratch: Vec<f32> = Vec::with_capacity(dim);
         // A builder's walk, off every request (ADR-241), which the node's
         // stop ends.
-        engine.for_each_vector(shadow, kimmy_storage::WalkScope::Background, |id, record| {
+        engine.for_each_vector_raw(shadow, kimmy_storage::WalkScope::Background, |raw| {
+            let Some(key) = raw.stored_id_str() else {
+                return Ok(true);
+            };
             // A wrong width belongs to a different model and would corrupt
             // every distance the graph computes.
-            if record.vector.len() == dim
-                && let DocId::String(key) = id
-            {
-                records.push((key.clone(), record.vector));
+            match raw.decode_vector_into(Some(dim), &mut scratch) {
+                Ok(true) => records.push((key.to_owned(), scratch.clone())),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        collection = %shadow.name,
+                        document = %key,
+                        error = %e,
+                        "skipping a document in a vector collection that is not a vector record"
+                    );
+                }
             }
             Ok(true)
         })?;
@@ -1300,18 +1311,15 @@ impl HnswIndex {
         let keys = self.search_keys(query, width)?;
         let candidates = keys.len();
 
-        let mut hits = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(allowed) = allowed
-                && !may_hold(allowed, &key)
-            {
-                continue;
-            }
-            let Some(record) = load_record(engine, shadow, &key)? else {
-                // The index can lag storage; a missing record just means this
-                // chunk was deleted since the build.
-                continue;
-            };
+        let ids: Vec<DocId> = keys
+            .into_iter()
+            .filter(|key| allowed.is_none_or(|a| may_hold(a, key)))
+            .map(DocId::String)
+            .collect();
+        let records = engine.get_vectors_by_ids(shadow, &ids)?;
+
+        let mut hits = Vec::with_capacity(records.len());
+        for record in records.into_iter().flatten() {
             if !crate::search::admitted(allowed, &record) {
                 continue;
             }
@@ -1404,22 +1412,6 @@ fn may_hold(allowed: &HashSet<DocId>, key: &str) -> bool {
     VectorRecord::parse_key(key)
         .and_then(|(source, _)| source.document())
         .is_some_and(|document| allowed.contains(&document))
-}
-
-/// Fetch one chunk record by its stored key.
-fn load_record(
-    engine: &Engine,
-    shadow: &CollectionMeta,
-    key: &str,
-) -> Result<Option<VectorRecord>> {
-    let id = DocId::String(key.to_string());
-    let Some(doc) = engine.get(shadow, &id)? else {
-        return Ok(None);
-    };
-    let record: VectorRecord = bson::deserialize_from_document(doc)
-        .map_err(|e| VectorError::MalformedResponse { provider: "hnsw", detail: e.to_string() })?;
-    // An empty set stands for a document with no vectors and has none to walk: no reader of vectors shows it.
-    Ok(Some(record).filter(|record| !record.is_empty_set()))
 }
 
 #[cfg(test)]

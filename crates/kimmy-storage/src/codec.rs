@@ -301,6 +301,26 @@ pub fn doc_record_version(record: &DocRecord, raw: &[u8]) -> kimmy_core::DocVers
     }
 }
 
+/// The raw BSON body of an encoded live document record, borrowed with zero
+/// allocations: `Ok(None)` for a tombstone, `Ok(Some(body))` for a live record.
+///
+/// Validates the version byte (`FORMAT_VERSION` or `META_FORMAT_VERSION`),
+/// skips the 44-byte stamp, checks the deleted flag, and skips any
+/// varint-prefixed merge state (`META_FORMAT_VERSION`).
+pub fn doc_record_live_body(mut input: &[u8]) -> Result<Option<&[u8]>> {
+    let has_meta = check_version_meta(&mut input)?;
+    take(&mut input, STAMP_LEN)?;
+    let deleted = take(&mut input, 1)?[0] != 0;
+    if has_meta {
+        let len = take_varint(&mut input)?;
+        take(&mut input, len)?;
+    }
+    if deleted {
+        return Ok(None);
+    }
+    Ok(Some(input))
+}
+
 /// Whether an encoded document record is live, read from its fixed-width header
 /// without touching the body.
 ///
@@ -909,5 +929,71 @@ mod tests {
         }
         // and so is a key that is not a stamp's
         assert!(decode_oplog_entry(&key[..43], &full).is_err());
+    }
+
+    #[test]
+    fn doc_record_live_body_matches_decode_doc_record_across_versions_and_errors() {
+        let doc = bson::doc! { "_id": 1i64, "k": "value" };
+        let body = bson::serialize_to_vec(&doc).unwrap();
+        let records = [
+            DocRecord::live(stamp(100, 1), body.clone()),
+            DocRecord::tombstone(stamp(200, 2)),
+            DocRecord::live(stamp(300, 3), Vec::new()),
+            DocRecord::live(stamp(400, 4), body.clone()).with_meta(meta_of(0)),
+            DocRecord::live(stamp(500, 5), body.clone()).with_meta(meta_of(1)),
+            DocRecord::live(stamp(600, 6), body.clone()).with_meta(meta_of(127)),
+            DocRecord::live(stamp(700, 7), body.clone()).with_meta(meta_of(128)),
+            DocRecord::live(stamp(800, 8), body.clone()).with_meta(meta_of(65_536)),
+            DocRecord::tombstone(stamp(900, 9)).with_meta(meta_of(32)),
+        ];
+        for record in &records {
+            let raw = encode_doc_record(record);
+            let decoded = decode_doc_record(&raw).unwrap();
+            let got = doc_record_live_body(&raw).unwrap();
+            if decoded.deleted {
+                assert_eq!(got, None);
+                assert_eq!(decoded.document().unwrap(), None);
+            } else {
+                let got_body = got.expect("live record returns Some(body)");
+                assert_eq!(got_body, decoded.body.as_slice());
+                if !got_body.is_empty() {
+                    let parsed: bson::Document = bson::deserialize_from_slice(got_body).unwrap();
+                    assert_eq!(Some(parsed), decoded.document().unwrap());
+                }
+            }
+        }
+
+        // Truncated v1 header and v2 meta produce errors matching decode_doc_record.
+        let v1 = encode_doc_record(&DocRecord::live(stamp(1, 1), body.clone()));
+        for cut in 0..(1 + STAMP_LEN + 1) {
+            assert!(decode_doc_record(&v1[..cut]).is_err());
+            assert!(doc_record_live_body(&v1[..cut]).is_err(), "v1 cut {cut}");
+        }
+
+        let v2_live = encode_doc_record(&DocRecord::live(stamp(2, 2), body).with_meta(meta_of(10)));
+        let v2_header_and_meta = 1 + STAMP_LEN + 1 + 1 + 10;
+        for cut in 0..v2_header_and_meta {
+            assert!(decode_doc_record(&v2_live[..cut]).is_err());
+            assert!(doc_record_live_body(&v2_live[..cut]).is_err(), "v2 live cut {cut}");
+        }
+
+        let v2_tomb = encode_doc_record(&DocRecord::tombstone(stamp(3, 3)).with_meta(meta_of(10)));
+        for cut in 0..v2_tomb.len() {
+            assert!(decode_doc_record(&v2_tomb[..cut]).is_err());
+            assert!(doc_record_live_body(&v2_tomb[..cut]).is_err(), "v2 tomb cut {cut}");
+        }
+
+        // Corrupt varint and unsupported format version.
+        let at = 1 + STAMP_LEN + 1;
+        let mut endless = v2_live[..at].to_vec();
+        endless.extend_from_slice(&[0xff; 8]);
+        assert!(matches!(doc_record_live_body(&endless), Err(StorageError::Corrupt(_))));
+
+        let mut v3 = v1;
+        v3[0] = META_FORMAT_VERSION + 1;
+        assert!(matches!(
+            doc_record_live_body(&v3),
+            Err(StorageError::UnsupportedFormat { found: 3, .. })
+        ));
     }
 }
