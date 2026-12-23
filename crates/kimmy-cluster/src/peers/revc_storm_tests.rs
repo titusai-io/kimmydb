@@ -31,7 +31,9 @@ use kimmy_core::{DocId, Hlc, NodeId};
 use kimmy_storage::{DivergenceTracker, Engine, WalkScope};
 
 use super::*;
-use crate::transport::{DigestRepairOutcome, DivergenceProbe, Judgement, PeerStalls, serve};
+use crate::transport::{
+    DigestRepairOutcome, DivergenceProbe, Judgement, PeerStalls, serve, sync_once_with,
+};
 
 const SECRET: &str = "revc-storm-secret";
 const INTERVAL: Duration = Duration::from_secs(5);

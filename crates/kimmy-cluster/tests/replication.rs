@@ -3718,10 +3718,11 @@ async fn a_drain_that_ends_short_of_the_cap_is_checked_on_its_last_pull() {
 /// assumption (one stalled run priced a pull at 1.1 s and made five pulls in a
 /// 4 s tick).
 ///
-/// Every pull is now held for a fixed floor: the relay takes each connection
-/// and passes nothing either way for `FLOOR`, and a pull is one connection, so
-/// **no pull takes less than `FLOOR`, whatever the host does**: a stall only adds
-/// to it. The interval is 3.9 floors. With a margin, a fourth pull would need
+/// Every pull is now held for a fixed floor: the relay injects `FLOOR / 2` on
+/// each of a pull's two sequential request-reply turns (`AskVersions -> Vectors`
+/// and `AskEntries -> Entries`), even when pulls reuse a persistent pooled
+/// stream (ADR-297), so **no pull takes less than `FLOOR`, whatever the host
+/// does**: a stall only adds to it. The interval is 3.9 floors. With a margin, a fourth pull would need
 /// the first three, which took at least three floors, to leave more than the
 /// slowest of them, at least one, so that four pulls fit in 3.9 floors, which
 /// they cannot: **no tick makes more than three pulls.** That is a fact about
@@ -3762,8 +3763,10 @@ async fn a_tick_that_spends_its_budget_draining_does_not_overrun_its_interval() 
     let entries = MAX_BATCH * BATCHES;
     let ca = a.engine.create_collection("shop", "orders").unwrap();
     seed(&a, &ca, entries);
-    // Every pull is one connection, and the relay holds a connection for this
-    // long before it passes anything: no pull is cheaper than the floor.
+    // The relay adds `FLOOR / 2` on each of a pull's two sequential request-reply
+    // turns (`AskVersions -> Vectors` and `AskEntries -> Entries`), even when
+    // pulls reuse a persistent pooled stream (ADR-297), so no pull is cheaper
+    // than the floor.
     const FLOOR: Duration = Duration::from_millis(500);
     let relay = delayed_relay(a.addr, FLOOR).await;
     let interval = FLOOR.mul_f64(3.9);
@@ -4202,7 +4205,17 @@ async fn a_pull_that_fails_ends_the_contact_rather_than_being_retried_inside_the
 
     let ca = a.engine.create_collection("shop", "orders").unwrap();
     seed(&a, &ca, MAX_BATCH + 200);
-    let relay = relay_one_connection(a.addr).await;
+    // Cut the relay as soon as pull #1's batch commits on `b` (after pull #1
+    // has already read its truncated `Entries` frame, before pull #2 runs in
+    // the same tick) so the persistent pooled stream and every fresh redial
+    // both fail on pull #2.
+    let mut b_events = b.engine.subscribe();
+    let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = b_events.recv().await;
+        let _ = cut_tx.send(());
+    });
+    let relay = relay_one_connection_until_cut(a.addr, cut_rx).await;
 
     let (looping, mut rx) = drain_loop(&b, relay, Duration::from_secs(2));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -4227,24 +4240,33 @@ async fn a_pull_that_fails_ends_the_contact_rather_than_being_retried_inside_the
     );
 }
 
-/// A byte relay to `target` that hands exactly one connection through and
-/// closes every later one: a member whose inbound replication completes
-/// once and then never again. TLS runs end to end through it, so the
-/// channel binding holds and the one round is a real round — a relay that
-/// terminated TLS could not do this (see `man_in_the_middle`). The listener
-/// stays bound for the life of the test — dropping it would free the port
-/// for another test in the same process to bind — and every connection
-/// after the first is accepted and dropped at once, so each later dial
-/// fails on a socket the peer closed rather than on anything with a timer
-/// in it.
-async fn relay_one_connection(target: std::net::SocketAddr) -> std::net::SocketAddr {
+/// A byte relay to `target` that hands the first connection through until
+/// `cut` fires, then tears down the relayed connection and closes every later
+/// one: a member whose inbound replication completes until the test freezes it
+/// and then never again (even when the client reuses a persistent stream per
+/// ADR-297). TLS runs end to end through it, so the channel binding holds and
+/// the relayed exchange is a real round — a relay that terminated TLS could
+/// not do this (see `man_in_the_middle`). The listener stays bound for the
+/// life of the test — dropping it would free the port for another test in the
+/// same process to bind — and every connection after the first is accepted and
+/// dropped at once, so each later dial fails on a socket the peer closed
+/// rather than on anything with a timer in it.
+async fn relay_one_connection_until_cut(
+    target: std::net::SocketAddr,
+    cut: tokio::sync::oneshot::Receiver<()>,
+) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let Ok((mut inbound, _)) = listener.accept().await else { return };
         let relay = async {
             let Ok(mut upstream) = TcpStream::connect(target).await else { return };
-            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream) => {}
+                _ = cut => {}
+            }
+            drop(inbound);
+            drop(upstream);
         };
         let close_the_rest = async {
             while let Ok((later, _)) = listener.accept().await {
@@ -4288,9 +4310,10 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
 
     // The member that will freeze pulls through a relay that lets exactly
     // one round through. That round runs the check, so there is a reading
-    // to grow old; every round after it fails at once, on a connection the
-    // relay accepts and closes.
-    let relay = relay_one_connection(healthy.addr).await;
+    // to grow old; once it finishes we cut the relay so the pooled stream and
+    // every round after it fail at once, on a connection the relay drops.
+    let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
+    let relay = relay_one_connection_until_cut(healthy.addr, cut_rx).await;
     let (frozen_tx, mut frozen_rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
     let mut config =
         ReplicationConfig::new(vec![SeedSource::Static(vec![relay])], SECRET.into(), frozen.addr);
@@ -4317,6 +4340,8 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
         }
         assert_eq!(report.divergence_last_check, None, "nothing has run yet: {report:?}");
     }
+    // Freeze the member's inbound path now that its first round has checked.
+    let _ = cut_tx.send(());
 
     // The healthy member keeps writing into the collection both hold. The
     // frozen one will never see these: a count-only divergence on a
@@ -5997,20 +6022,57 @@ async fn slow_relay(target: std::net::SocketAddr, delay: Duration) -> std::net::
     addr
 }
 
-/// A plain TCP relay to `target` that holds every connection for `delay`
-/// before it dials the target or passes a byte either way, and then relays at
-/// the speed of the wire. A client that makes one connection per request, as a
-/// pull does, therefore spends at least `delay` on each, and nothing the host
-/// does can make it spend less.
+/// A plain TCP relay to `target` that injects `delay / 2` once on the first
+/// server-to-client chunk after each client-to-server turn (and relays any
+/// remaining chunks of that reply at wire speed). Each truncated drain pull
+/// performs two sequential turns on the wire (`AskVersions -> Vectors` and
+/// `AskEntries -> Entries`), so whether a pull opens a fresh connection or
+/// reuses a persistent pooled stream (ADR-297), it spends at least `delay` on
+/// the wire and nothing the host does can make it spend less.
 async fn delayed_relay(target: std::net::SocketAddr, delay: Duration) -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let turn_delay = delay / 2;
     tokio::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
+        while let Ok((client, _)) = listener.accept().await {
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let Ok(mut server) = TcpStream::connect(target).await else { return };
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                let Ok(server) = TcpStream::connect(target).await else { return };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let armed = Arc::new(AtomicBool::new(false));
+                let armed_up = Arc::clone(&armed);
+                let up = async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let n = cr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = sw.shutdown().await;
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        // Arm before forwarding so the server cannot emit its reply
+                        // before `down` observes `armed == true`.
+                        armed_up.store(true, Ordering::Release);
+                        sw.write_all(&buf[..n]).await?;
+                    }
+                };
+                let down = async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let n = sr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = cw.shutdown().await;
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        if armed.swap(false, Ordering::AcqRel) {
+                            tokio::time::sleep(turn_delay).await;
+                        }
+                        cw.write_all(&buf[..n]).await?;
+                    }
+                };
+                let _ = tokio::join!(up, down);
             });
         }
     });

@@ -16,7 +16,7 @@ use crate::protocol::ProtocolError;
 use crate::repair_ledger::Judged;
 use crate::transport::{
     Dialled, DivergenceProbe, PeerStalls, PullTurn, Repair, dial_for_round, dial_unlisted,
-    sync_once_dialled, sync_once_with,
+    sync_once_dialled_pooled, sync_once_pooled,
 };
 
 /// How often to run a round against every known peer.
@@ -665,6 +665,9 @@ pub struct ReplicationConfig {
     pub on_push_notify_coalesced: Option<crate::push_notify::PushNotifyCountHook>,
     /// Hook counting wake-triggered pull ticks started from inbound `Notify` hints.
     pub on_push_notify_woke_pull: Option<crate::push_notify::PushNotifyCountHook>,
+    /// Override idle TTL for `pull_pool` in tests (defaults to `POOL_IDLE_TTL`).
+    #[cfg(test)]
+    pub(crate) pool_idle_ttl: Option<Duration>,
 }
 
 /// Each peer's last advertised vector, kept for the replication lag gauge,
@@ -770,6 +773,8 @@ impl ReplicationConfig {
             on_push_notify_sent: None,
             on_push_notify_coalesced: None,
             on_push_notify_woke_pull: None,
+            #[cfg(test)]
+            pool_idle_ttl: None,
         }
     }
 }
@@ -1091,9 +1096,28 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // The dials of seeds that membership does not list, of the last discovery: owned by the loop,
     // so that they end with it.
     let mut unlisted_dials = tokio::task::JoinSet::new();
+    // Persistent outbound pull stream pool owned exclusively by this replication
+    // loop (never shared with `push_notify`).
+    #[cfg(test)]
+    let mut pull_pool = match config.pool_idle_ttl {
+        Some(ttl) => crate::pool::PeerStreamPool::with_idle_ttl(ttl),
+        None => crate::pool::PeerStreamPool::new(),
+    };
+    #[cfg(not(test))]
+    let mut pull_pool = crate::pool::PeerStreamPool::new();
 
     loop {
+        let pool_reap_sleep = async {
+            match pull_pool.next_expiry() {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            () = pool_reap_sleep => {
+                let expired = pull_pool.take_expired();
+                crate::pool::close_pooled_streams(expired).await;
+            }
             _ = discovery.tick() => {
                 match resolving.as_ref().map(|r| r.0) {
                     // In flight: waited for, never stacked on, and said when it has
@@ -1328,6 +1352,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 // (ADR-202): not dialled again, and never a failed round.
                 self_addresses.retain(|_, at| at.elapsed() < config.self_recheck);
                 peers.retain(|peer| !self_addresses.contains_key(peer));
+                // Reap expired pooled pull streams and any streams for peers
+                // no longer in `peers` before selecting and dialling contacts.
+                let mut stale_streams = pull_pool.take_expired();
+                stale_streams.extend(pull_pool.retain_live(&peers));
+                crate::pool::close_pooled_streams(stale_streams).await;
                 // A peer membership lists as live that it did not list at the tick before is ready at once and backs off from the
                 // base again, however long this node's own failed rounds had put it off. Only a listing counts: the discovery
                 // fallback, used while membership is empty, lists no one.
@@ -1588,6 +1617,11 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     chosen.into_iter().map(Contact::new).collect();
                 let mut dialling = DialsInFlight::default();
                 for contact in &draining {
+                    // Peers with a fresh pooled stream reuse it directly without
+                    // spending a fresh TCP + TLS + HMAC handshake.
+                    if pull_pool.contains_fresh(&contact.peer) {
+                        continue;
+                    }
                     // Its own span, not the contact's: the contact's `cluster.sync` span
                     // opens at its first pull (the doc on `Contact::span`), and one made
                     // here would count the time this peer waited behind the others.
@@ -1699,42 +1733,60 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     let waited = waiting_from.elapsed();
                     let started = Instant::now();
                     let mut dialled_in = DialCharge::None;
-                    let pulled = match dial {
+                    let (pulled, returned_stream) = match dial {
                         Some(dial) => match dial {
                             Ok(Ok(dialled)) => {
                                 dialled_in = DialCharge::Made(dialled.dial_took());
-                                sync_once_dialled(
+                                sync_once_dialled_pooled(
                                     &engine,
                                     peer,
                                     &config.secret,
                                     probe.clone(),
                                     &mut stalls,
                                     dialled,
+                                    pull_pool.idle_ttl(),
                                 )
                                 .instrument(span)
                                 .await
                             }
                             Ok(Err(e)) => {
                                 dialled_in = DialCharge::Failed(waited);
-                                Err(e)
+                                (Err(e), None)
                             }
                             Err(e) => {
                                 dialled_in = DialCharge::Failed(waited);
-                                Err(std::io::Error::other(format!("dialling {peer}: {e}")).into())
+                                (
+                                    Err(std::io::Error::other(format!("dialling {peer}: {e}"))
+                                        .into()),
+                                    None,
+                                )
                             }
                         },
                         None => {
-                            sync_once_with(
+                            let pooled = pull_pool.take(&peer);
+                            sync_once_pooled(
                                 &engine,
                                 peer,
                                 &config.secret,
+                                config.members.as_ref(),
                                 probe.clone(),
                                 &mut stalls,
+                                pooled,
+                                pull_pool.idle_ttl(),
                             )
                             .instrument(span)
                             .await
                         }
                     };
+                    if let Some(mut stream) = returned_stream {
+                        if peers.contains(&peer) && !self_addresses.contains_key(&peer) {
+                            if let Some(mut evicted) = pull_pool.put(peer, stream) {
+                                crate::transport::close(&mut evicted.stream).await;
+                            }
+                        } else {
+                            crate::transport::close(&mut stream.stream).await;
+                        }
+                    }
                     let took = pull_took(started.elapsed(), dialled_in);
                     // Taken whether the round succeeded or not: a window
                     // applied before a failure later in the round is work
@@ -2164,6 +2216,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                         }
                         Err(crate::protocol::ProtocolError::SelfContact) => {
                             self_addresses.insert(peer, Instant::now());
+                            if let Some(mut stale) = pull_pool.evict(&peer) {
+                                crate::transport::close(&mut stale.stream).await;
+                            }
                             if let Some(members) = &config.members {
                                 let self_set: BTreeSet<SocketAddr> = self_addresses
                                     .keys()

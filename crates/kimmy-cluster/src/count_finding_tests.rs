@@ -20,7 +20,7 @@ use kimmy_storage::{DivergenceTracker, Engine, WalkScope};
 
 use super::*;
 use crate::catchup::CatchUp;
-use crate::transport::{FROZEN_CONTACTS, REPAIR_COOLDOWN_ROUNDS, serve_with};
+use crate::transport::{FROZEN_CONTACTS, REPAIR_COOLDOWN_ROUNDS, serve_with, sync_once_with};
 
 const SECRET: &str = "count-finding-secret";
 
