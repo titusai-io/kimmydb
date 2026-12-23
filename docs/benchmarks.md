@@ -1259,6 +1259,146 @@ Criterion benchmarks (including the 24 `field_policy_cost` cells alongside the
 
 ---
 
+## 0.72.0 performance baseline
+
+Before-and-after measurements comparing `0.71.0` against `0.72.0` on the same
+machine with identical fixtures, covering the verified JWT token TTL cache and
+single-snapshot raw-BSON point-read fast path
+([ADR-296](decisions.md#adr-296--verified-jwt-token-ttl-cache-and-single-snapshot-raw-bson-point-read-fast-path)),
+persistent pooled peer streams for replication
+([ADR-297](decisions.md#adr-297--persistent-pooled-peer-streams-for-replication-push_notify-and-sync_pull)),
+the calibrated dimension-aware exact-vs-HNSW crossover (`min_vectors_for`) and
+snapshot-compatible 8-lane SIMD HNSW distances with `ef >= 200`
+([ADR-298](decisions.md#adr-298--calibrated-exact-vs-hnsw-crossover-min_vectors_for-snapshot-compatible-simd-hnsw-distances-and-search-path-tuning)),
+and wave-wide sorted `CursorMut` bulk-splicing, off-lock `Field` compact
+templates, async combiner follower waits, EWMA wave cap, and the `vectors/bulk`
+fast path
+([ADR-299](decisions.md#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path)).
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4, `cargo bench` release profile |
+| Date | 2026-12-23 |
+| Comparison | `0.71.0` (`850932ae`) vs `0.72.0` (`c86c0651`), run sequentially on the same quiet NVMe host |
+| Suites | `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`), `kimmy-vector` (`vector_index`, 384-d cosine, `k = 10`, including the 5 new `exact_packed` cells), and `kimmyd` (`http`, 10,000 docs, 2 s/cell after 200 warm-up requests, default `coalesced` durability) |
+
+### HTTP reads (`point read`, `find` page of 100, and `count`)
+
+The bounded verified JWT token TTL cache and single-snapshot raw-BSON
+point-read fast path (ADR-296) lift concurrent HTTP read throughput across
+every multi-client cell and push TLS single-client `point read` to `9,555 req/s`:
+
+| Scenario | Transport | Clients | `0.71.0` req/s | `0.72.0` req/s | Ratio | `0.72.0` p50 / p99 |
+|---|---|---:|---:|---:|---:|---:|
+| `point read` | Plaintext | 1 | 7,840 | 6,963 | 0.89× | 0.16 / 0.31 ms |
+| `point read` | Plaintext | 8 | 24,992 | **39,640** | **1.59×** | 0.19 / 0.42 ms |
+| `point read` | Plaintext | 32 | 42,131 | **70,150** | **1.67×** | 0.42 / 1.04 ms |
+| `point read` | TLS | 1 | 6,527 | **9,555** | **1.46×** | 0.08 / 0.32 ms |
+| `point read` | TLS | 8 | 22,401 | **35,759** | **1.60×** | 0.20 / 0.44 ms |
+| `point read` | TLS | 32 | 38,440 | **62,167** | **1.62×** | 0.47 / 1.14 ms |
+| `find`, page of 100 | Plaintext | 1 / 8 / 32 | 763 / 7,588 / 10,416 | **799 / 8,478 / 12,044** | **1.05× / 1.12× / 1.16×** | 1.27–2.51 / 1.44–5.45 ms |
+| `find`, page of 100 | TLS | 1 / 8 / 32 | 750 / 6,884 / 9,831 | **809 / 7,931 / 11,303** | **1.08× / 1.15× / 1.15×** | 1.31–2.69 / 1.46–5.75 ms |
+| `count`, whole collection | Plaintext | 1 / 8 / 32 | 8,374 / 29,421 / 49,569 | 7,456 / **37,760 / 61,516** | 0.89× / **1.28× / 1.24×** | 0.16–0.48 / 0.29–1.18 ms |
+| `count`, whole collection | TLS | 1 / 8 / 32 | 6,082 / 27,800 / 45,374 | 5,052 / **34,129 / 55,909** | 0.83× / **1.23× / 1.23×** | 0.20–0.53 / 0.35–1.27 ms |
+
+At 32 clients, `point read` reaches **70,150 req/s** plaintext (**1.67×**, p99
+`1.04 ms`) and **62,167 req/s** TLS (**1.62×**, p99 `1.14 ms`), `find, page of
+100` reaches **12,044 req/s** plaintext / **11,303 req/s** TLS (**1.15×–1.16×**),
+and whole-collection `count` reaches **61,516 req/s** plaintext / **55,909 req/s**
+TLS (**1.23×–1.24×**).
+
+### HTTP writes (`insert one` and `bulk insert 100`)
+
+Wave-wide sorted `CursorMut::insert_before` bulk-splicing, off-lock `Field`
+compact templates (`PreparedFreshTemplate`), async combiner follower waits, and
+the EWMA hold-budgeted wave cap (ADR-299) accelerate every `bulk insert 100`
+cell while holding `insert one` flat-to-faster:
+
+| Scenario | Transport | Clients | `0.71.0` req/s | `0.72.0` req/s | Ratio | p50 (`0.71.0` → `0.72.0`) | p99 (`0.71.0` → `0.72.0`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `insert one` | Plaintext | 1 | 199 | **201** | 1.01× | 4.96 → **4.91 ms** | 7.02 → **6.61 ms** |
+| `insert one` | Plaintext | 8 | 921 | 916 | 0.99× | 10.22 → 10.46 ms | 15.14 → **13.44 ms** |
+| `insert one` | Plaintext | 32 | 3,426 | **3,450** | 1.01× | 11.89 → **11.84 ms** | 14.17 → 14.65 ms |
+| `insert one` | TLS | 1 | 190 | **196** | 1.03× | 5.14 → **4.97 ms** | 7.04 → 9.00 ms |
+| `insert one` | TLS | 8 | 925 | 916 | 0.99× | 10.13 → 10.34 ms | 14.41 → **12.66 ms** |
+| `insert one` | TLS | 32 | 3,344 | **3,437** | 1.03× | 12.06 → **11.88 ms** | 17.03 → **14.19 ms** |
+| `bulk insert 100` | Plaintext | 1 | 89 | **99** | **1.11×** | 10.67 → **9.32 ms** | 12.76 → **11.42 ms** |
+| `bulk insert 100` | Plaintext | 8 | 279 | **354** | **1.27×** | 38.25 → **27.32 ms** | 49.37 → **35.61 ms** |
+| `bulk insert 100` | Plaintext | 32 | 511 | **707** | **1.38×** | 8.70 → 47.29 ms | 172.86 → **112.86 ms** |
+| `bulk insert 100` | TLS | 1 | 85 | **98** | **1.15×** | 10.97 → **9.39 ms** | 14.29 → **13.64 ms** |
+| `bulk insert 100` | TLS | 8 | 275 | **352** | **1.28×** | 37.61 → **27.85 ms** | 51.75 → **34.44 ms** |
+| `bulk insert 100` | TLS | 32 | 510 | **580** | **1.14×** | 8.63 → **8.16 ms** | 177.07 → 263.89 ms |
+
+Plaintext `bulk insert 100` reaches **70,700 docs/s** at 32 clients (**+38.4%**
+over `0.71.0`'s 51,100 docs/s) with p99 dropping **−34.7%** (`172.86 →
+112.86 ms`), while 8-client bulk insert improves **1.27×–1.28×** across both
+plaintext and TLS (`352–354 req/s`, p99 `−27.9%` to `−33.4%`).
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+**Concurrent writers (`concurrent_writes`, 10 inserts per writer per iteration):**
+
+| Writers | `0.71.0` `coalesced` | `0.72.0` `coalesced` | Ratio | `0.72.0` `durable` |
+|---:|---:|---:|---:|---:|
+| 1 | 37.11 ms (269.5 elem/s) | 38.72 ms (258.2 elem/s) | 0.96× | 38.89 ms (257.1 elem/s) |
+| 2 | 40.34 ms (495.8 elem/s) | 74.60 ms (268.1 elem/s) | 0.54× | 81.03 ms (246.8 elem/s) |
+| 4 | 67.47 ms (592.9 elem/s) | 81.60 ms (490.2 elem/s) | 0.83× | 162.92 ms (245.5 elem/s) |
+| 8 | 53.76 ms (1,488.1 elem/s) | **49.60 ms (1,612.9 elem/s)** | **1.08×** | 323.91 ms (247.0 elem/s) |
+| 16 | 56.36 ms (2,838.8 elem/s) | 57.65 ms (2,775.1 elem/s) | 0.98× | 643.67 ms (248.6 elem/s) |
+
+**`write_path` and `query_path` (Criterion medians):**
+
+| Benchmark | `0.71.0` | `0.72.0` | Ratio | Notes |
+|---|---:|---:|---:|---|
+| `bulk/batch_size/1` / `10` | 3.83 / 4.98 ms | **3.69** / 5.10 ms | **1.04×** / 0.98× | Solo single-doc bulk slightly faster |
+| `bulk_new/trial_{1,4,5}` | 13.46 / 49.45 / 58.85 ms | **11.38 / 10.96 / 11.42 ms** | **1.18×–5.16×** | Steady-state 1,000-doc batches reach **87.6k–91.3k docs/s** (vs 73.9k in `0.71.0`); `trial_{2,3}` hit NVMe file-growth spikes at 46.95 / 45.22 ms |
+| `insert/secondary_indexes/{0,1,2}` | 3.89 / 3.88 / 3.92 ms | **3.79 / 3.77 / 3.82 ms** | **1.02×–1.03×** | Consistent slight gain across index counts |
+| `count_10k/live_count` | 0.494 µs | **0.485 µs** | **1.02×** | Flat O(1) read |
+| `count_10k/covered/{1,100,1000,5000}` | 3.72 / 8.84 / 55.54 / 262.53 µs | **3.71 / 8.74** / 55.56 / 266.38 µs | 0.99×–1.01× | Flat within noise |
+| `find_10k/indexed/{1,100,1000,5000}` | 5.68 / 111.90 / 1,098.49 / 5,310.47 µs | 5.75 / 114.27 / 1,106.10 / 5,375.17 µs | 0.98×–0.99× | `find_10k_concurrent/indexed/1000x8`: 4.53 → 4.57 ms |
+
+### Vector search, warm packed exact crossover, and SIMD HNSW (`kimmy-vector`, 384-d cosine, `k = 10`)
+
+ADR-298 adds 5 new `vector_search/exact_packed/*` Criterion cells measuring the
+warm `PackedVectors` cache directly, switches `hnsw_rs` distance scoring to
+snapshot-compatible 8-lane SIMD `DistCosine` / `DistL2`, raises the HNSW beam
+floor to `MIN_EF_SEARCH_WALK = 200` (lifting 10k isotropic 384-d Recall@10 from
+`0.760` to `0.918` and latent-24D Recall@10 to `0.999`), and calibrates the
+exact-vs-HNSW crossover to `min_vectors_for(dim)` (`10,000` at 384-d, `8,000`
+at 768-d, `6,000` at 1024-d, `4,000` at 1536-d, `2,000` at 3072-d):
+
+| Vectors | Exact cold (`0.71.0` → `0.72.0`) | Exact packed (`0.72.0`) | HNSW (`0.71.0` `ef=50` → `0.72.0` `ef=200`) | Build (`0.71.0` → `0.72.0`) | Build speedup |
+|---:|---:|---:|---:|---:|---:|
+| 250 | 0.671 → **0.585 ms** (1.15×) | **0.024 ms** (24.3 µs) | 0.161 → **0.105 ms** (**1.54×**) | 67.01 → **27.93 ms** | **2.40×** |
+| 500 | 1.355 → **1.211 ms** (1.12×) | **0.036 ms** (36.0 µs) | 0.275 → **0.173 ms** (**1.59×**) | 127.41 → **83.68 ms** | **1.52×** |
+| 1,000 | 3.033 → **2.790 ms** (1.09×) | **0.056 ms** (56.1 µs) | 0.452 → **0.353 ms** (**1.28×**) | 250.35 → **153.19 ms** | **1.63×** |
+| 2,000 | 6.137 → **5.581 ms** (1.10×) | **0.120 ms** (120.1 µs) | 0.752 → 0.809 ms (0.93×) | 667.67 → **375.83 ms** | **1.78×** |
+| 4,000 | 12.294 → **11.082 ms** (1.11×) | **0.437 ms** (437.1 µs) | 1.153 → 1.308 ms (0.88×) | 1,865.57 → **1,110.51 ms** | **1.68×** |
+
+At 4,000 × 384-d vectors, warm `exact_packed` delivers **100% recall** in
+**0.437 ms** with zero graph build cost — **2.99× faster than HNSW** (`1.308 ms`)
+and **25.4× faster than a cold raw-BSON scan** (`11.082 ms`) — which is why
+`min_vectors_for(384)` keeps corpora below `10,000` vectors on the packed exact
+path. Above the crossover, 8-lane SIMD HNSW cuts build time **1.52×–2.40×**
+(`1.87 s → 1.11 s` at 4,000 vectors) and absorbs the `4×` wider `ef = 200`
+search beam while staying **1.28×–1.59× faster** at 250–1,000 vectors and within
+`1.08×–1.13×` at 2,000–4,000 vectors.
+
+### 3-node replication convergence (ADR-297)
+
+With persistent pooled peer streams for both `push_notify` and `sync_pull`
+(ADR-297, eliminating per-hop TCP + TLS 1.3 + HMAC handshakes after warm-up),
+release-build 3-node loopback spaced write convergence (TLS 1.3 + HMAC,
+converging to both peers) measures **`4.11 ms` total p50**
+(**`3.57 ms` post-commit p50**, **`4.51 ms` post-commit p95**), with **0**
+additional TLS handshakes and **0** serve failures after initial pool warm-up.
+
+`scripts/bench-baseline.json` was refreshed from this run across all 107
+Criterion benchmarks (the 102 `0.71.0` entries plus the 5 new
+`vector_search/exact_packed/*` cells).
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to
