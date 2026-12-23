@@ -1198,10 +1198,10 @@ impl crate::Engine {
         // distinct shadow key; if not, fall back to the sequential `write_batch` loop so
         // intra-batch ordering runs unchanged.
         let all_distinct = {
-            let mut seen_docs = std::collections::HashSet::with_capacity(items.len());
+            let mut seen_documents = std::collections::HashSet::with_capacity(items.len());
             let mut seen_keys = std::collections::HashSet::with_capacity(items.len());
             items.iter().all(|w| {
-                seen_docs.insert(&w.document)
+                seen_documents.insert(&w.document)
                     && w.docs.iter().all(|c| seen_keys.insert(c.key.as_slice()))
             })
         };
