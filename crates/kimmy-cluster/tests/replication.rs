@@ -3718,10 +3718,11 @@ async fn a_drain_that_ends_short_of_the_cap_is_checked_on_its_last_pull() {
 /// assumption (one stalled run priced a pull at 1.1 s and made five pulls in a
 /// 4 s tick).
 ///
-/// Every pull is now held for a fixed floor: the relay takes each connection
-/// and passes nothing either way for `FLOOR`, and a pull is one connection, so
-/// **no pull takes less than `FLOOR`, whatever the host does**: a stall only adds
-/// to it. The interval is 3.9 floors. With a margin, a fourth pull would need
+/// Every pull is now held for a fixed floor: the relay injects `FLOOR / 2` on
+/// each of a pull's two sequential request-reply turns (`AskVersions -> Vectors`
+/// and `AskEntries -> Entries`), even when pulls reuse a persistent pooled
+/// stream (ADR-297), so **no pull takes less than `FLOOR`, whatever the host
+/// does**: a stall only adds to it. The interval is 3.9 floors. With a margin, a fourth pull would need
 /// the first three, which took at least three floors, to leave more than the
 /// slowest of them, at least one, so that four pulls fit in 3.9 floors, which
 /// they cannot: **no tick makes more than three pulls.** That is a fact about
@@ -3762,8 +3763,10 @@ async fn a_tick_that_spends_its_budget_draining_does_not_overrun_its_interval() 
     let entries = MAX_BATCH * BATCHES;
     let ca = a.engine.create_collection("shop", "orders").unwrap();
     seed(&a, &ca, entries);
-    // Every pull is one connection, and the relay holds a connection for this
-    // long before it passes anything: no pull is cheaper than the floor.
+    // The relay adds `FLOOR / 2` on each of a pull's two sequential request-reply
+    // turns (`AskVersions -> Vectors` and `AskEntries -> Entries`), even when
+    // pulls reuse a persistent pooled stream (ADR-297), so no pull is cheaper
+    // than the floor.
     const FLOOR: Duration = Duration::from_millis(500);
     let relay = delayed_relay(a.addr, FLOOR).await;
     let interval = FLOOR.mul_f64(3.9);
@@ -6019,20 +6022,57 @@ async fn slow_relay(target: std::net::SocketAddr, delay: Duration) -> std::net::
     addr
 }
 
-/// A plain TCP relay to `target` that holds every connection for `delay`
-/// before it dials the target or passes a byte either way, and then relays at
-/// the speed of the wire. A client that makes one connection per request, as a
-/// pull does, therefore spends at least `delay` on each, and nothing the host
-/// does can make it spend less.
+/// A plain TCP relay to `target` that injects `delay / 2` once on the first
+/// server-to-client chunk after each client-to-server turn (and relays any
+/// remaining chunks of that reply at wire speed). Each truncated drain pull
+/// performs two sequential turns on the wire (`AskVersions -> Vectors` and
+/// `AskEntries -> Entries`), so whether a pull opens a fresh connection or
+/// reuses a persistent pooled stream (ADR-297), it spends at least `delay` on
+/// the wire and nothing the host does can make it spend less.
 async fn delayed_relay(target: std::net::SocketAddr, delay: Duration) -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let turn_delay = delay / 2;
     tokio::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
+        while let Ok((client, _)) = listener.accept().await {
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let Ok(mut server) = TcpStream::connect(target).await else { return };
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                let Ok(server) = TcpStream::connect(target).await else { return };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let armed = Arc::new(AtomicBool::new(false));
+                let armed_up = Arc::clone(&armed);
+                let up = async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let n = cr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = sw.shutdown().await;
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        // Arm before forwarding so the server cannot emit its reply
+                        // before `down` observes `armed == true`.
+                        armed_up.store(true, Ordering::Release);
+                        sw.write_all(&buf[..n]).await?;
+                    }
+                };
+                let down = async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let n = sr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = cw.shutdown().await;
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        if armed.swap(false, Ordering::AcqRel) {
+                            tokio::time::sleep(turn_delay).await;
+                        }
+                        cw.write_all(&buf[..n]).await?;
+                    }
+                };
+                let _ = tokio::join!(up, down);
             });
         }
     });
