@@ -196,7 +196,9 @@ impl VerifiedTokenCache {
             return;
         }
         let remaining = Duration::from_secs(exp - now_unix);
-        let cached_until = now_mono + self.ttl.min(remaining);
+        let Some(cached_until) = now_mono.checked_add(self.ttl.min(remaining)) else {
+            return;
+        };
         let key = CacheKey { token_hash, federation_gen };
 
         let shard = &self.shards[shard_index(&token_hash)];
@@ -470,5 +472,10 @@ mod tests {
         let zero = VerifiedTokenCache::with_ttl(Duration::ZERO);
         zero.insert_at("tok", None, principal("a"), unix0 + 600, None, t0, unix0);
         assert!(zero.is_empty());
+
+        // Overflowing TTL + exp does not panic (checked_add skips caching cleanly).
+        let huge = VerifiedTokenCache::with_ttl(Duration::MAX);
+        huge.insert_at("huge-tok", None, principal("a"), u64::MAX, None, t0, unix0);
+        assert!(huge.is_empty());
     }
 }

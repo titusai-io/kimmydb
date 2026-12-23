@@ -524,4 +524,55 @@ mod tests {
         assert!(is_write(Action::Ddl), "creating or dropping a collection changes state");
         assert!(is_write(Action::Admin));
     }
+
+    #[test]
+    fn get_doc_response_with_invalid_id_emits_exactly_one_audit_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        engine.create_collection("shop", "existing").unwrap();
+        let tokens =
+            kimmy_auth::TokenIssuer::new("a-sufficiently-long-test-secret-for-hs256", 3600)
+                .unwrap();
+        let state = crate::state(engine, tokens, false, crate::RateLimits::disabled()).unwrap();
+        let auth = crate::state::Auth(Principal::superuser("root"));
+        let huge_id = "x".repeat(kimmy_core::limits::MAX_ID_BYTES + 16);
+
+        let run = |coll: &str| -> (axum::http::StatusCode, usize) {
+            let sink = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .without_time()
+                .with_ansi(false)
+                .finish();
+            let _not_alone = a_second_dispatcher();
+            let err = tracing::subscriber::with_default(subscriber, || {
+                let previous = mode();
+                set_mode(AuditMode::All);
+                let out = crate::exec::get_doc_response(
+                    &state,
+                    &auth,
+                    "shop",
+                    coll,
+                    &huge_id,
+                    false,
+                    &[],
+                );
+                set_mode(previous);
+                out.unwrap_err()
+            });
+            let out = String::from_utf8(sink.0.lock().clone()).unwrap();
+            let audit_lines = out.lines().filter(|l| l.contains("kimmy::audit")).count();
+            (err.status, audit_lines)
+        };
+
+        // Missing collection: 404 ahead of 400, and exactly one audit record.
+        let (status, audits) = run("missing");
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(audits, 1, "missing-collection invalid _id must audit once");
+
+        // Existing collection: 413 for overlong _id (ADR-250), and still exactly one audit record.
+        let (status, audits) = run("existing");
+        assert_eq!(status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(audits, 1, "existing-collection invalid _id must audit once");
+    }
 }

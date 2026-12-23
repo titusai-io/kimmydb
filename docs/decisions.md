@@ -33445,7 +33445,7 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ## ADR-296 — Verified JWT token TTL cache and single-snapshot raw-BSON point-read fast path
 
-**Status:** accepted, for 0.72.0. Complements [ADR-052](#adr-052--local-token-revocation-via-per-user-token-version-and-an-oplog-backed-session-cache), [ADR-064](#adr-064--federated-authentication-via-external-oidc-provider), [ADR-073](#adr-073--named-roles-stored-in-the-database-and-shared-by-local-and-federated-principals), and [ADR-293](#adr-293--bounded-inline-covered-exact-key-find-fast-path-zero-copy-raw-bson-json-streaming-and-bounded-walk_permits-for-general-scans).
+**Status:** accepted, for 0.72.0. Complements [ADR-052](#adr-052--token-revocation-is-a-per-user-version-checked-against-a-cache-the-oplog-keeps-honest), [ADR-064](#adr-064--two-verifiers-routed-by-the-issuer-a-token-claims), [ADR-073](#adr-073--a-role-is-one-stored-object-and-role-grants-union-with-direct-ones), and [ADR-293](#adr-293--bounded-inline-covered-exact-key-find-fast-path-zero-copy-raw-bson-json-streaming-and-bounded-walk_permits-for-general-scans).
 
 **Context.** On short HTTP point reads (`GET /v1/db/{db}/coll/{coll}/docs/{id}`), per-request cryptographic JWT decoding and HTTP/storage edge overhead accounted for a large share of single-client and concurrent request latency:
 1. Every authenticated request base64-decoded and parsed the JWT header and payload and re-ran HS256 (local) or RS256/ES256 (federated) signature verification — plus an unverified `iss` parse on federated nodes — even when the same bearer token was presented thousands of times per second.

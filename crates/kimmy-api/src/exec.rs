@@ -1650,8 +1650,10 @@ pub fn get_doc_response(
     let doc_id = match parse_id(id) {
         Ok(id) => id,
         Err(err) => {
-            // Preserve authorize-before-parse_id error ordering (404/403 before 400).
-            let _ = authorize(state, auth, Action::Read, db, coll)?;
+            // Preserve collection-resolution-before-parse_id error ordering
+            // (404 / 503 vectors_settling before 400) without re-running
+            // `auth.require` and emitting a duplicate `kimmy::audit` record.
+            let _ = collection_via(state, db, coll, false)?;
             return Err(err);
         }
     };

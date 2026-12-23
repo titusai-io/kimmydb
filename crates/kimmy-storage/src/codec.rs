@@ -1055,6 +1055,7 @@ mod tests {
         for cut in 0..v2_tomb.len() {
             assert!(decode_doc_record(&v2_tomb[..cut]).is_err());
             assert!(doc_record_live_body(&v2_tomb[..cut]).is_err(), "v2 tomb cut {cut}");
+            assert!(doc_record_raw_parts(&v2_tomb[..cut]).is_err(), "v2 tomb parts cut {cut}");
         }
 
         // Corrupt varint and unsupported format version.
@@ -1062,11 +1063,16 @@ mod tests {
         let mut endless = v2_live[..at].to_vec();
         endless.extend_from_slice(&[0xff; 8]);
         assert!(matches!(doc_record_live_body(&endless), Err(StorageError::Corrupt(_))));
+        assert!(matches!(doc_record_raw_parts(&endless), Err(StorageError::Corrupt(_))));
 
         let mut v3 = v1;
         v3[0] = META_FORMAT_VERSION + 1;
         assert!(matches!(
             doc_record_live_body(&v3),
+            Err(StorageError::UnsupportedFormat { found: 3, .. })
+        ));
+        assert!(matches!(
+            doc_record_raw_parts(&v3),
             Err(StorageError::UnsupportedFormat { found: 3, .. })
         ));
     }
