@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **Calibrated dimension-aware exact-vs-HNSW crossover, snapshot-compatible SIMD HNSW distances, and search-path cleanups ([ADR-298](docs/decisions.md#adr-298--calibrated-exact-vs-hnsw-crossover-min_vectors_for-snapshot-compatible-simd-hnsw-distances-and-search-path-tuning), [Vectors](docs/vectors.md#when-each-is-used)).** Replaced the fixed `500`-vector HNSW build threshold (which predated ADR-294's warm `PackedVectors` cache) with a dimension-aware `min_vectors_for(dim)` crossover (`10,000` at 384D, `8,000` at 768D, `6,000` at 1024D, `4,000` at 1536D, `2,000` at 3072D) so smaller corpora stay on warm packed exact search (`100%` recall, zero build cost, `2×–4×` lower RAM, faster 1c/8c queries). Added zero-`vendor/hnsw_rs`-edit 8-lane SIMD `DistCosine` and `DistL2` kernels with full bidirectional `SNAPSHOT_FORMAT = 3` compatibility (`1.55×–2.08×` faster HNSW graph search and `1.44×–1.67×` faster builds), seeded parallel builds with a 64-point sequential warm-up (`PARALLEL_BUILD_WARMUP = 64`), and raised the HNSW search beam floor to `ef >= 200` (lifting 10k isotropic 384D Recall@10 from `0.760` to `0.918` and latent-24D Recall@10 to `0.999` while maintaining `> 2,100 req/s` at 8 threads). Added single-chunk `UniqueTopK`, flat pre-encoded HNSW hydration keys, single-lock `IndexCache` lookup with passed-through `vector_generation`, folded `only_live` hydration (`hydrate_vector_hits_by_keys_with_live`), and combined `vector_shadow_and_live_count` lookup.
+
 ## 0.71.0 - 2026-12-22
 
 **Read before upgrading**

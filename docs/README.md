@@ -123,7 +123,7 @@ running server, not merely compiled.
 | HTTP + WebSocket API | ✅ Working | Also health and Prometheus metrics |
 | Docker container | ✅ Working | ~106 MB, graceful SIGTERM shutdown |
 | Secondary indexes | ✅ Working | Compound, descending, multikey, unique (single-node) |
-| Vector search & auto-embeddings | ✅ Working | Shadow collections, oplog-driven worker, HNSW above 500 vectors |
+| Vector search & auto-embeddings | ✅ Working | Shadow collections, oplog-driven worker, warm packed exact scan + dimension-aware HNSW crossover (`2,000–10,000` vectors) |
 | Hybrid search | ✅ Working | Dense + lexical, fused by reciprocal rank fusion |
 | Built-in MCP server | ✅ | Streamable HTTP at `/mcp`, RBAC-gated tools, sampled schema inference |
 | Gossip clustering | ✅ Working | SWIM membership over UDP, oplog anti-entropy over TCP, snapshot resync. **Containers must set `cluster.bind` to a routable address** — see [Operations](operations.md) |

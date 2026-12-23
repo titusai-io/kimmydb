@@ -9,8 +9,8 @@
 //! Choosing between the two lives in `crate::cache`, not here — this module is
 //! deliberately unaware that an index exists. See `docs/vectors.md`.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use kimmy_core::{DocId, Hlc, Metric, VectorRecord, cosine_with_norms, similarity, vector_norm};
@@ -108,6 +108,7 @@ pub(crate) struct PackedVectors {
     key_offsets: Vec<u32>,
     sources: Vec<DocId>,
     chunks: Vec<u32>,
+    has_multi_chunk: bool,
     pub(crate) dim: usize,
     pub(crate) generation: u64,
     pub(crate) created: Hlc,
@@ -135,6 +136,22 @@ impl PackedVectors {
         allowed: Option<&HashSet<DocId>>,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<Hit>>> {
+        self.search_live_until(engine, shadow, query, options, allowed, deadline, None)
+    }
+
+    /// [`Self::search_until`], optionally verifying source-document liveness
+    /// in `live_source` inside the same hydration read transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_live_until(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &SearchOptions,
+        allowed: Option<&HashSet<DocId>>,
+        deadline: Option<Instant>,
+        live_source: Option<&CollectionMeta>,
+    ) -> Result<Option<Vec<Hit>>> {
         if query.len() != self.dim {
             return Ok(None);
         }
@@ -147,36 +164,72 @@ impl PackedVectors {
         }
         let query_norm =
             if matches!(options.metric, Metric::Cosine) { vector_norm(query) } else { 0.0 };
-        let mut top: TopK<PackedCandidate> = TopK::new(options);
         let n = self.norms.len();
-        for i in 0..n {
-            if (i + 1).is_multiple_of(DEADLINE_STRIDE) {
-                kimmy_core::deadline::check()?;
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(VectorError::DeadlineExceeded);
+        let winners: Vec<PackedCandidate<'_>> = if !self.has_multi_chunk {
+            let mut top: UniqueTopK<PackedCandidate<'_>> = UniqueTopK::new(options.k);
+            for i in 0..n {
+                if (i + 1).is_multiple_of(DEADLINE_STRIDE) {
+                    kimmy_core::deadline::check()?;
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(VectorError::DeadlineExceeded);
+                    }
                 }
+                if let Some(allowed) = allowed
+                    && !allowed.contains(&self.sources[i])
+                {
+                    continue;
+                }
+                let vec_slice = &self.data[i * self.dim..(i + 1) * self.dim];
+                let score = match options.metric {
+                    Metric::Cosine => {
+                        cosine_with_norms(query, query_norm, vec_slice, self.norms[i])
+                    }
+                    Metric::Dot | Metric::Euclidean => similarity(query, vec_slice, options.metric),
+                };
+                if !top.would_consider(score) {
+                    continue;
+                }
+                top.offer(PackedCandidate {
+                    row: i,
+                    source: &self.sources[i],
+                    chunk: self.chunks[i],
+                    score,
+                });
             }
-            if let Some(allowed) = allowed
-                && !allowed.contains(&self.sources[i])
-            {
-                continue;
+            top.into_items()
+        } else {
+            let mut top: TopK<PackedCandidate<'_>> = TopK::new(options);
+            for i in 0..n {
+                if (i + 1).is_multiple_of(DEADLINE_STRIDE) {
+                    kimmy_core::deadline::check()?;
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(VectorError::DeadlineExceeded);
+                    }
+                }
+                if let Some(allowed) = allowed
+                    && !allowed.contains(&self.sources[i])
+                {
+                    continue;
+                }
+                let vec_slice = &self.data[i * self.dim..(i + 1) * self.dim];
+                let score = match options.metric {
+                    Metric::Cosine => {
+                        cosine_with_norms(query, query_norm, vec_slice, self.norms[i])
+                    }
+                    Metric::Dot | Metric::Euclidean => similarity(query, vec_slice, options.metric),
+                };
+                if !top.would_consider(score) {
+                    continue;
+                }
+                top.offer(PackedCandidate {
+                    row: i,
+                    source: &self.sources[i],
+                    chunk: self.chunks[i],
+                    score,
+                });
             }
-            let vec_slice = &self.data[i * self.dim..(i + 1) * self.dim];
-            let score = match options.metric {
-                Metric::Cosine => cosine_with_norms(query, query_norm, vec_slice, self.norms[i]),
-                Metric::Dot | Metric::Euclidean => similarity(query, vec_slice, options.metric),
-            };
-            if !top.would_consider(score) {
-                continue;
-            }
-            top.offer(PackedCandidate {
-                row: i,
-                source: self.sources[i].clone(),
-                chunk: self.chunks[i],
-                score,
-            });
-        }
-        let winners = top.into_items();
+            top.into_items()
+        };
         if winners.is_empty() {
             if engine.vector_generation(shadow.id) != self.generation {
                 return Ok(None);
@@ -184,45 +237,51 @@ impl PackedVectors {
             return Ok(Some(Vec::new()));
         }
         let keys: Vec<&[u8]> = winners.iter().map(|c| self.key_at(c.row)).collect();
-        let Some(hydrated) =
-            engine.hydrate_vector_hits_by_keys(shadow, &keys, Some(self.generation))?
+        let Some(hydrated) = engine.hydrate_vector_hits_by_keys_with_live(
+            shadow,
+            &keys,
+            Some(self.generation),
+            live_source,
+        )?
         else {
             return Ok(None);
         };
         let mut hits = Vec::with_capacity(hydrated.len());
         for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
-            let Some(hit) = maybe_hit else {
+            let Some(kimmy_storage::LiveHydratedVectorHit { hit, is_live }) = maybe_hit else {
                 // A winning row vanished or failed raw hydration despite matching
                 // generation; fall back to a storage scan rather than silently
                 // returning fewer than `k` hits.
                 return Ok(None);
             };
-            hits.push(Hit {
-                id: hit.source,
-                score: winner.score,
-                chunk: hit.chunk,
-                text: hit.text,
-                source_oldest: hit.source_oldest,
-            });
+            if is_live {
+                hits.push(Hit {
+                    id: hit.source,
+                    score: winner.score,
+                    chunk: hit.chunk,
+                    text: hit.text,
+                    source_oldest: hit.source_oldest,
+                });
+            }
         }
         Ok(Some(hits))
     }
 }
 
-struct PackedCandidate {
+struct PackedCandidate<'a> {
     row: usize,
-    source: DocId,
+    source: &'a DocId,
     chunk: u32,
     score: f32,
 }
 
-impl Rankable for PackedCandidate {
+impl Rankable for PackedCandidate<'_> {
     fn score(&self) -> f32 {
         self.score
     }
 
     fn source(&self) -> &DocId {
-        &self.source
+        self.source
     }
 
     fn chunk(&self) -> u32 {
@@ -239,6 +298,8 @@ struct PackedBuilder {
     key_offsets: Vec<u32>,
     sources: Vec<DocId>,
     chunks: Vec<u32>,
+    seen_sources: HashSet<DocId>,
+    has_multi_chunk: bool,
     dim: usize,
     bytes: usize,
     max_bytes: usize,
@@ -254,6 +315,8 @@ impl PackedBuilder {
             key_offsets: vec![0],
             sources: Vec::new(),
             chunks: Vec::new(),
+            seen_sources: HashSet::new(),
+            has_multi_chunk: false,
             dim,
             bytes: base,
             max_bytes,
@@ -281,6 +344,12 @@ impl PackedBuilder {
         let Ok(offset) = u32::try_from(next_key_len) else {
             return false;
         };
+        if !self.has_multi_chunk && (chunk > 0 || !self.seen_sources.insert(source.clone())) {
+            self.has_multi_chunk = true;
+            // No longer need the dedup set once multi-chunk is detected.
+            self.seen_sources.clear();
+            self.seen_sources.shrink_to_fit();
+        }
         self.data.extend_from_slice(vector);
         self.norms.push(norm);
         self.key_bytes.extend_from_slice(key);
@@ -308,6 +377,7 @@ impl PackedBuilder {
             key_offsets: self.key_offsets,
             sources: self.sources,
             chunks: self.chunks,
+            has_multi_chunk: self.has_multi_chunk,
             dim: self.dim,
             generation,
             created,
@@ -754,6 +824,102 @@ impl TopK<Hit> {
     /// Best first.
     pub(crate) fn into_hits(self) -> Vec<Hit> {
         self.into_items()
+    }
+}
+
+/// Compare two [`Rankable`] items using the exact same ordering as [`Standing`]:
+/// higher score is better; ties break by smaller [`VectorRecord::source_key`],
+/// then smaller chunk number. `VectorRecord::source_key` is formatted only on
+/// exact `f32` score ties (zero allocations in the common non-tie path).
+#[inline]
+fn cmp_rankable<T: Rankable>(a: &T, b: &T) -> Ordering {
+    a.score()
+        .total_cmp(&b.score())
+        .then_with(|| {
+            VectorRecord::source_key(b.source()).cmp(&VectorRecord::source_key(a.source()))
+        })
+        .then_with(|| b.chunk().cmp(&a.chunk()))
+}
+
+struct UniqueItem<T>(T);
+
+impl<T: Rankable> Ord for UniqueItem<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_rankable(&self.0, &other.0)
+    }
+}
+
+impl<T: Rankable> PartialOrd for UniqueItem<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: Rankable> PartialEq for UniqueItem<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<T: Rankable> Eq for UniqueItem<T> {}
+
+/// Fast-path top-`k` collector for collections where every offered candidate
+/// comes from a distinct source document (`!has_multi_chunk`).
+///
+/// Uses a single contiguous min-heap of size `<= k` (`BinaryHeap<Reverse<_>>`)
+/// with zero `BTreeMap`, `HashMap`, `BTreeSet`, or per-candidate `String`
+/// allocations, while preserving bit-identical score ordering and tie-breaking
+/// with [`TopK`].
+pub(crate) struct UniqueTopK<T> {
+    k: usize,
+    heap: BinaryHeap<Reverse<UniqueItem<T>>>,
+}
+
+impl<T: Rankable> UniqueTopK<T> {
+    pub(crate) fn new(k: usize) -> Self {
+        Self { k, heap: BinaryHeap::with_capacity(k.min(1024)) }
+    }
+
+    #[inline]
+    pub(crate) fn would_consider(&self, score: f32) -> bool {
+        if self.k == 0 {
+            return false;
+        }
+        if self.heap.len() >= self.k
+            && let Some(Reverse(worst)) = self.heap.peek()
+            && score < worst.0.score()
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn offer(&mut self, item: T) {
+        if self.k == 0 {
+            return;
+        }
+        if self.heap.len() < self.k {
+            self.heap.push(Reverse(UniqueItem(item)));
+            return;
+        }
+        let mut worst = self.heap.peek_mut().expect("non-empty heap");
+        if item.score() < worst.0.0.score() {
+            return;
+        }
+        if cmp_rankable(&item, &worst.0.0) == Ordering::Greater {
+            *worst = Reverse(UniqueItem(item));
+        }
+    }
+
+    /// Best first.
+    pub(crate) fn into_items(self) -> Vec<T> {
+        let mut items: Vec<T> = self.heap.into_vec().into_iter().map(|r| r.0.0).collect();
+        items.sort_unstable_by(|a, b| cmp_rankable(b, a));
+        items
     }
 }
 
@@ -2315,5 +2481,82 @@ mod tests {
             7,
             "hydration loop must tick once per winner ({looks_k8} vs {looks_ten})"
         );
+    }
+
+    #[test]
+    fn unique_top_k_matches_general_top_k_on_scores_ties_and_doc_id_variants() {
+        let mut candidates: Vec<Hit> = Vec::new();
+        // Mix Int64, String, and Binary DocIds with exact score ties and varied chunks.
+        for i in 0..40i64 {
+            let score = match i % 5 {
+                0 => 0.75, // exact tie group
+                1 => 0.50, // exact tie group
+                2 => -0.25,
+                3 => (i as f32) * 0.013,
+                _ => 1.0 - (i as f32) * 0.007,
+            };
+            let id = match i % 3 {
+                0 => DocId::Int64(i),
+                1 => DocId::String(format!("doc-{i:02}")),
+                _ => DocId::Binary { subtype: 0, bytes: vec![i as u8, (i * 3) as u8] },
+            };
+            candidates.push(Hit {
+                id,
+                score,
+                chunk: (i % 4) as u32,
+                text: format!("t-{i}"),
+                source_oldest: None,
+            });
+        }
+        // Include NaN and -0.0 / +0.0 edge scores (unique DocIds).
+        candidates.push(Hit {
+            id: DocId::String("z-nan".into()),
+            score: f32::NAN,
+            chunk: 0,
+            text: "nan".into(),
+            source_oldest: None,
+        });
+        candidates.push(Hit {
+            id: DocId::String("z-neg-zero".into()),
+            score: -0.0,
+            chunk: 0,
+            text: "nz".into(),
+            source_oldest: None,
+        });
+        candidates.push(Hit {
+            id: DocId::String("z-pos-zero".into()),
+            score: 0.0,
+            chunk: 0,
+            text: "pz".into(),
+            source_oldest: None,
+        });
+
+        for k in [0, 1, 2, 5, 10, 25, 100] {
+            for per_document in [1, 3] {
+                let options = SearchOptions { k, metric: Metric::Cosine, per_document };
+                let mut general: TopK<Hit> = TopK::new(&options);
+                let mut unique: UniqueTopK<Hit> = UniqueTopK::new(k);
+                for h in &candidates {
+                    if general.would_consider(h.score) {
+                        general.offer(h.clone());
+                    }
+                    if unique.would_consider(h.score) {
+                        unique.offer(h.clone());
+                    }
+                }
+                let got_general = general.into_hits();
+                let got_unique = unique.into_items();
+                assert_eq!(got_unique.len(), got_general.len(), "k={k} per_doc={per_document}");
+                for (a, b) in got_unique.iter().zip(&got_general) {
+                    assert_eq!(a.id, b.id, "id mismatch at k={k} per_doc={per_document}");
+                    assert_eq!(a.chunk, b.chunk, "chunk mismatch at k={k}");
+                    assert_eq!(
+                        a.score.to_bits(),
+                        b.score.to_bits(),
+                        "score mismatch at k={k} per_doc={per_document}"
+                    );
+                }
+            }
+        }
     }
 }

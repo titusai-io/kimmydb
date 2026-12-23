@@ -978,7 +978,7 @@ choose, and cannot tell which ran except by speed.
 graph TD
     Q["vector_search"] --> A{"IndexCache::access"}
     A -->|"metric is dot"| E["Exact scan<br/>score every vector"]
-    A -->|"< 500 vectors"| E
+    A -->|"< min_vectors_for(dim)"| E
     A -->|"build failed"| E
     A -->|"otherwise"| H["HNSW walk<br/>candidates only"]
     H --> S["Rescore from storage"]
@@ -1022,7 +1022,7 @@ every request rather than being rebuilt per query.
 
 | Rule | Threshold | Why |
 |---|---|---|
-| Minimum size | 500 vectors | **Measured** — see [Benchmarks](benchmarks.md). The graph is faster at every size tested, so this is not a crossover; it is the point where one build repays itself in about a dozen queries |
+| Minimum size | Dimension-aware `min_vectors_for(dim)` (`2,000–10,000`: 10,000 at 384D, 8,000 at 768D, 6,000 at 1024D, 4,000 at 1536D, 2,000 at 3072D) | **Measured** ([ADR-298](decisions.md)). With the warm generation-pinned `PackedVectors` cache, exact search beats HNSW in latency, concurrent throughput, RAM (2×–4× lower), and recall (100%) with zero build cost up to ~24 MiB of packed floats |
 | Staleness detection | a per-collection generation counter | Counting vectors would be O(n) per query, and a count cannot see a delete-then-add that leaves the total unchanged. A counter is exact and free |
 | Rebuild interval | 30 s | Rebuilding per write would rebuild continuously under load, and each rebuild is O(n log n) |
 | Build failure | fall back to exact | An optimisation that cannot be built must not fail a query |
@@ -1077,13 +1077,14 @@ measured build has. Each attempt's order is a shuffle of the chunk keys seeded
 by the attempt, so a collection's graph is the same on every member and every
 run.
 
-For collections of at least 500 vectors, insertion fans out across a bounded
-`std::thread::scope` pool (`available_parallelism - 1`, clamped to `1..=4`
-threads, with point `0` seeded sequentially first) pulling 16-point chunks with
-stop checks on every chunk, leaving headroom for request handling while
-accelerating large builds without adding a `rayon` dependency
-([ADR-294](decisions.md)). Below 500 vectors, insertion stays sequential so
-small graphs remain completely deterministic.
+For collections of at least 500 vectors, insertion seeds the first 64 points
+sequentially to build a clean upper-layer skeleton and then fans out across a
+bounded `std::thread::scope` pool (`available_parallelism - 1`, clamped to
+`1..=4` threads) pulling 16-point chunks with stop checks on every chunk, using
+snapshot-compatible 8-lane SIMD `DistCosine`/`DistL2` distance kernels without
+adding a `rayon` dependency ([ADR-294](decisions.md), [ADR-298](decisions.md)).
+Below 500 vectors, insertion stays sequential so small graphs remain completely
+deterministic.
 
 ### What a resident graph costs, and the budget it lives under
 

@@ -16383,6 +16383,7 @@ fn fill_and_build(
     server: &Server,
     shadow: &kimmy_storage::CollectionMeta,
 ) -> kimmy_core::CollectionId {
+    server.state.vectors.set_min_vectors(500);
     let engine = &server.state.engine;
     let source = kimmy_core::DocId::Int64(1);
     let node = engine.node_id();
@@ -16423,6 +16424,7 @@ fn fill_and_build(
 /// graph, and nothing built: each chunk at `[1, chunk / 100, 0]`, so chunk 0
 /// is the nearest to `[1, 0, 0]`.
 async fn a_collection_worth_a_graph(server: &Server, token: &str) -> kimmy_storage::CollectionMeta {
+    server.state.vectors.set_min_vectors(500);
     configure_vectors(server, token, "shop", "docs").await;
     let res = server
         .post("/v1/db/shop/coll/docs/docs", Some(token), json!({ "_id": 1, "text": "t" }))
@@ -27287,8 +27289,10 @@ async fn summary_disable_drop_invalidates_nested_vector_hnsw_cache() {
         .await;
     assert_eq!(vec_res.status, 200, "{}", vec_res.body);
 
-    // Seed 500 3D vector chunks on `cached_notes.__summaries.__vectors` (at MIN_VECTORS_FOR_INDEX)
-    // so searching builds and caches a real HNSW graph in `server.state.vectors`.
+    // Seed 500 3D vector chunks on `cached_notes.__summaries.__vectors` (with a
+    // lowered test threshold) so searching builds and caches a real HNSW graph
+    // in `server.state.vectors`.
+    server.state.vectors.set_min_vectors(500);
     let sum_meta = server.state.engine.get_collection("app", "cached_notes.__summaries").unwrap();
     let vec_meta =
         server.state.engine.get_collection("app", "cached_notes.__summaries.__vectors").unwrap();

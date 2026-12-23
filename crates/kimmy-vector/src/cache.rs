@@ -58,30 +58,44 @@ use crate::error::{Result, VectorError};
 use crate::index::HnswIndex;
 use crate::search::PackedVectors;
 
-/// Below this many vectors, an exact scan is not worth displacing.
+/// Target packed `f32` element budget (~24 MiB of raw float data) below which
+/// warm [`PackedVectors`] exact search outperforms HNSW in latency, concurrent
+/// throughput, RAM (2×–4× lower), zero build cost, and 100% recall while
+/// keeping cold write-invalidation repacks fast (ADR-298).
 ///
-/// **Measured, as of 2026-08-08** — see [Benchmarks](../../../docs/benchmarks.md).
-/// The previous value, 2,000, was a guess, and the guess was wrong in an
-/// interesting way: there is no crossover. At 384 dimensions the graph answers
-/// faster at *every* size measured, from 250 vectors (1.4 ms vs 7.6 ms) to
-/// 4,000 (3.1 ms vs 126 ms).
+/// With the generation-pinned `PackedVectors` cache (ADR-294) and 8-lane SIMD
+/// similarity, the exact-vs-HNSW crossover moved from 500 vectors (when every
+/// exact query re-decoded BSON from redb) to ~18k–20k at 384D, ~10k–12k at
+/// 768D, and ~6k–8k at 1536D. Scaling inversely with dimension around a 24 MiB
+/// float budget and clamping to `[MIN_VECTORS_FLOOR, MIN_VECTORS_CEIL]` keeps
+/// warm packed exact search strictly faster than HNSW across the exact regime
+/// while switching to HNSW before cold-repack latency or memory grows steep:
+/// - `384D`: `10_000` vectors (`~15.3 MiB` packed vs `~62.6 MiB` HNSW)
+/// - `768D`: `8_000` vectors (`~24.0 MiB` packed vs `~61.8 MiB` HNSW)
+/// - `1024D`: `6_000` vectors (`~24.0 MiB` packed)
+/// - `1536D`: `4_000` vectors (`~23.7 MiB` packed vs `~42.6 MiB` HNSW)
+/// - `3072D`: `2_000` vectors (`~23.5 MiB` packed)
+const PACKED_FLOAT_BUDGET: usize = 6_144_000;
+const MIN_VECTORS_FLOOR: usize = 2_000;
+const MIN_VECTORS_CEIL: usize = 10_000;
+
+/// Minimum vector count before an HNSW graph is built for a `dim`-wide
+/// collection (ADR-298).
 ///
-/// The reason is that neither path is dominated by arithmetic. An exact scan
-/// costs ~31 µs **per vector**, which is far too slow for 384 floats — it is
-/// the storage read and record decode. The graph's ~1.4 ms floor is the same
-/// cost paid for the ~40 candidates it actually loads. So the exact path is
-/// linear in collection size and the graph path is very nearly flat.
-///
-/// What remains is the build, which is not free and grows faster than linearly
-/// (50 ms at 250, 5.4 s at 4,000). Dividing it by the per-query saving gives
-/// the number of queries a build repays itself in: **8 at 250 vectors, 12 at
-/// 500, 44 at 4,000.**
-///
-/// 500 is chosen from that: a collection that serves a dozen searches between
-/// rebuilds comes out ahead, and one that serves fewer is scanning ≤ 15 ms,
-/// which is not a latency worth spending 161 ms of build to improve. Lower
-/// would start paying build costs for collections that are barely queried.
-const MIN_VECTORS_FOR_INDEX: usize = 500;
+/// Below this threshold, collections stay on the exact path backed by the
+/// generation-pinned [`PackedVectors`] cache (100% recall, zero build cost,
+/// 2×–4× lower RAM, faster warm 1c/8c queries).
+pub const fn min_vectors_for(dim: usize) -> usize {
+    let d = if dim == 0 { 1 } else { dim };
+    let target = PACKED_FLOAT_BUDGET / d;
+    if target < MIN_VECTORS_FLOOR {
+        MIN_VECTORS_FLOOR
+    } else if target > MIN_VECTORS_CEIL {
+        MIN_VECTORS_CEIL
+    } else {
+        target
+    }
+}
 
 /// How long a stale index may keep serving before it is rebuilt.
 ///
@@ -321,8 +335,10 @@ pub struct Shared {
     /// stop the build holding it — the guard is the builder's own — which is
     /// what [`Entries::epochs`] is for.
     builds: Mutex<HashMap<CollectionId, Arc<Mutex<()>>>>,
-    /// Overridable so tests can exercise the threshold on small fixtures.
-    min_vectors: usize,
+    /// Optional fixed size-threshold override (`0` means use
+    /// [`min_vectors_for(dim)`]). Used by tests to exercise HNSW building on
+    /// small fixtures without seeding thousands of vectors.
+    min_vectors_override: AtomicUsize,
     /// Where graphs are persisted across restarts, when anywhere.
     ///
     /// `None` — the default — is the pre-M8 behaviour: in-memory only, a
@@ -388,7 +404,7 @@ impl Default for Shared {
         Self {
             entries: Mutex::new(Entries::default()),
             builds: Mutex::new(HashMap::new()),
-            min_vectors: MIN_VECTORS_FOR_INDEX,
+            min_vectors_override: AtomicUsize::new(0),
             snapshot_dir: None,
             max_bytes: AtomicU64::new(DEFAULT_MAX_BYTES),
             saved_at: Mutex::new(HashMap::new()),
@@ -492,9 +508,16 @@ impl IndexCache {
     /// This cache with a non-default size threshold. For tests, before the
     /// cache is shared.
     #[cfg(test)]
-    fn min_vectors(mut self, min_vectors: usize) -> Self {
-        Arc::get_mut(&mut self.shared).expect("not yet shared").min_vectors = min_vectors;
+    fn min_vectors(self, min_vectors: usize) -> Self {
+        self.shared.min_vectors_override.store(min_vectors, Ordering::Relaxed);
         self
+    }
+
+    /// Override the HNSW build size threshold for tests (`0` restores the
+    /// dimension-aware default [`min_vectors_for`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_min_vectors(&self, min_vectors: usize) {
+        self.shared.min_vectors_override.store(min_vectors, Ordering::Relaxed);
     }
 
     /// Choose an access path, asking for a build or a rebuild if warranted.
@@ -519,25 +542,41 @@ impl IndexCache {
         metric: Metric,
         dim: usize,
     ) -> Access {
+        self.access_with_generation(engine, shadow, metric, dim).0
+    }
+
+    /// [`Self::access`], also returning the `vector_generation` already read
+    /// from `engine` so callers do not acquire the generation map mutex again
+    /// on the search hot path.
+    pub fn access_with_generation(
+        &self,
+        engine: &Arc<Engine>,
+        shadow: &CollectionMeta,
+        metric: Metric,
+        dim: usize,
+    ) -> (Access, Option<u64>) {
         // No graph exists for this metric at all, so there is nothing to cache
         // and nothing to count.
         if !HnswIndex::supports(metric) {
-            return Access::Exact;
+            return (Access::Exact, None);
         }
 
         let generation = engine.vector_generation(shadow.id);
-        if let Some(access) = self.serve(shadow, metric, dim, Serve::Usable(generation)) {
-            return access;
-        }
-        // A graph of this collection and shape from before a write: served
-        // while it is rebuilt.
-        if let Some(access) = self.serve(shadow, metric, dim, Serve::Anything) {
-            self.enqueue(engine, shadow, metric, dim);
-            return access;
+        match self.lookup(shadow, metric, dim, generation) {
+            ServeHit::Usable(access) => return (access, Some(generation)),
+            ServeHit::Stale(access) => {
+                // A graph of this collection and shape from before a write:
+                // served while it is rebuilt.
+                self.enqueue(engine, shadow, metric, dim);
+                return (access, Some(generation));
+            }
+            ServeHit::Miss => {}
         }
         // The snapshot is a read of a file, under a second at 100,000
         // vectors; off the async worker, as a storage read is.
-        kimmy_storage::blocking(|| self.first_look(engine, shadow, metric, dim, generation))
+        let access =
+            kimmy_storage::blocking(|| self.first_look(engine, shadow, metric, dim, generation));
+        (access, Some(generation))
     }
 
     /// The slow path of [`Self::access`]: nothing resident to serve.
@@ -848,6 +887,27 @@ impl Shared {
         allowed: Option<&HashSet<kimmy_core::DocId>>,
         deadline: Option<Instant>,
     ) -> Result<Vec<crate::search::Hit>> {
+        let (hits, _) = self
+            .scan_while_building_live(engine, shadow, query, options, allowed, deadline, None, None)
+            .await?;
+        Ok(hits)
+    }
+
+    /// [`Self::scan_while_building`], optionally passing a `live_source`
+    /// collection and already-read `known_generation` to fold liveness checks
+    /// into warm packed-vector hydration.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_while_building_live(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &crate::search::SearchOptions,
+        allowed: Option<&HashSet<kimmy_core::DocId>>,
+        deadline: Option<Instant>,
+        live_source: Option<&CollectionMeta>,
+        known_generation: Option<u64>,
+    ) -> Result<(Vec<crate::search::Hit>, bool)> {
         let Some(turn) = self.exact_scan_turn(shadow.id, deadline).await else {
             return Err(VectorError::DeadlineExceeded);
         };
@@ -864,7 +924,16 @@ impl Shared {
                     hook(taken);
                 }
             }
-            self.exact_search_until(engine, shadow, query, options, allowed, deadline)
+            self.exact_search_live_until(
+                engine,
+                shadow,
+                query,
+                options,
+                allowed,
+                deadline,
+                live_source,
+                known_generation,
+            )
         });
         drop(turn);
         hits
@@ -887,12 +956,40 @@ impl Shared {
         allowed: Option<&HashSet<kimmy_core::DocId>>,
         deadline: Option<Instant>,
     ) -> Result<Vec<crate::search::Hit>> {
-        let generation = engine.vector_generation(shadow.id);
+        let (hits, _) = self.exact_search_live_until(
+            engine, shadow, query, options, allowed, deadline, None, None,
+        )?;
+        Ok(hits)
+    }
+
+    /// [`Self::exact_search_until`], optionally accepting an already-read
+    /// `known_generation` and a `live_source` collection whose document
+    /// liveness is checked inside the warm packed hydration read transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_search_live_until(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &crate::search::SearchOptions,
+        allowed: Option<&HashSet<kimmy_core::DocId>>,
+        deadline: Option<Instant>,
+        live_source: Option<&CollectionMeta>,
+        known_generation: Option<u64>,
+    ) -> Result<(Vec<crate::search::Hit>, bool)> {
+        let generation = known_generation.unwrap_or_else(|| engine.vector_generation(shadow.id));
         if let Some(packed) = self.get_packed(shadow, query.len(), generation)
-            && let Some(hits) =
-                packed.search_until(engine, shadow, query, options, allowed, deadline)?
+            && let Some(hits) = packed.search_live_until(
+                engine,
+                shadow,
+                query,
+                options,
+                allowed,
+                deadline,
+                live_source,
+            )?
         {
-            return Ok(hits);
+            return Ok((hits, live_source.is_some()));
         }
         let (epoch, max_packed_bytes) = if allowed.is_none() {
             let budget = self.max_bytes() as usize;
@@ -914,7 +1011,7 @@ impl Shared {
         if let (Some(epoch), Some(packed)) = (epoch, built_packed) {
             self.install_packed(shadow, packed, epoch);
         }
-        Ok(hits)
+        Ok((hits, false))
     }
 
     fn get_packed(
@@ -1080,6 +1177,32 @@ impl Shared {
     /// and writes nothing, so the generation does too; the entry's own record
     /// of what it was built for is the only thing that can tell. See
     /// [`Entry::metric`].
+    /// Single-lock lookup for [`IndexCache::access_with_generation`]: checks
+    /// incarnation and shape once, distinguishing a fresh/in-window entry from
+    /// a stale-but-servable entry without locking `self.entries` twice.
+    fn lookup(
+        &self,
+        shadow: &CollectionMeta,
+        metric: Metric,
+        dim: usize,
+        generation: u64,
+    ) -> ServeHit {
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.map.get_mut(&shadow.id) else {
+            return ServeHit::Miss;
+        };
+        if entry.created != shadow.created || entry.metric != metric || entry.dim != dim {
+            return ServeHit::Miss;
+        }
+        entry.last_used = Instant::now();
+        let access = entry.access();
+        if entry.generation == generation || entry.decided.elapsed() < MAX_STALENESS {
+            ServeHit::Usable(access)
+        } else {
+            ServeHit::Stale(access)
+        }
+    }
+
     fn serve(
         &self,
         shadow: &CollectionMeta,
@@ -1309,6 +1432,12 @@ impl Shared {
         ))
     }
 
+    /// Effective HNSW build threshold for a `dim`-wide collection.
+    fn threshold_for(&self, dim: usize) -> usize {
+        let override_val = self.min_vectors_override.load(Ordering::Relaxed);
+        if override_val > 0 { override_val } else { min_vectors_for(dim) }
+    }
+
     /// Build the graph or the "too small" verdict.
     fn decide(
         &self,
@@ -1317,7 +1446,7 @@ impl Shared {
         metric: Metric,
         dim: usize,
     ) -> Result<Decision> {
-        if count_vectors(engine, shadow)? < self.min_vectors {
+        if count_vectors(engine, shadow)? < self.threshold_for(dim) {
             return Ok(Decision::TooSmall);
         }
         let index = HnswIndex::build(engine, shadow, metric, dim)?;
@@ -1847,6 +1976,13 @@ impl Shared {
     }
 }
 
+/// Result of a single-lock cache lookup in [`Shared::lookup`].
+enum ServeHit {
+    Usable(Access),
+    Stale(Access),
+    Miss,
+}
+
 /// Which cached entries [`IndexCache::serve`] may hand out.
 #[derive(Clone, Copy)]
 enum Serve {
@@ -1856,6 +1992,7 @@ enum Serve {
     /// Any entry at all. For a caller that would otherwise wait on a build
     /// already under way — whatever exists is no staler than what it would
     /// have been served a moment before the build began.
+    #[allow(dead_code)]
     Anything,
 }
 
@@ -4291,5 +4428,56 @@ mod tests {
             "oversized packed install must not evict other warm packed caches before failing to fit"
         );
         assert!(!cache.entries.lock().packed.contains_key(&small2.id));
+    }
+
+    #[test]
+    fn min_vectors_for_scales_inversely_with_dimension_and_clamps() {
+        assert_eq!(min_vectors_for(0), 10_000);
+        assert_eq!(min_vectors_for(3), 10_000);
+        assert_eq!(min_vectors_for(384), 10_000);
+        assert_eq!(min_vectors_for(512), 10_000);
+        assert_eq!(min_vectors_for(768), 8_000);
+        assert_eq!(min_vectors_for(1024), 6_000);
+        assert_eq!(min_vectors_for(1536), 4_000);
+        assert_eq!(min_vectors_for(3072), 2_000);
+        assert_eq!(min_vectors_for(4096), 2_000);
+        // Monotonically non-increasing with dimension.
+        let dims = [3, 64, 384, 512, 768, 1024, 1536, 2048, 3072, 4096];
+        for pair in dims.windows(2) {
+            assert!(
+                min_vectors_for(pair[0]) >= min_vectors_for(pair[1]),
+                "threshold must not grow with dimension: {} ({}) vs {} ({})",
+                pair[0],
+                min_vectors_for(pair[0]),
+                pair[1],
+                min_vectors_for(pair[1])
+            );
+        }
+    }
+
+    #[test]
+    fn crossover_routes_below_threshold_to_packed_exact_and_at_threshold_to_hnsw() {
+        // Below threshold -> TooSmall verdict (0 resident bytes until queried),
+        // exact_search populates PackedVectors; at/above threshold -> HNSW graph.
+        let (engine, below, _dir) = setup(19);
+        let at_threshold = add_collection(&engine, "at_threshold", 20);
+        let cache = IndexCache::with_min_vectors(20);
+
+        assert!(matches!(access(&cache, &engine, &below, Metric::Cosine, 4), Access::Exact));
+        assert_eq!(cache.resident_bytes(), 0, "TooSmall keeps 0-byte budget before exact query");
+
+        let options =
+            crate::search::SearchOptions { k: 5, metric: Metric::Cosine, per_document: 1 };
+        let hits = cache
+            .exact_search_until(&engine, &below, &[1.0, 1.0, 0.0, 0.0], &options, None, None)
+            .unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(cache.resident_bytes() > 0, "exact query warms PackedVectors cache");
+
+        let approx = access(&cache, &engine, &at_threshold, Metric::Cosine, 4);
+        assert!(
+            matches!(approx, Access::Approximate(_)),
+            "collection at threshold must build an HNSW graph"
+        );
     }
 }

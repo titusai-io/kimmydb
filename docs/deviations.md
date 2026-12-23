@@ -2066,7 +2066,7 @@ The policy, and why each part of it is what it is:
 
 | Question | Answer | Because |
 |---|---|---|
-| When is a graph worth building? | ≥ 500 vectors | **Measured.** Originally 2000 on the assumption that a scan wins below some size; it never does. 500 is where one build repays itself in ~12 queries ([Benchmarks](benchmarks.md)) |
+| When is a graph worth building? | ≥ `min_vectors_for(dim)` (`2,000–10,000`, e.g. `10,000` at 384D, `8,000` at 768D, `4,000` at 1536D) | **Measured** ([ADR-298](decisions.md)). With warm generation-pinned `PackedVectors` (ADR-294), exact search beats HNSW in latency, 8-thread throughput, RAM (2×–4× lower), and recall (100%) with zero build cost below ~24 MiB of packed floats |
 | How is staleness detected? | A per-collection generation counter, bumped on every vector write and delete | Counting is O(n); a count also cannot see a delete-then-add that leaves the total unchanged |
 | When does a stale graph rebuild? | After 30s | Rebuilding per write would rebuild continuously under load, and each rebuild is O(n log n) |
 | What happens if a build fails? | Fall back to the exact scan | An optimisation that cannot be built must not fail the query |

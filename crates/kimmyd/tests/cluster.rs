@@ -3016,20 +3016,32 @@ async fn a_stop_with_every_duty_running_closes_every_members_store() {
     let vectors =
         serde_json::json!({ "fields": ["note"], "provider": { "kind": "byo" }, "dim": 3 });
     assert!(post(&a, "/v1/db/shop/coll/vec/vector", vectors).await.unwrap().status().is_success());
-    // Above the 500 vectors below which a search is exact, so each member's
-    // search builds a graph, which the index cache gauge then shows.
-    const VECTORS: usize = 600;
-    let docs: Vec<_> = (0..VECTORS).map(|i| serde_json::json!({ "_id": i, "note": "n" })).collect();
+    // At the default HNSW build threshold for dim=3, so each member's search
+    // builds a real HNSW graph, which the index cache gauge then shows.
+    const DOCS: usize = 20;
+    const CHUNKS_PER_DOC: usize = 500;
+    let docs: Vec<_> = (0..DOCS).map(|i| serde_json::json!({ "_id": i, "note": "n" })).collect();
     let res = post(&a, "/v1/db/shop/coll/vec/bulk", serde_json::json!(docs)).await.unwrap();
     assert!(res.status().is_success(), "{:?}", res.text().await);
-    for i in 0..VECTORS {
-        let res = client
-            .put(a.url(&format!("/v1/db/shop/coll/vec/docs/{i}/vectors")))
-            .bearer_auth(&token)
-            .json(&serde_json::json!([{ "chunk": 0, "vector": [1.0, i as f32, 0.0], "text": "n" }]))
-            .send()
-            .await
-            .unwrap();
+    for batch_start in (0..DOCS).step_by(10) {
+        let items: Vec<_> = (batch_start..(batch_start + 10).min(DOCS))
+            .map(|doc_idx| {
+                let chunks: Vec<_> = (0..CHUNKS_PER_DOC)
+                    .map(|c| {
+                        let k = (doc_idx * CHUNKS_PER_DOC + c) as f32;
+                        let angle = k * 0.01;
+                        serde_json::json!({
+                            "chunk": c,
+                            "vector": [angle.cos(), angle.sin(), ((doc_idx * CHUNKS_PER_DOC + c) % 97) as f32 * 0.01],
+                            "text": "n",
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "_id": doc_idx, "chunks": chunks })
+            })
+            .collect();
+        let res =
+            post(&a, "/v1/db/shop/coll/vec/vectors/bulk", serde_json::json!(items)).await.unwrap();
         assert!(res.status().is_success(), "{:?}", res.text().await);
     }
     pulls_settle(&client, &[&a, &b, &c]).await;

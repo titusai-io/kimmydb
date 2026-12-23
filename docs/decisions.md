@@ -33440,3 +33440,92 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 **Costs.**
 - Under concurrent burst transitions (immediately after a multi-writer wave ends), the first subsequent solo insert within 10 ms may linger up to `350 µs` before observing no additional arrivals and resetting `last_batch_ops` to `1`.
 - A catastrophic storage I/O error during Phase 2 or `txn.commit()` (such as a failed `sync_data`) fails all applied operations in that wave with the same storage error (`OutcomeUnknown`), matching ADR-188 and ADR-088 shared-flush semantics; operations that failed deterministically in Phase 1 still receive their Phase 1 error.
+
+---
+
+## ADR-298 — Calibrated exact-vs-HNSW crossover (`min_vectors_for`), snapshot-compatible SIMD HNSW distances, and search-path tuning
+
+**Status.** Accepted (0.72.0).
+
+**Context.** Two assumptions from earlier releases had drifted from measured reality after [ADR-294](#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest):
+1. **`MIN_VECTORS_FOR_INDEX = 500` predated the warm `PackedVectors` cache.** When every exact search re-scanned redb and decoded BSON float arrays from disk (~31 µs/vector), HNSW beat exact search from 250 vectors up. With ADR-294's generation-pinned contiguous `f32` `PackedVectors` cache and 8-lane SIMD similarity, warm exact search scans 8,000 × 384D vectors in `1.17 ms` (`4,867 req/s` at 8 threads, `12.2 MiB` RAM, 100% recall, `0 ms` build) versus `2.32 ms` (`2,199 req/s`, `50.1 MiB` RAM, `4.36 s` build) for HNSW — so building graphs at 500 vectors was paying build CPU, `4×` more memory, and approximate recall loss for a slower query path.
+2. **Upstream `anndists::DistCosine` and `ef = 80` left both throughput and recall on the table.** `anndists::DistCosine::eval` evaluates a scalar un-unrolled `f32 -> f64` loop on every HNSW edge comparison (build and search), and `anndists::DistL2` falls back to scalar `f32`. Meanwhile, ADR-294's `ef = (k * 8).max(80)` floor (`ef = 80` at `k = 10`) let isotropic 384D Recall@10 drop to `0.876` at 4,000 vectors and `0.760` at 10,000 vectors.
+
+**Empirical measurements (release build, 8-core / 16-thread host).**
+
+*Unit 2 — Distance kernel A/B (`N = 10,000`, `dim = 384`, uniform isotropic, `M = 16`, 4 build threads):*
+
+| Distance | Build (ms) | `ef` | Recall@10 | 1c p50 (ms) | 1c p99 (ms) | 8c (qps) |
+|---|---:|---:|---:|---:|---:|---:|
+| `anndists::DistCosine` | 7,323 | 80 | 0.760 | 1.556 | 2.207 | 2,609 |
+| SIMD `DistCosine` (8-lane `f32`) | **4,375** (`1.67×`) | 80 | 0.762 | **1.034** | **1.570** | **5,430** (`2.08×`) |
+| `anndists::DistCosine` | 7,323 | 160 | 0.885 | 2.485 | 3.613 | 2,042 |
+| SIMD `DistCosine` (8-lane `f32`) | **4,375** | 160 | 0.881 | **1.631** | **2.265** | **3,168** (`1.55×`) |
+| `anndists::DistCosine` | 7,323 | 200 | 0.918 | 2.863 | 4.217 | 1,754 |
+| SIMD `DistCosine` (8-lane `f32`) | **4,375** | 200 | 0.917 | **1.870** | **2.582** | **2,822** (`1.61×`) |
+| `anndists::DistL2` | 6,663 | 160 | 0.851 | 2.342 | 3.207 | 2,202 |
+| SIMD `DistL2` (8-lane `f32`) | **4,633** (`1.44×`) | 160 | 0.850 | **1.697** | **2.361** | **3,039** (`1.38×`) |
+
+*Unit 2 — Graph & build-parameter A/B (`dim = 384`, SIMD `DistCosine`, `k = 10`):*
+- Seeding the first `64` points sequentially before spawning parallel build workers (`PARALLEL_BUILD_WARMUP = 64`) versus a 1-point seed reduced 10k uniform build time `6,665 -> 5,514 ms` (`-17%`), cut `ef = 200` 1c p50 `2.74 -> 1.89 ms` (`-31%`), and lifted 8c throughput `1,866 -> 2,616 qps` (`+40%`) with identical recall (`0.918`).
+- Keeping `keep_pruned = false` preserved slightly higher recall on realistic latent-24D embeddings (`0.999` vs `0.996` at 10k, `1.000` vs `0.996` at 20k).
+- Keeping `MAX_CONNECTIONS = 16` with `ef = (k * 8).max(200).max(width)` hits `0.968` (4k) / `0.918` (10k) uniform isotropic 384D Recall@10, `0.999` (10k) / `1.000` (20k) latent-24D Recall@10, and spot-checks at 10k uniform 384D of Recall@1 `0.950`, Recall@50 `0.939`, and 50%-filtered Recall@10 `0.945`, while preserving full `SNAPSHOT_FORMAT = 3` compatibility with existing 16-connection snapshots on disk.
+
+*Unit 1 — End-to-end `(N, dim)` crossover matrix (uniform isotropic, `k = 10`, tuned SIMD HNSW with `UniqueTopK` + flat keys vs warm `PackedVectors` vs cold exact):*
+
+| `dim` | `N` | Cold exact p50 (ms) | Warm packed p50/p99 (ms) | Warm packed 8c (qps) | HNSW p50/p99 (ms) | HNSW 8c (qps) | HNSW build (ms) | Packed RAM (MiB) | HNSW RAM (MiB) | HNSW R@10 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 384 | 1,000 | 8.49 | 0.185 / 0.262 | 37,898 | 0.986 / 1.127 | 6,544 | 246 | 1.5 | 6.3 | 1.000 |
+| 384 | 2,000 | 9.15 | 0.306 / 0.433 | 23,239 | 1.641 / 1.986 | 3,784 | 725 | 3.1 | 12.5 | 0.992 |
+| 384 | 4,000 | 18.07 | 0.650 / 0.698 | 8,959 | 2.038 / 2.230 | 2,927 | 1,829 | 6.1 | 25.0 | 0.967 |
+| 384 | 8,000 | 28.74 | 1.167 / 1.298 | 4,867 | 2.316 / 2.581 | 2,199 | 4,364 | 12.2 | 50.1 | 0.945 |
+| 384 | 16,000 | 75.65 | 1.841 / 1.925 | 2,341 | 2.521 / 2.644 | 1,952 | 10,709 | 24.5 | 100.2 | 0.835 |
+| 384 | 32,000 | 121.95 | 4.173 / 4.587 | 796 | 3.151 / 3.268 | 1,470 | 28,967 | 49.0 | 200.4 | 0.757 |
+| 384 | 50,000 | 167.82 | 7.143 / 7.661 | 422 | 3.679 / 4.193 | 1,280 | 57,141 | 76.6 | 313.1 | 0.720 |
+| 768 | 1,000 | 11.13 | 0.259 / 0.372 | 28,610 | 0.682 / 0.753 | 7,639 | 232 | 3.0 | 7.7 | 1.000 |
+| 768 | 2,000 | 21.82 | 0.453 / 0.570 | 10,324 | 1.255 / 1.489 | 3,788 | 635 | 6.0 | 15.5 | 1.000 |
+| 768 | 4,000 | 16.30 | 1.091 / 1.271 | 4,532 | 1.982 / 2.059 | 2,275 | 2,028 | 12.0 | 30.9 | 0.960 |
+| 768 | 8,000 | 34.28 | 1.916 / 2.127 | 2,286 | 2.519 / 2.860 | 1,431 | 6,151 | 24.0 | 61.8 | 0.900 |
+| 768 | 16,000 | 97.67 | 4.215 / 4.539 | 861 | 3.233 / 3.659 | 996 | 17,198 | 47.9 | 123.6 | 0.805 |
+| 768 | 32,000 | 197.09 | 9.667 / 12.960 | 351 | 4.288 / 4.589 | 688 | 48,373 | 95.9 | 247.3 | 0.695 |
+| 768 | 50,000 | 432.22 | 12.812 / 13.642 | 167 | 4.887 / 5.289 | 656 | 92,128 | 149.8 | 386.4 | 0.587 |
+| 1536 | 1,000 | 19.74 | 0.496 / 0.655 | 8,148 | 1.047 / 1.096 | 4,479 | 340 | 5.9 | 10.7 | 0.997 |
+| 1536 | 2,000 | 20.65 | 1.045 / 1.196 | 4,676 | 1.982 / 2.621 | 2,170 | 1,021 | 11.8 | 21.3 | 0.992 |
+| 1536 | 4,000 | 31.04 | 2.108 / 2.970 | 1,801 | 2.767 / 3.353 | 1,170 | 3,586 | 23.7 | 42.6 | 0.947 |
+| 1536 | 8,000 | 70.56 | 4.368 / 5.773 | 1,041 | 3.665 / 4.570 | 825 | 10,201 | 47.4 | 85.2 | 0.920 |
+| 1536 | 16,000 | 180.68 | 8.141 / 10.619 | 282 | 6.686 / 8.056 | 488 | 29,658 | 94.8 | 170.5 | 0.805 |
+| 1536 | 32,000 | 503.52 | 14.645 / 17.823 | 169 | 5.822 / 6.968 | 504 | 78,593 | 189.6 | 341.0 | 0.710 |
+| 1536 | 50,000 | 996.83 | 26.029 / 30.440 | 137 | 6.801 / 8.225 | 379 | 140,490 | 296.3 | 532.9 | 0.630 |
+
+**Decision.**
+
+1. **Dimension-aware exact-vs-HNSW crossover `min_vectors_for(dim)` (`crates/kimmy-vector/src/cache.rs`).**
+   - Replace the fixed `MIN_VECTORS_FOR_INDEX = 500` constant with `min_vectors_for(dim) = (6_144_000 / dim.max(1)).clamp(2_000, 10_000)`, targeting ~24 MiB of packed `f32` vector data:
+     - `384D`: **10,000** vectors (`~15.3 MiB` packed vs `~62.6 MiB` HNSW)
+     - `768D`: **8,000** vectors (`~24.0 MiB` packed vs `~61.8 MiB` HNSW)
+     - `1024D`: **6,000** vectors (`~24.0 MiB` packed)
+     - `1536D`: **4,000** vectors (`~23.7 MiB` packed vs `~42.6 MiB` HNSW)
+     - `3072D`: **2,000** vectors (`~23.5 MiB` packed, floor)
+   - Below `min_vectors_for(dim)`, collections stay on the exact path backed by `PackedVectors` (100% recall, zero build cost, 2×–4× lower RAM, faster 1c/8c queries, and cold write-invalidation repacks `<= ~36 ms`). At or above `min_vectors_for(dim)`, HNSW graphs are built and served under the 30 s staleness window.
+   - All ADR-294 `PackedVectors` budget invariants stay unchanged: `PackedVectors` is never populated inside `IndexCache::access()`, stays capped at `<= budget / 2`, and is evicted LRU ahead of HNSW graphs.
+
+2. **Snapshot-compatible 8-lane SIMD `DistCosine` & `DistL2`, 64-point parallel warmup, and `MIN_EF_SEARCH_WALK = 200` (`crates/kimmy-vector/src/index.rs`).**
+   - Define zero-sized `DistCosine` and `DistL2` in `kimmy-vector/src/index.rs` implementing `hnsw_rs::anndists::dist::Distance<f32>` via 8-lane SIMD-friendly `f32` loops with non-negative, finite clamping (`(1.0 - cos).clamp(0.0, 2.0)`, `0.0` on zero norm; `sqrt(sum_sq)` finite non-negative). Because both `vendor/hnsw_rs/src/hnswio.rs` and `crates/kimmy-vector/src/dump.rs` match distance names by last path segment (`rsplit("::").next()`), `SNAPSHOT_FORMAT = 3` snapshots remain bidirectionally compatible with upstream `anndists::DistCosine`/`DistL2` with zero changes to `vendor/hnsw_rs`.
+   - Stored vectors in `Hnsw` are never pre-normalized, preserving bit-identical in-RAM re-scoring against the exact path (`similarity(query, point.get_v(), metric)`).
+   - Seed the first `PARALLEL_BUILD_WARMUP = 64` points sequentially before spawning parallel build workers, and raise `HnswIndex::search` beam floor to `MIN_EF_SEARCH_WALK = 200` (unfiltered `(k * 8).max(200).max(width)`, filtered `width.max(200)`).
+
+3. **Search hot-path cleanups (`kimmy-storage`, `kimmy-vector`, `kimmy-api`).**
+   - Add `UniqueTopK<T>` (`BinaryHeap<Reverse<_>>` with zero `BTreeMap`/`HashMap`/`BTreeSet` and tie-only `source_key` formatting) for single-chunk collections (`!has_multi_chunk`) on both fresh HNSW and warm `PackedVectors` paths, borrowing `&DocId` per candidate with zero `DocId` clones.
+   - Store flat pre-encoded `key_bytes`/`key_offsets` on `HnswIndex` (mirroring `PackedVectors`) so fresh HNSW hydration calls `hydrate_vector_hits_by_keys_with_live` directly without `k` `DocId` clones or `doc_key()` `Vec<u8>` allocations.
+   - Combine `IndexCache::access()`'s usable/stale checks into a single `entries` mutex lock (`Shared::lookup`) and pass the already-read `vector_generation` down to `HnswIndex::search_live_until` and `IndexCache::exact_search_live_until`.
+   - Fold `only_live` (`are_documents_live`) into `Engine::hydrate_vector_hits_by_keys_with_live` (same redb `ReadTransaction` and `DOCS` table) and combine shadow lookup + O(1) `live_count` in `Engine::vector_shadow_and_live_count`, cutting HTTP `vector_search` read transactions from 6 down to 3.
+   - Zero storage schema, cluster protocol, snapshot format, Prometheus metric, or error-code changes.
+
+**Alternatives rejected.**
+- *Raising `MAX_CONNECTIONS` from 16 to 24:* buys `+0.02–0.03` uniform recall at 10k, but adds ~35% per-node RAM, slows builds ~25–35%, slows `ef = 160` search past `2.5 ms` p50, and forces a one-time rebuild of every existing 16-connection snapshot on upgrade. Keeping `M = 16` with SIMD distances and `ef = 200` meets both recall and throughput targets with zero upgrade rebuilds.
+- *A single fixed crossover across all dimensions:* a fixed `10,000` threshold would leave 1536D collections scanning `~60 MiB` of packed vectors (`> 5 ms` warm, `> 90 ms` cold repack) past the ~6–8k crossover, while a fixed `4,000` threshold would build unnecessary HNSW graphs on 4k–10k 384D collections where warm packed exact search is `2×–3×` faster.
+
+**Costs.**
+- Collections between `500` and `min_vectors_for(dim)` that receive frequent vector writes invalidate `PackedVectors` on each write and pay one cold repack (`~9–36 ms` depending on size and dimension) on the next unfiltered exact query, rather than serving a stale HNSW graph across a 30 s window.
+- On-disk HNSW snapshots built for collections below the new `min_vectors_for(dim)` are ignored on subsequent builds (`TooSmall`) rather than kept resident, freeing memory and eliminating future rebuild CPU.
+
