@@ -608,6 +608,17 @@ on every node — startup refuses to enable clustering without it.
 the token — no store lookup to check a signature, and no cross-node consistency
 requirement for authorization.
 
+**Verified-token TTL cache.** Both local and federated signature verifications
+are cached in memory for up to 30 seconds in a bounded, sharded cache (at most
+2,048 entries), keyed by `SHA-256(token)` and the active OIDC JWKS generation
+so raw bearer tokens are never retained in memory and JWKS key rotation
+invalidates prior federated entries immediately ([ADR-296](decisions.md)).
+Every cache hit re-checks `exp` and `nbf` bounds, failed verifications are
+never cached, and session revocation (`Sessions::check`), federated stored-role
+resolution, and per-principal rate limiting still run on **every** request — so
+revoking a user, narrowing a grant or role, or removing a signing key takes
+effect immediately with zero cache staleness.
+
 ### Revoking a token
 
 A signature proves a token was issued by this cluster and has not expired. It

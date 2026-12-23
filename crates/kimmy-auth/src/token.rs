@@ -37,6 +37,20 @@ pub const MIN_SECRET_LEN: usize = 32;
 /// deep recursion during token verification.
 pub const MAX_TOKEN_JSON_DEPTH: usize = 16;
 
+/// A verified token's principal together with its validity bounds.
+///
+/// Returned alongside the recovered [`Principal`] so callers that cache
+/// verified tokens (ADR-296) can enforce expiry (`exp`) and not-before (`nbf`)
+/// on every cache hit without re-parsing the JWT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedToken {
+    pub principal: Principal,
+    /// Expiry, seconds since the Unix epoch.
+    pub exp: u64,
+    /// Optional not-before bound, seconds since the Unix epoch.
+    pub nbf: Option<u64>,
+}
+
 /// The claims KimmyDB puts in a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
@@ -182,12 +196,21 @@ impl TokenIssuer {
     /// about which keys were tried: a caller holding a token from a secret
     /// this cluster has retired is a caller with a bad token.
     pub fn verify(&self, token: &str) -> Result<Principal> {
+        self.verify_with_bounds(token).map(|vt| vt.principal)
+    }
+
+    /// Verify a token and return its principal along with its `exp`/`nbf` bounds.
+    pub fn verify_with_bounds(&self, token: &str) -> Result<VerifiedToken> {
         let claims = match (decode_with(&self.decoding, token), &self.previous) {
             (Err(AuthError::InvalidToken), Some(previous)) => decode_with(previous, token)?,
             (outcome, _) => outcome?,
         };
 
-        Ok(Principal::new(claims.sub, claims.grants).at_version(claims.tv).with_roles(claims.roles))
+        let exp = claims.exp;
+        let principal = Principal::new(claims.sub, claims.grants)
+            .at_version(claims.tv)
+            .with_roles(claims.roles);
+        Ok(VerifiedToken { principal, exp, nbf: None })
     }
 }
 
@@ -579,5 +602,17 @@ mod tests {
         let unsigned = format!("{header}.{payload}.");
 
         assert!(issuer().verify(&unsigned).is_err());
+    }
+
+    #[test]
+    fn verify_with_bounds_returns_exact_exp_and_no_nbf() {
+        let issuer = TokenIssuer::new(SECRET, 900).unwrap();
+        let issued = now_secs();
+        let token = issuer.issue_at(&analyst(), issued).unwrap();
+        let verified = issuer.verify_with_bounds(&token).unwrap();
+
+        assert_eq!(verified.principal.user, "analyst");
+        assert_eq!(verified.exp, issued + 900);
+        assert_eq!(verified.nbf, None);
     }
 }

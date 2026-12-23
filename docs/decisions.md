@@ -33443,6 +33443,44 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ---
 
+## ADR-296 — Verified JWT token TTL cache and single-snapshot raw-BSON point-read fast path
+
+**Status:** accepted, for 0.72.0. Complements [ADR-052](#adr-052--token-revocation-is-a-per-user-version-checked-against-a-cache-the-oplog-keeps-honest), [ADR-064](#adr-064--two-verifiers-routed-by-the-issuer-a-token-claims), [ADR-073](#adr-073--a-role-is-one-stored-object-and-role-grants-union-with-direct-ones), and [ADR-293](#adr-293--bounded-inline-covered-exact-key-find-fast-path-zero-copy-raw-bson-json-streaming-and-bounded-walk_permits-for-general-scans).
+
+**Context.** On short HTTP point reads (`GET /v1/db/{db}/coll/{coll}/docs/{id}`), per-request cryptographic JWT decoding and HTTP/storage edge overhead accounted for a large share of single-client and concurrent request latency:
+1. Every authenticated request base64-decoded and parsed the JWT header and payload and re-ran HS256 (local) or RS256/ES256 (federated) signature verification — plus an unverified `iss` parse on federated nodes — even when the same bearer token was presented thousands of times per second.
+2. `drain_refused_body` wrapped every request body in `Retained` with a `tokio::sync::oneshot` channel allocation even when `request.body().is_end_stream()` was already `true` (all empty-body `GET` requests).
+3. `GET .../docs/{id}` opened two separate redb read transactions (`Engine::resolve` followed by `Engine::get_versioned_covering`), unconditionally decoded the full `MergePolicy::Field` compact `MergeState` even when `?covers=` was absent, copied raw BSON bytes into `bson::Document`, converted to an intermediate `serde_json::Value` DOM, and serialized back to JSON.
+4. `request_span` allocated `String` copies for the matched route template and peer IP and acquired the global OpenTelemetry propagator lock even when tracing was disabled or no inbound `traceparent` header was present.
+
+**Decision.**
+1. **Bounded, sharded verified-token TTL cache (`kimmy_api::token_cache::VerifiedTokenCache`).**
+   - Zero new dependencies (`sha2` and `parking_lot` are already in `kimmy-api`). `16` independent `RwLock` shards capped at `128` entries each (`2,048` hard ceiling), default TTL `30 s`.
+   - Keyed by `(SHA-256(token), federation_gen: Option<u64>)`. Raw bearer token strings are never retained in memory.
+   - `kimmy_auth::VerifiedToken { principal, exp, nbf }` is returned by `TokenIssuer::verify_with_bounds` and `OidcVerifier::verify_with_bounds`. OIDC floating-point RFC 7519 `NumericDate` values are rounded conservatively (`exp` floored to `u64`, `nbf` ceiled to `u64`); unparseable or out-of-range values yield uncacheable bounds (`exp = 0` or `nbf = Some(u64::MAX)`) without failing verification.
+   - `Federation` tracks `generation: u64` inside the same `RwLock` as `Arc<OidcVerifier>` alongside a lock-free `key_generation: AtomicU64` mirror bumped on every `install_keys`. `Federation::verify_with_bounds` returns `(VerifiedToken, verified_gen)` captured under one read lock so an in-flight verification against a retired JWKS can never pollute a newer generation.
+   - Cache lookup in `Auth::from_request_parts` runs **before** `federation.claims_this_issuer(token)` using `state.federation().map(|f| f.key_generation())`.
+   - **Read-lock-only hits with strict bound rechecks:** a hit acquires only a shard read lock and requires `now_mono < cached_until && now_unix < exp && nbf.is_none_or(|n| now_unix >= n)`. Any failure falls through as a miss to canonical verification so exact error codes (`TokenExpired` vs `InvalidToken`), `WWW-Authenticate` challenges, and `OIDC_LEEWAY_SECS` behavior are preserved unchanged.
+   - **Zero negative caching & zero staleness:** failed verifications are never cached, nor are tokens accepted only via OIDC leeway (`now_unix >= exp` or `now_unix < nbf`). `cached_until` is clamped to `now_mono + ttl.min(Duration::from_secs(exp - now_unix))`. When a shard reaches `128` entries on a new key, expired entries are purged first before evicting the entry with the earliest `cached_until`. Cached federated principals are stored **pre-`resolve_roles`**, and `state.sessions.check(...)`, federated `resolve_roles(...)`, and `state.limits.per_principal` rate limiting still run on **every** request.
+   - No new Prometheus metrics or configuration keys are added.
+2. **Single-snapshot raw-BSON point-read fast path and middleware allocation trims.**
+   - `drain_refused_body` returns `next.run(request).await` directly when `request.body().is_end_stream()` is already `true`.
+   - `kimmy_storage::codec::doc_record_raw_parts` borrows `(stamp, meta, body)` directly from stored record bytes with zero copies. `Engine::read_versioned_covering_raw` resolves `(db, coll)` and reads `DOCS` in **one** redb `ReadTransaction`, computes `MergePolicy::Field` ETags via `MergeState::loss_free_hash_of` without decoding `MergeState` when `?covers=` is empty (and skips `field_write::load` in `get_versioned_covering` too when `asked` is empty), and falls back cleanly for vector shadow collections so `vector_shadow_is_unsettled` remains unchanged. `exec::get_doc_response` streams the borrowed BSON slice directly into JSON bytes via `RawDocJson` ([ADR-293](#adr-293--bounded-inline-covered-exact-key-find-fast-path-zero-copy-raw-bson-json-streaming-and-bounded-walk_permits-for-general-scans)), preserving exact ETag, `Kimmy-Covers`, 404/403/400 precedence, and Extended JSON v2 parity.
+   - `request_span` borrows the route template `&str`, skips field recording when disabled, formats `client.address` via `tracing::field::display`, and only consults the global OpenTelemetry propagator when an inbound `traceparent` header is present.
+
+**Why.** Session revocation (`Sessions`) and stored-role resolution already provide immediate revocation and permission updates without repeating cryptographic signature checks on every request. Bounding the cache to 2,048 hashed entries with read-only hit locking and generation-pinned JWKS keys eliminates per-request JWT verification overhead for both HS256 and asymmetric OIDC tokens while keeping memory bounded, avoiding raw-credential retention, and preserving every ADR-052 / ADR-064 / ADR-073 security invariant. Pairing this with single-snapshot raw-BSON streaming on `GET .../docs/{id}` and empty-body bypass in `drain_refused_body` removes the remaining fixed per-request allocations on the point-read hot path.
+
+**Alternatives rejected.**
+- *Caching post-`resolve_roles` federated principals or skipping `Sessions::check`:* would introduce up to a 30 s staleness window on user disable/delete/password/grant edits or stored-role narrowing, contradicting ADR-052 and ADR-073.
+- *Keying by raw bearer token string:* would retain live credentials in heap memory longer than necessary and complicate memory audits; SHA-256 hashing adds negligible CPU cost and keeps the key fixed-size (`32` bytes).
+- *Caching negative verification failures:* would let a flood of random invalid tokens evict valid principals from the bounded cache and could mask recovery after a JWKS refresh or clock step.
+
+**Costs.**
+- Up to `2,048` hashed entries (`~1 MiB` worst-case including `Principal` clones) held in process memory for at most `30 s`.
+- When a JWKS refresh installs a new key set on a federated node, cached local tokens share the `(token_hash, Some(gen))` key space and take one harmless cache miss to re-verify on the next request.
+
+---
+
 ## ADR-298 — Calibrated exact-vs-HNSW crossover (`min_vectors_for`), snapshot-compatible SIMD HNSW distances, and search-path tuning
 
 **Status.** Accepted (0.72.0).

@@ -27951,3 +27951,358 @@ async fn covered_count_matches_unindexed_scan_across_shapes_and_traps() {
     server.state.engine.apply_remote(&indexed_meta, &make_remote(indexed_meta.id)).unwrap();
     check("post-unkeyed compound", json!({ "cat": "x", "score": 20 }), false).await;
 }
+
+// ---------------------------------------------------------------------------
+// ADR-296: Verified JWT token TTL cache & single-snapshot point-read parity
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn warm_cached_local_token_is_immediately_rejected_on_all_revocation_mutations() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({ "name": "items" })).await;
+    server
+        .post(
+            "/v1/roles",
+            Some(&root),
+            json!({
+                "name": "reader",
+                "grants": [{ "db": "shop", "collection": "items", "actions": ["read"] }]
+            }),
+        )
+        .await;
+
+    let create_and_warm = |name: &'static str, roles: Vec<&'static str>| {
+        let server = &server;
+        let root = &root;
+        async move {
+            let res = server
+                .post(
+                    "/v1/users",
+                    Some(root),
+                    json!({
+                        "user": name,
+                        "password": "initial-password-123",
+                        "grants": [{ "db": "shop", "collection": "items", "actions": ["read"] }],
+                    }),
+                )
+                .await;
+            assert_eq!(res.status, 201, "create {name}: {:?}", res.body);
+            if !roles.is_empty() {
+                let rr = server
+                    .post(&format!("/v1/users/{name}/roles"), Some(root), json!({ "roles": roles }))
+                    .await;
+                assert_eq!(rr.status, 200, "assign roles {name}: {:?}", rr.body);
+            }
+            let login = server
+                .post(
+                    "/v1/auth/login",
+                    None,
+                    json!({ "user": name, "password": "initial-password-123" }),
+                )
+                .await;
+            assert_eq!(login.status, 200);
+            let tok = login.body["token"].as_str().unwrap().to_string();
+            // Warm the verified-token cache with a live request.
+            let warm = server.get("/v1/db/shop/coll/items/docs", Some(&tok)).await;
+            assert_eq!(warm.status, 200, "warm {name}: {:?}", warm.body);
+            assert!(
+                server.state.token_cache.get(&tok, None).is_some(),
+                "token for {name} must be warm in VerifiedTokenCache"
+            );
+            tok
+        }
+    };
+
+    // 1) Password change
+    let tok_pw = create_and_warm("u_pw", vec![]).await;
+    let r = server
+        .post("/v1/users/u_pw/password", Some(&root), json!({ "password": "new-password-456" }))
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_pw)).await.status, 401);
+
+    // 2) Grant change
+    let tok_grant = create_and_warm("u_grant", vec![]).await;
+    let r = server.post("/v1/users/u_grant/grants", Some(&root), json!({ "grants": [] })).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_grant)).await.status, 401);
+
+    // 3) User disable
+    let tok_disable = create_and_warm("u_disable", vec![]).await;
+    let r =
+        server.post("/v1/users/u_disable/disabled", Some(&root), json!({ "disabled": true })).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_disable)).await.status, 401);
+
+    // 4) User delete
+    let tok_delete = create_and_warm("u_delete", vec![]).await;
+    let r = server.delete("/v1/users/u_delete", Some(&root)).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_delete)).await.status, 401);
+
+    // 5) Role edit
+    let tok_role_edit = create_and_warm("u_role_edit", vec!["reader"]).await;
+    let r = server.post("/v1/roles/reader/grants", Some(&root), json!({ "grants": [] })).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_role_edit)).await.status, 401);
+
+    // 6) Role delete
+    let tok_role_del = create_and_warm("u_role_del", vec!["reader"]).await;
+    let r = server.delete("/v1/roles/reader", Some(&root)).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/shop/coll/items/docs", Some(&tok_role_del)).await.status, 401);
+}
+
+#[tokio::test]
+async fn warm_cached_federated_token_sees_immediate_role_widening_and_narrowing() {
+    let server = Server::start_federated_with_role("analyst", false).await;
+    let root = server.root().await;
+    server.post("/v1/db/sales/collections", Some(&root), json!({ "name": "orders" })).await;
+    server.post("/v1/roles", Some(&root), json!({ "name": "analyst", "grants": [] })).await;
+
+    let token = oidc::token(oidc::claims("ada@example.com", json!(["kimmydb-analyst"])));
+    let fed_gen = server.state.federation().unwrap().key_generation();
+
+    // Warm the cache (authenticates, then 403 because role currently has no grants).
+    assert_eq!(server.get("/v1/db/sales/coll/orders/docs", Some(&token)).await.status, 403);
+    assert!(
+        server.state.token_cache.get(&token, Some(fed_gen)).is_some(),
+        "federated token must be cached pre-resolve_roles"
+    );
+
+    // Widen stored role -> warm cache hit must resolve the new grant immediately (200).
+    let r = server
+        .post(
+            "/v1/roles/analyst/grants",
+            Some(&root),
+            json!({ "grants": [{ "db": "sales", "collection": "orders*", "actions": ["read"] }] }),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/sales/coll/orders/docs", Some(&token)).await.status, 200);
+
+    // Narrow stored role back -> warm cache hit must deny immediately (403).
+    let r = server.post("/v1/roles/analyst/grants", Some(&root), json!({ "grants": [] })).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(server.get("/v1/db/sales/coll/orders/docs", Some(&token)).await.status, 403);
+}
+
+#[tokio::test]
+async fn warm_cached_federated_token_is_immediately_rejected_when_jwks_removes_signing_key() {
+    let server = Server::start_federated().await;
+    let root = server.root().await;
+    server.post("/v1/db/sales/collections", Some(&root), json!({ "name": "orders" })).await;
+
+    let token = oidc::token(oidc::claims("ada@example.com", json!(["kimmydb-analyst"])));
+    let fed = server.state.federation().unwrap();
+    let gen_before = fed.key_generation();
+
+    assert_eq!(server.get("/v1/db/sales/coll/orders/docs", Some(&token)).await.status, 200);
+    assert!(server.state.token_cache.get(&token, Some(gen_before)).is_some());
+
+    // Remove the signing key `k1` via install_keys.
+    fed.install_keys(kimmy_auth::JwkSet { keys: Vec::new() });
+    assert_eq!(fed.key_generation(), gen_before + 1);
+
+    // The very next request must miss the cache and fail verification immediately with 401.
+    assert_eq!(server.get("/v1/db/sales/coll/orders/docs", Some(&token)).await.status, 401);
+}
+
+#[tokio::test]
+async fn warm_cached_expired_token_returns_401_with_invalid_token_challenge_immediately() {
+    let server = Server::start().await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let ttl = server.state.tokens.ttl_secs();
+    let principal = kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]);
+    // Issue a local token expiring 2 seconds from now.
+    let exp = now + 2;
+    let short_token = server.state.tokens.issue_at(&principal, exp - ttl).unwrap();
+
+    // Warm the cache while still valid.
+    let ok = server.get("/v1/databases", Some(&short_token)).await;
+    assert_eq!(ok.status, 200, "token should succeed before exp: {:?}", ok.body);
+    assert!(
+        server.state.token_cache.get(&short_token, None).is_some(),
+        "short-lived token must be warm in cache"
+    );
+
+    // Wait until wall clock strictly exceeds `exp` (jsonwebtoken accepts `now == exp`
+    // and rejects `now > exp`; our cache already misses at `now >= exp` and falls
+    // through to canonical verification).
+    loop {
+        let current =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        if current > exp {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let expired = server.get("/v1/databases", Some(&short_token)).await;
+    assert_eq!(expired.status, 401, "expired warm-cache token must return 401 immediately");
+    let challenge = expired
+        .header("www-authenticate")
+        .expect("401 on expired bearer token must carry WWW-Authenticate");
+    assert!(
+        challenge.contains(r#"error="invalid_token""#),
+        "challenge should advertise invalid_token, got: {challenge}"
+    );
+}
+
+#[tokio::test]
+async fn get_doc_raw_bson_fast_path_matches_legacy_get_doc_covering_parity() {
+    let server = Server::start().await;
+    let root = server.root().await;
+
+    for (coll, policy) in [("field_docs", "field"), ("doc_docs", "document")] {
+        let created = server
+            .post(
+                "/v1/db/shop/collections",
+                Some(&root),
+                json!({ "name": coll, "mergePolicy": policy }),
+            )
+            .await;
+        assert_eq!(created.status, 200, "create {coll}: {:?}", created.body);
+
+        let oid_hex = "507f1f77bcf86cd799439011";
+        let mut payload = json!({
+            "_id": { "$oid": oid_hex },
+            "z_order_first": "keep-key-order",
+            "a_order_second": 42,
+            "big": { "$numberLong": "9007199254740993" },
+            "dec": { "$numberDecimal": "123.4500" },
+            "when": { "$date": 1700000000123i64 },
+            "bin_generic": { "$binary": { "base64": "AQID", "subType": "00" } },
+            "bin_uuid": { "$binary": { "base64": "AAAAAAAAAAAAAAAAAAAAAA==", "subType": "04" } },
+            "re": { "$regularExpression": { "pattern": "^abc$", "options": "im" } },
+            "ts": { "$timestamp": { "t": 1700000000u64, "i": 7u64 } },
+            "nan": { "$numberDouble": "NaN" },
+            "pos_inf": { "$numberDouble": "Infinity" },
+            "neg_inf": { "$numberDouble": "-Infinity" },
+            "flag": true,
+            "nothing": null,
+            "nested": { "k2": [1, "two", { "inner": false }], "k1": 3.5 },
+        });
+        if policy == "document" {
+            payload["min"] = json!({ "$minKey": 1 });
+            payload["max"] = json!({ "$maxKey": 1 });
+        }
+
+        let ins = server.post(&format!("/v1/db/shop/coll/{coll}/docs"), Some(&root), payload).await;
+        assert_eq!(ins.status, 200, "insert {coll}: {:?}", ins.body);
+        let ins_stamp = stamp_of(&ins.body);
+
+        // Compare HTTP GET response (raw-BSON fast path) against legacy exec::get_doc_covering.
+        let auth = kimmy_api::state::Auth(kimmy_auth::Principal::insecure_root());
+        let (legacy_etag, legacy_doc, _) =
+            kimmy_api::exec::get_doc_covering(&server.state, &auth, "shop", coll, oid_hex, &[])
+                .unwrap();
+
+        let got = server.get(&format!("/v1/db/shop/coll/{coll}/docs/{oid_hex}"), Some(&root)).await;
+        assert_eq!(got.status, 200, "get {coll}: {:?}", got.body);
+        assert_eq!(
+            got.header("etag").as_deref(),
+            Some(format!("\"{legacy_etag}\"").as_str()),
+            "{coll}: ETag must match legacy get_doc_covering"
+        );
+        assert!(
+            got.header("kimmy-covers").is_none(),
+            "{coll}: Kimmy-Covers header must be absent when covers param is omitted"
+        );
+        assert_eq!(got.body, legacy_doc, "{coll}: Extended JSON body must match legacy parity");
+
+        // `?covers=` with one seen stamp and one unseen future stamp.
+        let future_stamp = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(kimmy_storage::physical_now_ms() + 600_000, 0),
+            kimmy_core::NodeId::generate(),
+            kimmy_core::Epoch::ZERO,
+        )
+        .encode();
+        let got_cov = server
+            .get(
+                &format!(
+                    "/v1/db/shop/coll/{coll}/docs/{oid_hex}?covers={ins_stamp},{future_stamp}"
+                ),
+                Some(&root),
+            )
+            .await;
+        assert_eq!(got_cov.status, 200, "covers {coll}: {:?}", got_cov.body);
+        assert_eq!(got_cov.header("kimmy-covers").as_deref(), Some("true,false"));
+        assert_eq!(got_cov.header("etag"), got.header("etag"));
+        assert_eq!(got_cov.body, legacy_doc);
+
+        // Field update changes ETag and updates covers cleanly.
+        let upd = server
+            .post(
+                &format!("/v1/db/shop/coll/{coll}/update"),
+                Some(&root),
+                json!({
+                    "filter": { "_id": { "$oid": oid_hex } },
+                    "update": { "$set": { "a_order_second": 99 } }
+                }),
+            )
+            .await;
+        assert_eq!(upd.status, 200);
+        let upd_stamp = stamp_of(&upd.body);
+        let got_after = server
+            .get(
+                &format!("/v1/db/shop/coll/{coll}/docs/{oid_hex}?covers={ins_stamp},{upd_stamp}"),
+                Some(&root),
+            )
+            .await;
+        assert_eq!(got_after.status, 200);
+        assert_ne!(got_after.header("etag"), got.header("etag"));
+        assert_eq!(got_after.header("kimmy-covers").as_deref(), Some("true,true"));
+        assert_eq!(got_after.body["a_order_second"], json!(99));
+
+        // Tombstoned document returns 404.
+        let del =
+            server.delete(&format!("/v1/db/shop/coll/{coll}/docs/{oid_hex}"), Some(&root)).await;
+        assert_eq!(del.status, 200);
+        assert_eq!(
+            server
+                .get(&format!("/v1/db/shop/coll/{coll}/docs/{oid_hex}"), Some(&root))
+                .await
+                .status,
+            404
+        );
+
+        // Missing document returns 404.
+        assert_eq!(
+            server
+                .get(&format!("/v1/db/shop/coll/{coll}/docs/never_existed"), Some(&root))
+                .await
+                .status,
+            404
+        );
+    }
+
+    // Error precedence parity: missing collection returns 404 ahead of oversized _id (400),
+    // and unauthorized caller on missing collection returns 403.
+    let huge_id = "x".repeat(kimmy_core::limits::MAX_ID_BYTES + 16);
+    assert_eq!(
+        server
+            .get(&format!("/v1/db/shop/coll/missing_coll/docs/{huge_id}"), Some(&root))
+            .await
+            .status,
+        404
+    );
+
+    server
+        .post(
+            "/v1/users",
+            Some(&root),
+            json!({
+                "user": "no_grants",
+                "password": "password-123456",
+                "grants": []
+            }),
+        )
+        .await;
+    let unpriv_login = server
+        .post("/v1/auth/login", None, json!({ "user": "no_grants", "password": "password-123456" }))
+        .await;
+    let unpriv = unpriv_login.body["token"].as_str().unwrap();
+    assert_eq!(server.get("/v1/db/shop/coll/missing_coll/docs/1", Some(unpriv)).await.status, 403);
+}
