@@ -33481,6 +33481,37 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ---
 
+## ADR-297 — Persistent pooled peer streams for replication (`push_notify` and `sync_pull`)
+
+**Status:** accepted, for 0.72.0. Amends [ADR-292](#adr-292--leading-edge-push_notify-wakeup-with-trailing-edge-burst-coalescing).
+
+**Decision.**
+1. **Bounded per-subsystem `PeerStreamPool` (`crates/kimmy-cluster/src/pool.rs`).**
+   - `PeerStreamPool` caches at most `MAX_POOLED_PEERS = 64` authenticated `TlsStream<TcpStream>` sessions (`PooledPeerStream { stream, their_node, their_epoch, last_used }`) with LRU eviction of the oldest idle stream and `POOL_IDLE_TTL = 120 s` (compile-time asserted strictly below `STREAM_REUSE_WITHIN = 270 s < SERVE_IDLE_TIMEOUT = 300 s`).
+   - Holds no `Arc<Engine>` and spawns no background tasks ([ADR-184](#adr-184--a-background-task-that-dies-stops-the-process)). Every evicting or expiring method (`put`, `evict`, `retain_live`, `take_expired`, `drain_all`) returns removed streams to the caller, which closes batches concurrently without spawning tasks via `close_pooled_streams` (bounded by a single `CLOSE_TIMEOUT = 500 ms` so one unresponsive peer cannot starve healthy peers of TLS `close_notify`) and never increments `kimmy_sync_serve_failures_total{reason="idle"}`.
+2. **Separate persistent pools for `push_notify` and `peers::replicate`.**
+   - `push_notify::run` owns `notify_pool: PeerStreamPool`, and `peers::replicate` owns a completely separate `pull_pool: PeerStreamPool` — the two subsystems never share a socket, so one-way `Notify` frames never interleave with `AskVersions` / `Vectors` request-response exchanges.
+   - **ADR-274 D13 containment on reused streams (outbound and inbound):** because an active persistent stream refreshes `last_used` on every round without re-handshaking, both directions re-verify `containment::runs_round(newest, epoch)` against `engine.newest_epoch(peer)`. Outbound callers (`send_notify_pooled`, `sync_once_pooled`, `sync_once_dialled_pooled`, and `finish_pooled_stream`) gate reuse on `peer_epoch_current(engine, their_node, their_epoch)`: if a newer epoch has been learned for `their_node`, the pooled stream is closed and the caller redials through `dial_claimed` / `open_handshake_claimed` (delivering `Message::Superseded` to a zombie peer or seamlessly authenticating a replacement on the same address). Inbound `serve_peer_counting` captures `(peer, peer_epoch)` via `accept_handshake_claimed` and re-checks `runs_round(newest, peer_epoch)` after `read_frame_noting_facts_within`: if superseded, it replies with `Message::Superseded { node: peer, epoch: newest }` and returns `Err(ProtocolError::Superseded)` without serving the frame.
+   - In `push_notify`: `send_notify_pooled` checks out a peer's stream, verifies `!sync_refused()`, `!peer_dial_refused(...)`, `peer_epoch_current(...)`, `last_used.elapsed() < idle_ttl`, and `!held_stream_is_gone(&mut stream).await`, then writes `Message::Notify`. On `Err(Io | Closed)` over a reused stream, the dead stream is dropped and transparently redialled once within `NOTIFY_TIMEOUT` before applying `PEER_FAILURE_COOLDOWN`. Follow-up coalesced sends reuse the stream directly; completed streams return to `notify_pool` only while the peer remains in `live_peers` and its epoch remains current. An explicit idle-reap `select!` arm (`sleep_until(notify_pool.next_expiry())`) closes expired streams cleanly.
+   - In `peers::replicate` + `transport`: `sync_over_within_tracked` tracks `stream_reusable`, `heard_any`, and `last_heard` via `RoundClock`. `stream_reusable` is set to `false` on any error, on `ReplayServed::OutOfStep` (preventing an unread late `ReplayAck` from desynchronizing the next `AskVersions`), or on `clock.quiet_too_long()`. `sync_once_pooled` reuses a fresh, unrefused, current-epoch, live pooled stream and transparently drops it and retries once on a fresh `dial_claimed` ONLY when a reused stream fails with `Closed | Io(_)` before decoding any first reply (`!meta.heard_any`); fresh-dial and mid-round failures are never retried, preserving `PeerHealth` backoff and `kimmy_sync_failures_total`. `peers::replicate` skips `dial_for_round` for chosen peers already holding a fresh pooled stream, reuses `pull_pool` across multi-batch catch-up drains (`AfterPull::Again`) and set-aside retries, reaps expired and removed-peer streams on ticks and via an idle-reap `select!` arm, and leaves `wait_for_pull_wake` drop-purge pausing and `BurstDebouncer` intact.
+3. **Server-side shutdown and containment hardening (`crates/kimmy-cluster/src/transport.rs`).**
+   - `serve_with_wake` tracks all inbound peer connection tasks in a `JoinSet<()>` drained in `tokio::select!` alongside `accept_with_backoff`, so dropping `serve_with_wake` on shutdown immediately aborts all idle and active persistent inbound connections and releases their `Arc<Engine>` references.
+   - `serve_peer_counting` checks `engine.is_stopping() || TEST_REFUSE_SYNC` (returning `Ok(())`) and `engine.halted().is_some()` (returning `Err(ProtocolError::Closed)`) both before and immediately after `read_frame_noting_facts_within`, and checks `engine.is_stopping()` after `blocking(...)` calls before polling any read/write timer.
+   - Cluster protocol stays **8**, storage schema stays **17**, and no Prometheus metric names or configuration keys change.
+
+**Why.** After ADR-292 removed the idle `25 ms` push-notify debounce floor, every single write hop still opened two short-lived connections back to back — one for `Message::Notify` and one for the woken `sync_pull` — each paying a full TCP handshake, TLS 1.3 handshake, and channel-bound HMAC exchange (`~10–13 ms` each on loopback). Because `serve_peer_counting` already serves multi-frame persistent sessions up to `SERVE_IDLE_TIMEOUT` (300 s), pooling one idle stream per live peer per subsystem eliminates both handshakes on steady-state writes and multi-batch catch-up drains without any wire protocol change.
+
+**Alternatives rejected.**
+- *Multiplexing `Notify` and `sync_pull` over a single shared socket per peer:* one-way `Notify` frames and multi-frame pull/replay/snapshot exchanges would require head-of-line locking or frame-ID multiplexing (a breaking wire protocol change). Two separate pools cost one extra idle socket per peer while keeping Protocol 8 completely unchanged.
+- *Retrying mid-round failures on pooled streams:* would double-apply or mask genuine peer stalls and break `PeerHealth` backoff and `kimmy_sync_failures_total`. Restricting transparent single redial strictly to `!meta.heard_any && matches!(err, Closed | Io(_))` recovers cleanly from idle peer restarts with zero side effects.
+- *Leaving inbound `serve_with_wake` tasks detached via bare `tokio::spawn`:* with persistent streams sitting idle up to 120 s, detached server tasks would pin `Arc<Engine>` and timers across shutdown. Tracking them in `JoinSet<()>` guarantees immediate teardown on stop.
+
+**Costs.**
+- Each live peer holds up to two idle TLS sockets (one in `notify_pool`, one in `pull_pool`) for at most `POOL_IDLE_TTL = 120 s`, bounded per pool at `MAX_POOLED_PEERS = 64`.
+- A peer that silently drops a socket mid-idle without delivering a FIN before `held_stream_is_gone` pays one `write`/`read` failure before transparently redialling once within the same round/notify timeout.
+
+---
+
 ## ADR-298 — Calibrated exact-vs-HNSW crossover (`min_vectors_for`), snapshot-compatible SIMD HNSW distances, and search-path tuning
 
 **Status.** Accepted (0.72.0).
@@ -33566,4 +33597,3 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 **Costs.**
 - Collections between `500` and `min_vectors_for(dim)` that receive frequent vector writes invalidate `PackedVectors` on each write and pay one cold repack (`~9–36 ms` depending on size and dimension) on the next unfiltered exact query, rather than serving a stale HNSW graph across a 30 s window.
 - On-disk HNSW snapshots built for collections below the new `min_vectors_for(dim)` are ignored on subsequent builds (`TooSmall`) rather than kept resident, freeing memory and eliminating future rebuild CPU.
-

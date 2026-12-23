@@ -30,6 +30,7 @@ pub mod guard_rounds;
 pub mod health;
 pub mod membership;
 pub mod peers;
+pub(crate) mod pool;
 pub mod protocol;
 pub mod push_notify;
 pub mod register_repair;

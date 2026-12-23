@@ -157,7 +157,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// an apply, the round looks at how long it has been since it last heard from the
 /// peer, and past [`STREAM_REUSE_WITHIN`] it ends the round without that check (it
 /// runs on the next round). The serving side counts the end as `idle`, at INFO.
-const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const _: () = assert!(
     SERVE_IDLE_TIMEOUT.as_secs() >= 3 * crate::yielding::WRITER_WEDGE.as_secs(),
@@ -167,7 +167,7 @@ const _: () = assert!(
 /// How long after the last frame it heard a round still trusts its connection with
 /// another request: the serving side's idle bound less a margin for the apply's
 /// last moments and the clocks of the two ends.
-const STREAM_REUSE_WITHIN: Duration = Duration::from_secs(270);
+pub(crate) const STREAM_REUSE_WITHIN: Duration = Duration::from_secs(270);
 
 const _: () = assert!(STREAM_REUSE_WITHIN.as_secs() < SERVE_IDLE_TIMEOUT.as_secs());
 
@@ -824,6 +824,40 @@ fn dial_refused(check: impl Fn(&DialRefusal) -> bool) -> bool {
     TEST_REFUSE_DIAL.read().is_ok_and(|refused| refused.iter().any(check))
 }
 
+/// Whether the process-wide `KIMMY_TEST_REFUSE_SYNC` switch is currently armed.
+pub(crate) fn sync_refused() -> bool {
+    TEST_REFUSE_SYNC.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether `KIMMY_TEST_REFUSE_DIAL` currently refuses either the peer's address
+/// or its authenticated node id.
+pub(crate) fn peer_dial_refused(peer: SocketAddr, node: kimmy_core::NodeId) -> bool {
+    dial_refused(|r| *r == DialRefusal::Address(peer) || *r == DialRefusal::Node(node))
+}
+
+/// Whether `epoch`, proved by `node` when a stream was opened, is still at
+/// least as new as the newest epoch this member knows for `node` (ADR-274 D13).
+///
+/// Returns `false` if this member has learned of a newer epoch for `node` (or
+/// cannot read its epoch table), causing outbound callers to close the pooled
+/// stream and redial through `dial_claimed` / `open_handshake_claimed` so a
+/// superseded peer receives `Message::Superseded` and a replacement on the same
+/// address is authenticated freshly.
+pub(crate) fn peer_epoch_current(
+    engine: &Engine,
+    node: kimmy_core::NodeId,
+    epoch: kimmy_core::Epoch,
+) -> bool {
+    #[cfg(test)]
+    if test_hooks::should_fail_dial_newest_epoch(node) {
+        return false;
+    }
+    match kimmy_storage::blocking(|| engine.newest_epoch(node)) {
+        Ok(newest) => crate::containment::runs_round(newest, epoch),
+        Err(_) => false,
+    }
+}
+
 /// Say, at `WARN` and no more than once a minute per requesting member, that a window was
 /// refused because this node holds the history only as a snapshot's state (ADR-224).
 ///
@@ -900,9 +934,26 @@ pub async fn serve_with_wake(
     info!(bind = ?local, "serving cluster replication over TLS");
 
     let mut backoff = AcceptBackoff::new();
+    let mut conns: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) =
-            accept_with_backoff(|| listener.accept(), &mut backoff, on_accept_error.as_ref()).await;
+        while let Some(done) = conns.try_join_next() {
+            if let Err(e) = done
+                && e.is_panic()
+            {
+                warn!(error = %e, "a cluster connection task panicked");
+            }
+        }
+        let (stream, peer) = tokio::select! {
+            accepted = accept_with_backoff(|| listener.accept(), &mut backoff, on_accept_error.as_ref()) => accepted,
+            Some(done) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = done
+                    && e.is_panic()
+                {
+                    warn!(error = %e, "a cluster connection task panicked");
+                }
+                continue;
+            }
+        };
 
         // `KIMMY_TEST_REFUSE_SYNC`: accepted and dropped, no handshake and no answer.
         // SWIM runs on its own socket and the client HTTP listener is another
@@ -923,13 +974,13 @@ pub async fn serve_with_wake(
         // One task per peer: a slow or hostile peer must not stall the others,
         // and a panic in one connection must not take the listener down. The
         // TLS handshake happens inside the task for the same reason — it is
-        // the first thing an attacker can make slow.
-        // UNSUPERVISED: one task per inbound connection, and a panic in one connection must
-        // not stop the node -- which is the rule the comment above already states.
-        // The stop does not wait for it: its only timer is the handshake's,
-        // before any storage step, so a step's continuation never polls one
-        // after the runtime has shut down (0.40.2).
-        tokio::spawn(async move {
+        // the first thing an attacker can make slow. Tracked in `conns` so
+        // dropping `serve_with_wake` on shutdown immediately aborts all idle
+        // and active inbound peer connections.
+        // UNSUPERVISED: one task per inbound connection, owned by this listener's
+        // JoinSet and aborted when serve_with_wake drops; a panic in one connection
+        // must not stop the node.
+        conns.spawn(async move {
             // Bounded by the handshake's own bound: the dialler gives its side 5 s
             // ([`CONNECT_TIMEOUT`]), so a connection that has not completed TLS in
             // twice that is not a peer working, and it held a task and a descriptor
@@ -1288,9 +1339,9 @@ where
     // Every write this side makes must make progress (see `WriteProgress`), as
     // every read it makes does.
     let mut stream = WriteProgress::new(stream, budgets.waits.stall);
-    let peer = tokio::time::timeout(
+    let (peer, peer_epoch) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        accept_handshake(engine, &mut stream, secret, binding, members),
+        accept_handshake_claimed(engine, &mut stream, secret, binding, members),
     )
     .await
     .map_err(|_| ProtocolError::TimedOut("handshake".into()))??;
@@ -1307,8 +1358,36 @@ where
     // addendum).
     let mut replay_cursor: Option<kimmy_core::Stamp> = None;
     loop {
+        if engine.is_stopping() || TEST_REFUSE_SYNC.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        if engine.halted().is_some() {
+            return Err(ProtocolError::Closed);
+        }
         let (frame, undecodable, decoded_seq) =
             crate::protocol::read_frame_noting_facts_within(&mut stream, budgets.waits).await?;
+        if engine.is_stopping() || TEST_REFUSE_SYNC.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        if engine.halted().is_some() {
+            return Err(ProtocolError::Closed);
+        }
+        // ADR-274 D13: an already-open persistent stream must not keep serving
+        // a peer whose authenticated epoch has since been superseded by a newer
+        // epoch this member learned from another peer or relay.
+        if let Some(claimed) = peer_epoch {
+            let newest = kimmy_storage::blocking(|| engine.newest_epoch(peer))
+                .map_err(|e| from_storage(e, ProtocolError::Local))?;
+            if engine.is_stopping() {
+                return Ok(());
+            }
+            if !crate::containment::runs_round(newest, claimed) {
+                let _ =
+                    write_frame(&mut stream, &Message::Superseded { node: peer, epoch: newest })
+                        .await;
+                return Err(ProtocolError::Superseded);
+            }
+        }
         match frame {
             Message::AskVersions { facts, facts_gen, echo } => {
                 if undecodable && let Some(members) = members {
@@ -1450,6 +1529,9 @@ where
                     exhausted,
                     Via::Inbound,
                 )?;
+                if engine.is_stopping() {
+                    return Ok(());
+                }
                 let ack = match page {
                     ReplayPage::Stalled(stall) => {
                         Message::ReplayAck { next_from: cursor, done: false, stalled: Some(stall) }
@@ -1536,6 +1618,9 @@ where
                     }
                     Err(e) => return Err(ProtocolError::Local(e.to_string())),
                 };
+                if engine.is_stopping() {
+                    return Ok(());
+                }
 
                 // A whole window asked for, and the cap reached first: the
                 // requester has timed out by now, and cannot take a partial
@@ -1614,6 +1699,9 @@ where
                     }
                     Err(e) => return Err(ProtocolError::Local(e.to_string())),
                 };
+                if engine.is_stopping() {
+                    return Ok(());
+                }
                 #[cfg(test)]
                 if collection.is_none() {
                     test_hooks::filter_whole_snapshot_page(engine.node_id(), &mut page);
@@ -1646,6 +1734,9 @@ where
                         Ok::<_, kimmy_storage::StorageError>(map)
                     })
                     .map_err(|e| ProtocolError::Local(e.to_string()))?;
+                if engine.is_stopping() {
+                    return Ok(());
+                }
                 // The one document read in this exchange, bounded to the
                 // single collection the requester named (ADR-133).
                 let probe_count = match probe {
@@ -1655,6 +1746,9 @@ where
                         .map_err(|e| ProtocolError::Local(e.to_string()))?,
                     None => None,
                 };
+                if engine.is_stopping() {
+                    return Ok(());
+                }
                 // The cut digest (B3), if the requester asked for it: a
                 // failure of it must never fail the count half, so anything
                 // but a stop is a reason to answer without digests.
@@ -1736,6 +1830,9 @@ where
                     }
                     None => None,
                 };
+                if engine.is_stopping() {
+                    return Ok(());
+                }
                 write_frame(
                     &mut stream,
                     &Message::Divergence {
@@ -1817,14 +1914,19 @@ where
                 }
                 if let Err(e) = applied {
                     let reason = format!("the pushed window could not be applied: {e}");
+                    if matches!(e, kimmy_storage::StorageError::Stopping(_)) || engine.is_stopping()
+                    {
+                        return Err(ProtocolError::Stopping(reason));
+                    }
                     let _ = write_frame(&mut stream, &Message::Fault(reason.clone())).await;
-                    return Err(if matches!(e, kimmy_storage::StorageError::Stopping(_)) {
-                        ProtocolError::Stopping(reason)
-                    } else if is_local_failure(&e) {
+                    return Err(if is_local_failure(&e) {
                         ProtocolError::Local(reason)
                     } else {
                         ProtocolError::Malformed(reason)
                     });
+                }
+                if engine.is_stopping() {
+                    return Ok(());
                 }
                 write_frame(
                     &mut stream,
@@ -1896,6 +1998,23 @@ pub(crate) async fn accept_handshake<S>(
     // This member's set: whether its guard holds it, and what it answers a restore's guard.
     members: Option<&Members>,
 ) -> Result<kimmy_core::NodeId, ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_handshake_claimed(engine, stream, secret, binding, members).await.map(|(node, _)| node)
+}
+
+/// [`accept_handshake`], also returning the verified epoch the peer claimed in
+/// `Hello` so long-lived persistent server loops can re-check ADR-274
+/// containment before serving subsequent frames.
+pub(crate) async fn accept_handshake_claimed<S>(
+    engine: &Engine,
+    stream: &mut S,
+    secret: &str,
+    binding: &[u8],
+    // This member's set: whether its guard holds it, and what it answers a restore's guard.
+    members: Option<&Members>,
+) -> Result<(kimmy_core::NodeId, Option<kimmy_core::Epoch>), ProtocolError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2006,7 +2125,7 @@ where
             return Err(ProtocolError::Superseded);
         }
     }
-    Ok(node)
+    Ok((node, claimed))
 }
 
 /// The newest-epoch rows this member relays on its vectors (ADR-274): at most
@@ -2393,7 +2512,7 @@ pub(crate) const HELD_STREAM_MAX_AGE: Duration = CONNECT_TIMEOUT;
 /// `peek` on the raw socket (a dependency, added for keepalive in another change),
 /// to close a gap whose cost, when it opens, is one failed round and a back-off.
 /// Reading through the TLS layer needs neither.
-async fn held_stream_is_gone<S: AsyncRead + Unpin>(stream: &mut S) -> bool {
+pub(crate) async fn held_stream_is_gone<S: AsyncRead + Unpin>(stream: &mut S) -> bool {
     use std::future::Future;
     use tokio::io::AsyncReadExt;
     tokio::task::yield_now().await;
@@ -2445,6 +2564,209 @@ async fn sync_once_dialled_within(
     let outcome = sync_over(engine, &mut stream, peer, their_node, probe, stalls).await;
     close(&mut stream).await;
     outcome
+}
+
+/// Metadata captured by [`sync_over_within_tracked`] to decide whether the
+/// underlying connection is still in step and safe to keep in a peer pool.
+pub(crate) struct SyncOverMeta {
+    /// `true` iff the round succeeded, stayed in wire step (no
+    /// `ReplayServed::OutOfStep`), and did not exceed `STREAM_REUSE_WITHIN`.
+    pub(crate) stream_reusable: bool,
+    /// `true` once any reply frame was decoded from the peer in this call.
+    /// `false` means the stream failed on the very first `AskVersions` write or
+    /// `Vectors` read before any round side effect occurred.
+    pub(crate) heard_any: bool,
+    /// When the peer last spoke on this stream.
+    pub(crate) last_heard: Instant,
+}
+
+/// Decide whether a completed round's stream may be returned to a
+/// [`crate::pool::PeerStreamPool`], closing it cleanly with TLS `close_notify`
+/// whenever it is not kept.
+#[allow(clippy::too_many_arguments)]
+async fn finish_pooled_stream(
+    engine: &Engine,
+    mut stream: tokio_rustls::client::TlsStream<TcpStream>,
+    peer: SocketAddr,
+    their_node: kimmy_core::NodeId,
+    their_epoch: kimmy_core::Epoch,
+    outcome: &Result<SyncOutcome, ProtocolError>,
+    meta: &SyncOverMeta,
+    idle_ttl: Duration,
+) -> Option<crate::pool::PooledPeerStream> {
+    let idle_elapsed = meta.last_heard.elapsed();
+    let keep = outcome.is_ok()
+        && meta.stream_reusable
+        && !engine.is_stopping()
+        && engine.halted().is_none()
+        && !sync_refused()
+        && !peer_dial_refused(peer, their_node)
+        && peer_epoch_current(engine, their_node, their_epoch)
+        && idle_elapsed < idle_ttl;
+    if keep {
+        let last_used = tokio::time::Instant::now()
+            .checked_sub(idle_elapsed)
+            .unwrap_or_else(tokio::time::Instant::now);
+        Some(crate::pool::PooledPeerStream { stream, their_node, their_epoch, last_used })
+    } else {
+        close(&mut stream).await;
+        None
+    }
+}
+
+/// [`sync_once_dialled`] variant that returns the stream for pooling when the
+/// round succeeds cleanly and remains in step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_once_dialled_pooled(
+    engine: &Engine,
+    peer: SocketAddr,
+    secret: &str,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    dialled: Dialled,
+    idle_ttl: Duration,
+) -> (Result<SyncOutcome, ProtocolError>, Option<crate::pool::PooledPeerStream>) {
+    let Dialled { mut stream, mut their_node, mut their_epoch, at, members, .. } = dialled;
+    let old = at.elapsed() > HELD_STREAM_MAX_AGE;
+    if old
+        || sync_refused()
+        || peer_dial_refused(peer, their_node)
+        || !peer_epoch_current(engine, their_node, their_epoch)
+        || held_stream_is_gone(&mut stream).await
+    {
+        debug!(%peer, old, "a connection dialled for this tick is not used as it is; dialling again");
+        close(&mut stream).await;
+        match dial_claimed(engine, peer, secret, members.as_ref()).await {
+            Ok((s, n, e)) => {
+                stream = s;
+                their_node = n;
+                their_epoch = e;
+            }
+            Err(e) => return (Err(e), None),
+        }
+    }
+    stalls.note_peer_epoch(their_node, their_epoch);
+    let (outcome, meta) = sync_over_within_tracked(
+        engine,
+        &mut stream,
+        peer,
+        their_node,
+        probe,
+        stalls,
+        REQUEST_TIMEOUT,
+    )
+    .await;
+    let reusable = finish_pooled_stream(
+        engine,
+        stream,
+        peer,
+        their_node,
+        their_epoch,
+        &outcome,
+        &meta,
+        idle_ttl,
+    )
+    .await;
+    (outcome, reusable)
+}
+
+/// Run one anti-entropy round, reusing `pooled` when it is fresh, unrefused,
+/// and live, and returning the stream for pooling if it finishes cleanly and in
+/// step.
+///
+/// If a **reused** stream fails on the very first `AskVersions` write or
+/// `Vectors` read (before any round side effect) with `Closed` or `Io(_)`, it
+/// is closed and retried **once** on a fresh `dial_claimed` without penalizing
+/// `PeerHealth`. Fresh dial failures and mid-round failures are never retried.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_once_pooled(
+    engine: &Engine,
+    peer: SocketAddr,
+    secret: &str,
+    members: Option<&Members>,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    pooled: Option<crate::pool::PooledPeerStream>,
+    idle_ttl: Duration,
+) -> (Result<SyncOutcome, ProtocolError>, Option<crate::pool::PooledPeerStream>) {
+    if let Some(mut entry) = pooled {
+        let usable = !sync_refused()
+            && !peer_dial_refused(peer, entry.their_node)
+            && peer_epoch_current(engine, entry.their_node, entry.their_epoch)
+            && entry.last_used.elapsed() < idle_ttl
+            && !held_stream_is_gone(&mut entry.stream).await;
+        if usable {
+            stalls.note_peer_epoch(entry.their_node, entry.their_epoch);
+            let (outcome, meta) = sync_over_within_tracked(
+                engine,
+                &mut entry.stream,
+                peer,
+                entry.their_node,
+                probe.clone(),
+                stalls,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+            if !meta.heard_any
+                && matches!(outcome, Err(ProtocolError::Closed | ProtocolError::Io(_)))
+            {
+                debug!(
+                    %peer,
+                    "reused pooled stream closed before first reply; retrying once on a fresh dial"
+                );
+                // Undo the pre-exchange `reached` mark so if the retry dial
+                // fails, `stalls.round_ended` observes the same state as a
+                // fresh dial.
+                stalls.round.reached = None;
+                drop(entry);
+            } else {
+                let reusable = finish_pooled_stream(
+                    engine,
+                    entry.stream,
+                    peer,
+                    entry.their_node,
+                    entry.their_epoch,
+                    &outcome,
+                    &meta,
+                    idle_ttl,
+                )
+                .await;
+                return (outcome, reusable);
+            }
+        } else {
+            debug!(%peer, "pooled peer stream is stale, refused, or closed; closing and dialling fresh");
+            close(&mut entry.stream).await;
+        }
+    }
+
+    let (mut stream, their_node, their_epoch) =
+        match dial_claimed(engine, peer, secret, members).await {
+            Ok(dialled) => dialled,
+            Err(e) => return (Err(e), None),
+        };
+    stalls.note_peer_epoch(their_node, their_epoch);
+    let (outcome, meta) = sync_over_within_tracked(
+        engine,
+        &mut stream,
+        peer,
+        their_node,
+        probe,
+        stalls,
+        REQUEST_TIMEOUT,
+    )
+    .await;
+    let reusable = finish_pooled_stream(
+        engine,
+        stream,
+        peer,
+        their_node,
+        their_epoch,
+        &outcome,
+        &meta,
+        idle_ttl,
+    )
+    .await;
+    (outcome, reusable)
 }
 
 /// Say, once per process, that a contact was with a node that has this node's id.
@@ -2610,7 +2932,7 @@ fn join_passes(earlier: SyncOutcome, later: SyncOutcome) -> SyncOutcome {
 /// wait thirty seconds.
 async fn sync_over_within<S>(
     engine: &Engine,
-    mut stream: S,
+    stream: S,
     peer: SocketAddr,
     their_node: kimmy_core::NodeId,
     probe: Option<DivergenceProbe>,
@@ -2620,7 +2942,52 @@ async fn sync_over_within<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let clock = RoundClock::default();
+    sync_over_within_tracked(engine, stream, peer, their_node, probe, stalls, limit).await.0
+}
+
+/// [`sync_over_within`], also reporting [`SyncOverMeta`] so pooled callers know
+/// whether the stream stayed in wire step and fresh enough to reuse.
+async fn sync_over_within_tracked<S>(
+    engine: &Engine,
+    stream: S,
+    peer: SocketAddr,
+    their_node: kimmy_core::NodeId,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    limit: Duration,
+) -> (Result<SyncOutcome, ProtocolError>, SyncOverMeta)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    sync_over_within_tracked_clock(
+        engine,
+        stream,
+        peer,
+        their_node,
+        probe,
+        stalls,
+        limit,
+        RoundClock::default(),
+    )
+    .await
+}
+
+/// [`sync_over_within_tracked`] with an explicit [`RoundClock`] (for tests that
+/// shorten `reuse_within`).
+#[allow(clippy::too_many_arguments)]
+async fn sync_over_within_tracked_clock<S>(
+    engine: &Engine,
+    mut stream: S,
+    peer: SocketAddr,
+    their_node: kimmy_core::NodeId,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    limit: Duration,
+    clock: RoundClock,
+) -> (Result<SyncOutcome, ProtocolError>, SyncOverMeta)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // What a snapshot pull checks between pages (ADR-152): the round's limit
     // less the reserve, in wall time, applies included. It is what ends a
     // snapshot round on a page boundary, and what bounds one round's hold on
@@ -2669,9 +3036,17 @@ where
         }
         Ok::<SyncOutcome, ProtocolError>(joined)
     };
-    within_exchange_budget(limit, &clock, contact)
-        .await
-        .ok_or_else(|| ProtocolError::TimedOut("sync round".into()))?
+    let result = match within_exchange_budget(limit, &clock, contact).await {
+        Some(res) => res,
+        None => Err(ProtocolError::TimedOut("sync round".into())),
+    };
+    let stream_reusable = result.is_ok() && clock.stream_in_step() && !clock.quiet_too_long();
+    let meta = SyncOverMeta {
+        stream_reusable,
+        heard_any: clock.heard_any(),
+        last_heard: clock.last_heard(),
+    };
+    (result, meta)
 }
 
 /// Ask `peer` what it holds of this member's own origin above the replay floor
@@ -3803,6 +4178,7 @@ where
         .await?
             == ReplayServed::OutOfStep
     {
+        clock.mark_out_of_step();
         return Ok(SyncOutcome::default());
     }
 
@@ -5482,6 +5858,11 @@ struct RoundClock {
     /// When the peer last spoke on this round's connection: the serving side's idle
     /// bound runs from there, through any apply.
     heard: parking_lot::Mutex<Instant>,
+    /// Whether this round has decoded at least one reply frame from the peer.
+    heard_any: std::sync::atomic::AtomicBool,
+    /// `false` once a late/unread frame may still arrive on the stream (e.g.
+    /// `ReplayServed::OutOfStep`), preventing reuse in a peer stream pool.
+    stream_in_step: std::sync::atomic::AtomicBool,
 }
 
 impl Default for RoundClock {
@@ -5490,6 +5871,8 @@ impl Default for RoundClock {
             applying_nanos: Default::default(),
             reuse_within: STREAM_REUSE_WITHIN,
             heard: parking_lot::Mutex::new(Instant::now()),
+            heard_any: std::sync::atomic::AtomicBool::new(false),
+            stream_in_step: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -5498,6 +5881,23 @@ impl RoundClock {
     /// A frame was just read from the peer.
     fn heard_now(&self) {
         *self.heard.lock() = Instant::now();
+        self.heard_any.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn heard_any(&self) -> bool {
+        self.heard_any.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn last_heard(&self) -> Instant {
+        *self.heard.lock()
+    }
+
+    fn mark_out_of_step(&self) {
+        self.stream_in_step.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn stream_in_step(&self) -> bool {
+        self.stream_in_step.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the connection has been quiet so long that the serving side may have
@@ -18992,3 +19392,6 @@ mod partial_windows_never_skip {
         );
     }
 }
+
+#[cfg(test)]
+mod peer_stream_pool_tests;
