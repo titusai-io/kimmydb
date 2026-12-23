@@ -31,5 +31,5 @@ pub use oidc::{
 };
 pub use rbac::{Action, Grant, Principal, Role};
 pub use roles::{ROLES_COLLECTION, RoleStore};
-pub use token::{Claims, MIN_SECRET_LEN, TokenIssuer};
+pub use token::{Claims, MIN_SECRET_LEN, TokenIssuer, VerifiedToken};
 pub use users::{SYSTEM_DB, USERS_COLLECTION, User, UserStore};

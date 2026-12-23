@@ -99,6 +99,17 @@ impl std::error::Error for BulkInsertError {
     }
 }
 
+/// Outcome of [`Engine::read_versioned_covering_raw`].
+pub enum RawDocReadOutcome {
+    /// Document found and passed to the caller's callback.
+    Found,
+    /// Document is absent or tombstoned.
+    NotFound,
+    /// Vector shadow collection: caller should check settlement and read via the
+    /// general path.
+    Fallback(Box<crate::Resolved>),
+}
+
 /// The conventional primary-key field name.
 pub const ID_FIELD: &str = "_id";
 
@@ -680,17 +691,21 @@ impl Engine {
         };
         let (version, covers) = match (coll.merge_policy, record.meta.as_deref()) {
             (MergePolicy::Field, Some(meta)) => {
-                let state = field_write::load(Some(meta))?;
                 let hash = kimmy_core::merge_state::MergeState::loss_free_hash_of(meta)
                     .map_err(|e| StorageError::Corrupt(format!("the merge state: {e:?}")))?;
-                let covers = asked
-                    .iter()
-                    .map(|s| {
-                        let writer =
-                            kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
-                        state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
-                    })
-                    .collect();
+                let covers = if asked.is_empty() {
+                    Vec::new()
+                } else {
+                    let state = field_write::load(Some(meta))?;
+                    asked
+                        .iter()
+                        .map(|s| {
+                            let writer =
+                                kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
+                            state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                        })
+                        .collect()
+                };
                 (kimmy_core::DocVersion::Etag(record.stamp, hash), covers)
             }
             (MergePolicy::Field, None) => {
@@ -700,10 +715,84 @@ impl Engine {
             }
             (MergePolicy::Document, _) => (
                 kimmy_core::DocVersion::Stamp(record.stamp),
-                asked.iter().map(|s| record.stamp >= *s).collect(),
+                if asked.is_empty() {
+                    Vec::new()
+                } else {
+                    asked.iter().map(|s| record.stamp >= *s).collect()
+                },
             ),
         };
         Ok(Some((version, doc, covers)))
+    }
+
+    /// Single-snapshot zero-copy point read by `_id` (ADR-296).
+    ///
+    /// Resolves `(db, coll)` and reads `DOCS` inside **one** redb `ReadTransaction`,
+    /// borrowing the raw BSON body directly from the storage page without decoding
+    /// a `bson::Document` or (when `asked` is empty) the `MergeState`.
+    ///
+    /// Returns [`RawDocReadOutcome::Fallback`] with the already-resolved collection
+    /// for vector shadow collections so the caller can run the shadow settlement
+    /// check (`vector_shadow_is_unsettled`) cleanly.
+    pub fn read_versioned_covering_raw<F>(
+        &self,
+        db: &str,
+        coll: &str,
+        id: &DocId,
+        asked: &[Stamp],
+        visit: F,
+    ) -> Result<RawDocReadOutcome>
+    where
+        F: FnOnce(kimmy_core::DocVersion, &[u8], Vec<bool>) -> Result<()>,
+    {
+        let key = doc_key(id)?;
+        let txn = self.db().begin_read()?;
+        let resolved = self.resolve_in(&txn, db, coll)?;
+        if kimmy_core::vector_meta::is_shadow(&resolved.meta.name) {
+            return Ok(RawDocReadOutcome::Fallback(Box::new(resolved)));
+        }
+        let docs = txn.open_table(tables::DOCS)?;
+        let Some(raw) = docs.get((resolved.meta.id.0, key.as_slice()))? else {
+            return Ok(RawDocReadOutcome::NotFound);
+        };
+        let Some(parts) = codec::doc_record_raw_parts(raw.value())? else {
+            return Ok(RawDocReadOutcome::NotFound);
+        };
+        let (version, covers) = match (resolved.meta.merge_policy, parts.meta) {
+            (MergePolicy::Field, Some(meta)) => {
+                let hash = kimmy_core::merge_state::MergeState::loss_free_hash_of(meta)
+                    .map_err(|e| StorageError::Corrupt(format!("the merge state: {e:?}")))?;
+                let covers = if asked.is_empty() {
+                    Vec::new()
+                } else {
+                    let state = field_write::load(Some(meta))?;
+                    asked
+                        .iter()
+                        .map(|s| {
+                            let writer =
+                                kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
+                            state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                        })
+                        .collect()
+                };
+                (kimmy_core::DocVersion::Etag(parts.stamp, hash), covers)
+            }
+            (MergePolicy::Field, None) => {
+                return Err(StorageError::Corrupt(
+                    "a record of a field collection carries no merge state".into(),
+                ));
+            }
+            (MergePolicy::Document, _) => (
+                kimmy_core::DocVersion::Stamp(parts.stamp),
+                if asked.is_empty() {
+                    Vec::new()
+                } else {
+                    asked.iter().map(|s| parts.stamp >= *s).collect()
+                },
+            ),
+        };
+        visit(version, parts.body, covers)?;
+        Ok(RawDocReadOutcome::Found)
     }
 
     /// The stamp of a live document, or `None` if it is absent or tombstoned.

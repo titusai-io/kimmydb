@@ -87,6 +87,11 @@ pub struct AppState {
     /// exists, is still enabled, and has not had its tokens invalidated.
     /// Cached, and kept honest by an oplog consumer (ADR-052).
     pub sessions: crate::sessions::Sessions,
+    /// Bounded, sharded short-TTL cache of cryptographically verified JWT
+    /// principals, keyed by `SHA-256(token)` and the active OIDC JWKS
+    /// generation (ADR-296). Session checks, federated role resolution, and
+    /// per-principal rate limiting still run on every request.
+    pub token_cache: crate::token_cache::VerifiedTokenCache,
     /// The live member set, once clustering has started.
     ///
     /// Set late rather than passed in, because the router is built before the
@@ -606,28 +611,74 @@ impl FromRequestParts<SharedState> for Auth {
 
         let token = token.trim();
 
-        // Two verifiers, chosen by the issuer the token *claims* (ADR-064).
-        //
-        // Reading an unverified claim is safe because of what it decides:
-        // which verifier gets to say yes, never whether the answer is yes.
-        // Both verifiers pin their own algorithm and their own key, so a
-        // forged `iss` only sends a token to a verifier that refuses it — and
-        // a token is never offered to both, which is what leaves no
-        // algorithm-confusion surface between them.
-        let principal = match state.federation() {
-            Some(federation) if federation.claims_this_issuer(token) => {
-                let mut principal = federation.verify(token)?;
-                // The one asymmetry between the two paths. A local token was
-                // issued from a user record, so its grants were resolved once
-                // at login and are already complete. A federated principal has
-                // no record here, so the roles its claims named are still just
-                // names — and they are resolved *here*, on every request,
-                // because this is the first place that holds both the names and
-                // the engine (ADR-073).
+        // Check the verified-token cache *before* routing on the unverified
+        // `iss` claim (ADR-296). Keying by `(SHA-256(token), federation_gen)`
+        // means a warm local or federated token skips base64 decoding, JSON
+        // parsing, and signature verification, while any JWKS swap immediately
+        // invalidates prior entries.
+        let token_hash = crate::token_cache::VerifiedTokenCache::hash_token(token);
+        let fed_gen = state.federation().map(|f| f.key_generation());
+
+        let principal = if let Some(cached) = state.token_cache.get_hashed(token_hash, fed_gen) {
+            let mut principal = (*cached).clone();
+            if principal.federated
+                && let Some(federation) = state.federation()
+            {
                 resolve_roles(state, federation, &mut principal)?;
-                principal
             }
-            _ => state.tokens.verify(token)?,
+            principal
+        } else {
+            // Two verifiers, chosen by the issuer the token *claims* (ADR-064).
+            //
+            // Reading an unverified claim is safe because of what it decides:
+            // which verifier gets to say yes, never whether the answer is yes.
+            // Both verifiers pin their own algorithm and their own key, so a
+            // forged `iss` only sends a token to a verifier that refuses it — and
+            // a token is never offered to both, which is what leaves no
+            // algorithm-confusion surface between them.
+            match state.federation() {
+                Some(federation) if federation.claims_this_issuer(token) => {
+                    let (verified, verified_gen) = federation.verify_with_bounds(token)?;
+                    let principal = Arc::new(verified.principal);
+                    // Cache the pre-`resolve_roles` principal under the exact
+                    // JWKS generation it verified against so stored-role edits
+                    // take effect on the very next request and an in-flight
+                    // verify against a retired key set cannot pollute a newer
+                    // generation.
+                    if verified_gen == federation.key_generation() {
+                        state.token_cache.insert_hashed(
+                            token_hash,
+                            Some(verified_gen),
+                            Arc::clone(&principal),
+                            verified.exp,
+                            verified.nbf,
+                        );
+                    }
+                    let mut principal =
+                        Arc::try_unwrap(principal).unwrap_or_else(|arc| (*arc).clone());
+                    // The one asymmetry between the two paths. A local token was
+                    // issued from a user record, so its grants were resolved once
+                    // at login and are already complete. A federated principal has
+                    // no record here, so the roles its claims named are still just
+                    // names — and they are resolved *here*, on every request,
+                    // because this is the first place that holds both the names and
+                    // the engine (ADR-073).
+                    resolve_roles(state, federation, &mut principal)?;
+                    principal
+                }
+                _ => {
+                    let verified = state.tokens.verify_with_bounds(token)?;
+                    let principal = Arc::new(verified.principal);
+                    state.token_cache.insert_hashed(
+                        token_hash,
+                        fed_gen,
+                        Arc::clone(&principal),
+                        verified.exp,
+                        verified.nbf,
+                    );
+                    Arc::try_unwrap(principal).unwrap_or_else(|arc| (*arc).clone())
+                }
+            }
         };
 
         // The signature proves the token was issued here and has not expired.
