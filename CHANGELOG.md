@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **Verified JWT token TTL cache and single-snapshot raw-BSON point-read fast path ([ADR-296](docs/decisions.md#adr-296--verified-jwt-token-ttl-cache-and-single-snapshot-raw-bson-point-read-fast-path)).** Added a bounded (`2,048`-entry, 16-shard, `30 s` TTL) read-mostly `VerifiedTokenCache` keyed by `(SHA-256(token), federation_gen)` in `kimmy-api` so warm local and federated bearer tokens skip repeated cryptographic verification while still enforcing `exp`/`nbf`, immediate JWKS key-rotation invalidation, per-request `Sessions::check` revocation, federated stored-role resolution, and per-principal rate limiting. Complemented the point-read hot path with a single-snapshot zero-copy raw-BSON `GET .../docs/{id}` fast path (`Engine::read_versioned_covering_raw` + `RawDocJson`, avoiding full `MergeState` decode when `?covers=` is omitted), empty-body `drain_refused_body` bypass, and allocation-free `request_span` fast paths.
+
 ## 0.71.0 - 2026-12-22
 
 **Read before upgrading**

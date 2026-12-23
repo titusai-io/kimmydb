@@ -25,6 +25,7 @@ use tracing::debug;
 
 use crate::error::{AuthError, Result};
 use crate::rbac::{Action, Grant, Principal};
+use crate::token::VerifiedToken;
 
 /// Clock skew tolerated on a federated token's expiry.
 ///
@@ -337,6 +338,19 @@ impl OidcVerifier {
     /// introspection call, documented in `docs/security.md` rather than
     /// policed from this side.
     pub fn verify(&self, token: &str) -> Result<Principal> {
+        self.verify_with_bounds(token).map(|vt| vt.principal)
+    }
+
+    /// Verify a federated token and return its principal along with its
+    /// conservative integer `exp`/`nbf` bounds for caching (ADR-296).
+    ///
+    /// Floating-point RFC 7519 `NumericDate` values are rounded conservatively:
+    /// `exp` is floored to `u64` (never cached past expiry) and `nbf` is ceiled
+    /// to `u64` (never served from cache before becoming valid). Unparseable or
+    /// out-of-range bounds yield uncacheable sentinel values (`exp = 0` or
+    /// `nbf = Some(u64::MAX)`) without failing a token that `jsonwebtoken`
+    /// already accepted.
+    pub fn verify_with_bounds(&self, token: &str) -> Result<VerifiedToken> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
         if !OIDC_ALGORITHMS.contains(&header.alg) {
             return Err(AuthError::InvalidToken);
@@ -386,6 +400,8 @@ impl OidcVerifier {
         }
 
         let subject = claims.get("sub").and_then(Value::as_str).ok_or(AuthError::InvalidToken)?;
+        let exp = parse_exp_floor(claims.get("exp"));
+        let nbf = parse_nbf_ceil(claims.get("nbf"));
         // The inline grants are final; the role *names* are not resolved here,
         // because resolving them needs the storage engine and this function has
         // no I/O. They ride on the principal so that whoever holds the engine
@@ -395,9 +411,10 @@ impl OidcVerifier {
         // has been read from `sub`, and is handed to a builder that touches
         // nothing else — the shape of the code is the promise that it is
         // display only (ADR-100).
-        Ok(Principal::federated(subject, self.grants_for(&claims))
+        let principal = Principal::federated(subject, self.grants_for(&claims))
             .with_roles(self.roles_for(&claims))
-            .with_display(self.display_for(&claims)))
+            .with_display(self.display_for(&claims));
+        Ok(VerifiedToken { principal, exp, nbf })
     }
 
     /// The key a token's `kid` names.
@@ -497,6 +514,57 @@ fn is_access_token_type(typ: Option<&str>) -> bool {
         let typ = typ.trim();
         typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
     })
+}
+
+/// Parse an OIDC `exp` NumericDate conservatively by flooring to `u64`.
+///
+/// Returns `0` when absent, negative, non-finite, or out of `u64` range so that
+/// callers treat the token as uncacheable rather than rejecting a token that
+/// `jsonwebtoken` accepted.
+fn parse_exp_floor(val: Option<&Value>) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    if let Some(u) = v.as_u64() {
+        return u;
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+        && f < (u64::MAX as f64)
+    {
+        return f.floor() as u64;
+    }
+    0
+}
+
+/// Parse an optional OIDC `nbf` NumericDate conservatively by ceiling to `u64`.
+///
+/// Absent or JSON `null` returns `None` (unconstrained). Unparseable or
+/// out-of-range values return `Some(u64::MAX)` so callers never serve the token
+/// from cache.
+fn parse_nbf_ceil(val: Option<&Value>) -> Option<u64> {
+    let v = match val {
+        None | Some(Value::Null) => return None,
+        Some(v) => v,
+    };
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    if let Some(i) = v.as_i64() {
+        return Some(i.max(0) as u64);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+    {
+        if f <= 0.0 {
+            return Some(0);
+        }
+        if f < (u64::MAX as f64) {
+            return Some(f.ceil() as u64);
+        }
+    }
+    Some(u64::MAX)
 }
 
 /// The role values a token carries, from the configured claim.
@@ -1510,5 +1578,39 @@ mod tests {
         let mut claims = claims(json!(["kimmydb-analyst"]));
         claims["aud"] = json!(ISSUER);
         assert!(verifier.verify(&sign(Algorithm::RS256, Some(KID), claims)).is_err());
+    }
+
+    #[test]
+    fn verify_with_bounds_extracts_integer_and_floating_point_numeric_dates_conservatively() {
+        let verifier = verifier(Algorithm::RS256);
+        let issued = now();
+
+        // Integer exp, no nbf.
+        let int_token = sign(Algorithm::RS256, Some(KID), claims(json!(["kimmydb-analyst"])));
+        let vt = verifier.verify_with_bounds(&int_token).unwrap();
+        assert_eq!(vt.principal.user, "ada@example.com");
+        assert!(vt.exp >= issued + FIXTURE_LIFETIME_SECS - 1);
+        assert_eq!(vt.nbf, None);
+
+        // Floating-point exp is floored; floating-point nbf is ceiled.
+        let mut float_claims = claims(json!(["kimmydb-analyst"]));
+        float_claims["exp"] = json!((issued + 300) as f64 + 0.9);
+        float_claims["nbf"] = json!((issued - 10) as f64 + 0.1);
+        let float_token = sign(Algorithm::RS256, Some(KID), float_claims);
+        let vt = verifier.verify_with_bounds(&float_token).unwrap();
+        assert_eq!(vt.exp, issued + 300, "fractional exp must floor");
+        assert_eq!(vt.nbf, Some(issued - 9), "fractional nbf must ceil");
+
+        // Helper edge cases: unparseable/out-of-range dates yield uncacheable bounds.
+        assert_eq!(parse_exp_floor(None), 0);
+        assert_eq!(parse_exp_floor(Some(&json!("not-a-number"))), 0);
+        assert_eq!(parse_exp_floor(Some(&json!(-5.5))), 0);
+        assert_eq!(parse_exp_floor(Some(&json!(1e30))), 0);
+        assert_eq!(parse_nbf_ceil(None), None);
+        assert_eq!(parse_nbf_ceil(Some(&Value::Null)), None);
+        assert_eq!(parse_nbf_ceil(Some(&json!(-10))), Some(0));
+        assert_eq!(parse_nbf_ceil(Some(&json!(-0.5))), Some(0));
+        assert_eq!(parse_nbf_ceil(Some(&json!("not-a-number"))), Some(u64::MAX));
+        assert_eq!(parse_nbf_ceil(Some(&json!(1e30))), Some(u64::MAX));
     }
 }
