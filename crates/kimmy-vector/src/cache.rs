@@ -515,7 +515,6 @@ impl IndexCache {
 
     /// Override the HNSW build size threshold for tests (`0` restores the
     /// dimension-aware default [`min_vectors_for`]).
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_min_vectors(&self, min_vectors: usize) {
         self.shared.min_vectors_override.store(min_vectors, Ordering::Relaxed);
     }

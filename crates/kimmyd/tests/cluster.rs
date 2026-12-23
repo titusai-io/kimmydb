@@ -126,6 +126,26 @@ impl Node {
         sync_interval_secs: u64,
         cluster_extra: &str,
     ) -> Node {
+        Self::spawn_configured_with_env(
+            name,
+            cluster,
+            seeds,
+            storage,
+            sync_interval_secs,
+            cluster_extra,
+            &[],
+        )
+    }
+
+    fn spawn_configured_with_env(
+        name: &'static str,
+        cluster: u16,
+        seeds: &[u16],
+        storage: &str,
+        sync_interval_secs: u64,
+        cluster_extra: &str,
+        env: &[(&str, &str)],
+    ) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let http = ports::choose();
         let seed_list =
@@ -174,7 +194,11 @@ allowed_hosts = ["127.0.0.1"]
         let stdout = std::fs::File::create(dir.path().join("stdout.log")).unwrap();
         let stderr = std::fs::File::create(dir.path().join("stderr.log")).unwrap();
 
-        let child = Command::new(env!("CARGO_BIN_EXE_kimmyd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kimmyd"));
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command
             .arg("--config")
             .arg(&config_path)
             .env("KIMMY_ROOT_PASSWORD", ROOT_PASSWORD)
@@ -544,6 +568,36 @@ async fn three_nodes(client: &reqwest::Client) -> (Node, Node, Node) {
 /// a few attempts, each answered as soon as a node exits.
 async fn three_nodes_with(client: &reqwest::Client, storage: &str) -> (Node, Node, Node) {
     three_nodes_at(client, storage, 1).await
+}
+
+async fn three_nodes_with_env(
+    client: &reqwest::Client,
+    storage: &str,
+    env: &[(&str, &str)],
+) -> (Node, Node, Node) {
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let (pa, pb, pc) = (ports::choose(), ports::choose(), ports::choose());
+        let a = Node::spawn_configured_with_env("node-a", pa, &[pb], storage, 1, "", env);
+        let b = Node::spawn_configured_with_env("node-b", pb, &[pa], storage, 1, "", env);
+        let c = Node::spawn_configured_with_env("node-c", pc, &[pa], storage, 1, "", env);
+        let mut collided = false;
+        for node in [&a, &b, &c] {
+            match node.try_ready(client).await {
+                Ok(()) => {}
+                Err(exited) if ports::in_use(&exited.stderr) => {
+                    eprintln!("{exited}\nstarting the three again on new ports");
+                    collided = true;
+                    break;
+                }
+                Err(exited) => panic!("{exited}"),
+            }
+        }
+        if !collided {
+            return (a, b, c);
+        }
+    }
+    panic!("{ATTEMPTS} attempts at three nodes each lost a port to another process");
 }
 
 /// [`three_nodes_with`], every member at `sync_interval_secs`.
@@ -2999,7 +3053,8 @@ async fn a_stop_with_every_duty_running_closes_every_members_store() {
     // The storage section's text ends it, so a section of its own follows.
     let telemetry =
         format!("\n[telemetry]\nendpoint = \"http://{}\"\n", silent.local_addr().unwrap());
-    let (a, b, c) = three_nodes_with(&client, &telemetry).await;
+    let (a, b, c) =
+        three_nodes_with_env(&client, &telemetry, &[("KIMMY_TEST_VECTOR_MIN_INDEX", "500")]).await;
     eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
 
     let token = a.login(&client).await;
@@ -3016,10 +3071,11 @@ async fn a_stop_with_every_duty_running_closes_every_members_store() {
     let vectors =
         serde_json::json!({ "fields": ["note"], "provider": { "kind": "byo" }, "dim": 3 });
     assert!(post(&a, "/v1/db/shop/coll/vec/vector", vectors).await.unwrap().status().is_success());
-    // At the default HNSW build threshold for dim=3, so each member's search
-    // builds a real HNSW graph, which the index cache gauge then shows.
-    const DOCS: usize = 20;
-    const CHUNKS_PER_DOC: usize = 500;
+    // Above the lowered HNSW build threshold (KIMMY_TEST_VECTOR_MIN_INDEX=500),
+    // so each member's search builds a real HNSW graph without replicating
+    // 10,000 shadow entries in debug mode.
+    const DOCS: usize = 2;
+    const CHUNKS_PER_DOC: usize = 300;
     let docs: Vec<_> = (0..DOCS).map(|i| serde_json::json!({ "_id": i, "note": "n" })).collect();
     let res = post(&a, "/v1/db/shop/coll/vec/bulk", serde_json::json!(docs)).await.unwrap();
     assert!(res.status().is_success(), "{:?}", res.text().await);
@@ -3043,6 +3099,39 @@ async fn a_stop_with_every_duty_running_closes_every_members_store() {
         let res =
             post(&a, "/v1/db/shop/coll/vec/vectors/bulk", serde_json::json!(items)).await.unwrap();
         assert!(res.status().is_success(), "{:?}", res.text().await);
+    }
+    // Wait until every member has replicated all 10,000 shadow vector entries
+    // before triggering vector_search so none of them observes `no_vectors` or
+    // an under-threshold partial drain (`pulls_settle` only watches for a 2 s
+    // pause between apply increments, which can fire between drain ticks).
+    let expected_oplog = a.gauge(&client, "kimmy_oplog_entries").await.unwrap_or(0);
+    let wait_deadline = std::time::Instant::now() + patience();
+    for node in [&b, &c] {
+        let bearer = node.login(&client).await;
+        loop {
+            let entries = node.gauge(&client, "kimmy_oplog_entries").await.unwrap_or(0);
+            let last_doc_ready = if entries >= expected_oplog {
+                client
+                    .get(node.url(&format!("/v1/db/shop/coll/vec/docs/{}/vectors", DOCS - 1)))
+                    .bearer_auth(&bearer)
+                    .send()
+                    .await
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .is_some()
+            } else {
+                false
+            };
+            if last_doc_ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "{}: replicated vectors did not converge ({entries}/{expected_oplog})",
+                node.name
+            );
+            tokio::time::sleep(POLL).await;
+        }
     }
     pulls_settle(&client, &[&a, &b, &c]).await;
 
