@@ -274,7 +274,7 @@ fn replace_is_honoured_only_for_the_store_on_the_epoch_it_names() {
 #[test]
 fn a_tell_is_acted_on_only_where_no_write_transaction_is_held() {
     const ALLOWED: &[&str] = &[
-        "accept_handshake",
+        "accept_handshake_claimed",
         "open_handshake_claimed",
         "serve_peer_counting",
         "sync_round",

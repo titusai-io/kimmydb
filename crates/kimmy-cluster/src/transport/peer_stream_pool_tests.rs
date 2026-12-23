@@ -1140,3 +1140,196 @@ async fn three_node_spaced_write_convergence_latency_under_12ms_p50() {
     srv_b.stop().await;
     srv_c.stop().await;
 }
+
+/// 9) ADR-274 D13 containment on outbound pooled streams (`sync_once_pooled` and
+///    `send_notify_pooled`): once this member learns a newer epoch for `peer`,
+///    it refuses to reuse the pooled stream to the superseded epoch, closes it,
+///    and redials through `open_handshake_claimed` so the superseded peer receives
+///    `Message::Superseded` and halts.
+#[tokio::test]
+async fn outbound_pooled_streams_refuse_superseded_epoch_and_deliver_superseded() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let engine_a = Arc::new(Engine::open(&dir_a.path().join("a.redb")).unwrap());
+    let engine_b = Arc::new(Engine::open(&dir_b.path().join("b.redb")).unwrap());
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_a =
+        CountingServer::start(Arc::clone(&engine_a), listener_a, ServeBudgets::serving(), None)
+            .await;
+
+    // Round 1 opens and pools a persistent pull stream from B -> A at A's epoch E1.
+    let mut stalls = PeerStalls::new();
+    let (res1, pooled_pull) = sync_once_pooled(
+        &engine_b,
+        server_a.addr,
+        POOL_SECRET,
+        None,
+        None,
+        &mut stalls,
+        None,
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await;
+    assert!(res1.is_ok(), "round 1 succeeds: {res1:?}");
+    let pooled_pull = pooled_pull.expect("round 1 pools stream");
+    assert_eq!(server_a.accepts.load(Ordering::SeqCst), 1);
+
+    // Also open and pool a push_notify stream from B -> A at A's epoch E1.
+    let pooled_notify = crate::push_notify::send_notify_pooled(
+        &engine_b,
+        server_a.addr,
+        POOL_SECRET,
+        None,
+        engine_b.node_id(),
+        Hlc::new(10, 0),
+        Duration::from_secs(2),
+        None,
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await
+    .expect("initial notify pools stream");
+    assert_eq!(server_a.accepts.load(Ordering::SeqCst), 2);
+
+    // B learns a strictly newer epoch E2 > E1 for A (within clock bound).
+    let e1 = engine_a.epoch();
+    let e2 =
+        kimmy_core::Epoch::new(Hlc::new(e1.start_hlc().wall_ms.saturating_add(1), 0), [0xBB; 8]);
+    assert!(e2 > e1);
+    engine_b.note_epoch(engine_a.node_id(), e2).unwrap();
+
+    // Next sync_once_pooled MUST refuse the stale E1 pooled stream, close it,
+    // and redial -> open_handshake_claimed sends Message::Superseded and returns
+    // Err(ProtocolError::Superseded), halting A.
+    let (res2, returned_pull) = sync_once_pooled(
+        &engine_b,
+        server_a.addr,
+        POOL_SECRET,
+        None,
+        None,
+        &mut stalls,
+        Some(pooled_pull),
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await;
+    assert!(
+        matches!(res2, Err(ProtocolError::Superseded)),
+        "outbound pooled pull must refuse superseded epoch and report Superseded: {res2:?}"
+    );
+    assert!(returned_pull.is_none(), "superseded stream must not be re-pooled");
+    assert_eq!(
+        server_a.accepts.load(Ordering::SeqCst),
+        3,
+        "stale pooled pull stream closed and redialled through handshake to deliver Superseded"
+    );
+
+    // Wait briefly for A to process Message::Superseded and halt.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while engine_a.halted().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        engine_a.halted().is_some(),
+        "superseded peer A must receive Message::Superseded and halt"
+    );
+
+    // Likewise, `send_notify_pooled` with the stale E1 pooled stream MUST refuse
+    // reuse (not silently write Notify on the old E1 socket).
+    let notify_res = crate::push_notify::send_notify_pooled(
+        &engine_b,
+        server_a.addr,
+        POOL_SECRET,
+        None,
+        engine_b.node_id(),
+        Hlc::new(20, 0),
+        Duration::from_secs(2),
+        Some(pooled_notify),
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await;
+    assert!(
+        notify_res.is_err(),
+        "outbound pooled notify must refuse superseded epoch instead of reusing stale stream"
+    );
+
+    server_a.stop().await;
+}
+
+/// 10) ADR-274 D13 containment on an already-open inbound persistent stream:
+///     once the server learns a newer epoch for the authenticated client, the
+///     very next frame on the open stream is answered with `Message::Superseded`
+///     (not served), halting the superseded client immediately.
+#[tokio::test]
+async fn inbound_persistent_stream_rejects_next_frame_with_superseded_after_newer_epoch() {
+    let dir_srv = tempfile::tempdir().unwrap();
+    let dir_cli = tempfile::tempdir().unwrap();
+    let engine_srv = Arc::new(Engine::open(&dir_srv.path().join("srv.redb")).unwrap());
+    let engine_cli = Arc::new(Engine::open(&dir_cli.path().join("cli.redb")).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server =
+        CountingServer::start(Arc::clone(&engine_srv), listener, ServeBudgets::serving(), None)
+            .await;
+
+    // Round 1 opens a persistent stream from cli (at epoch E1) -> srv.
+    let mut stalls = PeerStalls::new();
+    let (res1, pooled) = sync_once_pooled(
+        &engine_cli,
+        server.addr,
+        POOL_SECRET,
+        None,
+        None,
+        &mut stalls,
+        None,
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await;
+    assert!(res1.is_ok(), "round 1 succeeds: {res1:?}");
+    let pooled = pooled.expect("round 1 pools stream");
+    assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+
+    // Server learns a strictly newer epoch E2 > E1 for `engine_cli` while the
+    // persistent connection is still open and idle in `serve_peer_counting`.
+    let e1 = engine_cli.epoch();
+    let e2 =
+        kimmy_core::Epoch::new(Hlc::new(e1.start_hlc().wall_ms.saturating_add(1), 0), [0xCC; 8]);
+    assert!(e2 > e1);
+    engine_srv.note_epoch(engine_cli.node_id(), e2).unwrap();
+
+    // Round 2 reuses the SAME open persistent stream (client has not heard of E2
+    // yet). Server must reject AskVersions with Message::Superseded and end the
+    // connection cleanly (0 serve failures), and client must act on the tell
+    // and halt itself immediately.
+    let (res2, returned) = sync_once_pooled(
+        &engine_cli,
+        server.addr,
+        POOL_SECRET,
+        None,
+        None,
+        &mut stalls,
+        Some(pooled),
+        crate::pool::POOL_IDLE_TTL,
+    )
+    .await;
+    assert!(
+        matches!(res2, Err(ProtocolError::Superseded)),
+        "inbound persistent stream must reply Message::Superseded: {res2:?}"
+    );
+    assert!(returned.is_none(), "superseded stream must not be returned to pool");
+    assert_eq!(
+        server.accepts.load(Ordering::SeqCst),
+        1,
+        "rejection happened directly on the already-open persistent stream (no redial)"
+    );
+    assert!(
+        engine_cli.halted().is_some(),
+        "superseded client must halt immediately upon receiving Message::Superseded"
+    );
+    assert!(
+        server.failures.lock().is_empty(),
+        "Superseded is containment, not a serve failure: {:?}",
+        *server.failures.lock()
+    );
+
+    server.stop().await;
+}

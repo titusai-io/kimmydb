@@ -24,7 +24,8 @@ use crate::membership::Members;
 use crate::pool::{POOL_IDLE_TTL, PeerStreamPool, PooledPeerStream, close_pooled_streams};
 use crate::protocol::{Message, ProtocolError, write_frame};
 use crate::transport::{
-    close, dial, dial_claimed, held_stream_is_gone, peer_dial_refused, sync_refused,
+    close, dial, dial_claimed, held_stream_is_gone, peer_dial_refused, peer_epoch_current,
+    sync_refused,
 };
 
 /// Default trailing-edge coalescing window after a leading-edge `Notify` hint.
@@ -198,6 +199,7 @@ pub(crate) async fn send_notify_pooled(
         if let Some(mut entry) = pooled {
             let usable = !sync_refused()
                 && !peer_dial_refused(peer, entry.their_node)
+                && peer_epoch_current(engine, entry.their_node, entry.their_epoch)
                 && entry.last_used.elapsed() < idle_ttl
                 && !held_stream_is_gone(&mut entry.stream).await;
             if usable {
@@ -770,6 +772,7 @@ async fn run(
                             && engine.halted().is_none()
                             && !sync_refused()
                             && !peer_dial_refused(peer, entry.their_node)
+                            && peer_epoch_current(&engine, entry.their_node, entry.their_epoch)
                         {
                             if let Some(mut evicted) = notify_pool.put(peer, entry) {
                                 close(&mut evicted.stream).await;

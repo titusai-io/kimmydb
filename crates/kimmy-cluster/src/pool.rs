@@ -186,20 +186,38 @@ impl<S> PeerStreamPool<S> {
     }
 }
 
-/// Cleanly close a batch of evicted or expired pooled streams with TLS
-/// `close_notify`, bounding both each stream (`CLOSE_TIMEOUT`) and the whole
-/// batch so a wave of unresponsive peers cannot stall the caller's event loop.
+/// Cleanly close a batch of evicted or expired pooled streams concurrently with
+/// TLS `close_notify`, without spawning background tasks, bounded by a single
+/// [`crate::transport::CLOSE_TIMEOUT`] so one unresponsive peer cannot starve
+/// healthy peers of a clean shutdown.
 pub(crate) async fn close_pooled_streams(streams: Vec<PooledPeerStream>) {
-    if streams.is_empty() {
+    close_streams_within(
+        streams.into_iter().map(|entry| entry.stream).collect(),
+        crate::transport::CLOSE_TIMEOUT,
+    )
+    .await;
+}
+
+async fn close_streams_within<S>(mut pending: Vec<S>, bound: Duration)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    if pending.is_empty() {
         return;
     }
-    let batch_budget = crate::transport::CLOSE_TIMEOUT.saturating_mul(4);
-    let _ = tokio::time::timeout(batch_budget, async {
-        for mut entry in streams {
-            crate::transport::close(&mut entry.stream).await;
-        }
-    })
-    .await;
+    if pending.len() == 1 {
+        let mut stream = pending.into_iter().next().expect("len == 1");
+        let _ = tokio::time::timeout(bound, tokio::io::AsyncWriteExt::shutdown(&mut stream)).await;
+        return;
+    }
+    let close_all = std::future::poll_fn(|cx| {
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        pending.retain_mut(|stream| Pin::new(stream).poll_shutdown(cx).is_pending());
+        if pending.is_empty() { Poll::Ready(()) } else { Poll::Pending }
+    });
+    let _ = tokio::time::timeout(bound, close_all).await;
 }
 
 #[cfg(test)]
@@ -301,5 +319,65 @@ mod tests {
         assert_eq!(evicted.stream, 3);
         assert_eq!(pool.len(), 1);
         assert!(pool.evict(&addr(3)).is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_does_not_let_a_stalled_peer_starve_healthy_peers() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        struct MockStream {
+            stalled: bool,
+            shut_down: Arc<AtomicBool>,
+        }
+
+        impl tokio::io::AsyncWrite for MockStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.stalled {
+                    Poll::Pending
+                } else {
+                    self.shut_down.store(true, Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+
+        let stalled_done = Arc::new(AtomicBool::new(false));
+        let healthy_a_done = Arc::new(AtomicBool::new(false));
+        let healthy_b_done = Arc::new(AtomicBool::new(false));
+        let streams = vec![
+            MockStream { stalled: true, shut_down: Arc::clone(&stalled_done) },
+            MockStream { stalled: false, shut_down: Arc::clone(&healthy_a_done) },
+            MockStream { stalled: false, shut_down: Arc::clone(&healthy_b_done) },
+        ];
+
+        let started = std::time::Instant::now();
+        close_streams_within(streams, Duration::from_millis(60)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            healthy_a_done.load(Ordering::SeqCst) && healthy_b_done.load(Ordering::SeqCst),
+            "healthy streams must finish shutdown concurrently despite a stalled stream ahead of them"
+        );
+        assert!(!stalled_done.load(Ordering::SeqCst));
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "batch close must complete within one bound, took {elapsed:?}"
+        );
     }
 }

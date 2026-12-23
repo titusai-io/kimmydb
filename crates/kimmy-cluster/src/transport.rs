@@ -835,6 +835,29 @@ pub(crate) fn peer_dial_refused(peer: SocketAddr, node: kimmy_core::NodeId) -> b
     dial_refused(|r| *r == DialRefusal::Address(peer) || *r == DialRefusal::Node(node))
 }
 
+/// Whether `epoch`, proved by `node` when a stream was opened, is still at
+/// least as new as the newest epoch this member knows for `node` (ADR-274 D13).
+///
+/// Returns `false` if this member has learned of a newer epoch for `node` (or
+/// cannot read its epoch table), causing outbound callers to close the pooled
+/// stream and redial through `dial_claimed` / `open_handshake_claimed` so a
+/// superseded peer receives `Message::Superseded` and a replacement on the same
+/// address is authenticated freshly.
+pub(crate) fn peer_epoch_current(
+    engine: &Engine,
+    node: kimmy_core::NodeId,
+    epoch: kimmy_core::Epoch,
+) -> bool {
+    #[cfg(test)]
+    if test_hooks::should_fail_dial_newest_epoch(node) {
+        return false;
+    }
+    match kimmy_storage::blocking(|| engine.newest_epoch(node)) {
+        Ok(newest) => crate::containment::runs_round(newest, epoch),
+        Err(_) => false,
+    }
+}
+
 /// Say, at `WARN` and no more than once a minute per requesting member, that a window was
 /// refused because this node holds the history only as a snapshot's state (ADR-224).
 ///
@@ -1316,9 +1339,9 @@ where
     // Every write this side makes must make progress (see `WriteProgress`), as
     // every read it makes does.
     let mut stream = WriteProgress::new(stream, budgets.waits.stall);
-    let peer = tokio::time::timeout(
+    let (peer, peer_epoch) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        accept_handshake(engine, &mut stream, secret, binding, members),
+        accept_handshake_claimed(engine, &mut stream, secret, binding, members),
     )
     .await
     .map_err(|_| ProtocolError::TimedOut("handshake".into()))??;
@@ -1348,6 +1371,22 @@ where
         }
         if engine.halted().is_some() {
             return Err(ProtocolError::Closed);
+        }
+        // ADR-274 D13: an already-open persistent stream must not keep serving
+        // a peer whose authenticated epoch has since been superseded by a newer
+        // epoch this member learned from another peer or relay.
+        if let Some(claimed) = peer_epoch {
+            let newest = kimmy_storage::blocking(|| engine.newest_epoch(peer))
+                .map_err(|e| from_storage(e, ProtocolError::Local))?;
+            if engine.is_stopping() {
+                return Ok(());
+            }
+            if !crate::containment::runs_round(newest, claimed) {
+                let _ =
+                    write_frame(&mut stream, &Message::Superseded { node: peer, epoch: newest })
+                        .await;
+                return Err(ProtocolError::Superseded);
+            }
         }
         match frame {
             Message::AskVersions { facts, facts_gen, echo } => {
@@ -1962,6 +2001,23 @@ pub(crate) async fn accept_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    accept_handshake_claimed(engine, stream, secret, binding, members).await.map(|(node, _)| node)
+}
+
+/// [`accept_handshake`], also returning the verified epoch the peer claimed in
+/// `Hello` so long-lived persistent server loops can re-check ADR-274
+/// containment before serving subsequent frames.
+pub(crate) async fn accept_handshake_claimed<S>(
+    engine: &Engine,
+    stream: &mut S,
+    secret: &str,
+    binding: &[u8],
+    // This member's set: whether its guard holds it, and what it answers a restore's guard.
+    members: Option<&Members>,
+) -> Result<(kimmy_core::NodeId, Option<kimmy_core::Epoch>), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Message::Hello { node, nonce: their_nonce, protocol, epoch: claimed, probe, schema } =
         read_frame(stream).await?
     else {
@@ -2069,7 +2125,7 @@ where
             return Err(ProtocolError::Superseded);
         }
     }
-    Ok(node)
+    Ok((node, claimed))
 }
 
 /// The newest-epoch rows this member relays on its vectors (ADR-274): at most
@@ -2545,6 +2601,7 @@ async fn finish_pooled_stream(
         && engine.halted().is_none()
         && !sync_refused()
         && !peer_dial_refused(peer, their_node)
+        && peer_epoch_current(engine, their_node, their_epoch)
         && idle_elapsed < idle_ttl;
     if keep {
         let last_used = tokio::time::Instant::now()
@@ -2574,6 +2631,7 @@ pub(crate) async fn sync_once_dialled_pooled(
     if old
         || sync_refused()
         || peer_dial_refused(peer, their_node)
+        || !peer_epoch_current(engine, their_node, their_epoch)
         || held_stream_is_gone(&mut stream).await
     {
         debug!(%peer, old, "a connection dialled for this tick is not used as it is; dialling again");
@@ -2634,6 +2692,7 @@ pub(crate) async fn sync_once_pooled(
     if let Some(mut entry) = pooled {
         let usable = !sync_refused()
             && !peer_dial_refused(peer, entry.their_node)
+            && peer_epoch_current(engine, entry.their_node, entry.their_epoch)
             && entry.last_used.elapsed() < idle_ttl
             && !held_stream_is_gone(&mut entry.stream).await;
         if usable {
@@ -2659,7 +2718,7 @@ pub(crate) async fn sync_once_pooled(
                 // fails, `stalls.round_ended` observes the same state as a
                 // fresh dial.
                 stalls.round.reached = None;
-                close(&mut entry.stream).await;
+                drop(entry);
             } else {
                 let reusable = finish_pooled_stream(
                     engine,
