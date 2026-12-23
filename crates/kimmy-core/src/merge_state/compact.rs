@@ -766,6 +766,19 @@ impl MergeState {
         Ok(Self::prepare_fresh_insert(doc)?.encode_compact(writer, hlc))
     }
 
+    /// Build a reusable off-lock compact template for a fresh `MergePolicy::Field` insert
+    /// (`prior == None`) by `writer` (ADR-299).
+    ///
+    /// Serializes the entire canonical `QMS` v2 compact representation off-lock with placeholder
+    /// HLC bytes and records their exact byte offsets; on-lock, [`PreparedFreshTemplate::stamp_into`]
+    /// patches the 10-byte HLC slices in place and computes `loss_free_hash`.
+    pub fn prepare_fresh_template(
+        writer: WriterId,
+        doc: &bson::Document,
+    ) -> Result<PreparedFreshTemplate, InvalidValue> {
+        Ok(Self::prepare_fresh_insert(doc)?.build_template(writer))
+    }
+
     /// The state hash of an encoded state (what [`MergeState::compact_hash`] gives for the state
     /// that [`MergeState::decode_compact`] would return), read from the bytes alone: the header
     /// is checked and the body hashed, with no decode. It does not check that the body is
@@ -1361,10 +1374,45 @@ pub struct PreparedFreshInsert<'a> {
     sorted: Vec<usize>,
 }
 
+/// Pre-serialized `QMS` v2 compact byte template for a fresh `MergePolicy::Field` insert
+/// (`prior == None`) built off-lock before acquiring the storage writer gate (ADR-299).
+///
+/// Every byte except the 10-byte HLC slices at `hlc_offsets` is invariant of the minted HLC.
+/// Calling [`Self::stamp_into`] patches those slices in place and hashes the body with zero
+/// allocations, yielding bytes and hash bit-for-bit identical to
+/// [`MergeState::encode_fresh_insert_compact`].
+#[derive(Clone, Debug)]
+pub struct PreparedFreshTemplate {
+    writer: WriterId,
+    bytes: Vec<u8>,
+    hlc_offsets: Vec<u32>,
+}
+
+impl PreparedFreshTemplate {
+    /// The writer identity baked into section 1 of this template.
+    pub const fn writer(&self) -> WriterId {
+        self.writer
+    }
+
+    /// Patch every HLC slot in place with `hlc` and compute the canonical `loss_free_hash`.
+    pub fn stamp_into(mut self, hlc: Hlc) -> (Vec<u8>, [u8; 16]) {
+        let hlc_bytes = hlc.to_bytes();
+        for offset in self.hlc_offsets {
+            let at = offset as usize;
+            self.bytes[at..at + 10].copy_from_slice(&hlc_bytes);
+        }
+        let hash = hash128(&self.bytes[4..]);
+        (self.bytes, hash)
+    }
+}
+
 impl PreparedFreshInsert<'_> {
-    /// Emit canonical `QMS` v2 compact bytes and their `loss_free_hash` (`hash128` of the body)
-    /// for a fresh insert by `writer` at `hlc` (`prior == None`).
-    pub fn encode_compact(&self, writer: WriterId, hlc: Hlc) -> (Vec<u8>, [u8; 16]) {
+    fn write_compact_bytes(
+        &self,
+        writer: WriterId,
+        hlc: Hlc,
+        mut hlc_offsets: Option<&mut Vec<u32>>,
+    ) -> Vec<u8> {
         let mut w = W {
             out: Vec::with_capacity(64 + self.cells.len() * 48),
             scan: false,
@@ -1374,6 +1422,12 @@ impl PreparedFreshInsert<'_> {
             lives: BTreeMap::new(),
         };
         let hlc_bytes = hlc.to_bytes();
+        let mut push_hlc = |w: &mut W| {
+            if let Some(offsets) = hlc_offsets.as_deref_mut() {
+                offsets.push(u32::try_from(w.out.len()).expect("compact state fits in u32"));
+            }
+            w.out.extend_from_slice(&hlc_bytes);
+        };
 
         // Header: MAGIC || VERSION (2: no loss records)
         w.out.extend_from_slice(&MAGIC);
@@ -1386,7 +1440,7 @@ impl PreparedFreshInsert<'_> {
 
         // Section 2: life table (1 life at index 0: hlc || writer 0)
         w.u8(1);
-        w.out.extend_from_slice(&hlc_bytes);
+        push_hlc(&mut w);
         w.u8(0);
 
         // Section 3: lives (1 insert life: life=0, seen=0, DFS cell paths, kind=Insert(0))
@@ -1428,7 +1482,7 @@ impl PreparedFreshInsert<'_> {
         // Section 8: version vector (1 entry: writer 0 -> hlc)
         w.u8(1);
         w.u8(0);
-        w.out.extend_from_slice(&hlc_bytes);
+        push_hlc(&mut w);
 
         // Section 9: losses (0)
         w.u8(0);
@@ -1442,17 +1496,31 @@ impl PreparedFreshInsert<'_> {
             w.u8(0); // floor = None
             w.u8(1); // firsts count = 1
             w.u8(0); // writer index 0
-            w.out.extend_from_slice(&hlc_bytes);
+            push_hlc(&mut w);
             w.u8(0); // cand stamp writer 0
             w.varint(u128::from(cell.pos));
             w.u8(1); // flags: last present (bit 0), lvl absent (bit 1)
-            w.out.extend_from_slice(&hlc_bytes);
+            push_hlc(&mut w);
             w.u8(0); // last stamp writer 0
             w.varint(u128::from(cell.pos));
         }
 
-        let hash = hash128(&w.out[4..]);
-        (w.out, hash)
+        w.out
+    }
+
+    /// Build a reusable [`PreparedFreshTemplate`] for `writer` with placeholder HLC slots.
+    pub fn build_template(&self, writer: WriterId) -> PreparedFreshTemplate {
+        let mut hlc_offsets = Vec::with_capacity(2 + self.sorted.len() * 2);
+        let bytes = self.write_compact_bytes(writer, Hlc::ZERO, Some(&mut hlc_offsets));
+        PreparedFreshTemplate { writer, bytes, hlc_offsets }
+    }
+
+    /// Emit canonical `QMS` v2 compact bytes and their `loss_free_hash` (`hash128` of the body)
+    /// for a fresh insert by `writer` at `hlc` (`prior == None`).
+    pub fn encode_compact(&self, writer: WriterId, hlc: Hlc) -> (Vec<u8>, [u8; 16]) {
+        let out = self.write_compact_bytes(writer, hlc, None);
+        let hash = hash128(&out[4..]);
+        (out, hash)
     }
 }
 
@@ -1846,6 +1914,61 @@ mod fresh_insert_tests {
                 }
             }
             assert_matches_writer(w, hlc, &d);
+            let tmpl = MergeState::prepare_fresh_template(w, &d).expect("template");
+            assert_eq!(tmpl.writer(), w);
+            let (t_bytes, t_hash) = tmpl.stamp_into(hlc);
+            let (e_bytes, e_hash) =
+                MergeState::encode_fresh_insert_compact(w, hlc, &d).expect("direct");
+            assert_eq!(t_bytes, e_bytes, "template bytes must match direct encode");
+            assert_eq!(t_hash, e_hash, "template hash must match direct encode");
+        }
+    }
+
+    #[test]
+    fn prepared_fresh_template_matches_direct_across_all_types_and_writers() {
+        let writers = [wid(1, 0), wid(2, 7), wid(255, 999_999)];
+        let hlcs =
+            [Hlc::new(1, 0), Hlc::new(1_700_000_000_000, 42), Hlc::new(u64::MAX - 1, u16::MAX)];
+        let docs = vec![
+            doc! {},
+            doc! { "_id": "empty-neighbors" },
+            doc! {
+                "_id": ObjectId::from_bytes([7; 12]),
+                "i32": 42i32,
+                "i64": -9_000_000_000i64,
+                "f64": 3.25f64,
+                "neg_zero": -0.0f64,
+                "bool_t": true,
+                "bool_f": false,
+                "null": Bson::Null,
+                "str": "hello café",
+                "date": bson::DateTime::from_millis(1_700_000_123_456),
+                "dec": bson::Decimal128::from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+                "bin": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![0xde, 0xad, 0xbe, 0xef] },
+                "ts": bson::Timestamp { time: 123, increment: 456 },
+                "re": bson::Regex {
+                    pattern: "^foo.*$".try_into().unwrap(),
+                    options: "im".try_into().unwrap(),
+                },
+                "arr": [1i32, "two", { "nested_in_arr": [true, Bson::Null, 99i64] }],
+                "nested": {
+                    "empty_map": {},
+                    "deep": { "z": 1i64, "a": "first", "m": [10i32, 20i32] },
+                },
+            },
+        ];
+        for w in writers {
+            for d in &docs {
+                let tmpl = MergeState::prepare_fresh_template(w, d).expect("template");
+                assert_eq!(tmpl.writer(), w);
+                for hlc in hlcs {
+                    let (t_bytes, t_hash) = tmpl.clone().stamp_into(hlc);
+                    let (e_bytes, e_hash) =
+                        MergeState::encode_fresh_insert_compact(w, hlc, d).expect("direct");
+                    assert_eq!(t_bytes, e_bytes, "writer={w:?} hlc={hlc:?}");
+                    assert_eq!(t_hash, e_hash, "writer={w:?} hlc={hlc:?}");
+                }
+            }
         }
     }
 }

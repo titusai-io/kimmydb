@@ -559,6 +559,336 @@ impl VectorRecord {
             None => unstamped == Unstamped::Stale,
         }
     }
+
+    /// Encode this record directly to raw BSON bytes with `"_id": id.to_bson()` placed first,
+    /// bypassing `bson::Document` / `Vec<Bson::Double>` intermediate allocations (ADR-299).
+    ///
+    /// Produces bytes bit-for-bit identical to:
+    /// `bson::serialize_to_vec(&with_id_first(bson::serialize_to_document(self)?, id.to_bson()))`.
+    pub fn encode_bson_with_id_first(&self, id: &DocId) -> Result<Vec<u8>, String> {
+        // Reserve exact-ish capacity: header + metadata (~450 B) + ~13 B per f32 + text.
+        let cap = 512 + self.vector.len().saturating_mul(13) + self.text.len();
+        let mut out = Vec::with_capacity(cap);
+        let doc_start = bson_begin_doc(&mut out);
+
+        // Field 0: "_id"
+        bson_write_doc_id_value(&mut out, b"_id", id);
+
+        // Field 1: "source" (serde externally tagged DocId enum)
+        bson_write_doc_id_enum(&mut out, b"source", &self.source);
+
+        // Field 2: "chunk" (u32 -> BSON Int64)
+        bson_write_i64(&mut out, b"chunk", i64::from(self.chunk));
+
+        // Field 3: "source_hlc"
+        bson_write_hlc(&mut out, b"source_hlc", self.source_hlc)?;
+
+        // Field 4: "source_node" (36-byte hyphenated UUID string)
+        bson_write_node_id(&mut out, b"source_node", self.source_node);
+
+        // Field 5: "source_epoch" (36-byte lowercase hex string; serialize_to_document is human-readable)
+        bson_write_epoch(&mut out, b"source_epoch", self.source_epoch);
+
+        // Field 6: "source_lives" (BSON Array of Stamp subdocuments)
+        {
+            out.push(0x04); // Array
+            out.extend_from_slice(b"source_lives\0");
+            let arr_start = bson_begin_doc(&mut out);
+            let mut idx_buf = [0u8; 20];
+            for (i, stamp) in self.source_lives.iter().enumerate() {
+                let idx_bytes = format_usize_ascii(i, &mut idx_buf);
+                out.push(0x03); // Embedded document
+                out.extend_from_slice(idx_bytes);
+                out.push(0);
+                let s_start = bson_begin_doc(&mut out);
+                bson_write_hlc(&mut out, b"hlc", stamp.hlc)?;
+                bson_write_node_id(&mut out, b"node", stamp.node);
+                bson_write_epoch(&mut out, b"epoch", stamp.epoch);
+                bson_end_doc(&mut out, s_start)?;
+            }
+            bson_end_doc(&mut out, arr_start)?;
+        }
+
+        // Field 7: "marker" (omitted when false)
+        if self.marker {
+            out.push(0x08); // Boolean
+            out.extend_from_slice(b"marker\0");
+            out.push(1);
+        }
+
+        // Field 8: "set"
+        bson_write_hlc(&mut out, b"set", self.set)?;
+
+        // Field 9: "vector" (BSON Array of f64 Doubles)
+        {
+            out.push(0x04); // Array
+            out.extend_from_slice(b"vector\0");
+            let arr_start = bson_begin_doc(&mut out);
+            let mut idx_buf = [0u8; 20];
+            let mut elem = [0u8; 32];
+            elem[0] = 0x01; // Double
+            for (i, &v) in self.vector.iter().enumerate() {
+                let key_len = if i < 10 {
+                    elem[1] = b'0' + i as u8;
+                    elem[2] = 0;
+                    2
+                } else if i < 100 {
+                    elem[1] = b'0' + (i / 10) as u8;
+                    elem[2] = b'0' + (i % 10) as u8;
+                    elem[3] = 0;
+                    3
+                } else if i < 1000 {
+                    elem[1] = b'0' + (i / 100) as u8;
+                    elem[2] = b'0' + ((i / 10) % 10) as u8;
+                    elem[3] = b'0' + (i % 10) as u8;
+                    elem[4] = 0;
+                    4
+                } else {
+                    let idx_bytes = format_usize_ascii(i, &mut idx_buf);
+                    let n = idx_bytes.len();
+                    elem[1..1 + n].copy_from_slice(idx_bytes);
+                    elem[1 + n] = 0;
+                    n + 1
+                };
+                let val_start = 1 + key_len;
+                elem[val_start..val_start + 8].copy_from_slice(&f64::from(v).to_le_bytes());
+                out.extend_from_slice(&elem[..val_start + 8]);
+            }
+            bson_end_doc(&mut out, arr_start)?;
+        }
+
+        // Field 10: "text"
+        bson_write_str(&mut out, b"text", &self.text)?;
+
+        // Field 11: "config" (omitted when None; stored as i64 bits)
+        if let Some(bits) = self.config {
+            bson_write_i64(&mut out, b"config", bits as i64);
+        }
+
+        // Field 12: "source_oldest" (always written; Null when None)
+        match self.source_oldest {
+            Some(hlc) => bson_write_hlc(&mut out, b"source_oldest", hlc)?,
+            None => {
+                out.push(0x0A); // Null
+                out.extend_from_slice(b"source_oldest\0");
+            }
+        }
+
+        // Field 13: "text_fp" (always written; Binary(Generic, 16) or Null)
+        match &self.text_fp {
+            Some(fp) => bson_write_binary(&mut out, b"text_fp", 0x00, fp)?,
+            None => {
+                out.push(0x0A); // Null
+                out.extend_from_slice(b"text_fp\0");
+            }
+        }
+
+        bson_end_doc(&mut out, doc_start)?;
+        Ok(out)
+    }
+}
+
+#[inline]
+fn bson_begin_doc(out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    start
+}
+
+#[inline]
+fn bson_end_doc(out: &mut Vec<u8>, start: usize) -> Result<(), String> {
+    out.push(0x00);
+    let len = i32::try_from(out.len() - start)
+        .map_err(|_| "BSON document exceeds i32::MAX bytes".to_string())?;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn bson_write_i32(out: &mut Vec<u8>, key: &[u8], val: i32) {
+    out.push(0x10);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+#[inline]
+fn bson_write_i64(out: &mut Vec<u8>, key: &[u8], val: i64) {
+    out.push(0x12);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+#[inline]
+fn bson_write_str(out: &mut Vec<u8>, key: &[u8], s: &str) -> Result<(), String> {
+    let len = i32::try_from(s.len().checked_add(1).ok_or("BSON string length overflow")?)
+        .map_err(|_| "BSON string exceeds i32::MAX bytes".to_string())?;
+    out.push(0x02);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+#[inline]
+fn bson_write_binary(
+    out: &mut Vec<u8>,
+    key: &[u8],
+    subtype: u8,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let len =
+        i32::try_from(bytes.len()).map_err(|_| "BSON binary exceeds i32::MAX bytes".to_string())?;
+    out.push(0x05);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.push(subtype);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[inline]
+fn bson_write_hlc(out: &mut Vec<u8>, key: &[u8], hlc: Hlc) -> Result<(), String> {
+    let wall = i64::try_from(hlc.wall_ms)
+        .map_err(|_| format!("Hlc wall_ms {} exceeds i64::MAX for BSON", hlc.wall_ms))?;
+    out.push(0x03);
+    out.extend_from_slice(key);
+    out.push(0);
+    let start = bson_begin_doc(out);
+    bson_write_i64(out, b"wall_ms", wall);
+    bson_write_i32(out, b"counter", i32::from(hlc.counter));
+    bson_end_doc(out, start)
+}
+
+#[inline]
+fn bson_write_node_id(out: &mut Vec<u8>, key: &[u8], node: NodeId) {
+    let mut buf = [0u8; 36];
+    let text = node.as_uuid().hyphenated().encode_lower(&mut buf);
+    out.push(0x02);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&37i32.to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+#[inline]
+fn bson_write_epoch(out: &mut Vec<u8>, key: &[u8], epoch: Epoch) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 36];
+    for (i, &b) in epoch.0.iter().enumerate() {
+        buf[i * 2] = DIGITS[usize::from(b >> 4)];
+        buf[i * 2 + 1] = DIGITS[usize::from(b & 0x0F)];
+    }
+    out.push(0x02);
+    out.extend_from_slice(key);
+    out.push(0);
+    out.extend_from_slice(&37i32.to_le_bytes());
+    out.extend_from_slice(&buf);
+    out.push(0);
+}
+
+/// Write `id.to_bson()` as a BSON element value (for `_id`).
+fn bson_write_doc_id_value(out: &mut Vec<u8>, key: &[u8], id: &DocId) {
+    match id {
+        DocId::ObjectId(oid) => {
+            out.push(0x07);
+            out.extend_from_slice(key);
+            out.push(0);
+            out.extend_from_slice(&oid.bytes());
+        }
+        DocId::String(s) => {
+            let len = (s.len() + 1) as i32;
+            out.push(0x02);
+            out.extend_from_slice(key);
+            out.push(0);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        DocId::Int64(v) => bson_write_i64(out, key, *v),
+        DocId::Binary { subtype, bytes } => {
+            let len = bytes.len() as i32;
+            out.push(0x05);
+            out.extend_from_slice(key);
+            out.push(0);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.push(*subtype);
+            out.extend_from_slice(bytes);
+        }
+        DocId::Decimal128(d) => {
+            out.push(0x13);
+            out.extend_from_slice(key);
+            out.push(0);
+            out.extend_from_slice(&d.to_decimal128().bytes());
+        }
+    }
+}
+
+/// Write `DocId` in serde's externally-tagged enum representation as emitted by
+/// `bson::serialize_to_document`.
+fn bson_write_doc_id_enum(out: &mut Vec<u8>, key: &[u8], id: &DocId) {
+    out.push(0x03);
+    out.extend_from_slice(key);
+    out.push(0);
+    let start = bson_begin_doc(out);
+    match id {
+        DocId::ObjectId(oid) => {
+            out.push(0x07);
+            out.extend_from_slice(b"ObjectId\0");
+            out.extend_from_slice(&oid.bytes());
+        }
+        DocId::String(s) => {
+            let len = (s.len() + 1) as i32;
+            out.push(0x02);
+            out.extend_from_slice(b"String\0");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        DocId::Int64(v) => bson_write_i64(out, b"Int64", *v),
+        DocId::Binary { subtype, bytes } => {
+            out.push(0x03);
+            out.extend_from_slice(b"Binary\0");
+            let inner_start = bson_begin_doc(out);
+            bson_write_i32(out, b"subtype", i32::from(*subtype));
+            let len = bytes.len() as i32;
+            out.push(0x05);
+            out.extend_from_slice(b"bytes\0");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.push(0x00); // Generic binary subtype from serde_bytes
+            out.extend_from_slice(bytes);
+            let _ = bson_end_doc(out, inner_start);
+        }
+        DocId::Decimal128(d) => {
+            let raw = d.to_bytes();
+            out.push(0x05);
+            out.extend_from_slice(b"Decimal128\0");
+            out.extend_from_slice(&(raw.len() as i32).to_le_bytes());
+            out.push(0x00);
+            out.extend_from_slice(&raw);
+        }
+    }
+    let _ = bson_end_doc(out, start);
+}
+
+#[inline]
+fn format_usize_ascii(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut pos = 20;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
 }
 
 /// The record's fingerprint as the bits of an `i64`, the widest integer BSON
@@ -1684,5 +2014,103 @@ mod tests {
             similarity(&z, &v, Metric::Cosine).to_bits(),
             cosine_with_norms(&z, vector_norm(&z), &v, vector_norm(&v)).to_bits()
         );
+    }
+
+    #[test]
+    fn encode_bson_with_id_first_is_byte_identical_to_serde_across_all_variants() {
+        let reference = |id: &DocId, rec: &VectorRecord| -> Vec<u8> {
+            let doc = bson::serialize_to_document(rec).expect("serde serialize_to_document");
+            let mut out = bson::Document::new();
+            out.insert("_id", id.to_bson());
+            for (k, v) in doc {
+                if k != "_id" {
+                    out.insert(k, v);
+                }
+            }
+            bson::serialize_to_vec(&out).expect("bson serialize_to_vec")
+        };
+
+        let dec_id = DocId::try_from_bson(&bson::Bson::Decimal128("12.345".parse().unwrap()))
+            .expect("decimal id");
+        let sources = [
+            DocId::ObjectId(bson::oid::ObjectId::from_bytes([0xab; 12])),
+            DocId::String("plain-doc-id".into()),
+            DocId::String("~s:reserved#hash".into()),
+            DocId::Int64(-9_876_543_210),
+            DocId::Binary { subtype: 4, bytes: vec![1, 2, 3, 4, 5, 6] },
+            dec_id,
+        ];
+        let node1 = NodeId::from_bytes([1; 16]);
+        let node2 = NodeId::from_bytes([0xde; 16]);
+        let ep1 = Epoch::ZERO;
+        let ep2 = Epoch::from_u64(0x1234_5678_9abc_def0);
+        let live1 = Stamp::new(Hlc::new(10_000, 1), node1, ep1);
+        let live2 = Stamp::new(Hlc::new(20_000, 65_535), node2, ep2);
+        let vec384: Vec<f32> = (0..384).map(|i| ((i as f32) - 192.0) * 0.0137).collect();
+
+        for (i, src) in sources.iter().enumerate() {
+            let chunk_id = VectorRecord::id(&ChunkSource::from(src), i as u32);
+            let cases = [
+                // Typical 384D byo record
+                VectorRecord {
+                    source: src.clone(),
+                    chunk: i as u32,
+                    source_hlc: Hlc::new(1_700_000_000_000 + i as u64, i as u16),
+                    source_node: node1,
+                    source_epoch: ep2,
+                    source_lives: vec![],
+                    marker: false,
+                    set: Hlc::new(1_700_000_000_999, 7),
+                    vector: vec384.clone(),
+                    text: "hello world café — chunk text".into(),
+                    config: Some(u64::MAX - i as u64),
+                    source_oldest: Some(Hlc::new(1_700_000_000_000, 0)),
+                    text_fp: None,
+                },
+                // Field collection record with lives, text_fp, marker=true, no config, empty vec
+                VectorRecord {
+                    source: src.clone(),
+                    chunk: u32::MAX,
+                    source_hlc: Hlc::new(0, 0),
+                    source_node: node2,
+                    source_epoch: ep1,
+                    source_lives: vec![live1, live2],
+                    marker: true,
+                    set: Hlc::new(999, 12),
+                    vector: vec![],
+                    text: String::new(),
+                    config: None,
+                    source_oldest: None,
+                    text_fp: Some([0xfe; 16]),
+                },
+            ];
+            for rec in &cases {
+                let fast = rec.encode_bson_with_id_first(&chunk_id).expect("fast encode");
+                let slow = reference(&chunk_id, rec);
+                assert_eq!(fast, slow, "byte mismatch for source={src:?} marker={}", rec.marker);
+                // Also test non-String `_id` directly to cover every `DocId` arm of `_id`.
+                let fast_self = rec.encode_bson_with_id_first(src).expect("fast encode self id");
+                let slow_self = reference(src, rec);
+                assert_eq!(fast_self, slow_self, "byte mismatch for _id={src:?}");
+            }
+        }
+
+        // `wall_ms > i64::MAX` returns an error just like `bson::serialize_to_document`.
+        let bad = VectorRecord {
+            source: DocId::Int64(1),
+            chunk: 0,
+            source_hlc: Hlc::new(u64::MAX, 0),
+            source_node: node1,
+            source_epoch: ep1,
+            source_lives: vec![],
+            marker: false,
+            set: Hlc::new(1, 0),
+            vector: vec![0.1],
+            text: String::new(),
+            config: None,
+            source_oldest: None,
+            text_fp: None,
+        };
+        assert!(bad.encode_bson_with_id_first(&DocId::String("1#0".into())).is_err());
     }
 }

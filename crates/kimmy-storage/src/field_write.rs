@@ -310,6 +310,30 @@ pub(crate) fn encode_prepared_fresh(
     Ok(Some(Image { meta, body, alive: true, stamp: Some(stamp), hash: Some(hash) }))
 }
 
+/// Stamp an off-lock [`kimmy_core::merge_state::PreparedFreshTemplate`] in place with a freshly
+/// minted stamp, reusing the caller's serialized BSON `body` (ADR-299).
+pub(crate) fn stamp_prepared_template(
+    writer: impl Into<FieldWriter>,
+    template: kimmy_core::merge_state::PreparedFreshTemplate,
+    body: Vec<u8>,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<Image>> {
+    let writer = writer.into();
+    let stamp = mint();
+    let mstamp = m_stamp(stamp);
+    if mstamp.writer != writer.writer || template.writer() != writer.writer {
+        return Err(stamp_error(StampError::OtherWriter {
+            writer: writer.writer,
+            stamp: mstamp.writer,
+        }));
+    }
+    if mstamp.hlc <= Hlc::ZERO {
+        return Err(stamp_error(StampError::NotAbove { top: Hlc::ZERO, stamp: mstamp.hlc }));
+    }
+    let (meta, hash) = template.stamp_into(mstamp.hlc);
+    Ok(Some(Image { meta, body, alive: true, stamp: Some(stamp), hash: Some(hash) }))
+}
+
 /// Fast path for a fresh insert (`prior == None`) when the caller already holds `doc` and its
 /// serialized BSON `body`.
 ///

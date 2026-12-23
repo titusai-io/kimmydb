@@ -13,12 +13,13 @@
 //! cleanly against the combiner leader on `writer_gate`, with any pending non-durable barrier
 //! tickets carried along by the combiner leader's inline durable commit.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bson::Document;
-use kimmy_core::{DocId, DocVersion, Error as CoreError, MergePolicy, OplogEntry};
+use kimmy_core::merge_state::{MergeState, PreparedFreshTemplate, WriterId};
+use kimmy_core::{DocId, DocVersion, Error as CoreError, MergePolicy, OpKind, OplogEntry};
 use parking_lot::{Condvar, Mutex};
 use redb::ReadableTable;
 use tracing::warn;
@@ -36,10 +37,33 @@ use crate::meta::CollectionMeta;
 /// Maximum number of logical operations drained into a single combined transaction.
 pub(crate) const MAX_COMBINED_OPS: usize = 256;
 
-/// Maximum total documents drained into a single combined transaction (W1 fairness cap).
-/// At least one operation is always drained when the queues are non-empty, even if a single
-/// bulk request exceeds this cap.
+/// Base maximum total documents drained into a single combined transaction (W1 fairness &
+/// slow-disk cap). At least one operation is always drained when the queues are non-empty, even
+/// if a single bulk request exceeds this cap.
 pub(crate) const MAX_COMBINED_DOCS: usize = 1_000;
+
+/// Maximum adaptive document cap per combined wave when EWMA wave lock-hold is fast
+/// (`< FAST_WAVE_HOLD_THRESHOLD`), amortizing one fsync across up to 32 concurrent 100-doc bulks
+/// on NVMe/SSD storage (ADR-299).
+pub(crate) const MAX_ADAPTIVE_COMBINED_DOCS: usize = 3_200;
+
+/// Hard payload byte cap per combined wave (4 MiB) so large documents cannot bloat a single
+/// transaction's dirty-page footprint or hold duration (ADR-299).
+pub(crate) const MAX_COMBINED_BYTES: usize = 4 * 1024 * 1024;
+
+/// EWMA wave lock-hold ceiling below which the adaptive doc cap may scale above
+/// [`MAX_COMBINED_DOCS`]. Slow/rotational disks stay above this threshold and remain pinned at
+/// [`MAX_COMBINED_DOCS`] (ADR-299).
+pub(crate) const FAST_WAVE_HOLD_THRESHOLD: Duration = Duration::from_millis(20);
+
+/// EWMA wave lock-hold at or below which the adaptive doc cap reaches
+/// [`MAX_ADAPTIVE_COMBINED_DOCS`]; between this and [`FAST_WAVE_HOLD_THRESHOLD`] the cap scales
+/// linearly down to [`MAX_COMBINED_DOCS`].
+const FAST_WAVE_FULL_SCALE_HOLD: Duration = Duration::from_millis(10);
+
+/// Minimum document count for a fast wave to qualify for lowering/seeding the bulk EWMA
+/// (prevents solo 1-doc inserts from prematurely widening the bulk wave cap).
+const EWMA_MIN_FAST_WAVE_DOCS: usize = 100;
 
 /// Upper bound on adaptive micro-linger before opening a combined transaction when recent waves
 /// observed concurrent writers. Eliminates closed-loop `1 + (N - 1)` two-wave splits while adding
@@ -67,6 +91,8 @@ struct CombinerState {
     queued_ops: usize,
     /// Total documents across active non-cancelled operations in `singles` + `bulks`.
     queued_docs: usize,
+    /// Total serialized BSON payload bytes across active non-cancelled operations in `singles` + `bulks`.
+    queued_bytes: usize,
     /// True while a leader thread owns the combiner loop (lingering, acquiring `writer_gate`,
     /// or committing a wave). Cleared only when no non-cancelled waiters remain.
     leader_active: bool,
@@ -74,11 +100,85 @@ struct CombinerState {
     window: Option<Duration>,
     /// Number of operations drained in the most recently completed wave.
     last_batch_ops: usize,
+    /// Smoothed short-window concurrency target (decayed max of recent multi-op waves) so a
+    /// transient split wave does not lock the linger into `10 + 22` oscillation (ADR-299).
+    smoothed_target_ops: usize,
     /// When the most recently completed wave finished.
     last_batch_ended: Option<Instant>,
+    /// EWMA of recent wave lock-hold duration in microseconds (alpha = 0.25) used to gate the
+    /// adaptive wave doc cap above [`MAX_COMBINED_DOCS`] on fast storage (ADR-299).
+    ewma_wave_hold_us: Option<u64>,
     /// Consecutive waves that drained zero bulks while a non-cancelled bulk was waiting
     /// (bounded anti-starvation for bulks whose `doc_count >= MAX_COMBINED_DOCS`).
     bulk_skipped_waves: u32,
+}
+
+impl CombinerState {
+    /// Adaptive document cap for the current wave (ADR-299).
+    ///
+    /// Returns [`MAX_COMBINED_DOCS`] whenever:
+    /// - no bulk-scale fast wave has been observed yet (`ewma_wave_hold_us.is_none()`),
+    /// - EWMA wave lock-hold is `>= FAST_WAVE_HOLD_THRESHOLD` (e.g. rotational HDDs), or
+    /// - `has_singles` is `true` (preserving strict W1 single-insert tail-latency fairness).
+    fn effective_doc_cap(&self, has_singles: bool) -> usize {
+        if has_singles {
+            return MAX_COMBINED_DOCS;
+        }
+        let Some(ewma_us) = self.ewma_wave_hold_us else {
+            return MAX_COMBINED_DOCS;
+        };
+        let threshold_us = FAST_WAVE_HOLD_THRESHOLD.as_micros() as u64;
+        if ewma_us >= threshold_us {
+            return MAX_COMBINED_DOCS;
+        }
+        let full_us = FAST_WAVE_FULL_SCALE_HOLD.as_micros() as u64;
+        if ewma_us <= full_us {
+            return MAX_ADAPTIVE_COMBINED_DOCS;
+        }
+        let span = threshold_us - full_us;
+        let extra = (MAX_ADAPTIVE_COMBINED_DOCS - MAX_COMBINED_DOCS) as u64;
+        let scaled = ((threshold_us - ewma_us) * extra) / span;
+        MAX_COMBINED_DOCS + scaled as usize
+    }
+
+    /// Record wave completion stats (ops, smoothed concurrency target, and hold-duration EWMA).
+    fn record_wave_stats(
+        &mut self,
+        batch_ops: usize,
+        batch_docs: usize,
+        wave_hold: Duration,
+        ended_at: Instant,
+    ) {
+        let recent = self
+            .last_batch_ended
+            .is_some_and(|at| ended_at.saturating_duration_since(at) <= RECENT_CONCURRENCY_WINDOW);
+        if batch_ops <= 1 {
+            self.smoothed_target_ops = batch_ops;
+        } else if recent {
+            let decayed = (self.smoothed_target_ops * 3) / 4;
+            self.smoothed_target_ops = batch_ops.max(decayed);
+        } else {
+            self.smoothed_target_ops = batch_ops;
+        }
+        self.last_batch_ops = batch_ops;
+        self.last_batch_ended = Some(ended_at);
+
+        let hold_us = u64::try_from(wave_hold.as_micros()).unwrap_or(u64::MAX);
+        let threshold_us = FAST_WAVE_HOLD_THRESHOLD.as_micros() as u64;
+        if hold_us >= threshold_us.saturating_mul(2) {
+            // Sudden slow-disk spike: clamp EWMA immediately so the very next wave drops to 1,000.
+            self.ewma_wave_hold_us = Some(hold_us);
+        } else if hold_us >= threshold_us || batch_docs >= EWMA_MIN_FAST_WAVE_DOCS {
+            self.ewma_wave_hold_us = Some(match self.ewma_wave_hold_us {
+                None => hold_us,
+                Some(prev) => (prev.saturating_mul(3).saturating_add(hold_us)) / 4,
+            });
+        }
+    }
+
+    fn linger_target_ops(&self) -> usize {
+        self.smoothed_target_ops.max(self.last_batch_ops)
+    }
 }
 
 impl WriteCombiner {
@@ -89,10 +189,13 @@ impl WriteCombiner {
                 bulks: VecDeque::new(),
                 queued_ops: 0,
                 queued_docs: 0,
+                queued_bytes: 0,
                 leader_active: false,
                 window: None,
                 last_batch_ops: 0,
+                smoothed_target_ops: 0,
                 last_batch_ended: None,
+                ewma_wave_hold_us: None,
                 bulk_skipped_waves: 0,
             }),
             leader_wake: Condvar::new(),
@@ -116,17 +219,19 @@ impl WriteCombiner {
     }
 }
 
-/// Document prepared off-lock on the caller's thread (steps 1–6 of `check_insert`):
-/// pure CPU, zero locks, zero database reads.
+/// Document prepared off-lock on the caller's thread (steps 1–6 of `check_insert`, plus
+/// pre-serialized `QMS` v2 compact template for `MergePolicy::Field` collections): pure CPU,
+/// zero locks, zero database reads.
 struct PreparedDoc {
     id: DocId,
     key: Vec<u8>,
     doc: Document,
     body: Vec<u8>,
+    field_template: Option<PreparedFreshTemplate>,
 }
 
 enum OpPayload {
-    Single { coll: CollectionMeta, doc: Result<PreparedDoc> },
+    Single { coll: CollectionMeta, doc: Box<Result<PreparedDoc>> },
     Bulk { coll: CollectionMeta, docs: Vec<Result<PreparedDoc>> },
 }
 
@@ -140,7 +245,9 @@ enum OpOutcome {
 struct Slot {
     state: Mutex<SlotInner>,
     ready: Condvar,
+    async_ready: tokio::sync::Notify,
     doc_count: usize,
+    payload_bytes: usize,
     is_bulk: bool,
 }
 
@@ -153,7 +260,7 @@ struct SlotInner {
 }
 
 impl Slot {
-    fn new(payload: OpPayload, doc_count: usize, is_bulk: bool) -> Arc<Self> {
+    fn new(payload: OpPayload, doc_count: usize, payload_bytes: usize, is_bulk: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SlotInner {
                 payload: Some(payload),
@@ -163,20 +270,75 @@ impl Slot {
                 outcome: None,
             }),
             ready: Condvar::new(),
+            async_ready: tokio::sync::Notify::new(),
             doc_count,
+            payload_bytes,
             is_bulk,
         })
+    }
+
+    fn notify(&self) {
+        self.ready.notify_one();
+        self.async_ready.notify_one();
     }
 
     fn deliver(&self, outcome: OpOutcome) {
         let mut inner = self.state.lock();
         inner.outcome = Some(outcome);
         drop(inner);
-        self.ready.notify_one();
+        self.notify();
     }
 
     fn take_outcome(&self) -> Option<OpOutcome> {
         self.state.lock().outcome.take()
+    }
+}
+
+/// RAII guard for an async follower awaiting `slot.async_ready`: if the future is dropped before
+/// completion (e.g. client disconnect or outer timeout), cancels the slot if still queued and
+/// hands off leadership if a leader had already promoted this slot.
+struct AsyncFollowerGuard<'a> {
+    combiner: &'a WriteCombiner,
+    slot: &'a Arc<Slot>,
+    active: bool,
+}
+
+impl<'a> AsyncFollowerGuard<'a> {
+    fn new(combiner: &'a WriteCombiner, slot: &'a Arc<Slot>) -> Self {
+        Self { combiner, slot, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for AsyncFollowerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let next = {
+            let mut state = self.combiner.state.lock();
+            let mut inner = self.slot.state.lock();
+            let was_promoted = inner.promoted_to_leader;
+            if was_promoted {
+                inner.promoted_to_leader = false;
+            }
+            if !inner.cancelled && !inner.dequeued {
+                inner.cancelled = true;
+                inner.payload = None;
+                state.queued_ops = state.queued_ops.saturating_sub(1);
+                state.queued_docs = state.queued_docs.saturating_sub(self.slot.doc_count);
+                state.queued_bytes = state.queued_bytes.saturating_sub(self.slot.payload_bytes);
+            }
+            drop(inner);
+            if was_promoted { promote_next_or_clear_locked(&mut state) } else { None }
+        };
+        if let Some(next_slot) = next {
+            next_slot.notify();
+        }
     }
 }
 
@@ -203,11 +365,16 @@ impl<'a> LeaderGuard<'a> {
 
     /// Record wave stats and hand off leadership under a single `combiner.state` acquisition.
     /// Returns the next promoted leader's slot (to notify after releasing `combiner.state`), if any.
-    fn finish_and_handoff(&mut self, batch_ops: usize, ended_at: Instant) -> Option<Arc<Slot>> {
+    fn finish_and_handoff(
+        &mut self,
+        batch_ops: usize,
+        batch_docs: usize,
+        wave_hold: Duration,
+        ended_at: Instant,
+    ) -> Option<Arc<Slot>> {
         self.active = false;
         let mut state = self.combiner.state.lock();
-        state.last_batch_ops = batch_ops;
-        state.last_batch_ended = Some(ended_at);
+        state.record_wave_stats(batch_ops, batch_docs, wave_hold, ended_at);
         promote_next_or_clear_locked(&mut state)
     }
 
@@ -233,12 +400,13 @@ impl Drop for LeaderGuard<'_> {
                 inner.payload = None;
                 state.queued_ops = state.queued_ops.saturating_sub(1);
                 state.queued_docs = state.queued_docs.saturating_sub(self.own_slot.doc_count);
+                state.queued_bytes = state.queued_bytes.saturating_sub(self.own_slot.payload_bytes);
             }
             drop(inner);
             promote_next_or_clear_locked(&mut state)
         };
         if let Some(slot) = next {
-            slot.ready.notify_one();
+            slot.notify();
         }
     }
 }
@@ -296,17 +464,21 @@ impl Drop for DrainedBatchGuard {
     }
 }
 
-/// Per-document validated Phase 1 state for an operation, ready for Phase 2 apply.
-struct ValidatedDoc<'a> {
-    doc: &'a Document,
+/// Per-document validated Phase 1 state for an accepted operation, ready for wave-wide Phase 2.
+struct ValidatedWaveDoc {
+    doc: Document,
     checked: CheckedInsert,
     planned_indexes: Option<(usize, PlannedInsertIndexes)>,
-    prepared_fresh: Option<kimmy_core::merge_state::PreparedFreshInsert<'a>>,
+    field_template: Option<PreparedFreshTemplate>,
 }
 
-/// Per-bulk-op outcome inside [`Engine::execute_bulk_in_batch`] before commit.
-type BulkBatchOutcome =
-    std::result::Result<(Vec<(DocId, DocVersion)>, Vec<OplogEntry>), BulkInsertError>;
+/// An operation that passed full Phase 1 validation and is queued for wave-wide Phase 2 apply.
+struct AcceptedWaveOp {
+    op_idx: usize,
+    is_bulk: bool,
+    coll: CollectionMeta,
+    docs: Vec<ValidatedWaveDoc>,
+}
 
 /// Phase 1 + Phase 2 outcome for a single drained operation before transaction commit.
 enum StagedOp {
@@ -316,8 +488,13 @@ enum StagedOp {
     Applied(OpOutcome),
 }
 
-/// Prepare a single document off-lock (steps 1–6 of `check_insert`).
-fn prepare_doc_off_lock(caps_apply: bool, doc: Document) -> Result<PreparedDoc> {
+/// Prepare a single document off-lock (steps 1–6 of `check_insert`, plus `Field` compact
+/// template when `field_writer` is `Some`).
+fn prepare_doc_off_lock(
+    caps_apply: bool,
+    field_writer: Option<WriterId>,
+    doc: Document,
+) -> Result<PreparedDoc> {
     let (id, id_value) = match doc.get(ID_FIELD) {
         Some(value) => (DocId::try_from_bson(value)?, value.clone()),
         None => {
@@ -335,16 +512,22 @@ fn prepare_doc_off_lock(caps_apply: bool, doc: Document) -> Result<PreparedDoc> 
     if caps_apply {
         kimmy_core::limits::check_document(body.len())?;
     }
-    Ok(PreparedDoc { id, key, doc, body })
+    let field_template =
+        field_writer.and_then(|writer| MergeState::prepare_fresh_template(writer, &doc).ok());
+    Ok(PreparedDoc { id, key, doc, body, field_template })
 }
 
 /// Prepare a bulk batch off-lock, stopping at the first pure-input error (later documents can
 /// never be reached before an earlier pure-input error, while earlier documents must still be
 /// checked against stored state inside the transaction to preserve exact error-index ordering).
-fn prepare_docs_off_lock(caps_apply: bool, docs: Vec<Document>) -> Vec<Result<PreparedDoc>> {
+fn prepare_docs_off_lock(
+    caps_apply: bool,
+    field_writer: Option<WriterId>,
+    docs: Vec<Document>,
+) -> Vec<Result<PreparedDoc>> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
-        match prepare_doc_off_lock(caps_apply, doc) {
+        match prepare_doc_off_lock(caps_apply, field_writer, doc) {
             Ok(prepared) => out.push(Ok(prepared)),
             Err(e) => {
                 out.push(Err(e));
@@ -425,10 +608,22 @@ impl Engine {
         coll: &CollectionMeta,
         doc: Document,
     ) -> Result<(DocId, DocVersion)> {
-        // Off-lock parallel CPU prep on caller's own thread.
-        let prepared = prepare_doc_off_lock(self.caps_apply(), doc);
-        let slot = Slot::new(OpPayload::Single { coll: coll.clone(), doc: prepared }, 1, false);
+        let slot = self.prepare_single_slot(coll, doc);
         match self.submit_combined_slot(slot) {
+            OpOutcome::Single(res) => res,
+            OpOutcome::Bulk(_) => unreachable!("single slot always returns single outcome"),
+        }
+    }
+
+    /// Async counterpart to [`Self::submit_combined_insert`] that awaits follower completion on
+    /// `tokio::sync::Notify` with zero `block_in_place` OS-thread handoffs for followers (ADR-299).
+    pub(crate) async fn submit_combined_insert_async(
+        &self,
+        coll: &CollectionMeta,
+        doc: Document,
+    ) -> Result<(DocId, DocVersion)> {
+        let slot = self.prepare_single_slot(coll, doc);
+        match self.submit_combined_slot_async(slot).await {
             OpOutcome::Single(res) => res,
             OpOutcome::Bulk(_) => unreachable!("single slot always returns single outcome"),
         }
@@ -443,14 +638,105 @@ impl Engine {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        let doc_count = docs.len();
-        // Off-lock parallel CPU prep on caller's own thread.
-        let prepared = prepare_docs_off_lock(self.caps_apply(), docs);
-        let slot =
-            Slot::new(OpPayload::Bulk { coll: coll.clone(), docs: prepared }, doc_count, true);
+        let slot = self.prepare_bulk_slot(coll, docs);
         match self.submit_combined_slot(slot) {
             OpOutcome::Bulk(res) => res,
             OpOutcome::Single(_) => unreachable!("bulk slot always returns bulk outcome"),
+        }
+    }
+
+    /// Async counterpart to [`Self::submit_combined_insert_many`] (ADR-299).
+    pub(crate) async fn submit_combined_insert_many_async(
+        &self,
+        coll: &CollectionMeta,
+        docs: Vec<Document>,
+    ) -> std::result::Result<Vec<(DocId, DocVersion)>, BulkInsertError> {
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slot = self.prepare_bulk_slot(coll, docs);
+        match self.submit_combined_slot_async(slot).await {
+            OpOutcome::Bulk(res) => res,
+            OpOutcome::Single(_) => unreachable!("bulk slot always returns bulk outcome"),
+        }
+    }
+
+    fn prepare_single_slot(&self, coll: &CollectionMeta, doc: Document) -> Arc<Slot> {
+        // Off-lock parallel CPU prep on caller's own thread.
+        let field_writer =
+            (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
+        let prepared = prepare_doc_off_lock(self.caps_apply(), field_writer, doc);
+        let payload_bytes = prepared.as_ref().map_or(0, |p| p.body.len());
+        Slot::new(
+            OpPayload::Single { coll: coll.clone(), doc: Box::new(prepared) },
+            1,
+            payload_bytes,
+            false,
+        )
+    }
+
+    fn prepare_bulk_slot(&self, coll: &CollectionMeta, docs: Vec<Document>) -> Arc<Slot> {
+        let doc_count = docs.len();
+        // Off-lock parallel CPU prep on caller's own thread.
+        let field_writer =
+            (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
+        let prepared = prepare_docs_off_lock(self.caps_apply(), field_writer, docs);
+        let payload_bytes: usize =
+            prepared.iter().map(|r| r.as_ref().map_or(0, |p| p.body.len())).sum();
+        Slot::new(
+            OpPayload::Bulk { coll: coll.clone(), docs: prepared },
+            doc_count,
+            payload_bytes,
+            true,
+        )
+    }
+
+    fn enqueue_slot(&self, slot: &Arc<Slot>) -> bool {
+        let combiner = self.combiner();
+        let mut state = combiner.state.lock();
+        if slot.is_bulk {
+            state.bulks.push_back(Arc::clone(slot));
+        } else {
+            state.singles.push_back(Arc::clone(slot));
+        }
+        state.queued_ops += 1;
+        state.queued_docs += slot.doc_count;
+        state.queued_bytes = state.queued_bytes.saturating_add(slot.payload_bytes);
+
+        if !state.leader_active {
+            state.leader_active = true;
+            true
+        } else {
+            let target_ops = state.linger_target_ops();
+            let doc_cap = state.effective_doc_cap(!state.singles.is_empty());
+            // Wake a lingering leader immediately if we reached the wave target, doc cap, or byte cap.
+            if (state.last_batch_ops > 1 && state.queued_ops >= target_ops)
+                || state.queued_docs >= doc_cap
+                || state.queued_bytes >= MAX_COMBINED_BYTES
+            {
+                combiner.leader_wake.notify_one();
+            }
+            false
+        }
+    }
+
+    fn timeout_outcome(&self, slot: &Slot, enqueued_at: Instant) -> OpOutcome {
+        let waited = enqueued_at.elapsed();
+        self.record_writer_wait(waited);
+        meter_writer_wait(waited);
+        self.record_writer_wait_timeout();
+        warn!(
+            waited_ms = waited.as_millis() as u64,
+            caller =
+                if slot.is_bulk { WriterHolder::Bulk.label() } else { WriterHolder::Write.label() },
+            "a combined write gave up waiting for the storage writer; another transaction \
+             held it for the whole wait"
+        );
+        let err = StorageError::WriterBusy { waited };
+        if slot.is_bulk {
+            OpOutcome::Bulk(Err(BulkInsertError::transaction(err)))
+        } else {
+            OpOutcome::Single(Err(err))
         }
     }
 
@@ -464,32 +750,7 @@ impl Engine {
         // every queued combiner caller, and release strictly on exit via RAII.
         let _active_guard = self.enter_active_writer();
 
-        let combiner = self.combiner();
-        let is_leader = {
-            let mut state = combiner.state.lock();
-            if slot.is_bulk {
-                state.bulks.push_back(Arc::clone(&slot));
-            } else {
-                state.singles.push_back(Arc::clone(&slot));
-            }
-            state.queued_ops += 1;
-            state.queued_docs += slot.doc_count;
-
-            if !state.leader_active {
-                state.leader_active = true;
-                true
-            } else {
-                // Wake a lingering leader immediately if we reached the wave target or doc cap.
-                if (state.last_batch_ops > 1 && state.queued_ops >= state.last_batch_ops)
-                    || state.queued_docs >= MAX_COMBINED_DOCS
-                {
-                    combiner.leader_wake.notify_one();
-                }
-                false
-            }
-        };
-
-        if is_leader {
+        if self.enqueue_slot(&slot) {
             return self.run_combiner_leader(&slot);
         }
 
@@ -498,27 +759,99 @@ impl Engine {
         match self.wait_as_follower(&slot, deadline) {
             WaitEvent::Done(outcome) => outcome,
             WaitEvent::BecameLeader => self.run_combiner_leader(&slot),
-            WaitEvent::TimedOut => {
-                let waited = enqueued_at.elapsed();
-                self.record_writer_wait(waited);
-                meter_writer_wait(waited);
-                self.record_writer_wait_timeout();
-                warn!(
-                    waited_ms = waited.as_millis() as u64,
-                    caller = if slot.is_bulk {
-                        WriterHolder::Bulk.label()
-                    } else {
-                        WriterHolder::Write.label()
-                    },
-                    "a combined write gave up waiting for the storage writer; another transaction \
-                     held it for the whole wait"
-                );
-                let err = StorageError::WriterBusy { waited };
-                if slot.is_bulk {
-                    OpOutcome::Bulk(Err(BulkInsertError::transaction(err)))
-                } else {
-                    OpOutcome::Single(Err(err))
+            WaitEvent::TimedOut => self.timeout_outcome(&slot, enqueued_at),
+        }
+    }
+
+    /// Async enqueue + follower wait on `tokio::sync::Notify` (ADR-299). Only the elected leader
+    /// enters `blocking(...)`; followers never consume blocking OS threads while waiting.
+    async fn submit_combined_slot_async(&self, slot: Arc<Slot>) -> OpOutcome {
+        let enqueued_at = Instant::now();
+        let budget = write_wait_budget();
+        let deadline = budget.and_then(|b| enqueued_at.checked_add(b));
+
+        let _active_guard = self.enter_active_writer();
+
+        if self.enqueue_slot(&slot) {
+            return blocking(|| self.run_combiner_leader(&slot));
+        }
+
+        match self.wait_as_follower_async(&slot, deadline).await {
+            WaitEvent::Done(outcome) => outcome,
+            WaitEvent::BecameLeader => blocking(|| self.run_combiner_leader(&slot)),
+            WaitEvent::TimedOut => self.timeout_outcome(&slot, enqueued_at),
+        }
+    }
+
+    async fn wait_as_follower_async(
+        &self,
+        slot: &Arc<Slot>,
+        deadline: Option<Instant>,
+    ) -> WaitEvent {
+        let combiner = self.combiner();
+        let mut drop_guard = AsyncFollowerGuard::new(combiner, slot);
+
+        loop {
+            let notified = slot.async_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let dequeued = {
+                let mut inner = slot.state.lock();
+                if let Some(outcome) = inner.outcome.take() {
+                    drop_guard.disarm();
+                    return WaitEvent::Done(outcome);
                 }
+                if inner.promoted_to_leader {
+                    inner.promoted_to_leader = false;
+                    drop_guard.disarm();
+                    return WaitEvent::BecameLeader;
+                }
+                inner.dequeued
+            };
+
+            if dequeued {
+                notified.await;
+                continue;
+            }
+
+            let timed_out = match deadline {
+                Some(d) => {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        true
+                    } else {
+                        tokio::time::timeout(remaining, notified).await.is_err()
+                    }
+                }
+                None => {
+                    notified.await;
+                    false
+                }
+            };
+
+            if timed_out {
+                let mut state = combiner.state.lock();
+                let mut inner = slot.state.lock();
+                if let Some(outcome) = inner.outcome.take() {
+                    drop_guard.disarm();
+                    return WaitEvent::Done(outcome);
+                }
+                if inner.promoted_to_leader {
+                    inner.promoted_to_leader = false;
+                    drop_guard.disarm();
+                    return WaitEvent::BecameLeader;
+                }
+                if inner.dequeued {
+                    continue;
+                }
+                inner.cancelled = true;
+                inner.payload = None;
+                state.queued_ops = state.queued_ops.saturating_sub(1);
+                state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
+                state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+                drop_guard.disarm();
+                return WaitEvent::TimedOut;
             }
         }
     }
@@ -575,6 +908,7 @@ impl Engine {
                     inner.payload = None;
                     state.queued_ops = state.queued_ops.saturating_sub(1);
                     state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
+                    state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
                     return WaitEvent::TimedOut;
                 }
             }
@@ -592,7 +926,7 @@ impl Engine {
             // If our own slot was somehow already completed, hand off and return.
             if let Some(outcome) = own_slot.take_outcome() {
                 if let Some(next) = leader_guard.handoff_only() {
-                    next.ready.notify_one();
+                    next.notify();
                 }
                 return outcome;
             }
@@ -621,13 +955,15 @@ impl Engine {
                             state.queued_ops = state.queued_ops.saturating_sub(1);
                             state.queued_docs =
                                 state.queued_docs.saturating_sub(own_slot.doc_count);
+                            state.queued_bytes =
+                                state.queued_bytes.saturating_sub(own_slot.payload_bytes);
                         }
                         drop(inner);
                         leader_guard.active = false;
                         promote_next_or_clear_locked(&mut state)
                     };
                     if let Some(next_slot) = next {
-                        next_slot.ready.notify_one();
+                        next_slot.notify();
                     }
                     let err = StorageError::WriterBusy { waited };
                     return if own_slot.is_bulk {
@@ -659,12 +995,13 @@ impl Engine {
                         .unwrap_or_else(|| shared_error_outcome(own_slot.is_bulk, &err));
                 }
             };
+            let hold_started = Instant::now();
 
             #[cfg(test)]
             panic_hook::maybe_panic_before_drain(self);
 
             // Phase C: Drain the batch (singles first with bounded bulk anti-starvation).
-            let (drained_slots, payloads, has_bulk) = {
+            let (drained_slots, payloads, batch_docs, has_bulk) = {
                 let mut state = combiner.state.lock();
                 drain_batch_locked(&mut state)
             };
@@ -674,7 +1011,7 @@ impl Engine {
                 let _ = txn.abort();
                 if let Some(outcome) = own_slot.take_outcome() {
                     if let Some(next) = leader_guard.handoff_only() {
-                        next.ready.notify_one();
+                        next.notify();
                     }
                     return outcome;
                 }
@@ -684,7 +1021,7 @@ impl Engine {
                 };
                 if !still_queued {
                     if let Some(next) = leader_guard.handoff_only() {
-                        next.ready.notify_one();
+                        next.notify();
                     }
                     let err = StorageError::Database("combiner leader lost its own slot".into());
                     return shared_error_outcome(own_slot.is_bulk, &err);
@@ -747,21 +1084,22 @@ impl Engine {
             };
 
             let ended_at = Instant::now();
+            let wave_hold = ended_at.saturating_duration_since(hold_started);
             let slots = batch_guard.take_slots();
             let own_in_batch = slots.iter().any(|s| Arc::ptr_eq(s, own_slot));
 
-            // Update adaptive linger stats and, if our own op completed in this wave, hand off
-            // leadership BEFORE waking followers so woken callers immediately see fresh state.
+            // Update adaptive linger + EWMA wave-hold stats and, if our own op completed in this
+            // wave, hand off leadership BEFORE waking followers so woken callers immediately see
+            // fresh state.
             let next_leader = if own_in_batch {
-                leader_guard.finish_and_handoff(batch_ops, ended_at)
+                leader_guard.finish_and_handoff(batch_ops, batch_docs, wave_hold, ended_at)
             } else {
                 let mut state = combiner.state.lock();
-                state.last_batch_ops = batch_ops;
-                state.last_batch_ended = Some(ended_at);
+                state.record_wave_stats(batch_ops, batch_docs, wave_hold, ended_at);
                 None
             };
             if let Some(next_slot) = next_leader {
-                next_slot.ready.notify_one();
+                next_slot.notify();
             }
 
             let mut own_outcome = None;
@@ -800,7 +1138,12 @@ impl Engine {
         if state.last_batch_ops <= 1 || !recent {
             return;
         }
-        if state.queued_ops >= state.last_batch_ops || state.queued_docs >= MAX_COMBINED_DOCS {
+        let target_ops = state.linger_target_ops();
+        let doc_cap = state.effective_doc_cap(!state.singles.is_empty());
+        if state.queued_ops >= target_ops
+            || state.queued_docs >= doc_cap
+            || state.queued_bytes >= MAX_COMBINED_BYTES
+        {
             return;
         }
         let Some(window) = state.window else {
@@ -817,8 +1160,9 @@ impl Engine {
             return;
         };
         blocking(|| {
-            while state.queued_ops < state.last_batch_ops
-                && state.queued_docs < MAX_COMBINED_DOCS
+            while state.queued_ops < state.linger_target_ops()
+                && state.queued_docs < state.effective_doc_cap(!state.singles.is_empty())
+                && state.queued_bytes < MAX_COMBINED_BYTES
                 && !self.is_writes_closed()
                 && !self.is_halted()
                 && self.combiner_enabled()
@@ -832,287 +1176,417 @@ impl Engine {
     }
 
     /// Execute all drained operations inside a single `WriteTxn` over one `BulkWriteTables<'txn>`
-    /// with strict 2-phase zero-mutation per-request error isolation.
+    /// using a wave-wide Phase 1 (read-only validation) -> Phase 2 (sorted `CursorMut` table-by-table
+    /// bulk-splicing) split with strict all-or-nothing per-request error isolation (ADR-299).
     fn execute_combined_batch(
         &self,
         txn: &WriteTxn<'_>,
         payloads: Vec<OpPayload>,
     ) -> (Vec<StagedOp>, Vec<OplogEntry>, usize) {
+        let op_count = payloads.len();
+        let op_is_bulk: Vec<bool> =
+            payloads.iter().map(|p| matches!(p, OpPayload::Bulk { .. })).collect();
+
         let mut tables = match BulkWriteTables::open_for_write(txn) {
             Ok(t) => t,
             Err(e) => {
-                let staged = payloads
+                let staged = op_is_bulk
                     .into_iter()
-                    .map(|p| {
-                        let is_bulk = matches!(p, OpPayload::Bulk { .. });
-                        StagedOp::Applied(shared_error_outcome(is_bulk, &e))
-                    })
+                    .map(|is_bulk| StagedOp::Applied(shared_error_outcome(is_bulk, &e)))
                     .collect();
                 return (staged, Vec::new(), 0);
             }
         };
 
-        let mut staged: Vec<StagedOp> = Vec::with_capacity(payloads.len());
-        let mut entries: Vec<OplogEntry> = Vec::new();
-        let mut succeeded_ops: usize = 0;
+        // ---- Wave-Wide Phase 1 (READ-ONLY — zero redb mutations, zero HLC stamps minted) ----
+        let mut staged: Vec<Option<StagedOp>> = (0..op_count).map(|_| None).collect();
+        let mut wave_written_ids: HashMap<u64, HashSet<Vec<u8>>> = HashMap::new();
+        let mut wave_unique_keys: HashMap<(u64, u32), HashSet<Vec<u8>>> = HashMap::new();
+        let mut accepted: Vec<AcceptedWaveOp> = Vec::with_capacity(op_count);
+        let mut total_accepted_docs = 0usize;
 
-        let mut iter = payloads.into_iter();
-        while let Some(payload) = iter.next() {
+        for (op_idx, payload) in payloads.into_iter().enumerate() {
             match payload {
                 OpPayload::Single { coll, doc } => {
-                    match self.execute_single_in_batch(txn, &mut tables, &coll, doc) {
-                        Ok(Ok((id, version, entry))) => {
-                            entries.push(entry);
-                            succeeded_ops += 1;
-                            staged.push(StagedOp::Applied(OpOutcome::Single(Ok((id, version)))));
+                    match self.validate_single_in_wave(
+                        txn,
+                        &mut tables,
+                        &coll,
+                        *doc,
+                        &wave_written_ids,
+                        &wave_unique_keys,
+                    ) {
+                        Ok(validated) => {
+                            if op_idx + 1 < op_count {
+                                commit_doc_keys_to_wave(
+                                    &tables,
+                                    coll.id.0,
+                                    &validated,
+                                    &mut wave_written_ids,
+                                    &mut wave_unique_keys,
+                                );
+                            }
+                            total_accepted_docs += 1;
+                            accepted.push(AcceptedWaveOp {
+                                op_idx,
+                                is_bulk: false,
+                                coll,
+                                docs: vec![validated],
+                            });
                         }
-                        Ok(Err(phase1_err)) => {
-                            staged.push(StagedOp::Rejected(OpOutcome::Single(Err(phase1_err))));
-                        }
-                        Err(phase2_err) => {
-                            // Catastrophic Phase 2 storage error: discard the transaction.
-                            drop(tables);
-                            fail_all_applied_on_phase2_error(&mut staged, false, iter, &phase2_err);
-                            return (staged, Vec::new(), 0);
+                        Err(phase1_err) => {
+                            staged[op_idx] =
+                                Some(StagedOp::Rejected(OpOutcome::Single(Err(phase1_err))));
                         }
                     }
                 }
                 OpPayload::Bulk { coll, docs } => {
-                    match self.execute_bulk_in_batch(txn, &mut tables, &coll, docs) {
-                        Ok(Ok((ids, op_entries))) => {
-                            entries.extend(op_entries);
-                            succeeded_ops += 1;
-                            staged.push(StagedOp::Applied(OpOutcome::Bulk(Ok(ids))));
+                    match self.validate_bulk_in_wave(
+                        txn,
+                        &mut tables,
+                        &coll,
+                        docs,
+                        &wave_written_ids,
+                        &wave_unique_keys,
+                    ) {
+                        Ok(validated_docs) => {
+                            if op_idx + 1 < op_count {
+                                for vd in &validated_docs {
+                                    commit_doc_keys_to_wave(
+                                        &tables,
+                                        coll.id.0,
+                                        vd,
+                                        &mut wave_written_ids,
+                                        &mut wave_unique_keys,
+                                    );
+                                }
+                            }
+                            total_accepted_docs += validated_docs.len();
+                            accepted.push(AcceptedWaveOp {
+                                op_idx,
+                                is_bulk: true,
+                                coll,
+                                docs: validated_docs,
+                            });
                         }
-                        Ok(Err(phase1_err)) => {
-                            staged.push(StagedOp::Rejected(OpOutcome::Bulk(Err(phase1_err))));
-                        }
-                        Err(phase2_err) => {
-                            drop(tables);
-                            fail_all_applied_on_phase2_error(&mut staged, true, iter, &phase2_err);
-                            return (staged, Vec::new(), 0);
+                        Err(phase1_err) => {
+                            staged[op_idx] =
+                                Some(StagedOp::Rejected(OpOutcome::Bulk(Err(phase1_err))));
                         }
                     }
                 }
             }
         }
 
-        if succeeded_ops > 0
-            && let Err(finish_err) = tables.finish(txn)
-        {
-            // `tables.finish` failed: discard the transaction; all Applied ops fail with
-            // `finish_err` while Rejected ops keep their deterministic Phase 1 error.
-            for slot_staged in &mut staged {
-                if let StagedOp::Applied(outcome) = slot_staged {
-                    let is_bulk = matches!(outcome, OpOutcome::Bulk(_));
-                    *outcome = shared_error_outcome(is_bulk, &finish_err);
-                }
-            }
-            return (staged, Vec::new(), 0);
+        if accepted.is_empty() {
+            let final_staged = staged
+                .into_iter()
+                .map(|s| s.expect("every rejected op recorded its outcome"))
+                .collect();
+            return (final_staged, Vec::new(), 0);
         }
 
-        (staged, entries, succeeded_ops)
+        // ---- Wave-Wide Phase 2 (mint stamps in exact apply order, then bulk-splice sorted) ----
+        let succeeded_ops = accepted.len();
+        let mut doc_writes = Vec::with_capacity(total_accepted_docs);
+        let mut index_writes: Vec<(u64, u32, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut oplog_entries = Vec::with_capacity(total_accepted_docs);
+        let mut any_loss_entries = false;
+
+        let phase2_result: Result<()> = (|| {
+            for op in accepted {
+                if op.is_bulk {
+                    let mut ids = Vec::with_capacity(op.docs.len());
+                    for item in op.docs {
+                        let mode = match item.field_template {
+                            Some(tmpl) => InsertMode::PreparedTemplate(tmpl),
+                            None => InsertMode::Plain,
+                        };
+                        let res = self.stage_insert_for_batch(
+                            txn,
+                            &tables,
+                            &op.coll,
+                            &item.doc,
+                            item.checked,
+                            mode,
+                        )?;
+                        if let Some((cache_pos, planned)) = item.planned_indexes {
+                            tables.stage_planned_indexes_for_insert(
+                                &op.coll,
+                                cache_pos,
+                                &res.doc_write.key,
+                                planned,
+                                &mut index_writes,
+                            );
+                        }
+                        ids.push((res.id, res.version));
+                        doc_writes.push(res.doc_write);
+                        oplog_entries.push(res.entry);
+                        if !res.loss_entries.is_empty() {
+                            any_loss_entries = true;
+                            oplog_entries.extend(res.loss_entries);
+                        }
+                    }
+                    staged[op.op_idx] = Some(StagedOp::Applied(OpOutcome::Bulk(Ok(ids))));
+                } else {
+                    let item = op.docs.into_iter().next().expect("single op has 1 doc");
+                    let mode = match item.field_template {
+                        Some(tmpl) => InsertMode::PreparedTemplate(tmpl),
+                        None => InsertMode::Plain,
+                    };
+                    let res = self.stage_insert_for_batch(
+                        txn,
+                        &tables,
+                        &op.coll,
+                        &item.doc,
+                        item.checked,
+                        mode,
+                    )?;
+                    if let Some((cache_pos, planned)) = item.planned_indexes {
+                        tables.stage_planned_indexes_for_insert(
+                            &op.coll,
+                            cache_pos,
+                            &res.doc_write.key,
+                            planned,
+                            &mut index_writes,
+                        );
+                    }
+                    staged[op.op_idx] =
+                        Some(StagedOp::Applied(OpOutcome::Single(Ok((res.id, res.version)))));
+                    doc_writes.push(res.doc_write);
+                    oplog_entries.push(res.entry);
+                    if !res.loss_entries.is_empty() {
+                        any_loss_entries = true;
+                        oplog_entries.extend(res.loss_entries);
+                    }
+                }
+            }
+
+            // Flush Phase 2 table-by-table in sorted key order via `CursorMut::insert_before`.
+            if !index_writes.is_empty() {
+                index_writes.sort_unstable();
+                index_writes.dedup();
+                tables.splice_index_entries(txn, &index_writes)?;
+            }
+            doc_writes.sort_unstable_by(|a, b| {
+                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
+            });
+            crate::live_count::put_records_sorted(txn, &mut tables.docs, &doc_writes)?;
+            tables.append_local_oplog_batch(txn, &oplog_entries)?;
+            tables.finish(txn)?;
+            Ok(())
+        })();
+
+        if let Err(phase2_err) = phase2_result {
+            let final_staged = staged
+                .into_iter()
+                .zip(op_is_bulk)
+                .map(|(slot, is_bulk)| match slot {
+                    Some(StagedOp::Rejected(o)) => StagedOp::Rejected(o),
+                    Some(StagedOp::Applied(_)) | None => {
+                        StagedOp::Applied(shared_error_outcome(is_bulk, &phase2_err))
+                    }
+                })
+                .collect();
+            return (final_staged, Vec::new(), 0);
+        }
+
+        if any_loss_entries {
+            oplog_entries.retain(|e| e.kind != OpKind::LossRecord);
+        }
+        let final_staged =
+            staged.into_iter().map(|s| s.expect("every op produced a staged outcome")).collect();
+        (final_staged, oplog_entries, succeeded_ops)
     }
 
-    /// Execute one single-document insert inside a combined batch.
-    ///
-    /// Returns:
-    /// - `Ok(Ok(...))` on success (Phase 1 & Phase 2 succeeded),
-    /// - `Ok(Err(e))` on Phase 1 rejection (ZERO redb mutations, ZERO HLC stamps minted),
-    /// - `Err(e)` on catastrophic Phase 2 storage error (caller must abort the transaction).
-    fn execute_single_in_batch<'txn>(
+    /// Read-only Phase 1 validation for a single-document insert inside a wave.
+    fn validate_single_in_wave<'txn>(
         &self,
         txn: &'txn WriteTxn<'_>,
         tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         prepared: Result<PreparedDoc>,
-    ) -> Result<Result<(DocId, DocVersion, OplogEntry)>> {
-        // Phase 1 (READ-ONLY — zero redb mutations, zero HLC stamps minted).
-        let prepared = match prepared {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-        if let Err(e) = self.check_validation(coll, None, &prepared.doc) {
-            return Ok(Err(e));
+        wave_written_ids: &HashMap<u64, HashSet<Vec<u8>>>,
+        wave_unique_keys: &HashMap<(u64, u32), HashSet<Vec<u8>>>,
+    ) -> Result<ValidatedWaveDoc> {
+        let prepared = prepared?;
+        self.check_validation(coll, None, &prepared.doc)?;
+        if wave_written_ids
+            .get(&coll.id.0)
+            .is_some_and(|seen| seen.contains(prepared.key.as_slice()))
+        {
+            let named = prepared
+                .doc
+                .get(ID_FIELD)
+                .map_or_else(|| prepared.id.to_string(), ToString::to_string);
+            return Err(CoreError::DuplicateKey(named).into());
         }
-        let prior_meta = match probe_existing_for_insert(
-            tables,
-            coll,
-            &prepared.key,
-            &prepared.doc,
-            &prepared.id,
-        ) {
-            Ok(m) => m,
-            Err(e) => return Ok(Err(e)),
-        };
-        let planned_indexes = match tables.plan_indexes_for_insert(
+        let prior_meta =
+            probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)?;
+        let planned_indexes = tables.plan_indexes_for_insert(
             self,
             txn,
             coll,
             &prepared.doc,
             &prepared.key,
+            Some(wave_unique_keys),
             None,
-        ) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-        let prepared_fresh = if coll.merge_policy == MergePolicy::Field {
-            let writer = match self.field_writer(coll) {
-                Ok(w) => w,
-                Err(e) => return Ok(Err(e)),
-            };
-            match field_write::validate_insert(writer, prior_meta.as_deref(), &prepared.doc) {
-                Ok(p) => p,
-                Err(e) => return Ok(Err(e)),
+        )?;
+        let field_template = if coll.merge_policy == MergePolicy::Field {
+            let writer = self.field_writer(coll)?;
+            if prior_meta.is_none()
+                && let Some(tmpl) = prepared.field_template
+                && tmpl.writer() == writer.writer
+            {
+                Some(tmpl)
+            } else {
+                let _ = field_write::validate_insert(writer, prior_meta.as_deref(), &prepared.doc)?;
+                None
             }
         } else {
             None
         };
-
-        // Phase 2 (APPLY — guaranteed to succeed barring catastrophic redb I/O error).
-        if let Some((cache_pos, planned)) = planned_indexes {
-            tables.apply_planned_indexes_for_insert(coll, cache_pos, &prepared.key, planned)?;
-        }
-        let checked =
-            CheckedInsert { id: prepared.id, key: prepared.key, body: prepared.body, prior_meta };
-        let mode = match prepared_fresh {
-            Some(prepared) => InsertMode::PreparedFresh(prepared),
-            None => InsertMode::Plain,
-        };
-        let (id, entry, version) =
-            self.write_insert(txn, tables, coll, &prepared.doc, checked, mode)?;
-        Ok(Ok((id, version, entry)))
+        Ok(ValidatedWaveDoc {
+            doc: prepared.doc,
+            checked: CheckedInsert {
+                id: prepared.id,
+                key: prepared.key,
+                body: prepared.body,
+                prior_meta,
+            },
+            planned_indexes,
+            field_template,
+        })
     }
 
-    /// Execute one bulk `insert_many` inside a combined batch (all-or-nothing isolation).
-    ///
-    /// Returns:
-    /// - `Ok(Ok(...))` on full batch success,
-    /// - `Ok(Err(BulkInsertError))` on Phase 1 rejection (ZERO redb mutations, ZERO HLC stamps),
-    /// - `Err(StorageError)` on catastrophic Phase 2 storage error (caller must abort txn).
-    fn execute_bulk_in_batch<'txn>(
+    /// Read-only Phase 1 validation for a bulk `insert_many` inside a wave (all-or-nothing).
+    fn validate_bulk_in_wave<'txn>(
         &self,
         txn: &'txn WriteTxn<'_>,
         tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         prepared_docs: Vec<Result<PreparedDoc>>,
-    ) -> Result<BulkBatchOutcome> {
+        wave_written_ids: &HashMap<u64, HashSet<Vec<u8>>>,
+        wave_unique_keys: &HashMap<(u64, u32), HashSet<Vec<u8>>>,
+    ) -> std::result::Result<Vec<ValidatedWaveDoc>, BulkInsertError> {
         let len = prepared_docs.len();
         let mut seen_ids: HashSet<Vec<u8>> = HashSet::with_capacity(len);
-        let has_unique = match tables.has_unique_index(txn, coll) {
-            Ok(u) => u,
-            Err(e) => return Ok(Err(BulkInsertError::transaction(e))),
-        };
+        let has_any_index =
+            tables.has_any_index(txn, coll).map_err(BulkInsertError::transaction)?;
+        let has_unique = has_any_index
+            && tables.has_unique_index(txn, coll).map_err(BulkInsertError::transaction)?;
         let mut seen_unique_keys: Option<HashSet<(u32, Vec<u8>)>> =
             (has_unique && len > 1).then(|| HashSet::with_capacity(len));
+        let wave_ids_for_coll = wave_written_ids.get(&coll.id.0);
 
-        // Phase 1a (READ-ONLY): pure-input errors, validation, DOCS + intra-batch `_id` uniqueness,
-        // and secondary index keyability + uniqueness (against INDEX_ENTRIES + intra-batch unique).
-        // Separate `docs` storage so `ValidatedDoc<'_>` can borrow `&Document` in Phase 1b & 2.
-        let mut docs_owned: Vec<Document> = Vec::with_capacity(len);
-        let mut stage1: Vec<(CheckedInsert, Option<(usize, PlannedInsertIndexes)>)> =
-            Vec::with_capacity(len);
-
+        // Phase 1a (READ-ONLY): pure-input errors, validation, DOCS + wave + intra-batch `_id`
+        // uniqueness, and secondary index keyability + uniqueness.
+        let mut stage1: Vec<ValidatedWaveDoc> = Vec::with_capacity(len);
         for (index, item) in prepared_docs.into_iter().enumerate() {
-            let prepared = match item {
-                Ok(p) => p,
-                Err(source) => return Ok(Err(BulkInsertError { index: Some(index), source })),
-            };
-            if let Err(source) = self.check_validation(coll, None, &prepared.doc) {
-                return Ok(Err(BulkInsertError { index: Some(index), source }));
+            let prepared = item.map_err(|source| BulkInsertError { index: Some(index), source })?;
+            self.check_validation(coll, None, &prepared.doc)
+                .map_err(|source| BulkInsertError { index: Some(index), source })?;
+            if wave_ids_for_coll.is_some_and(|seen| seen.contains(prepared.key.as_slice())) {
+                let named = prepared
+                    .doc
+                    .get(ID_FIELD)
+                    .map_or_else(|| prepared.id.to_string(), ToString::to_string);
+                return Err(BulkInsertError {
+                    index: Some(index),
+                    source: CoreError::DuplicateKey(named).into(),
+                });
             }
-            let prior_meta = match probe_existing_for_insert(
-                tables,
-                coll,
-                &prepared.key,
-                &prepared.doc,
-                &prepared.id,
-            ) {
-                Ok(m) => m,
-                Err(source) => return Ok(Err(BulkInsertError { index: Some(index), source })),
-            };
+            let prior_meta =
+                probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)
+                    .map_err(|source| BulkInsertError { index: Some(index), source })?;
             if !seen_ids.insert(prepared.key.clone()) {
                 let named = prepared
                     .doc
                     .get(ID_FIELD)
                     .map_or_else(|| prepared.id.to_string(), ToString::to_string);
-                return Ok(Err(BulkInsertError {
+                return Err(BulkInsertError {
                     index: Some(index),
                     source: CoreError::DuplicateKey(named).into(),
-                }));
+                });
             }
-            let planned_indexes = match tables.plan_indexes_for_insert(
-                self,
-                txn,
-                coll,
-                &prepared.doc,
-                &prepared.key,
-                seen_unique_keys.as_mut(),
-            ) {
-                Ok(p) => p,
-                Err(source) => return Ok(Err(BulkInsertError { index: Some(index), source })),
+            let planned_indexes = if has_any_index {
+                tables
+                    .plan_indexes_for_insert(
+                        self,
+                        txn,
+                        coll,
+                        &prepared.doc,
+                        &prepared.key,
+                        Some(wave_unique_keys),
+                        seen_unique_keys.as_mut(),
+                    )
+                    .map_err(|source| BulkInsertError { index: Some(index), source })?
+            } else {
+                None
             };
-            docs_owned.push(prepared.doc);
-            stage1.push((
-                CheckedInsert {
+            stage1.push(ValidatedWaveDoc {
+                doc: prepared.doc,
+                checked: CheckedInsert {
                     id: prepared.id,
                     key: prepared.key,
                     body: prepared.body,
                     prior_meta,
                 },
                 planned_indexes,
-            ));
+                field_template: prepared.field_template,
+            });
         }
 
         // Phase 1b (READ-ONLY): for `MergePolicy::Field`, validate every document's merge state
         // before mutating anything or minting any HLC stamp (preserves v0.70.1 error ordering
         // and ADR-208 non-minting).
-        let mut validated: Vec<ValidatedDoc<'_>> = Vec::with_capacity(len);
-        let field_writer = if coll.merge_policy == MergePolicy::Field {
-            match self.field_writer(coll) {
-                Ok(w) => Some(w),
-                Err(source) => return Ok(Err(BulkInsertError { index: Some(0), source })),
-            }
-        } else {
-            None
-        };
-
-        for (index, (doc, (checked, planned_indexes))) in docs_owned.iter().zip(stage1).enumerate()
-        {
-            let prepared_fresh = if let Some(writer) = field_writer {
-                match field_write::validate_insert(writer, checked.prior_meta.as_deref(), doc) {
-                    Ok(p) => p,
-                    Err(source) => return Ok(Err(BulkInsertError { index: Some(index), source })),
+        if coll.merge_policy == MergePolicy::Field {
+            let writer = self
+                .field_writer(coll)
+                .map_err(|source| BulkInsertError { index: Some(0), source })?;
+            for (index, item) in stage1.iter_mut().enumerate() {
+                if item.checked.prior_meta.is_none()
+                    && item
+                        .field_template
+                        .as_ref()
+                        .is_some_and(|tmpl| tmpl.writer() == writer.writer)
+                {
+                    continue;
                 }
-            } else {
-                None
-            };
-            validated.push(ValidatedDoc { doc, checked, planned_indexes, prepared_fresh });
-        }
-
-        // Phase 2 (APPLY): write index entries, mint stamps in submission order, write DOCS/OPLOG.
-        let mut ids = Vec::with_capacity(len);
-        let mut entries = Vec::with_capacity(len);
-        for item in validated {
-            if let Some((cache_pos, planned)) = item.planned_indexes {
-                tables.apply_planned_indexes_for_insert(
-                    coll,
-                    cache_pos,
-                    &item.checked.key,
-                    planned,
-                )?;
+                item.field_template = None;
+                let _ = field_write::validate_insert(
+                    writer,
+                    item.checked.prior_meta.as_deref(),
+                    &item.doc,
+                )
+                .map_err(|source| BulkInsertError { index: Some(index), source })?;
             }
-            let mode = match item.prepared_fresh {
-                Some(prepared) => InsertMode::PreparedFresh(prepared),
-                None => InsertMode::Plain,
-            };
-            let (id, entry, version) =
-                self.write_insert(txn, tables, coll, item.doc, item.checked, mode)?;
-            ids.push((id, version));
-            entries.push(entry);
         }
 
-        Ok(Ok((ids, entries)))
+        Ok(stage1)
+    }
+}
+
+/// Record a validated document's `_id` key and any unique secondary index keys into the wave's
+/// Phase 1 sets (called ONLY after the entire owning op passed Phase 1).
+fn commit_doc_keys_to_wave(
+    tables: &BulkWriteTables<'_>,
+    coll_id: u64,
+    doc: &ValidatedWaveDoc,
+    wave_written_ids: &mut HashMap<u64, HashSet<Vec<u8>>>,
+    wave_unique_keys: &mut HashMap<(u64, u32), HashSet<Vec<u8>>>,
+) {
+    wave_written_ids.entry(coll_id).or_default().insert(doc.checked.key.clone());
+    if let Some((cache_pos, planned)) = &doc.planned_indexes {
+        for (idx_pos, keys, _) in planned {
+            let (index_id, unique) = tables.cached_index_id_and_unique(*cache_pos, *idx_pos);
+            if unique {
+                let set = wave_unique_keys.entry((coll_id, index_id)).or_default();
+                for k in keys {
+                    set.insert(k.clone());
+                }
+            }
+        }
     }
 }
 
@@ -1162,19 +1636,21 @@ fn has_live_bulk_locked(bulks: &mut VecDeque<Arc<Slot>>) -> bool {
     false
 }
 
-/// Drain up to `MAX_COMBINED_OPS` / `MAX_COMBINED_DOCS` from `singles` first, then `bulks`,
-/// marking every drained slot `dequeued = true`.
+/// Drain up to `MAX_COMBINED_OPS` / `effective_doc_cap` / `MAX_COMBINED_BYTES` from `singles`
+/// first, then `bulks`, marking every drained slot `dequeued = true`.
 ///
 /// Bounded anti-starvation: if a previous wave drained zero bulks while a non-cancelled bulk was
 /// waiting (`bulk_skipped_waves >= 1`), drain the head non-cancelled bulk first (then fill any
-/// remaining op/doc budget with singles and further bulks) so bulks with `doc_count >= 1_000`
-/// cannot starve under continuous single-insert traffic. Always drains at least 1 op if any
-/// non-cancelled op exists.
-fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPayload>, bool) {
+/// remaining op/doc/byte budget with singles and further bulks) so bulks with
+/// `doc_count >= MAX_COMBINED_DOCS` cannot starve under continuous single-insert traffic.
+/// Always drains at least 1 op if any non-cancelled op exists.
+fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPayload>, usize, bool) {
     let mut slots = Vec::with_capacity(state.queued_ops.min(MAX_COMBINED_OPS));
     let mut payloads = Vec::with_capacity(slots.capacity());
     let mut docs_in_batch = 0usize;
+    let mut bytes_in_batch = 0usize;
     let mut has_bulk = false;
+    let mut has_singles = false;
 
     // 0. Bounded bulk anti-starvation: if a waiting bulk was skipped by the previous wave,
     // drain the head non-cancelled bulk first and fill any remaining room with singles.
@@ -1189,7 +1665,9 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
             drop(inner);
             state.queued_ops = state.queued_ops.saturating_sub(1);
             state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
+            state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
             docs_in_batch += slot.doc_count;
+            bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
             has_bulk = true;
             slots.push(slot);
             payloads.push(payload);
@@ -1199,7 +1677,10 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
     }
 
     // 1. Drain singles first (W1 fairness), or fill remaining budget after a due bulk.
-    while slots.len() < MAX_COMBINED_OPS && docs_in_batch < MAX_COMBINED_DOCS {
+    while slots.len() < MAX_COMBINED_OPS
+        && docs_in_batch < MAX_COMBINED_DOCS
+        && (slots.is_empty() || bytes_in_batch < MAX_COMBINED_BYTES)
+    {
         let Some(slot) = state.singles.pop_front() else {
             break;
         };
@@ -1212,13 +1693,18 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
         drop(inner);
         state.queued_ops = state.queued_ops.saturating_sub(1);
         state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
+        state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
         docs_in_batch += slot.doc_count;
+        bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
+        has_singles = true;
         slots.push(slot);
         payloads.push(payload);
     }
 
-    // 2. Drain bulks while respecting MAX_COMBINED_OPS and MAX_COMBINED_DOCS (always taking at
-    // least one op if `slots` is empty so oversized bulks still make forward progress).
+    // 2. Drain bulks while respecting MAX_COMBINED_OPS, the EWMA-budgeted effective doc cap
+    // (strictly `MAX_COMBINED_DOCS` whenever singles rode in this wave or EWMA hold >= 20 ms),
+    // and MAX_COMBINED_BYTES (always taking at least one op if `slots` is empty).
+    let doc_cap = state.effective_doc_cap(has_singles);
     while slots.len() < MAX_COMBINED_OPS {
         let Some(front) = state.bulks.front() else {
             break;
@@ -1228,7 +1714,10 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
             state.bulks.pop_front();
             continue;
         }
-        if !slots.is_empty() && docs_in_batch.saturating_add(front.doc_count) > MAX_COMBINED_DOCS {
+        if !slots.is_empty()
+            && (docs_in_batch.saturating_add(front.doc_count) > doc_cap
+                || bytes_in_batch.saturating_add(front.payload_bytes) > MAX_COMBINED_BYTES)
+        {
             break;
         }
         let slot = state.bulks.pop_front().expect("checked front");
@@ -1241,7 +1730,9 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
         drop(inner);
         state.queued_ops = state.queued_ops.saturating_sub(1);
         state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
+        state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
         docs_in_batch += slot.doc_count;
+        bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
         has_bulk = true;
         slots.push(slot);
         payloads.push(payload);
@@ -1255,7 +1746,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
         state.bulk_skipped_waves = 0;
     }
 
-    (slots, payloads, has_bulk)
+    (slots, payloads, docs_in_batch, has_bulk)
 }
 
 /// Drain every non-cancelled slot across both queues when `begin_write_for_combiner` fails with a
@@ -1276,29 +1767,9 @@ fn drain_all_for_failure_locked(state: &mut CombinerState) -> Vec<Arc<Slot>> {
     }
     state.queued_ops = 0;
     state.queued_docs = 0;
+    state.queued_bytes = 0;
     state.bulk_skipped_waves = 0;
     out
-}
-
-/// Convert all previously `Applied` ops, the failing op itself, and all remaining ops in the wave
-/// to `phase2_err` while preserving any earlier deterministic Phase 1 `Rejected` errors.
-fn fail_all_applied_on_phase2_error(
-    staged: &mut Vec<StagedOp>,
-    current_is_bulk: bool,
-    remaining: impl Iterator<Item = OpPayload>,
-    phase2_err: &StorageError,
-) {
-    for prev in staged.iter_mut() {
-        if let StagedOp::Applied(outcome) = prev {
-            let is_bulk = matches!(outcome, OpOutcome::Bulk(_));
-            *outcome = shared_error_outcome(is_bulk, phase2_err);
-        }
-    }
-    staged.push(StagedOp::Applied(shared_error_outcome(current_is_bulk, phase2_err)));
-    for rem in remaining {
-        let is_bulk = matches!(rem, OpPayload::Bulk { .. });
-        staged.push(StagedOp::Applied(shared_error_outcome(is_bulk, phase2_err)));
-    }
 }
 
 #[cfg(test)]
@@ -2146,5 +2617,185 @@ mod tests {
         assert_eq!(bulk_res.expect("bulk must succeed").len(), MAX_COMBINED_DOCS);
         assert!(!engine.combiner().state.lock().leader_active);
         assert_eq!(engine.combiner().state.lock().queued_ops, 0);
+    }
+
+    #[test]
+    fn adaptive_wave_cap_scales_on_fast_waves_caps_bytes_and_clamps_on_slow_disk() {
+        use crate::combiner::{
+            FAST_WAVE_HOLD_THRESHOLD, MAX_ADAPTIVE_COMBINED_DOCS, MAX_COMBINED_BYTES,
+        };
+
+        let combiner = super::WriteCombiner::new();
+        let now = Instant::now();
+        {
+            let mut st = combiner.state.lock();
+            // Initially (no bulk waves recorded): strictly base 1,000 docs.
+            assert_eq!(st.effective_doc_cap(false), MAX_COMBINED_DOCS);
+            assert_eq!(st.effective_doc_cap(true), MAX_COMBINED_DOCS);
+
+            // A solo 1-doc fast wave must NOT prematurely widen the bulk cap.
+            st.record_wave_stats(1, 1, Duration::from_millis(2), now);
+            assert_eq!(st.effective_doc_cap(false), MAX_COMBINED_DOCS);
+            assert_eq!(st.linger_target_ops(), 1);
+
+            // Sustained fast bulk waves (< 10 ms) scale up to MAX_ADAPTIVE_COMBINED_DOCS (3,200).
+            st.record_wave_stats(
+                10,
+                1_000,
+                Duration::from_millis(8),
+                now + Duration::from_millis(1),
+            );
+            assert_eq!(st.effective_doc_cap(false), MAX_ADAPTIVE_COMBINED_DOCS);
+            // When singles are present in the wave, W1 fairness still pins cap to 1,000!
+            assert_eq!(st.effective_doc_cap(true), MAX_COMBINED_DOCS);
+
+            // Intermediate fast hold (15 ms): scales proportionally between 1,000 and 3,200.
+            st.ewma_wave_hold_us = Some(15_000);
+            let mid = st.effective_doc_cap(false);
+            assert!(
+                mid > MAX_COMBINED_DOCS && mid < MAX_ADAPTIVE_COMBINED_DOCS,
+                "expected proportional mid cap, got {mid}"
+            );
+
+            // Slow / rotational disk wave (>= 20 ms EWMA): immediately clamps to 1,000.
+            st.ewma_wave_hold_us = Some(FAST_WAVE_HOLD_THRESHOLD.as_micros() as u64);
+            assert_eq!(st.effective_doc_cap(false), MAX_COMBINED_DOCS);
+
+            // Sudden slow-disk spike (>= 40 ms) overrides a fast EWMA immediately on the next wave!
+            st.ewma_wave_hold_us = Some(5_000);
+            assert_eq!(st.effective_doc_cap(false), MAX_ADAPTIVE_COMBINED_DOCS);
+            st.record_wave_stats(
+                10,
+                1_000,
+                Duration::from_millis(60),
+                now + Duration::from_millis(2),
+            );
+            assert_eq!(st.effective_doc_cap(false), MAX_COMBINED_DOCS);
+
+            // Smoothed linger target prevents `10 + 22` split-wave collapse: after a 32-op wave,
+            // a transient 10-op wave decays to 24 instead of snapping down to 10.
+            st.record_wave_stats(32, 32, Duration::from_millis(5), now + Duration::from_millis(3));
+            assert_eq!(st.linger_target_ops(), 32);
+            st.record_wave_stats(10, 10, Duration::from_millis(5), now + Duration::from_millis(4));
+            assert_eq!(st.linger_target_ops(), 24);
+        }
+
+        // Verify MAX_COMBINED_BYTES (4 MiB) caps waves even when EWMA allows 3,200 docs.
+        let (engine, _dir, _path) = open_coalesced();
+        let coll = engine.create_collection("app", "bytecap").unwrap();
+        {
+            let mut st = engine.combiner().state.lock();
+            st.ewma_wave_hold_us = Some(5_000);
+            assert_eq!(st.effective_doc_cap(false), MAX_ADAPTIVE_COMBINED_DOCS);
+        }
+        let hold = engine.hold_writer(WriterHolder::Bulk);
+        // Each bulk is 200 docs * ~16 KiB = ~3.2 MiB; two bulks = ~6.4 MiB > 4 MiB,
+        // even though 400 docs << 3,200 docs -> must split into 2 fsyncs!
+        let big_pad = "x".repeat(16 * 1024);
+        let make_heavy_bulk = |prefix: &'static str| -> Vec<bson::Document> {
+            (0..200i64).map(|i| doc! { "_id": format!("{prefix}-{i}"), "p": &big_pad }).collect()
+        };
+        const { assert!(2 * 200 * (16 * 1024) > MAX_COMBINED_BYTES) };
+        let h1 = {
+            let (e, c) = (Arc::clone(&engine), coll.clone());
+            let b = make_heavy_bulk("h1");
+            std::thread::spawn(move || e.insert_many(&c, b).unwrap())
+        };
+        let h2 = {
+            let (e, c) = (Arc::clone(&engine), coll.clone());
+            let b = make_heavy_bulk("h2");
+            std::thread::spawn(move || e.insert_many(&c, b).unwrap())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.combiner().state.lock().queued_ops < 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let f0 = engine.fsyncs();
+        drop(hold);
+        assert_eq!(h1.join().unwrap().len(), 200);
+        assert_eq!(h2.join().unwrap().len(), 200);
+        assert_eq!(
+            engine.fsyncs() - f0,
+            2,
+            "byte cap (4 MiB) must split two 3.2 MiB bulks into 2 waves even when doc cap is 3,200"
+        );
+    }
+
+    #[test]
+    fn async_follower_wait_combines_and_handles_timeout_and_cancellation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (engine, _dir, _path) = open_coalesced();
+            let coll = engine.create_collection("app", "async_c").unwrap();
+
+            // 1. 32 concurrent async tasks combine into <= 2 fsyncs.
+            let c0 = engine.commits();
+            let f0 = engine.fsyncs();
+            let hold = engine.hold_writer(WriterHolder::Bulk);
+            let mut tasks = Vec::new();
+            for i in 0..32i64 {
+                let (e, c) = (Arc::clone(&engine), coll.clone());
+                tasks.push(tokio::spawn(async move {
+                    e.insert_versioned_async(&c, doc! { "_id": format!("a-{i}"), "v": i }).await
+                }));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.combiner().state.lock().queued_ops < 32 {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(hold);
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+            assert_eq!(engine.commits() - c0, 32);
+            assert!(engine.fsyncs() - f0 <= 2);
+
+            // 2. Async follower timeout + future drop cancellation never brick the combiner.
+            let hold = engine.hold_writer(WriterHolder::Bulk);
+            let e_leader = Arc::clone(&engine);
+            let c_leader = coll.clone();
+            let t_leader = tokio::spawn(async move {
+                e_leader.insert_versioned_async(&c_leader, doc! { "_id": "keep-leader" }).await
+            });
+            while !engine.combiner().state.lock().leader_active {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Follower with short budget -> WriterBusy.
+            let e_timeout = Arc::clone(&engine);
+            let c_timeout = coll.clone();
+            let timeout_res = with_write_wait_budget(Duration::from_millis(30), async move {
+                e_timeout.insert_versioned_async(&c_timeout, doc! { "_id": "async-timeout" }).await
+            })
+            .await;
+            assert!(matches!(timeout_res, Err(StorageError::WriterBusy { .. })));
+
+            // Follower cancelled via `abort()` mid-await!
+            let e_abort = Arc::clone(&engine);
+            let c_abort = coll.clone();
+            let t_abort = tokio::spawn(async move {
+                e_abort.insert_versioned_async(&c_abort, doc! { "_id": "async-aborted" }).await
+            });
+            while engine.combiner().state.lock().queued_ops < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            t_abort.abort();
+            let _ = t_abort.await;
+            drop(hold);
+
+            t_leader.await.unwrap().unwrap();
+            assert!(!engine.combiner().state.lock().leader_active);
+            assert_eq!(engine.combiner().state.lock().queued_ops, 0);
+            assert!(engine.get(&coll, &DocId::String("async-aborted".into())).unwrap().is_none());
+            // Subsequent async bulk insert succeeds cleanly.
+            let bulk = vec![doc! { "_id": "post-1" }, doc! { "_id": "post-2" }];
+            let out = engine.insert_many_versioned_async(&coll, bulk).await.unwrap();
+            assert_eq!(out.len(), 2);
+        });
     }
 }

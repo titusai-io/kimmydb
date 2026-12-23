@@ -108,6 +108,20 @@ pub struct SourceRead {
     pub lives: Vec<Stamp>,
 }
 
+/// Header-only counterpart to [`SourceRead`] for client-supplied (`byo`) vector writes that do
+/// not need the deserialized BSON document body (ADR-299).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceMetaRead {
+    /// The record's stamp: the version a vector made now is of.
+    pub stamp: Stamp,
+    /// Whether the record is live (`false` for a tombstone).
+    pub live: bool,
+    /// What a vector made from this state carries as its `source_oldest`.
+    pub oldest: Option<Hlc>,
+    /// The lives alive in this state, in stamp order (`Vec::new()` under `document`).
+    pub lives: Vec<Stamp>,
+}
+
 /// The whole stamp a life of a merge state is known by.
 pub(crate) fn life_stamp(life: kimmy_core::merge_state::MStamp) -> Stamp {
     Stamp::new(life.hlc, life.writer.node, life.writer.epoch)
@@ -824,6 +838,51 @@ impl Engine {
             };
             let document = record.document()?;
             out.push(Some(SourceRead { stamp: record.stamp, document, oldest, lives }));
+        }
+        Ok(out)
+    }
+
+    /// Header-only [`Self::read_sources`] over a batch of document ids in one read transaction
+    /// without copying or deserializing BSON document bodies (ADR-299).
+    ///
+    /// Used by client-supplied (`byo`) bulk vector writes which only need document liveness,
+    /// `stamp`, `source_oldest`, and (under `field`) `source_lives`.
+    pub fn read_sources_meta(
+        &self,
+        coll: &CollectionMeta,
+        ids: &[DocId],
+        paths: &[String],
+    ) -> Result<Vec<Option<SourceMetaRead>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let field_options = match coll.merge_policy {
+            MergePolicy::Document => None,
+            MergePolicy::Field => Some(self.field_writer(coll)?.options()),
+        };
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = crate::docs::doc_key(id)?;
+            let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
+                out.push(None);
+                continue;
+            };
+            let bytes = raw.value();
+            let (stamp, live) = codec::doc_record_header(bytes)?;
+            let (oldest, lives) = match coll.merge_policy {
+                MergePolicy::Document => (Some(stamp.hlc), Vec::new()),
+                MergePolicy::Field => {
+                    let meta = codec::doc_record_meta(bytes);
+                    let state = field_write::load(meta)?;
+                    let oldest = source_oldest(&state, paths);
+                    let options = field_options.as_ref().expect("field policy options");
+                    let lives = state.alive(options).into_iter().map(life_stamp).collect();
+                    (oldest, lives)
+                }
+            };
+            out.push(Some(SourceMetaRead { stamp, live, oldest, lives }));
         }
         Ok(out)
     }

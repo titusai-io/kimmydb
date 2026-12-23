@@ -11927,6 +11927,16 @@ impl<'txn> BulkWriteTables<'txn> {
         Ok(self.indexes_cache.len() - 1)
     }
 
+    /// Whether `coll` has at least one secondary index in this transaction.
+    pub(crate) fn has_any_index(
+        &mut self,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+    ) -> Result<bool> {
+        let pos = self.ensure_indexes_cached(txn, coll)?;
+        Ok(!self.indexes_cache[pos].1.is_empty())
+    }
+
     /// Whether `coll` has at least one unique secondary index in this transaction.
     pub(crate) fn has_unique_index(
         &mut self,
@@ -11938,8 +11948,10 @@ impl<'txn> BulkWriteTables<'txn> {
     }
 
     /// Read-only Phase 1 index validation for a local insert: validates unkeyed refusals and
-    /// unique constraints (against `INDEX_ENTRIES` and optional `intra_batch_unique`) without
-    /// mutating redb or `indexes_cache`. Returns `None` if `coll` has no secondary indexes.
+    /// unique constraints (against `INDEX_ENTRIES`, optional `wave_unique`, and optional
+    /// `intra_batch_unique`) without mutating redb or `indexes_cache`. Returns `None` if `coll`
+    /// has no secondary indexes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_indexes_for_insert(
         &mut self,
         engine: &Engine,
@@ -11947,6 +11959,7 @@ impl<'txn> BulkWriteTables<'txn> {
         coll: &crate::meta::CollectionMeta,
         doc: &bson::Document,
         doc_key: &[u8],
+        wave_unique: Option<&crate::index::WaveUniqueKeys>,
         intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
     ) -> Result<Option<(usize, crate::index::PlannedInsertIndexes)>> {
         let pos = self.ensure_indexes_cached(txn, coll)?;
@@ -11961,16 +11974,144 @@ impl<'txn> BulkWriteTables<'txn> {
                 crate::walk::WalkStop::in_write(),
             )?),
         };
-        let planned = crate::index::plan_insert_indexes_with_table(
+        let planned = crate::index::plan_insert_indexes_with_wave(
             engine,
             table,
             coll,
             &self.indexes_cache[pos].1,
             doc,
             doc_key,
+            wave_unique,
             intra_batch_unique,
         )?;
         Ok(Some((pos, planned)))
+    }
+
+    /// Look up the cached index id and uniqueness for `(cache_pos, idx_pos)`.
+    pub(crate) fn cached_index_id_and_unique(
+        &self,
+        cache_pos: usize,
+        idx_pos: usize,
+    ) -> (u32, bool) {
+        let idx = &self.indexes_cache[cache_pos].1[idx_pos];
+        (idx.id, idx.unique)
+    }
+
+    /// Stage planned index entries into `out` and update cached/pending multikey flags without
+    /// writing to `INDEX_ENTRIES` yet (ADR-299). Call [`Self::splice_index_entries`] after sorting
+    /// `out`.
+    pub(crate) fn stage_planned_indexes_for_insert(
+        &mut self,
+        coll: &crate::meta::CollectionMeta,
+        cache_pos: usize,
+        doc_key: &[u8],
+        planned: crate::index::PlannedInsertIndexes,
+        out: &mut Vec<(u64, u32, Vec<u8>, Vec<u8>)>,
+    ) {
+        let indexes = &mut self.indexes_cache[cache_pos].1;
+        let mut newly_multikey = Vec::new();
+        for (idx_pos, keys, multikey) in planned {
+            let index = &mut indexes[idx_pos];
+            let index_id = index.id;
+            for key in keys {
+                out.push((coll.id.0, index_id, key, doc_key.to_vec()));
+            }
+            if multikey && !index.multikey {
+                index.multikey = true;
+                newly_multikey.push(index_id);
+            }
+        }
+        if !newly_multikey.is_empty() {
+            if let Some((_, existing)) = self
+                .pending_multikey
+                .iter_mut()
+                .find(|((db, name), _)| db == &coll.db && name == &coll.name)
+            {
+                for id in newly_multikey {
+                    if !existing.contains(&id) {
+                        existing.push(id);
+                    }
+                }
+            } else {
+                self.pending_multikey.push(((coll.db.clone(), coll.name.clone()), newly_multikey));
+            }
+        }
+    }
+
+    /// Splice a sorted, deduplicated slice of index entries into `INDEX_ENTRIES` via
+    /// `CursorMut::insert_before` (ADR-299). Drops the cached `WalkTable` handle first so
+    /// `INDEX_ENTRIES` can be reopened cleanly for write-only cursor splicing without exposing
+    /// raw table access on `WalkTable`.
+    pub(crate) fn splice_index_entries(
+        &mut self,
+        txn: &WriteTxn<'_>,
+        entries: &[(u64, u32, Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        use std::ops::Bound;
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.index_entries = None;
+        let mut table = txn.open_table(tables::INDEX_ENTRIES)?;
+
+        let borrowed_at = |i: usize| -> tables::IndexKey<'_> {
+            let (c, idx, k, dk) = &entries[i];
+            (*c, *idx, k.as_slice(), dk.as_slice())
+        };
+
+        if entries.len() == 1 {
+            table.insert(borrowed_at(0), ())?;
+            return Ok(());
+        }
+
+        let at_end = match table.last()? {
+            None => true,
+            Some((last_k, _)) => last_k.value() < borrowed_at(0),
+        };
+        if at_end {
+            let mut cursor = table.upper_bound_mut(Bound::<tables::IndexKey<'_>>::Unbounded)?;
+            let mut idx = 0usize;
+            let mut unordered = false;
+            while idx < entries.len() {
+                match cursor.insert_before(borrowed_at(idx), ()) {
+                    Ok(()) => idx += 1,
+                    Err(redb::CursorError::UnorderedKey) => {
+                        unordered = true;
+                        break;
+                    }
+                    Err(redb::CursorError::Storage(e)) => return Err(e.into()),
+                    Err(other) => return Err(StorageError::Database(other.to_string())),
+                }
+            }
+            cursor.close()?;
+            if unordered {
+                for i in idx..entries.len() {
+                    table.insert(borrowed_at(i), ())?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut i = 0usize;
+        while i < entries.len() {
+            let start_i = i;
+            let mut cursor = table.lower_bound_mut(Bound::Included(borrowed_at(i)))?;
+            while i < entries.len() {
+                match cursor.insert_before(borrowed_at(i), ()) {
+                    Ok(()) => i += 1,
+                    Err(redb::CursorError::UnorderedKey) => break,
+                    Err(redb::CursorError::Storage(e)) => return Err(e.into()),
+                    Err(other) => return Err(StorageError::Database(other.to_string())),
+                }
+            }
+            cursor.close()?;
+            if i == start_i {
+                table.insert(borrowed_at(i), ())?;
+                i += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Phase 2 index write for a local insert planned by [`Self::plan_indexes_for_insert`].
@@ -12021,7 +12162,7 @@ impl<'txn> BulkWriteTables<'txn> {
         doc_key: &[u8],
     ) -> Result<()> {
         if let Some((pos, planned)) =
-            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None)?
+            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None, None)?
         {
             self.apply_planned_indexes_for_insert(coll, pos, doc_key, planned)?;
         }
@@ -12081,6 +12222,117 @@ impl<'txn> BulkWriteTables<'txn> {
                 raise_version(txn, tables::OPLOG_VERSIONS, &prev)?;
                 raise_version(txn, tables::OPLOG_WITNESSED, &prev)?;
                 self.max_stamp = Some(entry.stamp);
+            }
+        }
+        self.appended_any = true;
+        Ok(())
+    }
+
+    /// Append a batch of local, non-observation oplog entries in exact HLC order, bulk-splicing
+    /// `OPLOG`, `OPLOG_ARRIVAL`, and `OPLOG_ARRIVAL_SEQ` via `CursorMut::insert_before` when the
+    /// batch appends strictly past each table's current end and `OPLOG_HELD` / `OPLOG_UNAPPLIED`
+    /// are empty (ADR-299). Falls back transparently to [`Self::append_local_oplog`] otherwise.
+    pub(crate) fn append_local_oplog_batch(
+        &mut self,
+        txn: &WriteTxn<'_>,
+        entries: &[OplogEntry],
+    ) -> Result<()> {
+        use std::ops::Bound;
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() == 1 {
+            return self.append_local_oplog(txn, &entries[0]);
+        }
+
+        let keys: Vec<[u8; codec::STAMP_LEN]> =
+            entries.iter().map(|e| codec::oplog_key(&e.stamp)).collect();
+        let strictly_ascending = keys.windows(2).all(|w| w[0] < w[1]);
+        let can_fast_splice = self.held_empty
+            && self.unapplied_empty
+            && strictly_ascending
+            && self.oplog.last()?.is_none_or(|(k, _)| k.value() < keys[0].as_slice())
+            && self.by_stamp.last()?.is_none_or(|(k, _)| k.value() < keys[0].as_slice())
+            && self.arrival.last()?.is_none_or(|(k, _)| k.value() < self.next_arrival_seq);
+
+        if !can_fast_splice {
+            for entry in entries {
+                self.append_local_oplog(txn, entry)?;
+            }
+            return Ok(());
+        }
+
+        let map_cursor_err = |e: redb::CursorError| -> StorageError {
+            match e {
+                redb::CursorError::Storage(se) => se.into(),
+                redb::CursorError::UnorderedKey => {
+                    StorageError::Database("unexpected unordered key in oplog bulk splice".into())
+                }
+                other => StorageError::Database(other.to_string()),
+            }
+        };
+
+        // 1. Bulk-splice `OPLOG` with a single reused encoding buffer.
+        {
+            let mut cursor = self.oplog.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
+            let mut encoded = Vec::with_capacity(256);
+            for (entry, key) in entries.iter().zip(&keys) {
+                debug_assert!(
+                    !entry.kind.is_local_observation(),
+                    "BulkWriteTables::append_local_oplog_batch is only for non-observation writes"
+                );
+                debug_assert!(
+                    entry.kind != OpKind::UniqueViolation,
+                    "UniqueViolation entries belong in append_row"
+                );
+                encoded.clear();
+                codec::encode_oplog_entry_into(entry, &mut encoded);
+                cursor.insert_before(key.as_slice(), encoded.as_slice()).map_err(map_cursor_err)?;
+            }
+            cursor.close()?;
+        }
+
+        let base_seq = self.next_arrival_seq;
+        // 2. Bulk-splice `OPLOG_ARRIVAL`.
+        {
+            let mut cursor = self.arrival.upper_bound_mut(Bound::<u64>::Unbounded)?;
+            for (i, key) in keys.iter().enumerate() {
+                cursor
+                    .insert_before(base_seq + i as u64, key.as_slice())
+                    .map_err(map_cursor_err)?;
+            }
+            cursor.close()?;
+        }
+
+        // 3. Bulk-splice `OPLOG_ARRIVAL_SEQ`.
+        {
+            let mut cursor = self.by_stamp.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
+            for (i, key) in keys.iter().enumerate() {
+                cursor
+                    .insert_before(key.as_slice(), base_seq + i as u64)
+                    .map_err(map_cursor_err)?;
+            }
+            cursor.close()?;
+        }
+
+        self.next_arrival_seq = base_seq + entries.len() as u64;
+        for entry in entries {
+            match self.max_stamp {
+                Some(cur) if cur.origin() == entry.stamp.origin() => {
+                    if entry.stamp.hlc > cur.hlc {
+                        self.max_stamp = Some(entry.stamp);
+                    }
+                }
+                None => {
+                    self.max_stamp = Some(entry.stamp);
+                }
+                Some(prev) => {
+                    note_figure(txn, &prev, false)?;
+                    raise_version(txn, tables::OPLOG_VERSIONS, &prev)?;
+                    raise_version(txn, tables::OPLOG_WITNESSED, &prev)?;
+                    self.max_stamp = Some(entry.stamp);
+                }
             }
         }
         self.appended_any = true;

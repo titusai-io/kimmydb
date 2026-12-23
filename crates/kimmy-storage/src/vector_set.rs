@@ -44,7 +44,7 @@ pub(crate) struct RunRow {
 impl RunRow {
     /// Which removal this row's is: a row of a set of the document is named in the removal record, with its rank and
     /// (an empty set) kept whole; debris names no set and has nothing to put back.
-    fn removal_case<'a>(
+    pub(crate) fn removal_case<'a>(
         &self,
         shadow: &'a CollectionMeta,
         source: &'a DocId,
@@ -183,6 +183,37 @@ pub(crate) fn bound_in_txn(
     crate::vector_source::bound_in(txn, &collections, &shadow.db, base)
 }
 
+/// Read every key of `source`'s run in `shadow` directly from an already-open `DOCS` table
+/// handle (ADR-299).
+pub(crate) fn read_run_from_docs(
+    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+    shadow: kimmy_core::CollectionId,
+    source: &DocId,
+) -> Result<Held> {
+    let mut rows = Vec::new();
+    crate::vector_source::visit_run_records_stamped(
+        docs,
+        shadow,
+        source,
+        |key, _, stamp, document| {
+            // A String `_id` may hold a `#`, so another document's chunk can sit inside this run: its key says whose
+            // it is, and it is not this document's to judge or to remove.
+            let of_this = document
+                .get("_id")
+                .and_then(|id| DocId::try_from_bson(id).ok())
+                .and_then(|id| VectorRecord::parse_id(&id))
+                .is_some_and(|(named, _)| named.is_of(source));
+            if of_this {
+                let record = bson::deserialize_from_document::<VectorRecord>(document.clone()).ok();
+                let named = record.as_ref().is_some_and(|r| r.source == *source);
+                rows.push(RunRow { key: key.to_vec(), document, record, named, stamp });
+            }
+            true
+        },
+    )?;
+    Ok(Held { rows })
+}
+
 impl crate::Engine {
     /// Every key of `source`'s run in `shadow`, as `txn` has it, with what each holds.
     pub(crate) fn read_run_in(
@@ -192,29 +223,7 @@ impl crate::Engine {
         source: &DocId,
     ) -> Result<Held> {
         let docs = txn.open_table(tables::DOCS)?;
-        let mut rows = Vec::new();
-        crate::vector_source::visit_run_records_stamped(
-            &docs,
-            shadow.id,
-            source,
-            |key, _, stamp, document| {
-                // A String `_id` may hold a `#`, so another document's chunk can sit inside this run: its key says whose
-                // it is, and it is not this document's to judge or to remove.
-                let of_this = document
-                    .get("_id")
-                    .and_then(|id| DocId::try_from_bson(id).ok())
-                    .and_then(|id| VectorRecord::parse_id(&id))
-                    .is_some_and(|(named, _)| named.is_of(source));
-                if of_this {
-                    let record =
-                        bson::deserialize_from_document::<VectorRecord>(document.clone()).ok();
-                    let named = record.as_ref().is_some_and(|r| r.source == *source);
-                    rows.push(RunRow { key: key.to_vec(), document, record, named, stamp });
-                }
-                true
-            },
-        )?;
-        Ok(Held { rows })
+        read_run_from_docs(&docs, shadow.id, source)
     }
 
     /// Remove the rows `doomed` of `shadow`, in `txn`: the record and the entries in the ordinary indexes it holds. No

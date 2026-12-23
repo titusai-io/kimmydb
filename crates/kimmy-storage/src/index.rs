@@ -547,12 +547,17 @@ fn maintain_local(
 /// Planned index entries for a single local insert: `(index_position, encoded_keys, multikey)`.
 pub(crate) type PlannedInsertIndexes = Vec<(usize, Vec<Vec<u8>>, bool)>;
 
+/// Wave-wide unique secondary index keys already claimed by earlier accepted operations in the
+/// same combined wave: `(collection_id, index_id) -> set of encoded index keys` (ADR-299).
+pub(crate) type WaveUniqueKeys =
+    std::collections::HashMap<(u64, u32), std::collections::HashSet<Vec<u8>>>;
+
 /// Read-only Phase 1 index validation for a local insert using an already-open `INDEX_ENTRIES`
 /// handle and cached `indexes`.
 ///
 /// Mutates neither redb nor `indexes`. Checks unkeyed refusals and unique constraints against
-/// both the stored `INDEX_ENTRIES` table and any optional `intra_batch_unique` keys already
-/// validated for earlier documents in the same operation.
+/// the stored `INDEX_ENTRIES` table, optional wave-committed unique keys (`wave_unique`), and any
+/// optional `intra_batch_unique` keys already validated for earlier documents in the same op.
 pub(crate) fn plan_insert_indexes_with_table(
     engine: &crate::Engine,
     table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
@@ -560,6 +565,31 @@ pub(crate) fn plan_insert_indexes_with_table(
     indexes: &[IndexMeta],
     doc: &Document,
     doc_key: &[u8],
+    intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+) -> Result<PlannedInsertIndexes> {
+    plan_insert_indexes_with_wave(
+        engine,
+        table,
+        coll,
+        indexes,
+        doc,
+        doc_key,
+        None,
+        intra_batch_unique,
+    )
+}
+
+/// Wave-aware Phase 1 index validation (ADR-299): checks stored `INDEX_ENTRIES`, previously
+/// accepted wave-wide unique keys (`wave_unique`), and optional op-local `intra_batch_unique`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_insert_indexes_with_wave(
+    engine: &crate::Engine,
+    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: &crate::CollectionMeta,
+    indexes: &[IndexMeta],
+    doc: &Document,
+    doc_key: &[u8],
+    wave_unique: Option<&WaveUniqueKeys>,
     intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
 ) -> Result<PlannedInsertIndexes> {
     let mut planned: PlannedInsertIndexes = Vec::with_capacity(indexes.len());
@@ -579,6 +609,16 @@ pub(crate) fn plan_insert_indexes_with_table(
             DocumentKeys::Keyed { keys, multikey } => {
                 if index.unique {
                     for key in &keys {
+                        if let Some(wave) = wave_unique
+                            && wave
+                                .get(&(coll.id.0, index.id))
+                                .is_some_and(|seen| seen.contains(key.as_slice()))
+                        {
+                            return Err(StorageError::Core(CoreError::UniqueViolation {
+                                index: index.name.clone(),
+                                detail: "another document already holds this value".into(),
+                            }));
+                        }
                         if let Some(seen) = intra_batch_unique.as_deref()
                             && seen.contains(&(index.id, key.clone()))
                         {

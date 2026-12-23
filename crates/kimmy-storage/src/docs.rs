@@ -396,6 +396,8 @@ pub(crate) enum InsertMode<'a> {
     Upsert(&'a kimmy_core::effects::UpsertEffects),
     /// Fresh insert already validated in Phase 1 (`WriteCombiner`, ADR-295).
     PreparedFresh(kimmy_core::merge_state::PreparedFreshInsert<'a>),
+    /// Fresh insert pre-serialized off-lock as a patchable compact template (ADR-299).
+    PreparedTemplate(kimmy_core::merge_state::PreparedFreshTemplate),
 }
 
 /// An insert that has passed every check and is not yet written: its id, its
@@ -406,6 +408,16 @@ pub(crate) struct CheckedInsert {
     pub(crate) key: Vec<u8>,
     pub(crate) body: Vec<u8>,
     pub(crate) prior_meta: Option<Vec<u8>>,
+}
+
+/// Pre-encoded Phase 2 output of one validated insert, ready for sorted `DOCS` and `OPLOG`
+/// bulk-splicing (ADR-299).
+pub(crate) struct StagedBatchInsert {
+    pub(crate) id: DocId,
+    pub(crate) version: kimmy_core::DocVersion,
+    pub(crate) doc_write: crate::live_count::BatchDocWrite,
+    pub(crate) entry: OplogEntry,
+    pub(crate) loss_entries: Vec<OplogEntry>,
 }
 
 impl Engine {
@@ -842,6 +854,20 @@ impl Engine {
         Ok((id, version))
     }
 
+    /// Async counterpart to [`Self::insert_versioned`] (ADR-299): when the [`WriteCombiner`] is
+    /// active, followers await completion on a `tokio::sync::Notify` without consuming a blocking
+    /// OS thread.
+    pub async fn insert_versioned_async(
+        &self,
+        coll: &CollectionMeta,
+        doc: Document,
+    ) -> Result<(DocId, kimmy_core::DocVersion)> {
+        if self.combiner_enabled() {
+            return self.submit_combined_insert_async(coll, doc).await;
+        }
+        crate::engine::blocking(|| self.insert_versioned(coll, doc))
+    }
+
     /// Insert many documents in a single transaction, or none of them.
     ///
     /// The whole point is the commit: one durable commit for the batch instead
@@ -920,19 +946,38 @@ impl Engine {
                 pending.push(checked);
             }
 
-            // Then each is written, and takes its own stamp, in submission order.
+            // Then each is staged in submission order (minting stamps strictly in order) and
+            // flushed table-by-table in sorted key order via `CursorMut::insert_before`.
             let mut ids = Vec::with_capacity(pending.len());
-            let mut entries = Vec::with_capacity(pending.len());
+            let mut doc_writes = Vec::with_capacity(pending.len());
+            let mut oplog_entries = Vec::with_capacity(pending.len());
+            let mut any_loss_entries = false;
             for (index, (doc, checked)) in pending.into_iter().enumerate() {
-                let (id, entry, version) = self
-                    .write_insert(&txn, &mut tables, coll, &doc, checked, InsertMode::Plain)
+                let staged = self
+                    .stage_insert_for_batch(&txn, &tables, coll, &doc, checked, InsertMode::Plain)
                     .map_err(|source| BulkInsertError { index: Some(index), source })?;
-                ids.push((id, version));
-                entries.push(entry);
+                ids.push((staged.id, staged.version));
+                doc_writes.push(staged.doc_write);
+                oplog_entries.push(staged.entry);
+                if !staged.loss_entries.is_empty() {
+                    any_loss_entries = true;
+                    oplog_entries.extend(staged.loss_entries);
+                }
+            }
+            doc_writes.sort_unstable_by(|a, b| {
+                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
+            });
+            crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)
+                .map_err(BulkInsertError::transaction)?;
+            tables
+                .append_local_oplog_batch(&txn, &oplog_entries)
+                .map_err(BulkInsertError::transaction)?;
+            if any_loss_entries {
+                oplog_entries.retain(|e| e.kind != OpKind::LossRecord);
             }
 
             tables.finish(&txn).map_err(BulkInsertError::transaction)?;
-            Ok((ids, entries))
+            Ok((ids, oplog_entries))
         })();
 
         let (ids, entries) = match result {
@@ -947,6 +992,23 @@ impl Engine {
         self.publish(entries);
 
         Ok(ids)
+    }
+
+    /// Async counterpart to [`Self::insert_many_versioned`] (ADR-299): when the [`WriteCombiner`]
+    /// is active, followers await completion on a `tokio::sync::Notify` without consuming a
+    /// blocking OS thread.
+    pub async fn insert_many_versioned_async(
+        &self,
+        coll: &CollectionMeta,
+        docs: Vec<Document>,
+    ) -> std::result::Result<Vec<(DocId, kimmy_core::DocVersion)>, BulkInsertError> {
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.combiner_enabled() {
+            return self.submit_combined_insert_many_async(coll, docs).await;
+        }
+        crate::engine::blocking(|| self.insert_many_versioned(coll, docs))
     }
 
     /// The whole of an insert except the transaction's lifecycle.
@@ -1058,6 +1120,113 @@ impl Engine {
         Ok((doc, CheckedInsert { id, key, body, prior_meta }))
     }
 
+    /// Phase 2 per-document staging for batched inserts (`WriteCombiner` and `insert_many_versioned`,
+    /// ADR-299): mints the stamp in exact apply order, builds zero-clone encoded record bytes and
+    /// oplog entry, and defers `DOCS` / `OPLOG` mutations for sorted `CursorMut` bulk-splicing.
+    pub(crate) fn stage_insert_for_batch(
+        &self,
+        txn: &WriteTxn<'_>,
+        tables: &BulkWriteTables<'_>,
+        coll: &CollectionMeta,
+        doc: &Document,
+        checked: CheckedInsert,
+        mode: InsertMode<'_>,
+    ) -> Result<StagedBatchInsert> {
+        let CheckedInsert { id, key, body, prior_meta } = checked;
+        let has_prior = prior_meta.is_some();
+        let (field, body) = if coll.merge_policy == MergePolicy::Field {
+            let writer = self.field_writer(coll)?;
+            let image = match (mode, prior_meta) {
+                (InsertMode::PreparedTemplate(template), None)
+                    if template.writer() == writer.writer =>
+                {
+                    field_write::stamp_prepared_template(writer, template, body, &mut || {
+                        self.next_stamp()
+                    })?
+                }
+                (InsertMode::PreparedTemplate(_), None) => {
+                    field_write::insert_fresh(writer, doc, body, &mut || self.next_stamp())?
+                }
+                (InsertMode::PreparedFresh(prepared), None) => {
+                    field_write::encode_prepared_fresh(writer, prepared, body, &mut || {
+                        self.next_stamp()
+                    })?
+                }
+                (InsertMode::Plain, None) => {
+                    field_write::insert_fresh(writer, doc, body, &mut || self.next_stamp())?
+                }
+                (InsertMode::Upsert(creation), prior_meta) => {
+                    let prior = match prior_meta {
+                        Some(m) => Some(field_write::load(Some(&m))?),
+                        None => None,
+                    };
+                    field_write::upsert(writer, prior, creation, doc, &mut || self.next_stamp())?
+                }
+                (
+                    InsertMode::Plain
+                    | InsertMode::PreparedFresh(_)
+                    | InsertMode::PreparedTemplate(_),
+                    Some(prior_meta),
+                ) => {
+                    let prior = Some(field_write::load(Some(&prior_meta))?);
+                    field_write::insert(writer, prior, doc, &mut || self.next_stamp())?
+                }
+            }
+            .ok_or_else(|| StorageError::Corrupt("an insert over a live field document".into()))?;
+            (Some(image), Vec::new())
+        } else {
+            (None, body)
+        };
+        let stamp = match &field {
+            Some(image) => image.stamp.expect("an insert mints a stamp"),
+            None => self.next_stamp(),
+        };
+        let (body, meta, hash, entered) = match field {
+            Some(image) => {
+                if tables.loss_pending_empty || !crate::loss_pending::any(txn, coll.id.0, &key)? {
+                    (image.body, Some(image.meta), image.hash, Vec::new())
+                } else {
+                    let (meta, entered) = self.fold_parked_records(txn, coll, &key, image.meta)?;
+                    (image.body, Some(meta), None, entered)
+                }
+            }
+            None => (body, None, None, Vec::new()),
+        };
+        let encoded = codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref());
+        let (single_origin, state_hash) = match (coll.merge_policy, hash) {
+            (MergePolicy::Document, _) => (true, None),
+            (MergePolicy::Field, Some(h)) if !has_prior && entered.is_empty() => (true, Some(h)),
+            _ => (false, None),
+        };
+        let doc_write = crate::live_count::BatchDocWrite {
+            collection: coll.id.0,
+            key,
+            record: encoded,
+            stamp,
+            state_hash,
+            single_origin,
+            has_prior,
+        };
+        let entry = OplogEntry {
+            stamp,
+            kind: OpKind::Insert,
+            collection: coll.id,
+            doc_id: Some(id.clone()),
+            body: Some(body),
+            meta,
+        };
+        let loss_entries = if !entered.is_empty() {
+            self.append_own_loss_entries_with(txn, coll, &id, entered, |_| Ok(()))?
+        } else {
+            Vec::new()
+        };
+        let version = match (coll.merge_policy, hash) {
+            (MergePolicy::Field, Some(h)) => kimmy_core::DocVersion::Etag(stamp, h),
+            _ => version_of_entry(&entry),
+        };
+        Ok(StagedBatchInsert { id, version, doc_write, entry, loss_entries })
+    }
+
     /// The half of an insert that writes: the stamp, the record and the oplog
     /// entry, for a document [`Self::check_insert`] has passed.
     pub(crate) fn write_insert<'txn>(
@@ -1078,6 +1247,16 @@ impl Engine {
         let (field, body) = if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
             let image = match (mode, prior_meta) {
+                (InsertMode::PreparedTemplate(template), None)
+                    if template.writer() == writer.writer =>
+                {
+                    field_write::stamp_prepared_template(writer, template, body, &mut || {
+                        self.next_stamp()
+                    })?
+                }
+                (InsertMode::PreparedTemplate(_), None) => {
+                    field_write::insert_fresh(writer, doc, body, &mut || self.next_stamp())?
+                }
                 (InsertMode::PreparedFresh(prepared), None) => {
                     field_write::encode_prepared_fresh(writer, prepared, body, &mut || {
                         self.next_stamp()
@@ -1093,7 +1272,12 @@ impl Engine {
                     };
                     field_write::upsert(writer, prior, creation, doc, &mut || self.next_stamp())?
                 }
-                (InsertMode::Plain | InsertMode::PreparedFresh(_), Some(prior_meta)) => {
+                (
+                    InsertMode::Plain
+                    | InsertMode::PreparedFresh(_)
+                    | InsertMode::PreparedTemplate(_),
+                    Some(prior_meta),
+                ) => {
                     let prior = Some(field_write::load(Some(&prior_meta))?);
                     field_write::insert(writer, prior, doc, &mut || self.next_stamp())?
                 }
@@ -1122,9 +1306,7 @@ impl Engine {
             None => (body, None, None, Vec::new()),
         };
         {
-            let mut record = DocRecord::live(stamp, body.clone());
-            record.meta = meta.clone();
-            let encoded = codec::encode_doc_record(&record);
+            let encoded = codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref());
             match (coll.merge_policy, hash) {
                 (MergePolicy::Document, _) => {
                     let view = codec::RecordView::plain(stamp, true);

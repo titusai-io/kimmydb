@@ -1199,7 +1199,7 @@ async fn insert_doc(
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(exec::insert(&state, &auth, &db, &coll, body)?))
+    Ok(Json(exec::insert_async(&state, &auth, &db, &coll, body).await?))
 }
 
 /// Insert an array of documents in one commit.
@@ -1216,7 +1216,7 @@ async fn bulk_insert_docs(
     // not something eighteen other handlers can forget.
     JsonBody(documents): JsonBody<Vec<Value>>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(exec::insert_many(&state, &auth, &db, &coll, documents)?))
+    Ok(Json(exec::insert_many_async(&state, &auth, &db, &coll, documents).await?))
 }
 
 #[derive(Deserialize, Default)]

@@ -654,7 +654,7 @@ pub use sync::{
     lag_beyond_horizon_ms,
 };
 pub use vector_source::{
-    SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
+    SourceMetaRead, SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
 };
 pub use vectors::{HydratedVectorHit, RawVector, RescanPut, VectorWrite, VectorsOff};
 pub use watch::{

@@ -201,6 +201,40 @@ impl Pending {
         self.digests.entry(collection).or_default().forget_row();
     }
 
+    /// Apply a pre-aggregated batch of single-origin live writes for `collection` under a single
+    /// `Pending` lock acquisition (ADR-299).
+    #[cfg(not(kimmy_bench_no_live_counts))]
+    fn apply_collection_batch(
+        &mut self,
+        collection: u64,
+        live_delta: i64,
+        digest_xor: u128,
+        max_single_origin: Option<kimmy_core::Stamp>,
+    ) {
+        self.touch(collection);
+        if live_delta != 0 {
+            *self.deltas.entry(collection).or_default() += live_delta;
+        }
+        if digest_xor != 0 || max_single_origin.is_some() {
+            self.digests
+                .entry(collection)
+                .or_default()
+                .apply_batch_summary(digest_xor, max_single_origin);
+        }
+    }
+
+    /// The control's no-op (`--cfg kimmy_bench_no_live_counts`).
+    #[cfg(kimmy_bench_no_live_counts)]
+    fn apply_collection_batch(
+        &mut self,
+        collection: u64,
+        _live_delta: i64,
+        _digest_xor: u128,
+        _max_single_origin: Option<kimmy_core::Stamp>,
+    ) {
+        self.touch(collection);
+    }
+
     /// Record where an append left the store, for [`flush`] to write once.
     #[cfg(not(kimmy_bench_no_live_counts))]
     pub(crate) fn appended(&mut self, mark: Vec<u8>) {
@@ -281,6 +315,239 @@ fn put_record_inner(
     // is found from here (`crate::vector_aside`, AS-2).
     if txn.watches_the_side() {
         txn.note_state_written(collection, key);
+    }
+    Ok(())
+}
+
+/// One pre-encoded live record staged for sorted bulk-splicing into `DOCS` (ADR-299).
+pub(crate) struct BatchDocWrite {
+    pub collection: u64,
+    pub key: Vec<u8>,
+    pub record: Vec<u8>,
+    pub stamp: kimmy_core::Stamp,
+    /// Loss-free merge-state hash when known for a fresh single-origin `Field` insert, or `None`
+    /// for a `Document` collection or a fallback write that must decode its full [`RecordView`].
+    pub state_hash: Option<[u8; 16]>,
+    /// True when the record's origins are fully covered by `(stamp.origin(), stamp.hlc)` (every
+    /// `Document` insert and every fresh `Field` insert with no folded parked loss records).
+    /// When `false`, the full [`codec::RecordView`] is decoded from `record`.
+    pub single_origin: bool,
+    /// Hint from Phase 1 that a prior record (e.g. a tombstone) already occupies `(collection, key)`.
+    pub has_prior: bool,
+}
+
+/// Write a sorted batch of distinct `(collection, key)` records into `DOCS` using `redb 5.0.1`'s
+/// `CursorMut::insert_before` bulk-splicer and update `txn.live_counts()` ONCE for the entire
+/// batch (ADR-299).
+///
+/// Callers must pass `items` sorted strictly ascending by `(item.collection, item.key.as_slice())`
+/// with no duplicate keys. Any existing key (overwrites or tombstone resurrections) or unexpected
+/// `CursorError::UnorderedKey` is handled safely via `docs.insert(...)`, reading the exact prior
+/// [`codec::RecordView`] so live counts and cut digests remain exact.
+pub(crate) fn put_records_sorted(
+    txn: &WriteTxn<'_>,
+    docs: &mut Docs<'_>,
+    items: &[BatchDocWrite],
+) -> Result<()> {
+    use std::ops::Bound;
+
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    if items.len() == 1 {
+        let item = &items[0];
+        if item.single_origin {
+            let after = codec::RecordView {
+                stamp: item.stamp,
+                live: true,
+                state: item.state_hash,
+                origins: if item.state_hash.is_some() {
+                    vec![(item.stamp.origin(), item.stamp.hlc)]
+                } else {
+                    Vec::new()
+                },
+            };
+            return put_record_with_view(
+                txn,
+                docs,
+                item.collection,
+                &item.key,
+                &item.record,
+                &after,
+            );
+        }
+        return put_record(txn, docs, item.collection, &item.key, &item.record);
+    }
+
+    // Track prior RecordViews only for items that overwrote an existing row (rare for inserts).
+    let mut priors: Vec<(usize, codec::RecordView)> = Vec::new();
+
+    // Fast path: all items have no known prior AND sort strictly after the table's current last
+    // key -> splice the entire batch in one `upper_bound_mut(Bound::Unbounded)` run!
+    let any_known_prior = items.iter().any(|it| it.has_prior);
+    let at_end = if any_known_prior {
+        false
+    } else {
+        match docs.last()? {
+            None => true,
+            Some((last_k, _)) => {
+                let (last_coll, last_key) = last_k.value();
+                (last_coll, last_key) < (items[0].collection, items[0].key.as_slice())
+            }
+        }
+    };
+
+    if at_end {
+        let mut cursor = docs.upper_bound_mut(Bound::<(u64, &[u8])>::Unbounded)?;
+        let mut idx = 0usize;
+        let mut unordered = false;
+        while idx < items.len() {
+            let it = &items[idx];
+            match cursor.insert_before((it.collection, it.key.as_slice()), it.record.as_slice()) {
+                Ok(()) => idx += 1,
+                Err(redb::CursorError::UnorderedKey) => {
+                    unordered = true;
+                    break;
+                }
+                Err(redb::CursorError::Storage(e)) => return Err(e.into()),
+                Err(other) => return Err(crate::error::StorageError::Database(other.to_string())),
+            }
+        }
+        cursor.close()?;
+        if unordered {
+            for (offset, it) in items[idx..].iter().enumerate() {
+                if let Some(prev) =
+                    docs.insert((it.collection, it.key.as_slice()), it.record.as_slice())?
+                {
+                    priors.push((idx + offset, codec::doc_record_view(prev.value())?));
+                }
+            }
+        }
+    } else {
+        // General sorted gap-splicer: seek to each gap via `lower_bound_mut`, buffer every
+        // contiguous fresh insert landing in that gap, flush via `close()`, and overwrite any
+        // existing key cleanly via `docs.insert(...)`.
+        let mut i = 0usize;
+        while i < items.len() {
+            if items[i].has_prior {
+                let it = &items[i];
+                if let Some(prev) =
+                    docs.insert((it.collection, it.key.as_slice()), it.record.as_slice())?
+                {
+                    priors.push((i, codec::doc_record_view(prev.value())?));
+                }
+                i += 1;
+                continue;
+            }
+            let start_i = i;
+            let first = &items[i];
+            let mut cursor =
+                docs.lower_bound_mut(Bound::Included((first.collection, first.key.as_slice())))?;
+            while i < items.len() && !items[i].has_prior {
+                let it = &items[i];
+                match cursor.insert_before((it.collection, it.key.as_slice()), it.record.as_slice())
+                {
+                    Ok(()) => i += 1,
+                    Err(redb::CursorError::UnorderedKey) => break,
+                    Err(redb::CursorError::Storage(e)) => return Err(e.into()),
+                    Err(other) => {
+                        return Err(crate::error::StorageError::Database(other.to_string()));
+                    }
+                }
+            }
+            cursor.close()?;
+            if i == start_i {
+                // `items[i]` already existed in `DOCS` (or unexpected unordered input): overwrite
+                // safely and capture its prior view.
+                let it = &items[i];
+                if let Some(prev) =
+                    docs.insert((it.collection, it.key.as_slice()), it.record.as_slice())?
+                {
+                    priors.push((i, codec::doc_record_view(prev.value())?));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // Batched live_counts + live_digests accounting under ONE `txn.live_counts().lock()` per wave.
+    let mut pending = txn.live_counts().lock();
+    let mut prior_cursor = 0usize;
+    let mut cur_coll = items[0].collection;
+    let mut live_delta: i64 = 0;
+    let mut digest_xor: u128 = 0;
+    let mut max_single: Option<kimmy_core::Stamp> = None;
+
+    for (idx, it) in items.iter().enumerate() {
+        if it.collection != cur_coll {
+            pending.apply_collection_batch(cur_coll, live_delta, digest_xor, max_single);
+            cur_coll = it.collection;
+            live_delta = 0;
+            digest_xor = 0;
+            max_single = None;
+        }
+        let before = if prior_cursor < priors.len() && priors[prior_cursor].0 == idx {
+            let view = &priors[prior_cursor].1;
+            prior_cursor += 1;
+            Some(view)
+        } else {
+            None
+        };
+        if it.single_origin {
+            #[cfg(debug_assertions)]
+            {
+                let decoded = codec::doc_record_view(&it.record)?;
+                debug_assert_eq!(decoded.stamp, it.stamp);
+                debug_assert!(decoded.live);
+                debug_assert_eq!(decoded.state, it.state_hash);
+            }
+            let was_live = before.is_some_and(|v| v.live);
+            if !was_live {
+                live_delta += 1;
+            }
+            if let Some(prev) = before
+                && prev.live
+            {
+                digest_xor ^= crate::live_digest::term_of(&it.key, prev);
+            }
+            digest_xor ^=
+                crate::live_digest::term_of_parts(&it.key, &it.stamp, it.state_hash.as_ref());
+            match max_single {
+                Some(cur) if cur.origin() == it.stamp.origin() => {
+                    if it.stamp.hlc > cur.hlc {
+                        max_single = Some(it.stamp);
+                    }
+                }
+                None => max_single = Some(it.stamp),
+                Some(prev_max) => {
+                    pending.apply_collection_batch(
+                        cur_coll,
+                        live_delta,
+                        digest_xor,
+                        Some(prev_max),
+                    );
+                    live_delta = 0;
+                    digest_xor = 0;
+                    max_single = Some(it.stamp);
+                }
+            }
+        } else {
+            // Fallback (e.g. Field tombstone resurrection or folded parked loss records):
+            // decode full RecordView so multi-origin version vectors are raised accurately.
+            let after = codec::doc_record_view(&it.record)?;
+            pending.touch(it.collection);
+            pending.moved(it.collection, before.is_some_and(|v| v.live), after.live);
+            pending.wrote(it.collection, &it.key, before, Some(&after));
+        }
+    }
+    pending.apply_collection_batch(cur_coll, live_delta, digest_xor, max_single);
+    drop(pending);
+
+    if txn.watches_the_side() {
+        for it in items {
+            txn.note_state_written(it.collection, &it.key);
+        }
     }
     Ok(())
 }

@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Performance
+
+- **Single-node bulk write optimization: sorted `CursorMut` bulk-splicing, off-lock `Field` compact templates, async combiner follower wait, EWMA hold-budgeted wave cap, and `vectors/bulk` fast path ([ADR-299](docs/decisions.md#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path)).** Upgraded `WriteCombiner` to a wave-wide Phase 1 -> Phase 2 split that sorts and bulk-splices `INDEX_ENTRIES`, `DOCS`, and `OPLOG*` via `redb 5.0.1` `CursorMut::insert_before`, uses zero-clone document/oplog codecs and single-lock batched `LIVE_COUNTS`/`LIVE_DIGESTS` accounting, pre-serializes patchable `MergePolicy::Field` compact templates off-lock (`PreparedFreshTemplate`), awaits follower completion asynchronously via `tokio::sync::Notify` on HTTP `POST /docs` and `POST /bulk` (eliminating `block_in_place` OS-thread handoffs for followers), smooths the adaptive micro-linger target while keeping solo writes at `0 µs`, and adds an EWMA hold-budgeted adaptive wave cap (scaling pure-bulk waves up to `3,200` docs / `4 MiB` when wave lock-hold EWMA `< 20 ms`, clamping strictly to `1,000` docs on slow disks or when single inserts ride in the wave). Sped up `POST /vectors/bulk` with direct raw-BSON `VectorRecord::encode_bson_with_id_first`, header-only `Engine::read_sources_meta` for `byo` collections, hoisted metadata/bounds/indexes on a single `BulkWriteTables`, and sorted `CursorMut` splicing in `Engine::put_vectors_of_a_client_many`. Storage schema stays **17**, cluster protocol stays **8**, and no Prometheus metrics changed.
+
 ## 0.71.0 - 2026-12-22
 
 **Read before upgrading**

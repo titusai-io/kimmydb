@@ -2193,6 +2193,30 @@ pub fn insert(
     Ok(body)
 }
 
+/// Async HTTP handler entrypoint for single-document inserts (ADR-299): awaits combiner follower
+/// completion on `tokio::sync::Notify` instead of blocking an OS thread per concurrent request.
+pub async fn insert_async(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    document: Value,
+) -> Result<Value, ApiError> {
+    use tracing::Instrument as _;
+    let span = op_span("insert", db, Some(coll));
+    async {
+        let meta = authorize(state, auth, Action::Write, db, coll)?;
+        let doc = json_to_document_owned(document)?;
+        let sent = doc.get(kimmy_storage::ID_FIELD).cloned();
+        let (id, version) = state.engine.insert_versioned_async(&meta, doc).await?;
+        let mut body = json!({ "insertedId": crate::json::bson_to_json(&inserted_id(sent, &id)) });
+        put_version(&mut body, version);
+        Ok(body)
+    }
+    .instrument(span)
+    .await
+}
+
 /// The `_id` an insert reports: the one the client sent, which the engine
 /// stores as sent, or else the ObjectId it generated.
 ///
@@ -2254,6 +2278,60 @@ pub fn insert_many(
         body["etags"] = json!(stamped.iter().map(|(_, v)| v.encode()).collect::<Vec<_>>());
     }
     Ok(body)
+}
+
+/// Async HTTP handler entrypoint for bulk inserts (ADR-299): awaits combiner follower completion
+/// on `tokio::sync::Notify` instead of blocking an OS thread per concurrent request.
+pub async fn insert_many_async(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    documents: Vec<Value>,
+) -> Result<Value, ApiError> {
+    use tracing::Instrument as _;
+    let span = op_span("insert_many", db, Some(coll));
+    async {
+        let meta = authorize(state, auth, Action::Write, db, coll)?;
+
+        if documents.len() > MAX_BULK_INSERT {
+            return Err(ApiError::bad_request(format!(
+                "a bulk insert takes at most {MAX_BULK_INSERT} documents, got {}",
+                documents.len()
+            )));
+        }
+
+        let docs = documents
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| json_to_document_owned(value).map_err(|e| at_index(i, e)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sent: Vec<_> =
+            docs.iter().map(|doc| doc.get(kimmy_storage::ID_FIELD).cloned()).collect();
+
+        let stamped = state.engine.insert_many_versioned_async(&meta, docs).await.map_err(|e| {
+            match e.index {
+                Some(i) => at_index(i, e.source.into()),
+                None => e.source.into(),
+            }
+        })?;
+
+        let mut body = json!({
+            "inserted": stamped.len(),
+            "insertedIds": stamped
+                .iter()
+                .zip(sent)
+                .map(|((id, _), sent)| crate::json::bson_to_json(&inserted_id(sent, id)))
+                .collect::<Vec<_>>(),
+            "stamps": stamped.iter().map(|(_, v)| v.stamp().encode()).collect::<Vec<_>>(),
+        });
+        if stamped.iter().any(|(_, v)| matches!(v, kimmy_core::DocVersion::Etag(..))) {
+            body["etags"] = json!(stamped.iter().map(|(_, v)| v.encode()).collect::<Vec<_>>());
+        }
+        Ok(body)
+    }
+    .instrument(span)
+    .await
 }
 
 /// Name the offending document's position without changing the error envelope.

@@ -168,9 +168,11 @@ pub fn term(key: &[u8], stamp: &Stamp) -> u128 {
 /// stamp ([`term`]); a record that carries a merged state folds `xxh3_128(key || state_hash)`, so two
 /// members whose records stand at the same newest stamp over different states do not compare equal,
 /// and members holding the same state compare equal however it arrived.
-pub fn term_of(key: &[u8], view: &RecordView) -> u128 {
-    match &view.state {
-        None => term(key, &view.stamp),
+/// Compute the digest term directly from `(key, stamp, state_hash)` without constructing a
+/// [`RecordView`] or allocating an `origins` vector (ADR-299).
+pub fn term_of_parts(key: &[u8], stamp: &Stamp, state: Option<&[u8; 16]>) -> u128 {
+    match state {
+        None => term(key, stamp),
         Some(hash) => {
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             hasher.update(key);
@@ -178,6 +180,10 @@ pub fn term_of(key: &[u8], view: &RecordView) -> u128 {
             hasher.digest128()
         }
     }
+}
+
+pub fn term_of(key: &[u8], view: &RecordView) -> u128 {
+    term_of_parts(key, &view.stamp, view.state.as_ref())
 }
 
 /// What one transaction owes one collection's row, gathered as it writes and
@@ -212,6 +218,15 @@ impl Delta {
                 self.xor ^= term_of(key, view);
             }
             self.raised.raise_view(view);
+        }
+    }
+
+    /// Apply a pre-accumulated batch delta (`xor` over all written records, plus the maximum
+    /// single-origin stamp observed in the batch) in O(1) map updates (ADR-299).
+    pub(crate) fn apply_batch_summary(&mut self, xor: u128, max_single_origin: Option<Stamp>) {
+        self.xor ^= xor;
+        if let Some(stamp) = max_single_origin {
+            self.raised.raise_maxw(&stamp);
         }
     }
 

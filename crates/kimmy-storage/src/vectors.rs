@@ -33,19 +33,25 @@ pub struct VectorsOff {
     pub dropped_vectors: bool,
 }
 
+/// One pre-encoded chunk document inside a [`VectorWrite`] (ADR-299).
+pub(crate) struct EncodedVectorDoc {
+    pub(crate) id: DocId,
+    pub(crate) key: Vec<u8>,
+    pub(crate) body: Vec<u8>,
+}
+
 /// One document's chunk set, encoded for its shadow collection ahead of any
 /// writer being taken.
 ///
 /// A scope's contract (ADR-149) is to hold its inputs ready and do nothing
 /// but write them, since every other writer on the node waits behind it; so
-/// the BSON encoding of each chunk record happens here, before
-/// [`crate::Engine::write_batch`] is opened, and [`WriteScope::put_vectors`]
-/// takes the result. The ids are kept beside the documents so the scope can
-/// decide which stored chunks are not rewritten without decoding anything.
+/// the raw-BSON encoding and key derivation of each chunk record happen here,
+/// before [`crate::Engine::write_batch`] is opened, and [`WriteScope::put_vectors`]
+/// or [`crate::Engine::put_vectors_of_a_client_many`] takes the result.
 pub struct VectorWrite {
     /// The document, as its key identifies it.
     document: DocId,
-    docs: Vec<(DocId, bson::Document)>,
+    docs: Vec<EncodedVectorDoc>,
     /// The oldest [`VectorRecord::source_oldest`] among the records: what the writer judges the set by, so that it
     /// decodes nothing. `None` where no record has one.
     oldest: Option<kimmy_core::Hlc>,
@@ -85,14 +91,15 @@ impl VectorWrite {
             records.iter().all(|record| record.source == *document),
             "every record of a document's chunk set names that document"
         );
-        let docs = records
-            .iter()
-            .map(|record| {
-                let doc = bson::serialize_to_document(record)
-                    .map_err(|e| StorageError::Corrupt(format!("encoding vector record: {e}")))?;
-                Ok((VectorRecord::id(source, record.chunk), doc))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut docs = Vec::with_capacity(records.len());
+        for record in records {
+            let id = VectorRecord::id(source, record.chunk);
+            let key = crate::docs::doc_key(&id)?;
+            let body = record
+                .encode_bson_with_id_first(&id)
+                .map_err(|e| StorageError::Corrupt(format!("encoding vector record: {e}")))?;
+            docs.push(EncodedVectorDoc { id, key, body });
+        }
         let oldest = records.iter().filter_map(|record| record.source_oldest).min();
         let order = records.first().map(VectorRecord::set_head);
         if records.iter().any(|record| Some(record.set_head()) != order) {
@@ -1164,14 +1171,19 @@ impl crate::Engine {
     }
 
     /// Store client-supplied vector sets for multiple documents of `parent` in
-    /// one atomic commit.
+    /// one atomic commit (ADR-294, ADR-299).
     ///
-    /// All-or-nothing: every item runs through
-    /// [`WriteScope::put_vectors_of_a_client`] inside one `write_batch`, so if
-    /// any item is lower than the set held (`Put::Lower`), the entire
-    /// transaction aborts and returns [`StorageError::DocumentNotHere`].
-    /// Empty-set items (delete facts) do not contribute to the returned chunk
-    /// count.
+    /// All-or-nothing: if any item is lower than the set held (`Put::Lower`),
+    /// the entire transaction aborts with zero mutations and returns
+    /// [`StorageError::DocumentNotHere`]. Empty-set items (delete facts) do not
+    /// contribute to the returned chunk count.
+    ///
+    /// Fast path (plain `Document` shadow with no secondary indexes/validator
+    /// and distinct source documents): hoists `parent`, `bound`, and shadow
+    /// index metadata ONCE per transaction, uses a single [`BulkWriteTables`],
+    /// writes pre-encoded raw BSON chunk bodies directly with sorted
+    /// `CursorMut::insert_before` splicing on `DOCS` and `OPLOG*`, and flushes
+    /// `tables.finish(txn)` once.
     pub fn put_vectors_of_a_client_many(
         &self,
         parent: &CollectionMeta,
@@ -1181,6 +1193,318 @@ impl crate::Engine {
         if items.is_empty() {
             return Ok(0);
         }
+
+        // Check whether every item targets a distinct source document; if not, fall back to the
+        // sequential `write_batch` loop so intra-batch same-document ordering runs unchanged.
+        let all_distinct = {
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            items.iter().all(|w| seen.insert(&w.document))
+        };
+        if !all_distinct
+            || shadow.merge_policy != kimmy_core::MergePolicy::Document
+            || shadow.validator.is_some()
+        {
+            return self.put_vectors_of_a_client_many_fallback(parent, shadow, items);
+        }
+
+        let txn = self.begin_write(WriterHolder::Embedding)?;
+        let shadow_indexes = match crate::index::current_indexes(&txn, shadow) {
+            Ok(idxs) => idxs,
+            Err(e) => {
+                let _ = txn.abort();
+                return Err(e);
+            }
+        };
+        if !shadow_indexes.is_empty() {
+            txn.abort()?;
+            return self.put_vectors_of_a_client_many_fallback(parent, shadow, items);
+        }
+
+        let outcome: Result<(usize, Vec<kimmy_core::OplogEntry>, bool)> = (|| {
+            // Hoist per-collection metadata ONCE for the entire batch.
+            let shadow_parent = crate::vector_set::parent_in_txn(&txn, shadow)?;
+            let bound = crate::vector_set::bound_in_txn(&txn, shadow)?;
+            let embeds_server_side =
+                parent.vector.as_ref().is_some_and(|c| c.provider.embeds_server_side());
+            let parent_is_field = shadow_parent
+                .as_ref()
+                .is_some_and(|p| p.merge_policy == kimmy_core::MergePolicy::Field);
+            let history_cause = match bound {
+                Some(crate::ended_marks::Floor::At(b)) => crate::vector_removal::Cause::At(b),
+                Some(crate::ended_marks::Floor::Ended) | None => {
+                    crate::vector_removal::Cause::Unknown
+                }
+            };
+
+            let mut tables = crate::engine::BulkWriteTables::open_for_write(&txn)?;
+
+            // ---- Phase 1 (read-only validation & run inspection over `tables.docs`) ----
+            let mut staged_removes: Vec<(
+                DocId,
+                crate::vector_set::RunRow,
+                crate::vector_removal::Cause,
+            )> = Vec::new();
+            let mut accepted_chunks: Vec<(EncodedVectorDoc, Option<Vec<u8>>, bool)> =
+                Vec::with_capacity(items.len());
+            let mut sources_to_mark: Vec<DocId> =
+                if embeds_server_side { Vec::with_capacity(items.len()) } else { Vec::new() };
+            let mut total_stored = 0usize;
+            let mut renamed = false;
+
+            for write in items {
+                let VectorWrite { document, docs, oldest, order, lives, is_empty_set } = write;
+                if embeds_server_side {
+                    sources_to_mark.push(document.clone());
+                }
+                let Some(order) = order else {
+                    continue;
+                };
+                if let Some(p) = &shadow_parent {
+                    let refused = match p.merge_policy {
+                        kimmy_core::MergePolicy::Document => !lives.is_empty(),
+                        kimmy_core::MergePolicy::Field => lives.is_empty(),
+                    };
+                    if refused {
+                        return Err(StorageError::Corrupt(format!(
+                            "a vector record of {}.{}, a collection of merge policy {:?}, names {} lives",
+                            p.db,
+                            p.name,
+                            p.merge_policy,
+                            lives.len()
+                        )));
+                    }
+                }
+                // Rule 1: dead source version under parent's floor is refused without error.
+                let effective_source = if is_empty_set {
+                    None
+                } else {
+                    Some(oldest.map_or(order.source_stamp.hlc, |o| o.min(order.source_stamp.hlc)))
+                };
+                if crate::vector_source::source_is_history(effective_source, bound) {
+                    self.count_vector_source_refusals(docs.len());
+                    crate::vector_removal::Unnamed::History.say();
+                    continue;
+                }
+
+                let held =
+                    crate::vector_set::read_run_from_docs(&tables.docs, shadow.id, &document)?;
+                if held.rows.is_empty() && !parent_is_field {
+                    if !is_empty_set {
+                        total_stored += docs.len();
+                    }
+                    for chunk in docs {
+                        accepted_chunks.push((chunk, None, false));
+                    }
+                    continue;
+                }
+
+                // Split held history rows.
+                let (hist_gone, held_after_hist): (Vec<_>, Vec<_>) =
+                    held.rows.into_iter().partition(|row| {
+                        row.named
+                            && row.record.as_ref().is_some_and(|r| {
+                                crate::vector_source::chunk_record_is_history(r, bound)
+                            })
+                    });
+
+                // Under `field`, load parent document life state directly from `tables.docs`.
+                let life_state = if let Some(p) = shadow_parent
+                    .as_ref()
+                    .filter(|p| p.merge_policy == kimmy_core::MergePolicy::Field)
+                {
+                    let pkey = crate::docs::doc_key(&document)?;
+                    match tables.docs.get((p.id.0, pkey.as_slice()))? {
+                        Some(raw) => {
+                            let rec = crate::codec::decode_doc_record_with_meta(raw.value())?;
+                            self.life_state_of_record(p, &rec)?
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let (ended_gone, kept_rows): (Vec<_>, Vec<_>) = if let Some(state) = &life_state {
+                    held_after_hist.into_iter().partition(|row| {
+                        row.named
+                            && row
+                                .record
+                                .as_ref()
+                                .is_some_and(|r| !r.marker && state.ended_by(&r.source_lives))
+                    })
+                } else {
+                    (Vec::new(), held_after_hist)
+                };
+
+                if life_state.as_ref().is_some_and(|state| state.ended_by(&lives)) {
+                    for row in hist_gone {
+                        renamed = true;
+                        staged_removes.push((document.clone(), row, history_cause));
+                    }
+                    for row in ended_gone {
+                        renamed = true;
+                        staged_removes.push((
+                            document.clone(),
+                            row,
+                            crate::vector_removal::Cause::Unknown,
+                        ));
+                    }
+                    crate::vector_removal::Unnamed::NeverStamped.say();
+                    continue;
+                }
+
+                let held_kept = crate::vector_set::Held { rows: kept_rows };
+                if held_kept.highest().is_some_and(|highest| order.cmp_set(&highest).is_lt()) {
+                    crate::vector_removal::Unnamed::NeverStamped.say();
+                    return Err(not_here(parent, &document));
+                }
+
+                let rewritten: std::collections::HashSet<&[u8]> =
+                    docs.iter().map(|c| c.key.as_slice()).collect();
+                for row in hist_gone {
+                    if !rewritten.contains(row.key.as_slice()) {
+                        renamed = true;
+                    }
+                    staged_removes.push((document.clone(), row, history_cause));
+                }
+                for row in ended_gone {
+                    if !rewritten.contains(row.key.as_slice()) {
+                        renamed = true;
+                    }
+                    staged_removes.push((
+                        document.clone(),
+                        row,
+                        crate::vector_removal::Cause::Unknown,
+                    ));
+                }
+                for row in held_kept.rows {
+                    if !rewritten.contains(row.key.as_slice()) {
+                        renamed = true;
+                        staged_removes.push((
+                            document.clone(),
+                            row,
+                            crate::vector_removal::Cause::ThisWrite,
+                        ));
+                    }
+                }
+
+                if !is_empty_set {
+                    total_stored += docs.len();
+                }
+                for chunk in docs {
+                    // Check if a live record already sits at `chunk.key` (needed for ADR-208
+                    // byte-identical no-op and `OpKind::Replace` vs `OpKind::Insert`).
+                    let (existing_live_body, existed) =
+                        match tables.docs.get((shadow.id.0, chunk.key.as_slice()))? {
+                            Some(raw) => match crate::codec::doc_record_live_body(raw.value())? {
+                                Some(body) => (Some(body.to_vec()), true),
+                                None => (None, false),
+                            },
+                            None => (None, false),
+                        };
+                    accepted_chunks.push((chunk, existing_live_body, existed));
+                }
+            }
+
+            // ---- Phase 2 (apply removals, mint stamps, sorted CursorMut bulk-splice) ----
+            let mut removed_any = false;
+            for (source, row, cause) in &staged_removes {
+                if crate::live_count::remove_record(
+                    &txn,
+                    &mut tables.docs,
+                    shadow.id.0,
+                    &row.key,
+                    row.removal_case(shadow, source, *cause),
+                )? {
+                    removed_any = true;
+                }
+            }
+
+            let caps_apply = self.caps_apply();
+            let mut doc_writes = Vec::with_capacity(accepted_chunks.len());
+            let mut oplog_entries = Vec::with_capacity(accepted_chunks.len());
+            for (chunk, existing_live_body, existed) in accepted_chunks {
+                if existing_live_body.as_deref() == Some(chunk.body.as_slice()) {
+                    continue;
+                }
+                if caps_apply {
+                    kimmy_core::limits::check_document(chunk.body.len())?;
+                }
+                let stamp = self.next_stamp();
+                let encoded =
+                    crate::codec::encode_doc_record_parts(&stamp, false, &chunk.body, None);
+                doc_writes.push(crate::live_count::BatchDocWrite {
+                    collection: shadow.id.0,
+                    key: chunk.key,
+                    record: encoded,
+                    stamp,
+                    state_hash: None,
+                    single_origin: true,
+                    has_prior: existed,
+                });
+                oplog_entries.push(kimmy_core::OplogEntry {
+                    stamp,
+                    kind: if existed {
+                        kimmy_core::OpKind::Replace
+                    } else {
+                        kimmy_core::OpKind::Insert
+                    },
+                    collection: shadow.id,
+                    doc_id: Some(chunk.id),
+                    body: Some(chunk.body),
+                    meta: None,
+                });
+            }
+
+            doc_writes.sort_unstable_by(|a, b| {
+                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
+            });
+            crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)?;
+            tables.append_local_oplog_batch(&txn, &oplog_entries)?;
+            tables.finish(&txn)?;
+
+            let mut marked = false;
+            if embeds_server_side {
+                for src in &sources_to_mark {
+                    marked |= self.mark_if_left_without_a_vector_in_txn(&txn, parent, src)?;
+                }
+            }
+
+            let wrote_anything = !doc_writes.is_empty() || removed_any || marked;
+            if !doc_writes.is_empty() || removed_any || total_stored > 0 {
+                txn.note_vector_generation(shadow.id);
+            }
+            if renamed {
+                bump_vector_renames(&txn, &[shadow.id])?;
+            }
+            Ok((total_stored, oplog_entries, wrote_anything))
+        })();
+
+        match outcome {
+            Ok((total_stored, oplog_entries, wrote_anything)) => {
+                if !wrote_anything {
+                    txn.abort()?;
+                    return Ok(total_stored);
+                }
+                txn.commit()?;
+                if !oplog_entries.is_empty() {
+                    self.publish(oplog_entries);
+                }
+                Ok(total_stored)
+            }
+            Err(e) => {
+                let _ = txn.abort();
+                Err(e)
+            }
+        }
+    }
+
+    fn put_vectors_of_a_client_many_fallback(
+        &self,
+        parent: &CollectionMeta,
+        shadow: &CollectionMeta,
+        items: Vec<VectorWrite>,
+    ) -> Result<usize> {
         self.write_batch(WriterHolder::Embedding, |scope| {
             let mut total_stored = 0usize;
             for write in items {
@@ -1718,8 +2042,8 @@ impl WriteScope<'_> {
         }
         let held = self.engine.read_run_in(self.txn(), shadow, &document)?;
         let mut rewritten = std::collections::HashSet::with_capacity(docs.len());
-        for (id, _) in &docs {
-            rewritten.insert(crate::docs::doc_key(id)?);
+        for chunk in &docs {
+            rewritten.insert(chunk.key.clone());
         }
         // A held set that is history is removed as the sweep would remove it: physically, with no entry, since an entry
         // stamped now could beat a higher set's row that arrives later at the same key.
@@ -1760,12 +2084,14 @@ impl WriteScope<'_> {
         self.after_vector_rows_removed(shadow, &removed, &rewritten);
 
         let stored = docs.len();
-        for (written, (id, doc)) in docs.into_iter().enumerate() {
+        for (written, chunk) in docs.into_iter().enumerate() {
             #[cfg(test)]
             chunk_fault::before_a_chunk(written)?;
             #[cfg(not(test))]
             let _ = written;
-            self.replace(shadow, &id, doc, true)?;
+            let doc: bson::Document = bson::deserialize_from_slice(&chunk.body)
+                .map_err(|e| StorageError::Corrupt(format!("decoding vector record: {e}")))?;
+            self.replace(shadow, &chunk.id, doc, true)?;
         }
         if stored > 0 {
             self.touch_vector_generation(shadow.id);
@@ -1925,7 +2251,7 @@ impl WriteScope<'_> {
         let empty = VectorRecord::cleanup_marker(source.clone(), delete, delete.hlc, lives);
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
         let stored_at: std::collections::HashSet<Vec<u8>> =
-            write.docs.iter().map(|(id, _)| crate::docs::doc_key(id)).collect::<Result<_>>()?;
+            write.docs.iter().map(|c| c.key.clone()).collect();
         self.after_vector_rows_removed(shadow, &removed, &stored_at);
         if !removed.is_empty() {
             self.put_a_set(shadow, write, true)?;

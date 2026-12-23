@@ -141,6 +141,16 @@ const DOC_ID_BINARY: u8 = 4;
 /// A `Decimal128` id: its 19 canonical bytes (`DocId`'s `Decimal128Id`).
 const DOC_ID_DECIMAL128: u8 = 6;
 
+pub fn doc_id_encoded_len(id: &DocId) -> usize {
+    match id {
+        DocId::ObjectId(_) => 1 + 12,
+        DocId::String(s) => 1 + 4 + s.len(),
+        DocId::Int64(_) => 1 + 8,
+        DocId::Binary { bytes, .. } => 1 + 1 + 4 + bytes.len(),
+        DocId::Decimal128(_) => 1 + kimmy_core::DECIMAL128_ID_LEN,
+    }
+}
+
 pub fn encode_doc_id(id: &DocId, out: &mut Vec<u8>) {
     match id {
         DocId::ObjectId(oid) => {
@@ -204,18 +214,28 @@ pub fn decode_doc_id(input: &mut &[u8]) -> Result<DocId> {
 // DocRecord
 // ---------------------------------------------------------------------------
 
-pub fn encode_doc_record(record: &DocRecord) -> Vec<u8> {
-    let meta_len = record.meta.as_ref().map_or(0, Vec::len);
-    let mut out = Vec::with_capacity(1 + STAMP_LEN + 1 + 5 + meta_len + record.body.len());
-    out.push(if record.meta.is_some() { META_FORMAT_VERSION } else { FORMAT_VERSION });
-    put_stamp(&record.stamp, &mut out);
-    out.push(u8::from(record.deleted));
-    if let Some(meta) = &record.meta {
+/// Zero-clone encoder for a document record from borrowed parts (ADR-299).
+pub fn encode_doc_record_parts(
+    stamp: &Stamp,
+    deleted: bool,
+    body: &[u8],
+    meta: Option<&[u8]>,
+) -> Vec<u8> {
+    let meta_len = meta.map_or(0, <[u8]>::len);
+    let mut out = Vec::with_capacity(1 + STAMP_LEN + 1 + 5 + meta_len + body.len());
+    out.push(if meta.is_some() { META_FORMAT_VERSION } else { FORMAT_VERSION });
+    put_stamp(stamp, &mut out);
+    out.push(u8::from(deleted));
+    if let Some(meta) = meta {
         put_varint(meta.len(), &mut out);
         out.extend_from_slice(meta);
     }
-    out.extend_from_slice(&record.body);
+    out.extend_from_slice(body);
     out
+}
+
+pub fn encode_doc_record(record: &DocRecord) -> Vec<u8> {
+    encode_doc_record_parts(&record.stamp, record.deleted, &record.body, record.meta.as_deref())
 }
 
 /// The record without its merge state: the body-only reader, for every site that reads and
@@ -254,7 +274,7 @@ pub fn doc_record_state_hash(input: &[u8]) -> Option<[u8; 16]> {
 }
 
 /// The merged-state bytes of an encoded record, borrowed: `None` for a version 1 record.
-fn doc_record_meta(mut input: &[u8]) -> Option<&[u8]> {
+pub(crate) fn doc_record_meta(mut input: &[u8]) -> Option<&[u8]> {
     if !check_version_meta(&mut input).ok()? {
         return None;
     }
@@ -485,26 +505,36 @@ fn op_kind_from_tag(tag: u8) -> Result<OpKind> {
 /// **The stamp is not in the value.** It is the row's key ([`oplog_key`]), and a copy in the
 /// value was 44 bytes of the same thing; [`decode_oplog_entry`] takes the key and puts the
 /// stamp back. The entry on the wire (serde) keeps its stamp.
-pub fn encode_oplog_entry(entry: &OplogEntry) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
+/// Encode an [`OplogEntry`] into `out`, appending directly with exact pre-reservation and zero
+/// temporary allocations (ADR-299).
+pub fn encode_oplog_entry_into(entry: &OplogEntry, out: &mut Vec<u8>) {
+    let id_len = entry.doc_id.as_ref().map_or(0, doc_id_encoded_len);
+    let body_len = entry.body.as_ref().map_or(0, Vec::len);
+    let meta_part = entry.meta.as_ref().map_or(0, |m| 4 + m.len());
+    let total = 1 + 1 + 8 + 4 + id_len + 4 + body_len + meta_part;
+    out.reserve(total);
     out.push(if entry.meta.is_some() { META_FORMAT_VERSION } else { FORMAT_VERSION });
     out.push(op_kind_tag(entry.kind));
     out.extend_from_slice(&entry.collection.0.to_be_bytes());
 
     match &entry.doc_id {
         Some(id) => {
-            let mut buf = Vec::with_capacity(20);
-            encode_doc_id(id, &mut buf);
-            put_bytes(&buf, &mut out);
+            out.extend_from_slice(&(id_len as u32).to_be_bytes());
+            encode_doc_id(id, out);
         }
         None => out.extend_from_slice(&NONE_LEN.to_be_bytes()),
     }
 
-    put_opt_bytes(entry.body.as_deref(), &mut out);
+    put_opt_bytes(entry.body.as_deref(), out);
     // version 2 only: the merge state follows the body
     if let Some(meta) = &entry.meta {
-        put_bytes(meta, &mut out);
+        put_bytes(meta, out);
     }
+}
+
+pub fn encode_oplog_entry(entry: &OplogEntry) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_oplog_entry_into(entry, &mut out);
     out
 }
 

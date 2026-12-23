@@ -651,42 +651,44 @@ fn validate_chunks(chunks: &[ChunkInput], dim: usize) -> Result<(), ApiError> {
             )));
         }
     }
-    let mut numbers: Vec<u32> = chunks.iter().map(|c| c.chunk).collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    if numbers.len() != chunks.len() {
+    if chunks.len() == 2 && chunks[0].chunk == chunks[1].chunk {
         return Err(ApiError::bad_request(
             "two chunks share a number; each chunk of a document must be numbered once",
         ));
     }
+    if chunks.len() > 2 {
+        let mut numbers: Vec<u32> = chunks.iter().map(|c| c.chunk).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        if numbers.len() != chunks.len() {
+            return Err(ApiError::bad_request(
+                "two chunks share a number; each chunk of a document must be numbered once",
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Build the `VectorRecord` set for one document from its source read and
+/// Build the `VectorRecord` set for one document from its source read metadata and
 /// validated client chunks.
-fn build_client_records(
+#[allow(clippy::too_many_arguments)]
+fn build_client_records_parts(
     doc_id: &DocId,
-    read: &kimmy_storage::SourceRead,
-    config: &VectorConfig,
+    stamp: kimmy_core::Stamp,
+    oldest: Option<kimmy_core::Hlc>,
+    lives: &[kimmy_core::Stamp],
+    made_under: Option<u64>,
+    made_of: Option<[u8; 16]>,
     set: kimmy_core::Hlc,
     chunks: Vec<ChunkInput>,
 ) -> Vec<kimmy_core::VectorRecord> {
-    let made_of = config
-        .provider
-        .embeds_server_side()
-        .then(|| {
-            read.document.as_ref().map(|document| kimmy_storage::extract_text(document, config))
-        })
-        .flatten()
-        .map(|text| kimmy_storage::text_fingerprint(&text));
-    let made_under = (!config.provider.embeds_server_side()).then(|| config.fingerprint());
     if chunks.is_empty() {
         vec![kimmy_core::VectorRecord::empty_set(
             doc_id.clone(),
-            read.stamp,
+            stamp,
             set,
             None,
-            read.lives.clone(),
+            lives.to_vec(),
             None,
             None,
         )]
@@ -696,13 +698,13 @@ fn build_client_records(
             .map(|c| kimmy_core::VectorRecord {
                 source: doc_id.clone(),
                 chunk: c.chunk,
-                source_hlc: read.stamp.hlc,
-                source_node: read.stamp.node,
-                source_epoch: read.stamp.epoch,
-                source_lives: read.lives.clone(),
+                source_hlc: stamp.hlc,
+                source_node: stamp.node,
+                source_epoch: stamp.epoch,
+                source_lives: lives.to_vec(),
                 marker: false,
                 set,
-                source_oldest: read.oldest,
+                source_oldest: oldest,
                 vector: c.vector,
                 text: c.text,
                 config: made_under,
@@ -767,16 +769,44 @@ pub async fn put_vectors_bulk(
         chunk_lists.push(item.chunks);
     }
 
-    let source_reads = kimmy_storage::blocking(|| state.engine.read_sources(&meta, &doc_ids, &[]))?;
-    let mut reads = Vec::with_capacity(doc_ids.len());
-    for (i, (doc_id, read)) in doc_ids.iter().zip(source_reads).enumerate() {
-        let Some(read) = read.filter(|r| r.document.is_some()) else {
-            return Err(ApiError::not_found(format!(
-                "item at index {i}: no document with _id {doc_id}"
-            )));
-        };
-        reads.push(read);
+    let embeds_server_side = config.provider.embeds_server_side();
+    let made_under = (!embeds_server_side).then(|| config.fingerprint());
+    let doc_count = doc_ids.len();
+
+    enum BulkReads {
+        Meta(Vec<kimmy_storage::SourceMetaRead>),
+        Full(Vec<kimmy_storage::SourceRead>),
     }
+
+    // Header-only read fast path when `!embeds_server_side` (`byo`): avoids copying and
+    // BSON-deserializing all source documents when only liveness + stamp/meta are needed (ADR-299).
+    let bulk_reads = if !embeds_server_side {
+        let source_reads =
+            kimmy_storage::blocking(|| state.engine.read_sources_meta(&meta, &doc_ids, &[]))?;
+        let mut reads = Vec::with_capacity(doc_count);
+        for (i, (doc_id, read)) in doc_ids.iter().zip(source_reads).enumerate() {
+            let Some(read) = read.filter(|r| r.live) else {
+                return Err(ApiError::not_found(format!(
+                    "item at index {i}: no document with _id {doc_id}"
+                )));
+            };
+            reads.push(read);
+        }
+        BulkReads::Meta(reads)
+    } else {
+        let source_reads =
+            kimmy_storage::blocking(|| state.engine.read_sources(&meta, &doc_ids, &[]))?;
+        let mut reads = Vec::with_capacity(doc_count);
+        for (i, (doc_id, read)) in doc_ids.iter().zip(source_reads).enumerate() {
+            let Some(read) = read.filter(|r| r.document.is_some()) else {
+                return Err(ApiError::not_found(format!(
+                    "item at index {i}: no document with _id {doc_id}"
+                )));
+            };
+            reads.push(read);
+        }
+        BulkReads::Full(reads)
+    };
 
     let shadow = state
         .engine
@@ -785,18 +815,56 @@ pub async fn put_vectors_bulk(
 
     // Pre-encode all VectorWrites off the async worker and outside the write
     // lock (ADR-149), then commit every document's chunk set in one atomic txn.
-    let doc_count = doc_ids.len();
     let stored = kimmy_storage::blocking(|| {
         let mut writes = Vec::with_capacity(doc_count);
-        for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
-            let set = state.engine.new_vector_set();
-            let records = build_client_records(&doc_id, &read, &config, set, chunks);
-            let write = kimmy_storage::VectorWrite::encode(
-                &doc_id,
-                &kimmy_core::ChunkSource::from(&doc_id),
-                &records,
-            )?;
-            writes.push(write);
+        match bulk_reads {
+            BulkReads::Meta(reads) => {
+                for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
+                    let set = state.engine.new_vector_set();
+                    let records = build_client_records_parts(
+                        &doc_id,
+                        read.stamp,
+                        read.oldest,
+                        &read.lives,
+                        made_under,
+                        None,
+                        set,
+                        chunks,
+                    );
+                    let write = kimmy_storage::VectorWrite::encode(
+                        &doc_id,
+                        &kimmy_core::ChunkSource::from(&doc_id),
+                        &records,
+                    )?;
+                    writes.push(write);
+                }
+            }
+            BulkReads::Full(reads) => {
+                for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
+                    let set = state.engine.new_vector_set();
+                    let made_of = read
+                        .document
+                        .as_ref()
+                        .map(|document| kimmy_storage::extract_text(document, &config))
+                        .map(|text| kimmy_storage::text_fingerprint(&text));
+                    let records = build_client_records_parts(
+                        &doc_id,
+                        read.stamp,
+                        read.oldest,
+                        &read.lives,
+                        made_under,
+                        made_of,
+                        set,
+                        chunks,
+                    );
+                    let write = kimmy_storage::VectorWrite::encode(
+                        &doc_id,
+                        &kimmy_core::ChunkSource::from(&doc_id),
+                        &records,
+                    )?;
+                    writes.push(write);
+                }
+            }
         }
         state.engine.put_vectors_of_a_client_many(&meta, &shadow, writes)
     })?;
