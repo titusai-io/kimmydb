@@ -27,9 +27,9 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use kimmy_core::vector_meta::{ChunkConfig, Metric, ProviderConfig, VectorConfig};
-use kimmy_core::{DocId, Hlc, VectorRecord};
+use kimmy_core::{ChunkSource, DocId, Hlc, VectorRecord};
 use kimmy_storage::{CollectionMeta, Engine};
-use kimmy_vector::{HnswIndex, SearchOptions, vector_search};
+use kimmy_vector::{HnswIndex, IndexCache, SearchOptions, vector_search};
 
 /// The width of `all-MiniLM-L6-v2`.
 const DIM: usize = 384;
@@ -70,35 +70,47 @@ fn config(dim: usize) -> VectorConfig {
     }
 }
 
-/// A collection holding `count` single-chunk vectors.
-///
-/// Built once per size and reused across samples: this is setup, not the thing
-/// being measured, and it dominates everything else.
+/// A collection holding `count` single-chunk vectors, seeded via `write_batch`
+/// so fixture setup finishes in under a second even at tens of thousands of
+/// vectors.
 fn fixture(count: usize) -> (Engine, CollectionMeta, tempfile::TempDir) {
+    const PER_COMMIT: usize = 5_000;
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
     engine.create_collection("bench", "docs").unwrap();
     engine.configure_vectors("bench", "docs", config(DIM)).unwrap();
     let shadow = engine.vector_collection("bench", "docs").unwrap().unwrap();
 
-    for i in 0..count {
-        let source = DocId::Int64(i as i64);
-        let record = VectorRecord {
-            source: source.clone(),
-            chunk: 0,
-            source_hlc: Hlc::new(1, 0),
-            source_node: kimmy_core::NodeId::from_bytes([0; 16]),
-            source_epoch: kimmy_core::Epoch::ZERO,
-            source_lives: Vec::new(),
-            marker: false,
-            set: Hlc::new(1, 0),
-            source_oldest: None,
-            vector: pseudo_random(i as u64 + 1, DIM),
-            text: format!("document {i}"),
-            config: None,
-            text_fp: None,
-        };
-        engine.put_vectors(&shadow, &source, &[record]).unwrap();
+    for start in (0..count).step_by(PER_COMMIT) {
+        engine
+            .write_batch(kimmy_storage::WriterHolder::Embedding, |scope| {
+                for i in start..(start + PER_COMMIT).min(count) {
+                    let source = DocId::Int64(i as i64);
+                    let record = VectorRecord {
+                        source: source.clone(),
+                        chunk: 0,
+                        source_hlc: Hlc::new(1, 0),
+                        source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                        source_epoch: kimmy_core::Epoch::ZERO,
+                        source_lives: Vec::new(),
+                        marker: false,
+                        set: Hlc::new(1, 0),
+                        source_oldest: None,
+                        vector: pseudo_random(i as u64 + 1, DIM),
+                        text: format!("document {i}"),
+                        config: None,
+                        text_fp: None,
+                    };
+                    let write = kimmy_storage::VectorWrite::encode(
+                        &source,
+                        &ChunkSource::from(&source),
+                        &[record],
+                    )?;
+                    scope.put_vectors(&shadow, write)?;
+                }
+                Ok(())
+            })
+            .unwrap();
     }
     (engine, shadow, dir)
 }
@@ -121,10 +133,22 @@ fn search_paths(c: &mut Criterion) {
         let index = HnswIndex::build(&engine, &shadow, Metric::Cosine, DIM).unwrap();
         assert_eq!(index.len(), size, "the graph must hold every vector it will be judged on");
 
+        let cache = IndexCache::new();
+        let _ = cache.exact_search_until(&engine, &shadow, &query, &options, None, None).unwrap();
+
         group.bench_with_input(BenchmarkId::new("exact", size), &size, |b, _| {
             b.iter(|| {
                 let hits =
                     vector_search(&engine, &shadow, black_box(&query), &options, None).unwrap();
+                black_box(hits.len())
+            });
+        });
+
+        group.bench_with_input(BenchmarkId::new("exact_packed", size), &size, |b, _| {
+            b.iter(|| {
+                let hits = cache
+                    .exact_search_until(&engine, &shadow, black_box(&query), &options, None, None)
+                    .unwrap();
                 black_box(hits.len())
             });
         });

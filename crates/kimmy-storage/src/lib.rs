@@ -656,7 +656,9 @@ pub use sync::{
 pub use vector_source::{
     SourceMetaRead, SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
 };
-pub use vectors::{HydratedVectorHit, RawVector, RescanPut, VectorWrite, VectorsOff};
+pub use vectors::{
+    HydratedVectorHit, LiveHydratedVectorHit, RawVector, RescanPut, VectorWrite, VectorsOff,
+};
 pub use watch::{
     ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Reader,
     ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,

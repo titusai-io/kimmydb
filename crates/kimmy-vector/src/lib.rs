@@ -22,7 +22,7 @@ pub mod worker;
 
 pub use cache::{
     Access, DEFAULT_BUILD_CONCURRENCY, DEFAULT_MAX_BYTES as DEFAULT_INDEX_CACHE_BYTES,
-    EXACT_SCANS_PER_COLLECTION, IndexCache, Staging,
+    EXACT_SCANS_PER_COLLECTION, IndexCache, Staging, min_vectors_for,
 };
 pub use error::{Result, TransportKind, VectorError};
 

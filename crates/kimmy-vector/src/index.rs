@@ -13,13 +13,95 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use hnsw_rs::prelude::{DistCosine, DistL2, Hnsw};
+use hnsw_rs::prelude::Hnsw;
 use kimmy_core::{DocId, Hlc, Metric, VectorRecord, similarity};
 use kimmy_storage::{CollectionMeta, Engine};
 use tracing::debug;
 
 use crate::error::{Result, VectorError};
 use crate::search::{Hit, SearchOptions};
+
+/// Snapshot-compatible 8-lane SIMD-friendly cosine distance (`1 - cos`,
+/// clamped to `>= 0.0`, returning `0.0` on zero norm).
+///
+/// Named `DistCosine` deliberately: both `vendor/hnsw_rs/src/hnswio.rs` and
+/// [`crate::dump::check`] match serialized distance type names by their last
+/// path segment (`rsplit("::").next()`), so snapshots dumped with
+/// `anndists::dist::DistCosine` and with this type are mutually compatible
+/// under `SNAPSHOT_FORMAT = 3` without editing `vendor/hnsw_rs`.
+#[derive(Default, Copy, Clone)]
+struct DistCosine;
+
+impl hnsw_rs::anndists::dist::Distance<f32> for DistCosine {
+    #[inline]
+    fn eval(&self, va: &[f32], vb: &[f32]) -> f32 {
+        let n = va.len().min(vb.len());
+        let (a_chunks, a_rem) = va[..n].as_chunks::<8>();
+        let (b_chunks, b_rem) = vb[..n].as_chunks::<8>();
+        let mut d = [0.0f32; 8];
+        let mut na = [0.0f32; 8];
+        let mut nb = [0.0f32; 8];
+        for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+            for i in 0..8 {
+                let x = ac[i];
+                let y = bc[i];
+                d[i] += x * y;
+                na[i] += x * x;
+                nb[i] += y * y;
+            }
+        }
+        let mut dot_sum = ((d[0] + d[1]) + (d[2] + d[3])) + ((d[4] + d[5]) + (d[6] + d[7]));
+        let mut na_sum = ((na[0] + na[1]) + (na[2] + na[3])) + ((na[4] + na[5]) + (na[6] + na[7]));
+        let mut nb_sum = ((nb[0] + nb[1]) + (nb[2] + nb[3])) + ((nb[4] + nb[5]) + (nb[6] + nb[7]));
+        for (&x, &y) in a_rem.iter().zip(b_rem) {
+            dot_sum += x * y;
+            na_sum += x * x;
+            nb_sum += y * y;
+        }
+        let denom = na_sum.sqrt() * nb_sum.sqrt();
+        if denom == 0.0 || !denom.is_finite() {
+            return 0.0;
+        }
+        let cos = dot_sum / denom;
+        if cos.is_nan() {
+            return 0.0;
+        }
+        (1.0 - cos).clamp(0.0, 2.0)
+    }
+}
+
+/// Snapshot-compatible 8-lane SIMD-friendly Euclidean (L2) distance
+/// (`sqrt(sum((a - b)^2))`, guaranteed non-negative and finite).
+///
+/// Named `DistL2` for bidirectional `SNAPSHOT_FORMAT = 3` compatibility with
+/// `anndists::dist::DistL2`.
+#[derive(Default, Copy, Clone)]
+struct DistL2;
+
+impl hnsw_rs::anndists::dist::Distance<f32> for DistL2 {
+    #[inline]
+    fn eval(&self, va: &[f32], vb: &[f32]) -> f32 {
+        let n = va.len().min(vb.len());
+        let (a_chunks, a_rem) = va[..n].as_chunks::<8>();
+        let (b_chunks, b_rem) = vb[..n].as_chunks::<8>();
+        let mut s = [0.0f32; 8];
+        for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+            for i in 0..8 {
+                let diff = ac[i] - bc[i];
+                s[i] += diff * diff;
+            }
+        }
+        let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+        for (&x, &y) in a_rem.iter().zip(b_rem) {
+            let diff = x - y;
+            sum += diff * diff;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return if sum.is_infinite() { f32::MAX } else { 0.0 };
+        }
+        sum.sqrt()
+    }
+}
 
 /// Minimum vector count before HNSW insertion fans out across worker threads.
 /// Below this threshold insertion stays sequential, preserving deterministic
@@ -30,6 +112,10 @@ const PARALLEL_BUILD_MIN_VECTORS: usize = 500;
 const MAX_BUILD_THREADS: usize = 4;
 /// Number of points each parallel build worker claims per atomic fetch.
 const BUILD_CHUNK_SIZE: usize = 16;
+/// Number of initial points inserted sequentially before parallel workers fan
+/// out, establishing a deterministic upper-layer skeleton without early-graph
+/// lock contention (ADR-298).
+const PARALLEL_BUILD_WARMUP: usize = 64;
 
 /// Graph tuning. These are the values the HNSW paper and most
 /// implementations use as defaults; they trade build time and memory for
@@ -42,6 +128,11 @@ const MAX_LAYERS: usize = 16;
 /// recall and slower queries.
 const EF_SEARCH_FACTOR: usize = 4;
 const MIN_EF_SEARCH: usize = 50;
+/// Minimum `ef` beam width for [`HnswIndex::search`] walks (ADR-298).
+/// Paired with SIMD `DistCosine`/`DistL2` and `PARALLEL_BUILD_WARMUP`, `ef = 200`
+/// holds isotropic 384D Recall@10 `>= 0.91` at 10k vectors (`>= 0.96` at 4k)
+/// and latent-24D Recall@10 `>= 0.999` while keeping 1c p50 `< 2 ms`.
+const MIN_EF_SEARCH_WALK: usize = 200;
 
 /// How many stored vectors a finished build asks to find themselves.
 ///
@@ -701,6 +792,12 @@ pub struct HnswIndex {
     graph: Graph,
     /// Graph ids are dense integers, so this maps them back to chunk keys.
     keys: Vec<String>,
+    /// Flat pre-encoded `DOCS` keys (`RawVector::stored_key`) parallel to `keys`
+    /// for in-process builds, enabling zero-allocation `hydrate_vector_hits_by_keys`
+    /// on the fresh in-RAM path. Empty for reloaded disk snapshots or on `u32`
+    /// offset overflow (cleanly falling back to `hydrate_vector_hits_by_ids`).
+    key_bytes: Vec<u8>,
+    key_offsets: Vec<u32>,
     /// Source document id per graph id, parallel to `keys` (populated for
     /// in-process builds; empty for reloaded disk snapshots).
     sources: Vec<DocId>,
@@ -874,6 +971,9 @@ impl HnswIndex {
         let built_generation = engine.vector_generation(shadow.id);
         let renames = engine.vector_renames(shadow.id)?;
         let mut raw_keys: Vec<String> = Vec::new();
+        let mut raw_key_bytes: Vec<u8> = Vec::new();
+        let mut raw_key_offsets: Vec<u32> = vec![0];
+        let mut raw_keys_flat_ok = true;
         let mut raw_sources: Vec<Option<DocId>> = Vec::new();
         let mut raw_chunks: Vec<u32> = Vec::new();
         let mut flat_vectors: Vec<f32> = Vec::new();
@@ -894,6 +994,19 @@ impl HnswIndex {
                     let chunk = raw.chunk();
                     if chunk > 0 || !seen_sources.insert(source.clone()) {
                         has_multi_chunk = true;
+                    }
+                    if raw_keys_flat_ok {
+                        let stored_key = raw.stored_key();
+                        if let Ok(next_off) =
+                            u32::try_from(raw_key_bytes.len().saturating_add(stored_key.len()))
+                        {
+                            raw_key_bytes.extend_from_slice(stored_key);
+                            raw_key_offsets.push(next_off);
+                        } else {
+                            raw_keys_flat_ok = false;
+                            raw_key_bytes.clear();
+                            raw_key_offsets.clear();
+                        }
                     }
                     raw_keys.push(key.to_owned());
                     raw_sources.push(Some(source));
@@ -921,14 +1034,31 @@ impl HnswIndex {
         insertion_order(&mut order, attempt);
 
         let mut keys = Vec::with_capacity(n);
+        let mut key_bytes =
+            if raw_keys_flat_ok { Vec::with_capacity(raw_key_bytes.len()) } else { Vec::new() };
+        let mut key_offsets = if raw_keys_flat_ok {
+            let mut v = Vec::with_capacity(n + 1);
+            v.push(0u32);
+            v
+        } else {
+            Vec::new()
+        };
         let mut sources = Vec::with_capacity(n);
         let mut chunks = Vec::with_capacity(n);
         for &src in &order {
             keys.push(std::mem::take(&mut raw_keys[src]));
+            if raw_keys_flat_ok {
+                let start = raw_key_offsets[src] as usize;
+                let end = raw_key_offsets[src + 1] as usize;
+                key_bytes.extend_from_slice(&raw_key_bytes[start..end]);
+                key_offsets.push(key_bytes.len() as u32);
+            }
             sources.push(raw_sources[src].take().expect("unique index in permutation"));
             chunks.push(raw_chunks[src]);
         }
         drop(raw_keys);
+        drop(raw_key_bytes);
+        drop(raw_key_offsets);
         drop(raw_sources);
         drop(raw_chunks);
 
@@ -992,18 +1122,19 @@ impl HnswIndex {
                 }
             }
         } else {
-            // Seed point 0 sequentially so `entry_point` is established before
-            // worker threads begin inserting concurrently.
-            engine.check_walk(kimmy_storage::WalkScope::Background)?;
-            {
-                let src = order[0];
+            // Seed the first `PARALLEL_BUILD_WARMUP` points sequentially so the
+            // entry point and initial upper-layer skeleton are established
+            // cleanly before worker threads begin inserting concurrently.
+            let warmup = PARALLEL_BUILD_WARMUP.min(n);
+            for (id, &src) in order.iter().enumerate().take(warmup) {
+                engine.check_walk(kimmy_storage::WalkScope::Background)?;
                 let slice = &flat_vectors[src * dim..(src + 1) * dim];
                 match &graph {
-                    Graph::Cosine(g) => g.insert((slice, 0)),
-                    Graph::Euclidean(g) => g.insert((slice, 0)),
+                    Graph::Cosine(g) => g.insert((slice, id)),
+                    Graph::Euclidean(g) => g.insert((slice, id)),
                 }
             }
-            let next_id = AtomicUsize::new(1);
+            let next_id = AtomicUsize::new(warmup);
             let stopped = AtomicBool::new(false);
             let stop_err: parking_lot::Mutex<Option<kimmy_storage::StorageError>> =
                 parking_lot::Mutex::new(None);
@@ -1076,6 +1207,8 @@ impl HnswIndex {
             points,
             graph,
             keys,
+            key_bytes,
+            key_offsets,
             sources,
             chunks,
             has_multi_chunk,
@@ -1315,6 +1448,8 @@ impl HnswIndex {
             points: Vec::new(),
             graph,
             keys: meta.keys,
+            key_bytes: Vec::new(),
+            key_offsets: Vec::new(),
             sources: Vec::new(),
             chunks: Vec::new(),
             has_multi_chunk: true,
@@ -1411,10 +1546,36 @@ impl HnswIndex {
         allowed: Option<&HashSet<DocId>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<Hit>> {
+        let (hits, _) =
+            self.search_live_until(engine, shadow, query, options, allowed, deadline, None, None)?;
+        Ok(hits)
+    }
+
+    /// [`Self::search_until`], optionally accepting an already-read shadow
+    /// `known_generation` (avoiding a redundant `vector_generation` mutex lock)
+    /// and a `live_source` collection whose document liveness is verified in
+    /// the same hydration read transaction.
+    ///
+    /// Returns `(hits, liveness_checked)`: when `liveness_checked` is `true`,
+    /// every returned hit has already been verified live in `live_source`
+    /// inside the hydration transaction (the caller still applies
+    /// `source_walk_owed` filtering).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_live_until(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &SearchOptions,
+        allowed: Option<&HashSet<DocId>>,
+        deadline: Option<std::time::Instant>,
+        live_source: Option<&CollectionMeta>,
+        known_generation: Option<u64>,
+    ) -> Result<(Vec<Hit>, bool)> {
         let first = allowed
             .map(|allowed| filtered_width(options.k, self.keys.len(), allowed.len()))
             .unwrap_or_default();
-        self.search_with(
+        self.search_with_live(
             engine,
             shadow,
             query,
@@ -1423,12 +1584,15 @@ impl HnswIndex {
             first,
             FILTERED_WIDTH_CAP,
             deadline,
+            live_source,
+            known_generation,
         )
     }
 
     /// [`Self::search_until`] with the first filtered walk's width and the
     /// widest as parameters, so a test can make a first walk short, and reach
     /// the keyed join, on a collection small enough to build.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     fn search_with(
         &self,
@@ -1441,53 +1605,115 @@ impl HnswIndex {
         cap: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<Hit>> {
+        let (hits, _) = self.search_with_live(
+            engine, shadow, query, options, allowed, first, cap, deadline, None, None,
+        )?;
+        Ok(hits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_live(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &SearchOptions,
+        allowed: Option<&HashSet<DocId>>,
+        first: usize,
+        cap: usize,
+        deadline: Option<std::time::Instant>,
+        live_source: Option<&CollectionMeta>,
+        known_generation: Option<u64>,
+    ) -> Result<(Vec<Hit>, bool)> {
+        let fresh_gen = self.built_generation.filter(|&built| {
+            let current = known_generation.unwrap_or_else(|| engine.vector_generation(shadow.id));
+            built == current
+        });
         let Some(allowed) = allowed else {
-            let fresh =
-                self.built_generation.is_some_and(|g| g == engine.vector_generation(shadow.id));
-            let width = if fresh && !self.has_multi_chunk {
+            let width = if fresh_gen.is_some() && !self.has_multi_chunk {
                 (options.k * 2).max(16)
             } else {
                 walk_width(options.k, false)
             };
-            let ef = (options.k * 8).max(80).max(width);
-            let walked = self.walk(engine, shadow, query, options, None, width, ef)?;
-            return Ok(walked.hits);
+            let ef = (options.k * 8).max(MIN_EF_SEARCH_WALK).max(width);
+            let walked = self.walk_with(
+                engine,
+                shadow,
+                query,
+                options,
+                None,
+                width,
+                ef,
+                fresh_gen,
+                live_source,
+            )?;
+            return Ok((walked.hits, walked.liveness_checked));
         };
         // As many as the admitted documents can give: the per-document cap
         // bounds each document's share.
         let wanted = options.k.min(allowed.len().saturating_mul(options.per_document.max(1)));
         let cap = cap.max(walk_width(options.k, true));
         let first = first.clamp(walk_width(options.k, true), cap);
-        let walked =
-            self.walk(engine, shadow, query, options, Some(allowed), first, first.max(80))?;
-        if walked.hits.len() >= wanted {
-            return Ok(walked.hits);
+        let walked = self.walk_with(
+            engine,
+            shadow,
+            query,
+            options,
+            Some(allowed),
+            first,
+            first.max(MIN_EF_SEARCH_WALK),
+            fresh_gen,
+            live_source,
+        )?;
+        if walked.hydrated >= wanted {
+            return Ok((walked.hits, walked.liveness_checked));
         }
         #[cfg(test)]
         FILTERED_RETRIES.with(|n| n.set(n.get() + 1));
         let wider = retry_width(options.k, first, &walked, cap);
         if wider > first {
-            let walked =
-                self.walk(engine, shadow, query, options, Some(allowed), wider, wider.max(80))?;
-            if walked.hits.len() >= wanted {
-                return Ok(walked.hits);
+            let walked = self.walk_with(
+                engine,
+                shadow,
+                query,
+                options,
+                Some(allowed),
+                wider,
+                wider.max(MIN_EF_SEARCH_WALK),
+                fresh_gen,
+                live_source,
+            )?;
+            if walked.hydrated >= wanted {
+                return Ok((walked.hits, walked.liveness_checked));
             }
         }
         #[cfg(test)]
         KEYED_FALLBACKS.with(|n| n.set(n.get() + 1));
         let ids: Vec<DocId> = allowed.iter().cloned().collect();
-        crate::search::vector_search_among_until(engine, shadow, query, options, &ids, deadline)
+        let hits = crate::search::vector_search_among_until(
+            engine, shadow, query, options, &ids, deadline,
+        )?;
+        Ok((hits, false))
+    }
+
+    #[inline]
+    fn key_at(&self, id: usize) -> &[u8] {
+        let start = self.key_offsets[id] as usize;
+        let end = self.key_offsets[id + 1] as usize;
+        &self.key_bytes[start..end]
     }
 
     /// One walk of `width` candidates with beam width `ef`, admitted and
     /// ranked, with how many of its candidates the filter admitted.
     ///
-    /// When the graph is fresh (`self.built_generation == Some(current_gen)`),
-    /// candidates are re-scored directly in RAM via `Point::get_v()` and only
-    /// the winning `<= k` rows are hydrated from storage in a single
-    /// generation-checked read transaction. If a write raced, or the graph is
-    /// stale or reloaded from a disk snapshot, falls back to raw-BSON
-    /// candidate scoring and lightweight winner hydration.
+    /// When the graph is fresh (`fresh_gen == Some(built_gen)`), candidates are
+    /// re-scored directly in RAM via `Point::get_v()` and only the winning
+    /// `<= k` rows are hydrated from storage in a single generation-checked
+    /// read transaction (using flat pre-encoded keys when available, and
+    /// folding `live_source` checks into the same transaction). If a write
+    /// raced, or the graph is stale or reloaded from a disk snapshot, falls
+    /// back to raw-BSON candidate scoring and lightweight winner hydration.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
@@ -1499,82 +1725,161 @@ impl HnswIndex {
         width: usize,
         ef: usize,
     ) -> Result<Walked> {
+        let fresh_gen = self.built_generation.filter(|&g| g == engine.vector_generation(shadow.id));
+        self.walk_with(engine, shadow, query, options, allowed, width, ef, fresh_gen, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_with(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &SearchOptions,
+        allowed: Option<&HashSet<DocId>>,
+        width: usize,
+        ef: usize,
+        fresh_gen: Option<u64>,
+        live_source: Option<&CollectionMeta>,
+    ) -> Result<Walked> {
         let candidate_ids = self.search_ids_with_ef(query, width, ef)?;
         let candidates = candidate_ids.len();
 
-        let fresh_gen = self.built_generation.filter(|&g| g == engine.vector_generation(shadow.id));
         if let Some(built_gen) = fresh_gen
             && self.points.len() == self.keys.len()
             && self.sources.len() == self.keys.len()
             && self.chunks.len() == self.keys.len()
         {
-            struct InRamCandidate {
+            struct InRamCandidate<'a> {
                 graph_id: usize,
-                source: DocId,
+                source: &'a DocId,
                 chunk: u32,
                 score: f32,
             }
-            impl crate::search::Rankable for InRamCandidate {
+            impl crate::search::Rankable for InRamCandidate<'_> {
                 fn score(&self) -> f32 {
                     self.score
                 }
                 fn source(&self) -> &DocId {
-                    &self.source
+                    self.source
                 }
                 fn chunk(&self) -> u32 {
                     self.chunk
                 }
             }
 
-            let mut top: crate::search::TopK<InRamCandidate> = crate::search::TopK::new(options);
             let mut admitted = 0usize;
-            for &id in &candidate_ids {
-                if let Some(allowed) = allowed
-                    && !allowed.contains(&self.sources[id])
-                {
-                    continue;
+            let winners: Vec<InRamCandidate<'_>> = if !self.has_multi_chunk {
+                let mut top: crate::search::UniqueTopK<InRamCandidate<'_>> =
+                    crate::search::UniqueTopK::new(options.k);
+                for &id in &candidate_ids {
+                    if let Some(allowed) = allowed
+                        && !allowed.contains(&self.sources[id])
+                    {
+                        continue;
+                    }
+                    let Some(point) = self.points[id].as_deref() else {
+                        continue;
+                    };
+                    admitted += 1;
+                    let score = similarity(query, point.get_v(), self.metric);
+                    if !top.would_consider(score) {
+                        continue;
+                    }
+                    top.offer(InRamCandidate {
+                        graph_id: id,
+                        source: &self.sources[id],
+                        chunk: self.chunks[id],
+                        score,
+                    });
                 }
-                let Some(point) = self.points[id].as_deref() else {
-                    continue;
-                };
-                admitted += 1;
-                let score = similarity(query, point.get_v(), self.metric);
-                if !top.would_consider(score) {
-                    continue;
+                top.into_items()
+            } else {
+                let mut top: crate::search::TopK<InRamCandidate<'_>> =
+                    crate::search::TopK::new(options);
+                for &id in &candidate_ids {
+                    if let Some(allowed) = allowed
+                        && !allowed.contains(&self.sources[id])
+                    {
+                        continue;
+                    }
+                    let Some(point) = self.points[id].as_deref() else {
+                        continue;
+                    };
+                    admitted += 1;
+                    let score = similarity(query, point.get_v(), self.metric);
+                    if !top.would_consider(score) {
+                        continue;
+                    }
+                    top.offer(InRamCandidate {
+                        graph_id: id,
+                        source: &self.sources[id],
+                        chunk: self.chunks[id],
+                        score,
+                    });
                 }
-                top.offer(InRamCandidate {
-                    graph_id: id,
-                    source: self.sources[id].clone(),
-                    chunk: self.chunks[id],
-                    score,
-                });
-            }
-            let winners = top.into_items();
-            let winner_ids: Vec<DocId> =
-                winners.iter().map(|c| DocId::String(self.keys[c.graph_id].clone())).collect();
-            if let Some(hydrated) =
-                engine.hydrate_vector_hits_by_ids(shadow, &winner_ids, Some(built_gen))?
-            {
-                let mut hits = Vec::with_capacity(hydrated.len());
+                top.into_items()
+            };
+
+            let hydrated_rows = if self.key_offsets.len() == self.keys.len() + 1 {
+                let winner_keys: Vec<&[u8]> =
+                    winners.iter().map(|c| self.key_at(c.graph_id)).collect();
+                engine.hydrate_vector_hits_by_keys_with_live(
+                    shadow,
+                    &winner_keys,
+                    Some(built_gen),
+                    live_source,
+                )?
+            } else {
+                let winner_ids: Vec<DocId> =
+                    winners.iter().map(|c| DocId::String(self.keys[c.graph_id].clone())).collect();
+                engine.hydrate_vector_hits_by_ids(shadow, &winner_ids, Some(built_gen))?.map(
+                    |rows| {
+                        rows.into_iter()
+                            .map(|opt| {
+                                opt.map(|hit| kimmy_storage::LiveHydratedVectorHit {
+                                    hit,
+                                    is_live: true,
+                                })
+                            })
+                            .collect()
+                    },
+                )
+            };
+            let checked_live =
+                live_source.is_some() && self.key_offsets.len() == self.keys.len() + 1;
+
+            if let Some(hydrated) = hydrated_rows {
+                let hydrated_count = hydrated.len();
+                let mut hits = Vec::with_capacity(hydrated_count);
                 let mut complete = true;
                 for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
-                    let Some(hit) = maybe_hit else {
+                    let Some(kimmy_storage::LiveHydratedVectorHit { hit, is_live }) = maybe_hit
+                    else {
                         // A winning row vanished or failed raw hydration despite matching
                         // generation; fall through to storage re-scoring rather than
                         // silently returning fewer than `k` hits.
                         complete = false;
                         break;
                     };
-                    hits.push(Hit {
-                        id: hit.source,
-                        score: winner.score,
-                        chunk: hit.chunk,
-                        text: hit.text,
-                        source_oldest: hit.source_oldest,
-                    });
+                    if is_live {
+                        hits.push(Hit {
+                            id: hit.source,
+                            score: winner.score,
+                            chunk: hit.chunk,
+                            text: hit.text,
+                            source_oldest: hit.source_oldest,
+                        });
+                    }
                 }
                 if complete {
-                    return Ok(Walked { hits, admitted, candidates });
+                    return Ok(Walked {
+                        hits,
+                        hydrated: hydrated_count,
+                        admitted,
+                        candidates,
+                        liveness_checked: checked_live,
+                    });
                 }
             }
         }
@@ -1656,7 +1961,7 @@ impl HnswIndex {
                 Ok((state.admitted, winners))
             },
         )?;
-        let hits = hydrated
+        let hits: Vec<Hit> = hydrated
             .into_iter()
             .map(|(score, hit)| Hit {
                 id: hit.source,
@@ -1666,16 +1971,20 @@ impl HnswIndex {
                 source_oldest: hit.source_oldest,
             })
             .collect();
-        Ok(Walked { hits, admitted, candidates })
+        let hydrated_count = hits.len();
+        Ok(Walked { hits, hydrated: hydrated_count, admitted, candidates, liveness_checked: false })
     }
 }
 
-/// What one walk found: its ranked hits, and how many of its candidates the
-/// filter admitted, of how many it walked.
+/// What one walk found: its ranked hits, how many rows hydrated before any
+/// inline liveness filtering, and how many of its candidates the filter
+/// admitted, of how many it walked.
 struct Walked {
     hits: Vec<Hit>,
+    hydrated: usize,
     admitted: usize,
     candidates: usize,
+    liveness_checked: bool,
 }
 
 /// The width of the one retry of a short filtered walk of `first`
@@ -3869,5 +4178,137 @@ mod tests {
         let after_vanished = index2.search(&engine, &shadow, &query, &options, None).unwrap();
         assert_eq!(after_vanished.len(), options.k);
         assert!(after_vanished.iter().all(|h| h.id != top1));
+    }
+
+    #[test]
+    fn isotropic_384d_recall_at_2000_holds_above_90_percent() {
+        // ADR-298 regression guard: isotropic 384D vectors are HNSW's hardest
+        // case; with SIMD DistCosine, 64-point sequential warmup, and ef >= 200,
+        // Recall@10 at N = 2,000 must stay comfortably >= 0.90.
+        const COUNT: usize = 2_000;
+        const DIM: usize = 384;
+        const K: usize = 10;
+        const QUERIES: usize = 20;
+
+        let (engine, shadow, _dir) = setup_bulk(COUNT, DIM, 0);
+        let index = HnswIndex::build(&engine, &shadow, Metric::Cosine, DIM).unwrap();
+        let options = SearchOptions { k: K, metric: Metric::Cosine, per_document: 1 };
+
+        let mut total_recall = 0.0;
+        for q in 0..QUERIES {
+            let query = pseudo_random(30_000 + q as u64, DIM);
+            let exact: HashSet<DocId> =
+                crate::search::vector_search(&engine, &shadow, &query, &options, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| h.id)
+                    .collect();
+            let approx: HashSet<DocId> = index
+                .search(&engine, &shadow, &query, &options, None)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+            total_recall += exact.intersection(&approx).count() as f64 / exact.len() as f64;
+        }
+        let recall = total_recall / QUERIES as f64;
+        assert!(
+            recall >= 0.90,
+            "isotropic 384D Recall@10 at N={COUNT} regressed to {recall:.3} (< 0.90)"
+        );
+    }
+
+    #[test]
+    fn simd_distances_preserve_snapshot_format_3_compatibility_and_invariants() {
+        use hnsw_rs::anndists::dist::Distance;
+        use hnsw_rs::api::AnnT;
+
+        // 1. Distance type short names match what dump.rs and hnswio.rs expect.
+        assert_eq!(std::any::type_name::<DistCosine>().rsplit("::").next(), Some("DistCosine"));
+        assert_eq!(std::any::type_name::<DistL2>().rsplit("::").next(), Some("DistL2"));
+
+        // 2. Distance edge cases: non-negative, finite, never NaN.
+        let cos = DistCosine;
+        let l2 = DistL2;
+        let cases: &[(&[f32], &[f32])] = &[
+            (&[0.0; 16], &[0.0; 16]),
+            (&[0.0; 16], &[1.0; 16]),
+            (&[1.0; 16], &[1.0; 16]),
+            (&[1.0; 16], &[-1.0; 16]),
+            (&[0.3; 19], &[0.3; 19]),   // non-multiple-of-8 tail
+            (&[1e18; 16], &[1e18; 16]), // large searchable vectors
+            (&[1e18; 16], &[-1e18; 16]),
+        ];
+        for (a, b) in cases {
+            let dc = cos.eval(a, b);
+            assert!(dc.is_finite() && (0.0..=2.0).contains(&dc), "bad DistCosine: {dc}");
+            let dl = l2.eval(a, b);
+            assert!(dl.is_finite() && dl >= 0.0, "bad DistL2: {dl}");
+        }
+        assert_eq!(cos.eval(&[0.0; 8], &[1.0; 8]), 0.0);
+        assert_eq!(cos.eval(&[1.0; 8], &[1.0; 8]), 0.0);
+        assert!((cos.eval(&[1.0; 8], &[-1.0; 8]) - 2.0).abs() < 1e-5);
+        assert_eq!(l2.eval(&[1.0; 8], &[1.0; 8]), 0.0);
+
+        // 3. Bidirectional SNAPSHOT_FORMAT = 3 compatibility with anndists for both Cosine & L2.
+        for metric in [Metric::Cosine, Metric::Euclidean] {
+            let (engine, shadow, _dir) = setup(80, 16);
+            let index = HnswIndex::build(&engine, &shadow, metric, 16).unwrap();
+            let snap_simd = tempfile::tempdir().unwrap();
+            index.save(snap_simd.path()).unwrap();
+
+            // SIMD dump loads cleanly into upstream anndists::DistCosine / DistL2.
+            let mut io = hnsw_rs::hnswio::HnswIo::new(snap_simd.path(), crate::dump::BASENAME);
+            match metric {
+                Metric::Cosine => {
+                    assert!(io.load_hnsw::<f32, hnsw_rs::prelude::DistCosine>().is_ok());
+                }
+                Metric::Euclidean => {
+                    assert!(io.load_hnsw::<f32, hnsw_rs::prelude::DistL2>().is_ok());
+                }
+                Metric::Dot => unreachable!(),
+            }
+
+            // Upstream anndists dump loads cleanly into our SIMD HnswIndex::load.
+            let snap_ann = tempfile::tempdir().unwrap();
+            let raw_meta = std::fs::read(snap_simd.path().join("meta.json")).unwrap();
+            std::fs::write(snap_ann.path().join("meta.json"), raw_meta).unwrap();
+            let pts: Vec<Vec<f32>> =
+                (0..index.len()).map(|i| pseudo_random(i as u64 + 1, 16)).collect();
+            match metric {
+                Metric::Cosine => {
+                    let g = Hnsw::<f32, hnsw_rs::prelude::DistCosine>::new(
+                        MAX_CONNECTIONS,
+                        pts.len(),
+                        MAX_LAYERS,
+                        EF_CONSTRUCTION,
+                        hnsw_rs::prelude::DistCosine {},
+                    );
+                    for (i, v) in pts.iter().enumerate() {
+                        g.insert((v.as_slice(), i));
+                    }
+                    g.file_dump(snap_ann.path(), crate::dump::BASENAME).unwrap();
+                }
+                Metric::Euclidean => {
+                    let g = Hnsw::<f32, hnsw_rs::prelude::DistL2>::new(
+                        MAX_CONNECTIONS,
+                        pts.len(),
+                        MAX_LAYERS,
+                        EF_CONSTRUCTION,
+                        hnsw_rs::prelude::DistL2 {},
+                    );
+                    for (i, v) in pts.iter().enumerate() {
+                        g.insert((v.as_slice(), i));
+                    }
+                    g.file_dump(snap_ann.path(), crate::dump::BASENAME).unwrap();
+                }
+                Metric::Dot => unreachable!(),
+            }
+            let reloaded = HnswIndex::load(snap_ann.path(), metric, 16, shadow.created)
+                .expect("anndists dump must load into SIMD HnswIndex");
+            assert_eq!(reloaded.len(), index.len());
+            let q = pseudo_random(77_777, 16);
+            assert!(!reloaded.search_keys(&q, 5).unwrap().is_empty());
+        }
     }
 }

@@ -1289,8 +1289,9 @@ async fn search_hits(
     let query = resolve_query_vector(state, &config, body).await?;
     let allowed = allowed_ids(state, auth, db, coll, body.filter.as_ref(), budget)?;
 
-    let hits = knn(state, &shadow, &config, &query, &options, allowed.as_ref()).await?;
-    let hits = only_live(state, &source, &shadow, hits)?;
+    let (hits, liveness_checked) =
+        knn_live(state, &source, &shadow, &config, &query, &options, allowed.as_ref()).await?;
+    let hits = only_live_checked(state, &source, &shadow, hits, liveness_checked)?;
     Ok((source, hits))
 }
 
@@ -1343,11 +1344,45 @@ async fn knn(
     options: &SearchOptions,
     allowed: Option<&Allowed>,
 ) -> Result<Vec<Hit>, ApiError> {
-    knn_joined(state, shadow, config, query, options, allowed.map(|a| (a, a.join()))).await
+    let (hits, _) = knn_joined_live(
+        state,
+        None,
+        shadow,
+        config,
+        query,
+        options,
+        allowed.map(|a| (a, a.join())),
+    )
+    .await?;
+    Ok(hits)
+}
+
+/// [`knn`], folding source-document liveness checks into the hydration read
+/// transaction on the fresh HNSW and warm packed-vector paths.
+async fn knn_live(
+    state: &SharedState,
+    source: &kimmy_storage::CollectionMeta,
+    shadow: &kimmy_storage::CollectionMeta,
+    config: &VectorConfig,
+    query: &[f32],
+    options: &SearchOptions,
+    allowed: Option<&Allowed>,
+) -> Result<(Vec<Hit>, bool), ApiError> {
+    knn_joined_live(
+        state,
+        Some(source),
+        shadow,
+        config,
+        query,
+        options,
+        allowed.map(|a| (a, a.join())),
+    )
+    .await
 }
 
 /// [`knn`] with the join direction chosen by the caller, so a test can run
 /// both over one fixture and hold them to the same answer.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn knn_joined(
     state: &SharedState,
     shadow: &kimmy_storage::CollectionMeta,
@@ -1356,13 +1391,26 @@ async fn knn_joined(
     options: &SearchOptions,
     allowed: Option<(&Allowed, Join)>,
 ) -> Result<Vec<Hit>, ApiError> {
+    let (hits, _) = knn_joined_live(state, None, shadow, config, query, options, allowed).await?;
+    Ok(hits)
+}
+
+async fn knn_joined_live(
+    state: &SharedState,
+    live_source: Option<&kimmy_storage::CollectionMeta>,
+    shadow: &kimmy_storage::CollectionMeta,
+    config: &VectorConfig,
+    query: &[f32],
+    options: &SearchOptions,
+    allowed: Option<(&Allowed, Join)>,
+) -> Result<(Vec<Hit>, bool), ApiError> {
     // The keyed join a filtered graph search can give way to costs its
     // admitted set, whatever the set's size, so it reads the request's
     // deadline itself (ADR-241): the timeout cannot end a thread that does
     // not yield.
     let deadline = crate::limits::request_time_left().map(|left| std::time::Instant::now() + left);
     if let Some((allowed, Join::Keyed)) = allowed {
-        return search::vector_search_among_until(
+        let hits = search::vector_search_among_until(
             &state.engine,
             shadow,
             query,
@@ -1370,19 +1418,40 @@ async fn knn_joined(
             &allowed.ids,
             deadline,
         )
-        .map_err(vector_error);
+        .map_err(vector_error)?;
+        return Ok((hits, false));
     }
     let set = allowed.map(|(a, _)| &a.set);
-    match state.vectors.access(&state.engine, shadow, config.metric, config.dim) {
+    let (access, known_gen) =
+        state.vectors.access_with_generation(&state.engine, shadow, config.metric, config.dim);
+    match access {
         Access::Approximate(index) => kimmy_storage::blocking(|| {
-            index.search_until(&state.engine, shadow, query, options, set, deadline)
+            index.search_live_until(
+                &state.engine,
+                shadow,
+                query,
+                options,
+                set,
+                deadline,
+                live_source,
+                known_gen,
+            )
         }),
         // Every stored vector scored: a walk, off the async worker (ADR-199).
         // Uses the generation-pinned PackedVectors cache when warm (ADR-294).
         // The walk's rows tick the request's deadline (ADR-266), which this scope sets.
         Access::Exact => kimmy_storage::blocking(|| {
             let _deadline = crate::limits::deadline_scope();
-            state.vectors.exact_search_until(&state.engine, shadow, query, options, set, deadline)
+            state.vectors.exact_search_live_until(
+                &state.engine,
+                shadow,
+                query,
+                options,
+                set,
+                deadline,
+                live_source,
+                known_gen,
+            )
         }),
         // No graph yet, and one is being built (ADR-245): every stored vector
         // scored, as above, but in a turn of the collection's few at once,
@@ -1390,7 +1459,16 @@ async fn knn_joined(
         Access::Building => {
             state
                 .vectors
-                .scan_while_building(&state.engine, shadow, query, options, set, deadline)
+                .scan_while_building_live(
+                    &state.engine,
+                    shadow,
+                    query,
+                    options,
+                    set,
+                    deadline,
+                    live_source,
+                    known_gen,
+                )
                 .await
         }
     }
@@ -1479,9 +1557,9 @@ fn prepare(
              /v1/db/{db}/coll/{coll}/vector to enable embedding"
         )));
     };
-    let shadow = state
+    let (shadow, live_count) = state
         .engine
-        .vector_collection(db, coll)?
+        .vector_shadow_and_live_count(db, coll)?
         .ok_or_else(|| ApiError::not_found("vector collection is missing"))?;
 
     // A collection with no vectors at all can only ever return an empty result,
@@ -1490,8 +1568,8 @@ fn prepare(
     // learning that ingestion never happened — which is the whole failure mode
     // of `byo` being the default provider.
     // One live vector is enough to know ingestion happened. Read in O(1) from
-    // `LIVE_COUNTS` (ADR-174) instead of scanning and decoding BSON on every search.
-    if state.engine.live_count(&shadow)? == 0 {
+    // `LIVE_COUNTS` (ADR-174) in the same read transaction as the shadow lookup.
+    if live_count == 0 {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::NoVectors,
@@ -1533,12 +1611,22 @@ fn only_live(
     shadow: &kimmy_storage::CollectionMeta,
     hits: Vec<Hit>,
 ) -> Result<Vec<Hit>, ApiError> {
+    only_live_checked(state, source, shadow, hits, false)
+}
+
+fn only_live_checked(
+    state: &SharedState,
+    source: &kimmy_storage::CollectionMeta,
+    shadow: &kimmy_storage::CollectionMeta,
+    hits: Vec<Hit>,
+    liveness_checked: bool,
+) -> Result<Vec<Hit>, ApiError> {
     let surviving: Vec<Hit> = hits
         .into_iter()
         .filter(|hit| !made_from_what_a_walk_will_remove(shadow, hit.source_oldest))
         .collect();
-    if surviving.is_empty() {
-        return Ok(Vec::new());
+    if surviving.is_empty() || liveness_checked {
+        return Ok(surviving);
     }
     let ids: Vec<&DocId> = surviving.iter().map(|hit| &hit.id).collect();
     let live_flags = state.engine.are_documents_live(source, &ids)?;

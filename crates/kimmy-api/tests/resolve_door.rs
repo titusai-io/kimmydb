@@ -83,10 +83,17 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     (
         ".vector_collection(",
         "vectors.rs",
-        8,
+        7,
         "vectors turned off and the graph's invalidation, the id; a client's vectors written (single and put_vectors_bulk) \
-         and deleted, a count; a search and the document's vectors read, which drop what an owed walk will remove from what \
+         and deleted, a count; the document's vectors read, which drop what an owed walk will remove from what \
          they answer; semantic subscriptions opening their parent collection's vector shadow",
+    ),
+    (
+        ".vector_shadow_and_live_count(",
+        "vectors.rs",
+        1,
+        "vector search opening its parent collection's vector shadow and O(1) live count in one snapshot; drops what an \
+         owed walk will remove from what it answers",
     ),
 ];
 
@@ -157,7 +164,12 @@ fn no_data_door_of_the_api_or_the_mcp_resolves_a_logical_name_without_the_regist
 
 #[test]
 fn no_caller_reaches_a_collection_past_the_api_door_but_those_listed() {
-    for call in [".resolve(", ".resolve_for_write(", ".vector_collection("] {
+    for call in [
+        ".resolve(",
+        ".resolve_for_write(",
+        ".vector_collection(",
+        ".vector_shadow_and_live_count(",
+    ] {
         let found = callers_of_the_api_and_the_mcp(call);
         let mut allowed: Vec<(String, usize)> = PAST_THE_DOOR
             .iter()

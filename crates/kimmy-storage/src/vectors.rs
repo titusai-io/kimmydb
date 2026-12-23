@@ -742,6 +742,32 @@ impl crate::Engine {
         Ok(Some(self.get_collection(db, &vector_meta::shadow_name(collection))?))
     }
 
+    /// Read a collection's vector shadow metadata and its O(1) live vector count
+    /// in a single read transaction, when the caller already resolved the source
+    /// collection and verified it has vector search configured.
+    pub fn vector_shadow_and_live_count(
+        &self,
+        db: &str,
+        collection: &str,
+    ) -> Result<Option<(CollectionMeta, u64)>> {
+        let shadow_name = vector_meta::shadow_name(collection);
+        let txn = self.db().begin_read()?;
+        let collections = txn.open_table(crate::tables::COLLECTIONS)?;
+        let Some(raw) = collections.get((db, shadow_name.as_str()))? else {
+            return Ok(None);
+        };
+        let shadow: CollectionMeta = serde_json::from_slice(raw.value())?;
+        #[cfg(kimmy_bench_no_live_counts)]
+        let count = {
+            drop(collections);
+            drop(txn);
+            self.count(&shadow, WalkScope::Request)?
+        };
+        #[cfg(not(kimmy_bench_no_live_counts))]
+        let count = crate::live_count::live_count(&txn, shadow.id)?;
+        Ok(Some((shadow, count)))
+    }
+
     /// Collections in a database that have embedding enabled.
     ///
     /// The embedding worker uses this to know what to watch. Shadow
@@ -1772,6 +1798,30 @@ impl crate::Engine {
         keys: &[&[u8]],
         expected_generation: Option<u64>,
     ) -> Result<Option<Vec<Option<HydratedVectorHit>>>> {
+        let Some(rows) =
+            self.hydrate_vector_hits_by_keys_with_live(shadow, keys, expected_generation, None)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(rows.into_iter().map(|opt| opt.map(|row| row.hit)).collect()))
+    }
+
+    /// [`Self::hydrate_vector_hits_by_keys`], optionally checking whether each
+    /// hydrated hit's source document is still live in `live_source` inside the
+    /// **same** read transaction and `DOCS` table.
+    ///
+    /// Each slot in the returned `Vec` is:
+    /// - `None` if the shadow chunk row vanished or failed raw hydration
+    ///   (signalling the caller to fall back to storage re-scoring),
+    /// - `Some(LiveHydratedVectorHit)` otherwise (`is_live` is always `true`
+    ///   when `live_source` is `None`).
+    pub fn hydrate_vector_hits_by_keys_with_live(
+        &self,
+        shadow: &CollectionMeta,
+        keys: &[&[u8]],
+        expected_generation: Option<u64>,
+        live_source: Option<&CollectionMeta>,
+    ) -> Result<Option<Vec<Option<LiveHydratedVectorHit>>>> {
         if keys.is_empty() {
             if expected_generation.is_some_and(|g| self.vector_generation(shadow.id) != g) {
                 return Ok(None);
@@ -1793,7 +1843,21 @@ impl crate::Engine {
                 out.push(None);
                 continue;
             };
-            out.push(hydrate_vector_hit(&shadow.name, key, body));
+            let Some(hit) = hydrate_vector_hit(&shadow.name, key, body) else {
+                out.push(None);
+                continue;
+            };
+            let is_live = match live_source {
+                Some(source) => {
+                    let source_key = crate::docs::doc_key(&hit.source)?;
+                    match docs.get((source.id.0, source_key.as_slice()))? {
+                        Some(src_raw) => crate::codec::doc_record_is_live(src_raw.value())?,
+                        None => false,
+                    }
+                }
+                None => true,
+            };
+            out.push(Some(LiveHydratedVectorHit { hit, is_live }));
         }
         Ok(Some(out))
     }
@@ -2715,6 +2779,14 @@ pub struct HydratedVectorHit {
     pub chunk: u32,
     pub text: String,
     pub source_oldest: Option<Hlc>,
+}
+
+/// A hydrated vector hit paired with whether its source document is live in the
+/// same read transaction ([`Engine::hydrate_vector_hits_by_keys_with_live`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveHydratedVectorHit {
+    pub hit: HydratedVectorHit,
+    pub is_live: bool,
 }
 
 /// Zero-allocation borrowed view of a validated, non-empty [`VectorRecord`]

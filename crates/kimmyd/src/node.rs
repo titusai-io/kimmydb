@@ -1107,6 +1107,16 @@ async fn start_and_serve(
         );
         linear
     });
+    let vector_min_index = std::env::var("KIMMY_TEST_VECTOR_MIN_INDEX").ok().and_then(|value| {
+        let parsed = value.parse::<usize>().ok().filter(|&n| n > 0);
+        warn!(
+            KIMMY_TEST_VECTOR_MIN_INDEX = %value,
+            recognised = parsed.is_some(),
+            "a test switch is set that overrides the vector index build threshold on purpose; \
+             unset KIMMY_TEST_VECTOR_MIN_INDEX outside a test"
+        );
+        parsed
+    });
     if let Some(what) = kimmy_task::test_kill_requested() {
         // The line says what is set, and the value says what it will do -- which
         // may be nothing. The prefix used to promise "will stop a background
@@ -1290,6 +1300,9 @@ async fn start_and_serve(
     state.vectors.set_max_bytes(config.vector.index_cache.max_bytes);
     // How many graphs build at once, off the request path (ADR-245).
     state.vectors.set_build_concurrency(config.vector.index_cache.build_concurrency);
+    if let Some(min) = vector_min_index {
+        state.vectors.set_min_vectors(min);
+    }
     // What one aggregation may hold, and the pool they draw on together (ADR-269).
     // Unset, they are worked out from the memory the process runs under, and the line says
     // from what.
