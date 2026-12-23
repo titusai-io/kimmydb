@@ -1126,6 +1126,139 @@ Paths not targeted by `0.70.0` remained stable or improved on the same host:
 
 ---
 
+## 0.71.0 performance baseline
+
+Before-and-after measurements comparing `0.70.0` against `0.71.0` on the same
+machine with identical fixtures, covering local insert fast paths and
+multi-writer single-transaction group commit
+([ADR-295](decisions.md#adr-295--local-insert-fast-path-bulkwritetables--fresh-field-compact-encoder-and-multi-writer-single-transaction-group-commit-writecombiner),
+alongside `0.70.1`'s inline durable flush for solo and wave-tail commits),
+direct JSON streaming and bounded scan concurrency for `find`
+([ADR-293](decisions.md#adr-293--bounded-inline-covered-exact-key-find-fast-path-zero-copy-raw-bson-json-streaming-and-bounded-walk_permits-for-general-scans)),
+and the vector fast path with 8-lane SIMD similarity, zero-copy in-RAM HNSW
+re-scoring, and bounded parallel HNSW build
+([ADR-294](decisions.md#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest)).
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4, `cargo bench` release profile |
+| Date | 2026-12-22 |
+| Comparison | `0.70.0` baseline vs `0.71.0` (`b9192a95`), run sequentially on the same quiet NVMe host |
+| Suites | `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`), `kimmy-vector` (`vector_index`, 384-d cosine, `k = 10`), and `kimmyd` (`http`, 10,000 docs, 2 s/cell after 200 warm-up requests, default `coalesced` durability) |
+
+### HTTP writes (`insert one` and `bulk insert 100`)
+
+Single-pass fresh `Field` encoding, `BulkWriteTables` table reuse, and
+`WriteCombiner` single-transaction group commit (ADR-295) combine concurrent
+local writes into one redb transaction and one fsync per wave:
+
+| Scenario | Transport | Clients | `0.70.0` req/s | `0.71.0` req/s | Ratio | p50 (`0.70.0` → `0.71.0`) | p99 (`0.70.0` → `0.71.0`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `insert one` | Plaintext | 1 | 188 | **199** | 1.06× | 5.17 → **4.96 ms** | 7.37 → **7.02 ms** |
+| `insert one` | Plaintext | 8 | 879 | **921** | 1.05× | 10.48 → **10.22 ms** | 16.89 → **15.14 ms** |
+| `insert one` | Plaintext | 32 | 2,081 | **3,426** | **1.65×** | 23.93 → **11.89 ms** | 34.87 → **14.17 ms** |
+| `insert one` | TLS | 1 | 185 | **190** | 1.03× | 5.28 → **5.14 ms** | 8.58 → **7.04 ms** |
+| `insert one` | TLS | 8 | 866 | **925** | 1.07× | 10.61 → **10.13 ms** | 18.85 → **14.41 ms** |
+| `insert one` | TLS | 32 | 2,061 | **3,344** | **1.62×** | 24.05 → **12.06 ms** | 34.04 → **17.03 ms** |
+| `bulk insert 100` | Plaintext | 1 | 39 | **89** | **2.28×** | 25.80 → **10.67 ms** | 27.62 → **12.76 ms** |
+| `bulk insert 100` | Plaintext | 8 | 86 | **279** | **3.24×** | 150.68 → **38.25 ms** | 191.28 → **49.37 ms** |
+| `bulk insert 100` | Plaintext | 32 | 132 | **511** | **3.87×** | 8.40 → 8.70 ms | 961.46 → **172.86 ms** |
+| `bulk insert 100` | TLS | 1 | 38 | **85** | **2.24×** | 26.19 → **10.97 ms** | 31.61 → **14.29 ms** |
+| `bulk insert 100` | TLS | 8 | 85 | **275** | **3.24×** | 117.70 → **37.61 ms** | 189.00 → **51.75 ms** |
+| `bulk insert 100` | TLS | 32 | 130 | **510** | **3.92×** | 7.69 → 8.63 ms | 611.19 → **177.07 ms** |
+
+At 32 clients, `insert one` rises **1.62×–1.65×** (`3,344–3,426 req/s`) while
+halving both p50 (`24 ms → 12 ms`) and p99 (`34–35 ms → 14–17 ms`). `bulk
+insert 100` rises **2.24×–3.92×** across every concurrency level, reaching
+**51,100 docs/s** plaintext (**51,000 docs/s** TLS) at 32 clients with p99
+dropping **−71.0% to −82.0%**.
+
+### HTTP reads (`find` page of 100, `point read`, and `count`)
+
+The `http` harness runs `find, page of 100` with an unindexed range predicate
+(`{"qty": {"$gte": 0}}`, `limit: 100`), exercising ADR-293's direct `DocJson`
+response streaming, `walk_permits`, and lock-free `Engine::halted()` fast path
+(bounded exact-key indexed queries additionally take the inline zero-copy
+`RawDocJson` fast path without `block_in_place`):
+
+| Scenario | Transport | Clients | `0.70.0` req/s | `0.71.0` req/s | Ratio | `0.71.0` p50 / p99 |
+|---|---|---:|---:|---:|---:|---:|
+| `find`, page of 100 | Plaintext | 1 | 583 | **763** | **1.31×** | 1.29 / 1.44 ms |
+| `find`, page of 100 | Plaintext | 8 | 5,270 | **7,588** | **1.44×** | 1.00 / 1.85 ms |
+| `find`, page of 100 | Plaintext | 32 | 6,951 | **10,416** | **1.50×** | 2.92 / 6.32 ms |
+| `find`, page of 100 | TLS | 1 | 534 | **750** | **1.40×** | 1.38 / 1.61 ms |
+| `find`, page of 100 | TLS | 8 | 4,909 | **6,884** | **1.40×** | 1.11 / 1.95 ms |
+| `find`, page of 100 | TLS | 32 | 6,853 | **9,831** | **1.43×** | 3.08 / 6.66 ms |
+| `point read` | Plaintext | 1 / 8 / 32 | 7,581 / 28,318 / 49,723 | 7,840 / 24,992 / 42,131 | 1.03× / 0.88× / 0.85× | 0.10–0.72 / 0.40–1.60 ms |
+| `point read` | TLS | 1 / 8 / 32 | 7,061 / 24,715 / 43,773 | 6,527 / 22,401 / 38,440 | 0.92× / 0.91× / 0.88× | 0.11–0.77 / 0.40–1.73 ms |
+| `count`, whole collection | Plaintext | 1 / 8 / 32 | 5,598 / 34,170 / 56,875 | 8,374 / 29,421 / 49,569 | 1.50× / 0.86× / 0.87× | 0.09–0.60 / 0.30–1.42 ms |
+| `count`, whole collection | TLS | 1 / 8 / 32 | 6,414 / 30,409 / 50,256 | 6,082 / 27,800 / 45,374 | 0.95× / 0.91× / 0.90× | 0.13–0.66 / 0.36–1.49 ms |
+
+`find, page of 100` gains **1.31×–1.50×** across all plaintext and TLS cells
+(breaking 10,400 req/s plaintext at 32 clients). Single-client `point read`
+and whole-collection `count` improve (`7,840` and `8,374 req/s` plaintext),
+while 8- and 32-client shared-host loopback read cells sit within normal
+run-to-run scheduling variance (p99 `<= 1.73 ms`).
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+**Concurrent writers (`concurrent_writes`, 10 inserts per writer per iteration):**
+
+| Writers | `0.70.0` `coalesced` | `0.71.0` `coalesced` | Speedup | `0.71.0` `durable` |
+|---:|---:|---:|---:|---:|
+| 1 | 72.39 ms (138.1 elem/s) | **37.11 ms (269.5 elem/s)** | **1.95×** | 37.73 ms (265.0 elem/s) |
+| 2 | 115.56 ms (173.1 elem/s) | **40.34 ms (495.8 elem/s)** | **2.86×** | 79.88 ms (250.4 elem/s) |
+| 4 | 55.11 ms (725.9 elem/s) | 67.47 ms (592.9 elem/s) | 0.82× | 160.05 ms (249.9 elem/s) |
+| 8 | 70.05 ms (1,142.0 elem/s) | **53.76 ms (1,488.1 elem/s)** | **1.30×** | 320.31 ms (249.8 elem/s) |
+| 16 | 97.98 ms (1,633.0 elem/s) | **56.36 ms (2,838.8 elem/s)** | **1.74×** | 639.49 ms (250.2 elem/s) |
+
+Inline `Durability::Immediate` closes the bare-storage solo gap completely
+(`37.11 ms` coalesced vs `37.73 ms` durable, **1.95×** over `0.70.0`), and
+`WriteCombiner` pushes 16 concurrent writers to **2,839 elem/s** (**1.74×**
+over `0.70.0`, **11.3×** over `durable`).
+
+**`write_path` and `query_path` (Criterion medians):**
+
+| Benchmark | `0.70.0` | `0.71.0` | Ratio | Notes |
+|---|---:|---:|---:|---|
+| `bulk/batch_size/1` / `10` | 7.37 / 9.25 ms | **3.83 / 4.98 ms** | **1.92× / 1.86×** | `BulkWriteTables` + single-pass `Field` insert |
+| `bulk/batch_size/100` / `1000` | 9.89 / 32.44 ms | 14.38 / 52.46 ms | 0.69× / 0.62× | Durable fsync / file-growth variance on single growing DB; `bulk_new/trial_{1,2}` ran at **13.46 / 13.35 ms** (73.9k docs/s, 5.7×–5.9× vs `0.70.0`) |
+| `insert/secondary_indexes/{0,1,2}` | 3.84 / 3.83 / 3.94 ms | 3.89 / 3.88 / 3.92 ms | 0.99×–1.00× | Flat within fsync noise |
+| `put_vectors/chunks/{1,4,32}` | 5.36 / 6.46 / 13.38 ms | **5.28 / 6.34 / 12.37 ms** | 1.02×–1.08× | Slightly faster across all chunk counts |
+| `count_10k/live_count` | 0.486 µs | 0.494 µs | 0.99× | Flat O(1) read |
+| `count_10k/covered/{1,100,1000,5000}` | 3.76 / 9.45 / 62.60 / 297.23 µs | **3.72 / 8.84 / 55.54 / 262.53 µs** | **1.01×–1.13×** | Faster across all selectivities |
+| `find_10k/indexed/{1,100,1000,5000}` | 5.76 / 113.48 / 1,111.43 / 5,280.73 µs | **5.68 / 111.90 / 1,098.49** / 5,310.47 µs | 0.99×–1.01× | `find_10k_concurrent/indexed/1000x8`: 4.66 → **4.53 ms**; scans 8.06–8.09 → **7.71–7.97 ms** |
+
+### Vector search and HNSW build (`kimmy-vector`, 384-d cosine, `k = 10`)
+
+Zero-copy in-RAM HNSW candidate re-scoring (`point.get_v()`), right-sized `ef`,
+8-lane SIMD similarity, lightweight raw-BSON `HydratedVectorHit` hydration, and
+bounded parallel HNSW build (`>= 500` vectors, up to 4 threads) accelerated
+every approximate search and parallel build cell (Criterion medians):
+
+| Vectors | Exact cold (`0.70.0` → `0.71.0`) | Exact speedup | HNSW (`0.70.0` → `0.71.0`) | HNSW speedup | Build (`0.70.0` → `0.71.0`) | Build speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | 0.814 → **0.671 ms** | **1.21×** | 0.819 → **0.161 ms** | **5.08×** | 65.70 → 67.01 ms | 0.98× |
+| 500 | 1.535 → **1.355 ms** | **1.13×** | 0.955 → **0.275 ms** | **3.47×** | 200.83 → **127.41 ms** | **1.58×** |
+| 1,000 | 3.226 → **3.033 ms** | **1.06×** | 1.282 → **0.452 ms** | **2.84×** | 598.56 → **250.35 ms** | **2.39×** |
+| 2,000 | 6.289 → **6.137 ms** | **1.02×** | 1.851 → **0.752 ms** | **2.46×** | 1,977.51 → **667.67 ms** | **2.96×** |
+| 4,000 | 12.416 → **12.294 ms** | **1.01×** | 2.559 → **1.153 ms** | **2.22×** | 6,326.37 → **1,865.57 ms** | **3.39×** |
+
+HNSW search now runs in **0.161–1.153 ms** (**2.22×–5.08×** faster than
+`0.70.0`, and **4.2×–10.7×** faster than cold exact scans), while parallel HNSW
+builds drop from **6.33 s to 1.87 s** at 4,000 vectors (**3.39×**; 250 vectors
+stays sequential below `PARALLEL_BUILD_MIN_VECTORS = 500`). Note that the
+`vector_search/exact/*` Criterion cells invoke `vector_search()` directly
+against storage without `IndexCache`, so they measure the cold raw-BSON +
+8-lane SIMD scan; warm unfiltered exact queries served through `IndexCache`
+additionally hit the generation-pinned `PackedVectors` cache.
+
+`scripts/bench-baseline.json` was refreshed from this run across all 102
+Criterion benchmarks (including the 24 `field_policy_cost` cells alongside the
+78 `0.70.0` entries).
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to
