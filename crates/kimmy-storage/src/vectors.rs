@@ -1194,11 +1194,16 @@ impl crate::Engine {
             return Ok(0);
         }
 
-        // Check whether every item targets a distinct source document; if not, fall back to the
-        // sequential `write_batch` loop so intra-batch same-document ordering runs unchanged.
+        // Check whether every item targets a distinct source document AND every chunk targets a
+        // distinct shadow key; if not, fall back to the sequential `write_batch` loop so
+        // intra-batch ordering runs unchanged.
         let all_distinct = {
-            let mut seen = std::collections::HashSet::with_capacity(items.len());
-            items.iter().all(|w| seen.insert(&w.document))
+            let mut seen_docs = std::collections::HashSet::with_capacity(items.len());
+            let mut seen_keys = std::collections::HashSet::with_capacity(items.len());
+            items.iter().all(|w| {
+                seen_docs.insert(&w.document)
+                    && w.docs.iter().all(|c| seen_keys.insert(c.key.as_slice()))
+            })
         };
         if !all_distinct
             || shadow.merge_policy != kimmy_core::MergePolicy::Document
@@ -1244,6 +1249,12 @@ impl crate::Engine {
                 crate::vector_set::RunRow,
                 crate::vector_removal::Cause,
             )> = Vec::new();
+            // Track keys staged for removal in Phase 2 (`hist_gone` / `ended_gone`) across the
+            // batch so Phase 1 `tables.docs.get` probes treat them as absent rather than reading
+            // a soon-to-be-removed row (which would emit `OpKind::Replace` instead of
+            // `OpKind::Insert` or trigger an ADR-208 no-op over a deleted row).
+            let mut removed_keys: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
             let mut accepted_chunks: Vec<(EncodedVectorDoc, Option<Vec<u8>>, bool)> =
                 Vec::with_capacity(items.len());
             let mut sources_to_mark: Vec<DocId> =
@@ -1339,10 +1350,12 @@ impl crate::Engine {
                 if life_state.as_ref().is_some_and(|state| state.ended_by(&lives)) {
                     for row in hist_gone {
                         renamed = true;
+                        removed_keys.insert(row.key.clone());
                         staged_removes.push((document.clone(), row, history_cause));
                     }
                     for row in ended_gone {
                         renamed = true;
+                        removed_keys.insert(row.key.clone());
                         staged_removes.push((
                             document.clone(),
                             row,
@@ -1365,12 +1378,14 @@ impl crate::Engine {
                     if !rewritten.contains(row.key.as_slice()) {
                         renamed = true;
                     }
+                    removed_keys.insert(row.key.clone());
                     staged_removes.push((document.clone(), row, history_cause));
                 }
                 for row in ended_gone {
                     if !rewritten.contains(row.key.as_slice()) {
                         renamed = true;
                     }
+                    removed_keys.insert(row.key.clone());
                     staged_removes.push((
                         document.clone(),
                         row,
@@ -1392,17 +1407,34 @@ impl crate::Engine {
                     total_stored += docs.len();
                 }
                 for chunk in docs {
-                    // Check if a live record already sits at `chunk.key` (needed for ADR-208
-                    // byte-identical no-op and `OpKind::Replace` vs `OpKind::Insert`).
-                    let (existing_live_body, existed) =
+                    // Check if a live record will still sit at `chunk.key` after Phase 2 removals
+                    // (needed for ADR-208 byte-identical no-op and `OpKind::Replace` vs `Insert`).
+                    let (existing_live_body, existed) = if removed_keys
+                        .contains(chunk.key.as_slice())
+                    {
+                        (None, false)
+                    } else {
                         match tables.docs.get((shadow.id.0, chunk.key.as_slice()))? {
                             Some(raw) => match crate::codec::doc_record_live_body(raw.value())? {
                                 Some(body) => (Some(body.to_vec()), true),
                                 None => (None, false),
                             },
                             None => (None, false),
-                        };
+                        }
+                    };
                     accepted_chunks.push((chunk, existing_live_body, existed));
+                }
+            }
+
+            // Pre-check document size caps for all non-unchanged chunks BEFORE any removal or
+            // HLC stamp minting (ADR-208).
+            let caps_apply = self.caps_apply();
+            if caps_apply {
+                for (chunk, existing_live_body, _) in &accepted_chunks {
+                    if existing_live_body.as_deref() == Some(chunk.body.as_slice()) {
+                        continue;
+                    }
+                    kimmy_core::limits::check_document(chunk.body.len())?;
                 }
             }
 
@@ -1420,15 +1452,11 @@ impl crate::Engine {
                 }
             }
 
-            let caps_apply = self.caps_apply();
             let mut doc_writes = Vec::with_capacity(accepted_chunks.len());
             let mut oplog_entries = Vec::with_capacity(accepted_chunks.len());
             for (chunk, existing_live_body, existed) in accepted_chunks {
                 if existing_live_body.as_deref() == Some(chunk.body.as_slice()) {
                     continue;
-                }
-                if caps_apply {
-                    kimmy_core::limits::check_document(chunk.body.len())?;
                 }
                 let stamp = self.next_stamp();
                 let encoded =
@@ -5676,5 +5704,164 @@ mod tests {
             saw_visible_before_return,
             "expected to observe the committed row while put_vectors was still waiting on the coalesced barrier"
         );
+    }
+
+    #[test]
+    fn put_vectors_of_a_client_many_inserts_fresh_over_ended_life_chunk_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine
+            .create_collection_with_policy(
+                "app",
+                "field_docs",
+                kimmy_core::MergePolicy::Field,
+                None,
+            )
+            .unwrap();
+        let parent = engine.configure_vectors("app", "field_docs", config(2)).unwrap();
+        let shadow = engine.vector_collection("app", "field_docs").unwrap().unwrap();
+
+        let d1 = DocId::Int64(1);
+        engine.insert(&parent, bson::doc! { "_id": 1i64, "body": "life1" }).unwrap();
+        let s1 = engine.read_source(&parent, &d1, &[]).unwrap().unwrap();
+        let mut r1 = record(0, s1.stamp.hlc.wall_ms, "same-text");
+        r1.source = d1.clone();
+        r1.source_hlc = s1.stamp.hlc;
+        r1.source_node = s1.stamp.node;
+        r1.source_epoch = s1.stamp.epoch;
+        r1.source_lives = s1.lives.clone();
+        r1.source_oldest = s1.oldest;
+        r1.set = engine.new_vector_set();
+        engine.put_vectors_of_a_client(&parent, &shadow, &d1, &[r1]).unwrap();
+
+        // Delete and re-insert `d1` under `MergePolicy::Field` so the held chunk #0 row belongs
+        // to an ended life (`ended_gone`) while occupying the exact same shadow key `"1#0"`.
+        assert!(engine.delete(&parent, &d1).unwrap());
+        engine.insert(&parent, bson::doc! { "_id": 1i64, "body": "life2" }).unwrap();
+        let s2 = engine.read_source(&parent, &d1, &[]).unwrap().unwrap();
+
+        let oplog_before = engine
+            .read_oplog_from(kimmy_core::Hlc::ZERO, usize::MAX, crate::WalkScope::Request)
+            .unwrap()
+            .len();
+
+        let mut r2 = record(0, s2.stamp.hlc.wall_ms, "same-text");
+        r2.source = d1.clone();
+        r2.source_hlc = s2.stamp.hlc;
+        r2.source_node = s2.stamp.node;
+        r2.source_epoch = s2.stamp.epoch;
+        r2.source_lives = s2.lives.clone();
+        r2.source_oldest = s2.oldest;
+        r2.set = engine.new_vector_set();
+        let w2 = VectorWrite::encode(&d1, &ChunkSource::from(&d1), &[r2.clone()]).unwrap();
+        let prior_raw_body = w2.docs[0].body.clone();
+
+        let stored = engine.put_vectors_of_a_client_many(&parent, &shadow, vec![w2]).unwrap();
+        assert_eq!(stored, 1);
+
+        // Shadow row must be present with the new life's record.
+        let held = engine.get_vectors(&shadow, &d1).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].source_lives, s2.lives);
+        assert_eq!(held[0].set, r2.set);
+
+        // Because the prior `ended_gone` row was removed before writing the new chunk, the oplog
+        // must record `OpKind::Insert` (not `OpKind::Replace`).
+        let entries = engine
+            .read_oplog_from(kimmy_core::Hlc::ZERO, usize::MAX, crate::WalkScope::Request)
+            .unwrap();
+        let new_shadow_entries: Vec<_> =
+            entries[oplog_before..].iter().filter(|e| e.collection == shadow.id).collect();
+        assert_eq!(new_shadow_entries.len(), 1);
+        assert_eq!(new_shadow_entries[0].kind, kimmy_core::OpKind::Insert);
+
+        // Identical-body case over an `ended_gone` row: delete + re-insert `d1` again, then pass a
+        // `VectorWrite` whose chunk #0 body is byte-identical to the currently stored shadow row.
+        // Without `removed_keys`, Phase 1 would see `old_body == chunk.body` and skip writing it
+        // AFTER Phase 2 deleted it, leaving zero rows!
+        assert!(engine.delete(&parent, &d1).unwrap());
+        engine.insert(&parent, bson::doc! { "_id": 1i64, "body": "life3" }).unwrap();
+        let s3 = engine.read_source(&parent, &d1, &[]).unwrap().unwrap();
+
+        let oplog_before_ident = engine
+            .read_oplog_from(kimmy_core::Hlc::ZERO, usize::MAX, crate::WalkScope::Request)
+            .unwrap()
+            .len();
+        let mut r3 = record(0, s3.stamp.hlc.wall_ms, "same-text");
+        r3.source = d1.clone();
+        r3.source_hlc = s3.stamp.hlc;
+        r3.source_node = s3.stamp.node;
+        r3.source_epoch = s3.stamp.epoch;
+        r3.source_lives = s3.lives.clone();
+        r3.source_oldest = s3.oldest;
+        r3.set = engine.new_vector_set();
+        let mut w3 = VectorWrite::encode(&d1, &ChunkSource::from(&d1), &[r3]).unwrap();
+        // Force byte-identical body against the `ended_gone` row still sitting in `DOCS`.
+        w3.docs[0].body = prior_raw_body;
+
+        let stored_ident = engine.put_vectors_of_a_client_many(&parent, &shadow, vec![w3]).unwrap();
+        assert_eq!(stored_ident, 1);
+        assert_eq!(
+            engine.get_vectors(&shadow, &d1).unwrap().len(),
+            1,
+            "shadow row must not be dropped by ADR-208 no-op when prior row was staged for removal"
+        );
+        let entries_ident = engine
+            .read_oplog_from(kimmy_core::Hlc::ZERO, usize::MAX, crate::WalkScope::Request)
+            .unwrap();
+        let ident_shadow_entries: Vec<_> = entries_ident[oplog_before_ident..]
+            .iter()
+            .filter(|e| e.collection == shadow.id)
+            .collect();
+        assert_eq!(ident_shadow_entries.len(), 1);
+        assert_eq!(ident_shadow_entries[0].kind, kimmy_core::OpKind::Insert);
+    }
+
+    #[test]
+    fn put_vectors_of_a_client_many_oversized_chunk_refuses_without_advancing_hlc() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine.create_collection("app", "docs").unwrap();
+        let parent = engine.configure_vectors("app", "docs", config(2)).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        let d1 = DocId::Int64(1);
+        let d2 = DocId::Int64(2);
+        engine.insert(&parent, bson::doc! { "_id": 1i64, "body": "a" }).unwrap();
+        engine.insert(&parent, bson::doc! { "_id": 2i64, "body": "b" }).unwrap();
+        let s1 = engine.read_source(&parent, &d1, &[]).unwrap().unwrap();
+        let s2 = engine.read_source(&parent, &d2, &[]).unwrap().unwrap();
+
+        let mut r1 = record(0, s1.stamp.hlc.wall_ms, "ok");
+        r1.source = d1.clone();
+        r1.source_hlc = s1.stamp.hlc;
+        r1.source_node = s1.stamp.node;
+        r1.source_epoch = s1.stamp.epoch;
+        r1.set = engine.new_vector_set();
+        let w1 = VectorWrite::encode(&d1, &ChunkSource::from(&d1), &[r1]).unwrap();
+
+        let mut r2 = record(0, s2.stamp.hlc.wall_ms, "too-big");
+        r2.source = d2.clone();
+        r2.source_hlc = s2.stamp.hlc;
+        r2.source_node = s2.stamp.node;
+        r2.source_epoch = s2.stamp.epoch;
+        r2.set = engine.new_vector_set();
+        let mut w2 = VectorWrite::encode(&d2, &ChunkSource::from(&d2), &[r2]).unwrap();
+        // Exceed MAX_DOCUMENT_BYTES on the second item after a valid first item.
+        w2.docs[0].body = vec![0u8; kimmy_core::limits::MAX_DOCUMENT_BYTES + 1];
+
+        let hlc_before = engine.clock_last();
+        let err = engine.put_vectors_of_a_client_many(&parent, &shadow, vec![w1, w2]).unwrap_err();
+        assert!(
+            matches!(err, crate::StorageError::Core(_)),
+            "expected Core LimitExceeded error, got {err:?}"
+        );
+        assert_eq!(
+            engine.clock_last(),
+            hlc_before,
+            "oversized chunk refusal must not advance HLC (ADR-208)"
+        );
+        assert!(engine.get_vectors(&shadow, &d1).unwrap().is_empty());
+        assert!(engine.get_vectors(&shadow, &d2).unwrap().is_empty());
     }
 }

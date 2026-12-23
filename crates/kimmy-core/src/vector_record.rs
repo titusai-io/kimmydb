@@ -572,10 +572,10 @@ impl VectorRecord {
         let doc_start = bson_begin_doc(&mut out);
 
         // Field 0: "_id"
-        bson_write_doc_id_value(&mut out, b"_id", id);
+        bson_write_doc_id_value(&mut out, b"_id", id)?;
 
         // Field 1: "source" (serde externally tagged DocId enum)
-        bson_write_doc_id_enum(&mut out, b"source", &self.source);
+        bson_write_doc_id_enum(&mut out, b"source", &self.source)?;
 
         // Field 2: "chunk" (u32 -> BSON Int64)
         bson_write_i64(&mut out, b"chunk", i64::from(self.chunk));
@@ -793,45 +793,34 @@ fn bson_write_epoch(out: &mut Vec<u8>, key: &[u8], epoch: Epoch) {
 }
 
 /// Write `id.to_bson()` as a BSON element value (for `_id`).
-fn bson_write_doc_id_value(out: &mut Vec<u8>, key: &[u8], id: &DocId) {
+fn bson_write_doc_id_value(out: &mut Vec<u8>, key: &[u8], id: &DocId) -> Result<(), String> {
     match id {
         DocId::ObjectId(oid) => {
             out.push(0x07);
             out.extend_from_slice(key);
             out.push(0);
             out.extend_from_slice(&oid.bytes());
+            Ok(())
         }
-        DocId::String(s) => {
-            let len = (s.len() + 1) as i32;
-            out.push(0x02);
-            out.extend_from_slice(key);
-            out.push(0);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
+        DocId::String(s) => bson_write_str(out, key, s),
+        DocId::Int64(v) => {
+            bson_write_i64(out, key, *v);
+            Ok(())
         }
-        DocId::Int64(v) => bson_write_i64(out, key, *v),
-        DocId::Binary { subtype, bytes } => {
-            let len = bytes.len() as i32;
-            out.push(0x05);
-            out.extend_from_slice(key);
-            out.push(0);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.push(*subtype);
-            out.extend_from_slice(bytes);
-        }
+        DocId::Binary { subtype, bytes } => bson_write_binary(out, key, *subtype, bytes),
         DocId::Decimal128(d) => {
             out.push(0x13);
             out.extend_from_slice(key);
             out.push(0);
             out.extend_from_slice(&d.to_decimal128().bytes());
+            Ok(())
         }
     }
 }
 
 /// Write `DocId` in serde's externally-tagged enum representation as emitted by
 /// `bson::serialize_to_document`.
-fn bson_write_doc_id_enum(out: &mut Vec<u8>, key: &[u8], id: &DocId) {
+fn bson_write_doc_id_enum(out: &mut Vec<u8>, key: &[u8], id: &DocId) -> Result<(), String> {
     out.push(0x03);
     out.extend_from_slice(key);
     out.push(0);
@@ -842,38 +831,22 @@ fn bson_write_doc_id_enum(out: &mut Vec<u8>, key: &[u8], id: &DocId) {
             out.extend_from_slice(b"ObjectId\0");
             out.extend_from_slice(&oid.bytes());
         }
-        DocId::String(s) => {
-            let len = (s.len() + 1) as i32;
-            out.push(0x02);
-            out.extend_from_slice(b"String\0");
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
-        }
+        DocId::String(s) => bson_write_str(out, b"String", s)?,
         DocId::Int64(v) => bson_write_i64(out, b"Int64", *v),
         DocId::Binary { subtype, bytes } => {
             out.push(0x03);
             out.extend_from_slice(b"Binary\0");
             let inner_start = bson_begin_doc(out);
             bson_write_i32(out, b"subtype", i32::from(*subtype));
-            let len = bytes.len() as i32;
-            out.push(0x05);
-            out.extend_from_slice(b"bytes\0");
-            out.extend_from_slice(&len.to_le_bytes());
-            out.push(0x00); // Generic binary subtype from serde_bytes
-            out.extend_from_slice(bytes);
-            let _ = bson_end_doc(out, inner_start);
+            bson_write_binary(out, b"bytes", 0x00, bytes)?; // Generic binary subtype from serde_bytes
+            bson_end_doc(out, inner_start)?;
         }
         DocId::Decimal128(d) => {
             let raw = d.to_bytes();
-            out.push(0x05);
-            out.extend_from_slice(b"Decimal128\0");
-            out.extend_from_slice(&(raw.len() as i32).to_le_bytes());
-            out.push(0x00);
-            out.extend_from_slice(&raw);
+            bson_write_binary(out, b"Decimal128", 0x00, &raw)?;
         }
     }
-    let _ = bson_end_doc(out, start);
+    bson_end_doc(out, start)
 }
 
 #[inline]

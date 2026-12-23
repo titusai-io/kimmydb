@@ -1677,13 +1677,23 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
     }
 
     // 1. Drain singles first (W1 fairness), or fill remaining budget after a due bulk.
-    while slots.len() < MAX_COMBINED_OPS
-        && docs_in_batch < MAX_COMBINED_DOCS
-        && (slots.is_empty() || bytes_in_batch < MAX_COMBINED_BYTES)
-    {
-        let Some(slot) = state.singles.pop_front() else {
+    // Peek `front.payload_bytes` before popping so the 4 MiB byte cap holds uniformly across
+    // both `singles` and `bulks` (always taking at least one op when `slots` is empty).
+    while slots.len() < MAX_COMBINED_OPS && docs_in_batch < MAX_COMBINED_DOCS {
+        let Some(front) = state.singles.front() else {
             break;
         };
+        let cancelled = front.state.lock().cancelled;
+        if cancelled {
+            state.singles.pop_front();
+            continue;
+        }
+        if !slots.is_empty()
+            && bytes_in_batch.saturating_add(front.payload_bytes) > MAX_COMBINED_BYTES
+        {
+            break;
+        }
+        let slot = state.singles.pop_front().expect("checked front");
         let mut inner = slot.state.lock();
         if inner.cancelled {
             continue;
@@ -2719,6 +2729,32 @@ mod tests {
             engine.fsyncs() - f0,
             2,
             "byte cap (4 MiB) must split two 3.2 MiB bulks into 2 waves even when doc cap is 3,200"
+        );
+
+        // Verify MAX_COMBINED_BYTES (4 MiB) also caps waves of heavy single-doc inserts.
+        let hold = engine.hold_writer(WriterHolder::Bulk);
+        let heavy_single_pad = "y".repeat(2_500_000);
+        const { assert!(2 * 2_500_000 > MAX_COMBINED_BYTES) };
+        let s1 = {
+            let (e, c, p) = (Arc::clone(&engine), coll.clone(), heavy_single_pad.clone());
+            std::thread::spawn(move || e.insert(&c, doc! { "_id": "heavy-s1", "p": p }).unwrap())
+        };
+        let s2 = {
+            let (e, c, p) = (Arc::clone(&engine), coll.clone(), heavy_single_pad);
+            std::thread::spawn(move || e.insert(&c, doc! { "_id": "heavy-s2", "p": p }).unwrap())
+        };
+        while engine.combiner().state.lock().queued_ops < 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let f1 = engine.fsyncs();
+        drop(hold);
+        s1.join().unwrap();
+        s2.join().unwrap();
+        assert_eq!(
+            engine.fsyncs() - f1,
+            2,
+            "byte cap (4 MiB) must split two 2.5 MiB single inserts into 2 waves"
         );
     }
 
