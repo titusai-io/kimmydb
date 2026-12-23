@@ -3437,6 +3437,77 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/db/{db}/coll/{coll}/vectors/bulk:
+    parameters:
+      - $ref: "#/components/parameters/Db"
+      - $ref: "#/components/parameters/Coll"
+    post:
+      tags: [vectors]
+      operationId: putVectorsBulk
+      summary: Store client-supplied vectors for many documents in one commit.
+      description: |
+        Bulk companion to `PUT .../docs/{id}/vectors` (ADR-294). Accepts up to
+        1,000 document entries per request, each replacing all stored chunks
+        for its `_id`.
+
+        **All or nothing.** All items, duplicate `_id`s, vector widths,
+        searchability, and source document existence are checked before the
+        single atomic commit. If any document is missing or tombstoned the
+        request answers `404` and stores nothing; if any item's set is lower
+        than what this member already holds the commit aborts.
+      x-kimmy-action: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [_id, chunks]
+                properties:
+                  _id:
+                    description: The source document `_id` (JSON or Extended JSON).
+                  chunks:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [chunk, vector]
+                      properties:
+                        chunk:
+                          type: integer
+                          description: Chunk number within the document, in split order.
+                        vector:
+                          type: array
+                          items: { type: number }
+                        text:
+                          type: string
+                          description: |
+                            The text this vector was produced from. Used by the
+                            keyword half of hybrid search.
+      responses:
+        "200":
+          description: Every document's chunk set landed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [documents, stored]
+                properties:
+                  documents:
+                    type: integer
+                    description: Number of documents in the batch.
+                  stored:
+                    type: integer
+                    description: Total non-empty chunks stored across the batch.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/WrongShape" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /v1/db/{db}/coll/{coll}/vector_search:
     parameters:
       - $ref: "#/components/parameters/Db"

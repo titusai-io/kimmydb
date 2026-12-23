@@ -1048,6 +1048,12 @@ impl Engine {
                 txn.abort()?;
                 expected_docs_gen = Some(current_docs_gen);
             } else {
+                if kimmy_core::vector_meta::is_shadow(&standing.name) && chunk.removed > 0 {
+                    txn.note_vector_generation(standing.id);
+                }
+                if let Some(shadow) = chunk.shadow_thinned {
+                    txn.note_vector_generation(shadow);
+                }
                 txn.commit()?;
                 expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
             }
@@ -1066,12 +1072,6 @@ impl Engine {
             if let Some(burial) = buried {
                 let ids = self.finish_burial(db, name, burial);
                 crate::database_tombstone::Notify::Each.buried(self, db, name, &ids);
-            }
-            if kimmy_core::vector_meta::is_shadow(&standing.name) && chunk.removed > 0 {
-                self.bump_vector_generation(standing.id);
-            }
-            if let Some(shadow) = chunk.shadow_thinned {
-                self.bump_vector_generation(shadow);
             }
             if restart {
                 after = None;
@@ -2414,6 +2414,9 @@ impl Engine {
                 txn.abort()?;
                 expected_docs_gen = Some(current_docs_gen);
             } else {
+                if !found.is_empty() {
+                    txn.note_vector_generation(shadow.id);
+                }
                 txn.commit()?;
                 expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
             }
@@ -2427,7 +2430,6 @@ impl Engine {
             }
             if !found.is_empty() {
                 removed += found.len();
-                self.bump_vector_generation(shadow.id);
                 info!(
                     db,
                     shadow = name,

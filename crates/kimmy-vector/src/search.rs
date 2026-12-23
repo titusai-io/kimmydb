@@ -11,8 +11,9 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
-use kimmy_core::{DocId, Hlc, Metric, VectorRecord, similarity};
+use kimmy_core::{DocId, Hlc, Metric, VectorRecord, cosine_with_norms, similarity, vector_norm};
 use kimmy_storage::{CollectionMeta, Engine};
 
 use crate::error::{Result, VectorError};
@@ -98,6 +99,223 @@ impl Rankable for ExactCandidate {
     }
 }
 
+/// Compact, generation-pinned in-RAM cache of a collection's vectors for fast
+/// exact search without re-scanning redb or re-decoding BSON floats.
+pub(crate) struct PackedVectors {
+    data: Vec<f32>,
+    norms: Vec<f32>,
+    key_bytes: Vec<u8>,
+    key_offsets: Vec<u32>,
+    sources: Vec<DocId>,
+    chunks: Vec<u32>,
+    pub(crate) dim: usize,
+    pub(crate) generation: u64,
+    pub(crate) created: Hlc,
+    pub(crate) bytes: usize,
+}
+
+impl PackedVectors {
+    fn key_at(&self, row: usize) -> &[u8] {
+        let start = self.key_offsets[row] as usize;
+        let end = self.key_offsets[row + 1] as usize;
+        &self.key_bytes[start..end]
+    }
+
+    /// Score all packed vectors in RAM and hydrate only the winning `<= k`
+    /// rows from storage pinned to `self.generation`.
+    ///
+    /// Returns `Ok(None)` if a write moved the shadow's generation before
+    /// hydration, signalling the caller to fall back to a storage scan.
+    pub(crate) fn search_until(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &SearchOptions,
+        allowed: Option<&HashSet<DocId>>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Hit>>> {
+        if query.len() != self.dim {
+            return Ok(None);
+        }
+        // A new phase of work starts with a deadline check (ADR-266), so even
+        // warm packed searches over `< DEADLINE_STRIDE` rows honour an already-
+        // passed deadline.
+        kimmy_core::deadline::check()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(VectorError::DeadlineExceeded);
+        }
+        let query_norm =
+            if matches!(options.metric, Metric::Cosine) { vector_norm(query) } else { 0.0 };
+        let mut top: TopK<PackedCandidate> = TopK::new(options);
+        let n = self.norms.len();
+        for i in 0..n {
+            if (i + 1).is_multiple_of(DEADLINE_STRIDE) {
+                kimmy_core::deadline::check()?;
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(VectorError::DeadlineExceeded);
+                }
+            }
+            if let Some(allowed) = allowed
+                && !allowed.contains(&self.sources[i])
+            {
+                continue;
+            }
+            let vec_slice = &self.data[i * self.dim..(i + 1) * self.dim];
+            let score = match options.metric {
+                Metric::Cosine => cosine_with_norms(query, query_norm, vec_slice, self.norms[i]),
+                Metric::Dot | Metric::Euclidean => similarity(query, vec_slice, options.metric),
+            };
+            if !top.would_consider(score) {
+                continue;
+            }
+            top.offer(PackedCandidate {
+                row: i,
+                source: self.sources[i].clone(),
+                chunk: self.chunks[i],
+                score,
+            });
+        }
+        let winners = top.into_items();
+        if winners.is_empty() {
+            if engine.vector_generation(shadow.id) != self.generation {
+                return Ok(None);
+            }
+            return Ok(Some(Vec::new()));
+        }
+        let keys: Vec<&[u8]> = winners.iter().map(|c| self.key_at(c.row)).collect();
+        let Some(hydrated) =
+            engine.hydrate_vector_hits_by_keys(shadow, &keys, Some(self.generation))?
+        else {
+            return Ok(None);
+        };
+        let mut hits = Vec::with_capacity(hydrated.len());
+        for (winner, maybe_hit) in winners.into_iter().zip(hydrated) {
+            let Some(hit) = maybe_hit else {
+                // A winning row vanished or failed raw hydration despite matching
+                // generation; fall back to a storage scan rather than silently
+                // returning fewer than `k` hits.
+                return Ok(None);
+            };
+            hits.push(Hit {
+                id: hit.source,
+                score: winner.score,
+                chunk: hit.chunk,
+                text: hit.text,
+                source_oldest: hit.source_oldest,
+            });
+        }
+        Ok(Some(hits))
+    }
+}
+
+struct PackedCandidate {
+    row: usize,
+    source: DocId,
+    chunk: u32,
+    score: f32,
+}
+
+impl Rankable for PackedCandidate {
+    fn score(&self) -> f32 {
+        self.score
+    }
+
+    fn source(&self) -> &DocId {
+        &self.source
+    }
+
+    fn chunk(&self) -> u32 {
+        self.chunk
+    }
+}
+
+/// Incremental builder that piggybacks on a cold unfiltered exact scan,
+/// abandoning itself cleanly if resident bytes exceed `max_bytes`.
+struct PackedBuilder {
+    data: Vec<f32>,
+    norms: Vec<f32>,
+    key_bytes: Vec<u8>,
+    key_offsets: Vec<u32>,
+    sources: Vec<DocId>,
+    chunks: Vec<u32>,
+    dim: usize,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl PackedBuilder {
+    fn new(dim: usize, max_bytes: usize) -> Self {
+        let base = std::mem::size_of::<PackedVectors>() + std::mem::size_of::<u32>();
+        Self {
+            data: Vec::new(),
+            norms: Vec::new(),
+            key_bytes: Vec::new(),
+            key_offsets: vec![0],
+            sources: Vec::new(),
+            chunks: Vec::new(),
+            dim,
+            bytes: base,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, key: &[u8], source: DocId, chunk: u32, vector: &[f32], norm: f32) -> bool {
+        let source_heap = match &source {
+            DocId::String(s) => s.len(),
+            DocId::Binary { bytes, .. } => bytes.len(),
+            DocId::ObjectId(_) | DocId::Int64(_) | DocId::Decimal128(_) => 0,
+        };
+        let row_bytes = std::mem::size_of_val(vector)
+            + std::mem::size_of::<f32>()
+            + key.len()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<DocId>()
+            + source_heap
+            + std::mem::size_of::<u32>();
+        let next_bytes = self.bytes.saturating_add(row_bytes);
+        if next_bytes > self.max_bytes {
+            return false;
+        }
+        let next_key_len = self.key_bytes.len().saturating_add(key.len());
+        let Ok(offset) = u32::try_from(next_key_len) else {
+            return false;
+        };
+        self.data.extend_from_slice(vector);
+        self.norms.push(norm);
+        self.key_bytes.extend_from_slice(key);
+        self.key_offsets.push(offset);
+        self.sources.push(source);
+        self.chunks.push(chunk);
+        self.bytes = next_bytes;
+        true
+    }
+
+    fn finish(mut self, generation: u64, created: Hlc) -> Option<PackedVectors> {
+        if self.norms.is_empty() {
+            return None;
+        }
+        self.data.shrink_to_fit();
+        self.norms.shrink_to_fit();
+        self.key_bytes.shrink_to_fit();
+        self.key_offsets.shrink_to_fit();
+        self.sources.shrink_to_fit();
+        self.chunks.shrink_to_fit();
+        Some(PackedVectors {
+            data: self.data,
+            norms: self.norms,
+            key_bytes: self.key_bytes,
+            key_offsets: self.key_offsets,
+            sources: self.sources,
+            chunks: self.chunks,
+            dim: self.dim,
+            generation,
+            created,
+            bytes: self.bytes,
+        })
+    }
+}
+
 /// [`vector_search`], stopped at `deadline` with
 /// [`VectorError::DeadlineExceeded`] (ADR-245). For the scan that answers a
 /// search of a collection whose graph is being built: it holds a thread for
@@ -110,23 +328,51 @@ pub fn vector_search_until(
     query: &[f32],
     options: &SearchOptions,
     allowed: Option<&HashSet<DocId>>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<Hit>> {
+    let (hits, _) =
+        vector_search_and_pack_until(engine, shadow, query, options, allowed, deadline, 0)?;
+    Ok(hits)
+}
+
+/// [`vector_search_until`], optionally piggybacking [`PackedVectors`]
+/// population on an unfiltered cold scan up to `max_packed_bytes`.
+pub(crate) fn vector_search_and_pack_until(
+    engine: &Engine,
+    shadow: &CollectionMeta,
+    query: &[f32],
+    options: &SearchOptions,
+    allowed: Option<&HashSet<DocId>>,
+    deadline: Option<Instant>,
+    max_packed_bytes: usize,
+) -> Result<(Vec<Hit>, Option<PackedVectors>)> {
     struct ScanState {
         top: TopK<ExactCandidate>,
         scratch: Vec<f32>,
         read: usize,
         late: bool,
+        packed: Option<PackedBuilder>,
+        query_norm: f32,
     }
+
+    // Captured before `begin_read()` inside `scan_vectors_and_hydrate`: any
+    // write whose generation bump already happened before this read is
+    // guaranteed to be visible in the scan's read transaction.
+    let gen_before = engine.vector_generation(shadow.id);
+    let packing = allowed.is_none() && max_packed_bytes > 0 && !query.is_empty();
+    let query_norm =
+        if packing && matches!(options.metric, Metric::Cosine) { vector_norm(query) } else { 0.0 };
 
     let state = ScanState {
         top: TopK::new(options),
         scratch: Vec::with_capacity(query.len()),
         read: 0,
         late: false,
+        packed: packing.then(|| PackedBuilder::new(query.len(), max_packed_bytes)),
+        query_norm,
     };
 
-    let (late, hydrated) = engine.scan_vectors_and_hydrate(
+    let ((late, packed), hydrated) = engine.scan_vectors_and_hydrate(
         shadow,
         kimmy_storage::WalkScope::Request,
         state,
@@ -135,7 +381,7 @@ pub fn vector_search_until(
             #[cfg(test)]
             SCAN_ROWS.with(|n| n.set(n.get() + 1));
             if state.read.is_multiple_of(DEADLINE_STRIDE)
-                && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
                 state.late = true;
                 return Ok(false);
@@ -159,7 +405,25 @@ pub fn vector_search_until(
                     return Ok(true);
                 }
             }
-            let score = similarity(query, &state.scratch, options.metric);
+            let score = if let Some(builder) = state.packed.as_mut() {
+                let norm = vector_norm(&state.scratch);
+                let score = match options.metric {
+                    Metric::Cosine => {
+                        cosine_with_norms(query, state.query_norm, &state.scratch, norm)
+                    }
+                    Metric::Dot | Metric::Euclidean => {
+                        similarity(query, &state.scratch, options.metric)
+                    }
+                };
+                if !builder.push(raw.stored_key(), raw.source(), raw.chunk(), &state.scratch, norm)
+                {
+                    // Exceeded budget cap; drop builder buffers immediately.
+                    state.packed = None;
+                }
+                score
+            } else {
+                similarity(query, &state.scratch, options.metric)
+            };
             if !state.top.would_consider(score) {
                 return Ok(true);
             }
@@ -173,11 +437,18 @@ pub fn vector_search_until(
         },
         |state| {
             if state.late {
-                return Ok((true, Vec::new()));
+                return Ok(((true, None), Vec::new()));
             }
+            let packed = state.packed.and_then(|builder| {
+                if engine.vector_generation(shadow.id) == gen_before {
+                    builder.finish(gen_before, shadow.created)
+                } else {
+                    None
+                }
+            });
             let winners: Vec<(Vec<u8>, f32)> =
                 state.top.into_items().into_iter().map(|c| (c.stored_key, c.score)).collect();
-            Ok((false, winners))
+            Ok(((false, packed), winners))
         },
     )?;
 
@@ -185,16 +456,17 @@ pub fn vector_search_until(
         return Err(VectorError::DeadlineExceeded);
     }
 
-    Ok(hydrated
+    let hits = hydrated
         .into_iter()
-        .map(|(score, record)| Hit {
-            id: record.source,
+        .map(|(score, hit)| Hit {
+            id: hit.source,
             score,
-            chunk: record.chunk,
-            text: record.text,
-            source_oldest: record.source_oldest,
+            chunk: hit.chunk,
+            text: hit.text,
+            source_oldest: hit.source_oldest,
         })
-        .collect())
+        .collect();
+    Ok((hits, packed))
 }
 
 /// Whether `vector` can be scored without overflowing: its squared length,

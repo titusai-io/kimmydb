@@ -1467,10 +1467,11 @@ pub(crate) struct WriteTxn<'a> {
     /// [`tables::VECTOR_CLEANUP_DUE`] in the same commit.
     replicated_vector_chunks:
         parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
-    /// The vector collections whose rows a door of this transaction removed with no row of its own to report (an arrival
-    /// that ended a set and was not stored): their generation moves once the commit has landed, as a stored row's does
-    /// ([`Engine::report_remote_write`]).
-    vector_removed_shadows: parking_lot::Mutex<std::collections::BTreeSet<CollectionId>>,
+    /// Shadow collections whose vector generation must advance as soon as this
+    /// transaction's `redb` commit lands (before releasing `writer_gate` and
+    /// before any coalesced `wait_for_flush`), covering `write_batch`,
+    /// replicated shadow writes, sweeps, and door removals.
+    vector_generation_bumps: parking_lot::Mutex<std::collections::BTreeSet<CollectionId>>,
     /// The documents, as (collection id, key), whose stored record this transaction wrote while the side held a record
     /// or this transaction held one: [`Self::commit`] offers the records aside of each to the door
     /// (`crate::vector_aside`, AS-2). Noted by every write of the documents table ([`crate::live_count::put_record`]).
@@ -1722,10 +1723,17 @@ impl WriteTxn<'_> {
         ));
     }
 
+    /// Note that this transaction mutated vectors of `shadow`, so its
+    /// `vector_generation` bumps immediately after `redb::WriteTransaction::commit()`
+    /// succeeds, before releasing `writer_gate` and before `wait_for_flush`.
+    pub(crate) fn note_vector_generation(&self, shadow: CollectionId) {
+        self.vector_generation_bumps.lock().insert(shadow);
+    }
+
     /// Note that this transaction removed rows of the vector collection `shadow` at a door, so that its generation moves
     /// when the commit has landed: the index cache reads the generation to notice a change.
     pub(crate) fn note_vector_rows_removed(&self, shadow: CollectionId) {
-        self.vector_removed_shadows.lock().insert(shadow);
+        self.note_vector_generation(shadow);
     }
 
     /// The engine this transaction writes.
@@ -2054,8 +2062,11 @@ impl WriteTxn<'_> {
                 engine.aside_inserting.store(false, std::sync::atomic::Ordering::Release);
             }
             engine.aside_counts.add(aside_outcomes);
-            // The rows a door removed that no stored row reports: the index is told once the commit has landed, never before.
-            for shadow in std::mem::take(&mut *self.vector_removed_shadows.lock()) {
+            // Bump vector generations immediately after redb commits, before
+            // releasing `writer_gate` and before any coalesced `wait_for_flush`,
+            // so concurrent readers can never observe new shadow rows under an
+            // old generation or miss a bump on `OutcomeUnknown`.
+            for shadow in std::mem::take(&mut *self.vector_generation_bumps.lock()) {
                 engine.bump_vector_generation(shadow);
             }
             if cleanup_marked {
@@ -7002,7 +7013,7 @@ impl Engine {
             holder,
             replicated_vector_rows: Default::default(),
             replicated_vector_chunks: Default::default(),
-            vector_removed_shadows: Default::default(),
+            vector_generation_bumps: Default::default(),
             states_written: Default::default(),
             aside_rows: std::sync::atomic::AtomicI64::new(0),
             aside_docs_rows: std::sync::atomic::AtomicI64::new(0),

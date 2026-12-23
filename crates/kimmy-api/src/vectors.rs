@@ -1,5 +1,6 @@
 //! Vector configuration and search routes.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -616,6 +617,193 @@ pub struct ChunkInput {
     pub text: String,
 }
 
+/// Maximum number of documents accepted in one bulk vector ingest request.
+pub const MAX_BULK_VECTORS: usize = 1_000;
+
+/// One document's chunk set in a `POST .../vectors/bulk` request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkVectorItem {
+    #[serde(rename = "_id")]
+    pub id: Value,
+    pub chunks: Vec<ChunkInput>,
+}
+
+/// Validate one document's chunk list against `config.dim`, vector
+/// searchability, and chunk-number uniqueness.
+fn validate_chunks(chunks: &[ChunkInput], dim: usize) -> Result<(), ApiError> {
+    for chunk in chunks {
+        if chunk.vector.len() != dim {
+            return Err(ApiError::bad_request(format!(
+                "chunk {} has {} dimensions, but this collection stores {dim}",
+                chunk.chunk,
+                chunk.vector.len(),
+            )));
+        }
+        // A component too large to square in a 32-bit float (above about
+        // 1.8e19, or one that parsed to infinity) makes every distance to the
+        // vector NaN, and the graph's distance asserts against that (ADR-241).
+        if !kimmy_vector::search::searchable(&chunk.vector) {
+            return Err(ApiError::bad_request(format!(
+                "chunk {} has a vector too large to score: its squared length is not a finite \
+                 32-bit float",
+                chunk.chunk
+            )));
+        }
+    }
+    let mut numbers: Vec<u32> = chunks.iter().map(|c| c.chunk).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.len() != chunks.len() {
+        return Err(ApiError::bad_request(
+            "two chunks share a number; each chunk of a document must be numbered once",
+        ));
+    }
+    Ok(())
+}
+
+/// Build the `VectorRecord` set for one document from its source read and
+/// validated client chunks.
+fn build_client_records(
+    doc_id: &DocId,
+    read: &kimmy_storage::SourceRead,
+    config: &VectorConfig,
+    set: kimmy_core::Hlc,
+    chunks: Vec<ChunkInput>,
+) -> Vec<kimmy_core::VectorRecord> {
+    let made_of = config
+        .provider
+        .embeds_server_side()
+        .then(|| {
+            read.document.as_ref().map(|document| kimmy_storage::extract_text(document, config))
+        })
+        .flatten()
+        .map(|text| kimmy_storage::text_fingerprint(&text));
+    let made_under = (!config.provider.embeds_server_side()).then(|| config.fingerprint());
+    if chunks.is_empty() {
+        vec![kimmy_core::VectorRecord::empty_set(
+            doc_id.clone(),
+            read.stamp,
+            set,
+            None,
+            read.lives.clone(),
+            None,
+            None,
+        )]
+    } else {
+        chunks
+            .into_iter()
+            .map(|c| kimmy_core::VectorRecord {
+                source: doc_id.clone(),
+                chunk: c.chunk,
+                source_hlc: read.stamp.hlc,
+                source_node: read.stamp.node,
+                source_epoch: read.stamp.epoch,
+                source_lives: read.lives.clone(),
+                marker: false,
+                set,
+                source_oldest: read.oldest,
+                vector: c.vector,
+                text: c.text,
+                config: made_under,
+                text_fp: made_of,
+            })
+            .collect()
+    }
+}
+
+/// Store client-supplied vectors for many documents in one atomic commit
+/// (ADR-294).
+///
+/// Validates all items, checks duplicate `_id`s in the batch, reads all source
+/// documents in one read transaction (`404` all-or-nothing if any is missing
+/// or tombstoned), pre-encodes all `VectorWrite`s outside the write lock
+/// (ADR-149), and commits every document's chunk set in one atomic write
+/// transaction.
+pub async fn put_vectors_bulk(
+    State(state): State<SharedState>,
+    auth: Auth,
+    Path((db, coll)): Path<(String, String)>,
+    JsonBody(body): JsonBody<Vec<BulkVectorItem>>,
+) -> Result<Json<Value>, ApiError> {
+    let meta = authorize_write(&state, &auth, &db, &coll)?;
+
+    let Some(config) = meta.vector.clone() else {
+        return Err(ApiError::bad_request(format!(
+            "collection {coll:?} has no vector configuration; POST to \
+             /v1/db/{db}/coll/{coll}/vector to enable it"
+        )));
+    };
+
+    if body.len() > MAX_BULK_VECTORS {
+        return Err(ApiError::bad_request(format!(
+            "a bulk vector put takes at most {MAX_BULK_VECTORS} documents, got {}",
+            body.len()
+        )));
+    }
+
+    if body.is_empty() {
+        return Ok(Json(json!({ "documents": 0, "stored": 0 })));
+    }
+
+    let mut doc_ids: Vec<DocId> = Vec::with_capacity(body.len());
+    let mut seen_ids: HashSet<DocId> = HashSet::with_capacity(body.len());
+    let mut chunk_lists: Vec<Vec<ChunkInput>> = Vec::with_capacity(body.len());
+    for (i, item) in body.into_iter().enumerate() {
+        let bson_id = crate::json::json_to_bson(&item.id)
+            .map_err(|e| ApiError { message: format!("item at index {i}: {}", e.message), ..e })?;
+        let doc_id = DocId::try_from_bson(&bson_id)
+            .map_err(|e| ApiError::bad_request(format!("item at index {i}: invalid `_id`: {e}")))?;
+        kimmy_core::limits::check_id(&doc_id)
+            .map_err(|e| ApiError::bad_request(format!("item at index {i}: {e}")))?;
+        if !seen_ids.insert(doc_id.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "item at index {i}: duplicate `_id` {doc_id} in bulk vector request"
+            )));
+        }
+        validate_chunks(&item.chunks, config.dim)
+            .map_err(|e| ApiError { message: format!("item at index {i}: {}", e.message), ..e })?;
+        doc_ids.push(doc_id);
+        chunk_lists.push(item.chunks);
+    }
+
+    let source_reads = kimmy_storage::blocking(|| state.engine.read_sources(&meta, &doc_ids, &[]))?;
+    let mut reads = Vec::with_capacity(doc_ids.len());
+    for (i, (doc_id, read)) in doc_ids.iter().zip(source_reads).enumerate() {
+        let Some(read) = read.filter(|r| r.document.is_some()) else {
+            return Err(ApiError::not_found(format!(
+                "item at index {i}: no document with _id {doc_id}"
+            )));
+        };
+        reads.push(read);
+    }
+
+    let shadow = state
+        .engine
+        .vector_collection(&db, &coll)?
+        .ok_or_else(|| ApiError::not_found("vector collection is missing"))?;
+
+    // Pre-encode all VectorWrites off the async worker and outside the write
+    // lock (ADR-149), then commit every document's chunk set in one atomic txn.
+    let doc_count = doc_ids.len();
+    let stored = kimmy_storage::blocking(|| {
+        let mut writes = Vec::with_capacity(doc_count);
+        for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
+            let set = state.engine.new_vector_set();
+            let records = build_client_records(&doc_id, &read, &config, set, chunks);
+            let write = kimmy_storage::VectorWrite::encode(
+                &doc_id,
+                &kimmy_core::ChunkSource::from(&doc_id),
+                &records,
+            )?;
+            writes.push(write);
+        }
+        state.engine.put_vectors_of_a_client_many(&meta, &shadow, writes)
+    })?;
+
+    Ok(Json(json!({ "documents": doc_count, "stored": stored })))
+}
+
 /// Store vectors a client computed itself.
 ///
 /// This is what makes the `byo` provider usable. `byo` is the default — it is
@@ -1122,10 +1310,11 @@ async fn knn_joined(
             index.search_until(&state.engine, shadow, query, options, set, deadline)
         }),
         // Every stored vector scored: a walk, off the async worker (ADR-199).
+        // Uses the generation-pinned PackedVectors cache when warm (ADR-294).
         // The walk's rows tick the request's deadline (ADR-266), which this scope sets.
         Access::Exact => kimmy_storage::blocking(|| {
             let _deadline = crate::limits::deadline_scope();
-            search::vector_search(&state.engine, shadow, query, options, set)
+            state.vectors.exact_search_until(&state.engine, shadow, query, options, set, deadline)
         }),
         // No graph yet, and one is being built (ADR-245): every stored vector
         // scored, as above, but in a turn of the collection's few at once,
@@ -1232,14 +1421,9 @@ fn prepare(
     // the difference between a caller refining its query forever and a caller
     // learning that ingestion never happened — which is the whole failure mode
     // of `byo` being the default provider.
-    // One live vector is enough to know ingestion happened. Counting them
-    // decoded every vector of the collection on every search.
-    let mut any = false;
-    state.engine.for_each_doc(&shadow, kimmy_storage::WalkScope::Request, |_, _| {
-        any = true;
-        Ok(false)
-    })?;
-    if !any {
+    // One live vector is enough to know ingestion happened. Read in O(1) from
+    // `LIVE_COUNTS` (ADR-174) instead of scanning and decoding BSON on every search.
+    if state.engine.live_count(&shadow)? == 0 {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::NoVectors,
@@ -1281,15 +1465,20 @@ fn only_live(
     shadow: &kimmy_storage::CollectionMeta,
     hits: Vec<Hit>,
 ) -> Result<Vec<Hit>, ApiError> {
-    let mut live = Vec::with_capacity(hits.len());
-    for hit in hits {
-        if !made_from_what_a_walk_will_remove(shadow, hit.source_oldest)
-            && state.engine.document_stamp(source, &hit.id)?.is_some()
-        {
-            live.push(hit);
-        }
+    let surviving: Vec<Hit> = hits
+        .into_iter()
+        .filter(|hit| !made_from_what_a_walk_will_remove(shadow, hit.source_oldest))
+        .collect();
+    if surviving.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(live)
+    let ids: Vec<&DocId> = surviving.iter().map(|hit| &hit.id).collect();
+    let live_flags = state.engine.are_documents_live(source, &ids)?;
+    Ok(surviving
+        .into_iter()
+        .zip(live_flags)
+        .filter_map(|(hit, is_live)| is_live.then_some(hit))
+        .collect())
 }
 
 /// Whether a chunk of `shadow` made from cells as old as `oldest` is one the walk the shadow's row says it owes
@@ -1305,11 +1494,11 @@ fn made_from_what_a_walk_will_remove(
 }
 
 /// Turn the request into a query vector.
-async fn resolve_query_vector(
+async fn resolve_query_vector<'a>(
     state: &SharedState,
     config: &VectorConfig,
-    body: &SearchRequest,
-) -> Result<Vec<f32>, ApiError> {
+    body: &'a SearchRequest,
+) -> Result<Cow<'a, [f32]>, ApiError> {
     if let Some(vector) = &body.vector {
         // A wrong width would score against nothing and return an empty result
         // that looks like "no matches" rather than "wrong input".
@@ -1326,13 +1515,13 @@ async fn resolve_query_vector(
                  float",
             ));
         }
-        return Ok(vector.clone());
+        return Ok(Cow::Borrowed(vector.as_slice()));
     }
 
     let Some(text) = &body.query else {
         return Err(ApiError::bad_request("provide either `query` text or a `vector`"));
     };
-    embed_query_text(state, config, text).await
+    Ok(Cow::Owned(embed_query_text(state, config, text).await?))
 }
 
 /// Look up a collection's vector shadow metadata (`{coll}.__vectors`), reusing the sanctioned
@@ -3522,5 +3711,153 @@ mod tests {
             Some(false),
             "CLAIM: the put marks the collection to be checked"
         );
+    }
+
+    #[tokio::test]
+    async fn put_vectors_bulk_stores_validates_and_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        let docs = state.engine.create_collection("app", "docs").unwrap();
+        let auth = || Auth(kimmy_auth::Principal::superuser("test"));
+        let path = || ("app".to_string(), "docs".to_string());
+
+        // Without vector configuration -> 400 even for an empty batch.
+        let err =
+            put_vectors_bulk(State(state.clone()), auth(), Path(path()), JsonBody(Vec::new()))
+                .await
+                .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let cfg = VectorConfig {
+            fields: vec!["body".into()],
+            provider: ProviderConfig::Byo {},
+            dim: 2,
+            metric: Metric::Cosine,
+            chunk: ChunkConfig::default(),
+            document_prefix: None,
+            query_prefix: None,
+        };
+        state.engine.configure_vectors("app", "docs", cfg).unwrap();
+        let shadow = state.engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        // Empty batch returns {documents: 0, stored: 0}.
+        let Json(empty_res) =
+            put_vectors_bulk(State(state.clone()), auth(), Path(path()), JsonBody(Vec::new()))
+                .await
+                .unwrap();
+        assert_eq!(empty_res, json!({ "documents": 0, "stored": 0 }));
+
+        let oid = bson::oid::ObjectId::new();
+        state.engine.insert(&docs, bson::doc! { "_id": "a", "body": "one" }).unwrap();
+        state.engine.insert(&docs, bson::doc! { "_id": 2i64, "body": "two" }).unwrap();
+        state.engine.insert(&docs, bson::doc! { "_id": oid, "body": "three" }).unwrap();
+        state.engine.insert(&docs, bson::doc! { "_id": "deleted", "body": "gone" }).unwrap();
+        assert!(state.engine.delete(&docs, &DocId::String("deleted".into())).unwrap());
+
+        // Missing or tombstoned doc -> 404 all-or-nothing (nothing stored for "a").
+        let err = put_vectors_bulk(
+            State(state.clone()),
+            auth(),
+            Path(path()),
+            JsonBody(vec![
+                BulkVectorItem {
+                    id: json!("a"),
+                    chunks: vec![ChunkInput {
+                        chunk: 0,
+                        vector: vec![1.0, 0.0],
+                        text: "a0".into(),
+                    }],
+                },
+                BulkVectorItem {
+                    id: json!("deleted"),
+                    chunks: vec![ChunkInput {
+                        chunk: 0,
+                        vector: vec![0.0, 1.0],
+                        text: "d0".into(),
+                    }],
+                },
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert!(state.engine.get_vectors(&shadow, &DocId::String("a".into())).unwrap().is_empty());
+
+        // Duplicate `_id` in batch -> 400.
+        let err = put_vectors_bulk(
+            State(state.clone()),
+            auth(),
+            Path(path()),
+            JsonBody(vec![
+                BulkVectorItem {
+                    id: json!("a"),
+                    chunks: vec![ChunkInput {
+                        chunk: 0,
+                        vector: vec![1.0, 0.0],
+                        text: "a0".into(),
+                    }],
+                },
+                BulkVectorItem {
+                    id: json!("a"),
+                    chunks: vec![ChunkInput {
+                        chunk: 0,
+                        vector: vec![0.0, 1.0],
+                        text: "a1".into(),
+                    }],
+                },
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Wrong dim -> 400.
+        let err = put_vectors_bulk(
+            State(state.clone()),
+            auth(),
+            Path(path()),
+            JsonBody(vec![BulkVectorItem {
+                id: json!("a"),
+                chunks: vec![ChunkInput {
+                    chunk: 0,
+                    vector: vec![1.0, 0.0, 0.0],
+                    text: "bad".into(),
+                }],
+            }]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Happy path: string `_id` (2 chunks), integer `_id` (0 chunks empty-set), Extended JSON ObjectId (1 chunk).
+        let Json(ok) = put_vectors_bulk(
+            State(state.clone()),
+            auth(),
+            Path(path()),
+            JsonBody(vec![
+                BulkVectorItem {
+                    id: json!("a"),
+                    chunks: vec![
+                        ChunkInput { chunk: 0, vector: vec![1.0, 0.0], text: "a0".into() },
+                        ChunkInput { chunk: 1, vector: vec![0.0, 1.0], text: "a1".into() },
+                    ],
+                },
+                BulkVectorItem { id: json!(2), chunks: Vec::new() },
+                BulkVectorItem {
+                    id: json!({ "$oid": oid.to_hex() }),
+                    chunks: vec![ChunkInput {
+                        chunk: 0,
+                        vector: vec![0.6, 0.8],
+                        text: "oid0".into(),
+                    }],
+                },
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, json!({ "documents": 3, "stored": 3 }));
+        assert_eq!(state.engine.get_vectors(&shadow, &DocId::String("a".into())).unwrap().len(), 2);
+        assert!(state.engine.get_vectors(&shadow, &DocId::Int64(2)).unwrap().is_empty());
+        assert_eq!(state.engine.get_vectors(&shadow, &DocId::ObjectId(oid)).unwrap().len(), 1);
     }
 }

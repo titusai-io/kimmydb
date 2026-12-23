@@ -33364,6 +33364,55 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ---
 
+## ADR-294 — Vector fast path: generation-pinned packed f32 cache, zero-copy in-RAM HNSW re-scoring, bounded parallel build, and bulk BYO vector ingest
+
+**Status.** Accepted (0.71.0).
+
+**Context.** Vector search and client-supplied (`byo`) vector ingest spent most of their latency on avoidable storage-edge work rather than floating-point math:
+1. Every exact search re-scanned `DOCS` and re-decoded BSON float arrays from disk, even when the shadow collection had not changed since the previous query.
+2. Every fresh HNSW query fetched all candidate chunk rows from redb and ran full `serde` deserialization of each candidate's `VectorRecord` (including its 4.5 KB `"vector"` array), even though the fresh in-memory graph already held the exact `f32` slices in RAM and only the winning `<= k` rows needed text and `source_oldest`.
+3. `HnswIndex::walk` over-fetched and searched with `ef = max(k * 4, k + 10) * 4` (160 at `k = 10`) even for fresh single-chunk unfiltered collections.
+4. `prepare()` checked whether a shadow collection had any vectors by scanning and decoding a full BSON document instead of reading `LIVE_COUNTS` in O(1), `only_live()` opened `k` separate read transactions (`document_stamp`), and `resolve_query_vector()` cloned caller-supplied query vectors.
+5. Large HNSW builds ran sequentially on one thread even on multi-core hosts, and `byo` clients had no bulk endpoint to ingest vectors for many documents in one atomic commit.
+
+**Decision.**
+
+1. **8-lane SIMD-friendly similarity and lightweight raw-BSON hit hydration (`kimmy-core`, `kimmy-storage`, `kimmy-api`).**
+   - Widen `kimmy_core::similarity` (`dot`, `cosine`, `euclidean`) from 4-lane to 8-lane chunk reductions and expose `vector_norm` + `cosine_with_norms` sharing the exact same 8-lane reduction tree so exact scans, `PackedVectors`, and in-RAM HNSW re-scoring agree bit-for-bit.
+   - Add `HydratedVectorHit { source, chunk, text, source_oldest }` parsed directly from `bson::RawDocument` while skipping the `"vector"` array in O(1) via its BSON length header, and use it in `scan_vectors_and_hydrate`, `Engine::hydrate_vector_hits_by_ids` (single read transaction checking `vector_generation` after `begin_read()` for zero TOCTOU), and `Engine::score_vectors_by_ids_and_hydrate` (raw-BSON candidate scoring + lightweight winner hydration on the stale/snapshot HNSW path).
+   - Add `Engine::are_documents_live` (one read transaction, header-only `codec::doc_record_is_live`) for `only_live()`, switch `prepare()`'s emptiness check to O(1) `live_count(&shadow) == 0`, and return `Cow<'_, [f32]>` from `resolve_query_vector`.
+
+2. **Generation-pinned `PackedVectors` cache (`kimmy-vector`).**
+   - On a cold unfiltered exact search (never inside `IndexCache::access()`), piggyback building a contiguous `PackedVectors` cache (`data`, precomputed `norms`, flat `key_bytes` + `key_offsets`, `sources`, `chunks`, `dim`, `generation`, `created`, `bytes`) stored in `Entries::packed` and accounted under the existing `vector.index_cache.max_bytes` budget.
+   - Cap any single `PackedVectors` at `budget / 2` (when `budget > 0`), evict LRU `PackedEntry` before evicting any HNSW graph (and never evict an HNSW graph to admit a `PackedEntry`), and evict on `invalidate`, `forget_unless_created`, `forget_unless_shaped`, `forget_absent`, and when an HNSW graph installs for the same shadow.
+   - Zero staleness: hit only when `(created, dim, vector_generation)` all match, check deadlines every 256 rows, and hydrate winners via generation-checked `hydrate_vector_hits_by_keys` with clean fallback to `scan_vectors_and_hydrate` if a write raced.
+
+3. **Zero-copy in-RAM HNSW re-scoring and right-sized `ef` (`kimmy-vector`).**
+   - Store `points: Vec<Option<Arc<Point<'static, f32>>>>` declared **before** `graph` in `HnswIndex` (so `points` drops before `graph` with zero `Arc` retention), alongside `sources`, `chunks`, `has_multi_chunk`, and `built_generation: Option<u64>` (`Some(gen)` captured before the build walk; `None` for reloaded disk snapshots).
+   - When `built_generation == Some(engine.vector_generation(shadow.id))`, filter by `allowed`, re-score candidates directly via `point.get_v()`, rank with `TopK`, and hydrate only the winning `<= k` rows via `hydrate_vector_hits_by_ids(..., Some(built_gen))` (falling back to `score_vectors_by_ids_and_hydrate` on race, staleness, or reloaded snapshots).
+   - Right-size `ef` in `HnswIndex::walk` via internal `search_ids_with_ef` (leaving `search_keys` unchanged for reachability self-probes): unfiltered fresh single-chunk uses `width = (k * 2).max(16)` and `ef = (k * 8).max(80).max(width)`; unfiltered multi-chunk or stale keeps `walk_width(k, false)` with `ef = (k * 8).max(80).max(width)`; filtered searches preserve adaptive `filtered_width` / `retry_width` / `FILTERED_WIDTH_CAP = 8_000` with `ef = width.max(80)`.
+
+4. **Bounded parallel HNSW build without `rayon` (`kimmy-vector`).**
+   - Keep insertion sequential below `PARALLEL_BUILD_MIN_VECTORS = 500` so small-fixture graphs stay deterministic.
+   - At `>= 500` vectors, seed point `0` sequentially, then run `std::thread::scope` with `available_parallelism().saturating_sub(1).clamp(1, 4)` workers claiming 16-point chunks via `AtomicUsize`, checking `engine.check_walk(WalkScope::Background)` and a shared stop flag on every chunk, dropping the flat vector buffer immediately after insertion before `link_cut_off` and the 128-probe reachability check.
+
+5. **Bulk BYO vector ingest (`POST /v1/db/{db}/coll/{coll}/vectors/bulk`).**
+   - Add `Engine::read_sources` (one read transaction) and `Engine::put_vectors_of_a_client_many` (one atomic `write_batch(WriterHolder::Embedding)` calling `scope.put_vectors_of_a_client` per item; aborts whole transaction with `DocumentNotHere` if any item hits `Put::Lower`).
+   - Expose `POST /v1/db/{db}/coll/{coll}/vectors/bulk` (`Action::Write`, max 1,000 items, `#[serde(deny_unknown_fields)]` on `BulkVectorItem { _id, chunks }`), validating all items and duplicate `_id`s up front, pre-encoding all `VectorWrite`s outside the write lock (ADR-149), and returning `{"documents": N, "stored": M}`.
+
+**Why.** Eliminates redundant BSON decoding, redundant redb read transactions, and per-document commit overhead across both exact and approximate vector paths with zero storage schema change (Schema 17), zero cluster protocol change (Protocol 8), zero new Prometheus metrics or error codes, and zero new external dependencies.
+
+**Alternatives rejected.**
+- *Pulling in `rayon` and `hnsw_rs::parallel_insert`:* adds a global thread-pool dependency and risks saturating every core on small nodes; `std::thread::scope` capped at `min(cores - 1, 4)` achieves the same build speedup with bounded CPU headroom and cooperative stop checks.
+- *Populating `PackedVectors` inside `IndexCache::access()`:* would charge memory on access checks even before an exact search runs and violate the zero-byte budget invariant of `TooSmall` verdicts.
+- *Serving stale HNSW scores from RAM without checking `vector_generation`:* would violate ADR-022's guarantee that updated vectors are re-scored from storage.
+
+**Costs.**
+- `HnswIndex` holds one `Vec<Option<Arc<Point>>>` plus `sources` and `chunks` for in-process builds (negligible relative to the graph's ~5 KB/node bookkeeping).
+- `PackedVectors` shares `vector.index_cache.max_bytes` (capped at `budget / 2` per collection) and yields its space immediately whenever an HNSW graph needs budget or installs for the same collection.
+
+---
+
 ## ADR-295 — Local insert fast path (`BulkWriteTables` / fresh `Field` compact encoder) and multi-writer single-transaction group commit (`WriteCombiner`)
 
 **Status:** accepted, for 0.71.0. Amends [ADR-291](#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode).

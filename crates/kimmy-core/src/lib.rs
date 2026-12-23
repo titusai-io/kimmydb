@@ -72,6 +72,9 @@ pub use swap::{
 };
 pub use validator::{ValidationAction, ValidationLevel, ValidatorSpec};
 pub use vector_meta::{ChunkConfig, Metric, ProviderConfig, VectorConfig};
-pub use vector_record::{ChunkSource, SetHead, SourceVersion, Unstamped, VectorRecord, similarity};
+pub use vector_record::{
+    ChunkSource, SetHead, SourceVersion, Unstamped, VectorRecord, cosine_with_norms, similarity,
+    vector_norm,
+};
 pub use vector_removal::{RefusalCause, RefusedRow, Removal, RemovalRecord, RemovedRow, SetRank};
 pub use version::VersionVector;

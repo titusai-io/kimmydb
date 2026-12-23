@@ -2040,6 +2040,38 @@ async fn every_documented_operation_answers_as_the_specification_says() {
     .await;
     c.check("GET", doc_vectors_t, doc_vectors, Some(&root), None, 200).await;
 
+    let vectors_bulk = "/v1/db/shop/coll/orders/vectors/bulk";
+    let vectors_bulk_t = "/v1/db/{db}/coll/{coll}/vectors/bulk";
+    let bulk_res = c
+        .check(
+            "POST",
+            vectors_bulk_t,
+            vectors_bulk,
+            Some(&root),
+            Some(json!([
+                {
+                    "_id": "a",
+                    "chunks": [{ "chunk": 0, "vector": [1.0, 0.0, 0.0], "text": "a small blue widget" }]
+                }
+            ])),
+            200,
+        )
+        .await;
+    assert_eq!(bulk_res["documents"], 1, "expected 1 document stored: {bulk_res}");
+    assert_eq!(bulk_res["stored"], 1, "expected 1 chunk stored: {bulk_res}");
+    c.check(
+        "POST",
+        vectors_bulk_t,
+        vectors_bulk,
+        Some(&root),
+        Some(json!([
+            { "_id": "a", "chunks": [{ "chunk": 0, "vector": [1.0, 0.0, 0.0] }] },
+            { "_id": "a", "chunks": [{ "chunk": 0, "vector": [1.0, 0.0, 0.0] }] }
+        ])),
+        400,
+    )
+    .await;
+
     let hits = c
         .check(
             "POST",

@@ -316,6 +316,7 @@ fn timed_routes() -> Router<SharedState> {
                 .put(crate::vectors::put_document_vectors)
                 .delete(crate::vectors::delete_document_vectors),
         )
+        .route("/v1/db/{db}/coll/{coll}/vectors/bulk", post(crate::vectors::put_vectors_bulk))
         .route("/v1/db/{db}/coll/{coll}/vector_search", post(crate::vectors::vector_search))
         .route("/v1/db/{db}/coll/{coll}/hybrid_search", post(crate::vectors::hybrid_search))
 }

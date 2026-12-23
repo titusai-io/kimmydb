@@ -1163,6 +1163,38 @@ impl crate::Engine {
         })
     }
 
+    /// Store client-supplied vector sets for multiple documents of `parent` in
+    /// one atomic commit.
+    ///
+    /// All-or-nothing: every item runs through
+    /// [`WriteScope::put_vectors_of_a_client`] inside one `write_batch`, so if
+    /// any item is lower than the set held (`Put::Lower`), the entire
+    /// transaction aborts and returns [`StorageError::DocumentNotHere`].
+    /// Empty-set items (delete facts) do not contribute to the returned chunk
+    /// count.
+    pub fn put_vectors_of_a_client_many(
+        &self,
+        parent: &CollectionMeta,
+        shadow: &CollectionMeta,
+        items: Vec<VectorWrite>,
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        self.write_batch(WriterHolder::Embedding, |scope| {
+            let mut total_stored = 0usize;
+            for write in items {
+                let source = write.document.clone();
+                let is_empty = write.is_empty_set;
+                let stored = scope.put_vectors_of_a_client(parent, shadow, &source, write)?;
+                if !is_empty {
+                    total_stored += stored;
+                }
+            }
+            Ok(total_stored)
+        })
+    }
+
     /// A client's delete of the vectors of `source`, a document of `parent`, read against the stored record of the
     /// document, once, under the writer:
     ///
@@ -1305,7 +1337,8 @@ impl crate::Engine {
     /// Scan every valid non-empty vector in `shadow` via a zero-allocation
     /// raw-BSON view, then hydrate only the winning keys selected by `select`
     /// inside the **same** read transaction (zero TOCTOU between scoring and
-    /// hydration).
+    /// hydration) via lightweight raw-BSON ([`HydratedVectorHit`]), skipping
+    /// the `"vector"` array in O(1).
     ///
     /// Empty-set records are silently skipped. Malformed documents in the
     /// shadow collection are logged at `warn` and skipped rather than failing
@@ -1317,7 +1350,7 @@ impl crate::Engine {
         mut state: S,
         mut visit: F,
         select: H,
-    ) -> Result<(O, Vec<(K, VectorRecord)>)>
+    ) -> Result<(O, Vec<(K, HydratedVectorHit)>)>
     where
         F: FnMut(&mut S, &RawVector<'_>) -> Result<bool>,
         H: FnOnce(S) -> Result<(O, Vec<(Vec<u8>, K)>)>,
@@ -1346,8 +1379,121 @@ impl crate::Engine {
             let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
                 continue;
             };
-            if let Some(record) = hydrate_vector_record(&shadow.name, &key_bytes, body) {
-                hydrated.push((meta, record));
+            if let Some(hit) = hydrate_vector_hit(&shadow.name, &key_bytes, body) {
+                hydrated.push((meta, hit));
+            }
+        }
+        Ok((output, hydrated))
+    }
+
+    /// Hydrate lightweight hit metadata (`source`, `chunk`, `text`,
+    /// `source_oldest`) for a bounded batch of stored chunk `_id`s in a single
+    /// read transaction, skipping each record's `"vector"` array in O(1).
+    ///
+    /// When `expected_generation` is `Some(expected)`, verifies
+    /// `self.vector_generation(shadow.id) == expected` **after** opening the
+    /// read transaction (zero TOCTOU): returns `Ok(None)` if a write moved the
+    /// generation so callers can fall back to storage re-scoring.
+    pub fn hydrate_vector_hits_by_ids(
+        &self,
+        shadow: &CollectionMeta,
+        ids: &[DocId],
+        expected_generation: Option<u64>,
+    ) -> Result<Option<Vec<Option<HydratedVectorHit>>>> {
+        if ids.is_empty() {
+            if expected_generation.is_some_and(|g| self.vector_generation(shadow.id) != g) {
+                return Ok(None);
+            }
+            return Ok(Some(Vec::new()));
+        }
+        let encoded: Vec<Vec<u8>> =
+            ids.iter().map(crate::docs::doc_key).collect::<Result<Vec<_>>>()?;
+        let key_slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        self.hydrate_vector_hits_by_keys(shadow, &key_slices, expected_generation)
+    }
+
+    /// [`Self::hydrate_vector_hits_by_ids`] over pre-encoded `DOCS` keys
+    /// (`RawVector::stored_key`).
+    pub fn hydrate_vector_hits_by_keys(
+        &self,
+        shadow: &CollectionMeta,
+        keys: &[&[u8]],
+        expected_generation: Option<u64>,
+    ) -> Result<Option<Vec<Option<HydratedVectorHit>>>> {
+        if keys.is_empty() {
+            if expected_generation.is_some_and(|g| self.vector_generation(shadow.id) != g) {
+                return Ok(None);
+            }
+            return Ok(Some(Vec::new()));
+        }
+        let txn = self.db().begin_read()?;
+        if expected_generation.is_some_and(|g| self.vector_generation(shadow.id) != g) {
+            return Ok(None);
+        }
+        let docs = txn.open_table(crate::tables::DOCS)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let Some(raw) = docs.get((shadow.id.0, key))? else {
+                out.push(None);
+                continue;
+            };
+            let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
+                out.push(None);
+                continue;
+            };
+            out.push(hydrate_vector_hit(&shadow.name, key, body));
+        }
+        Ok(Some(out))
+    }
+
+    /// Score a bounded batch of candidate vector `_id`s in a single read
+    /// transaction using zero-allocation raw-BSON parsing, then hydrate only
+    /// the winning keys selected by `select` inside the **same** read
+    /// transaction via lightweight raw-BSON ([`HydratedVectorHit`]).
+    pub fn score_vectors_by_ids_and_hydrate<S, O, K, F, H>(
+        &self,
+        shadow: &CollectionMeta,
+        ids: &[DocId],
+        mut state: S,
+        mut visit: F,
+        select: H,
+    ) -> Result<(O, Vec<(K, HydratedVectorHit)>)>
+    where
+        F: FnMut(&mut S, &RawVector<'_>) -> Result<bool>,
+        H: FnOnce(S) -> Result<(O, Vec<(Vec<u8>, K)>)>,
+    {
+        if ids.is_empty() {
+            let (output, _) = select(state)?;
+            return Ok((output, Vec::new()));
+        }
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(crate::tables::DOCS)?;
+        for id in ids {
+            let key = crate::docs::doc_key(id)?;
+            let Some(raw) = docs.get((shadow.id.0, key.as_slice()))? else {
+                continue;
+            };
+            let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
+                continue;
+            };
+            let Some(raw_vec) = parse_or_warn_raw_vector(&shadow.name, &key, body) else {
+                continue;
+            };
+            if !visit(&mut state, &raw_vec)? {
+                break;
+            }
+        }
+        let (output, selected) = select(state)?;
+        let mut hydrated = Vec::with_capacity(selected.len());
+        for (key_bytes, meta) in selected {
+            let Some(raw) = docs.get((shadow.id.0, key_bytes.as_slice()))? else {
+                continue;
+            };
+            let Some(body) = crate::codec::doc_record_live_body(raw.value())? else {
+                continue;
+            };
+            if let Some(hit) = hydrate_vector_hit(&shadow.name, &key_bytes, body) {
+                hydrated.push((meta, hit));
             }
         }
         Ok((output, hydrated))
@@ -2207,6 +2353,16 @@ impl RawDocId<'_> {
     }
 }
 
+/// Lightweight metadata for a winning vector search hit, parsed directly from
+/// raw BSON without deserializing the `"vector"` float array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HydratedVectorHit {
+    pub source: DocId,
+    pub chunk: u32,
+    pub text: String,
+    pub source_oldest: Option<Hlc>,
+}
+
 /// Zero-allocation borrowed view of a validated, non-empty [`VectorRecord`]
 /// stored as raw BSON bytes in a shadow collection's `DOCS` table.
 pub struct RawVector<'a> {
@@ -2497,6 +2653,26 @@ fn parse_or_warn_raw_vector<'a>(
     }
 }
 
+fn hydrate_vector_hit(
+    shadow_name: &str,
+    key_bytes: &[u8],
+    body: &[u8],
+) -> Option<HydratedVectorHit> {
+    match parse_raw_vector_parts(key_bytes, body) {
+        Ok(Some(parts)) => Some(HydratedVectorHit {
+            source: parts.raw.source(),
+            chunk: parts.raw.chunk(),
+            text: parts.text.to_owned(),
+            source_oldest: parts.source_oldest,
+        }),
+        Ok(None) => None,
+        Err(e) => {
+            warn_malformed_vector(shadow_name, key_bytes, body, &e);
+            None
+        }
+    }
+}
+
 fn hydrate_vector_record(shadow_name: &str, key_bytes: &[u8], body: &[u8]) -> Option<VectorRecord> {
     match bson::deserialize_from_slice::<VectorRecord>(body) {
         // An empty set stands for a document with no vectors: no reader shows it.
@@ -2543,48 +2719,53 @@ fn mark_field(seen: &mut u16, bit: u16, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_raw_hlc(doc: &bson::RawDocument) -> Result<()> {
-    let mut has_wall = false;
-    let mut has_counter = false;
+fn parse_raw_hlc(doc: &bson::RawDocument) -> Result<Hlc> {
+    let mut wall_ms: Option<u64> = None;
+    let mut counter: Option<u16> = None;
     for elem in doc.iter_elements() {
         let elem = elem.map_err(|e| StorageError::Corrupt(format!("corrupt hlc bson: {e}")))?;
         match elem.key().as_str() {
             "wall_ms" => {
-                if has_wall {
+                if wall_ms.is_some() {
                     return Err(StorageError::Corrupt("duplicate hlc.wall_ms".into()));
                 }
-                match elem
+                let v = match elem
                     .value()
                     .map_err(|e| StorageError::Corrupt(format!("corrupt hlc.wall_ms: {e}")))?
                 {
-                    bson::raw::RawBsonRef::Int64(v) if v >= 0 => {}
-                    bson::raw::RawBsonRef::Int32(v) if v >= 0 => {}
-                    _ => return Err(StorageError::Corrupt("invalid hlc.wall_ms".into())),
+                    bson::raw::RawBsonRef::Int64(v) => u64::try_from(v).ok(),
+                    bson::raw::RawBsonRef::Int32(v) => u64::try_from(v).ok(),
+                    _ => None,
                 }
-                has_wall = true;
+                .ok_or_else(|| StorageError::Corrupt("invalid hlc.wall_ms".into()))?;
+                wall_ms = Some(v);
             }
             "counter" => {
-                if has_counter {
+                if counter.is_some() {
                     return Err(StorageError::Corrupt("duplicate hlc.counter".into()));
                 }
-                match elem
+                let v = match elem
                     .value()
                     .map_err(|e| StorageError::Corrupt(format!("corrupt hlc.counter: {e}")))?
                 {
-                    bson::raw::RawBsonRef::Int32(v) if u16::try_from(v).is_ok() => {}
-                    bson::raw::RawBsonRef::Int64(v) if u16::try_from(v).is_ok() => {}
-                    _ => return Err(StorageError::Corrupt("invalid hlc.counter".into())),
+                    bson::raw::RawBsonRef::Int32(v) => u16::try_from(v).ok(),
+                    bson::raw::RawBsonRef::Int64(v) => u16::try_from(v).ok(),
+                    _ => None,
                 }
-                has_counter = true;
+                .ok_or_else(|| StorageError::Corrupt("invalid hlc.counter".into()))?;
+                counter = Some(v);
             }
             _ => {}
         }
     }
-    if has_wall && has_counter {
-        Ok(())
-    } else {
-        Err(StorageError::Corrupt("missing hlc fields".into()))
+    match (wall_ms, counter) {
+        (Some(wall_ms), Some(counter)) => Ok(Hlc::new(wall_ms, counter)),
+        _ => Err(StorageError::Corrupt("missing hlc fields".into())),
     }
+}
+
+fn validate_raw_hlc(doc: &bson::RawDocument) -> Result<()> {
+    parse_raw_hlc(doc).map(|_| ())
 }
 
 fn validate_raw_epoch(val: bson::raw::RawBsonRef<'_>) -> Result<()> {
@@ -2787,6 +2968,12 @@ fn parse_raw_doc_id(doc: &bson::RawDocument) -> Result<RawDocId<'_>> {
     }
 }
 
+struct RawVectorParts<'a> {
+    raw: RawVector<'a>,
+    text: &'a str,
+    source_oldest: Option<Hlc>,
+}
+
 /// Parse and validate a raw BSON document as a [`VectorRecord`] in a single
 /// pass with zero allocations.
 ///
@@ -2794,6 +2981,13 @@ fn parse_raw_doc_id(doc: &bson::RawDocument) -> Result<RawDocId<'_>> {
 /// `Ok(Some(RawVector))` for a valid non-empty vector record, and `Err(...)`
 /// for any document that does not conform to [`VectorRecord`]'s schema.
 fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<RawVector<'a>>> {
+    Ok(parse_raw_vector_parts(stored_key, body)?.map(|parts| parts.raw))
+}
+
+fn parse_raw_vector_parts<'a>(
+    stored_key: &'a [u8],
+    body: &'a [u8],
+) -> Result<Option<RawVectorParts<'a>>> {
     let raw_doc = bson::RawDocument::from_bytes(body)
         .map_err(|e| StorageError::Corrupt(format!("corrupt BSON document: {e}")))?;
 
@@ -2802,6 +2996,8 @@ fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<R
     let mut source: Option<RawDocId<'a>> = None;
     let mut chunk: Option<u32> = None;
     let mut vector: Option<&'a bson::RawArray> = None;
+    let mut text: Option<&'a str> = None;
+    let mut source_oldest: Option<Hlc> = None;
 
     for elem in raw_doc.iter_elements() {
         let elem = elem.map_err(|e| StorageError::Corrupt(format!("corrupt BSON element: {e}")))?;
@@ -2919,9 +3115,13 @@ fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<R
             }
             "text" => {
                 mark_field(&mut seen, VF_TEXT, "text")?;
-                if elem.element_type() != bson::spec::ElementType::String {
+                let bson::raw::RawBsonRef::String(s) = elem
+                    .value()
+                    .map_err(|e| StorageError::Corrupt(format!("corrupt `text`: {e}")))?
+                else {
                     return Err(StorageError::Corrupt("`text` must be a string".into()));
-                }
+                };
+                text = Some(s);
             }
             "config" => {
                 mark_field(&mut seen, VF_CONFIG, "config")?;
@@ -2940,8 +3140,12 @@ fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<R
                     .value()
                     .map_err(|e| StorageError::Corrupt(format!("corrupt `source_oldest`: {e}")))?
                 {
-                    bson::raw::RawBsonRef::Null => {}
-                    bson::raw::RawBsonRef::Document(doc) => validate_raw_hlc(doc)?,
+                    bson::raw::RawBsonRef::Null => {
+                        source_oldest = None;
+                    }
+                    bson::raw::RawBsonRef::Document(doc) => {
+                        source_oldest = Some(parse_raw_hlc(doc)?);
+                    }
                     _ => {
                         return Err(StorageError::Corrupt(
                             "`source_oldest` must be null or a document".into(),
@@ -2986,12 +3190,16 @@ fn parse_raw_vector<'a>(stored_key: &'a [u8], body: &'a [u8]) -> Result<Option<R
         }
     }
 
-    Ok(Some(RawVector {
-        stored_key,
-        stored_id_str,
-        source: source.expect("VF_SOURCE checked"),
-        chunk: chunk.expect("VF_CHUNK checked"),
-        vector,
+    Ok(Some(RawVectorParts {
+        raw: RawVector {
+            stored_key,
+            stored_id_str,
+            source: source.expect("VF_SOURCE checked"),
+            chunk: chunk.expect("VF_CHUNK checked"),
+            vector,
+        },
+        text: text.expect("VF_TEXT checked"),
+        source_oldest,
     }))
 }
 
@@ -4954,5 +5162,193 @@ mod tests {
         assert!(batch[3].is_none());
         assert!(batch[4].is_none());
         assert_eq!(batch[5].as_ref().map(|r| r.text.as_str()), Some("four"));
+    }
+
+    #[test]
+    fn hydrate_vector_hits_by_ids_checks_generation_and_parses_metadata() {
+        let (engine, shadow, _dir) = with_vectors();
+        let a = DocId::Int64(1);
+        let b = DocId::Int64(2);
+        let mut r1 = record(0, 10, "alpha");
+        r1.source = a.clone();
+        r1.source_oldest = Some(Hlc::new(9, 3));
+        let mut r2 = record(1, 10, "beta");
+        r2.source = b.clone();
+        r2.source_oldest = None;
+        engine.put_vectors(&shadow, &a, &[r1]).unwrap();
+        engine.put_vectors(&shadow, &b, &[r2]).unwrap();
+
+        let generation = engine.vector_generation(shadow.id);
+        let id_a = VectorRecord::id(&ChunkSource::from(&a), 0);
+        let id_b = VectorRecord::id(&ChunkSource::from(&b), 1);
+        let id_missing = DocId::String("missing#0".into());
+
+        // Matching generation hydrates lightweight hits in order.
+        let hits = engine
+            .hydrate_vector_hits_by_ids(
+                &shadow,
+                &[id_missing.clone(), id_a.clone(), id_b.clone()],
+                Some(generation),
+            )
+            .unwrap()
+            .expect("matching generation returns Some");
+        assert_eq!(hits.len(), 3);
+        assert!(hits[0].is_none());
+        assert_eq!(
+            hits[1],
+            Some(HydratedVectorHit {
+                source: a.clone(),
+                chunk: 0,
+                text: "alpha".into(),
+                source_oldest: Some(Hlc::new(9, 3)),
+            })
+        );
+        assert_eq!(
+            hits[2],
+            Some(HydratedVectorHit {
+                source: b.clone(),
+                chunk: 1,
+                text: "beta".into(),
+                source_oldest: None,
+            })
+        );
+
+        // Stale generation returns Ok(None) so callers fall back cleanly.
+        assert!(
+            engine
+                .hydrate_vector_hits_by_ids(&shadow, &[id_a], Some(generation.wrapping_add(1)))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn are_documents_live_and_read_sources_batch_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("app", "docs").unwrap();
+        let a = DocId::String("a".into());
+        let b = DocId::String("b".into());
+        let missing = DocId::String("missing".into());
+        engine.insert(&coll, bson::doc! { "_id": "a", "body": "hello" }).unwrap();
+        engine.insert(&coll, bson::doc! { "_id": "b", "body": "world" }).unwrap();
+        assert!(engine.delete(&coll, &b).unwrap());
+
+        assert_eq!(
+            engine.are_documents_live(&coll, &[&a, &b, &missing]).unwrap(),
+            vec![true, false, false]
+        );
+        let sources = engine.read_sources(&coll, &[a.clone(), b.clone(), missing], &[]).unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(sources[0].as_ref().and_then(|s| s.document.as_ref()).is_some());
+        assert!(sources[1].as_ref().is_some_and(|s| s.document.is_none()));
+        assert!(sources[2].is_none());
+    }
+
+    #[test]
+    fn put_vectors_of_a_client_many_is_atomic_on_lower_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        engine.create_collection("app", "docs").unwrap();
+        let parent = engine.configure_vectors("app", "docs", config(2)).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        let d1 = DocId::Int64(1);
+        let d2 = DocId::Int64(2);
+        engine.insert(&parent, bson::doc! { "_id": 1i64, "body": "one" }).unwrap();
+        engine.insert(&parent, bson::doc! { "_id": 2i64, "body": "two" }).unwrap();
+
+        let s1 = engine.read_source(&parent, &d1, &[]).unwrap().unwrap();
+        let s2 = engine.read_source(&parent, &d2, &[]).unwrap().unwrap();
+
+        // Store a high set for d2 first.
+        let mut r2_hi = record(0, s2.stamp.hlc.wall_ms + 10_000, "d2-hi");
+        r2_hi.source = d2.clone();
+        r2_hi.source_node = s2.stamp.node;
+        r2_hi.source_epoch = s2.stamp.epoch;
+        r2_hi.source_oldest = s2.oldest;
+        engine.put_vectors_of_a_client(&parent, &shadow, &d2, &[r2_hi]).unwrap();
+
+        // Now submit a batch where d1 is valid, but d2 is LOWER than the held set.
+        let mut r1 = record(0, s1.stamp.hlc.wall_ms, "d1-ok");
+        r1.source = d1.clone();
+        r1.source_hlc = s1.stamp.hlc;
+        r1.source_node = s1.stamp.node;
+        r1.source_epoch = s1.stamp.epoch;
+        r1.source_oldest = s1.oldest;
+        r1.set = engine.new_vector_set();
+
+        let mut r2_lo = record(0, 1, "d2-lo");
+        r2_lo.source = d2.clone();
+        r2_lo.source_node = s2.stamp.node;
+        r2_lo.source_epoch = s2.stamp.epoch;
+        r2_lo.source_oldest = s2.oldest;
+        r2_lo.set = engine.new_vector_set();
+
+        let w1 = VectorWrite::encode(&d1, &ChunkSource::from(&d1), &[r1]).unwrap();
+        let w2 = VectorWrite::encode(&d2, &ChunkSource::from(&d2), &[r2_lo]).unwrap();
+        let err = engine.put_vectors_of_a_client_many(&parent, &shadow, vec![w1, w2]).unwrap_err();
+        assert!(matches!(err, StorageError::DocumentNotHere { .. }), "unexpected err: {err}");
+        // All-or-nothing: d1's write was aborted too!
+        assert!(engine.get_vectors(&shadow, &d1).unwrap().is_empty());
+        assert_eq!(engine.get_vectors(&shadow, &d2).unwrap()[0].text, "d2-hi");
+    }
+
+    #[test]
+    fn vector_generation_bumps_before_coalesced_wait_for_flush_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            std::sync::Arc::new(crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        engine.create_collection("app", "docs").unwrap();
+        engine.configure_vectors("app", "docs", config(2)).unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+
+        let source = DocId::Int64(1);
+        let initial = record(0, 10, "before");
+        engine.put_vectors(&shadow, &source, &[initial]).unwrap();
+        let gen_before = engine.vector_generation(shadow.id);
+
+        // Hold the coalesced barrier open for 500ms so `put_vectors` commits in redb
+        // and releases `writer_gate` long before `wait_for_flush` returns.
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(500));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let engine = std::sync::Arc::clone(&engine);
+            let shadow = shadow.clone();
+            let source = source.clone();
+            let done = std::sync::Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut updated = record(0, 20, "after");
+                updated.source = source.clone();
+                let res = engine.put_vectors(&shadow, &source, &[updated]);
+                done.store(true, std::sync::atomic::Ordering::Release);
+                res
+            })
+        };
+
+        // Poll until the committed row is visible to readers; at that exact instant,
+        // `vector_generation` must ALREADY have bumped even though `put_vectors` is
+        // still blocked inside `wait_for_flush`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_visible_before_return = false;
+        while std::time::Instant::now() < deadline {
+            let rows = engine.get_vectors(&shadow, &source).unwrap();
+            if rows.first().is_some_and(|r| r.text == "after") {
+                assert!(
+                    engine.vector_generation(shadow.id) > gen_before,
+                    "vector_generation must bump before writer_gate release / wait_for_flush"
+                );
+                if !done.load(std::sync::atomic::Ordering::Acquire) {
+                    saw_visible_before_return = true;
+                }
+                break;
+            }
+            std::thread::yield_now();
+        }
+        writer.join().unwrap().unwrap();
+        assert!(
+            saw_visible_before_return,
+            "expected to observe the committed row while put_vectors was still waiting on the coalesced barrier"
+        );
     }
 }

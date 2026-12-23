@@ -134,9 +134,6 @@ pub struct WriteScope<'a> {
     /// an entry, or a consumer position, which produces none. A scope that
     /// wrote nothing is aborted, not committed.
     wrote: bool,
-    /// Shadow collections whose vectors this scope changed, each once, for
-    /// the generation bump that follows the commit.
-    vector_generations: Vec<CollectionId>,
     /// Shadow collections whose chunk ids this scope moved, each once, counted
     /// in the commit itself (`crate::vectors::bump_vector_renames`).
     vector_renames: Vec<CollectionId>,
@@ -323,11 +320,10 @@ impl WriteScope<'_> {
     }
 
     /// Note that this scope changed a shadow collection's vectors, so
-    /// `write_batch` bumps its generation once the commit has landed.
+    /// [`WriteTxn::commit`] bumps its generation immediately after `redb`
+    /// commits (before releasing `writer_gate` and before `wait_for_flush`).
     pub(crate) fn touch_vector_generation(&mut self, shadow: CollectionId) {
-        if !self.vector_generations.contains(&shadow) {
-            self.vector_generations.push(shadow);
-        }
+        self.txn.note_vector_generation(shadow);
     }
 
     /// Note that this scope moved a shadow collection's chunks to other ids,
@@ -728,6 +724,27 @@ impl Engine {
             }
             None => Ok(None),
         }
+    }
+
+    /// Whether each document in `ids` is currently live (present and not
+    /// tombstoned), answered in a single read transaction from record headers
+    /// without copying or decoding document bodies.
+    pub fn are_documents_live(&self, coll: &CollectionMeta, ids: &[&DocId]) -> Result<Vec<bool>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let mut live = Vec::with_capacity(ids.len());
+        for id in ids {
+            let key = doc_key(id)?;
+            let is_live = match docs.get((coll.id.0, key.as_slice()))? {
+                Some(raw) => codec::doc_record_is_live(raw.value())?,
+                None => false,
+            };
+            live.push(is_live);
+        }
+        Ok(live)
     }
 
     pub fn count(&self, coll: &CollectionMeta, scope: WalkScope) -> Result<u64> {
@@ -1784,7 +1801,6 @@ impl Engine {
             txn,
             entries: Vec::new(),
             wrote: false,
-            vector_generations: Vec::new(),
             vector_renames: Vec::new(),
             poisoned: None,
         };
@@ -1795,9 +1811,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        let WriteScope {
-            txn, entries, wrote, vector_generations, vector_renames, poisoned, ..
-        } = scope;
+        let WriteScope { txn, entries, wrote, vector_renames, poisoned, .. } = scope;
         if let Some(first) = poisoned {
             // The closure answered `Ok` over a failed write. What the
             // transaction holds is not a state that ever existed, and it
@@ -1814,11 +1828,6 @@ impl Engine {
             return Err(e);
         }
         txn.commit()?;
-        // Committed, so a build that reads the new generation now reads the
-        // new chunks with it; before the commit it would not have.
-        for shadow in vector_generations {
-            self.bump_vector_generation(shadow);
-        }
         self.publish(entries);
         Ok(value)
     }
@@ -2099,6 +2108,9 @@ impl Engine {
                     // The entry joins this member's oplog.
                     let released = crate::engine::append_oplog_at(txn, entry, position)?;
                     self.witness(&entry.stamp);
+                    if kimmy_core::vector_meta::is_shadow(&coll.name) {
+                        txn.note_vector_generation(coll.id);
+                    }
                     return Ok(RemoteApplied::Applied {
                         id,
                         violations: Vec::new(),
@@ -2299,6 +2311,9 @@ impl Engine {
         let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
 
         Self::note_append_only_replicated_mutation(txn, coll, entry, position);
+        if kimmy_core::vector_meta::is_shadow(&coll.name) {
+            txn.note_vector_generation(coll.id);
+        }
 
         Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }
@@ -2896,6 +2911,9 @@ impl Engine {
             self.mark_if_left_without_a_vector_in_txn(txn, coll, &id)?;
         }
         Self::note_append_only_replicated_mutation(txn, coll, entry, position);
+        if kimmy_core::vector_meta::is_shadow(&coll.name) {
+            txn.note_vector_generation(coll.id);
+        }
         Ok(RemoteApplied::Applied { id, violations, unkeyed, released })
     }
 
@@ -2970,11 +2988,9 @@ impl Engine {
         violations: &[index::UniqueViolation],
         unkeyed: &[OplogEntry],
     ) -> Result<Vec<OplogEntry>> {
-        // Ahead of the violation work, which can fail: a report that errors
-        // out is still a write that landed, and the index must hear of it.
-        if kimmy_core::vector_meta::is_shadow(&coll.name) {
-            self.bump_vector_generation(coll.id);
-        }
+        // Note: `vector_generation` for shadow collections was already bumped
+        // inside `WriteTxn::commit()` immediately after redb committed (before
+        // releasing `writer_gate` and before `wait_for_flush`).
         let mut published = Vec::with_capacity(1 + violations.len());
         published.push(entry.clone());
         for violation in violations {

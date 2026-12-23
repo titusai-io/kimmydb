@@ -352,6 +352,28 @@ curl -XPUT localhost:7878/v1/db/shop/coll/orders/docs/42/vectors -H "$A" -d '[
 { "stored": 2, "_id": "42" }
 ```
 
+To ingest client-supplied vectors for many documents in one atomic commit, send
+an array of up to 1,000 `{ "_id", "chunks" }` entries to the bulk route
+([ADR-294](decisions.md)):
+
+```bash
+curl -XPOST localhost:7878/v1/db/shop/coll/orders/vectors/bulk -H "$A" -d '[
+  { "_id": "42", "chunks": [{ "chunk": 0, "vector": [0.01, -0.22, …], "text": "order 42" }] },
+  { "_id": "43", "chunks": [{ "chunk": 0, "vector": [0.44,  0.10, …], "text": "order 43" }] }
+]'
+```
+
+```json
+{ "documents": 2, "stored": 2 }
+```
+
+The bulk route is **all or nothing**: every `_id` (JSON or Extended JSON),
+duplicate `_id`, vector width, searchability, and source-document existence is
+checked up front, all chunk records are encoded outside the write lock, and the
+entire batch lands in one transaction. An empty array `[]` returns
+`{"documents": 0, "stored": 0}` once the collection's vector configuration is
+verified.
+
 **The body is the complete set of chunks for that document.** Anything
 previously stored under it and not named here is removed — the same replace-all
 semantics the embedding worker uses, and the only ones that stop a shortened
@@ -971,13 +993,26 @@ The exact path scores every stored vector — O(n), no recall loss, no index to
 keep consistent. It is both the path small collections take and the **oracle**
 the approximate path is tested against. It holds only the best `k` while it
 scans: a bounded set with the per-document cap applied as chunks arrive, so
-its memory is the size of the answer rather than of the collection. The
-lexical half of hybrid search is ranked the same way. Ties on score are broken
-by the chunk's key, so equal scores come back in a stable order.
+its memory is the size of the answer rather than of the collection. After a
+cold unfiltered exact scan, `IndexCache` caches the collection's vectors in a
+contiguous generation-pinned `f32` buffer with precomputed L2 norms under the
+same `vector.index_cache.max_bytes` budget (capped at half the budget and
+evicted LRU before any HNSW graph), so repeated exact searches score directly
+in RAM with zero staleness and hydrate only the winning `<= k` rows
+([ADR-294](decisions.md)). The lexical half of hybrid search is ranked the same
+way. Ties on score are broken by the chunk's key, so equal scores come back in
+a stable order.
 
 The approximate path walks an HNSW graph. Crucially, the graph only supplies
-*candidates*: every candidate is then re-scored from the vector currently in
-storage, and a candidate whose record no longer exists is skipped.
+*candidates*: every candidate is then re-scored using the exact metric, and a
+candidate whose record no longer exists is skipped. When the in-memory graph is
+fresh (`built_generation == vector_generation`), candidate re-scoring reads the
+vector directly from the graph's in-RAM point table and hydrates only the
+winning `<= k` rows from storage in one generation-checked read transaction
+(skipping the stored `"vector"` array in O(1)); when a write has landed since
+the build or the graph was reloaded from a disk snapshot, candidates are
+re-scored from raw BSON in storage and only the winning `<= k` rows are
+hydrated ([ADR-294](decisions.md)).
 
 ### When each is used
 
@@ -1042,11 +1077,13 @@ measured build has. Each attempt's order is a shuffle of the chunk keys seeded
 by the attempt, so a collection's graph is the same on every member and every
 run.
 
-`hnsw_rs` can insert in parallel, and it was measured — 3–4× faster on a
-ten-core host, saturating at four threads, with recall and reachability
-unchanged — and not adopted: four threads is every core of a small host, and
-the reachability thresholds were sized over sequential builds. The numbers are
-in [Benchmarks](benchmarks.md); the reasoning is beside the loop in `index.rs`.
+For collections of at least 500 vectors, insertion fans out across a bounded
+`std::thread::scope` pool (`available_parallelism - 1`, clamped to `1..=4`
+threads, with point `0` seeded sequentially first) pulling 16-point chunks with
+stop checks on every chunk, leaving headroom for request handling while
+accelerating large builds without adding a `rayon` dependency
+([ADR-294](decisions.md)). Below 500 vectors, insertion stays sequential so
+small graphs remain completely deterministic.
 
 ### What a resident graph costs, and the budget it lives under
 
@@ -1064,9 +1101,13 @@ chunk at 384 dimensions and 11 KB at 1,536** — roughly twice what the vector
 alone suggests, which is why a budget was needed at all.
 
 `vector.index_cache.max_bytes` (default 512 MiB; `0` lifts the bound) bounds
-the total across collections. When installing a graph would exceed it, the
-least recently *searched* graphs are evicted first; a collection's rebuild is
-charged its new size, not both. A single graph larger than the whole budget
+the total across collections, covering both resident HNSW graphs and
+generation-pinned packed `f32` exact-scan caches. When installing a graph would
+exceed it, least recently used packed caches are evicted first, then least
+recently *searched* graphs; a single packed cache is capped at half the budget
+and is evicted automatically when an HNSW graph installs for the same
+collection. A collection's rebuild is charged its new size, not both. A single
+graph larger than the whole budget
 is still installed, once every other graph has gone, and warned about once —
 **a search is never refused over a memory policy**, and refusing would only
 turn that collection's searches into exact scans. An evicted collection's next

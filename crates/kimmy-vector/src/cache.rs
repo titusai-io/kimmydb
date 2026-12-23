@@ -56,6 +56,7 @@ use tracing::debug;
 
 use crate::error::{Result, VectorError};
 use crate::index::HnswIndex;
+use crate::search::PackedVectors;
 
 /// Below this many vectors, an exact scan is not worth displacing.
 ///
@@ -208,12 +209,24 @@ impl Entry {
     }
 }
 
+/// Generation-pinned contiguous `f32` cache for exact search, budgeted under
+/// the same `vector.index_cache.max_bytes` ceiling as HNSW graphs.
+struct PackedEntry {
+    vectors: Arc<PackedVectors>,
+    last_used: Instant,
+}
+
 /// Everything under the one short lock.
 #[derive(Default)]
 struct Entries {
     map: HashMap<CollectionId, Entry>,
-    /// Sum of [`Entry::bytes`] over `map`, kept alongside so `/metrics` and
-    /// the budget check read a number rather than walking the map.
+    /// Packed `f32` caches for exact-search collections (populated only on an
+    /// actual exact search, never inside `access()`). Evicted LRU before any
+    /// HNSW graph.
+    packed: HashMap<CollectionId, PackedEntry>,
+    /// Sum of [`Entry::bytes`] over `map` plus [`PackedVectors::bytes`] over
+    /// `packed`, kept alongside so `/metrics` and the budget check read a
+    /// number rather than walking the maps.
     resident: usize,
     /// Collections already warned about outgrowing the whole budget alone, so
     /// a collection that is rebuilt every staleness window warns once.
@@ -851,10 +864,130 @@ impl Shared {
                     hook(taken);
                 }
             }
-            crate::search::vector_search_until(engine, shadow, query, options, allowed, deadline)
+            self.exact_search_until(engine, shadow, query, options, allowed, deadline)
         });
         drop(turn);
         hits
+    }
+
+    /// Exact search backed by a generation-pinned [`PackedVectors`] cache
+    /// under `vector.index_cache.max_bytes` (ADR-294).
+    ///
+    /// On a cache hit matching `(created, dim, vector_generation)`, scores
+    /// contiguously in RAM and hydrates only the winning `<= k` rows pinned to
+    /// that generation. On a miss (or concurrent write race), falls back to a
+    /// storage scan and, when unfiltered, caches the packed vectors if they
+    /// fit within half the cache budget.
+    pub fn exact_search_until(
+        &self,
+        engine: &Engine,
+        shadow: &CollectionMeta,
+        query: &[f32],
+        options: &crate::search::SearchOptions,
+        allowed: Option<&HashSet<kimmy_core::DocId>>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<crate::search::Hit>> {
+        let generation = engine.vector_generation(shadow.id);
+        if let Some(packed) = self.get_packed(shadow, query.len(), generation)
+            && let Some(hits) =
+                packed.search_until(engine, shadow, query, options, allowed, deadline)?
+        {
+            return Ok(hits);
+        }
+        let (epoch, max_packed_bytes) = if allowed.is_none() {
+            let budget = self.max_bytes() as usize;
+            let cap = if budget > 0 { budget / 2 } else { usize::MAX };
+            let epoch = self.entries.lock().epoch(shadow.id);
+            (Some(epoch), cap)
+        } else {
+            (None, 0)
+        };
+        let (hits, built_packed) = crate::search::vector_search_and_pack_until(
+            engine,
+            shadow,
+            query,
+            options,
+            allowed,
+            deadline,
+            max_packed_bytes,
+        )?;
+        if let (Some(epoch), Some(packed)) = (epoch, built_packed) {
+            self.install_packed(shadow, packed, epoch);
+        }
+        Ok(hits)
+    }
+
+    fn get_packed(
+        &self,
+        shadow: &CollectionMeta,
+        dim: usize,
+        generation: u64,
+    ) -> Option<Arc<PackedVectors>> {
+        let mut entries = self.entries.lock();
+        let stale = entries.packed.get(&shadow.id).is_some_and(|e| {
+            e.vectors.created != shadow.created || e.vectors.generation != generation
+        });
+        if stale {
+            if let Some(dead) = entries.packed.remove(&shadow.id) {
+                entries.resident -= dead.vectors.bytes;
+            }
+            return None;
+        }
+        let entry = entries.packed.get_mut(&shadow.id)?;
+        if entry.vectors.dim != dim {
+            return None;
+        }
+        entry.last_used = Instant::now();
+        Some(Arc::clone(&entry.vectors))
+    }
+
+    fn install_packed(&self, shadow: &CollectionMeta, packed: PackedVectors, epoch: u64) {
+        let bytes = packed.bytes;
+        let budget = self.max_bytes() as usize;
+        let mut entries = self.entries.lock();
+        if entries.epoch(shadow.id) != epoch {
+            return;
+        }
+        // An HNSW graph already serves this collection: do not keep a packed
+        // copy beside it.
+        if matches!(entries.map.get(&shadow.id), Some(Entry { decision: Decision::Index(_), .. })) {
+            return;
+        }
+        if let Some(old) = entries.packed.remove(&shadow.id) {
+            entries.resident -= old.vectors.bytes;
+        }
+        if budget > 0 {
+            if bytes > budget / 2 {
+                return;
+            }
+            // Verify the entry can fit without touching HNSW graphs *before*
+            // evicting any other warm packed entries.
+            let evictable_packed: usize = entries.packed.values().map(|p| p.vectors.bytes).sum();
+            if entries.resident.saturating_sub(evictable_packed) + bytes > budget {
+                return;
+            }
+            while entries.resident + bytes > budget {
+                let victim =
+                    entries.packed.iter().min_by_key(|(_, p)| p.last_used).map(|(id, _)| *id);
+                let Some(victim) = victim else {
+                    // Never evict an HNSW graph to make room for a packed cache.
+                    return;
+                };
+                let evicted = entries.packed.remove(&victim).expect("chosen from packed");
+                entries.resident -= evicted.vectors.bytes;
+                debug!(
+                    collection = victim.0,
+                    bytes = evicted.vectors.bytes,
+                    for_collection = %shadow.name,
+                    "evicted packed vectors to stay under vector.index_cache.max_bytes"
+                );
+            }
+        }
+        entries.resident += bytes;
+        entries.packed.insert(
+            shadow.id,
+            PackedEntry { vectors: Arc::new(packed), last_used: Instant::now() },
+        );
     }
 
     /// Bound the bytes of graphs kept resident; zero lifts the bound.
@@ -1030,8 +1163,35 @@ impl Shared {
         if let Some(old) = entries.map.remove(&shadow.id) {
             entries.resident -= old.bytes();
         }
+        // Installing an HNSW graph supersedes any packed exact-scan cache for
+        // the same collection; installing a verdict for a different
+        // incarnation or width drops any mismatched packed cache.
+        let drop_packed = match &entry.decision {
+            Decision::Index(_) => true,
+            Decision::TooSmall => entries
+                .packed
+                .get(&shadow.id)
+                .is_some_and(|p| p.vectors.created != entry.created || p.vectors.dim != entry.dim),
+        };
+        if drop_packed && let Some(old_packed) = entries.packed.remove(&shadow.id) {
+            entries.resident -= old_packed.vectors.bytes;
+        }
         if budget > 0 && bytes > 0 {
             while entries.resident + bytes > budget {
+                // Evict LRU packed exact-scan caches before evicting any HNSW graph.
+                if let Some(victim) =
+                    entries.packed.iter().min_by_key(|(_, p)| p.last_used).map(|(id, _)| *id)
+                {
+                    let evicted = entries.packed.remove(&victim).expect("chosen from packed");
+                    entries.resident -= evicted.vectors.bytes;
+                    debug!(
+                        collection = victim.0,
+                        bytes = evicted.vectors.bytes,
+                        for_collection = %shadow.name,
+                        "evicted packed vectors to stay under vector.index_cache.max_bytes"
+                    );
+                    continue;
+                }
                 let victim = entries
                     .map
                     .iter()
@@ -1210,6 +1370,9 @@ impl Shared {
             if let Some(entry) = entries.map.remove(&collection) {
                 entries.resident -= entry.bytes();
             }
+            if let Some(packed) = entries.packed.remove(&collection) {
+                entries.resident -= packed.vectors.bytes;
+            }
             entries.warned.remove(&collection);
             entries.fence(collection);
         }
@@ -1272,8 +1435,10 @@ impl Shared {
     /// Returns whether anything was forgotten, resident or on disk.
     pub fn forget_unless_created(&self, collection: CollectionId, live: Option<Hlc>) -> bool {
         let Some(created) = live else {
-            let held = self.entries.lock().map.contains_key(&collection)
-                || self.snapshot_path(collection).is_some_and(|p| p.exists());
+            let held = {
+                let entries = self.entries.lock();
+                entries.map.contains_key(&collection) || entries.packed.contains_key(&collection)
+            } || self.snapshot_path(collection).is_some_and(|p| p.exists());
             self.invalidate(collection);
             return held;
         };
@@ -1286,6 +1451,12 @@ impl Shared {
             {
                 entries.resident -= entry.bytes();
                 entries.warned.remove(&collection);
+                forgot = true;
+            }
+            if entries.packed.get(&collection).is_some_and(|p| p.vectors.created != created)
+                && let Some(packed) = entries.packed.remove(&collection)
+            {
+                entries.resident -= packed.vectors.bytes;
                 forgot = true;
             }
             entries.fence(collection);
@@ -1386,11 +1557,24 @@ impl Shared {
         let queued = self.queue.lock().pending.get(&collection).copied();
         {
             let mut entries = self.entries.lock();
+            let packed_mismatch =
+                entries.packed.get(&collection).is_some_and(|p| p.vectors.dim != dim);
             match entries.map.get(&collection) {
-                Some(entry) if entry.metric == metric && entry.dim == dim => return false,
+                Some(entry) if entry.metric == metric && entry.dim == dim && !packed_mismatch => {
+                    return false;
+                }
+                Some(entry) if entry.metric == metric && entry.dim == dim => {
+                    if let Some(packed) = entries.packed.remove(&collection) {
+                        entries.resident -= packed.vectors.bytes;
+                    }
+                    return true;
+                }
                 Some(_) => {
                     if let Some(entry) = entries.map.remove(&collection) {
                         entries.resident -= entry.bytes();
+                    }
+                    if let Some(packed) = entries.packed.remove(&collection) {
+                        entries.resident -= packed.vectors.bytes;
                     }
                     entries.warned.remove(&collection);
                     entries.fence(collection);
@@ -1402,10 +1586,15 @@ impl Shared {
                 // the build of the shape in force waited behind it. A build of
                 // the shape in force, which a re-delivered configuration finds
                 // queued, is the one wanted, and is left alone.
-                None if queued.is_some_and(|shape| shape != (metric, dim)) => {
-                    entries.fence(collection)
+                None => {
+                    if packed_mismatch && let Some(packed) = entries.packed.remove(&collection) {
+                        entries.resident -= packed.vectors.bytes;
+                        entries.fence(collection);
+                        forgot = true;
+                    } else if queued.is_some_and(|shape| shape != (metric, dim)) {
+                        entries.fence(collection);
+                    }
                 }
-                None => {}
             }
         }
         if forgot {
@@ -1576,15 +1765,30 @@ impl Shared {
     pub fn forget_absent(&self, live: &HashMap<CollectionId, Hlc>) -> usize {
         let gone: Vec<(CollectionId, Option<Hlc>)> = {
             let entries = self.entries.lock();
-            entries
-                .map
-                .iter()
-                .filter_map(|(id, entry)| match live.get(id) {
-                    None => Some((*id, None)),
-                    Some(created) if *created != entry.created => Some((*id, Some(*created))),
-                    Some(_) => None,
-                })
-                .collect()
+            let mut by_id: HashMap<CollectionId, Option<Hlc>> = HashMap::new();
+            for (id, entry) in &entries.map {
+                match live.get(id) {
+                    None => {
+                        by_id.insert(*id, None);
+                    }
+                    Some(created) if *created != entry.created => {
+                        by_id.insert(*id, Some(*created));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (id, packed) in &entries.packed {
+                match live.get(id) {
+                    None => {
+                        by_id.insert(*id, None);
+                    }
+                    Some(created) if *created != packed.vectors.created => {
+                        by_id.insert(*id, Some(*created));
+                    }
+                    Some(_) => {}
+                }
+            }
+            by_id.into_iter().collect()
         };
         for (id, live) in &gone {
             self.forget_unless_created(*id, *live);
@@ -3979,5 +4183,113 @@ mod tests {
             3,
             "a record with a non-numeric trailing vector element must not be counted"
         );
+    }
+
+    #[test]
+    fn packed_vectors_serves_warm_exact_searches_and_invalidates_on_write_and_budget() {
+        let (engine, small, _dir) = setup(8);
+        let big = add_collection(&engine, "big", 60);
+        let cache = IndexCache::with_min_vectors(20);
+        let options =
+            crate::search::SearchOptions { k: 5, metric: Metric::Cosine, per_document: 1 };
+        let query = vec![0.0, 0.0, 0.0, 1.0];
+
+        // Cold exact search scans storage and populates PackedVectors.
+        crate::search::SCAN_ROWS.with(|n| n.set(0));
+        let cold = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert_eq!(crate::search::SCAN_ROWS.with(|n| n.get()), 8);
+        assert!(cache.resident_bytes() > 0);
+
+        // Warm exact search hits PackedVectors with 0 storage scan rows and bit-identical scores.
+        crate::search::SCAN_ROWS.with(|n| n.set(0));
+        let warm = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert_eq!(crate::search::SCAN_ROWS.with(|n| n.get()), 0);
+        assert_eq!(cold.len(), warm.len());
+        for (a, b) in cold.iter().zip(&warm) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+            assert_eq!(a.text, b.text);
+        }
+
+        // A write bumps vector_generation -> zero staleness, misses PackedVectors and refreshes.
+        let source = DocId::Int64(999);
+        let write_hlc = small.created.successor().successor();
+        engine
+            .put_vectors(
+                &small,
+                &source,
+                &[VectorRecord {
+                    source: source.clone(),
+                    chunk: 0,
+                    source_hlc: write_hlc,
+                    source_node: kimmy_core::NodeId::from_bytes([0; 16]),
+                    source_epoch: Epoch::ZERO,
+                    source_lives: Vec::new(),
+                    marker: false,
+                    set: write_hlc,
+                    source_oldest: None,
+                    vector: query.clone(),
+                    text: "exact match".into(),
+                    config: None,
+                    text_fp: None,
+                }],
+            )
+            .unwrap();
+        crate::search::SCAN_ROWS.with(|n| n.set(0));
+        let after_write =
+            cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert_eq!(crate::search::SCAN_ROWS.with(|n| n.get()), 9);
+        assert_eq!(after_write[0].id, source);
+        assert_eq!(after_write[0].text, "exact match");
+
+        // Tight budget: installing an HNSW graph evicts PackedEntry before any HNSW graph.
+        let packed_bytes = cache.resident_bytes();
+        let big_graph = graph(&cache, &engine, &big);
+        let big_bytes = big_graph.approx_bytes() as u64;
+        cache.invalidate(big.id);
+        // Repopulate small's packed entry under a budget that fits big's graph + small's packed?
+        // Set budget = big_bytes + 1 so big fits alone only after evicting small's packed entry.
+        cache.set_max_bytes(big_bytes + 1);
+        assert!(cache.resident_bytes() == packed_bytes);
+        graph(&cache, &engine, &big);
+        assert_eq!(cache.resident_bytes(), big_bytes, "packed entry evicted for HNSW graph");
+        assert!(!cache.entries.lock().packed.contains_key(&small.id));
+
+        // Cap: a single PackedVectors larger than budget / 2 is not cached.
+        cache.invalidate(big.id);
+        cache.set_max_bytes(packed_bytes); // packed_bytes > budget / 2
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert_eq!(cache.resident_bytes(), 0, "packed > budget/2 must not be cached");
+
+        // Invalidate releases packed bytes.
+        cache.set_max_bytes(packed_bytes * 4);
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert!(cache.resident_bytes() > 0);
+        cache.invalidate(small.id);
+        assert_eq!(cache.resident_bytes(), 0);
+
+        // An un-fittable PackedEntry must NOT evict another warm PackedEntry behind HNSW graphs.
+        let small2 = add_collection(&engine, "small2", 18);
+        cache.set_max_bytes(0);
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        let small_bytes = cache.resident_bytes();
+        cache.invalidate(small.id);
+        let _ = cache.exact_search_until(&engine, &small2, &query, &options, None, None).unwrap();
+        let small2_bytes = cache.resident_bytes();
+        assert!(small2_bytes > small_bytes);
+        cache.invalidate(small2.id);
+
+        let tight_budget = big_bytes + small_bytes;
+        assert!(small2_bytes <= tight_budget / 2);
+        cache.set_max_bytes(tight_budget);
+        graph(&cache, &engine, &big);
+        let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
+        assert!(cache.entries.lock().packed.contains_key(&small.id));
+        let _ = cache.exact_search_until(&engine, &small2, &query, &options, None, None).unwrap();
+        assert!(
+            cache.entries.lock().packed.contains_key(&small.id),
+            "oversized packed install must not evict other warm packed caches before failing to fit"
+        );
+        assert!(!cache.entries.lock().packed.contains_key(&small2.id));
     }
 }
