@@ -4202,7 +4202,17 @@ async fn a_pull_that_fails_ends_the_contact_rather_than_being_retried_inside_the
 
     let ca = a.engine.create_collection("shop", "orders").unwrap();
     seed(&a, &ca, MAX_BATCH + 200);
-    let relay = relay_one_connection(a.addr).await;
+    // Cut the relay as soon as pull #1's batch commits on `b` (after pull #1
+    // has already read its truncated `Entries` frame, before pull #2 runs in
+    // the same tick) so the persistent pooled stream and every fresh redial
+    // both fail on pull #2.
+    let mut b_events = b.engine.subscribe();
+    let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = b_events.recv().await;
+        let _ = cut_tx.send(());
+    });
+    let relay = relay_one_connection_until_cut(a.addr, cut_rx).await;
 
     let (looping, mut rx) = drain_loop(&b, relay, Duration::from_secs(2));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -4227,24 +4237,33 @@ async fn a_pull_that_fails_ends_the_contact_rather_than_being_retried_inside_the
     );
 }
 
-/// A byte relay to `target` that hands exactly one connection through and
-/// closes every later one: a member whose inbound replication completes
-/// once and then never again. TLS runs end to end through it, so the
-/// channel binding holds and the one round is a real round — a relay that
-/// terminated TLS could not do this (see `man_in_the_middle`). The listener
-/// stays bound for the life of the test — dropping it would free the port
-/// for another test in the same process to bind — and every connection
-/// after the first is accepted and dropped at once, so each later dial
-/// fails on a socket the peer closed rather than on anything with a timer
-/// in it.
-async fn relay_one_connection(target: std::net::SocketAddr) -> std::net::SocketAddr {
+/// A byte relay to `target` that hands the first connection through until
+/// `cut` fires, then tears down the relayed connection and closes every later
+/// one: a member whose inbound replication completes until the test freezes it
+/// and then never again (even when the client reuses a persistent stream per
+/// ADR-297). TLS runs end to end through it, so the channel binding holds and
+/// the relayed exchange is a real round — a relay that terminated TLS could
+/// not do this (see `man_in_the_middle`). The listener stays bound for the
+/// life of the test — dropping it would free the port for another test in the
+/// same process to bind — and every connection after the first is accepted and
+/// dropped at once, so each later dial fails on a socket the peer closed
+/// rather than on anything with a timer in it.
+async fn relay_one_connection_until_cut(
+    target: std::net::SocketAddr,
+    cut: tokio::sync::oneshot::Receiver<()>,
+) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let Ok((mut inbound, _)) = listener.accept().await else { return };
         let relay = async {
             let Ok(mut upstream) = TcpStream::connect(target).await else { return };
-            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream) => {}
+                _ = cut => {}
+            }
+            drop(inbound);
+            drop(upstream);
         };
         let close_the_rest = async {
             while let Ok((later, _)) = listener.accept().await {
@@ -4288,9 +4307,10 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
 
     // The member that will freeze pulls through a relay that lets exactly
     // one round through. That round runs the check, so there is a reading
-    // to grow old; every round after it fails at once, on a connection the
-    // relay accepts and closes.
-    let relay = relay_one_connection(healthy.addr).await;
+    // to grow old; once it finishes we cut the relay so the pooled stream and
+    // every round after it fail at once, on a connection the relay drops.
+    let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
+    let relay = relay_one_connection_until_cut(healthy.addr, cut_rx).await;
     let (frozen_tx, mut frozen_rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
     let mut config =
         ReplicationConfig::new(vec![SeedSource::Static(vec![relay])], SECRET.into(), frozen.addr);
@@ -4317,6 +4337,8 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
         }
         assert_eq!(report.divergence_last_check, None, "nothing has run yet: {report:?}");
     }
+    // Freeze the member's inbound path now that its first round has checked.
+    let _ = cut_tx.send(());
 
     // The healthy member keeps writing into the collection both hold. The
     // frozen one will never see these: a count-only divergence on a

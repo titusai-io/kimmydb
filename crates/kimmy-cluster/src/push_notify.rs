@@ -21,8 +21,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error};
 
 use crate::membership::Members;
+use crate::pool::{POOL_IDLE_TTL, PeerStreamPool, PooledPeerStream, close_pooled_streams};
 use crate::protocol::{Message, ProtocolError, write_frame};
-use crate::transport::{close, dial};
+use crate::transport::{
+    close, dial, dial_claimed, held_stream_is_gone, peer_dial_refused, sync_refused,
+};
 
 /// Default trailing-edge coalescing window after a leading-edge `Notify` hint.
 pub const DEFAULT_PUSH_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(25);
@@ -170,6 +173,72 @@ pub(crate) fn filter_ahead_of_witnessed(
 /// wake-ups and redundant pulls.
 pub(crate) fn entry_notifies_peers(entry: &kimmy_core::OplogEntry, local_node: NodeId) -> bool {
     entry.stamp.node == local_node && !entry.kind.is_local_observation()
+}
+
+/// Send one best-effort authenticated `Notify` frame to `peer`, reusing
+/// `pooled` when it is fresh, unrefused, and live, and returning the stream for
+/// pooling on success.
+///
+/// If a reused stream fails with `Io` or `Closed` (e.g. peer restarted mid-idle),
+/// the dead stream is dropped and transparently redialled ONCE within `timeout`
+/// before returning an error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_notify_pooled(
+    engine: &Engine,
+    peer: SocketAddr,
+    secret: &str,
+    members: Option<&Members>,
+    origin: NodeId,
+    hlc: Hlc,
+    timeout: Duration,
+    pooled: Option<PooledPeerStream>,
+    idle_ttl: Duration,
+) -> Result<PooledPeerStream, ProtocolError> {
+    tokio::time::timeout(timeout, async {
+        if let Some(mut entry) = pooled {
+            let usable = !sync_refused()
+                && !peer_dial_refused(peer, entry.their_node)
+                && entry.last_used.elapsed() < idle_ttl
+                && !held_stream_is_gone(&mut entry.stream).await;
+            if usable {
+                match write_frame(&mut entry.stream, &Message::Notify { origin, hlc }).await {
+                    Ok(()) => {
+                        entry.last_used = tokio::time::Instant::now();
+                        return Ok(entry);
+                    }
+                    Err(ProtocolError::Io(_) | ProtocolError::Closed) => {
+                        debug!(
+                            %peer,
+                            "pooled push-notify stream closed; transparently redialling once"
+                        );
+                        drop(entry);
+                    }
+                    Err(e) => {
+                        close(&mut entry.stream).await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                close(&mut entry.stream).await;
+            }
+        }
+
+        let (mut stream, their_node, their_epoch) =
+            dial_claimed(engine, peer, secret, members).await?;
+        if their_node == engine.node_id() {
+            close(&mut stream).await;
+            return Err(ProtocolError::SelfContact);
+        }
+        write_frame(&mut stream, &Message::Notify { origin, hlc }).await?;
+        Ok(PooledPeerStream {
+            stream,
+            their_node,
+            their_epoch,
+            last_used: tokio::time::Instant::now(),
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err(ProtocolError::TimedOut("push notify".into())))
 }
 
 /// Send one best-effort authenticated `Notify` frame to `peer`.
@@ -370,6 +439,31 @@ impl Driver {
         on_sent: Option<PushNotifyCountHook>,
         on_coalesced: Option<PushNotifyCountHook>,
     ) -> Self {
+        Self::start_with_idle_ttl(
+            engine,
+            secret,
+            local,
+            members,
+            discovered,
+            debounce,
+            on_sent,
+            on_coalesced,
+            POOL_IDLE_TTL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_idle_ttl(
+        engine: Arc<Engine>,
+        secret: String,
+        local: SocketAddr,
+        members: Option<Members>,
+        discovered: Arc<parking_lot::Mutex<BTreeSet<SocketAddr>>>,
+        debounce: Duration,
+        on_sent: Option<PushNotifyCountHook>,
+        on_coalesced: Option<PushNotifyCountHook>,
+        idle_ttl: Duration,
+    ) -> Self {
         // Snapshot the current local watermark BEFORE subscribing so any commit
         // after `subscribe()` advances strictly beyond `initial_local_hlc` even
         // if the broadcast ring lags immediately.
@@ -394,6 +488,7 @@ impl Driver {
             debounce,
             on_sent,
             on_coalesced,
+            idle_ttl,
         )))
     }
 }
@@ -405,7 +500,7 @@ impl Drop for Driver {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_hlc(
+async fn dispatch_hlc(
     engine: &Arc<Engine>,
     local_node: NodeId,
     secret: &str,
@@ -415,13 +510,21 @@ fn dispatch_hlc(
     on_coalesced: &Option<PushNotifyCountHook>,
     self_addresses: &mut BTreeMap<SocketAddr, Instant>,
     peer_states: &mut HashMap<SocketAddr, PeerNotifyState>,
-    in_flight: &mut tokio::task::JoinSet<(SocketAddr, Hlc, Result<(), ProtocolError>)>,
+    notify_pool: &mut PeerStreamPool,
+    in_flight: &mut tokio::task::JoinSet<(
+        SocketAddr,
+        Hlc,
+        Result<PooledPeerStream, ProtocolError>,
+    )>,
     task_peers: &mut HashMap<tokio::task::Id, SocketAddr>,
     hlc: Hlc,
 ) {
     self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
     let peers = target_peers(members, discovered, local, self_addresses);
     peer_states.retain(|peer, state| state.in_flight || peers.contains(peer));
+    let removed = notify_pool.retain_live(&peers);
+    close_pooled_streams(removed).await;
+    let idle_ttl = notify_pool.idle_ttl();
     let now = Instant::now();
     for peer in peers {
         let state = peer_states.entry(peer).or_default();
@@ -431,13 +534,14 @@ fn dispatch_hlc(
                 record_count(on_coalesced, 1);
             }
             PeerAction::Send(send_hlc) => {
+                let pooled = notify_pool.take(&peer);
                 let engine = Arc::clone(engine);
                 let secret = secret.to_owned();
                 let members = members.cloned();
                 // UNSUPERVISED: one best-effort notify send owned by this
                 // driver's JoinSet and aborted when the driver drops.
                 let handle = in_flight.spawn(async move {
-                    let res = send_notify(
+                    let res = send_notify_pooled(
                         &engine,
                         peer,
                         &secret,
@@ -445,6 +549,8 @@ fn dispatch_hlc(
                         local_node,
                         send_hlc,
                         NOTIFY_TIMEOUT,
+                        pooled,
+                        idle_ttl,
                     )
                     .await;
                     (peer, send_hlc, res)
@@ -467,14 +573,19 @@ async fn run(
     debounce: Duration,
     on_sent: Option<PushNotifyCountHook>,
     on_coalesced: Option<PushNotifyCountHook>,
+    idle_ttl: Duration,
 ) {
     let local_node = engine.node_id();
     let mut last_observed_local_hlc = initial_local_hlc;
     let mut debouncer = BurstDebouncer::new(debounce);
     let mut peer_states: HashMap<SocketAddr, PeerNotifyState> = HashMap::new();
     let mut self_addresses: BTreeMap<SocketAddr, Instant> = BTreeMap::new();
-    let mut in_flight: tokio::task::JoinSet<(SocketAddr, Hlc, Result<(), ProtocolError>)> =
-        tokio::task::JoinSet::new();
+    let mut notify_pool = PeerStreamPool::with_idle_ttl(idle_ttl);
+    let mut in_flight: tokio::task::JoinSet<(
+        SocketAddr,
+        Hlc,
+        Result<PooledPeerStream, ProtocolError>,
+    )> = tokio::task::JoinSet::new();
     let mut task_peers: HashMap<tokio::task::Id, SocketAddr> = HashMap::new();
 
     let note_local_hlc = |hlc: Hlc, coalesced_extra: u64, debouncer: &mut BurstDebouncer| {
@@ -503,6 +614,12 @@ async fn run(
                 None => std::future::pending().await,
             }
         };
+        let pool_reap_sleep = async {
+            match notify_pool.next_expiry() {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
             received = events.recv() => {
@@ -516,7 +633,10 @@ async fn run(
                     Err(RecvError::Lagged(skipped)) => {
                         handle_lagged(skipped, &mut last_observed_local_hlc, &mut debouncer);
                     }
-                    Err(RecvError::Closed) => return,
+                    Err(RecvError::Closed) => {
+                        close_pooled_streams(notify_pool.drain_all()).await;
+                        return;
+                    }
                 }
                 // Drain additional ready events in a bounded batch BEFORE deciding
                 // whether to dispatch, so already-queued bursts collapse into a single
@@ -534,7 +654,10 @@ async fn run(
                             handle_lagged(skipped, &mut last_observed_local_hlc, &mut debouncer);
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            close_pooled_streams(notify_pool.drain_all()).await;
+                            return;
+                        }
                     }
                 }
                 if let DebounceAction::DispatchNow(hlc) =
@@ -550,10 +673,12 @@ async fn run(
                         &on_coalesced,
                         &mut self_addresses,
                         &mut peer_states,
+                        &mut notify_pool,
                         &mut in_flight,
                         &mut task_peers,
                         hlc,
-                    );
+                    )
+                    .await;
                 }
             }
             () = debounce_sleep => {
@@ -570,10 +695,16 @@ async fn run(
                     &on_coalesced,
                     &mut self_addresses,
                     &mut peer_states,
+                    &mut notify_pool,
                     &mut in_flight,
                     &mut task_peers,
                     hlc,
-                );
+                )
+                .await;
+            }
+            () = pool_reap_sleep => {
+                let expired = notify_pool.take_expired();
+                close_pooled_streams(expired).await;
             }
             Some(joined) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
                 let (peer, sent_hlc, res) = match joined {
@@ -582,10 +713,13 @@ async fn run(
                         done
                     }
                     Err(e) => {
-                        if let Some(peer) = task_peers.remove(&e.id())
-                            && let Some(state) = peer_states.get_mut(&peer)
-                        {
-                            state.finish_err(Instant::now(), PEER_FAILURE_COOLDOWN);
+                        if let Some(peer) = task_peers.remove(&e.id()) {
+                            if let Some(mut stale) = notify_pool.evict(&peer) {
+                                close(&mut stale.stream).await;
+                            }
+                            if let Some(state) = peer_states.get_mut(&peer) {
+                                state.finish_err(Instant::now(), PEER_FAILURE_COOLDOWN);
+                            }
                         }
                         if e.is_panic() {
                             error!(error = %e, "a push-notify send task panicked");
@@ -596,9 +730,14 @@ async fn run(
                 self_addresses.retain(|_, at| at.elapsed() < crate::peers::SELF_RECHECK);
                 let live_peers =
                     target_peers(members.as_ref(), &discovered, local, &self_addresses);
-                let Some(state) = peer_states.get_mut(&peer) else { continue };
+                let Some(state) = peer_states.get_mut(&peer) else {
+                    if let Ok(mut entry) = res {
+                        close(&mut entry.stream).await;
+                    }
+                    continue;
+                };
                 match res {
-                    Ok(()) => {
+                    Ok(mut entry) => {
                         record_count(&on_sent, 1);
                         if let Some(next_hlc) = state.finish_ok(sent_hlc)
                             && live_peers.contains(&peer)
@@ -607,10 +746,11 @@ async fn run(
                             let engine = Arc::clone(&engine);
                             let secret = secret.clone();
                             let members = members.clone();
+                            let pool_ttl = notify_pool.idle_ttl();
                             // UNSUPERVISED: follow-up coalesced notify owned by this
                             // driver's JoinSet and aborted when the driver drops.
                             let handle = in_flight.spawn(async move {
-                                let res = send_notify(
+                                let res = send_notify_pooled(
                                     &engine,
                                     peer,
                                     &secret,
@@ -618,16 +758,32 @@ async fn run(
                                     local_node,
                                     next_hlc,
                                     NOTIFY_TIMEOUT,
+                                    Some(entry),
+                                    pool_ttl,
                                 )
                                 .await;
                                 (peer, next_hlc, res)
                             });
                             task_peers.insert(handle.id(), peer);
+                        } else if live_peers.contains(&peer)
+                            && !engine.is_stopping()
+                            && engine.halted().is_none()
+                            && !sync_refused()
+                            && !peer_dial_refused(peer, entry.their_node)
+                        {
+                            if let Some(mut evicted) = notify_pool.put(peer, entry) {
+                                close(&mut evicted.stream).await;
+                            }
+                        } else {
+                            close(&mut entry.stream).await;
                         }
                     }
                     Err(ProtocolError::SelfContact) => {
                         self_addresses.insert(peer, Instant::now());
                         peer_states.remove(&peer);
+                        if let Some(mut stale) = notify_pool.evict(&peer) {
+                            close(&mut stale.stream).await;
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -636,11 +792,17 @@ async fn run(
                             error = %e,
                             "best-effort push notify failed; periodic anti-entropy will converge"
                         );
+                        if let Some(mut stale) = notify_pool.evict(&peer) {
+                            close(&mut stale.stream).await;
+                        }
                         state.finish_err(Instant::now(), PEER_FAILURE_COOLDOWN);
                     }
                 }
                 if !state.in_flight && !live_peers.contains(&peer) {
                     peer_states.remove(&peer);
+                    if let Some(mut stale) = notify_pool.evict(&peer) {
+                        close(&mut stale.stream).await;
+                    }
                 }
             }
         }
