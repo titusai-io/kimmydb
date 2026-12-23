@@ -357,6 +357,36 @@ pub fn doc_record_seen_raw(raw: &[u8], asked: &[Stamp]) -> Result<crate::docs::S
     Ok(crate::docs::Seen { version, covers })
 }
 
+/// Borrowed header, optional merge state, and raw BSON body of a live record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawDocParts<'a> {
+    pub stamp: Stamp,
+    pub meta: Option<&'a [u8]>,
+    pub body: &'a [u8],
+}
+
+/// The header, optional borrowed merge state, and raw BSON body of an encoded
+/// live document record, with zero allocations.
+///
+/// Returns `Ok(None)` for a tombstone, or `Ok(Some(RawDocParts))` for
+/// a live record. Validates the format version byte, stamp, deleted flag, and
+/// varint-prefixed merge state length identically to [`decode_doc_record_with_meta`].
+pub fn doc_record_raw_parts(mut input: &[u8]) -> Result<Option<RawDocParts<'_>>> {
+    let has_meta = check_version_meta(&mut input)?;
+    let stamp = take_stamp(&mut input)?;
+    let deleted = take(&mut input, 1)?[0] != 0;
+    let meta = if has_meta {
+        let len = take_varint(&mut input)?;
+        Some(take(&mut input, len)?)
+    } else {
+        None
+    };
+    if deleted {
+        return Ok(None);
+    }
+    Ok(Some(RawDocParts { stamp, meta, body: input }))
+}
+
 /// The raw BSON body of an encoded live document record, borrowed with zero
 /// allocations: `Ok(None)` for a tombstone, `Ok(Some(body))` for a live record.
 ///
@@ -1014,13 +1044,19 @@ mod tests {
         ];
         for record in &records {
             let raw = encode_doc_record(record);
-            let decoded = decode_doc_record(&raw).unwrap();
+            let decoded = decode_doc_record_with_meta(&raw).unwrap();
             let got = doc_record_live_body(&raw).unwrap();
+            let parts = doc_record_raw_parts(&raw).unwrap();
             if decoded.deleted {
                 assert_eq!(got, None);
+                assert_eq!(parts, None);
                 assert_eq!(decoded.document().unwrap(), None);
             } else {
                 let got_body = got.expect("live record returns Some(body)");
+                let parts = parts.expect("live record returns Some(parts)");
+                assert_eq!(parts.stamp, decoded.stamp);
+                assert_eq!(parts.meta, decoded.meta.as_deref());
+                assert_eq!(parts.body, decoded.body.as_slice());
                 assert_eq!(got_body, decoded.body.as_slice());
                 if !got_body.is_empty() {
                     let parsed: bson::Document = bson::deserialize_from_slice(got_body).unwrap();
@@ -1034,6 +1070,7 @@ mod tests {
         for cut in 0..(1 + STAMP_LEN + 1) {
             assert!(decode_doc_record(&v1[..cut]).is_err());
             assert!(doc_record_live_body(&v1[..cut]).is_err(), "v1 cut {cut}");
+            assert!(doc_record_raw_parts(&v1[..cut]).is_err(), "v1 parts cut {cut}");
         }
 
         let v2_live = encode_doc_record(&DocRecord::live(stamp(2, 2), body).with_meta(meta_of(10)));
@@ -1041,12 +1078,14 @@ mod tests {
         for cut in 0..v2_header_and_meta {
             assert!(decode_doc_record(&v2_live[..cut]).is_err());
             assert!(doc_record_live_body(&v2_live[..cut]).is_err(), "v2 live cut {cut}");
+            assert!(doc_record_raw_parts(&v2_live[..cut]).is_err(), "v2 parts cut {cut}");
         }
 
         let v2_tomb = encode_doc_record(&DocRecord::tombstone(stamp(3, 3)).with_meta(meta_of(10)));
         for cut in 0..v2_tomb.len() {
             assert!(decode_doc_record(&v2_tomb[..cut]).is_err());
             assert!(doc_record_live_body(&v2_tomb[..cut]).is_err(), "v2 tomb cut {cut}");
+            assert!(doc_record_raw_parts(&v2_tomb[..cut]).is_err(), "v2 tomb parts cut {cut}");
         }
 
         // Corrupt varint and unsupported format version.
@@ -1054,11 +1093,16 @@ mod tests {
         let mut endless = v2_live[..at].to_vec();
         endless.extend_from_slice(&[0xff; 8]);
         assert!(matches!(doc_record_live_body(&endless), Err(StorageError::Corrupt(_))));
+        assert!(matches!(doc_record_raw_parts(&endless), Err(StorageError::Corrupt(_))));
 
         let mut v3 = v1;
         v3[0] = META_FORMAT_VERSION + 1;
         assert!(matches!(
             doc_record_live_body(&v3),
+            Err(StorageError::UnsupportedFormat { found: 3, .. })
+        ));
+        assert!(matches!(
+            doc_record_raw_parts(&v3),
             Err(StorageError::UnsupportedFormat { found: 3, .. })
         ));
     }

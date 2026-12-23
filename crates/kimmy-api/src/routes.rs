@@ -498,7 +498,7 @@ async fn count_request(
     // token is exactly what a challenge is for.
     let is_refresh = request.uri().path() == "/v1/auth/refresh";
 
-    let span = timed.then(|| request_span(&request));
+    let span = timed.then(|| request_span(&request)).filter(|s| !s.is_disabled());
     let mut response = match &span {
         Some(span) => next.run(request).instrument(span.clone()).await,
         None => next.run(request).await,
@@ -639,11 +639,11 @@ fn request_span(request: &axum::extract::Request) -> tracing::Span {
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|m| m.as_str().to_string())
+        .map(axum::extract::MatchedPath::as_str)
         // A request that matched no route still gets a span, under a constant
         // rather than under its URI: the 404 path is exactly where an attacker
         // chooses the string, and a span name is a dashboard dimension.
-        .unwrap_or_else(|| "unmatched".to_string());
+        .unwrap_or("unmatched");
 
     let span = tracing::info_span!(
         "http.request",
@@ -656,23 +656,27 @@ fn request_span(request: &axum::extract::Request) -> tracing::Span {
         { semconv::URL_PATH } = tracing::field::Empty,
     );
 
+    if span.is_disabled() {
+        return span;
+    }
+
     if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
-        span.record(semconv::CLIENT_ADDRESS, peer.ip().to_string());
+        span.record(semconv::CLIENT_ADDRESS, tracing::field::display(peer.ip()));
     }
     if crate::telemetry::include_names() {
         span.record(semconv::URL_PATH, request.uri().path());
     }
 
-    // Continue the caller's trace rather than starting a new one. Without a
-    // propagator installed — which is every build that has not configured a
-    // collector — `extract` returns an empty context, and with no OTel layer in
-    // the subscriber `set_parent` answers `LayerNotFound`. Both are the ordinary
-    // telemetry-off path rather than a failure, which is why the result is
-    // dropped: there is nothing to report and nobody to report it to.
-    let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.extract(&HeaderExtractor(request.headers()))
-    });
-    let _ = span.set_parent(parent);
+    // Continue the caller's trace rather than starting a new one. Only touch
+    // the global propagator when an inbound W3C `traceparent` header is
+    // actually present so uninstrumented requests skip the global lock and
+    // OTel context/layer lookup.
+    if request.headers().contains_key("traceparent") {
+        let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
+            propagator.extract(&HeaderExtractor(request.headers()))
+        });
+        let _ = span.set_parent(parent);
+    }
     span
 }
 
@@ -1418,28 +1422,13 @@ async fn get_doc(
     auth: Auth,
     Path((db, coll, id)): Path<(String, String, String)>,
     QueryParams(q): QueryParams<GetDocQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let asked = q.covers.as_deref().map(exec::parse_covers).transpose()?.unwrap_or_default();
-    let (stamp, document, covers) = exec::get_doc_covering(&state, &auth, &db, &coll, &id, &asked)?;
     // The document's version as an entity tag (its stamp, and under `field` the etag), so a read by
     // id pairs with a conditional write by id without a `find`. The body stays the document exactly
     // as stored — a version is not one of its fields (ADR-084). `Kimmy-Covers` answers `covers`,
     // one `true` or `false` per stamp asked, in order, from the same record as the body.
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        axum::http::header::ETAG,
-        axum::http::HeaderValue::from_str(&format!("\"{stamp}\""))
-            .map_err(|_| ApiError::bad_request("the version is not a header value"))?,
-    );
-    if q.covers.is_some() {
-        let answer = covers.iter().map(bool::to_string).collect::<Vec<_>>().join(",");
-        headers.insert(
-            axum::http::HeaderName::from_static("kimmy-covers"),
-            axum::http::HeaderValue::from_str(&answer)
-                .map_err(|_| ApiError::bad_request("covers is not a header value"))?,
-        );
-    }
-    Ok((headers, Json(document)))
+    exec::get_doc_response(&state, &auth, &db, &coll, &id, q.covers.is_some(), &asked)
 }
 
 #[derive(Deserialize, Default)]

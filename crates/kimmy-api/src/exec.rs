@@ -1624,6 +1624,97 @@ pub fn parse_covers(raw: &str) -> Result<Vec<kimmy_core::Stamp>, ApiError> {
         .collect()
 }
 
+/// HTTP `GET .../docs/{id}` fast path (ADR-296): resolves the collection and
+/// reads the document in a single redb read transaction, streaming raw BSON
+/// bytes directly into Extended JSON v2 via [`crate::json::RawDocJson`] without
+/// decoding a `bson::Document`, `MergeState` (when `asked` is empty), or
+/// intermediate `serde_json::Value` DOM.
+pub fn get_doc_response(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    id: &str,
+    covers_present: bool,
+    asked: &[kimmy_core::Stamp],
+) -> Result<axum::response::Response, ApiError> {
+    let _span = op_span("get_doc", db, Some(coll)).entered();
+    auth.require(Action::Read, db, Some(coll))?;
+    if kimmy_core::is_hidden_name(coll) {
+        return Err(kimmy_core::Error::CollectionNotFound {
+            db: db.to_string(),
+            collection: coll.to_string(),
+        }
+        .into());
+    }
+    let doc_id = match parse_id(id) {
+        Ok(id) => id,
+        Err(err) => {
+            // Preserve collection-resolution-before-parse_id error ordering
+            // (404 / 503 vectors_settling before 400) without re-running
+            // `auth.require` and emitting a duplicate `kimmy::audit` record.
+            let _ = collection_via(state, db, coll, false)?;
+            return Err(err);
+        }
+    };
+
+    let mut rendered: Option<(String, Vec<u8>, Vec<bool>)> = None;
+    let outcome = state
+        .engine
+        .read_versioned_covering_raw(db, coll, &doc_id, asked, |version, body_bytes, covers| {
+            let raw_doc = bson::RawDocument::from_bytes(body_bytes).map_err(|e| {
+                kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
+            })?;
+            let mut buf = Vec::with_capacity(body_bytes.len().saturating_mul(2).max(128));
+            serde_json::to_writer(&mut buf, &crate::json::RawDocJson(raw_doc)).map_err(|e| {
+                kimmy_storage::StorageError::Corrupt(format!("json serialization failed: {e}"))
+            })?;
+            rendered = Some((version.encode(), buf, covers));
+            Ok(())
+        })
+        .map_err(|e| map_collection_err(state, db, coll, e))?;
+
+    let (stamp, buf, covers) = match outcome {
+        kimmy_storage::RawDocReadOutcome::Found => {
+            rendered.expect("callback populates rendered on Found")
+        }
+        kimmy_storage::RawDocReadOutcome::NotFound => {
+            return Err(ApiError::not_found(format!("no document with _id {id}")));
+        }
+        kimmy_storage::RawDocReadOutcome::Fallback(resolved) => {
+            if state.engine.vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)? {
+                return Err(ApiError::vectors_settling(db, coll));
+            }
+            match state.engine.get_versioned_covering(&resolved.meta, &doc_id, asked)? {
+                Some((version, doc, answers)) => {
+                    let mut buf = Vec::with_capacity(256);
+                    serde_json::to_writer(&mut buf, &crate::json::DocJson(&doc)).map_err(|e| {
+                        ApiError::internal(format!("could not write the answer: {e}"))
+                    })?;
+                    (version.encode(), buf, answers)
+                }
+                None => return Err(ApiError::not_found(format!("no document with _id {id}"))),
+            }
+        }
+    };
+
+    let mut response = json_bytes_response(buf);
+    response.headers_mut().insert(
+        axum::http::header::ETAG,
+        axum::http::HeaderValue::from_str(&format!("\"{stamp}\""))
+            .map_err(|_| ApiError::bad_request("the version is not a header value"))?,
+    );
+    if covers_present {
+        let answer = covers.iter().map(bool::to_string).collect::<Vec<_>>().join(",");
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static("kimmy-covers"),
+            axum::http::HeaderValue::from_str(&answer)
+                .map_err(|_| ApiError::bad_request("covers is not a header value"))?,
+        );
+    }
+    Ok(response)
+}
+
 /// [`get_doc_stamped`] with `covers`: the answer per asked stamp, in order.
 pub fn get_doc_covering(
     state: &SharedState,

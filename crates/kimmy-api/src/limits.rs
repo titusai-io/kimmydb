@@ -344,6 +344,12 @@ pub async fn within_request_deadline_of<F: std::future::Future>(
 /// route's `413` is answered under the drain's own shorter bound rather than
 /// under whatever the deadline had left.
 pub async fn drain_refused_body(request: Request, next: Next) -> Response {
+    // Empty-body requests (including all `GET` point reads) have nothing to
+    // drain even if refused, so skip allocating the `Retained` wrapper and its
+    // oneshot channel on the hot path (ADR-296).
+    if request.body().is_end_stream() {
+        return next.run(request).await;
+    }
     let declared = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -754,6 +760,20 @@ mod tests {
 
         assert_eq!(response.status(), 200);
         assert_eq!(pulled.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_get_bypasses_retained_wrapper() {
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .layer(axum::extract::DefaultBodyLimit::max(64))
+            .layer(axum::middleware::from_fn(drain_refused_body));
+        let req = Request::builder().method("GET").uri("/ping").body(Body::empty()).unwrap();
+        assert!(req.body().is_end_stream());
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"pong");
     }
 
     #[tokio::test]

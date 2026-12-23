@@ -20,9 +20,10 @@
 //! as a TLS handshake finishes under the certificate it negotiated.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kimmy_auth::{AuthError, JwkSet, OidcVerifier, Principal};
+use kimmy_auth::{AuthError, JwkSet, OidcVerifier, Principal, VerifiedToken};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 use tracing::debug;
@@ -35,9 +36,17 @@ use tracing::debug;
 /// any value with that property is as good as any other.
 pub const MIN_REFETCH_INTERVAL: Duration = Duration::from_secs(30);
 
+struct LiveVerifier {
+    verifier: Arc<OidcVerifier>,
+    generation: u64,
+}
+
 /// The current verifier, plus the channel that asks for a fresher key set.
 pub struct Federation {
-    verifier: RwLock<Arc<OidcVerifier>>,
+    verifier: RwLock<LiveVerifier>,
+    /// Mirror of `verifier.generation` for lock-free reads on the verified-token
+    /// cache lookup fast path (ADR-296).
+    key_generation: AtomicU64,
     /// Raised when a token named a key id the current set does not hold.
     refresh: Notify,
     /// When the last nudge was let through, for the rate limit above.
@@ -47,15 +56,21 @@ pub struct Federation {
 impl Federation {
     pub fn new(verifier: OidcVerifier) -> Arc<Self> {
         Arc::new(Self {
-            verifier: RwLock::new(Arc::new(verifier)),
+            verifier: RwLock::new(LiveVerifier { verifier: Arc::new(verifier), generation: 0 }),
+            key_generation: AtomicU64::new(0),
             refresh: Notify::new(),
             last_nudge: Mutex::new(None),
         })
     }
 
+    /// Current JWKS generation, incremented on every [`Self::install_keys`] call.
+    pub fn key_generation(&self) -> u64 {
+        self.key_generation.load(Ordering::Acquire)
+    }
+
     /// The issuer this node federates with.
     pub fn issuer(&self) -> String {
-        self.verifier.read().issuer().to_string()
+        self.verifier.read().verifier.issuer().to_string()
     }
 
     /// What this node calls itself to an authorization server, when it can.
@@ -64,7 +79,7 @@ impl Federation {
     /// a perfectly ordinary configuration, and the one that shipped first. It
     /// means no RFC 9728 metadata and no `resource` parameter, not a fault.
     pub fn resource_identifier(&self) -> Option<String> {
-        self.verifier.read().settings().resource_identifier().map(str::to_string)
+        self.verifier.read().verifier.settings().resource_identifier().map(str::to_string)
     }
 
     /// Where this node's own RFC 9728 metadata lives, for the `resource_metadata`
@@ -92,8 +107,8 @@ impl Federation {
     /// access-control model this database does not implement — a client that
     /// asked for those scopes would get them and still be told no.
     pub fn protected_resource_metadata(&self) -> Option<serde_json::Value> {
-        let verifier = self.verifier.read();
-        let settings = verifier.settings();
+        let guard = self.verifier.read();
+        let settings = guard.verifier.settings();
         let resource = settings.resource_identifier()?;
         Some(serde_json::json!({
             "resource": resource,
@@ -107,24 +122,28 @@ impl Federation {
     /// Read per request rather than captured once, because it decides what a
     /// *stored* role is worth and stored roles change while the node runs.
     pub fn allow_federated_admin(&self) -> bool {
-        self.verifier.read().settings().allow_federated_admin
+        self.verifier.read().verifier.settings().allow_federated_admin
     }
 
     /// How many signing keys are currently trusted. Zero until the first fetch
     /// lands, which is a state the node serves in rather than refusing to start.
     pub fn key_count(&self) -> usize {
-        self.verifier.read().key_count()
+        self.verifier.read().verifier.key_count()
     }
 
-    /// Adopt a freshly fetched key set.
+    /// Adopt a freshly fetched key set and bump the JWKS generation so cached
+    /// federated verifications from the prior key set immediately miss.
     pub fn install_keys(&self, keys: JwkSet) {
-        let replacement = Arc::new(self.verifier.read().with_keys(keys));
-        *self.verifier.write() = replacement;
+        let replacement = Arc::new(self.verifier.read().verifier.with_keys(keys));
+        let mut guard = self.verifier.write();
+        guard.verifier = replacement;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.key_generation.store(guard.generation, Ordering::Release);
     }
 
     /// Whether the token claims to come from this provider.
     pub fn claims_this_issuer(&self, token: &str) -> bool {
-        self.verifier.read().claims_this_issuer(token)
+        self.verifier.read().verifier.claims_this_issuer(token)
     }
 
     /// Verify a federated token, asking for a refetch if it names a key id this
@@ -134,14 +153,25 @@ impl Federation {
     /// that verifies a federated token gets rotation recovery, and so the rate
     /// limit has one place to be enforced.
     pub fn verify(&self, token: &str) -> Result<Principal, AuthError> {
+        self.verify_with_bounds(token).map(|(vt, _)| vt.principal)
+    }
+
+    /// Verify a federated token and return its bounds paired with the exact JWKS
+    /// generation read under the same lock as the verifier snapshot (ADR-296).
+    pub fn verify_with_bounds(&self, token: &str) -> Result<(VerifiedToken, u64), AuthError> {
         // Cloned out of the lock before verifying, so a swap cannot block a
-        // request and a request cannot hold the writer off.
-        let verifier = Arc::clone(&*self.verifier.read());
-        let outcome = verifier.verify(token);
+        // request and a request cannot hold the writer off. Capturing the
+        // generation under the same lock prevents an in-flight verify against a
+        // retired key set from ever populating the cache under a newer generation.
+        let (verifier, generation) = {
+            let guard = self.verifier.read();
+            (Arc::clone(&guard.verifier), guard.generation)
+        };
+        let outcome = verifier.verify_with_bounds(token);
         if let Err(AuthError::UnknownSigningKey(kid)) = &outcome {
             self.request_refresh(kid);
         }
-        outcome
+        outcome.map(|vt| (vt, generation))
     }
 
     /// Completes when a refetch has been asked for.
@@ -261,9 +291,14 @@ mod tests {
         // provider the authority on its own trustworthiness.
         let federation = federation();
         assert_eq!(federation.key_count(), 0);
+        assert_eq!(federation.key_generation(), 0);
 
         federation.install_keys(JwkSet { keys: Vec::new() });
         assert_eq!(federation.issuer(), "https://auth.example.com");
+        assert_eq!(federation.key_generation(), 1);
+
+        federation.install_keys(JwkSet { keys: Vec::new() });
+        assert_eq!(federation.key_generation(), 2);
     }
 
     /// A syntactically valid RS256 token naming a key id, signed with nothing

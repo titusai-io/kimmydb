@@ -47,6 +47,7 @@ pub mod sessions;
 pub mod state;
 pub mod summaries;
 pub mod telemetry;
+pub mod token_cache;
 pub mod topology;
 pub mod users;
 pub mod validator;
@@ -72,6 +73,7 @@ pub use metrics::Metrics;
 pub use ratelimit::{Limiter, RateLimit, RateLimits};
 pub use sessions::Sessions;
 pub use state::{AppState, DdlConfirmation, DdlConfirmer, SharedState};
+pub use token_cache::VerifiedTokenCache;
 
 /// Assemble the shared server state.
 ///
@@ -169,6 +171,7 @@ pub fn state_with_all_policies(
         providers,
         summary_policy,
         sessions,
+        token_cache: token_cache::VerifiedTokenCache::new(),
         members: std::sync::OnceLock::new(),
         ddl_confirm: std::sync::OnceLock::new(),
         catch_up: std::sync::OnceLock::new(),
