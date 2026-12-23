@@ -1929,6 +1929,8 @@ fn a_vectors_source_is_judged_only_where_the_list_says() {
         // The local write of a chunk set, and the test it asks.
         ("docs.rs", "Ok(crate::vector_source::source_is_history(oldest, bound))"),
         ("vectors.rs", "if self.chunks_made_from_history(shadow, effective_source)? {"),
+        ("vectors.rs", "if crate::vector_source::source_is_history(effective_source, bound) {"),
+        ("vectors.rs", "crate::vector_source::chunk_record_is_history(r, bound)"),
         // A held set that is history by the bound is removed first, wherever the order of the sets is asked.
         ("vector_set.rs", "crate::vector_source::chunk_record_is_history(record, bound)"),
         // A rewind's fold and planner: rows made from removed text are struck as history.
@@ -3459,7 +3461,7 @@ fn every_writer_of_the_documents_table_is_listed() {
         ("docs.rs", 6),
         ("engine.rs", 1),
         ("late_drop.rs", 4),
-        ("live_count.rs", 1),
+        ("live_count.rs", 2),
         ("modify.rs", 1),
         ("rewind.rs", 3),
         ("snapshot.rs", 1),

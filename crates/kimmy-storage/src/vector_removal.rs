@@ -579,6 +579,7 @@ mod tests {
         ("snapshot.rs", "Why::NeverLive", 1),
         ("vector_rewind.rs", "rewind_removal_case(", 1),
         ("vector_set.rs", "row.removal_case(", 1),
+        ("vectors.rs", "row.removal_case(", 1),
     ];
 
     /// RW-15, first half: every product call that removes a row from the documents table, or writes a bare tombstone

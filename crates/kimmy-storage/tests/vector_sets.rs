@@ -1081,7 +1081,7 @@ const LISTED_DECODERS: &[&str] = &[
     "kimmy-storage/src/vector_aside.rs::vector_records_aside",
     "kimmy-storage/src/vector_rewind.rs::entry_source",
     "kimmy-storage/src/vector_rewind.rs::plan_vector_documents",
-    "kimmy-storage/src/vector_set.rs::read_run_in",
+    "kimmy-storage/src/vector_set.rs::read_run_from_docs",
     "kimmy-storage/src/vector_set.rs::vector_record_of",
     "kimmy-storage/src/vector_source.rs::chunk_source_is_history",
     "kimmy-storage/src/vector_source.rs::classify_vector_body",

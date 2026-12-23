@@ -1695,6 +1695,9 @@ enum Told {
 /// with the sweep's mark).
 const WRITERS: &[(&str, Told)] = &[
     ("docs.rs::write_insert", Told::Entry),
+    ("docs.rs::insert_many_versioned", Told::Entry),
+    ("combiner.rs::execute_combined_batch", Told::Entry),
+    ("vectors.rs::put_vectors_of_a_client_many", Told::Entry),
     ("docs.rs::replace_in_txn", Told::Entry),
     ("docs.rs::delete_in_txn", Told::Entry),
     ("modify.rs::write_chosen", Told::Entry),
@@ -1757,10 +1760,15 @@ fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
             if let Some(rest) = after_async.strip_prefix("fn ") {
                 function = Some(rest.split(['(', '<']).next().unwrap_or("").to_string());
             }
-            let writes =
-                ["put_record(", "put_record_with_view(", "put_bare_tombstone(", "remove_record("]
-                    .iter()
-                    .any(|call| line.contains(&format!("live_count::{call}")));
+            let writes = [
+                "put_record(",
+                "put_record_with_view(",
+                "put_records_sorted(",
+                "put_bare_tombstone(",
+                "remove_record(",
+            ]
+            .iter()
+            .any(|call| line.contains(&format!("live_count::{call}")));
             if writes && !trimmed.starts_with("//") && !trimmed.starts_with("pub") {
                 let key = format!("{name}::{}", function.clone().unwrap_or_default());
                 if !found.contains(&key) {
