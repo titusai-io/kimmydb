@@ -2907,6 +2907,7 @@ async fn the_divergence_check_reads_a_kept_count_not_the_collection() {
         })
         .await;
     }
+    pulls_settle(&client, &[&a, &b, &c]).await;
 
     let compared = r#"kimmy_sync_divergence_count_probes_total{outcome="compared"}"#;
     let probes_before = labelled(&client, &b, compared).await;
