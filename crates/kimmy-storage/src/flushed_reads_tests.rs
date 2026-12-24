@@ -468,6 +468,32 @@ fn a_second_landing_does_not_move_the_flushed_state() {
     assert_eq!(shown, before);
 }
 
+/// A peer is served no entry above the vector it was told: it would pass over it, and ask for it again.
+#[test]
+fn a_peer_is_served_nothing_that_is_not_flushed() {
+    let (a, b) = pair(MergePolicy::Document);
+    a_flushed_write(&a.engine, &b.engine);
+    insert(&a.engine, 2);
+    let seen = before_the_flush({
+        let b = Arc::clone(&b.engine);
+        move || {
+            let told = b.version_vector().unwrap();
+            let served = |held: Option<&kimmy_core::VersionVector>| {
+                b.entries_for_peer_holding(Hlc::ZERO, 100, held, WalkScope::Background).unwrap()
+            };
+            let above = |entries: &[kimmy_core::OplogEntry]| {
+                entries.iter().filter(|e| e.stamp.hlc > told.get(e.stamp.origin())).count()
+            };
+            let none = kimmy_core::VersionVector::new();
+            (held(&b, 2), above(&served(None).entries), above(&served(Some(&none)).entries))
+        }
+    });
+    pull(&b.engine, &a.engine);
+    assert_eq!(seen.take(), Some((true, 0, 0)), "readable, and in neither walk's window");
+    let after = b.engine.entries_for_peer(Hlc::ZERO, 100, WalkScope::Background).unwrap();
+    assert_eq!(after.entries.iter().filter(|e| e.kind.is_document()).count(), 2, "flushed");
+}
+
 /// A handshake, a vector asked for by a peer and `/metrics` read the vector: none may wait for whoever holds the writer.
 #[test]
 fn a_consumer_never_waits_for_a_writer() {
@@ -708,9 +734,8 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("violations_table.rs", "advance_violations_through"),
         ("violations_table.rs", "violations_backfill_scan"),
     ];
-    // Between members. A window a peer is served, and the digests and register states compared, are of the newest state:
-    // the peer keeps what it is sent, so a crash here loses nothing it holds, and a comparison that differs is asked
-    // again. The vector a member is known by is not among them: `Engine::version_vector` and its figure are flushed.
+    // Between members. The digests and register states compared are of the newest state: a comparison that differs is asked
+    // again. The vector a member is known by, its figure, and the window a peer is served are not among them: they are flushed.
     const BETWEEN_MEMBERS: &[(&str, &str)] = &[
         ("digest_probe.rs", "digest_answer"),
         ("digest_probe.rs", "digest_marks"),
@@ -720,7 +745,6 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("register_detector.rs", "register_detector_finding"),
         ("register_detector.rs", "register_detector_reply_with_state"),
         ("engine.rs", "count_probe_reading"),
-        ("sync.rs", "entries_for_peer_counting"),
         ("sync.rs", "held_marks_covered_by"),
         ("watch.rs", "read_oplog_budgeted"),
     ];

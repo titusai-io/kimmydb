@@ -1178,7 +1178,9 @@ impl Engine {
             }
         };
 
-        let txn = self.db().begin_read()?;
+        // Of flushed state (ADR-303), as the vector this member is known by is: a peer keeps nothing above that vector, so an
+        // entry served from ahead of it is sent for nothing and asked for again.
+        let txn = self.consumer_read()?;
         let mut path = WalkPath::Linear;
         let mut budget = budget;
         if held.is_some() && !crate::watch::serve_walk_forced_linear() {
