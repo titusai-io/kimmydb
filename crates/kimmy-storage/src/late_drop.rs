@@ -1019,9 +1019,9 @@ impl Engine {
             }
             // **The mark, in this chunk's own commit (plan 1.2):** a chunk that changed what a read returns
             // raises `swept` on the collection, and on the shadow whose held vectors it took. Last, just before the
-            // commit, under the mark's lock, which is held until the commit returns (plan 1.4). A collection this commit
+            // commit, under the mark's lock, which the commit lets go once it has landed (plan 1.4). A collection this commit
             // buries is gone, and its notice tells the streams.
-            let mut held = chunk.changed.then(|| self.lock_the_mark());
+            let held = chunk.changed.then(|| self.lock_the_mark());
             if let Some(held) = &held {
                 let mut marked = vec![(db.to_string(), name.to_string())];
                 if chunk.shadow_thinned.is_some() {
@@ -1035,7 +1035,7 @@ impl Engine {
                     crate::collection_mark::Raise::Swept,
                 )?;
             }
-            // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
+            // The commit is handed the mark's lock, and would take it again for an `applied` mark it owed.
             debug_assert!(txn.owes_no_applied_mark(), "a sweep's chunk noted an applied mark");
             let will_bump_docs = txn.live_counts().lock().touches(standing.id.0);
             if recheck_shadow
@@ -1054,10 +1054,9 @@ impl Engine {
                 if let Some(shadow) = chunk.shadow_thinned {
                     txn.note_vector_generation(shadow);
                 }
-                txn.commit()?;
+                txn.commit_holding(held)?;
                 expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
             }
-            let marked = held.take().is_some();
             #[cfg(test)]
             if !recheck_shadow {
                 hooks::after_a_chunk();
@@ -1065,9 +1064,6 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             if !recheck_shadow {
                 crate::drop_seams::a_sweep_chunk_committed();
-            }
-            if marked {
-                self.wake_for_a_mark();
             }
             if let Some(burial) = buried {
                 let ids = self.finish_burial(db, name, burial);
@@ -2395,7 +2391,7 @@ impl Engine {
                 Engine::put_collection_meta(&txn, &shadow)?;
             }
             // **The mark (plan 1.2):** a commit that takes chunks a read of the shadow returned raises the
-            // shadow's `swept`, last, under the mark's lock, held until the commit returns; a client may watch the
+            // shadow's `swept`, last, under the mark's lock, which the commit lets go once it has landed; a client may watch the
             // shadow by its name.
             let held = (!found.is_empty()).then(|| self.lock_the_mark());
             if let Some(held) = &held {
@@ -2407,7 +2403,7 @@ impl Engine {
                     crate::collection_mark::Raise::Swept,
                 )?;
             }
-            // The mark's lock is held across this commit, which would take it again for an `applied` mark it owed.
+            // The commit is handed the mark's lock, and would take it again for an `applied` mark it owed.
             debug_assert!(txn.owes_no_applied_mark(), "the source walk noted an applied mark");
             let will_bump_docs = txn.live_counts().lock().touches(shadow.id.0);
             if found.is_empty() && !clears && buried.is_none() {
@@ -2417,12 +2413,8 @@ impl Engine {
                 if !found.is_empty() {
                     txn.note_vector_generation(shadow.id);
                 }
-                txn.commit()?;
+                txn.commit_holding(held)?;
                 expected_docs_gen = Some(current_docs_gen + u64::from(will_bump_docs));
-            }
-            if let Some(held) = held {
-                drop(held);
-                self.wake_for_a_mark();
             }
             if let Some(burial) = buried {
                 let ids = self.finish_burial(db, name, burial);

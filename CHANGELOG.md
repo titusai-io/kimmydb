@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Fixed
+
+- **A node could stop taking writes for good while it cleaned up after a dropped collection.** Under the default `coalesced` durability, the background removal of documents that a drop had overtaken held a lock while it waited for its commit to reach the disk. Another write that needed the same lock could hold the writer at that moment, and each then waited for the other until the node was restarted. The lock is now let go as soon as the commit is made.
+
 ## 0.72.0 - 2026-12-23
 
 **Read before upgrading**
