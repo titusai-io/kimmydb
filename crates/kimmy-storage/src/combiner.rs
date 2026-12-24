@@ -921,7 +921,7 @@ impl Engine {
         let _active_guard = self.enter_active_writer();
 
         if self.enqueue_slot(&slot) {
-            return self.run_combiner_leader(&slot);
+            return blocking(|| self.run_combiner_leader(&slot));
         }
 
         // Follower path: wait on our private slot condvar inside `blocking(...)`, honoring
@@ -937,7 +937,7 @@ impl Engine {
                 }
                 outcome
             }
-            WaitEvent::BecameLeader => self.run_combiner_leader(&slot),
+            WaitEvent::BecameLeader => blocking(|| self.run_combiner_leader(&slot)),
             WaitEvent::TimedOut => self.timeout_outcome(&slot, enqueued_at),
         }
     }

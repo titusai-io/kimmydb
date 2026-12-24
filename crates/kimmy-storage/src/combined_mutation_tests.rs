@@ -537,6 +537,21 @@ fn a_write_that_would_examine_many_documents_runs_alone() {
     }
 }
 
+/// Every key of a list is looked up, whether or not it leads to a document, so a long list is work a wave does not wait
+/// for even where it examines nothing.
+#[test]
+fn a_write_that_would_look_up_many_keys_runs_alone() {
+    let most = crate::modify::MAX_COMBINED_EXAMINED as usize;
+    let of = |keys: usize| {
+        let ranges = vec![(vec![1u8], vec![1u8]); keys];
+        Candidates::Index { index_id: 1, ranges, both_bounds: false, exact: true }
+    };
+    assert!(of(most).may_combine());
+    assert!(!of(most + 1).may_combine());
+    assert!(Candidates::Keys(vec![vec![1u8]; most]).may_combine());
+    assert!(!Candidates::Keys(vec![vec![1u8]; most + 1]).may_combine());
+}
+
 /// The deadline of a request is its own: neither the leader's, which has passed here, nor any
 /// other's stops it.
 #[test]

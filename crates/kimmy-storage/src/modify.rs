@@ -114,14 +114,17 @@ pub(crate) const MAX_COMBINED_EXAMINED: u64 = 64;
 
 impl Candidates {
     /// Whether a write that looks here can share its transaction with other requests: by key, or
-    /// by complete index keys, which are read one at a time. A collection scan is not worth
+    /// by complete index keys, which are read one at a time, each of them a look-up of its own
+    /// whether or not it leads to a document. A collection scan is not worth
     /// starting under [`MAX_COMBINED_EXAMINED`], and an inexact range gathers every key it covers
     /// before the first document is looked at.
-    fn may_combine(&self) -> bool {
+    pub(crate) fn may_combine(&self) -> bool {
         match self {
             Candidates::Scan => false,
             Candidates::Keys(keys) => keys.len() as u64 <= MAX_COMBINED_EXAMINED,
-            Candidates::Index { exact, .. } => *exact,
+            Candidates::Index { exact, ranges, .. } => {
+                *exact && ranges.len() as u64 <= MAX_COMBINED_EXAMINED
+            }
         }
     }
 }

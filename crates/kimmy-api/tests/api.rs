@@ -149,6 +149,15 @@ fn unhurried() -> kimmy_api::RequestLimits {
     }
 }
 
+/// An engine in the durability class `kimmyd` serves with unless told otherwise, so that the requests of these tests are
+/// written the way a server's are: a write of one document through the group commit (ADR-295, ADR-301).
+fn open_as_the_server_does(path: &std::path::Path) -> Engine {
+    let engine = Engine::open(path).unwrap();
+    let window = std::time::Duration::from_millis(5);
+    engine.set_durability(kimmy_storage::DurabilityClass::Coalesced, window);
+    engine
+}
+
 impl Server {
     async fn start() -> Self {
         Self::start_with(false).await
@@ -310,7 +319,7 @@ impl Server {
         request_limits: kimmy_api::RequestLimits,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let engine = Arc::new(open_as_the_server_does(&dir.path().join("kimmy.redb")));
 
         if !insecure_no_auth {
             let users = kimmy_auth::UserStore::open(&engine).unwrap();
@@ -343,7 +352,7 @@ impl Server {
     /// and does not put a route inside.
     async fn start_with_extra(extra: axum::Router) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let engine = Arc::new(open_as_the_server_does(&dir.path().join("kimmy.redb")));
         let users = kimmy_auth::UserStore::open(&engine).unwrap();
         users.bootstrap_root(&engine, "root", ROOT_PASSWORD).unwrap();
         let tokens = TokenIssuer::new(SECRET, 3600).unwrap();
@@ -5181,17 +5190,17 @@ async fn describe_reports_the_node_durability_class() {
 
     let described = server.get("/v1/db/shop/coll/c/describe", Some(&token)).await;
     let version = server.get("/v1/version", None).await;
-    assert_eq!(described.body["nodeDurability"], "durable", "{:?}", described.body);
+    assert_eq!(described.body["nodeDurability"], "coalesced", "{:?}", described.body);
     assert_eq!(described.body["nodeDurability"], version.body["durability"]);
 
     server.state.engine.set_durability(
-        kimmy_storage::DurabilityClass::Coalesced,
+        kimmy_storage::DurabilityClass::Durable,
         std::time::Duration::from_millis(5),
     );
     let described = server.get("/v1/db/shop/coll/c/describe", Some(&token)).await;
     let version = server.get("/v1/version", None).await;
-    assert_eq!(described.body["nodeDurability"], "coalesced");
-    assert_eq!(version.body["durability"], "coalesced", "one fact, two routes");
+    assert_eq!(described.body["nodeDurability"], "durable");
+    assert_eq!(version.body["durability"], "durable", "one fact, two routes");
 }
 
 #[tokio::test]
@@ -5320,7 +5329,7 @@ async fn a_read_by_id_carries_its_stamp_as_an_etag_and_find_can_return_stamps() 
         "{:?}",
         version.body
     );
-    assert_eq!(version.body["durability"], "durable", "the class is queryable (ADR-088)");
+    assert_eq!(version.body["durability"], "coalesced", "the class is queryable (ADR-088)");
 }
 
 #[tokio::test]
