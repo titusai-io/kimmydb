@@ -768,7 +768,19 @@ pub(crate) fn maintain_remote(
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let mut table = open_walk_table_in(txn, tables::INDEX_ENTRIES, WalkStop::in_write())?;
+    maintain_remote_in(engine, &mut table, coll, &indexes, old, new, doc_key)
+}
 
+/// [`maintain_remote`] over the open `INDEX_ENTRIES` and the index definitions as the transaction holds them.
+pub(crate) fn maintain_remote_in(
+    engine: &crate::Engine,
+    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    coll: &crate::CollectionMeta,
+    indexes: &[IndexMeta],
+    old: Option<&Document>,
+    new: Option<&Document>,
+    doc_key: &[u8],
+) -> Result<(Vec<UniqueViolation>, Vec<u32>, Vec<UnkeyedFiling>)> {
     let mut violations = Vec::new();
     if let Some(new) = new {
         for index in indexes.iter().filter(|i| i.unique) {
@@ -776,7 +788,7 @@ pub(crate) fn maintain_remote(
                 continue;
             };
             for key in keys {
-                let mut holders: Vec<Vec<u8>> = holders_of(&table, coll.id, index.id, &key, None)?
+                let mut holders: Vec<Vec<u8>> = holders_of(table, coll.id, index.id, &key, None)?
                     .into_iter()
                     .filter(|holder| holder != doc_key)
                     .collect();
@@ -793,7 +805,7 @@ pub(crate) fn maintain_remote(
     }
 
     let (newly_multikey, unkeyed) =
-        apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key, None)?;
+        apply_entries(engine, table, coll, indexes, old, new, doc_key, None)?;
     Ok((violations, newly_multikey, unkeyed))
 }
 

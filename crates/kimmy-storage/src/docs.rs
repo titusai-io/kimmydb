@@ -26,6 +26,7 @@ use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::index;
 use crate::meta::CollectionMeta;
+use crate::replicated_tables::ReplicatedTables;
 use crate::tables;
 use crate::walk::{WalkScope, open_walk_table};
 
@@ -2273,6 +2274,20 @@ impl Engine {
         entry: &OplogEntry,
         position: Position,
     ) -> Result<RemoteApplied> {
+        ReplicatedTables::within(txn, |tables| {
+            self.apply_remote_over(tables, coll, entry, position)
+        })
+    }
+
+    /// [`Self::apply_remote_in_txn`] over the tables of a run, which stay open for its next entry (ADR-302).
+    pub(crate) fn apply_remote_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        position: Position,
+    ) -> Result<RemoteApplied> {
+        let txn = tables.txn();
         // U1: the one place every replicated entry and state passes, whatever brought it (a pull, a push, a replay, a
         // snapshot page), whatever its kind and whatever the collection's merge policy, and in whatever position. Before
         // anything is written and before anything is witnessed: the logical clock has no clamp, so a witnessed far-future
@@ -2294,7 +2309,7 @@ impl Engine {
             return Ok(RemoteApplied::Superseded { released: false });
         };
         if entry.kind.is_loss_record() {
-            return self.relay_loss_record(txn, coll, entry, position);
+            return self.relay_loss_record(tables, coll, entry, position);
         }
         if coll.merge_policy == MergePolicy::Field {
             // A snapshot document of a field collection is state without an entry: it joins, and
@@ -2308,7 +2323,7 @@ impl Engine {
                 ));
             }
             let key = doc_key(&id)?;
-            return self.apply_field_in_txn(txn, coll, entry, key, Some(id), position);
+            return self.apply_field_over(tables, coll, entry, key, Some(id), position);
         }
 
         let key = doc_key(&id)?;
@@ -2341,10 +2356,15 @@ impl Engine {
                 // **AS-1: a record that names a life this member has not heard of is held aside** (`vector_aside`),
                 // before the order is asked: it is compared with nothing and removes nothing. Its entry is kept as a
                 // refused row's is, so this member serves it onward and its vectors cover it.
+                //
+                // What judges a row of vectors reads and writes the documents and the indexes from the transaction, so
+                // it runs with no table of the run open.
+                tables.close()?;
                 let judged = self.judge_aside_in(txn, coll, &id, &record)?;
                 if judged.aside {
-                    let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+                    let kept = crate::engine::keep_unapplied(tables, entry, position)?;
                     self.witness(&entry.stamp);
+                    tables.close()?;
                     let refused = self.hold_aside_in(txn, coll, entry, &record)?;
                     return Ok(if refused {
                         RemoteApplied::Refused { released: kept.released }
@@ -2376,8 +2396,9 @@ impl Engine {
                     }
                     // AS-6: lower than the set held, and of a life it does not name: held aside, as AS-1 holds one.
                     crate::vector_set::Door::Aside => {
-                        let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+                        let kept = crate::engine::keep_unapplied(tables, entry, position)?;
                         self.witness(&entry.stamp);
+                        tables.close()?;
                         let refused = self.hold_aside_in(txn, coll, entry, &record)?;
                         return Ok(if refused {
                             RemoteApplied::Refused { released: kept.released }
@@ -2391,8 +2412,7 @@ impl Engine {
         };
 
         let (violations, filings, moved) = {
-            let mut docs = txn.open_table(tables::DOCS)?;
-            let existing = match docs.get((coll.id.0, key.as_slice()))? {
+            let existing = match tables.docs()?.get((coll.id.0, key.as_slice()))? {
                 Some(raw) => Some(codec::decode_doc_record(raw.value())?),
                 None => None,
             };
@@ -2433,13 +2453,13 @@ impl Engine {
                     && entry.kind == OpKind::Delete
                     && entry.body.is_none()
                     && existing.as_ref().is_some_and(|c| !c.is_live() && c.stamp == entry.stamp);
-                drop(docs);
                 // The tombstone here is this delete applied, so the question is an applied write's: an entry the log
                 // holds as never applied is owed too, and moves.
-                if owed && crate::engine::applied_entry_is_owed(txn, &entry.stamp)? {
+                if owed && crate::engine::applied_entry_is_owed(tables, &entry.stamp)? {
                     // No document, index or count write: the tombstone stands.
                     // The entry joins this member's oplog.
-                    let released = crate::engine::append_oplog_at(txn, entry, position)?;
+                    let released =
+                        crate::engine::append_row(tables, entry, position, true)?.released;
                     self.witness(&entry.stamp);
                     if kimmy_core::vector_meta::is_shadow(&coll.name) {
                         txn.note_vector_generation(coll.id);
@@ -2464,17 +2484,14 @@ impl Engine {
                 // Distinguish an entry already held in the oplog (brought again, already named on
                 // first arrival) from one never owed to the log because retention already passed
                 // its origin's stamp (must still be named in `VECTOR_REMOVALS`!).
-                let already_in_oplog = position != Position::Hold
-                    && txn
-                        .open_table(tables::OPLOG)?
-                        .get(codec::oplog_key(&entry.stamp).as_slice())?
-                        .is_some();
+                let already_in_oplog =
+                    position != Position::Hold && crate::engine::holds_entry(tables, &entry.stamp)?;
                 let kept = if again {
                     let released =
-                        crate::engine::release_as_it_arrives(txn, &entry.stamp, position)?;
+                        crate::engine::release_as_it_arrives(tables, &entry.stamp, position)?;
                     crate::engine::Kept { appended: false, released }
                 } else {
-                    crate::engine::keep_unapplied(txn, entry, position)?
+                    crate::engine::keep_unapplied(tables, entry, position)?
                 };
                 self.witness(&entry.stamp);
                 let applied = RemoteApplied::not_applied(kept);
@@ -2552,12 +2569,11 @@ impl Engine {
 
             crate::live_count::put_record(
                 txn,
-                &mut docs,
+                tables.docs()?,
                 coll.id.0,
                 &key,
                 &codec::encode_doc_record(&winner),
             )?;
-            drop(docs);
 
             // A row of a vector collection that another member wrote, a put or a removal, whatever brought it, can
             // leave the vectors of a document here stale with no write of the document, and no entry wakes the
@@ -2588,17 +2604,16 @@ impl Engine {
             // write leaves an index-backed query unable to find a document that
             // demonstrably exists. Same transaction, so the two cannot disagree.
             //
-            // Both calls read the index definitions through `txn`, not from
-            // `coll`, which is why a run of entries can share a transaction: a
-            // multikey flag an earlier entry set is seen by the next one even
-            // though `coll` was resolved from the last committed state.
+            // The index definitions are read through the transaction, not from
+            // `coll`, which is why a run of entries can share one: a multikey
+            // flag an earlier entry set is seen by the next one even though
+            // `coll` was resolved from the last committed state. A replicated
+            // array write makes this node's index multikey exactly as a local
+            // one would — the planner here answers queries over the merged data,
+            // wherever it was written.
             let next = winner.document()?;
-            let (violations, newly_multikey, filings) =
-                index::maintain_remote(self, txn, coll, previous.as_ref(), next.as_ref(), &key)?;
-            // A replicated array write makes this node's index multikey exactly
-            // as a local one would — the planner here answers queries over the
-            // merged data, wherever it was written.
-            index::mark_multikey(txn, &coll.db, &coll.name, &newly_multikey)?;
+            let (violations, filings) =
+                tables.maintain_indexes(self, coll, previous.as_ref(), next.as_ref(), &key)?;
             // A chunk a peer removed from a shadow may be half of a move of
             // chunk ids (a document that shrank, a removal a peer applied),
             // which keeps the count: counted here, in this transaction, as a move made on this
@@ -2615,23 +2630,19 @@ impl Engine {
             (violations, filings, previous != next)
         };
 
+        // **Whether this member's own witnessed vector covered the entry before this transaction raised it** (unit ST,
+        // plan 1.2, NR-27): a token this member issued covers the entry then, and a stream resumed from it skips the
+        // entry wherever it arrives, so its new arrival tells that stream nothing. Read before the append below, which
+        // raises the vector to the entry's own stamp.
+        let covered = moved && txn.witnessed_before_of(entry.stamp.origin())? >= entry.stamp.hlc;
         // Told by its entry only where the append gives it a new arrival (plan 1.3): a key the log already
         // holds keeps its place, which a reader may have passed (a page's second removal under one stamp, an entry held
         // as state), and its change is told by the mark. Every position appends here, `Hold` included.
-        let new_arrival = txn
-            .open_table(tables::OPLOG)?
-            .get(codec::oplog_key(&entry.stamp).as_slice())?
-            .is_none()
-            || crate::engine::is_marked_unapplied(txn, &entry.stamp)?;
-        // **And where this member's own witnessed vector covered the entry before this transaction raised it** (unit
-        // ST, plan 1.2, NR-27): a token this member issued covers the entry too, and a stream resumed from it skips the
-        // entry wherever it arrives, so its new arrival tells that stream nothing. The vector as it stood BEFORE: the
-        // append below raises it to the entry's own stamp.
-        let covered = moved && txn.witnessed_before()?.get(entry.stamp.origin()) >= entry.stamp.hlc;
+        let crate::engine::Appended { new_arrival, released } =
+            crate::engine::append_row(tables, entry, position, true)?;
         if moved && (!new_arrival || covered) {
             txn.note_state_applied(&coll.db, &coll.name);
         }
-        let released = crate::engine::append_oplog_at(txn, entry, position)?;
 
         // Advance the local clock past what we just accepted, so a subsequent
         // local write is ordered after it.
@@ -2641,7 +2652,7 @@ impl Engine {
         // the write's entry so a stream reads the document before the news of
         // it, and in the same transaction: the report and the filing commit
         // together or not at all, and cost no commit of their own.
-        let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
+        let unkeyed = self.append_unkeyed_over(tables, unkeyed_details(coll.id, &id, &filings))?;
 
         Self::note_append_only_replicated_mutation(txn, coll, entry, position);
         if kimmy_core::vector_meta::is_shadow(&coll.name) {
@@ -2760,6 +2771,19 @@ impl Engine {
         self.append_own_loss_entries_with(txn, coll, id, records, |entry| append_oplog(txn, entry))
     }
 
+    /// [`Self::append_own_loss_entries`] over the tables of a run.
+    fn append_own_loss_entries_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        id: &DocId,
+        records: Vec<(kimmy_core::merge_state::LossKey, kimmy_core::merge_state::LossValue)>,
+    ) -> Result<Vec<OplogEntry>> {
+        self.append_own_loss_entries_with(tables.txn(), coll, id, records, |entry| {
+            crate::engine::append_row(tables, entry, Position::Raise, true).map(|_| ())
+        })
+    }
+
     fn append_own_loss_entries_with(
         &self,
         txn: &WriteTxn<'_>,
@@ -2807,7 +2831,7 @@ impl Engine {
     /// `field` collection is); ignored when its collection is not a `field` collection.
     fn relay_loss_record(
         &self,
-        txn: &WriteTxn<'_>,
+        tables: &mut ReplicatedTables<'_, '_>,
         coll: &CollectionMeta,
         entry: &OplogEntry,
         position: Position,
@@ -2817,7 +2841,7 @@ impl Engine {
                 collection = %coll.id.0,
                 "a loss record for a collection that is not a field collection is ignored"
             );
-            let kept = crate::engine::keep_unapplied(txn, entry, position)?;
+            let kept = crate::engine::keep_unapplied(tables, entry, position)?;
             self.witness(&entry.stamp);
             return Ok(RemoteApplied::not_applied(kept));
         }
@@ -2833,7 +2857,8 @@ impl Engine {
             .ok_or_else(|| StorageError::Corrupt("a loss record carries no body".into()))?;
         let (record, value) = kimmy_core::merge_state::MergeState::decode_loss_record(body)
             .map_err(|e| StorageError::Corrupt(format!("the body of a loss record: {e:?}")))?;
-        let kept = self.field_entry_kept(txn, entry, position, false)?;
+        let kept = self.field_entry_kept(tables, entry, position, false)?;
+        let txn = tables.txn();
         let id = entry
             .doc_id
             .as_ref()
@@ -2843,10 +2868,9 @@ impl Engine {
         let now_ms = self.clock_bound_now_ms();
         // Applied to the state of a row that has a life or a delete; parked for any other (no row, or one of
         // records alone), so that no row is ever built from records.
-        let held = {
-            let docs = txn.open_table(tables::DOCS)?;
-            let raw = docs.get((coll.id.0, key.as_slice()))?.map(|raw| raw.value().to_vec());
-            raw.map(|raw| codec::decode_doc_record_with_meta(&raw)).transpose()?
+        let held = match tables.docs()?.get((coll.id.0, key.as_slice()))? {
+            Some(raw) => Some(codec::decode_doc_record_with_meta(raw.value())?),
+            None => None,
         };
         let state = match held.as_ref().and_then(|record| record.meta.as_deref()) {
             Some(meta) => Some(field_write::load(Some(meta))?).filter(|state| !state.is_bare()),
@@ -2862,9 +2886,10 @@ impl Engine {
                 options.retention,
                 now_ms,
             )?;
+            tables.note_loss_parked();
             return Ok(kept);
         };
-        let floor = Self::floor_of(txn, coll)?;
+        let floor = tables.floor_of(coll)?;
         let mut refused = crate::loss_pending::Refusals::default();
         let (outcome, evicted) = state.receive_loss_floored(
             record.clone(),
@@ -2877,7 +2902,7 @@ impl Engine {
         if outcome != kimmy_core::merge_state::LossReceive::Added {
             return Ok(kept);
         }
-        self.append_own_loss_entries(txn, coll, id, vec![(record, value)])?;
+        self.append_own_loss_entries_over(tables, coll, id, vec![(record, value)])?;
         let mut stored = if held.deleted {
             // The tombstone keeps the body it had: the `_id` and nothing else.
             let mut tombstone = DocRecord::tombstone(held.stamp);
@@ -2887,10 +2912,9 @@ impl Engine {
             DocRecord::live(held.stamp, held.body.clone())
         };
         stored.meta = Some(state.encode_compact());
-        let mut docs = txn.open_table(tables::DOCS)?;
         crate::live_count::put_record(
             txn,
-            &mut docs,
+            tables.docs()?,
             coll.id.0,
             &key,
             &codec::encode_doc_record(&stored),
@@ -2931,7 +2955,9 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| StorageError::Corrupt("a loss record names no document".into()))?;
         let key = doc_key(id)?;
-        let appended = self.field_entry_kept(txn, entry, position, false)?;
+        let appended = ReplicatedTables::within(txn, |tables| {
+            self.field_entry_kept(tables, entry, position, false)
+        })?;
         let parked_at = self.clock_bound_now_ms();
         crate::loss_pending::park(
             txn,
@@ -3011,7 +3037,9 @@ impl Engine {
         id: Option<DocId>,
     ) -> Result<RemoteApplied> {
         self.refuse_if_far_future(entry)?;
-        self.apply_field_in_txn(txn, coll, entry, key.to_vec(), id, Position::Hold)
+        ReplicatedTables::within(txn, |tables| {
+            self.apply_field_over(tables, coll, entry, key.to_vec(), id, Position::Hold)
+        })
     }
 
     /// The floor a state taken into `coll` is held to: the later of the collection's incarnation floor and
@@ -3030,15 +3058,16 @@ impl Engine {
         crate::ended_marks::floor_for(txn, coll)
     }
 
-    fn apply_field_in_txn(
+    fn apply_field_over(
         &self,
-        txn: &WriteTxn<'_>,
+        tables: &mut ReplicatedTables<'_, '_>,
         coll: &CollectionMeta,
         entry: &OplogEntry,
         key: Vec<u8>,
         id: Option<DocId>,
         position: Position,
     ) -> Result<RemoteApplied> {
+        let txn = tables.txn();
         let mut other = field_write::load(entry.meta.as_deref())?;
         // The floor of the life this collection stands in: a state is cumulative, so one stamped above
         // the floor can still carry the cells of the life before it, and those are history whatever
@@ -3049,14 +3078,14 @@ impl Engine {
         // The state this member holds is held to it too, before the join: a life of the life before the
         // drop that is still held must not take part in the concurrent-first-insert rule against a life
         // with a write after the drop, or it would win it and the write would be lost.
-        let floor = Self::floor_of(txn, coll)?;
+        let floor = tables.floor_of(coll)?;
         if floor.is_some_and(|floor| other.drop_at_or_below(floor.cut())) && other.is_bare() {
-            return self.field_entry_kept(txn, entry, position, false);
+            return self.field_entry_kept(tables, entry, position, false);
         }
         // What was parked for this document, for want of a row, is folded in by the write that gives it one
         // (and by every later write, which finds nothing parked): into the incoming state, so the join below
         // carries it and the row is written when it moves the state.
-        if !other.is_bare() && crate::loss_pending::any(txn, coll.id.0, &key)? {
+        if !other.is_bare() && tables.has_parked_losses(coll.id, &key)? {
             let options = self.field_writer(coll)?.options();
             let mut refused = crate::loss_pending::Refusals::default();
             crate::loss_pending::fold_into(
@@ -3092,8 +3121,7 @@ impl Engine {
             )?;
         }
         let (joined, previous, kept_id, ends_a_life) = {
-            let mut docs = txn.open_table(tables::DOCS)?;
-            let existing = match docs.get((coll.id.0, key.as_slice()))? {
+            let existing = match tables.docs()?.get((coll.id.0, key.as_slice()))? {
                 Some(raw) => Some(codec::decode_doc_record_with_meta(raw.value())?),
                 None => None,
             };
@@ -3119,8 +3147,7 @@ impl Engine {
             let joined = field_write::join(self.field_writer(coll)?, prior, &other)?;
             self.count_loss_refusals(&crate::loss_pending::Refusals::of_join(&joined.loss_counts));
             if !joined.changed && !prior_thinned && existing.is_some() {
-                drop(docs);
-                return self.field_entry_kept(txn, entry, position, false);
+                return self.field_entry_kept(tables, entry, position, false);
             }
             // The record carries the newest write merged in.
             let record_stamp = match &existing {
@@ -3145,7 +3172,7 @@ impl Engine {
             record.meta = Some(joined.meta.clone());
             crate::live_count::put_record(
                 txn,
-                &mut docs,
+                tables.docs()?,
                 coll.id.0,
                 &key,
                 &codec::encode_doc_record(&record),
@@ -3161,6 +3188,7 @@ impl Engine {
             (joined, previous, kept_id, ends_a_life)
         };
         if ends_a_life && let Some(source) = &kept_id {
+            tables.close()?;
             self.end_the_set_of_lives_ended_without_a_delete_in(txn, coll, source)?;
         }
         // A record the join put into the state, by a writer's entry, a snapshot page or a repair (and the fold above,
@@ -3183,13 +3211,13 @@ impl Engine {
         if previous == next {
             // Whether the entry takes a new place in this member's log here, asked before it can be appended.
             let new_arrival = position != Position::Hold
-                && crate::engine::applied_entry_is_owed(txn, &entry.stamp)?;
+                && crate::engine::applied_entry_is_owed(tables, &entry.stamp)?;
             // The merged state moved and the document did not: the row is written (above), so the outcome
             // says so, and a page that commits only on a write commits it.
-            let kept = self.field_entry_kept(txn, entry, position, true)?;
+            let kept = self.field_entry_kept(tables, entry, position, true)?;
             Self::note_append_only_replicated_mutation(txn, coll, entry, position);
             if let Some((named, fresh)) = to_mint {
-                self.append_own_loss_entries(txn, coll, &named, fresh)?;
+                self.append_own_loss_entries_over(tables, coll, &named, fresh)?;
             }
             // The row can carry a newer stamp over the same document, so its vector is of an earlier version. Where
             // nothing new in the log names the document, nothing wakes the embedding worker for it (a loss entry
@@ -3198,6 +3226,7 @@ impl Engine {
                 && next.is_some()
                 && let Some(id) = &kept_id
             {
+                tables.close()?;
                 self.mark_if_left_without_a_vector_in_txn(txn, coll, id)?;
             }
             return Ok(kept);
@@ -3205,33 +3234,27 @@ impl Engine {
         let id = id.ok_or_else(|| {
             StorageError::Corrupt("a field document moved with no _id to name it by".into())
         })?;
-        let (violations, newly_multikey, filings) =
-            index::maintain_remote(self, txn, coll, previous.as_ref(), next.as_ref(), &key)?;
-        index::mark_multikey(txn, &coll.db, &coll.name, &newly_multikey)?;
-        // An entry the log already holds keeps its place, which a reader may have passed.
-        let new_arrival = position != Position::Hold
-            && (txn
-                .open_table(tables::OPLOG)?
-                .get(codec::oplog_key(&entry.stamp).as_slice())?
-                .is_none()
-                || crate::engine::is_marked_unapplied(txn, &entry.stamp)?);
+        let (violations, filings) =
+            tables.maintain_indexes(self, coll, previous.as_ref(), next.as_ref(), &key)?;
+        // An entry the log already holds keeps its place, which a reader may have passed. A snapshot document is state,
+        // not history: no entry, no held mark.
+        //
         // **A new entry that gives back a write this member's witnessed vector had covered** (a repair by replay): the
-        // vector as it stood BEFORE the append below raises it. A stream is handed the new entry and told by it, and a
+        // vector as it stood BEFORE the append raises it. A stream is handed the new entry and told by it, and a
         // token this member issued covers the write, so a receiver that keeps a token skips the entry wherever it
         // arrives: only a webhook is told, by the mark's `webhook` time.
-        let replayed =
-            new_arrival && txn.witnessed_before()?.get(entry.stamp.origin()) >= entry.stamp.hlc;
-        // A snapshot document is state, not history: no entry, no held mark.
-        let released = if position == Position::Hold {
-            false
+        let (new_arrival, replayed, released) = if position == Position::Hold {
+            (false, false, false)
         } else {
-            crate::engine::append_oplog_at(txn, entry, position)?
+            let covered = txn.witnessed_before_of(entry.stamp.origin())? >= entry.stamp.hlc;
+            let appended = crate::engine::append_row(tables, entry, position, true)?;
+            (appended.new_arrival, appended.new_arrival && covered, appended.released)
         };
         self.witness(&entry.stamp);
         if let Some((named, fresh)) = to_mint {
-            self.append_own_loss_entries(txn, coll, &named, fresh)?;
+            self.append_own_loss_entries_over(tables, coll, &named, fresh)?;
         }
-        let unkeyed = self.append_unkeyed(txn, unkeyed_details(coll.id, &id, &filings))?;
+        let unkeyed = self.append_unkeyed_over(tables, unkeyed_details(coll.id, &id, &filings))?;
         // **What a read returns changed, and no new arrival names the document** (a page's state, a carried delete, an
         // entry this member held delivered again): no stream is handed it, so the collection's mark is raised at the
         // commit (plan 1.2).
@@ -3242,6 +3265,7 @@ impl Engine {
         }
         // As above: a document this write moved, with nothing new in the log to wake the embedding worker for it.
         if !new_arrival && next.is_some() {
+            tables.close()?;
             self.mark_if_left_without_a_vector_in_txn(txn, coll, &id)?;
         }
         Self::note_append_only_replicated_mutation(txn, coll, entry, position);
@@ -3260,23 +3284,17 @@ impl Engine {
     /// must commit it. [`RemoteApplied::Superseded`] is left for an entry that wrote nothing.
     fn field_entry_kept(
         &self,
-        txn: &WriteTxn<'_>,
+        tables: &mut ReplicatedTables<'_, '_>,
         entry: &OplogEntry,
         position: Position,
         row_written: bool,
     ) -> Result<RemoteApplied> {
         let (released, appended) = if position == Position::Hold {
             (false, false)
-        } else if crate::engine::applied_entry_is_owed(txn, &entry.stamp)? {
-            (crate::engine::append_oplog_at(txn, entry, position)?, true)
+        } else if crate::engine::applied_entry_is_owed(tables, &entry.stamp)? {
+            (crate::engine::append_row(tables, entry, position, true)?.released, true)
         } else {
-            let released = match position {
-                Position::InWindow(window) => {
-                    crate::engine::release_held_in_position(txn, &entry.stamp, &window)?
-                }
-                Position::Raise | Position::Hold => false,
-            };
-            (released, false)
+            (crate::engine::release_as_it_arrives(tables, &entry.stamp, position)?, false)
         };
         self.witness(&entry.stamp);
         let wrote = row_written || appended || released;
@@ -3833,6 +3851,15 @@ impl Engine {
         txn: &WriteTxn<'_>,
         details: Vec<(CollectionId, kimmy_core::UnkeyedDocumentDetail)>,
     ) -> Result<Vec<OplogEntry>> {
+        ReplicatedTables::within(txn, |tables| self.append_unkeyed_over(tables, details))
+    }
+
+    /// [`Self::append_unkeyed`] over the tables of a run.
+    fn append_unkeyed_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        details: Vec<(CollectionId, kimmy_core::UnkeyedDocumentDetail)>,
+    ) -> Result<Vec<OplogEntry>> {
         let mut entries = Vec::with_capacity(details.len());
         for (collection, detail) in details {
             let entry = OplogEntry {
@@ -3843,7 +3870,7 @@ impl Engine {
                 body: Some(bson::serialize_to_vec(&detail)?),
                 meta: None,
             };
-            append_oplog(txn, &entry)?;
+            crate::engine::append_row(tables, &entry, Position::Raise, true)?;
             entries.push(entry);
         }
         Ok(entries)

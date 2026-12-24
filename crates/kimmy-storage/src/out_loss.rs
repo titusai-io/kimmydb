@@ -641,6 +641,11 @@ fn late_from(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<Option<LateFr
     row.map(|raw| decode_late_from(&raw)).transpose()
 }
 
+/// Whether a register event superseded `physical` here, so that a write to it is judged late ([`Engine::judge_late_write_in`]).
+pub(crate) fn is_judged_late_in(txn: &WriteTxn<'_>, physical: CollectionId) -> Result<bool> {
+    Ok(txn.open_table(tables::OUT_LATE_FROM)?.get(physical.0)?.is_some())
+}
+
 fn put_late_from(txn: &WriteTxn<'_>, physical: CollectionId, row: &LateFrom) -> Result<()> {
     txn.open_table(tables::OUT_LATE_FROM)?
         .insert(physical.0, bson::serialize_to_vec(row)?.as_slice())?;

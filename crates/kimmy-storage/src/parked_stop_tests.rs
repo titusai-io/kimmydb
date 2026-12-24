@@ -557,6 +557,29 @@ fn another_origins_entry_above_a_parked_event_is_taken() {
     assert_eq!(vectors(&w.m, &others), (others.stamp.hlc, others.stamp.hlc));
 }
 
+/// The entries of one batch over tables held open (ADR-302) stop where one entry at a time does: a write of the parked
+/// event's origin, behind writes of another that have opened the run's transaction, is left.
+#[test]
+fn a_write_behind_a_parked_event_is_left_in_the_middle_of_a_run() {
+    let w = parked_binding();
+    let (x, _dx) = engine();
+    window(&x, &w.prefix);
+    x.advance_clock_past(&w.event.stamp);
+    let others: Vec<OplogEntry> = (10..13).map(|n| insert(&x, "items", n)).collect();
+    let mut behind = w.write.clone();
+    behind.stamp.hlc = others[1].stamp.hlc;
+    let before = vectors(&w.m, &w.event);
+
+    let batch = [others[0].clone(), others[1].clone(), behind.clone(), others[2].clone()];
+    let outcome = w.m.apply_batch(&batch).unwrap();
+
+    assert_eq!((outcome.applied, outcome.parked_stop), (2, 1), "{outcome:?}");
+    assert_eq!(outcome.parked_stop_at, Some(behind.stamp));
+    assert!(!w.m.has_oplog_entry(&behind.stamp).unwrap(), "the write behind the event is left");
+    assert!(!w.m.has_oplog_entry(&others[2].stamp).unwrap(), "and so is all that follows it");
+    assert_eq!(vectors(&w.m, &w.event), before, "neither vector passes the parked event");
+}
+
 #[test]
 fn the_same_nodes_entry_under_another_epoch_is_taken() {
     let w = parked_binding();

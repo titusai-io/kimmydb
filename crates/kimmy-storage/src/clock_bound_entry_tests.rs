@@ -326,3 +326,32 @@ fn a_document_collection_is_bounded_like_any_other() {
     let outcome = f.b.apply_batch(std::slice::from_ref(&inside)).unwrap();
     assert_eq!((outcome.applied, outcome.clock_refused), (1, 0), "inside the bound it applies");
 }
+
+/// A write of a life the collection no longer has is history, and one whose clock is past the bound is refused before that
+/// is asked, in the middle of a run (ADR-302) as at its head: taken as history, it would be witnessed at a time no member's
+/// clock has reached.
+#[test]
+fn an_entry_past_the_bound_that_is_history_ends_a_run_and_is_not_witnessed() {
+    let mut f = fixture(MergePolicy::Document);
+    let of_the_old_life = f.write(1);
+    f.a.drop_collection("shop", "orders").unwrap();
+    f.a.finish_purges_now().unwrap();
+    f.ca = f.a.create_collection("shop", "orders").unwrap();
+    f.b.apply_batch(&f.written()).unwrap();
+    f.b.finish_purges_now().unwrap();
+    let mut ahead = of_the_old_life.clone();
+    let minted = Epoch::new(Hlc::new(physical_now_ms() + 3_600_000, 0), [5; 8]);
+    ahead.stamp = Stamp::new(ahead.stamp.hlc, ahead.stamp.node, minted);
+    let writes: Vec<OplogEntry> = (2..5).map(|id| f.write(id)).collect();
+
+    let batch = [writes[0].clone(), writes[1].clone(), ahead.clone(), writes[2].clone()];
+    let outcome = f.b.apply_batch(&batch).unwrap();
+
+    let stop = outcome.clock_refused_at.as_ref().expect("refused by name: epoch");
+    assert_eq!((stop.reason, stop.stamp), (ClockRefusal::Epoch, ahead.stamp));
+    assert_eq!((outcome.applied, outcome.superseded), (2, 0), "{outcome:?}");
+    assert_eq!(f.witnessed(&ahead), Hlc::ZERO, "not witnessed");
+    let cb = f.b.get_collection("shop", "orders").unwrap();
+    let held = |id| f.b.get(&cb, &DocId::Int64(id)).unwrap().is_some();
+    assert_eq!((held(2), held(3), held(4)), (true, true, false), "the run ends at the entry");
+}

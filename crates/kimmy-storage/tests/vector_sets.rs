@@ -1073,7 +1073,7 @@ fn every_function_that_decodes_a_vector_collections_rows_is_listed() {
 
 const LISTED_DECODERS: &[&str] = &[
     "kimmy-api/src/semantic.rs::decode_vector_entry",
-    "kimmy-storage/src/docs.rs::apply_remote_in_txn",
+    "kimmy-storage/src/docs.rs::apply_remote_over",
     "kimmy-storage/src/empty_collector.rs::empty_set_of",
     "kimmy-storage/src/late_drop.rs::walk_the_shadows_sources",
     "kimmy-storage/src/rewind.rs::rewind_to_with",

@@ -19,6 +19,7 @@ use crate::codec;
 use crate::error::{Result, StorageError};
 use crate::expiry::ExpiryCursor;
 use crate::meta::{CollectionMeta, DatabaseMeta};
+use crate::replicated_tables::ReplicatedTables;
 use crate::tables;
 
 /// How many change events are buffered per subscriber before it is considered
@@ -1703,6 +1704,12 @@ impl WriteTxn<'_> {
     pub(crate) fn witnessed_before(&self) -> Result<kimmy_core::VersionVector> {
         self.snapshot_witnessed()?;
         Ok(self.witnessed_before.lock().clone().expect("read just above"))
+    }
+
+    /// [`Self::witnessed_before`], of one origin.
+    pub(crate) fn witnessed_before_of(&self, origin: Origin) -> Result<Hlc> {
+        self.snapshot_witnessed()?;
+        Ok(self.witnessed_before.lock().as_ref().expect("read just above").get(origin))
     }
 
     fn read_witnessed(&self) -> Result<kimmy_core::VersionVector> {
@@ -11436,13 +11443,24 @@ pub(crate) fn raise_origin_version(
 ///
 /// This is the question for an entry that is **not** being applied: a key held marked as never applied is held. A write that is
 /// being applied asks [`applied_entry_is_owed`].
-pub(crate) fn entry_is_owed_to_the_oplog(txn: &WriteTxn<'_>, stamp: &Stamp) -> Result<bool> {
+pub(crate) fn entry_is_owed_to_the_oplog(
+    tables: &mut ReplicatedTables<'_, '_>,
+    stamp: &Stamp,
+) -> Result<bool> {
     #[cfg(test)]
     owed_reads::note();
-    is_owed_in(&txn.open_table(tables::OPLOG)?, &txn.open_table(tables::OPLOG_COLLECTED)?, stamp)
+    if holds_entry(tables, stamp)? {
+        return Ok(false);
+    }
+    is_above_what_retention_took(tables.collected()?, stamp)
 }
 
-/// The test of [`entry_is_owed_to_the_oplog`], over the two tables of a write or a read transaction.
+/// Whether the log holds the entry stamped `stamp`, applied or not.
+pub(crate) fn holds_entry(tables: &mut ReplicatedTables<'_, '_>, stamp: &Stamp) -> Result<bool> {
+    Ok(tables.oplog()?.get(codec::oplog_key(stamp).as_slice())?.is_some())
+}
+
+/// The test of [`entry_is_owed_to_the_oplog`], over the two tables of a read transaction.
 fn is_owed_in(
     oplog: &impl ReadableTable<&'static [u8], &'static [u8]>,
     collected: &impl ReadableTable<&'static [u8], &'static [u8]>,
@@ -11452,6 +11470,13 @@ fn is_owed_in(
     if oplog.get(key.as_slice())?.is_some() {
         return Ok(false);
     }
+    is_above_what_retention_took(collected, stamp)
+}
+
+fn is_above_what_retention_took(
+    collected: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    stamp: &Stamp,
+) -> Result<bool> {
     let origin = stamp.origin().to_bytes();
     let above = match collected.get(origin.as_slice())? {
         Some(current) => stamp.hlc > decode_hlc(current.value())?,
@@ -11463,14 +11488,17 @@ fn is_owed_in(
 /// Whether a write that **is** being applied here is owed to the oplog: [`entry_is_owed_to_the_oplog`], or the log holds it marked
 /// as never applied (`tables::OPLOG_UNAPPLIED`). Such a key is owed whatever retention's record says: [`append_oplog_at`] takes the
 /// mark off and gives the entry a new arrival position, so that every reader by arrival is handed what is now applied.
-pub(crate) fn applied_entry_is_owed(txn: &WriteTxn<'_>, stamp: &Stamp) -> Result<bool> {
-    Ok(entry_is_owed_to_the_oplog(txn, stamp)? || is_marked_unapplied(txn, stamp)?)
+pub(crate) fn applied_entry_is_owed(
+    tables: &mut ReplicatedTables<'_, '_>,
+    stamp: &Stamp,
+) -> Result<bool> {
+    Ok(entry_is_owed_to_the_oplog(tables, stamp)? || is_marked_unapplied(tables, stamp)?)
 }
 
 /// Whether the log holds the entry stamped `stamp` marked as never applied here.
-pub(crate) fn is_marked_unapplied(txn: &WriteTxn<'_>, stamp: &Stamp) -> Result<bool> {
+fn is_marked_unapplied(tables: &mut ReplicatedTables<'_, '_>, stamp: &Stamp) -> Result<bool> {
     let key = codec::oplog_key(stamp);
-    Ok(txn.open_table(tables::OPLOG_UNAPPLIED)?.get(key.as_slice())?.is_some())
+    Ok(tables.unapplied()?.get(key.as_slice())?.is_some())
 }
 
 /// What became of an entry this member took and did not apply ([`keep_unapplied`]).
@@ -11490,28 +11518,28 @@ pub(crate) struct Kept {
 /// Nothing is appended under `Position::Hold` (a page's rows and refusals are state, not history), and nothing for an entry that
 /// names no document.
 pub(crate) fn keep_unapplied(
-    txn: &WriteTxn<'_>,
+    tables: &mut ReplicatedTables<'_, '_>,
     entry: &OplogEntry,
     position: Position,
 ) -> Result<Kept> {
     if position != Position::Hold
         && entry.doc_id.is_some()
-        && entry_is_owed_to_the_oplog(txn, &entry.stamp)?
+        && entry_is_owed_to_the_oplog(tables, &entry.stamp)?
     {
-        append_row(txn, entry, position, false)?;
+        append_row(tables, entry, position, false)?;
         return Ok(Kept { appended: true, released: false });
     }
-    Ok(Kept { appended: false, released: release_as_it_arrives(txn, &entry.stamp, position)? })
+    Ok(Kept { appended: false, released: release_as_it_arrives(tables, &entry.stamp, position)? })
 }
 
-/// [`release_held_in_position`] where `position` is a window, and nothing otherwise. -> whether a held mark was released.
+/// [`release_held`] where `position` is a window, and nothing otherwise. -> whether a held mark was released.
 pub(crate) fn release_as_it_arrives(
-    txn: &WriteTxn<'_>,
+    tables: &mut ReplicatedTables<'_, '_>,
     stamp: &Stamp,
     position: Position,
 ) -> Result<bool> {
     match position {
-        Position::InWindow(window) => release_held_in_position(txn, stamp, &window),
+        Position::InWindow(window) => release_held(tables, stamp, &window),
         Position::Raise | Position::Hold => Ok(false),
     }
 }
@@ -11732,27 +11760,38 @@ pub(crate) fn append_oplog_at(
     entry: &OplogEntry,
     position: Position,
 ) -> Result<bool> {
-    append_row(txn, entry, position, true)
+    ReplicatedTables::within(txn, |tables| Ok(append_row(tables, entry, position, true)?.released))
+}
+
+/// What an append did ([`append_row`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Appended {
+    /// Whether the entry took a new arrival position: the log did not hold it, or held it as never applied and it is
+    /// applied now. A reader by arrival is told of it by the entry only then.
+    pub(crate) new_arrival: bool,
+    /// Whether a held mark was released on an entry the log already held ([`release_held`]), for the caller to count
+    /// once it commits.
+    pub(crate) released: bool,
 }
 
 /// The one body that writes an entry into the oplog. `applied` says whether
 /// this member applies it; if not, the key is marked in `OPLOG_UNAPPLIED`.
-fn append_row(
-    txn: &WriteTxn<'_>,
+pub(crate) fn append_row(
+    tables: &mut ReplicatedTables<'_, '_>,
     entry: &OplogEntry,
     position: Position,
     applied: bool,
-) -> Result<bool> {
+) -> Result<Appended> {
     let key = codec::oplog_key(&entry.stamp);
-    let mut oplog = txn.open_table(tables::OPLOG)?;
-    txn.note_mutation();
+    tables.txn().note_mutation();
+    let oplog = tables.oplog()?;
     let existed =
         oplog.insert(key.as_slice(), codec::encode_oplog_entry(entry).as_slice())?.is_some();
     // The one way a violation entry enters the oplog, and so the one place its
     // row is written: in the entry's own transaction, idempotent for a
     // re-appended one (ADR-200).
     if entry.kind == OpKind::UniqueViolation {
-        txn.open_table(tables::UNIQUE_VIOLATIONS)?.insert(
+        tables.txn().open_table(tables::UNIQUE_VIOLATIONS)?.insert(
             crate::violations_table::row_key(entry.collection, key.as_slice()).as_slice(),
             [].as_slice(),
         )?;
@@ -11769,19 +11808,10 @@ fn append_row(
     // arrival was handed it, and any of them may have read past where it lies,
     // so it takes a new position at the end and its old one goes, whatever the
     // position says about the vectors (a snapshot page applies state too).
-    let moved = existed
-        && applied
-        && txn.open_table(tables::OPLOG_UNAPPLIED)?.remove(key.as_slice())?.is_some();
+    let moved = existed && applied && tables.unapplied()?.remove(key.as_slice())?.is_some();
     if existed && !moved {
-        if let Position::InWindow(window) = position {
-            // The oplog table is still open on `txn`, and redb refuses a second
-            // open of it; the release reads the same table. Without this the
-            // release failed the whole batch, and every later round with that
-            // peer failed the same way.
-            drop(oplog);
-            return release_held_in_position(txn, &entry.stamp, &window);
-        }
-        return Ok(false);
+        let released = release_as_it_arrives(tables, &entry.stamp, position)?;
+        return Ok(Appended { new_arrival: false, released });
     }
 
     // Same transaction as the entry, so the vector can never claim coverage of
@@ -11792,9 +11822,7 @@ fn append_row(
     // a snapshot document, whose coverage is granted once at the end — see
     // [`Position::Hold`].
     if matches!(position, Position::Raise | Position::InWindow(_)) {
-        note_figure(txn, &entry.stamp, entry.kind.is_local_observation())?;
-        raise_version(txn, tables::OPLOG_VERSIONS, &entry.stamp)?;
-        raise_version(txn, tables::OPLOG_WITNESSED, &entry.stamp)?;
+        tables.raise(&entry.stamp, entry.kind.is_local_observation())?;
         // An entry appended in POSITION is not state, so any mark on its key
         // goes -- whoever left it. A key can carry a stale mark without the
         // entry: `rewind` removes oplog rows directly, and a mark it left
@@ -11802,7 +11830,7 @@ fn append_row(
         // every later `Engine::open` while the vectors it just raised said
         // otherwise. Symmetric with the `Hold` arm below rather than a special
         // case, which is what stops the two drifting. ADR-160.
-        txn.open_table(tables::OPLOG_HELD)?.remove(key.as_slice())?;
+        tables.held()?.remove(key.as_slice())?;
     } else if !moved {
         // An entry that moved is not marked held: the vectors came to cover it
         // when it was appended unapplied.
@@ -11812,14 +11840,14 @@ fn append_row(
         // down over something this node does not hold, and one that was lost
         // while the entry committed would let `Engine::open` raise over it.
         // ADR-160.
-        txn.open_table(tables::OPLOG_HELD)?.insert(key.as_slice(), ())?;
+        tables.held()?.insert(key.as_slice(), ())?;
     }
 
     // Whether the entry is one this member applied, in its own transaction. A
     // fresh append writes this either way, so a mark left standing on a key the
     // log no longer held never hides the entry that takes it.
     if !existed {
-        let mut unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
+        let unapplied = tables.unapplied()?;
         if applied {
             unapplied.remove(key.as_slice())?;
         } else {
@@ -11827,36 +11855,8 @@ fn append_row(
         }
     }
 
-    let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
-    let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
-
-    // Past the index's last row and past every position ever removed: a
-    // removal of the last rows does not hand their positions out again, to an
-    // entry a reader already past them would never be sent (fault 18).
-    let next = crate::arrival_high_water::next_position(
-        arrival.last()?.map(|(seq, _)| seq.value()),
-        &txn.open_table(tables::META)?,
-    )?;
-    arrival.insert(next, key.as_slice())?;
-    // The old row of an entry that moved goes after the new position is taken,
-    // so that it cannot be handed out again when it was the last one.
-    let old = by_stamp.insert(key.as_slice(), next)?.map(|old| old.value());
-    if let Some(old) = old {
-        arrival.remove(old)?;
-    }
-    // Every document write appends, so this is where a build that keeps the
-    // live counts says so; a mark that no longer matches at open means the
-    // store was written behind the counts (ADR-174). Read here, where `arrival` and `oplog`
-    // are already open, and written once at the commit: writing it per entry
-    // rewrote the same single key once for every entry in a batch, while
-    // computing it at the commit instead would have to open these two tables
-    // again on every transaction, single-document writes included.
-    #[cfg(not(kimmy_bench_no_live_counts))]
-    {
-        let mark = crate::live_count::mark_of(&arrival, &oplog)?;
-        txn.live_counts().lock().appended(mark);
-    }
-    Ok(false)
+    tables.arrive(key.as_slice())?;
+    Ok(Appended { new_arrival: true, released: false })
 }
 
 /// Reusable redb table handles and per-transaction caches for local insert batches
@@ -12430,7 +12430,7 @@ pub(crate) mod relog_hooks {
 /// arrived in a window contiguous from this node's position. Reached two
 /// ways: from `apply_remote_in_txn` when the entry is superseded at its key --
 /// the ordinary case, since a held entry's record is usually at its stamp -- and
-/// from [`append_oplog_at`]'s existing-key branch when it wins instead, which
+/// from [`append_row`]'s existing-key branch when it wins instead, which
 /// happens once retention has collected a held delete's tombstone but kept the
 /// entry as the oplog's newest. ADR-160 named "an append of that key under
 /// `Position::Raise`" as a release, which the existing-key return never
@@ -12454,11 +12454,25 @@ pub(crate) mod relog_hooks {
 /// **And a parked event of this member's own is released only as `window` allows** ([`Arrival`]): then too nothing is
 /// removed or raised.
 pub(crate) fn release_held_in_position(
-    txn: &redb::WriteTransaction,
+    txn: &WriteTxn<'_>,
     stamp: &Stamp,
     window: &Window<'_>,
 ) -> Result<bool> {
-    let parked = crate::register::parked_around_under_writer(txn, stamp)?;
+    ReplicatedTables::within(txn, |tables| release_held(tables, stamp, window))
+}
+
+/// [`release_held_in_position`] over the tables of a run.
+fn release_held(
+    tables: &mut ReplicatedTables<'_, '_>,
+    stamp: &Stamp,
+    window: &Window<'_>,
+) -> Result<bool> {
+    // Most entries that arrive again are not held: nothing else is asked of them.
+    let key = codec::oplog_key(stamp);
+    if tables.held()?.get(key.as_slice())?.is_none() {
+        return Ok(false);
+    }
+    let parked = crate::register::parked_around_under_writer(tables.txn(), stamp)?;
     if parked.below {
         return Ok(false);
     }
@@ -12467,17 +12481,12 @@ pub(crate) fn release_held_in_position(
     if parked.itself && stamp.origin() == window.own && !window.arrival.releases_own_parked(stamp) {
         return Ok(false);
     }
-    let key = codec::oplog_key(stamp);
-    if txn.open_table(tables::OPLOG_HELD)?.remove(key.as_slice())?.is_none() {
-        return Ok(false);
-    }
-    if txn.open_table(tables::OPLOG)?.get(key.as_slice())?.is_none() {
+    tables.held()?.remove(key.as_slice())?;
+    if !holds_entry(tables, stamp)? {
         return Ok(false);
     }
     // A held entry came as state from a peer, which never serves an observation.
-    note_figure(txn, stamp, false)?;
-    raise_version(txn, tables::OPLOG_VERSIONS, stamp)?;
-    raise_version(txn, tables::OPLOG_WITNESSED, stamp)?;
+    tables.raise(stamp, false)?;
     Ok(true)
 }
 

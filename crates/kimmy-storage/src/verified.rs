@@ -960,7 +960,7 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 21] = [
+    const AUDITED_FNS: [(&str, &str); 24] = [
         ("engine.rs", "append_row"),
         // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
         // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
@@ -973,7 +973,13 @@ mod tests {
         ("violations_table.rs", "advance_violations_through"),
         ("engine.rs", "raise_version"),
         ("engine.rs", "raise_origin_version"),
-        ("engine.rs", "release_held_in_position"),
+        // over the tables of a run, whose accessors hand a table out for writing (ADR-302)
+        ("engine.rs", "release_held"),
+        // hand a watched table out to those two and to `append_row`, and write nothing themselves
+        ("replicated_tables.rs", "oplog"),
+        ("replicated_tables.rs", "held"),
+        // reads the last row of the oplog, for the mark of the live counts
+        ("replicated_tables.rs", "close"),
         ("engine.rs", "release_held_under"),
         // removes a mark only where the servable vector already covers its entry: I holds before and after
         ("engine.rs", "drop_superseded_covered_marks"),
@@ -1095,6 +1101,26 @@ mod tests {
         out
     }
 
+    /// The first method called on a table, past `?`, `.unwrap()` and
+    /// `.expect(…)`, in what follows the call that gave it; empty where none is.
+    fn first_method(after: &str) -> String {
+        let mut tail = after.trim_start();
+        loop {
+            if let Some(rest) = tail.strip_prefix('?') {
+                tail = rest.trim_start();
+            } else if let Some(rest) = tail.strip_prefix(".unwrap()") {
+                tail = rest.trim_start();
+            } else if tail.starts_with(".expect(") {
+                tail = tail[tail.find(')').map_or(tail.len(), |i| i + 1)..].trim_start();
+            } else {
+                break;
+            }
+        }
+        tail.strip_prefix('.')
+            .map(|m| m.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
+            .unwrap_or_default()
+    }
+
     /// Whether `statement` can change a watched table: `delete_table` of
     /// one, a mutable binding, a borrow `&mut`, or any method but a reader
     /// called on one; and the same for a table opened through a variable
@@ -1109,6 +1135,22 @@ mod tests {
         }
         if compact.contains(".insert_reserve(") {
             return true;
+        }
+        // A run's set of open tables (`ReplicatedTables`) opens one by its slot and hands it out for writing by an
+        // accessor: any use of one that is not a read there and then can change it.
+        if WATCHED.iter().any(|t| compact.contains(&format!(", {t})")))
+            && compact.contains("opened(")
+        {
+            return true;
+        }
+        for accessor in [".oplog()", ".held()"] {
+            let mut from = 0;
+            while let Some(found) = compact[from..].find(accessor) {
+                from += found + accessor.len();
+                if !READERS.contains(&first_method(&compact[from..]).as_str()) {
+                    return true;
+                }
+            }
         }
         let mut at = 0;
         while let Some(found) = compact[at..].find("open_table(") {
@@ -1133,24 +1175,7 @@ mod tests {
             let borrowed_mut = before.trim_end().ends_with("&mut txn.")
                 || before.trim_end().ends_with("&mut self.")
                 || before.trim_end().ends_with("&mut");
-            // The first method called on the table itself, past `?`,
-            // `.unwrap()` and `.expect(…)`.
-            let mut tail = compact[at..].trim_start();
-            loop {
-                if let Some(rest) = tail.strip_prefix('?') {
-                    tail = rest.trim_start();
-                } else if let Some(rest) = tail.strip_prefix(".unwrap()") {
-                    tail = rest.trim_start();
-                } else if tail.starts_with(".expect(") {
-                    tail = tail[tail.find(')').map_or(tail.len(), |i| i + 1)..].trim_start();
-                } else {
-                    break;
-                }
-            }
-            let method: String = tail
-                .strip_prefix('.')
-                .map(|m| m.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
-                .unwrap_or_default();
+            let method = first_method(&compact[at..]);
             let mutates = !method.is_empty() && !READERS.contains(&method.as_str());
             if bound_mut || borrowed_mut || mutates {
                 return true;
@@ -1241,6 +1266,26 @@ fn helper(txn: &WriteTxn, def: TableDefinition<&[u8], &[u8]>) {
         .unwrap();
 }
 
+fn by_the_run(tables: &mut ReplicatedTables<'_, '_>) -> Result<()> {
+    tables.held()?.remove(key)?;
+    Ok(())
+}
+
+fn bound_from_the_run(tables: &mut ReplicatedTables<'_, '_>) -> Result<()> {
+    let log = tables
+        .oplog()?;
+    log.remove(key)?;
+    Ok(())
+}
+
+fn a_new_accessor(&mut self) -> Result<&mut Table<'t, &'static [u8], ()>> {
+    opened(self.txn, &mut self.open.held, tables::OPLOG_HELD)
+}
+
+fn reader_of_the_run(tables: &mut ReplicatedTables<'_, '_>) -> Result<bool> {
+    Ok(tables.oplog()?.get(key)?.is_some())
+}
+
 fn reader(txn: &ReadTxn) -> Result<u64> {
     let oplog = txn.open_table(tables::OPLOG)?;
     Ok(txn.open_table(tables::OPLOG_HELD)?.len()?)
@@ -1265,9 +1310,13 @@ mod tests {
             "a `let mut` rustfmt wrapped (g2), in a pub(crate) async fn: {found:?}"
         );
         assert!(in_("helper"), "a table handed in under another name: {found:?}");
+        assert!(in_("by_the_run"), "a write to a table a run holds open: {found:?}");
+        assert!(in_("bound_from_the_run"), "a table of a run under a name: {found:?}");
+        assert!(in_("a_new_accessor"), "another way to a table of a run: {found:?}");
+        assert!(!in_("reader_of_the_run"), "a read of one is not a write: {found:?}");
         assert!(!in_("reader"), "readers are not writers: {found:?}");
         assert!(!in_("t"), "a test module is not read: {found:?}");
-        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(found.len(), 8, "{found:?}");
         // Reported at the file's own line numbers.
         assert!(found.iter().any(|o| o.starts_with("mutant.rs:2 in sneak")), "{found:?}");
     }

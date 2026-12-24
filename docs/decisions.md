@@ -33691,3 +33691,46 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 - A request early in a wave waits for the ones after it and for their commit, within the budget above.
 - An expensive filter or pipeline runs on the leader's thread and delays the whole wave, where it used to delay the writers queued behind it.
 - A replace copies its document once more, on its caller's thread, so that it can be made again.
+
+---
+
+## ADR-302 — A replicated run keeps its tables open from one entry to the next
+
+**Status:** accepted. Amends [ADR-119](#adr-119--a-replica-applies-a-peer-batch-in-one-transaction).
+
+**Decision.**
+
+1. **One set of open tables for a run (`ReplicatedTables`, `crates/kimmy-storage/src/replicated_tables.rs`).** A run of a peer's document entries was one transaction already (ADR-119), and inside it every entry opened and closed about ten tables: the documents, the index entries, the oplog, its two arrival indexes, the held and the unapplied marks, both version vectors and the figure. The set opens a table at its first use and keeps it until the set closes. `Engine::apply_open_run` takes the head of what is left of a batch while the run's transaction is open and applies it over one set.
+2. **One body, not a fast one beside a slow one.** `append_row` and the document apply (`apply_remote_over`, `Document` and `Field`) take the set, whoever calls them. A single entry, a snapshot row and a local append are the same body over a set opened for that one call (`ReplicatedTables::within`), so there is no second path to keep in step with the first.
+3. **What the set owes, and when it pays.** Three things are written when the set closes and not at every entry: the version vectors with the figure, raised once per origin to the highest stamp appended in position; the mark of the live counts, read after the last append; and the multikey flag of an index an entry in the run made multikey. All of it is in the run's own transaction, so an entry and the vector that covers it still commit together or not at all. An entry that is this member's own observation is raised at once, after what was owed before it, because the figure must stay where the vector stood before it.
+4. **What the set remembers.** The next arrival position, the index definitions and the floor of each collection, whether any loss record is parked, and whether a register event superseded a collection here. Nothing but the set moves these inside the run, or a caller that does closes the set, which forgets them.
+5. **What still runs with the set closed.** redb refuses a second open of a table in one transaction, so whatever opens one of these tables from the transaction itself runs with the set closed: the judgement of a row of a vector collection, a late write to a superseded collection, and, in a `field` collection, what is owed to a document's vectors when a write ends its life without a delete or gives it a newer version with no new entry. The next entry opens the tables again. A schema change, a collection that is not here, an entry past the clock bound, and, with no window behind the batch, any entry while an event is parked end the shared run, and the batch's loop takes them as before.
+
+Nothing a peer, a client or an operator sees changes: the merge results, the tombstones, the violations and unkeyed filings, the marks, the arrival order, the published events and the counts are the ones of an entry applied alone. When a run commits and how it is flushed do not change either. Storage schema 17 and cluster protocol 8 stay.
+
+**Why.** Opening a table reads its root from the catalog and closing one writes the root back, and with ten tables an entry that was most of what applying a new document cost. A member takes the writes of every other member through this path, so its rate bounds how much the cluster can write before a member falls behind.
+
+Entries applied a second at the engine, 0.72.0 against this change, runs interleaved on one busy development machine; the median and the spread of seven runs. The store is on a memory file system, so the figures are the cost of the apply without the disk's:
+
+| Batch | 0.72.0 | with this change | |
+|---|---|---|---|
+| 1,024 new documents | 37,551 (26,880–43,493) | 97,799 (59,145–124,306) | 2.6× |
+| 1,024 new documents, two indexes | 34,236 (32,298–34,945) | 75,450 (70,691–77,790) | 2.2× |
+| 1,024 replacements | 42,991 (39,913–45,624) | 108,780 (83,560–110,633) | 2.5× |
+| 1,024 entries held already | 262,902 (247,075–286,724) | 748,873 (702,224–827,519) | 2.8× |
+| 1,024 new documents, `field` | 9,808 (9,569–10,022) | 13,060 (9,658–13,363) | 1.3× |
+| 64 new documents | 47,431 (46,238–47,900) | 109,669 (104,435–112,051) | 2.3× |
+| 8 new documents | 26,550 (10,527–26,820) | 35,608 (25,444–36,614) | 1.3× |
+| 1 new document | 5,889 (4,325–6,184) | 6,107 (4,759–6,366) | level |
+
+On a disk the flush of the commit is added, one for a run whatever its length, and this change does not make it shorter: the slower the disk flushes, the less of this a member sees.
+
+`a_run_over_shared_tables_is_the_run_entry_by_entry` and its `field` twin hold a run to this: randomised batches from three writers, out of order, repeated and replayed, with replaces, deletes, resurrections, unique conflicts, documents an index cannot key and schema changes in the middle, are applied over shared tables, with a set of its own for every entry, and one entry to a batch; the first two are compared row by row in every table the path writes, with their events and outcomes after every batch, and the third in what does not depend on how the entries were cut into batches.
+
+**Alternatives rejected.**
+- *Reuse `BulkWriteTables`.* It is the set of a local insert: it stages fresh documents of one writer and has no notion of a held or unapplied mark, a window's position, or an entry that loses. Teaching it these would have put the replicated rules in the path of every local insert.
+- *Sort a run and splice it.* Entries of a run depend on one another (a delete after its insert, a unique value that moves between documents), and the arrival order is part of what is stored. It would need a staging layer that answers every read from what is staged, for a gain on batches of new documents alone.
+
+**Costs.**
+- A function that takes the transaction and opens a table by itself must not be called from the replicated path while the set is open. redb answers one that is with an error at once, not with wrong data.
+- A figure the set owes is not in the transaction until the set closes. Whatever reads the vectors, the mark or a multikey flag from the transaction has to run after that.

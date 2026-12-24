@@ -285,6 +285,11 @@ fn only_this_module_opens_the_register_tables() {
 #[test]
 fn a_write_taken_and_not_applied_is_never_kept_under_hold_and_is_kept_in_a_window() {
     use crate::engine::Position;
+    let kept = |txn: &crate::engine::WriteTxn<'_>, row: &kimmy_core::OplogEntry, at: Position| {
+        crate::replicated_tables::ReplicatedTables::within(txn, |tables| {
+            crate::engine::keep_unapplied(tables, row, at)
+        })
+    };
     let (author, _da) = engine();
     author
         .create_stage(DB, STAGE, MergePolicy::Document, Hlc::new(physical_now_ms() + 60_000, 0))
@@ -298,23 +303,20 @@ fn a_write_taken_and_not_applied_is_never_kept_under_hold_and_is_kept_in_a_windo
     m.apply_batch(&[creation]).unwrap();
     let txn = m.begin_write(WriterHolder::Replication).unwrap();
     assert!(
-        !crate::engine::keep_unapplied(&txn, &row, Position::Hold).unwrap().appended,
+        !kept(&txn, &row, Position::Hold).unwrap().appended,
         "under Hold nothing is kept: a snapshot document is state, with no entry to serve"
     );
     assert!(
-        crate::engine::keep_unapplied(&txn, &row, Position::pushed(m.origin())).unwrap().appended,
+        kept(&txn, &row, Position::pushed(m.origin())).unwrap().appended,
         "in a window the author's staging write, not in the oplog, is kept"
     );
-    assert!(
-        !crate::engine::keep_unapplied(&txn, &row, Position::pushed(m.origin())).unwrap().appended,
-        "once"
-    );
+    assert!(!kept(&txn, &row, Position::pushed(m.origin())).unwrap().appended, "once");
     let other = kimmy_core::OplogEntry {
         stamp: Stamp::new(row.stamp.hlc, NodeId::from_bytes([3; 16]), row.stamp.epoch),
         ..row.clone()
     };
     assert!(
-        crate::engine::keep_unapplied(&txn, &other, Position::pushed(m.origin())).unwrap().appended,
+        kept(&txn, &other, Position::pushed(m.origin())).unwrap().appended,
         "and so is a write of another origin"
     );
     txn.abort().unwrap();

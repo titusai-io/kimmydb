@@ -110,6 +110,9 @@ pub mod register_repair;
 #[cfg(test)]
 mod register_repair_storage_tests;
 mod remake;
+#[cfg(test)]
+mod replicated_run_tests;
+mod replicated_tables;
 mod retention_record;
 pub mod rewind;
 pub mod snapshot;

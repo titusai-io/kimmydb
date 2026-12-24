@@ -34,6 +34,7 @@ use crate::error::Result;
 use crate::hold_meter::{ServeWalk, WalkPath};
 use crate::index::UniqueViolation;
 use crate::meta::CollectionMeta;
+use crate::replicated_tables::ReplicatedTables;
 use crate::walk::{WalkScope, open_walk_table};
 use crate::watch::{ExamineBudget, OplogWindow};
 
@@ -568,6 +569,11 @@ struct Introduced<'a> {
     asked_partial: bool,
     /// How the window arrived.
     arrival: Arrival<'a>,
+}
+
+/// Whether `entry` stands above the vector that introduced its window, and is left for the next one (ADR-148).
+fn is_deferred(introduced: Option<Introduced<'_>>, entry: &OplogEntry) -> bool {
+    introduced.is_some_and(|window| entry.stamp.hlc > window.theirs.get(entry.stamp.origin()))
 }
 
 /// Where a window a peer served ended, as the peer said (ADR-127, ADR-194).
@@ -1436,8 +1442,8 @@ impl Engine {
     /// of a run is judged again under the writer — see `apply_one` — and the
     /// read-transaction answer is relied on only where it cannot go stale.
     /// The one piece of metadata a document write does touch, the multikey
-    /// flag, is re-read through the write transaction by
-    /// `index::maintain_remote` and `index::mark_multikey` themselves.
+    /// flag, is read through the write transaction, once for a run's open set
+    /// of tables, which keeps it up to date itself (ADR-302).
     ///
     /// What waits for the commit: publishing to change streams, and recording
     /// a unique violation, which mints a local entry in a transaction of its
@@ -1578,10 +1584,23 @@ impl Engine {
         // Whether this member holds any event parked, as last read; `None` until read. Asked only of a batch with no window.
         let mut anything_parked: Option<bool> = None;
 
-        for entry in entries {
-            if let Some(introduced) = introduced
-                && entry.stamp.hlc > introduced.theirs.get(entry.stamp.origin())
-            {
+        let mut next = 0;
+        loop {
+            // The writes of a run's open transaction that need nothing else are taken together, over tables held open from
+            // one to the next (ADR-302). What stops that is the entry the rest of this loop takes.
+            next += self.apply_open_run(
+                &entries[next..],
+                introduced,
+                position,
+                anything_parked,
+                run,
+                &mut memo,
+                &mut witnessed,
+                outcome,
+            )?;
+            let Some(entry) = entries.get(next) else { break };
+            next += 1;
+            if is_deferred(introduced, entry) {
                 outcome.deferred += 1;
                 continue;
             }
@@ -1821,6 +1840,89 @@ impl Engine {
             "merged a batch from a peer"
         );
         Ok(())
+    }
+
+    /// Take the entries at the head of `entries` that write into the run's open transaction and into nothing else, over
+    /// one set of tables held open from the first of them to the last (ADR-302): the document writes and the loss
+    /// records of collections that stand here. -> how many were taken, none where the run has no transaction.
+    ///
+    /// Each is judged and applied as [`Self::apply_one`] does with a transaction open, in the same order; the set of
+    /// tables is the only difference. The first entry that is anything else is left, with nothing of it done or
+    /// counted, for the caller to take: a schema change, a write to a collection that does not stand here, an entry past
+    /// the clock bound, and, with no window behind the batch, every entry while an event may be held parked.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_open_run(
+        &self,
+        entries: &[OplogEntry],
+        introduced: Option<Introduced<'_>>,
+        position: crate::engine::Position,
+        anything_parked: Option<bool>,
+        run: &mut Run<'_>,
+        memo: &mut Memo,
+        witnessed: &mut VersionVector,
+        outcome: &mut SyncOutcome,
+    ) -> Result<usize> {
+        let Run { txn: Some(txn), pending, released, .. } = run else {
+            return Ok(0);
+        };
+        if position == crate::engine::Position::Raise && anything_parked != Some(false) {
+            return Ok(0);
+        }
+        #[cfg(test)]
+        if run_hooks::is_set() {
+            return Ok(0);
+        }
+        let mut tables = ReplicatedTables::new(txn);
+        let mut taken = 0;
+        for entry in entries {
+            if is_deferred(introduced, entry) {
+                outcome.deferred += 1;
+                taken += 1;
+                continue;
+            }
+            if !entry.kind.is_document() && !entry.kind.is_loss_record() {
+                break;
+            }
+            if self.memo_collection(memo, entry.collection)?.is_none() {
+                break;
+            }
+            // Asked again, and answered, by the caller.
+            if self.refuse_entry_past_the_bound(entry).is_err() {
+                break;
+            }
+            #[cfg(feature = "lab-hooks")]
+            if crate::lab_hooks::drops(entry, || self.lab_hook_entry_would_write(entry)) {
+                witnessed.observe(entry.stamp);
+                taken += 1;
+                continue;
+            }
+            let was_held = match self.judge_document(memo, entry, outcome)? {
+                Judged::Apply(collection) => {
+                    match self.apply_to_run(
+                        &mut tables,
+                        pending,
+                        collection,
+                        entry,
+                        position,
+                        outcome,
+                    ) {
+                        Ok(was_held) => was_held,
+                        // Past the bound by a clock that stepped back since it was asked above: nothing was written.
+                        Err(crate::error::StorageError::ClockRefused(_)) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Judged::History => self.keep_history(&mut tables, entry, position)?,
+                Judged::Decided(_) | Judged::ParkLoss { .. } => {
+                    unreachable!("answered only of a collection that does not stand here")
+                }
+            };
+            *released += u64::from(was_held);
+            witnessed.observe(entry.stamp);
+            taken += 1;
+        }
+        tables.close()?;
+        Ok(taken)
     }
 
     /// The run's transaction, opened on first use.
@@ -3101,42 +3203,83 @@ impl Engine {
         } else {
             collection
         };
-        let txn = self.run_txn(run)?;
-        match self.apply_remote_in_txn(txn, &collection, entry, position)? {
+        self.run_txn(run)?;
+        let Run { txn: Some(txn), pending, released, .. } = run else {
+            unreachable!("opened just above");
+        };
+        let was_held = ReplicatedTables::within(txn, |tables| {
+            self.apply_to_run(tables, pending, collection, entry, position, outcome)
+        })?;
+        *released += u64::from(was_held);
+        Ok(Step::Taken)
+    }
+
+    /// Apply one document entry, or one loss record, of the collection that stands here into the run's transaction,
+    /// keeping for the commit what waits for it. -> whether a held mark was released, for the commit to count.
+    fn apply_to_run(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        pending: &mut Vec<Pending>,
+        collection: Arc<CollectionMeta>,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+        outcome: &mut SyncOutcome,
+    ) -> Result<bool> {
+        Ok(match self.apply_remote_over(tables, &collection, entry, position)? {
             RemoteApplied::Applied { id, violations, unkeyed, released } => {
                 // decision 8's evaluation of a write applied to a physical that a register event superseded here, which is not buried yet
-                self.judge_late_write_in(txn, entry)?;
+                self.judge_late_write_over(tables, entry)?;
                 outcome.applied += 1;
-                run.released += u64::from(released);
-                run.pending.push(Pending {
-                    collection,
-                    entry: entry.clone(),
-                    id,
-                    violations,
-                    unkeyed,
-                });
+                pending.push(Pending { collection, entry: entry.clone(), id, violations, unkeyed });
+                released
             }
-            // Nothing was written, so the run's transaction is exactly as it
+            // `Superseded`: nothing was written, so the run's transaction is exactly as it
             // was — save a held mark released — and the next entry carries on
             // in it.
-            RemoteApplied::Superseded { released } => {
-                outcome.superseded += 1;
-                run.released += u64::from(released);
-            }
-            // The state stored for the document moved and the document did not: the row is in the run's
+            //
+            // `Written`: the state stored for the document moved and the document did not: the row is in the run's
             // transaction, which commits whole (`commit_run`), so a window needs no more than it counted
             // before (a superseded entry).
-            RemoteApplied::Written { released } => {
+            //
+            // `Refused`: a vector row refused and named: written into the run's transaction, which commits whole.
+            RemoteApplied::Superseded { released }
+            | RemoteApplied::Written { released }
+            | RemoteApplied::Refused { released } => {
                 outcome.superseded += 1;
-                run.released += u64::from(released);
+                released
             }
-            // A vector row refused and named: written into the run's transaction, which commits whole.
-            RemoteApplied::Refused { released } => {
-                outcome.superseded += 1;
-                run.released += u64::from(released);
-            }
+        })
+    }
+
+    /// Keep in the log, marked as never applied, an entry judged history ([`Self::history_answer`]). -> whether a held
+    /// mark was released, for the commit to count.
+    fn keep_history(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        entry: &OplogEntry,
+        position: crate::engine::Position,
+    ) -> Result<bool> {
+        let kept = crate::engine::keep_unapplied(tables, entry, position)?;
+        // decision 8's evaluation of a write that is history here: late, it is reported
+        self.judge_late_write_over(tables, entry)?;
+        if kept.appended {
+            self.witness(&entry.stamp);
         }
-        Ok(Step::Taken)
+        Ok(kept.released)
+    }
+
+    /// [`Self::judge_late_write_in`] between two entries of a run: what it reads and mints for a late write it takes from
+    /// the transaction, so the tables are closed for one, and for no other.
+    fn judge_late_write_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        entry: &OplogEntry,
+    ) -> Result<()> {
+        if tables.is_judged_late(entry.collection)? {
+            tables.close()?;
+            self.judge_late_write_in(tables.txn(), entry)?;
+        }
+        Ok(())
     }
 
     /// A loss record above the floor of a gone `field` collection, appended and parked in the run's transaction. When this
@@ -3198,13 +3341,9 @@ impl Engine {
             *memo = Memo::default();
         }
         let txn = self.run_txn(run)?;
-        let kept = crate::engine::keep_unapplied(txn, entry, position)?;
-        // decision 8's evaluation of a write that is history here: late, it is reported
-        self.judge_late_write_in(txn, entry)?;
-        run.released += u64::from(kept.released);
-        if kept.appended {
-            self.witness(&entry.stamp);
-        }
+        let released =
+            ReplicatedTables::within(txn, |tables| self.keep_history(tables, entry, position))?;
+        run.released += u64::from(released);
         Ok(Step::Taken)
     }
 
@@ -4980,6 +5119,28 @@ impl Engine {
             ));
         }
         Ok(RemoteIndex::Logged(Ok(())))
+    }
+}
+
+/// Test-only: a run on this thread that takes a set of tables of its own for every entry, which is what a run is held to
+/// (`replicated_run_tests`). Never compiled into a build that ships.
+#[cfg(test)]
+pub(crate) mod run_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SET: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn each_entry_its_own_tables<T>(f: impl FnOnce() -> T) -> T {
+        SET.with(|set| set.set(true));
+        let out = f();
+        SET.with(|set| set.set(false));
+        out
+    }
+
+    pub(super) fn is_set() -> bool {
+        SET.with(Cell::get)
     }
 }
 

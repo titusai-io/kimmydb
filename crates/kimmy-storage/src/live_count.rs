@@ -1813,7 +1813,19 @@ mod tests {
                 {
                     names.push(name.to_string());
                 }
+                // Or the one a replicated run holds open, bound to a name (ADR-302).
+                if line.contains(".docs()")
+                    && let Some(rest) = line.trim_start().strip_prefix("let ")
+                    && let Some(name) = rest.trim_start_matches("mut ").split([' ', ':']).next()
+                    && line.trim_end().ends_with(".docs()?;")
+                    && !names.iter().any(|n| n == name)
+                {
+                    names.push(name.to_string());
+                }
             }
+            // The run's table written without a name.
+            names.push(".docs()?".to_string());
+            names.push(".docs().unwrap()".to_string());
             for (n, line) in body.lines().enumerate() {
                 // `docs.retain` matches `retain_in` too. The rest are every
                 // other method redb's `Table` offers that removes or replaces a

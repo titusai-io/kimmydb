@@ -320,6 +320,14 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code reading the whole oplog of a store it wrote itself, a few entries (ADR-272, decision 8)",
     ),
     (
+        "replicated_run_tests::data",
+        "test code reading the whole oplog of a store it wrote itself, a few hundred entries (ADR-302)",
+    ),
+    (
+        "replicated_run_tests::rows",
+        "test code reading every row of a store it wrote itself, a few hundred to a table (ADR-302)",
+    ),
+    (
         "remake_loss_tests::parked",
         "test code counting the parked loss records of one document in a store it wrote itself (ADR-272, unit P)",
     ),
@@ -1022,10 +1030,12 @@ const DELEGATES: &[(&str, &str)] = &[
 const IN_WRITE_SITES: &[&str] = &[
     // A write's index maintenance: its unique checks. `maintain` and the
     // rewind's form are one body, `maintain_local`; batched inserts reuse one
-    // handle opened lazily in `BulkWriteTables::plan_indexes_for_insert`.
+    // handle opened lazily in `BulkWriteTables::plan_indexes_for_insert`, and
+    // a replicated run one opened lazily in `ReplicatedTables`.
     "index::maintain_local",
     "index::maintain_remote",
     "engine::BulkWriteTables::plan_indexes_for_insert",
+    "replicated_tables::open_index_entries",
     // An index drop's removal of its entries, in the drop's write.
     "index::Engine::drop_index_inner",
 ];
