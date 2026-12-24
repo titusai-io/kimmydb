@@ -520,3 +520,42 @@ async fn a_lagged_collection_stream_on_a_bound_out_physical_still_ends_with_coll
     assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
     assert!(passed.is_empty(), "{passed:?}");
 }
+
+/// The burial of a flip mints no entry, so a notice ends the stream of the physical that was bound out. It goes out after
+/// the flush, as the entries the commit publishes do: a crash before it takes the flip back, and the stream was not ended
+/// by it (ADR-303).
+#[test]
+fn a_stream_is_told_of_a_flip_only_once_it_is_flushed() {
+    use crate::engine::{DurabilityClass, barrier_hooks};
+    let w = world();
+    let (m, d) = member_plain(&[&w.first]);
+    let m = std::sync::Arc::new(m);
+    m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(50));
+    let mut stream = m
+        .watch(WatchScope::Collection(orders_id()), WatchOptions::default())
+        .expect("a stream opens on the identity");
+    let (notices, entries) = (m.subscribe_buried(), m.subscribe());
+    let told = move || (notices.len(), entries.len());
+    let before_the_flush = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let to = std::rc::Rc::clone(&before_the_flush);
+    let path = d.path().join("kimmy.redb");
+    // Another writer is queued, as on any busy member, so the flip shares a flush.
+    let queued = m.enter_active_writer();
+    let seen = std::rc::Rc::new(told);
+    let look = std::rc::Rc::clone(&seen);
+    barrier_hooks::at(barrier_hooks::Point::Released, move || {
+        let there = tempfile::tempdir().unwrap();
+        std::fs::copy(&path, there.path().join("kimmy.redb")).unwrap();
+        let crashed = Engine::open(&there.path().join("kimmy.redb")).unwrap();
+        *to.borrow_mut() = Some((look(), crashed.get_collection(DB, "orders").is_ok()));
+    });
+    window(&m, std::slice::from_ref(&w.bind_first));
+    drop(queued);
+    let (told, stands_after_a_crash) = before_the_flush.take().expect("premise: it shared a flush");
+    assert!(stands_after_a_crash, "premise: a crash there takes the flip back");
+    assert_eq!(told, (0, 0), "CLAIM: nobody was told of it yet");
+    assert_eq!(seen().0, 1, "and once it is flushed the notice is out");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let (_, ended) = runtime.block_on(until_a_burial(&mut stream, &m, Duration::from_secs(5)));
+    assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
+}

@@ -2183,14 +2183,7 @@ fn pays_of(
     behind_a_drop: bool,
     rewinds: &[Origin],
 ) -> kimmy_storage::Result<Pays> {
-    let tops = state.engine.state_held()?;
-    let mark = match state.engine.resolve(&job.database, &job.collection) {
-        Ok(resolved) => resolved.meta.mark.for_webhooks(),
-        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-            ..
-        })) => None,
-        Err(e) => return Err(e),
-    };
+    let (tops, mark) = state.engine.webhook_state_owed(&job.database, &job.collection)?;
     let member = state.engine.origin();
     let mut due = SpanDue::default();
     for (origin, top) in tops.iter() {
@@ -8609,6 +8602,64 @@ pub(crate) mod tests {
         );
         let t = t_of_the_drop(&s);
         assert_the_drops_invalidate(&receiver, t, "WH-34b, the invalidate");
+    }
+
+    /// e, a change of the life, and then the collection's drop have landed and neither is flushed when the pass runs
+    /// (ADR-303). The pass reads T, what is held at or below it, its cap and its window, and the last two are of flushed
+    /// state. So T is as well: with the drop shown and e not, the `invalidate` would go in this pass, and e, at or below
+    /// the T the receiver was then told of, would never be sent. CLAIM: the receiver applies e, then the `invalidate`.
+    #[tokio::test]
+    async fn a_change_and_a_drop_landed_and_not_flushed_send_e_then_the_invalidate() {
+        let subscription = "wh_unflushed_drop";
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&s, subscription, hook_for(addr, true));
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(receiver.held().is_some(), "premise: the first delivery was accepted");
+        let at = receiver.applied().len();
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let on = s.engine.get_collection("shop", "orders").unwrap();
+        let change = {
+            let (engine, on) = (Arc::clone(&s.engine), on.clone());
+            std::thread::spawn(move || {
+                engine.insert(&on, bson::doc! { "_id": E, "v": "e" }).unwrap();
+            })
+        };
+        while s.engine.live_count(&on).unwrap() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let drop_of_it = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while s.engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let view = s.engine.webhook_collection_view("shop", "orders").unwrap();
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(
+            !change.is_finished() && !drop_of_it.is_finished(),
+            "premise: neither was flushed when the pass was over"
+        );
+        assert!(
+            matches!(view.removal, kimmy_storage::RemovalTime::Nothing),
+            "a pass is not shown a drop before it is flushed: {:?}",
+            view.removal
+        );
+        change.join().unwrap();
+        drop_of_it.join().unwrap();
+        for _ in 0..4 {
+            a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            applied_order_from(&receiver, at),
+            vec![serde_json::json!(E).to_string(), "inv".to_string()],
+            "CLAIM: e, then the invalidate: {:?}",
+            summary(&receiver.heard())
+        );
     }
 
     // --- The cap, V1 and V1-W ---------------------------------------------------------------------------------------------

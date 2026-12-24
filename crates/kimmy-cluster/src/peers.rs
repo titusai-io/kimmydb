@@ -5897,6 +5897,23 @@ mod tests {
         assert!(stalls.pulls_held_for_test().contains(&peer), "in memory too");
     }
 
+    /// A woken pull runs on the loop's next turn, once: the first poll is ready, with no timer in it, and the next is the
+    /// ticker's again.
+    #[tokio::test]
+    async fn a_pull_asked_for_is_ready_at_once_and_only_once() {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        ticker.tick().await;
+        let mut now = true;
+        let mut polled = |now: &mut bool| {
+            let mut turn = std::pin::pin!(tick_or_now(&mut ticker, now));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            turn.as_mut().poll(&mut context).is_ready()
+        };
+        assert!(polled(&mut now), "ready the first time it is polled");
+        assert!(!now, "and taken");
+        assert!(!polled(&mut now), "the periodic round keeps its own schedule");
+    }
+
     /// The count a judgement is held to is read ahead of the tick's first contact, once, and
     /// handed to the judgement: read any later, it would take in the marks made while the tick
     /// was reading what it is judged on. A guard on the source text.

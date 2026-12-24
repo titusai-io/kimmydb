@@ -1,5 +1,5 @@
 //! Early visibility and its guard (ADR-303): a small window of a peer's documents is readable before it is flushed,
-//! nothing that reads the oplog sees it until then, and nothing else is made visible early.
+//! no stream, webhook or cursor sees it until then, and nothing else is made visible early.
 //!
 //! The moment between is reached with `barrier_hooks`: a hook on the committing thread, after the writer is let go and
 //! before the flush. A crash there is a copy of the store's file, opened: what was not flushed is not in it.
@@ -117,22 +117,18 @@ fn from_start() -> WatchOptions {
     WatchOptions { start_at: Some(Hlc::ZERO), ..Default::default() }
 }
 
-/// Make a consumer meet an unflushed commit, so that `b` keeps a snapshot at each flush from here on.
-fn a_consumer_has_asked(a: &Engine, b: &Arc<Engine>) {
+/// Document 1, written by `a` and flushed on `b`.
+fn a_flushed_write(a: &Engine, b: &Arc<Engine>) {
     insert(a, 1);
-    let asked = before_the_flush({
-        let b = Arc::clone(b);
-        move || b.position_and_witnessed().unwrap()
-    });
     pull(b, a);
-    assert!(asked.borrow().is_some(), "premise: a consumer read before the flush");
+    assert!(!b.flushed_reads.keeps_one_for_test(), "premise: flushed");
 }
 
 #[test]
 fn a_small_window_is_readable_before_its_flush_and_no_consumer_sees_it() {
     for policy in [MergePolicy::Document, MergePolicy::Field] {
         let (a, b) = pair(policy);
-        a_consumer_has_asked(&a.engine, &b.engine);
+        a_flushed_write(&a.engine, &b.engine);
         let before = b.engine.position_and_witnessed().unwrap();
         let vectors = (b.engine.version_vector().unwrap(), b.engine.witnessed_figure().unwrap());
         insert(&a.engine, 2);
@@ -190,11 +186,8 @@ fn what_a_stream_delivered_is_there_after_a_crash_before_the_flush() {
             pull(&b.engine, &a.engine);
             let ((crash, _dir), streamed) = at_the_crash.take().unwrap();
             lost += usize::from(!held(&crash, id));
-            // The first finds no snapshot kept and waits for the flush, so what it is shown the crash never took.
-            if id > 1 {
-                for id in streamed {
-                    assert!(held(&crash, id), "a stream delivered {id}, and the crash took it");
-                }
+            for id in streamed {
+                assert!(held(&crash, id), "a stream delivered {id}, and the crash took it");
             }
             delivered.extend(ids(&drain(&b.engine, &mut steady)));
         }
@@ -210,6 +203,7 @@ fn a_consumer_with_nothing_kept_waits_for_the_flush_and_is_shown_the_write() {
     let seen = before_the_flush({
         let b = b.clone();
         move || {
+            b.engine.flushed_reads.keep_none_for_test();
             let shown = b.engine.position_and_witnessed().unwrap();
             // Nothing else could have flushed it: the committer is in this hook.
             (shown, held(&b.crashed().0, 1))
@@ -321,7 +315,7 @@ fn the_durable_class_shows_nothing_early() {
 #[test]
 fn a_failed_flush_shows_a_consumer_nothing_it_covered() {
     let (a, b) = pair(MergePolicy::Document);
-    a_consumer_has_asked(&a.engine, &b.engine);
+    a_flushed_write(&a.engine, &b.engine);
     let before = b.engine.position_and_witnessed().unwrap();
     insert(&a.engine, 2);
     let armed = before_the_flush({
@@ -346,7 +340,7 @@ fn a_mark_raised_before_the_flush_still_ends_an_open_stream() {
     let coll = orders(&b.engine);
     let mut stream =
         b.engine.watch(WatchScope::Collection(coll.id), WatchOptions::default()).unwrap();
-    // A consumer asks at every landing, so that a snapshot is kept: the wait is not what saves the stream.
+    // Consumers ask all the while, as on any busy member.
     let engine = Arc::clone(&b.engine);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asking = std::thread::spawn({
@@ -387,14 +381,91 @@ fn a_mark_raised_before_the_flush_still_ends_an_open_stream() {
     }
 }
 
+/// It is there from the first commit that is not flushed, whether or not a consumer ever asked, and let go by the flush.
 #[test]
-fn a_snapshot_is_let_go_once_no_consumer_asks() {
+fn the_flushed_state_is_kept_until_the_flush_and_no_longer() {
     let (a, b) = pair(MergePolicy::Document);
-    a_consumer_has_asked(&a.engine, &b.engine);
-    assert!(b.engine.flushed_reads.keeps_one_for_test(), "premise: kept at the flush");
-    std::thread::sleep(Duration::from_millis(1_100));
-    insert(&b.engine, 50);
-    assert!(!b.engine.flushed_reads.keeps_one_for_test());
+    insert(&a.engine, 1);
+    let kept = before_the_flush({
+        let b = Arc::clone(&b.engine);
+        move || b.flushed_reads.keeps_one_for_test()
+    });
+    pull(&b.engine, &a.engine);
+    assert_eq!(kept.take(), Some(true));
+    assert!(!b.engine.flushed_reads.keeps_one_for_test(), "let go at the flush");
+}
+
+/// A handshake, a vector asked for by a peer and `/metrics` read the vector: none may wait for whoever holds the writer.
+#[test]
+fn a_consumer_never_waits_for_a_writer() {
+    let (a, b) = pair(MergePolicy::Document);
+    insert(&a.engine, 1);
+    let seen = before_the_flush({
+        let b = Arc::clone(&b.engine);
+        move || {
+            let (holds, held) = std::sync::mpsc::channel();
+            let (answered, answer) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn({
+                let b = Arc::clone(&b);
+                move || {
+                    let txn = b.begin_write(WriterHolder::Write).unwrap();
+                    holds.send(()).unwrap();
+                    // Until the vector was read, or for as long as says it never will be.
+                    let in_time = answer.recv_timeout(Duration::from_secs(5)).is_ok();
+                    txn.abort().unwrap();
+                    in_time
+                }
+            });
+            held.recv().unwrap();
+            b.version_vector().unwrap();
+            let _ = answered.send(());
+            holder.join().unwrap()
+        }
+    });
+    pull(&b.engine, &a.engine);
+    assert_eq!(seen.take(), Some(true), "the vector was read only once the writer was let go");
+}
+
+/// What a row of the log says of its window ([`crate::engine::append_row`]), each asked for by itself: a transaction that
+/// asks to be shown early is not where it holds an entry that is no document's, one of this member's own, or one held
+/// for the entries before it.
+#[test]
+fn one_entry_of_another_kind_keeps_a_window_from_landing_early() {
+    use crate::engine::{Position, append_oplog_at};
+    let (a, b) = pair(MergePolicy::Document);
+    insert(&a.engine, 1);
+    let document = a
+        .engine
+        .entries_for_peer(Hlc::ZERO, 100, WalkScope::Background)
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap();
+    assert!(document.kind.is_document(), "premise");
+    let lands_early = |what: &str, change: &dyn Fn(&mut kimmy_core::OplogEntry), position| {
+        let mut entry = document.clone();
+        change(&mut entry);
+        let before = early(&b.engine);
+        let mut txn = b.engine.begin_write(WriterHolder::Replication).unwrap();
+        append_oplog_at(&txn, &entry, position).unwrap();
+        txn.show_early();
+        txn.commit().unwrap();
+        let landed = early(&b.engine) - before;
+        assert!(landed <= 1, "{what}");
+        landed == 1
+    };
+    let own = b.engine.node_id();
+    assert!(lands_early("a document", &|_| {}, Position::Raise));
+    assert!(!lands_early("held", &|_| {}, Position::Hold));
+    assert!(!lands_early("its own", &|e| e.stamp.node = own, Position::Raise));
+    assert!(!lands_early(
+        "a schema change",
+        &|e| {
+            e.kind = kimmy_core::OpKind::DropIndex;
+            e.doc_id = None;
+        },
+        Position::Raise
+    ));
 }
 
 /// A drop that has landed and is not flushed has taken the collection's name away, and the state a consumer reads still
@@ -403,7 +474,7 @@ fn a_snapshot_is_let_go_once_no_consumer_asks() {
 fn a_collection_dropped_since_the_flushed_state_is_found_in_it() {
     let (a, b) = pair(MergePolicy::Document);
     b.engine.set_durability_fixed_window(Duration::from_millis(50));
-    a_consumer_has_asked(&a.engine, &b.engine);
+    a_flushed_write(&a.engine, &b.engine);
     let id = orders(&b.engine).id;
     let found = before_the_flush({
         let b = Arc::clone(&b.engine);
@@ -419,4 +490,193 @@ fn a_collection_dropped_since_the_flushed_state_is_found_in_it() {
     let (stands, by_id, newest) = found.take().expect("premise: the drop waited for its flush");
     assert!(stands && !newest, "premise: dropped, and not in the flushed state yet");
     assert_eq!(by_id, Some(id), "CLAIM: the lookup answers for the snapshot it is asked in");
+}
+
+/// The figures and the lookups a consumer judges by, each asked between a landing and its flush: what it answers is the
+/// flushed state's.
+#[test]
+fn what_a_consumer_judges_by_is_of_the_flushed_state() {
+    let (a, b) = pair(MergePolicy::Document);
+    a_flushed_write(&a.engine, &b.engine);
+    let facts = |b: &Engine| {
+        (
+            b.figure_vector().unwrap(),
+            b.witnessed_vector().unwrap(),
+            b.present_retention_pass().unwrap(),
+            b.webhook_state_owed("shop", "orders").unwrap(),
+        )
+    };
+    let before = facts(&b.engine);
+    insert(&a.engine, 2);
+    let stamp = a
+        .engine
+        .entries_for_peer(Hlc::ZERO, 100, WalkScope::Background)
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .stamp;
+    let seen = before_the_flush({
+        let b = Arc::clone(&b.engine);
+        move || (facts(&b), b.has_arrival(&stamp).unwrap(), b.has_oplog_entry(&stamp).unwrap())
+    });
+    pull(&b.engine, &a.engine);
+    let (then, arrived, logged) = seen.take().unwrap();
+    assert!(logged, "premise: the entry has landed");
+    assert_eq!(then, before);
+    assert!(!arrived, "it has no arrival position a consumer can hold");
+    assert!(b.engine.has_arrival(&stamp).unwrap(), "until it is flushed");
+}
+
+/// **Every reader of the log takes flushed state, or is named here with why it need not** (ADR-303). A function of this
+/// crate that opens the newest state and reads the log, its positions, its vectors or its marks is a finding until it is
+/// put in one of these lists; so is one of the files a stream or a webhook reads through that opens it for anything.
+#[test]
+fn every_reader_of_the_log_is_flushed_or_named_here() {
+    // Under the writer, or judged again under it, so that what they decide goes into a commit that carries every earlier
+    // one to the disk; or at open, where nothing is unflushed.
+    const FOR_A_COMMIT: &[(&str, &str)] = &[
+        ("database_tombstone.rs", "sweep_collection"),
+        ("docs.rs", "live_unique_violations_from_table"),
+        ("docs.rs", "live_unique_violations_from_oplog"),
+        ("engine.rs", "open_cleared_forced"),
+        ("engine.rs", "rebuild_arrival_index_if_stale"),
+        ("engine.rs", "rebuild_version_vector_if_stale"),
+        ("engine.rs", "seed_collected_if_untracked"),
+        ("engine.rs", "verify_version_vector_at_open"),
+        ("gc.rs", "collect_oplog"),
+        ("gc.rs", "keep_tombstones_the_log_holds"),
+        ("gc.rs", "oplog_tail"),
+        ("gc.rs", "trim_violation_rows"),
+        ("live_walk.rs", "run"),
+        ("loss_pending.rs", "rebuild_loss_pending_if_needed"),
+        ("rewind.rs", "plan_field_documents"),
+        ("rewind.rs", "rewind_to_with"),
+        ("sync.rs", "append_replicated_ddl_recording"),
+        ("sync.rs", "apply_out_loss_entry"),
+        ("sync.rs", "apply_positioned_database_drop"),
+        ("sync.rs", "apply_unpositioned_database_drop"),
+        ("sync.rs", "release_ddl_mark_if_held"),
+        ("violations_table.rs", "advance_violations_through"),
+        ("violations_table.rs", "violations_backfill_scan"),
+    ];
+    // Between members. A window a peer is served, and the digests and register states compared, are of the newest state:
+    // the peer keeps what it is sent, so a crash here loses nothing it holds, and a comparison that differs is asked
+    // again. The vector a member is known by is not among them: `Engine::version_vector` and its figure are flushed.
+    const BETWEEN_MEMBERS: &[(&str, &str)] = &[
+        ("digest_probe.rs", "digest_answer"),
+        ("digest_probe.rs", "digest_marks"),
+        ("digest_probe.rs", "digest_plan"),
+        ("register_detector.rs", "register_detector_answer_facts"),
+        ("register_detector.rs", "register_detector_ask"),
+        ("register_detector.rs", "register_detector_finding"),
+        ("register_detector.rs", "register_detector_reply_with_state"),
+        ("engine.rs", "count_probe_reading"),
+        ("sync.rs", "entries_for_peer_counting"),
+        ("sync.rs", "held_marks_covered_by"),
+        ("watch.rs", "read_oplog_budgeted"),
+    ];
+    // Beside a consumer's flushed state, where being ahead of it is safe.
+    const AHEAD_IS_SAFE: &[(&str, &str)] = &[
+        // What retention took, and what is held as state alone: ahead, they refuse a token or have a receiver read again
+        // where the log could still have served it.
+        ("engine.rs", "read_versions"),
+        ("engine.rs", "state_held"),
+        // Kept by the register's generation, which moves when a commit lands: the flushed state read under the new
+        // generation would be kept as its answer.
+        ("watch.rs", "served_of"),
+        // The binding a token is refused at or below: ahead, it refuses.
+        ("watch.rs", "made_visible_at"),
+    ];
+    // Figures for people, backups (whose copy is a store of its own), and what only tests and tools call.
+    const FIGURES_AND_TOOLS: &[(&str, &str)] = &[
+        ("backup.rs", "backup_to"),
+        ("conflict_winner.rs", "conflict_winner"),
+        ("engine.rs", "has_oplog_entry"),
+        ("engine.rs", "held_len"),
+        ("engine.rs", "held_marks"),
+        ("engine.rs", "held_orphans"),
+        ("engine.rs", "last_oplog_hlc"),
+        ("engine.rs", "oldest_retained"),
+        ("engine.rs", "oplog_collected_figure"),
+        ("engine.rs", "oplog_entries"),
+        ("engine.rs", "oplog_entry"),
+        ("faults.rs", "collect_the_oplog_of_for_test"),
+        ("register_detector.rs", "register_state_hash_ignoring_sweep_for_test"),
+        ("watch.rs", "arrival_tail_start"),
+        ("watch.rs", "check_resume_point"),
+        ("watch.rs", "current_tail"),
+        ("watch.rs", "read_arrival_from"),
+    ];
+    const READ_THROUGH: &[&str] = &["watch.rs", "late_drop.rs", "conflict_winner.rs"];
+    const READS_THE_LOG: &[&str] = &[
+        "tables::OPLOG",
+        "read_versions",
+        "_vector_in(",
+        "_figure_in(",
+        "state_held_in(",
+        "digest_marks_in(",
+        "read_store_snapshot(",
+        "_linear_in(",
+    ];
+    fn fn_name(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        let before = line.find("fn ")?;
+        let header = &line[..before];
+        let words = ["pub", "async", "const", "unsafe"];
+        header
+            .split_whitespace()
+            .all(|word| word.starts_with("pub(") || words.contains(&word))
+            .then(|| line[before + 3..].split(|c: char| !c.is_alphanumeric() && c != '_').next())?
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name.ends_with("_bench.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mut functions: Vec<(String, String)> = Vec::new();
+        for line in source.lines() {
+            if line.contains("mod ") && line.contains("tests {") && !line.starts_with(' ') {
+                break;
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if let Some(function) = fn_name(line) {
+                functions.push((function.to_string(), String::new()));
+            }
+            if let Some((_, body)) = functions.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        for (function, body) in functions {
+            let newest = body.contains("begin_read()") || body.contains("newest_read()");
+            let of_the_log = READS_THE_LOG.iter().any(|read| body.contains(read));
+            if newest && (of_the_log || READ_THROUGH.contains(&name.as_str())) {
+                found.push((name.clone(), function));
+            }
+        }
+    }
+    let named: std::collections::BTreeSet<(String, String)> =
+        [FOR_A_COMMIT, BETWEEN_MEMBERS, AHEAD_IS_SAFE, FIGURES_AND_TOOLS]
+            .concat()
+            .into_iter()
+            .map(|(file, function)| (file.to_string(), function.to_string()))
+            .collect();
+    let found: std::collections::BTreeSet<_> = found.into_iter().collect();
+    assert_eq!(
+        found.difference(&named).collect::<Vec<_>>(),
+        Vec::<&(String, String)>::new(),
+        "these read the newest state: take `Engine::consumer_read`, or name them here with why not"
+    );
+    assert_eq!(
+        named.difference(&found).collect::<Vec<_>>(),
+        Vec::<&(String, String)>::new(),
+        "named here, and no longer a reader of the newest state"
+    );
 }

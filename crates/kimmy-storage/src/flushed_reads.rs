@@ -11,12 +11,14 @@
 //! state, with no position to compare at each reader.
 //!
 //! - Nothing waits for a flush: the newest snapshot, as before.
-//! - Something does: the snapshot kept at the last commit that was durable. One is kept only while consumers ask, from
-//!   the first that found a commit unflushed until [`KEEP_AFTER_USE`] after the last that did.
-//! - Something does and none is kept: the caller waits for the flush, once.
+//! - Something does: the snapshot taken just before the first commit that does landed, which is what the last durable
+//!   commit left. It costs the store nothing to keep: redb reuses no page of its last durable state before the next
+//!   durable commit, whoever reads it.
+//!
+//! What such a caller reads of the newest state beside it can then be ahead of it, and is safe only where being ahead
+//! is. `flushed_reads_tests::every_reader_of_the_log_is_flushed_or_named_here` lists each and says why.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -24,11 +26,8 @@ use crate::collection_names::{CollectionNames, Read};
 use crate::engine::Engine;
 use crate::error::Result;
 
-/// How long after a consumer last met an unflushed commit a snapshot goes on being kept at each durable one.
-const KEEP_AFTER_USE: Duration = Duration::from_secs(1);
-
-/// Which commits are flushed, and the last flushed state while a consumer wants it. The counts and the snapshot are
-/// written by whoever holds the writer, and by nobody else.
+/// Which commits are flushed, and the last flushed state while there is a later one. Written by whoever holds the
+/// writer, and by nobody else.
 pub(crate) struct FlushedReads {
     /// Commits that were not durable of themselves: raised before each becomes visible.
     landed: AtomicU64,
@@ -36,10 +35,8 @@ pub(crate) struct FlushedReads {
     durable: AtomicU64,
     /// The thread that holds the writer, or 0.
     writer: AtomicU64,
-    began: Instant,
-    /// Until when a snapshot is kept at each durable commit, in milliseconds after `began`; 0 for not at all.
-    wanted_until: AtomicU64,
-    /// The state as the last durable commit left it, or none.
+    /// The last flushed state, from before the first commit that is not flushed becomes visible until a flush. `None`
+    /// in between only where the snapshot could not be opened.
     kept: Mutex<Option<Read>>,
 }
 
@@ -49,14 +46,8 @@ impl FlushedReads {
             landed: AtomicU64::new(0),
             durable: AtomicU64::new(0),
             writer: AtomicU64::new(0),
-            began: Instant::now(),
-            wanted_until: AtomicU64::new(0),
             kept: Mutex::new(None),
         }
-    }
-
-    fn now(&self) -> u64 {
-        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// The calling thread has taken the writer, or is about to let it go.
@@ -65,21 +56,24 @@ impl FlushedReads {
     }
 
     /// A commit that is not durable of itself is about to be made. Before it, so that no reader can hold a snapshot
-    /// with it in and find it uncounted. One that then fails leaves the count ahead until the next flush, which
-    /// costs a reader the kept snapshot or a wait and never shows it anything.
-    pub(crate) fn landing(&self) {
-        self.landed.fetch_add(1, Ordering::SeqCst);
+    /// with it in and find it uncounted, and so that what is kept here is without it. One that then fails leaves the
+    /// count ahead until the next flush: a reader goes on being answered the state kept, which is still the flushed one.
+    pub(crate) fn landing(&self, db: &redb::Database, names: &CollectionNames) {
+        let landed = self.landed.load(Ordering::SeqCst);
+        if landed == self.durable.load(Ordering::SeqCst) {
+            // Under the writer and with every commit flushed, so this is exactly the last flushed state. Kept before the
+            // count moves: a reader that finds the counts apart finds it. A failure keeps none, and a reader waits.
+            *self.kept.lock() = names.read(db).ok();
+        }
+        self.landed.store(landed + 1, Ordering::SeqCst);
     }
 
     /// A durable commit has succeeded, and the writer is still held: everything that landed is on the disk.
-    pub(crate) fn made_durable(&self, db: &redb::Database, names: &CollectionNames) {
-        let wanted = self.now() < self.wanted_until.load(Ordering::SeqCst);
-        // Under the writer, so this is exactly the state the commit left. A failure keeps none, and a reader waits.
-        let snapshot = if wanted { names.read(db).ok() } else { None };
-        // Replaced before the count moves and before anything that waited on this flush is woken: a stream told of an
-        // entry never finds a snapshot from before it.
-        let before = std::mem::replace(&mut *self.kept.lock(), snapshot);
+    pub(crate) fn made_durable(&self) {
+        // The count before the snapshot is let go, and before anything that waited on this flush is woken: a stream told
+        // of an entry never finds a snapshot from before it, and a reader that finds none kept finds the counts level.
         self.durable.store(self.landed.load(Ordering::SeqCst), Ordering::SeqCst);
+        let before = self.kept.lock().take();
         drop(before);
     }
 }
@@ -92,6 +86,11 @@ impl FlushedReads {
 
     pub(crate) fn keeps_one_for_test(&self) -> bool {
         self.kept.lock().is_some()
+    }
+
+    /// As if the snapshot could not be opened.
+    pub(crate) fn keep_none_for_test(&self) {
+        self.kept.lock().take();
     }
 }
 
@@ -106,28 +105,44 @@ fn this_thread() -> u64 {
 
 impl Engine {
     /// A read transaction in which every commit is flushed: the newest state, or the last flushed one (see the
-    /// module's note). What a write call, or a flush, had finished before this was called is always in it.
+    /// module's note). What a write call, or a flush, had finished before this was called is always in it, and it is
+    /// never older than one answered before. It waits for nobody.
     ///
-    /// A caller that holds the writer is answered the newest state, and never waits: the flush would need the writer
-    /// it holds. What it decides goes into its own commit, which takes every earlier one to the disk first.
+    /// A caller that holds the writer is answered the newest state. What it decides goes into its own commit, which
+    /// takes every earlier one to the disk first.
     pub(crate) fn consumer_read(&self) -> Result<Read> {
         let reads = &self.flushed_reads;
         let newest = self.newest_read()?;
         // Read after the snapshot was taken: every commit in it is counted by now.
         let landed = reads.landed.load(Ordering::SeqCst);
-        if landed <= reads.durable.load(Ordering::SeqCst)
-            || reads.writer.load(Ordering::SeqCst) == this_thread()
-        {
+        let flushed = || reads.durable.load(Ordering::SeqCst) >= landed;
+        if flushed() || reads.writer.load(Ordering::SeqCst) == this_thread() {
             return Ok(newest);
         }
-        let until = reads.now() + u64::try_from(KEEP_AFTER_USE.as_millis()).unwrap_or(u64::MAX);
-        reads.wanted_until.store(until, Ordering::SeqCst);
         if let Some(kept) = reads.kept.lock().as_ref() {
             return Ok(kept.clone());
         }
-        crate::engine::blocking(|| {
-            self.flush_what_landed(|| reads.durable.load(Ordering::SeqCst) >= landed)
-        })?;
+        // Let go by a flush since the counts were read, or never kept because the store would not open a snapshot.
+        if !flushed() {
+            crate::engine::blocking(|| self.flush_what_landed(flushed))?;
+        }
         Ok(newest)
+    }
+
+    /// What a webhook's receiver is owed of the state this member holds without its changes: the tops
+    /// ([`Self::state_held`]) and the time of the collection's mark for webhooks, of one flushed state. A receiver that
+    /// keeps a token was told of them by it alone, so it is told of nothing a crash could take back.
+    pub fn webhook_state_owed(
+        &self,
+        db: &str,
+        name: &str,
+    ) -> Result<(kimmy_core::VersionVector, Option<kimmy_core::Hlc>)> {
+        let txn = self.consumer_read()?;
+        let mark = match self.resolve_in(&txn, db, name) {
+            Ok(resolved) => resolved.meta.mark.for_webhooks(),
+            Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })) => None,
+            Err(e) => return Err(e),
+        };
+        Ok((Self::state_held_in(&txn)?, mark))
     }
 }

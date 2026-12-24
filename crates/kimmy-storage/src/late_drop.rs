@@ -29,7 +29,7 @@
 //! stragglers of a drop applied before this rule existed.
 
 use kimmy_core::{CollectionId, DocId, Hlc, Stamp};
-use redb::{ReadableDatabase, ReadableTable};
+use redb::ReadableTable;
 use tracing::{debug, info, warn};
 
 use crate::codec;
@@ -425,16 +425,21 @@ impl WebhookCollectionView {
 impl Engine {
     /// Read a logical collection's removal time `T`, its cause (`Dropped` vs `Replaced`), its
     /// currently visible physical id, and the physical stamp windows whose entries belong to the
-    /// logical name, all in one read transaction.
+    /// logical name, all in one read transaction, of flushed commits only.
+    ///
+    /// A webhook's pass reads forward: this, then what is held at or below `T`, then its cap, then its window, each at least
+    /// as new as the one before. The later ones are of flushed state (ADR-303), so this is too. Of the newest state, it could
+    /// show a drop whose collection's last changes are not flushed: the cap and the window would lack them, and the drop would
+    /// be told past them, for good.
     pub fn webhook_collection_view(&self, db: &str, name: &str) -> Result<WebhookCollectionView> {
         use kimmy_core::register_state::{Ready, Visible};
         use kimmy_core::swap::RegisterEvent;
 
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let collections = txn.open_table(tables::COLLECTIONS)?;
         let identity_id = CollectionId::derive(db, name);
         let record = |id: CollectionId| -> Result<Option<Hlc>> {
-            crate::ended_marks::removal_floor_at(&txn, id)
+            crate::ended_marks::removal_floor_at(&*txn, id)
         };
         let database = record(kimmy_core::database_drop_id(db))?;
         let timeline = crate::register::timeline_read(&txn, db, name)?;
@@ -492,7 +497,7 @@ impl Engine {
                     vector_fingerprint,
                 });
             }
-            let removal = crate::ended_marks::removal_floor_for(&txn, &row)?
+            let removal = crate::ended_marks::removal_floor_for(&*txn, &row)?
                 .map_or(RemovalTime::Nothing, RemovalTime::Complete);
             Ok(WebhookCollectionView {
                 removal,
@@ -664,7 +669,8 @@ impl Engine {
     /// name's. A stage that was buried or abandoned stands no longer, and is not listed. The prefix range is usually empty and
     /// ends at once, and the register is opened only where a stage is found (one point read of a stage row per physical found, then).
     pub fn webhook_standing_stages(&self, db: &str, name: &str) -> Result<Vec<StandingStage>> {
-        let txn = self.db().begin_read()?;
+        // Of flushed commits, as the window before it is, and so never older than it (`Self::webhook_collection_view`).
+        let txn = self.consumer_read()?;
         let prefix = format!("{name}{}", kimmy_core::swap::STAGE_NAME_MARK);
         let physicals: Vec<String> = {
             let collections = txn.open_table(tables::COLLECTIONS)?;

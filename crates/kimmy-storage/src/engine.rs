@@ -1645,7 +1645,7 @@ impl WriteTxn<'_> {
             && !self.settled_a_name.load(Relaxed)
             && !self.flush_owed.load(Relaxed)
             && !self.hold_purge.load(Relaxed)
-            && self.aside_rows.load(Relaxed) == 0
+            && !self.aside_touched.load(Relaxed)
             && self.aside_docs_rows.load(Relaxed) == 0
             && self.out_loss_minted.load(Relaxed) == 0
             && self.out_loss_dropped.iter().all(|dropped| dropped.load(Relaxed) == 0)
@@ -2096,7 +2096,7 @@ impl WriteTxn<'_> {
             // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
             engine.collection_names.announce(&self.collections_written.lock());
             if coalesced && inline_flush.is_none() {
-                engine.flushed_reads.landing();
+                engine.flushed_reads.landing(&engine.db, &engine.collection_names);
             }
             let committed = crate::health::committing(is_write, || txn.commit());
             let synced = engine.health.synced();
@@ -2113,7 +2113,7 @@ impl WriteTxn<'_> {
                 });
             }
             if !coalesced || inline_flush.is_some() {
-                engine.flushed_reads.made_durable(&engine.db, &engine.collection_names);
+                engine.flushed_reads.made_durable();
             }
             engine
                 .commits
@@ -2161,18 +2161,22 @@ impl WriteTxn<'_> {
             // The mark's commit has landed: its lock is let go. The open streams are told below, once it is flushed.
             let marked = marking.is_some();
             drop(marking);
-            // The entries this commit publishes itself, in order. A stream reads nothing that is not flushed, so one
-            // woken before the flush would find nothing and wait on, with nothing left to wake it (ADR-303).
+            // What this commit tells of itself is told once it is flushed (ADR-303): the entries it publishes, in order,
+            // and the burials that have none. A stream reads nothing that is not flushed, so one woken before would find
+            // nothing and wait on, with nothing left to wake it; and one ended by a notice would have been told what a
+            // crash could still take back.
             let mut told = Vec::new();
+            let mut buried_told = Vec::new();
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
-            for (db, name, burial, cause, told_as, count_as_swap) in
+            for (db, name, mut burial, cause, told_as, count_as_swap) in
                 std::mem::take(&mut *self.burials.lock())
             {
+                told.extend(burial.logged.take());
                 let ids = engine.finish_burial(&db, &name, burial);
                 // ... and announced, under the name of the physical that was buried and with the ids that went with it: a replicated
                 // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause it is
                 // announced with is this member's own, as the count's is; it is the count's but for a name made again.
-                crate::database_tombstone::Notify::Each
+                crate::database_tombstone::Notify::Collect(&mut buried_told)
                     .buried_with_cause(engine, &db, &name, &ids, told_as);
                 if count_as_swap {
                     engine.out_buried[cause as usize]
@@ -2329,6 +2333,9 @@ impl WriteTxn<'_> {
             // Flushed: the streams are woken to read the mark, and what was written of the commit's own.
             if marked {
                 engine.wake_for_a_mark();
+            }
+            for collection in buried_told {
+                engine.send_buried(vec![collection]);
             }
             engine.publish(told);
             // The commit touched a swapped name or a stage, durable and with the writer let go: refresh only the touched
@@ -6621,7 +6628,7 @@ impl Engine {
     /// What this node holds, summarized per originating node.
     ///
     /// The half of anti-entropy a peer needs in order to work out what to send. Of flushed commits only, as every
-    /// vector that leaves this member is (ADR-303).
+    /// vector this member is known by to its peers is (ADR-303).
     pub fn version_vector(&self) -> Result<kimmy_core::VersionVector> {
         Self::read_versions_in(&*self.consumer_read()?, tables::OPLOG_VERSIONS)
     }
@@ -7469,7 +7476,7 @@ impl Engine {
         }
         gate.commit_from = Some(std::time::Instant::now());
         txn.commit().map_err(|e| (covered, e))?;
-        self.flushed_reads.made_durable(&self.db, &self.collection_names);
+        self.flushed_reads.made_durable();
         self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.flushed_start.fetch_max(started, std::sync::atomic::Ordering::SeqCst);

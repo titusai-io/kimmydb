@@ -3275,7 +3275,7 @@ impl Engine {
     /// Whether `id` was buried by a register replacement (`Visible::Bound` now serving its logical
     /// name), used when a collection stream lagged behind [`Engine::subscribe_buried`].
     pub(crate) fn was_bound_out_by_replace(&self, id: CollectionId) -> Result<bool> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         if crate::ended_marks::marks_of(&txn, id)?.by_register.is_none() {
             return Ok(false);
         }

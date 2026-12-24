@@ -1337,6 +1337,7 @@ impl Engine {
     /// the part of the log at or below `t` that a delivery planned under a cap cannot see. A drop's `invalidate` waits
     /// for what it answers. The dispatcher reads it after the removal's time and BEFORE its cap: an entry not marked here
     /// is already at or below the version vector, so at or below a cap read later.
+    /// Of flushed commits, as both of those are: `Self::webhook_collection_view` says why.
     ///
     /// `takes` is asked inside the read transaction, so it must be pure: a test of the entry alone, which calls no engine
     /// function and takes no lock.
@@ -1356,7 +1357,7 @@ impl Engine {
     ) -> Result<Vec<Stamp>> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.fail_if_armed(crate::engine::FailPoint::HeldStampsRead)?;
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         // Read for a webhook delivery, which no client waits on: it ends at the signal.
         let walk = self.walk(WalkScope::Background);
         let held = open_walk_table(&txn, crate::tables::OPLOG_HELD, walk)?;
