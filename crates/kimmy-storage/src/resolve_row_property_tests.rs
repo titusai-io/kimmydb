@@ -313,6 +313,7 @@ impl World {
                     let mut collections = txn.open_table(crate::tables::COLLECTIONS).unwrap();
                     collections.remove((DB, name.as_str())).unwrap().is_some()
                 };
+                txn.note_collection_id_removed(self.stages[k].creation.collection);
                 txn.commit().unwrap();
                 let _ = self.member.apply_batch(std::slice::from_ref(&self.stages[k].creation));
                 // it took effect when the collection was there, was gone, and is there again, under a name that has events

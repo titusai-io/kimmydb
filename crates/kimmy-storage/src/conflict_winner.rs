@@ -90,9 +90,10 @@ impl Engine {
         &self,
         entry: &kimmy_core::OplogEntry,
     ) -> Result<Option<ConflictReport>> {
+        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
         let txn = self.db().begin_read()?;
         let row =
-            crate::watch::row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, entry.collection)?;
+            self.row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, seen, entry.collection)?;
         Ok(self.conflict_report_in(&txn, row.as_ref(), entry)?.map(|(report, _)| report))
     }
 

@@ -780,26 +780,6 @@ impl crate::Engine {
             .collect())
     }
 
-    /// Find a collection by its internal id.
-    ///
-    /// Oplog entries carry the id, not the name, so any consumer of the log
-    /// needs this to decide whether an entry is interesting. A catalogue walk
-    /// in one read transaction, stopping at the first match: a caller that
-    /// knows the name should use [`Self::get_collection`], which is a point
-    /// read.
-    pub fn collection_by_id(&self, id: kimmy_core::CollectionId) -> Result<Option<CollectionMeta>> {
-        let txn = self.db().begin_read()?;
-        let collections = txn.open_table(crate::tables::COLLECTIONS)?;
-        for entry in collections.iter()? {
-            let (_, value) = entry?;
-            let meta: CollectionMeta = serde_json::from_slice(value.value())?;
-            if meta.id == id {
-                return Ok(Some(meta));
-            }
-        }
-        Ok(None)
-    }
-
     /// Every collection this node holds, **shadow collections included**, as
     /// its id and the `created` stamp of the incarnation standing under it.
     ///

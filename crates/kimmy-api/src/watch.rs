@@ -1039,8 +1039,8 @@ fn name_for_stream(
     kimmy_storage::blocking(|| name_from_store(engine, cache, id))
 }
 
-/// [`name_for_stream`] for an id it has not met, or a hidden physical: a walk of every
-/// collection's definition for the first, and the register for the second. Both are reads of
+/// [`name_for_stream`] for an id it has not met, or a hidden physical: the collection's
+/// definition for the first, and the register for the second. Both are reads of
 /// the store, so this is called only under `kimmy_storage::blocking`, which
 /// `walks_leave_the_worker.rs` holds it to.
 fn name_from_store(

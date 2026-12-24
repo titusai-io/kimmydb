@@ -1444,10 +1444,10 @@ impl Engine {
     /// own. Both are done once per run, after it commits, in entry order.
     ///
     /// The per-entry checks resolve their collection through a memo that
-    /// lives for the batch: `collection_by_id` scans every database's
-    /// collection list in read transactions of its own, and a run holds the
-    /// writer while it does, so without the memo a 1,024-entry batch paid
-    /// about 1,024 × (2 + databases) read transactions under the writer for
+    /// lives for the batch: `collection_by_id` opens a read transaction of its
+    /// own, and a run holds the writer while it does, so without the memo a
+    /// 1,024-entry batch paid a read transaction and a parsed definition per
+    /// entry under the writer for
     /// answers that cannot change until the next schema change. The memo is
     /// cleared at every DDL entry, which is the only thing in a batch that can
     /// change them.
@@ -1908,7 +1908,7 @@ impl Engine {
     /// The collection an entry names, as this batch last saw it.
     ///
     /// `None` is memoised too: a batch for a collection this node lacks would
-    /// otherwise rescan every database once per entry.
+    /// otherwise open a read transaction per entry to hear it again.
     pub(crate) fn memo_collection(
         &self,
         memo: &mut Memo,
@@ -8888,7 +8888,10 @@ mod tests {
         // is for writes the engine makes.
         let db = engine.db();
         let txn = db.begin_write().unwrap();
-        Engine::put_collection_meta(&txn, &meta).unwrap();
+        txn.open_table(crate::tables::COLLECTIONS)
+            .unwrap()
+            .insert((meta.db.as_str(), collection), serde_json::to_vec(&meta).unwrap().as_slice())
+            .unwrap();
         txn.commit().unwrap();
     }
 

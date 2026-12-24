@@ -618,10 +618,11 @@ fn create_collection_detects_collisions_duplicates_and_tracks_hidden_stages_and_
                 .insert((DB, "occupant"), serde_json::to_vec(&forged).unwrap().as_slice())
                 .unwrap();
         }
+        txn.note_collection_written(&forged);
         txn.commit().unwrap();
     }
 
-    // Reopen: `Engine::open` seeds `collection_ids` from `COLLECTIONS`, including the forged id.
+    // Reopen: `Engine::open` seeds `collection_names` from `COLLECTIONS`, including the forged id.
     let e = Engine::open(&path).unwrap();
     let err = e
         .create_collection(DB, "colliding")
@@ -631,7 +632,7 @@ fn create_collection_detects_collisions_duplicates_and_tracks_hidden_stages_and_
         "expected Corrupt collision error naming app.occupant, got {err:?}"
     );
 
-    // Dropping `app.occupant` removes its id from `collection_ids`, allowing `app.colliding` to be created.
+    // Dropping `app.occupant` removes its id from `collection_names`, allowing `app.colliding` to be created.
     e.drop_collection(DB, "occupant").unwrap();
     let created = e.create_collection(DB, "colliding").unwrap();
     assert_eq!(created.id, CollectionId::derive(DB, "colliding"));

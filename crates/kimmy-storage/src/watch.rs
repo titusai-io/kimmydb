@@ -2952,22 +2952,6 @@ impl ChangeStream {
     }
 }
 
-/// The row of the collection `id` in `rows`, by a walk of the catalogue: one row per collection, read once per
-/// collection a stream meets that it has not yet named (its name, derived with the id, does not change).
-pub(crate) fn row_by_id_in(
-    rows: &redb::ReadOnlyTable<(&'static str, &'static str), &'static [u8]>,
-    id: CollectionId,
-) -> Result<Option<CollectionMeta>> {
-    for row in rows.iter()? {
-        let (_, value) = row?;
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
-        if meta.id == id {
-            return Ok(Some(meta));
-        }
-    }
-    Ok(None)
-}
-
 impl Engine {
     /// **What a `conflictResolved` event reports**, read in one read
     /// transaction with the collection's row: a mark that differs from the one the chain kept ends the stream before the
@@ -2980,6 +2964,7 @@ impl Engine {
         named: Option<&(String, String)>,
         kept: Option<&CollectionMark>,
     ) -> Result<(ToldReport, Option<(String, String)>)> {
+        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
         let txn = self.db().begin_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
@@ -2988,7 +2973,7 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => row_by_id_in(&rows, entry.collection)?,
+                None => self.row_by_id_in(&rows, seen, entry.collection)?,
             }
         };
         let found = row.as_ref().map(|row| (row.db.clone(), row.name.clone()));
@@ -3022,6 +3007,7 @@ impl Engine {
         kept: Option<&CollectionMark>,
         judged: bool,
     ) -> Result<(Told, Option<(String, String)>)> {
+        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
         let txn = self.db().begin_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
@@ -3030,7 +3016,7 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => row_by_id_in(&rows, entry.collection)?,
+                None => self.row_by_id_in(&rows, seen, entry.collection)?,
             }
         };
         let Some(row) = row else {
@@ -3304,8 +3290,8 @@ impl Engine {
 
     /// What the register says of the entries of the collection `id` on this member, for a database or cluster stream
     /// (ADR-272, decision 10), with the collection's database and name where they were read from its row. `named`
-    /// is its database and name where the stream knows them, which never change for an id: the row is then a point
-    /// read, and a walk of the catalogue otherwise.
+    /// is its database and name where the stream knows them, which never change for an id; the row is a point read
+    /// either way.
     ///
     /// - A collection that stands and is not hidden: [`Served::Plain`].
     /// - A hidden one (a stage, a recreation's physical): [`Served::Above`] the event that made it the physical its
@@ -3318,6 +3304,7 @@ impl Engine {
         id: CollectionId,
         named: Option<&(String, String)>,
     ) -> Result<(Served, Option<(String, String)>)> {
+        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
         let txn = self.db().begin_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
@@ -3326,7 +3313,7 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => row_by_id_in(&rows, id)?,
+                None => self.row_by_id_in(&rows, seen, id)?,
             }
         };
         let Some(row) = row else {
