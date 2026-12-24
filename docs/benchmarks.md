@@ -23,7 +23,10 @@ The last one is not a Criterion benchmark. It **spawns the shipped `kimmyd`
 binary** and drives it with concurrent HTTP clients for a fixed duration per
 cell, because throughput under contention is not a shape Criterion measures.
 `KIMMY_BENCH_MS` and `KIMMY_BENCH_CONCURRENCY` change the duration and the
-client counts.
+client counts, and `KIMMY_BENCH_PARTS` picks the parts to run: `requests` (the
+matrix of requests), `collections` (a load on a node with 200 collections),
+`large` (a dataset larger than the page cache) and `cluster` (three nodes). All
+four run by default and take several minutes.
 
 **The live-count control** (ADR-174's addendum) is a `cfg`, not a feature, so
 `--all-features` never builds it. Give it a target directory of its own, since

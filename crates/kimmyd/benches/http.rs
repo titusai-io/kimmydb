@@ -46,7 +46,6 @@
 //! fast a member that was away catches up). All four by default.
 
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -68,8 +67,12 @@ const COLLECTIONS: usize = 200;
 /// Documents written while a member is away, for it to catch up on.
 const MISSED: usize = 100_000;
 
-/// The first id of the documents seeded for the delete cell now running.
-static DELETES_FROM: AtomicUsize = AtomicUsize::new(0);
+/// The number of the next request, over the whole run and never given twice: a
+/// replace with a body the document already has is answered without a commit, and
+/// an insert of an id that is there is refused, so a cell that began where the one
+/// before it did would measure requests that write nothing. It starts above every
+/// value the seeded documents hold.
+static NEXT: AtomicUsize = AtomicUsize::new(SEED);
 
 // A port chosen below the ephemeral range, as the harnesses choose theirs: a
 // port the kernel handed out for an ephemeral bind and then released could be
@@ -209,6 +212,10 @@ struct Measurement {
     /// goes, because a percentile computed from a running summary is a
     /// different number from the one a client would report.
     latencies: Vec<Duration>,
+    /// Requests that were not answered with success: not in the rate, and said.
+    failed: usize,
+    /// The node's CPU over the same time as the rate, in cores.
+    cores: String,
 }
 
 impl Measurement {
@@ -316,12 +323,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "delete one",
             build: |base, i| {
-                let id = DELETES_FROM.load(Ordering::Relaxed) + i;
-                (
-                    reqwest::Method::DELETE,
-                    format!("{base}/v1/db/bench/coll/deletes/docs/{id}"),
-                    None,
-                )
+                (reqwest::Method::DELETE, format!("{base}/v1/db/bench/coll/deletes/docs/{i}"), None)
             },
             kind: Kind::Delete,
         },
@@ -435,18 +437,20 @@ async fn measure(
     concurrency: usize,
     duration: Duration,
 ) -> Measurement {
-    if scenario.kind == Kind::Delete {
+    // Each delete is of the document its number names, and those are stored first.
+    let deletes_end = (scenario.kind == Kind::Delete).then(|| {
         // More than the cell can use: a delete that finds nothing is not a delete.
-        let enough = WARMUP * 2 + 20 * duration.as_millis() as usize;
-        let from = DELETES_FROM.load(Ordering::Relaxed) + 1_000_000;
-        load(client, node, token, "deletes", from..from + enough, document).await;
-        DELETES_FROM.store(from, Ordering::Relaxed);
+        NEXT.load(Ordering::Relaxed) + WARMUP + 20 * duration.as_millis() as usize
+    });
+    if let Some(end) = deletes_end {
+        load(client, node, token, "deletes", NEXT.load(Ordering::Relaxed)..end, document).await;
     }
 
     // Warm-up, discarded. Connection setup, TLS handshakes, the first read of
     // a page from disk and the token cache all land here rather than in the
     // measurement.
-    for i in 0..WARMUP {
+    for _ in 0..WARMUP {
+        let i = NEXT.fetch_add(1, Ordering::Relaxed);
         let (method, url, body) = (scenario.build)(&node.base, i);
         let mut req = client.request(method, url).bearer_auth(token);
         if let Some(body) = body {
@@ -455,7 +459,7 @@ async fn measure(
         let _ = req.send().await;
     }
 
-    let counter = Arc::new(AtomicUsize::new(WARMUP * 2));
+    let cpu = node.cpu();
     let started = Instant::now();
     let deadline = started + duration;
 
@@ -464,12 +468,11 @@ async fn measure(
         let client = client.clone();
         let token = token.to_string();
         let scenario = scenario.clone();
-        let counter = Arc::clone(&counter);
         let base = node.base.clone();
         workers.push(tokio::spawn(async move {
-            let mut latencies = Vec::new();
+            let (mut latencies, mut failed) = (Vec::new(), 0);
             while Instant::now() < deadline {
-                let i = counter.fetch_add(1, Ordering::Relaxed);
+                let i = NEXT.fetch_add(1, Ordering::Relaxed);
                 let (method, url, body) = (scenario.build)(&base, i);
                 let mut req = client.request(method, url).bearer_auth(&token);
                 if let Some(body) = body {
@@ -483,22 +486,31 @@ async fn measure(
                         // writing into a socket buffer.
                         let status = res.status();
                         let _ = res.bytes().await;
-                        if status.is_success() || status == 409 {
+                        if status.is_success() {
                             latencies.push(at.elapsed());
+                        } else {
+                            failed += 1;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => failed += 1,
                 }
             }
-            latencies
+            (latencies, failed)
         }));
     }
 
-    let mut latencies = Vec::new();
+    let (mut latencies, mut failed) = (Vec::new(), 0);
     for worker in workers {
-        latencies.extend(worker.await.expect("a worker"));
+        let (of_one, failed_of_one) = worker.await.expect("a worker");
+        latencies.extend(of_one);
+        failed += failed_of_one;
     }
     let elapsed = started.elapsed();
+    let cores = cores(cpu, node.cpu(), elapsed);
+    if let Some(end) = deletes_end {
+        let used = NEXT.swap(end, Ordering::Relaxed);
+        assert!(used <= end, "the cell deleted every document stored for it, and went on");
+    }
     latencies.sort_unstable();
 
     Measurement {
@@ -509,6 +521,8 @@ async fn measure(
         requests: latencies.len(),
         elapsed,
         latencies,
+        failed,
+        cores,
     }
 }
 
@@ -538,6 +552,12 @@ fn report(measurements: &[Measurement]) {
                 ms(m.percentile(0.99)),
             );
         }
+    }
+    for m in measurements.iter().filter(|m| m.failed > 0) {
+        println!(
+            "\n{} requests of \"{}\" ({}, {} clients) failed and are not in its rate",
+            m.failed, m.scenario, m.transport, m.concurrency
+        );
     }
     println!();
 }
@@ -665,18 +685,33 @@ async fn many_collections(concurrency: usize, duration: Duration) {
             if !["insert one", "bulk insert 100"].contains(&scenario.name) {
                 continue;
             }
-            let (cpu, at) = (node.cpu(), Instant::now());
+            until_idle(&node).await;
             let m = measure(&client, &node, &token, &scenario, "plaintext", concurrency, duration)
                 .await;
-            let during = cores(cpu, node.cpu(), at.elapsed());
+            assert_eq!(m.failed, 0, "{} of its requests failed", m.scenario);
             let (cpu, at) = (node.cpu(), Instant::now());
             tokio::time::sleep(Duration::from_secs(2)).await;
             let after = cores(cpu, node.cpu(), at.elapsed());
             println!(
-                "| {collections} | {} | {concurrency} | **{:.0}** | {during} | {after} |",
+                "| {collections} | {} | {concurrency} | **{:.0}** | {} | {after} |",
                 m.scenario,
                 m.per_second(),
+                m.cores,
             );
+        }
+    }
+}
+
+/// What an earlier load left the node to do is done, or a minute has gone by.
+async fn until_idle(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let before = node.cpu();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A tick or two in half a second is the node at rest.
+        match (before, node.cpu()) {
+            (Some(before), Some(now)) if now.saturating_sub(before).as_millis() > 20 => {}
+            _ => return,
         }
     }
 }
@@ -780,12 +815,16 @@ async fn cluster() {
                 let (client, token) = (client.clone(), tokens[peer].clone());
                 let url = nodes[peer].url(&format!("/v1/db/bench/coll/docs/docs/{id}"));
                 tokio::spawn(async move {
+                    // Asked again as soon as it is answered: a pause would be rounded
+                    // up to a timer's millisecond, which is a good part of what is
+                    // measured. So the answer is late by one read at most.
+                    let deadline = Instant::now() + Duration::from_secs(30);
                     loop {
                         let answer = client.get(&url).bearer_auth(&token).send().await;
                         if answer.is_ok_and(|res| res.status().is_success()) {
                             return Instant::now();
                         }
-                        tokio::time::sleep(Duration::from_micros(200)).await;
+                        assert!(Instant::now() < deadline, "the write never reached {url}");
                     }
                 })
             })

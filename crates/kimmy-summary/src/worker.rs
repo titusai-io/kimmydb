@@ -2188,13 +2188,13 @@ mod tests {
         let mut worker =
             SummaryWorker::with_config(Arc::clone(&here), fast_worker_config(), shutdown.clone());
         worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
-        let opened = worker.opened_watches();
+        let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
         let handle = tokio::spawn(async move { worker.run().await });
         wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
 
         insert(0..5);
         take_everything();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 5).await;
         assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
         insert(5..10);
         peer.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
@@ -2229,14 +2229,14 @@ mod tests {
                 shutdown.clone(),
             );
             worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
-            let opened = worker.opened_watches();
+            let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
             let handle = tokio::spawn(async move { worker.run().await });
             wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
-            (provider, shutdown, handle)
+            (provider, met, shutdown, handle)
         };
-        let (provider, shutdown, handle) = start().await;
+        let (provider, met, shutdown, handle) = start().await;
         insert(0..5);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 5).await;
         assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
         shutdown.begin();
         handle.await.unwrap().unwrap();
@@ -2244,7 +2244,7 @@ mod tests {
         insert(5..10);
         engine.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
         insert(10..15);
-        let (_provider, shutdown, handle) = start().await;
+        let (_provider, _met, shutdown, handle) = start().await;
         the_summary_covers(&engine, 15).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         insert(15..20);
