@@ -1178,8 +1178,9 @@ impl Engine {
             }
         };
 
-        // Of flushed state (ADR-303), as the vector this member is known by is: a peer keeps nothing above that vector, so an
-        // entry served from ahead of it is sent for nothing and asked for again.
+        // Of flushed state (ADR-303), as the vector this member is known by is: a pull keeps nothing above that vector, so an
+        // entry served from ahead of it is sent for nothing and asked for again. A replay of a peer's own writes does, and
+        // whoever serves one waits for the flush first.
         let txn = self.consumer_read()?;
         let mut path = WalkPath::Linear;
         let mut budget = budget;

@@ -3521,3 +3521,66 @@ async fn a_later_pass_that_fails_after_its_vectors_keeps_its_own_reads() {
     assert_eq!(r.stalls.take_facts_read().len(), 2, "and its facts");
     assert_eq!(r.stalls.take_echoes_read().len(), 2, "and its echo");
 }
+
+/// C holds a lost write of A in a window that is visible and not flushed (ADR-303). A replay answered without it would
+/// lose it: "that is all" ends the replay, A's next write is stamped above it, and no pull asks for it again. So whichever
+/// member dials, and whether or not C holds others beside it, A has it once the replay is answered.
+#[test]
+fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
+    // (A dials, C has heard from this run of A before, the others)
+    for (a_dials, heard, others) in
+        [(false, false, 5), (false, false, 0), (true, false, 5), (true, false, 0), (true, true, 5)]
+    {
+        let what = format!("a_dials={a_dials} heard={heard} others={others}");
+        let f = fixture(others, 0);
+        // After what C holds of the run that wrote them, and under that run's epoch.
+        let (origin, last) =
+            f.c.version_vector().unwrap().iter().max_by_key(|(_, at)| *at).unwrap();
+        let mut late = own_entry(&f, Hlc::new(last.wall_ms + 1, 0), "late");
+        late.stamp.epoch = origin.epoch;
+        f.c.set_durability_fixed_window(Duration::from_millis(1_000));
+        let id = kimmy_core::DocId::String("late".into());
+        let at_c = f.c.get_collection("shop", "orders").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        std::thread::scope(|scope| {
+            let lands = scope.spawn(|| f.c.apply_batch(std::slice::from_ref(&late)).unwrap());
+            while f.c.get(&at_c, &id).unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!lands.is_finished(), "premise, {what}: not flushed");
+            runtime.block_on(async {
+                if a_dials {
+                    a_dials_c(&f, heard).await.unwrap();
+                } else {
+                    f.round().await.unwrap();
+                }
+            });
+        });
+        assert!(f.catch_up.replay_answered(f.c.node_id()), "premise, {what}: answered");
+        let at_a = f.a.get_collection("shop", "orders").unwrap();
+        assert!(f.a.get(&at_a, &id).unwrap().is_some(), "{what}: A has it back");
+    }
+}
+
+/// A's own round with C.
+async fn a_dials_c(f: &Fixture, heard: bool) -> Result<SyncOutcome, ProtocolError> {
+    let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+    let members = Members::default();
+    let block = crate::facts::Facts { boot: vec![7; 16], ..Default::default() };
+    if heard {
+        members.record_peer_facts_for_test(f.a.node_id(), block.clone(), Duration::ZERO);
+    }
+    let serving =
+        serve_peer(&f.c, far, SECRET, BINDING, None, ServeBudgets::serving(), Some(&members));
+    let asking = async {
+        open_handshake(&f.a, &mut ours, SECRET, BINDING).await.unwrap();
+        let mut stalls = PeerStalls::new();
+        stalls.set_catch_up(Some(Arc::clone(&f.catch_up)));
+        stalls.set_local_facts(Some(Arc::new(block)), Some(1));
+        let outcome = sync_over(&f.a, &mut ours, addr(), f.c.node_id(), None, &mut stalls).await;
+        drop(ours);
+        outcome
+    };
+    let (_, outcome) = tokio::join!(serving, asking);
+    outcome
+}

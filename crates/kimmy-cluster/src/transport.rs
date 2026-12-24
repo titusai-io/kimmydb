@@ -1399,6 +1399,11 @@ where
                 // (ADR-213), so the echo on the reply names what is held.
                 if let Some(members) = members {
                     if let Some(facts) = facts {
+                        // A process not heard from before may have been started from an older copy, and judges by the
+                        // vector below whether this member holds writes that it lost.
+                        if members.echo_for(peer).boot != facts.boot {
+                            flushed_for_a_replay(engine)?;
+                        }
                         members.record_peer_facts(
                             peer,
                             facts,
@@ -1553,6 +1558,10 @@ where
                 write_frame(&mut stream, &Message::Witnessed(witnessed)).await?;
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
+                // Only a replay of the peer's own writes asks for a whole window: every pull takes a partial one.
+                if !partial {
+                    flushed_for_a_replay(engine)?;
+                }
                 // Tell a peer below the horizon rather than serving it what is
                 // left: it would apply that, advance its version vector, and
                 // never learn what had been collected. Judged per origin when
@@ -3845,12 +3854,21 @@ pub(crate) enum ReplayServed {
     OutOfStep,
 }
 
+/// Wait for the flush of what this member shows and has not flushed, before it tells a peer what it holds of that peer's
+/// own writes (ADR-303). A peer is told of flushed writes only, and an ordinary pull asks again for the rest. A replay
+/// does not: "that is all" ends it, and the peer's next write, stamped above, covers what was left out.
+fn flushed_for_a_replay(engine: &Engine) -> Result<(), ProtocolError> {
+    engine
+        .wait_until_what_is_visible_is_flushed()
+        .map_err(|e| from_storage(e, ProtocolError::Local))
+}
+
 /// Serve the replay a peer asked for on this connection (ADR-212's addendum):
 /// the entries this member holds of the **peer's own origin** above `asked`, in
 /// pages, each answered by an ack, until the peer has all of them, a page cap, the
 /// time box, a stall (which the ordinary pull must first clear) or a stop.
 ///
-/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`.
+/// **A read only**, under `kimmy_storage::blocking`, once what this member shows is flushed ([`flushed_for_a_replay`]).
 /// The cursor is this member's own last-sent stamp; the ack is a check on it, and
 /// the replay ends for this contact when the ack does not advance it.
 async fn serve_replay<S>(
@@ -3865,6 +3883,8 @@ async fn serve_replay<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Before the clock starts: the wait is the store's, and no part of what the serve may take.
+    flushed_for_a_replay(engine)?;
     let started = Instant::now();
     let counters = replay_counters();
     let mut from = asked;
