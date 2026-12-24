@@ -1639,7 +1639,7 @@ pub(crate) fn collect_id(
         let before = marks_in(&table, id)?;
         let mut marks = before;
         for slot in [&mut marks.by_database, &mut marks.by_parent, &mut marks.by_floor] {
-            if slot.as_ref().is_some_and(&below) {
+            if slot.as_ref().is_some_and(below) {
                 *slot = None;
             }
         }
