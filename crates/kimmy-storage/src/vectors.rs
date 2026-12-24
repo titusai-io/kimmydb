@@ -5737,6 +5737,8 @@ mod tests {
         // Hold the coalesced barrier open for 500ms so `put_vectors` commits in redb
         // and releases `writer_gate` long before `wait_for_flush` returns.
         engine.set_durability_fixed_window(std::time::Duration::from_millis(500));
+        let flushes = || engine.fsyncs();
+        let flushes_before = flushes();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = {
             let engine = std::sync::Arc::clone(&engine);
@@ -5752,18 +5754,22 @@ mod tests {
             })
         };
 
-        // Poll until the committed row is visible to readers; at that exact instant,
-        // `vector_generation` must ALREADY have bumped even though `put_vectors` is
-        // still blocked inside `wait_for_flush`.
+        // Poll until the committed row is visible to readers. `vector_generation` must
+        // then bump while `put_vectors` is still blocked inside `wait_for_flush`: the
+        // commit does it next, so a reader that holds no lock can be between the two.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut saw_visible_before_return = false;
         while std::time::Instant::now() < deadline {
             let rows = engine.get_vectors(&shadow, &source).unwrap();
             if rows.first().is_some_and(|r| r.text == "after") {
-                assert!(
-                    engine.vector_generation(shadow.id) > gen_before,
-                    "vector_generation must bump before writer_gate release / wait_for_flush"
-                );
+                while engine.vector_generation(shadow.id) <= gen_before {
+                    assert_eq!(
+                        flushes(),
+                        flushes_before,
+                        "vector_generation must bump before writer_gate release / wait_for_flush"
+                    );
+                    std::thread::yield_now();
+                }
                 if !done.load(std::sync::atomic::Ordering::Acquire) {
                     saw_visible_before_return = true;
                 }
