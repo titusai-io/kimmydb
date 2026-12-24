@@ -2151,6 +2151,109 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    /// Wait until the one summary of `app.msgs` on `engine` covers `count` documents.
+    async fn the_summary_covers(engine: &Engine, count: i64) {
+        let all = DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into());
+        wait_until(Duration::from_secs(10), || {
+            let Some(shadow) = engine.summary_collection("app", "msgs").unwrap() else {
+                return false;
+            };
+            engine.get(&shadow, &all).unwrap().and_then(|d| {
+                d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+            }) == Some(count)
+        })
+        .await;
+    }
+
+    /// The configuration is made on another member, and comes here in the middle of its writes: the worker of this one
+    /// has passed over the documents that came before it, and its summary covers them all the same.
+    #[tokio::test]
+    async fn summaries_turned_on_by_a_peer_cover_every_document() {
+        let (peer, _peer_dir) = test_engine();
+        let (here, _dir) = test_engine();
+        let coll = peer.create_collection("app", "msgs").unwrap();
+        let insert = |ids: std::ops::Range<i64>| {
+            for i in ids {
+                peer.insert(&coll, doc! { "_id": i, "seq": i, "text": "t" }).unwrap();
+            }
+        };
+        let take_everything = || {
+            let all = kimmy_storage::WalkScope::Background;
+            let entries = peer.entries_for_peer(Hlc::ZERO, 10_000, all).unwrap();
+            let outcome = here.apply_batch(&entries.entries).unwrap();
+            assert!(!outcome.stopped(), "premise: all of it is taken: {outcome:?}");
+        };
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&here), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
+        let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+
+        insert(0..5);
+        take_everything();
+        // The collection's creation, and its five documents.
+        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 6).await;
+        assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
+        insert(5..10);
+        peer.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
+        insert(10..15);
+        take_everything();
+        the_summary_covers(&here, 15).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        insert(15..20);
+        take_everything();
+        the_summary_covers(&here, 20).await;
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// The worker was stopped when summaries were turned on, between writes: started again, its summary covers the
+    /// documents of before the change, of after it, and the ones written once it runs.
+    #[tokio::test]
+    async fn summaries_turned_on_while_the_worker_is_stopped_cover_every_document() {
+        let (engine, _dir) = test_engine();
+        let coll = engine.create_collection("app", "msgs").unwrap();
+        let insert = |ids: std::ops::Range<i64>| {
+            for i in ids {
+                engine.insert(&coll, doc! { "_id": i, "seq": i, "text": "t" }).unwrap();
+            }
+        };
+        let start = async || {
+            let provider = Arc::new(FakeSummaryProvider::new());
+            let shutdown = Shutdown::new();
+            let mut worker = SummaryWorker::with_config(
+                Arc::clone(&engine),
+                fast_worker_config(),
+                shutdown.clone(),
+            );
+            worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+            let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
+            let handle = tokio::spawn(async move { worker.run().await });
+            wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+            (provider, met, shutdown, handle)
+        };
+        let (provider, met, shutdown, handle) = start().await;
+        insert(0..5);
+        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 5).await;
+        assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+
+        insert(5..10);
+        engine.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
+        insert(10..15);
+        let (_provider, _met, shutdown, handle) = start().await;
+        the_summary_covers(&engine, 15).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        insert(15..20);
+        the_summary_covers(&engine, 20).await;
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
     /// An entry of a collection with no summaries, or of one dropped since, is passed over with no row of the catalogue
     /// read, whatever the number of collections; one that concerns the worker costs one row to place.
     #[tokio::test]

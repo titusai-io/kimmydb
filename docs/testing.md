@@ -17,9 +17,9 @@ cargo fmt --all --check
 
 Those four are what CI runs on every pull request — `.github/workflows/ci.yml`,
 the checks `test` and `fmt, clippy` — which is why they are stated and a count is
-not. CI cuts the first in three with nextest's `--partition` and runs the parts as
-jobs side by side, with the storage-cache-metrics and merge-state tests as two
-more; the `test` check is the job that is green only when every one of them is.
+not. CI runs the first with `cargo nextest`, cut in three parts that are jobs side by
+side, and the storage-cache-metrics and merge-state tests as two jobs more. The
+`test` check is green only when every one of them is.
 Naming the commands rather than a result is the point: a green run is
 something the workflow decides on the day, not something this file can assert.
 There used to be one — `1398 tests passing`, with a per-crate column under it

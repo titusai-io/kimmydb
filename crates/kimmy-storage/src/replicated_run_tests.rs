@@ -2,8 +2,8 @@
 //!
 //! Two members that are copies of one store take the same random windows, one with the run's tables shared and one with
 //! a set opened and closed for every entry (`sync::run_hooks`), and after each window every table the apply of these
-//! entries reaches, every published event and every answer is compared byte for byte. A third takes the entries one to a batch, and holds the same data
-//! at the end.
+//! entries reaches, every published event and every answer is compared byte for byte. A third takes the entries one to
+//! a batch, and holds the same data at the end.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

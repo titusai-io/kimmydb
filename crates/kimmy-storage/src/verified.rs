@@ -1138,9 +1138,14 @@ mod tests {
         }
         // A run's set of open tables (`ReplicatedTables`) opens one by its slot and hands it out for writing by an
         // accessor: any use of one that is not a read there and then can change it.
-        if WATCHED.iter().any(|t| compact.contains(&format!(", {t})")))
-            && compact.contains("opened(")
-        {
+        let names_a_table = |t: &&str| {
+            compact.contains(&format!(", {t})")) || compact.contains(&format!(", {t}, )"))
+        };
+        if WATCHED.iter().any(names_a_table) && compact.contains("opened(") {
+            return true;
+        }
+        // The slot itself, and an accessor called by its path.
+        if ["open.oplog", "open.held", "::oplog(", "::held("].iter().any(|w| compact.contains(w)) {
             return true;
         }
         for accessor in [".oplog()", ".held()"] {
@@ -1282,6 +1287,24 @@ fn a_new_accessor(&mut self) -> Result<&mut Table<'t, &'static [u8], ()>> {
     opened(self.txn, &mut self.open.held, tables::OPLOG_HELD)
 }
 
+fn by_its_path(tables: &mut ReplicatedTables<'_, '_>) -> Result<()> {
+    ReplicatedTables::held(tables)?.remove(key)?;
+    Ok(())
+}
+
+fn by_the_slot(&mut self) -> Result<()> {
+    self.open.held.insert(self.txn.open_table(tables::OPLOG_HELD)?);
+    Ok(())
+}
+
+fn a_wrapped_accessor(&mut self) -> Result<&mut Table<'t, &'static [u8], &'static [u8]>> {
+    opened(
+        self.txn,
+        slot,
+        tables::OPLOG,
+    )
+}
+
 fn reader_of_the_run(tables: &mut ReplicatedTables<'_, '_>) -> Result<bool> {
     Ok(tables.oplog()?.get(key)?.is_some())
 }
@@ -1313,10 +1336,13 @@ mod tests {
         assert!(in_("by_the_run"), "a write to a table a run holds open: {found:?}");
         assert!(in_("bound_from_the_run"), "a table of a run under a name: {found:?}");
         assert!(in_("a_new_accessor"), "another way to a table of a run: {found:?}");
+        assert!(in_("by_its_path"), "an accessor called by its path: {found:?}");
+        assert!(in_("by_the_slot"), "the slot without its accessor: {found:?}");
+        assert!(in_("a_wrapped_accessor"), "one rustfmt wrapped: {found:?}");
         assert!(!in_("reader_of_the_run"), "a read of one is not a write: {found:?}");
         assert!(!in_("reader"), "readers are not writers: {found:?}");
         assert!(!in_("t"), "a test module is not read: {found:?}");
-        assert_eq!(found.len(), 8, "{found:?}");
+        assert_eq!(found.len(), 11, "{found:?}");
         // Reported at the file's own line numbers.
         assert!(found.iter().any(|o| o.starts_with("mutant.rs:2 in sneak")), "{found:?}");
     }

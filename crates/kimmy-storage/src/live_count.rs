@@ -1783,6 +1783,64 @@ mod tests {
         assert_eq!(engine.count_by_id(coll_id).unwrap(), Some(2));
     }
 
+    /// The lines of `body` that can write the documents table a replicated run holds open (`ReplicatedTables::docs`,
+    /// ADR-302) past this module: any use of it that is neither a read there and then nor handed to [`put_record`].
+    fn writes_through_a_run(body: &str) -> Vec<String> {
+        const READS: [&str; 5] = [".get(", ".range(", ".iter(", ".len(", ".is_empty("];
+        let mut found = Vec::new();
+        for way in [".docs()", "::docs(", "open.docs"] {
+            for (at, _) in body.match_indices(way) {
+                let line = body[..at].matches('\n').count();
+                let text = body.lines().nth(line).unwrap_or("").trim();
+                if text.starts_with("//") {
+                    continue;
+                }
+                let dense = |part: &str| part.split_whitespace().collect::<String>();
+                let before = dense(&body[..at]);
+                let mut after = dense(&body[at + way.len()..]);
+                while let Some(rest) =
+                    ["?", ".unwrap()"].iter().find_map(|end| after.strip_prefix(end))
+                {
+                    after = rest.to_owned();
+                }
+                let reads = way == ".docs()" && READS.iter().any(|read| after.starts_with(read));
+                let counted = way == ".docs()"
+                    && before.ends_with("live_count::put_record(txn,tables")
+                    && after.starts_with(',');
+                let the_accessor = way == "open.docs" && after.starts_with(",tables::DOCS)}");
+                if !(reads || counted || the_accessor) {
+                    found.push(format!("{}: {text}", line + 1));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_guard_finds_a_write_through_a_run() {
+        for write in [
+            "tables.docs()?.insert(k, v)?;",
+            "tables\n    .docs()?\n    .remove((7, k))?;",
+            "tables.docs().unwrap().retain(|_, _| false)?;",
+            "tables.docs().expect(\"open\").remove(k)?;",
+            "let docs = tables.docs()?;",
+            "if let Ok(d) = tables.docs() {",
+            "helper(tables.docs()?, k)?;",
+            "ReplicatedTables::docs(tables)?.remove(k)?;",
+            "self.open.docs.as_mut().unwrap().remove(k)?;",
+        ] {
+            assert_eq!(writes_through_a_run(write).len(), 1, "{write}");
+        }
+        for fine in [
+            "match tables.docs()?.get((coll.id.0, key.as_slice()))? {",
+            "crate::live_count::put_record(\n    txn,\n    tables.docs()?,\n    coll.id.0,",
+            "// tables.docs()?.insert(k, v)?;",
+            "opened(self.txn, &mut self.open.docs, tables::DOCS)\n}",
+        ] {
+            assert!(writes_through_a_run(fine).is_empty(), "{fine}");
+        }
+    }
+
     /// Every write to `DOCS` goes through this module, or a count drifts.
     #[test]
     fn every_document_write_moves_the_count() {
@@ -1813,19 +1871,10 @@ mod tests {
                 {
                     names.push(name.to_string());
                 }
-                // Or the one a replicated run holds open, bound to a name (ADR-302).
-                if line.contains(".docs()")
-                    && let Some(rest) = line.trim_start().strip_prefix("let ")
-                    && let Some(name) = rest.trim_start_matches("mut ").split([' ', ':']).next()
-                    && line.trim_end().ends_with(".docs()?;")
-                    && !names.iter().any(|n| n == name)
-                {
-                    names.push(name.to_string());
-                }
             }
-            // The run's table written without a name.
-            names.push(".docs()?".to_string());
-            names.push(".docs().unwrap()".to_string());
+            offenders.extend(
+                writes_through_a_run(&body).into_iter().map(|line| format!("{name}:{line}")),
+            );
             for (n, line) in body.lines().enumerate() {
                 // `docs.retain` matches `retain_in` too. The rest are every
                 // other method redb's `Table` offers that removes or replaces a
