@@ -298,6 +298,44 @@ fn a_window_that_makes_this_member_write_of_its_own_does_not_land_early() {
     assert_eq!(early(&older), before);
 }
 
+/// A commit that goes to the disk itself takes every earlier one with it, and the flushed state moves with it: what had
+/// landed is shown to consumers with no flush after it, which may never come.
+#[test]
+fn a_commit_that_is_flushed_itself_carries_what_had_landed() {
+    type Commit = (&'static str, fn(&Engine));
+    let commits: [Commit; 3] = [
+        ("one writer alone", |b| {
+            let txn = b.begin_write(WriterHolder::Write).unwrap();
+            txn.open_table(tables::META).unwrap().insert("test", [1].as_slice()).unwrap();
+            txn.commit().unwrap();
+        }),
+        ("one that asks to be flushed on its own", |b| {
+            let mut txn = b.begin_write(WriterHolder::Ddl).unwrap();
+            txn.commits_flushed();
+            txn.open_table(tables::META).unwrap().insert("test", [2].as_slice()).unwrap();
+            txn.commit().unwrap();
+        }),
+        ("a client's write", |b| insert(b, 50)),
+    ];
+    for (what, commit) in commits {
+        let (a, b) = pair(MergePolicy::Document);
+        insert(&a.engine, 1);
+        let seen = before_the_flush({
+            let b = Arc::clone(&b.engine);
+            move || {
+                assert!(b.flushed_reads.keeps_one_for_test(), "premise: one has landed");
+                let fsyncs = b.fsyncs();
+                commit(&b);
+                let mut stream = b.watch(WatchScope::Cluster, from_start()).unwrap();
+                let shown = ids(&drain(&b, &mut stream));
+                (b.fsyncs() - fsyncs, shown.contains(&1), b.flushed_reads.keeps_one_for_test())
+            }
+        });
+        pull(&b.engine, &a.engine);
+        assert_eq!(seen.take(), Some((1, true, false)), "{what}");
+    }
+}
+
 #[test]
 fn the_durable_class_shows_nothing_early() {
     let (a, b) = pair(MergePolicy::Document);
@@ -393,6 +431,41 @@ fn the_flushed_state_is_kept_until_the_flush_and_no_longer() {
     pull(&b.engine, &a.engine);
     assert_eq!(kept.take(), Some(true));
     assert!(!b.engine.flushed_reads.keeps_one_for_test(), "let go at the flush");
+}
+
+/// The state kept is the one of before the first commit that waits, whatever lands beside it until the flush.
+#[test]
+fn a_second_landing_does_not_move_the_flushed_state() {
+    let (a, b) = pair(MergePolicy::Document);
+    a_flushed_write(&a.engine, &b.engine);
+    b.engine.set_durability_fixed_window(Duration::from_millis(300));
+    let before = b.engine.position_and_witnessed().unwrap();
+    insert(&a.engine, 2);
+    let landed = early(&b.engine);
+    let seen = before_the_flush({
+        let b = Arc::clone(&b.engine);
+        move || {
+            let second = std::thread::spawn({
+                let b = Arc::clone(&b);
+                move || {
+                    let txn = b.begin_write(WriterHolder::Write).unwrap();
+                    txn.open_table(tables::META).unwrap().insert("test", [1].as_slice()).unwrap();
+                    txn.commit().unwrap();
+                }
+            });
+            while early(&b) < landed + 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let shown = b.position_and_witnessed().unwrap();
+            let waits = !second.is_finished();
+            (shown, waits, second)
+        }
+    });
+    pull(&b.engine, &a.engine);
+    let (shown, waits, second) = seen.take().unwrap();
+    second.join().unwrap();
+    assert!(waits, "premise: neither was flushed");
+    assert_eq!(shown, before);
 }
 
 /// A handshake, a vector asked for by a peer and `/metrics` read the vector: none may wait for whoever holds the writer.
@@ -529,16 +602,16 @@ fn what_a_consumer_judges_by_is_of_the_flushed_state() {
 }
 
 /// **Every reader of the log takes flushed state, or is named here with why it need not** (ADR-303). A function of this
-/// crate that opens the newest state and reads the log, its positions, its vectors or its marks is a finding until it is
-/// put in one of these lists; so is one of the files a stream or a webhook reads through that opens it for anything.
+/// crate that opens the newest state itself and reads the log, its positions or its vectors is a finding until it is put
+/// in one of these lists; so is one, in a file a stream or a webhook reads through, that opens it for anything, or asks
+/// the catalogue or the register by a function that does ([`ASKS_THE_NEWEST`]). It sees no further than a function's own
+/// text: a transaction or a database handed to it is its caller's to answer for.
 #[test]
 fn every_reader_of_the_log_is_flushed_or_named_here() {
     // Under the writer, or judged again under it, so that what they decide goes into a commit that carries every earlier
     // one to the disk; or at open, where nothing is unflushed.
     const FOR_A_COMMIT: &[(&str, &str)] = &[
         ("database_tombstone.rs", "sweep_collection"),
-        ("docs.rs", "live_unique_violations_from_table"),
-        ("docs.rs", "live_unique_violations_from_oplog"),
         ("engine.rs", "open_cleared_forced"),
         ("engine.rs", "rebuild_arrival_index_if_stale"),
         ("engine.rs", "rebuild_version_vector_if_stale"),
@@ -582,16 +655,14 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         // where the log could still have served it.
         ("engine.rs", "read_versions"),
         ("engine.rs", "state_held"),
-        // Kept by the register's generation, which moves when a commit lands: the flushed state read under the new
-        // generation would be kept as its answer.
-        ("watch.rs", "served_of"),
-        // The binding a token is refused at or below: ahead, it refuses.
-        ("watch.rs", "made_visible_at"),
     ];
-    // Figures for people, backups (whose copy is a store of its own), and what only tests and tools call.
-    const FIGURES_AND_TOOLS: &[(&str, &str)] = &[
+    // What a client asks of this member as it stands (its violations, the entry of its own schema change), figures for
+    // people, backups (whose copy is a store of its own), and what only tests and tools call.
+    const REQUESTS_AND_TOOLS: &[(&str, &str)] = &[
         ("backup.rs", "backup_to"),
         ("conflict_winner.rs", "conflict_winner"),
+        ("docs.rs", "live_unique_violations_from_oplog"),
+        ("docs.rs", "live_unique_violations_from_table"),
         ("engine.rs", "has_oplog_entry"),
         ("engine.rs", "held_len"),
         ("engine.rs", "held_marks"),
@@ -609,6 +680,14 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("watch.rs", "read_arrival_from"),
     ];
     const READ_THROUGH: &[&str] = &["watch.rs", "late_drop.rs", "conflict_winner.rs"];
+    const ASKS_THE_NEWEST: &[&str] = &[
+        ".collection_by_id(",
+        ".get_collection(",
+        ".resolve(",
+        ".get(coll",
+        "self.ended_at(",
+        "self.database_dropped_at(",
+    ];
     const READS_THE_LOG: &[&str] = &[
         "tables::OPLOG",
         "read_versions",
@@ -657,13 +736,15 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         for (function, body) in functions {
             let newest = body.contains("begin_read()") || body.contains("newest_read()");
             let of_the_log = READS_THE_LOG.iter().any(|read| body.contains(read));
-            if newest && (of_the_log || READ_THROUGH.contains(&name.as_str())) {
+            let of_a_stream = READ_THROUGH.contains(&name.as_str());
+            let asks = name == "watch.rs" && ASKS_THE_NEWEST.iter().any(|ask| body.contains(ask));
+            if (newest && (of_the_log || of_a_stream)) || asks {
                 found.push((name.clone(), function));
             }
         }
     }
     let named: std::collections::BTreeSet<(String, String)> =
-        [FOR_A_COMMIT, BETWEEN_MEMBERS, AHEAD_IS_SAFE, FIGURES_AND_TOOLS]
+        [FOR_A_COMMIT, BETWEEN_MEMBERS, AHEAD_IS_SAFE, REQUESTS_AND_TOOLS]
             .concat()
             .into_iter()
             .map(|(file, function)| (file.to_string(), function.to_string()))

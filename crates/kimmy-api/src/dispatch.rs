@@ -2988,7 +2988,8 @@ fn assemble(
                 out.filtered += 1;
                 continue;
             };
-            let Some(parent_doc) = engine.get(sem_ctx.parent_meta, &matched.source)? else {
+            let Some(parent_doc) = engine.flushed_document(sem_ctx.parent_meta, &matched.source)?
+            else {
                 in_batch_seen.insert(set_key);
                 out.stamps.push(entry.stamp);
                 out.filtered += 1;

@@ -467,8 +467,16 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     pub fn get(&self, coll: &CollectionMeta, id: &DocId) -> Result<Option<Document>> {
+        Self::get_in(&self.db().begin_read()?, coll, id)
+    }
+
+    /// [`Self::get`] in a read transaction the caller holds.
+    pub(crate) fn get_in(
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        id: &DocId,
+    ) -> Result<Option<Document>> {
         let key = doc_key(id)?;
-        let txn = self.db().begin_read()?;
         let docs = txn.open_table(tables::DOCS)?;
         match docs.get((coll.id.0, key.as_slice()))? {
             Some(raw) => {

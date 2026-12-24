@@ -518,6 +518,8 @@ impl Engine {
         let buried = scope.primary_collection().map(|id| (id, self.subscribe_buried()));
         // And the signal that a mark rose, before the resolve for the same reason.
         let marked = scope.primary_collection().map(|_| self.marked.subscribe());
+        // The caller resolved the scope in the newest state, and from here on all is read of flushed state (ADR-303).
+        self.schema_flushed()?;
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog
@@ -648,7 +650,7 @@ impl Engine {
                 // Its own read, inside the lock, and not the read the start is found by: a mark committed between the
                 // two is above the one kept here, so the stream ends at its first batch. It can end a stream that need
                 // not end; it never misses a mark.
-                let chain = match self.collection_by_id(id)? {
+                let chain = match self.flushed_collection_by_id(id)? {
                     None => None,
                     Some(row) => {
                         let opened = match &options.resume_after {
@@ -752,7 +754,7 @@ impl Engine {
         // arm of the clamp can return past what it bounds. An absent collection has no
         // row and no floor.
         let standing = match scope.primary_collection() {
-            Some(id) => self.collection_by_id(id)?,
+            Some(id) => self.flushed_collection_by_id(id)?,
             None => None,
         };
         // **The second bound: the standing life's floor in force** (ADR-173, addendum),
@@ -855,7 +857,7 @@ impl Engine {
         options: &WatchOptions,
         walked: &mut Walked,
     ) -> Result<(u64, Option<(CollectionId, Stamp)>)> {
-        let Some(dropped_at) = self.ended_at(id)? else {
+        let Some(dropped_at) = crate::ended_marks::ended_at(&*self.consumer_read()?, id)? else {
             return Ok((start, None));
         };
         // A token another member issued starts from its vector, and this
@@ -896,7 +898,7 @@ impl Engine {
         // fallbacks below). Exact because every entry of the live life is
         // stamped above the tombstone and every one of the life before is
         // refused by it.
-        if let Some(live) = self.collection_by_id(id)?
+        if let Some(live) = self.flushed_collection_by_id(id)?
             && live.created >= dropped_at.hlc
         {
             return match &options.resume_after {
@@ -2523,7 +2525,8 @@ impl ChangeStream {
                     let gone_reason = match id {
                         Some(id) => {
                             crate::engine::blocking(|| -> Result<Option<InvalidateReason>> {
-                                let found = engine.collection_by_id(id)?;
+                                // Flushed, as the answer below is: a notice missed was sent after its flush.
+                                let found = engine.flushed_collection_by_id(id)?;
                                 if found
                                     .is_none_or(|row| kept.is_some_and(|kept| kept != row.created))
                                 {
@@ -2792,10 +2795,7 @@ impl ChangeStream {
         {
             return false;
         }
-        let row = match self.named.get(&entry.collection) {
-            Some((db, name)) => engine.get_collection(db, name).ok(),
-            None => engine.collection_by_id(entry.collection).ok().flatten(),
-        };
+        let row = engine.flushed_collection_by_id(entry.collection).ok().flatten();
         let Some(row) = row else {
             return false;
         };
@@ -2873,7 +2873,9 @@ impl ChangeStream {
                 // The database and the logical name of the collection are derived with its id and do not change, so the row is read
                 // once for the stream. A collection that is gone is read again: nothing is kept of it.
                 if self.watched_name.is_none() {
-                    let Some(row) = crate::engine::blocking(|| engine.collection_by_id(id))? else {
+                    let Some(row) =
+                        crate::engine::blocking(|| engine.flushed_collection_by_id(id))?
+                    else {
                         return Ok(false);
                     };
                     self.watched_name = Some(told_name_of(row.db, &row.name));
@@ -2889,7 +2891,10 @@ impl ChangeStream {
     /// What the register says of `entry`'s collection, for a database or cluster stream: [`Engine::served_of`],
     /// kept in `served` while the register generation is the one it was read at. The generation is read before the
     /// read it tags and bumped after every commit that can change an answer (a creation and a drop are schema changes,
-    /// and move it too), so a kept answer is never older than the state of the register when it is used. A binding and
+    /// and move it too), so a kept answer is never older than the state of the register when it is used. The answer is
+    /// of flushed state, as the entry is: a drop or a swap that a crash could take back must not pass over an entry that
+    /// it leaves in the log. The generation moves as such a commit lands, so what is answered until it is flushed is not
+    /// kept. A binding and
     /// an abandon are the register's own entries and never a change.
     fn served(&mut self, engine: &Engine, entry: &OplogEntry) -> Result<Served> {
         let generation = engine.register_generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -2906,12 +2911,14 @@ impl ChangeStream {
         let named = self.named.get(&entry.collection).cloned();
         #[cfg(test)]
         served_seam::READS.with(|reads| reads.borrow_mut().push(entry.collection));
-        let (served, found) =
+        let (served, found, newest) =
             crate::engine::blocking(|| engine.served_of(entry.collection, named.as_ref()))?;
         if let Some(found) = found {
             self.named.insert(entry.collection, found);
         }
-        self.served.insert(entry.collection, served.clone());
+        if newest {
+            self.served.insert(entry.collection, served.clone());
+        }
         Ok(served)
     }
 
@@ -3219,7 +3226,7 @@ impl Engine {
         // A webhook's chain carries its `lowest` with no `opened`; a token with none takes its own stamp, as a stream's
         // with no chain does.
         let lowest = token.issued.as_ref().and_then(|issued| issued.lowest).or(Some(token.hlc));
-        let floor = self.collection_by_id(collection)?.and_then(|row| row.floor_in_force());
+        let floor = self.flushed_collection_by_id(collection)?.and_then(|row| row.floor_in_force());
         if below_the_floor(token.hlc, lowest, floor) {
             return Ok(Some(ResumeRefusal::BelowTheFloor));
         }
@@ -3298,12 +3305,14 @@ impl Engine {
     ///   filled, one that lost, one bound away.
     /// - None stands under the id: [`Served::Never`] where the register buried it (presence of its mark decides, and
     ///   a buried physical is never alive again), and [`Served::Unnamed`] otherwise (a collection dropped).
+    ///
+    /// Of flushed state; the last of the answer says whether that is the newest, and so whether it may be kept.
     pub(crate) fn served_of(
         &self,
         id: CollectionId,
         named: Option<&(String, String)>,
-    ) -> Result<(Served, Option<(String, String)>)> {
-        let txn = self.newest_read()?;
+    ) -> Result<(Served, NameFound, bool)> {
+        let (txn, newest) = self.consumer_read_or_newest()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
@@ -3317,17 +3326,17 @@ impl Engine {
         let Some(row) = row else {
             let db = named.map(|(db, _)| db.clone());
             return Ok(match crate::ended_marks::register_mark_present(&*txn, id)? {
-                true => (Served::Never(db), None),
-                false => (Served::Unnamed(db), None),
+                true => (Served::Never(db), None, newest),
+                false => (Served::Unnamed(db), None, newest),
             });
         };
         let found = Some((row.db.clone(), row.name.clone()));
         if !kimmy_core::is_hidden_name(&row.name) {
-            return Ok((Served::Plain(row.db), found));
+            return Ok((Served::Plain(row.db), found, newest));
         }
         Ok(match self.made_visible_in(&txn, &row)? {
-            Some(at) => (Served::Above(row.db, at), found),
-            None => (Served::Never(Some(row.db)), found),
+            Some(at) => (Served::Above(row.db, at), found, newest),
+            None => (Served::Never(Some(row.db)), found, newest),
         })
     }
 
@@ -3337,8 +3346,7 @@ impl Engine {
         if !kimmy_core::is_hidden_name(&row.name) {
             return Ok(None);
         }
-        let txn = self.db().begin_read()?;
-        self.made_visible_in(&txn, row)
+        self.made_visible_in(&*self.consumer_read()?, row)
     }
 
     /// A hidden physical's vector shadow (`{physical}.__vectors`) is its parent's: it answers where the parent does,
@@ -3364,6 +3372,9 @@ impl Engine {
         }
     }
 }
+
+/// A collection's database and name, where a read found its row.
+type NameFound = Option<(String, String)>;
 
 /// What the register says of a collection's entries on a database or cluster stream ([`Engine::served_of`]). Each
 /// names the collection's database where it is known.

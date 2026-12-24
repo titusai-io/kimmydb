@@ -44,7 +44,7 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
         "the door itself; an index build's report, a count; the index listing, after the door",
     ),
     (
-        ".resolve(",
+        ".webhook_state_owed(",
         "dispatch.rs",
         1,
         "which physical a name answers from, for the webhook mark check; no client",
@@ -63,7 +63,7 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     ),
     (".resolve(", "validator.rs", 1, "a validator's removal: whether one was set"),
     (
-        ".resolve(",
+        ".flushed_resolve(",
         "watch.rs",
         1,
         "which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
@@ -166,6 +166,8 @@ fn no_data_door_of_the_api_or_the_mcp_resolves_a_logical_name_without_the_regist
 fn no_caller_reaches_a_collection_past_the_api_door_but_those_listed() {
     for call in [
         ".resolve(",
+        ".flushed_resolve(",
+        ".webhook_state_owed(",
         ".resolve_for_write(",
         ".vector_collection(",
         ".vector_shadow_and_live_count(",

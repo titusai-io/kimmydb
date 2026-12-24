@@ -428,6 +428,8 @@ fn evaluate_invalidation(
     // whereas `ResumeToken::issued.mark_told` is webhook-only and always empty on
     // WebSocket watch tokens. Genuine `rewind.discarded(&stamp)` and
     // `lacks.members.is_empty() && lacks.rewound` are still reported.
+    // `collection` was resolved in the newest state, and what follows reads flushed state.
+    engine.schema_flushed()?;
     let verdict = engine.resume_verdict(collection.id, &stored.token, &[])?;
     if let Some(refusal) = verdict.refused {
         let reason = match refusal {

@@ -962,7 +962,7 @@ async fn evaluate_and_emit_semantic(
         )
         .await;
     };
-    let parent_doc = match state.engine.get(&ctx.parent_meta, &matched.source) {
+    let parent_doc = match state.engine.flushed_document(&ctx.parent_meta, &matched.source) {
         Ok(Some(doc)) => doc,
         _ => {
             return record_skipped_or_checkpoint(
@@ -1041,7 +1041,8 @@ fn name_for_stream(
 
 /// [`name_for_stream`] for an id it has not met, or a hidden physical: the collection's
 /// definition for the first, and the register for the second. Both are reads of
-/// the store, so this is called only under `kimmy_storage::blocking`, which
+/// the store, of flushed state as the entry is (ADR-303): a drop or a swap that a crash could
+/// take back hides no event it would leave. This is called only under `kimmy_storage::blocking`, which
 /// `walks_leave_the_worker.rs` holds it to.
 fn name_from_store(
     engine: &kimmy_storage::Engine,
@@ -1051,7 +1052,7 @@ fn name_from_store(
     let (db, physical) = match cache.get(&id) {
         Some(found) => found.clone(),
         None => {
-            let Some(meta) = engine.collection_by_id(id).ok().flatten() else {
+            let Some(meta) = engine.flushed_collection_by_id(id).ok().flatten() else {
                 return Named::Unknown;
             };
             cache.insert(id, (meta.db.clone(), meta.name.clone()));
@@ -1067,7 +1068,7 @@ fn name_from_store(
         .or_else(|| kimmy_core::logical_of_recreation(root));
     match logical {
         Some(logical)
-            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == root) =>
+            if engine.flushed_resolve(&db, logical).is_ok_and(|served| served.physical == root) =>
         {
             let suffix = &physical[root.len()..];
             let named = format!("{logical}{suffix}");
@@ -1426,5 +1427,45 @@ mod tests {
             .is_none(),
             "a loss record is not rendered as a document change"
         );
+    }
+
+    /// A database or cluster stream names an event's collection of flushed state (ADR-303): one dropped by a commit that is
+    /// not flushed is still named, or its flushed events would be passed over, and a crash would leave them never sent.
+    #[test]
+    fn a_collection_dropped_and_not_flushed_is_still_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let orders = engine.create_collection("shop", "orders").unwrap();
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(1_000));
+        let drop_of_it = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
+        assert!(!drop_of_it.is_finished(), "premise: the drop has landed and is not flushed");
+        assert!(matches!(&named, Named::As(db, name) if db == "shop" && name == "orders"));
+        drop_of_it.join().unwrap();
+        let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
+        assert!(matches!(named, Named::Unknown), "flushed, nothing stands under it");
+    }
+
+    /// What this file decides of an event it decides of flushed state. A guard on the source text.
+    #[test]
+    fn a_stream_asks_nothing_of_the_newest_state() {
+        let source = include_str!("watch.rs");
+        let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let asks: Vec<&str> = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| {
+                [".collection_by_id(", ".get_collection(", ".resolve(", "engine.get("]
+                    .iter()
+                    .any(|ask| line.contains(ask) && !line.contains(".flushed_"))
+            })
+            .collect();
+        assert!(asks.is_empty(), "read of the newest state: {asks:?}");
     }
 }

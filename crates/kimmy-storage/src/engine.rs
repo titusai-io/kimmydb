@@ -2029,6 +2029,9 @@ impl WriteTxn<'_> {
             self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty() || settled_changed;
         let changes_register =
             changes_collections || self.settled_a_name.load(std::sync::atomic::Ordering::Relaxed);
+        let changes_schema = changes_register
+            || !self.collections_written.lock().is_empty()
+            || !self.collections_removed.lock().is_empty();
         // The fsync (or the wait at the barrier) is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
@@ -2096,7 +2099,7 @@ impl WriteTxn<'_> {
             // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
             engine.collection_names.announce(&self.collections_written.lock());
             if coalesced && inline_flush.is_none() {
-                engine.flushed_reads.landing(&engine.db, &engine.collection_names);
+                engine.flushed_reads.landing(&engine.db, &engine.collection_names, changes_schema);
             }
             let committed = crate::health::committing(is_write, || txn.commit());
             let synced = engine.health.synced();
@@ -2168,10 +2171,11 @@ impl WriteTxn<'_> {
             let mut told = Vec::new();
             let mut buried_told = Vec::new();
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
-            for (db, name, mut burial, cause, told_as, count_as_swap) in
+            for (db, name, burial, cause, told_as, count_as_swap) in
                 std::mem::take(&mut *self.burials.lock())
             {
-                told.extend(burial.logged.take());
+                // The register's own burial: one with an entry would publish it here, before the flush.
+                debug_assert!(burial.logged.is_none(), "a burial of the register mints no entry");
                 let ids = engine.finish_burial(&db, &name, burial);
                 // ... and announced, under the name of the physical that was buried and with the ids that went with it: a replicated
                 // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause it is

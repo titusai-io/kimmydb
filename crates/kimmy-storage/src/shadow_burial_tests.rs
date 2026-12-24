@@ -559,3 +559,153 @@ fn a_stream_is_told_of_a_flip_only_once_it_is_flushed() {
     let (_, ended) = runtime.block_on(until_a_burial(&mut stream, &m, Duration::from_secs(5)));
     assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
 }
+
+/// What a stream made of its log between the landing of a schema change and its flush ([`read_beside`]).
+struct ReadBeside {
+    /// The collections of the document events it delivered.
+    delivered: Vec<CollectionId>,
+    ended: Option<InvalidateReason>,
+    /// Whether a crash there still holds what the schema change took.
+    stands_after_a_crash: bool,
+    /// The same, of a stream opened on the crashed store from the token the first held then.
+    after_the_crash: Vec<CollectionId>,
+}
+
+async fn all_it_has(
+    engine: &Engine,
+    stream: &mut crate::ChangeStream,
+) -> (Vec<CollectionId>, Option<InvalidateReason>) {
+    let mut documents = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), stream.next(engine)).await {
+            Err(_) | Ok(None) => return (documents, None),
+            Ok(Some(ChangeEvent::Change { entry, .. })) if entry.kind.is_document() => {
+                documents.push(entry.collection);
+            }
+            Ok(Some(ChangeEvent::Invalidate { reason })) => return (documents, Some(reason)),
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Open a stream of `scope`, write what `before` writes, flushed and not read yet, land `change` beside a queued writer,
+/// and let the stream read between that landing and its flush. `staged`: the member holds a stage of orders, for a swap to
+/// bind; with one, a drop of the name is the register's, and flushed by itself.
+fn read_beside(
+    staged: bool,
+    scope: WatchScope,
+    before: impl FnOnce(&Engine),
+    change: impl FnOnce(&Engine, &World),
+) -> ReadBeside {
+    use crate::engine::{DurabilityClass, barrier_hooks};
+    let w = world();
+    let (m, d) = if staged { member_plain(&[&w.first]) } else { member_plain(&[]) };
+    let m = std::sync::Arc::new(m);
+    m.create_collection(DB, "other").unwrap();
+    m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
+    let mut stream = m.watch(scope.clone(), WatchOptions::default()).unwrap();
+    before(&m);
+    let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let to = std::rc::Rc::clone(&out);
+    let engine = std::sync::Arc::clone(&m);
+    let path = d.path().join("kimmy.redb");
+    let queued = m.enter_active_writer();
+    barrier_hooks::at(barrier_hooks::Point::Released, move || {
+        let there = tempfile::tempdir().unwrap();
+        std::fs::copy(&path, there.path().join("kimmy.redb")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let (delivered, ended) = runtime.block_on(all_it_has(&engine, &mut stream));
+        let crashed = Engine::open(&there.path().join("kimmy.redb")).unwrap();
+        let after_the_crash = stream.resume_token().map_or(Vec::new(), |token| {
+            let options = WatchOptions { resume_after: Some(token), ..Default::default() };
+            let mut again = crashed.watch(scope, options).unwrap();
+            runtime.block_on(all_it_has(&crashed, &mut again)).0
+        });
+        *to.borrow_mut() = Some(ReadBeside {
+            delivered,
+            ended,
+            stands_after_a_crash: crashed.get_collection(DB, "orders").is_ok(),
+            after_the_crash,
+        });
+    });
+    change(&m, &w);
+    drop(queued);
+    out.borrow_mut().take().expect("premise: the change shared a flush")
+}
+
+/// e, in orders, and f, in another collection, are flushed; a drop of orders, or a swap over it, has landed and is not. A
+/// database or cluster stream that passed over e for it, and delivered f, would hold a token that covers e, and a crash
+/// that takes the schema change back leaves e in a standing collection, never sent (ADR-303).
+#[test]
+fn a_schema_change_that_is_not_flushed_hides_no_flushed_event() {
+    let other = CollectionId::derive(DB, "other");
+    let e_and_f = |m: &Engine| {
+        m.insert(&m.get_collection(DB, "orders").unwrap(), doc! { "_id": 2, "text": "e" }).unwrap();
+        m.insert(&m.get_collection(DB, "other").unwrap(), doc! { "_id": 1, "text": "f" }).unwrap();
+    };
+    type Change = (&'static str, bool, fn(&Engine, &World));
+    let changes: [Change; 2] = [
+        ("a drop", false, |m, _| {
+            m.drop_collection(DB, "orders").unwrap();
+        }),
+        ("a swap", true, |m, w| {
+            window(m, std::slice::from_ref(&w.bind_first));
+        }),
+    ];
+    for scope in [WatchScope::Database(DB.into()), WatchScope::Cluster] {
+        for (what, staged, change) in changes {
+            let seen = read_beside(staged, scope.clone(), e_and_f, change);
+            assert!(seen.stands_after_a_crash, "premise: a crash takes {what} back");
+            assert_eq!(seen.delivered, vec![orders_id(), other], "CLAIM: {what}: e, then f");
+            assert!(seen.after_the_crash.is_empty(), "each once: {:?}", seen.after_the_crash);
+        }
+    }
+}
+
+/// A stream that missed notices looks for its collection itself, and is not ended by a swap that is not flushed.
+#[test]
+fn a_stream_that_missed_notices_is_not_ended_by_a_swap_that_is_not_flushed() {
+    let miss = |m: &Engine| {
+        for i in 0..2_000u64 {
+            m.send_buried_for_test(vec![BuriedCollection {
+                db: "zzz".into(),
+                name: format!("c{i}"),
+                ids: vec![CollectionId(1_000_000 + i)],
+                cause: crate::BuryCause::Drop,
+            }]);
+        }
+    };
+    let seen = read_beside(true, WatchScope::Collection(orders_id()), miss, |m, w| {
+        window(m, std::slice::from_ref(&w.bind_first));
+    });
+    assert!(seen.stands_after_a_crash, "premise");
+    assert_eq!(seen.ended, None, "CLAIM: not ended by what is not flushed");
+}
+
+/// A stream opened on the physical a swap made its name answer from, before that swap is flushed: the open waits for the
+/// flush, so it begins above the binding, and what was staged is not told as changes of the name.
+#[test]
+fn a_stream_opened_on_a_swap_that_is_not_flushed_begins_above_it() {
+    use crate::engine::{DurabilityClass, barrier_hooks};
+    let w = world();
+    let (m, _d) = member_plain(&[&w.first]);
+    let m = std::sync::Arc::new(m);
+    m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
+    let queued = m.enter_active_writer();
+    let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let to = std::rc::Rc::clone(&out);
+    let engine = std::sync::Arc::clone(&m);
+    barrier_hooks::at(barrier_hooks::Point::Released, move || {
+        let on = engine.resolve(DB, "orders").unwrap().meta.id;
+        let from_start =
+            WatchOptions { start_at: Some(kimmy_core::Hlc::ZERO), ..Default::default() };
+        let mut stream = engine.watch(WatchScope::Collection(on), from_start).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        *to.borrow_mut() = Some((on, runtime.block_on(all_it_has(&engine, &mut stream))));
+    });
+    window(&m, std::slice::from_ref(&w.bind_first));
+    drop(queued);
+    let (on, (told, ended)) = out.borrow_mut().take().expect("premise: it shared a flush");
+    assert_eq!(on, CollectionId::derive(DB, FIRST), "premise: the name answers from the stage");
+    assert_eq!((told, ended), (Vec::new(), None), "CLAIM: nothing that was staged is told");
+}

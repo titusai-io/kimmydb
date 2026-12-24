@@ -568,7 +568,8 @@ replicated from a peer always can ([ADR-303](decisions.md)): if this node
 crashes first it comes back without them, and catch-up brings them again from
 the peer that wrote them. A write made here is still answered only once it is
 flushed. Change streams, webhooks and durable cursors never see an unflushed
-commit, and this node never reports to its peers a position it has not flushed.
+commit, and the version vector this node gives its peers holds only what it has
+flushed.
 
 `/metrics` shows the effect of `coalesced`
 as the gap between `kimmy_commits` and `kimmy_fsyncs`, and counts the shared
