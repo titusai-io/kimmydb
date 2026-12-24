@@ -721,7 +721,10 @@ fn what_a_stream_reads_before_a_swap_is_flushed_is_not_kept() {
     let first = CollectionId::derive(DB, FIRST);
     for scope in [WatchScope::Database(DB.into()), WatchScope::Cluster] {
         let w = world();
-        let (m, _d) = member_plain(&[&w.first]);
+        // No collection of the name: a swap that buries one also sends a notice after its flush, which moves the register
+        // once more and would hide what is kept here.
+        let (m, _d) = engine();
+        window(&m, std::slice::from_ref(&w.first));
         let m = std::sync::Arc::new(m);
         m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
         let mut stream = m.watch(scope.clone(), WatchOptions::default()).unwrap();
