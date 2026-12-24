@@ -947,7 +947,7 @@ impl Engine {
         passed: impl Fn(&Stamp) -> bool,
         dropped: impl Fn(&OplogEntry) -> bool,
     ) -> Result<OplogWindow> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let unapplied = txn.open_table(crate::tables::OPLOG_UNAPPLIED)?;
         // The walk's skip answers yes or no; a lookup that fails is the walk's error.
         let failed = std::cell::RefCell::new(None);
@@ -1967,11 +1967,16 @@ impl Engine {
     /// close. So every pending entry is reported regardless, the run's
     /// publishes go out in full, and the first error is returned afterwards.
     fn commit_run(&self, run: &mut Run<'_>) -> Result<()> {
-        let Some(txn) = run.txn.take() else {
+        let Some(mut txn) = run.txn.take() else {
             debug_assert!(run.pending.is_empty(), "applied entries without a transaction");
             debug_assert_eq!(run.released, 0, "released marks without a transaction");
             return Ok(());
         };
+        if (1..=SHOWN_EARLY_ENTRIES).contains(&run.pending.len())
+            && run.pending.iter().all(|p| p.violations.is_empty() && p.unkeyed.is_empty())
+        {
+            txn.show_early();
+        }
         txn.commit()?;
         if run.last {
             run.last_committed = true;
@@ -2421,6 +2426,10 @@ impl Memo {
         self.collections.remove(&id);
     }
 }
+
+/// The most document changes a window may apply and still be visible before it is flushed (ADR-303). A larger one is a
+/// member catching up, where no reader waits for one write and a flush of its own costs least.
+const SHOWN_EARLY_ENTRIES: usize = 64;
 
 /// A run of consecutive document entries sharing one transaction.
 ///

@@ -634,7 +634,7 @@ impl Engine {
 
         // The member's present retention pass, read before every refusal of the open (fault 18, K1-A): a removal a
         // refusal by stamp did not see is made after it, and judged; one made before it, the stream may read over.
-        let present = crate::retention_record::present_pass_of(self.db())?;
+        let present = self.present_retention_pass()?;
 
         // **The mark (plan 1.4 and 1.6), for a collection stream:** read inside its lock, so that no marking
         // commit lands between this read and the mint of `opened`. A resume is refused where its chain was opened at or
@@ -973,7 +973,7 @@ impl Engine {
     /// The arrival position of the entry stamped `stamp`, if this node holds it.
     /// The arrival sequence position of `stamp` in `OPLOG_ARRIVAL_SEQ`, if still retained.
     pub fn arrival_of(&self, stamp: &Stamp) -> Result<Option<u64>> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
         Ok(by_stamp.get(codec::oplog_key(stamp).as_slice())?.map(|seq| seq.value()))
     }
@@ -989,7 +989,7 @@ impl Engine {
         created: Hlc,
         walked: &mut Walked,
     ) -> Result<Option<u64>> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
         let oplog = txn.open_table(tables::OPLOG)?;
         let low = codec::oplog_key_lower_bound(created);
@@ -1021,7 +1021,7 @@ impl Engine {
         stamp: Stamp,
         walked: &mut Walked,
     ) -> Result<u64> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         // A change stream is no request the drain waits for: its pump and
         // upgrade are aborted after it, and its walks end at the signal.
         let arrival =
@@ -1196,7 +1196,7 @@ impl Engine {
     /// it claims, and a resume's one read. Public for a keeping webhook's pass, and still ONE
     /// read transaction returning both.
     pub fn position_and_witnessed(&self) -> Result<(u64, VersionVector)> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let start = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
             crate::arrival_high_water::next_position(
@@ -1209,7 +1209,8 @@ impl Engine {
 
     /// This member's present retention pass counter.
     pub fn present_retention_pass(&self) -> Result<u64> {
-        crate::retention_record::present_pass_of(self.db())
+        let txn = self.consumer_read()?;
+        crate::retention_record::present_pass_in(&txn)
     }
 
     /// Whether this member still retains the oplog arrival entry stamped `stamp`.
@@ -1245,7 +1246,7 @@ impl Engine {
     /// up, a vector cut at `MAX_TOKEN_ORIGINS`, or an origin that joined after
     /// the vector was taken.
     fn first_arrival_beyond(&self, delivered: &VersionVector, walked: &mut Walked) -> Result<u64> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let arrival =
             open_walk_table(&txn, tables::OPLOG_ARRIVAL, self.walk(WalkScope::Background))?;
         let by_stamp =
@@ -1294,7 +1295,7 @@ impl Engine {
     /// arrival cannot lower it (ADR-173's addendum).
     fn stamp_collected(&self, stamp: &Stamp) -> Result<bool> {
         let below_the_oldest = {
-            let txn = self.db().begin_read()?;
+            let txn = self.consumer_read()?;
             let oplog = txn.open_table(tables::OPLOG)?;
             match oplog.first()? {
                 Some((oldest, _)) => *stamp < codec::decode_oplog_key(oldest.value())?,
@@ -1335,7 +1336,7 @@ impl Engine {
     /// against arrival order. Scanning is acceptable because this runs once per
     /// stream and only for the explicit `start_at` form.
     fn first_arrival_at_or_after(&self, at: Hlc, walked: &mut Walked) -> Result<u64> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let arrival =
             open_walk_table(&txn, tables::OPLOG_ARRIVAL, self.walk(WalkScope::Background))?;
         walked.walks += 1;
@@ -1352,7 +1353,7 @@ impl Engine {
 
     /// The position the next appended entry will take.
     fn next_arrival_seq(&self) -> Result<u64> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
         crate::arrival_high_water::next_position(
             arrival.last()?.map(|(seq, _)| seq.value()),
@@ -1457,7 +1458,7 @@ impl Engine {
         since: u64,
         mark_of: Option<(&str, &str)>,
     ) -> Result<Option<ReplayRead>> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         if crate::retention_record::lagged_in(&txn, since, from)? {
             return Ok(None);
         }
@@ -1518,7 +1519,7 @@ impl Engine {
         budget: ExamineBudget,
         keep: impl Fn(u64, &OplogEntry) -> bool,
     ) -> Result<ArrivalWindow> {
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let arrival = open_walk_table(&txn, tables::OPLOG_ARRIVAL, self.walk(scope))?;
         let oplog = open_walk_table(&txn, tables::OPLOG, self.walk(scope))?;
         let unapplied = open_walk_table(&txn, tables::OPLOG_UNAPPLIED, self.walk(scope))?;
@@ -2964,8 +2965,7 @@ impl Engine {
         named: Option<&(String, String)>,
         kept: Option<&CollectionMark>,
     ) -> Result<(ToldReport, Option<(String, String)>)> {
-        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
@@ -2973,7 +2973,7 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => self.row_by_id_in(&rows, seen, entry.collection)?,
+                None => self.row_by_id_in(&rows, txn.seen(), entry.collection)?,
             }
         };
         let found = row.as_ref().map(|row| (row.db.clone(), row.name.clone()));
@@ -3007,8 +3007,7 @@ impl Engine {
         kept: Option<&CollectionMark>,
         judged: bool,
     ) -> Result<(Told, Option<(String, String)>)> {
-        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
-        let txn = self.db().begin_read()?;
+        let txn = self.consumer_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
@@ -3016,7 +3015,7 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => self.row_by_id_in(&rows, seen, entry.collection)?,
+                None => self.row_by_id_in(&rows, txn.seen(), entry.collection)?,
             }
         };
         let Some(row) = row else {
@@ -3029,7 +3028,7 @@ impl Engine {
             return Ok((Told::Ended(reason), found));
         }
         // An event sent bare shows no document: it adds nothing to H (plan 3.5.2).
-        let floor = crate::ended_marks::floor_for(&txn, &row)?;
+        let floor = crate::ended_marks::floor_for(&*txn, &row)?;
         if floor.is_some_and(|floor| floor.covers(entry.stamp.hlc)) {
             return Ok((Told::Shown(Shown::bare(entry), None, None), found));
         }
@@ -3304,8 +3303,7 @@ impl Engine {
         id: CollectionId,
         named: Option<&(String, String)>,
     ) -> Result<(Served, Option<(String, String)>)> {
-        let seen = self.removals_seen(); // before the snapshot (`crate::collection_names`)
-        let txn = self.db().begin_read()?;
+        let txn = self.newest_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
@@ -3313,12 +3311,12 @@ impl Engine {
                     Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
-                None => self.row_by_id_in(&rows, seen, id)?,
+                None => self.row_by_id_in(&rows, txn.seen(), id)?,
             }
         };
         let Some(row) = row else {
             let db = named.map(|(db, _)| db.clone());
-            return Ok(match crate::ended_marks::register_mark_present(&txn, id)? {
+            return Ok(match crate::ended_marks::register_mark_present(&*txn, id)? {
                 true => (Served::Never(db), None),
                 false => (Served::Unnamed(db), None),
             });

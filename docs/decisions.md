@@ -33734,3 +33734,29 @@ On a disk the flush of the commit is added, one for a run whatever its length, a
 **Costs.**
 - A function that takes the transaction and opens a table by itself must not be called from the replicated path while the set is open. redb answers one that is with an error at once, not with wrong data.
 - A figure the set owes is not in the transaction until the set closes. Whatever reads the vectors, the mark or a multikey flag from the transaction has to run after that.
+
+## ADR-303 — A peer shows a replicated document before it flushes it, and nothing that reads the oplog sees it until then
+
+**Status:** accepted, for 0.73.0. Amends [ADR-088](#adr-088--two-durability-classes-and-the-one-there-is-not) and [ADR-291](#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode).
+
+**Decision.**
+
+1. **A small window of replicated documents lands without its own flush, and the flush follows at once.** Under `coalesced`, a window that applied 1 to 64 document changes made by other members commits non-durably even when no other writer is there, lets the writer go, and waits at the barrier like any commit that shares a flush. Document reads on this member show it for the length of that flush. The apply returns, publishes and is acknowledged after the flush, as before. The transaction itself decides (`WriteTxn::wrote_only_documents`): one that also stored a schema change, a burial, a swap, a loss record, a snapshot's row, a vector row, a write of this member's own given back to it, a raised mark, or a report this member makes itself (a unique violation, a document filed unkeyed) commits as it did. So does everything a client writes here.
+2. **Whatever reads the oplog reads flushed state.** `Engine::consumer_read` answers a read transaction in which every commit is flushed, and each such reader takes its transaction from it: a stream live, resumed, or opened from the start or a time; the read of the stored document an event shows; a webhook's window, verdict and event; a durable cursor's position, lag and quiet proof; the retention pass a token carries. The positions, the witnessed vector and the documents of one read are of one state.
+3. **A member tells its peers only what is flushed.** The version vector, the witnessed vector and their figures are read the same way. A position advertised and then lost would let a peer judge this member level: with a drop or a tombstone it then no longer asks about, in a replay of its own writes, and in the register's repair.
+4. **How flushed state is known.** Two counts are kept under the writer: commits that landed without being durable, raised before each becomes visible, and what that count was at the last durable commit. Any durable commit carries every earlier one to the disk, so each of them moves the second count: a flush at the barrier, an inline immediate commit, a combined batch, a halt's or a close's last flush. A failed flush moves neither. When a reader finds the counts apart it reads a snapshot taken at the last durable commit, under the writer, so exactly the flushed state. Snapshots are kept only while readers ask and for one second after. With none kept the reader waits for the flush, once. A snapshot carries the count of removed collections it was opened with ([ADR-300](#adr-300--a-collection-is-found-by-its-id-from-memory-and-background-workers-are-told-which-collections-concern-them)), so a collection dropped since is still found in it by its id.
+5. **What a commit announces itself, it announces after the flush**: a raised mark, a replaced collection, a swap's loss, a join's unkeyed documents. A stream woken before the flush would read the state before it, find nothing, and wait with nothing left to wake it.
+6. **A woken pull starts at once.** A push that names a write this member lacks used to make the replication loop's timer due, and a timer fires on the next millisecond or the one after. The loop now runs the pull on its next turn. The periodic round keeps its own schedule.
+7. **Compatibility.** Schema 17 and protocol 8 are unchanged, and so is `durable`, which shows nothing before its flush.
+
+**Why.** A write is on every member's disk long after it could be read there: on each peer the flush is most of the time between a write's acknowledgement and its appearance. The document is safe without it. The member that wrote it has flushed it and holds it in its log, so a peer that crashes first loses nothing: it comes back without the entry, says so, and is sent it again. A stream's client has no such second source. Its token names a position in this member's arrival order and claims a vector; if the crash takes the entry back, the position goes to another entry, and the client is never sent it.
+
+**Alternatives rejected.**
+- *A limit on the arrival position at each reader.* A token also carries the witnessed vector, the retention pass and the marks, and an event shows the stored document, which may already hold a later write. Each would need a limit of its own.
+- *Waiting for the flush in every reader.* A member taking writes nearly always has one unflushed, so a stream would wait for a flush at every event.
+- *Showing every replicated commit early.* A drop or a swap changes what other entries mean, and a report this member makes itself exists nowhere else.
+
+**Costs.**
+- A window shown early is two commits, its own and the flush's, where a lone one was a single immediate commit.
+- While readers ask, one read transaction is opened at each durable commit and held until the next.
+- A read of a document can show a write that a crash of this member takes back until catch-up returns it. It could already do so when another writer was active.

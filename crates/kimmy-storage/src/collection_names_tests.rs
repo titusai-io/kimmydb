@@ -11,10 +11,11 @@ use std::sync::Arc;
 use bson::doc;
 use kimmy_core::vector_meta::{ChunkConfig, Metric, ProviderConfig, VectorConfig};
 use kimmy_core::{CollectionId, Hlc, MergePolicy, OpKind};
+use redb::ReadableTable;
 
 use crate::collection_names::{Kept, row_reads, seam};
 use crate::register_detector::commit_hooks;
-use crate::{CollectionMeta, Engine, WalkScope, physical_now_ms};
+use crate::{CollectionMeta, Engine, WalkScope, physical_now_ms, tables};
 
 fn engine() -> (Engine, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -163,6 +164,25 @@ fn a_snapshot_from_before_a_creation_does_not_find_it() {
     let (found, rows) = counted(|| e.collection_by_id(id).unwrap());
     assert_eq!((found.is_some(), rows), (false, 0));
     assert!(e.collection_by_id(id).unwrap().is_some());
+}
+
+/// The count is taken before the snapshot is opened, for every reader (`CollectionNames::read`): a drop that lands between the
+/// two leaves a snapshot without the collection. Taken after it, the count would call the snapshot current, and the collection
+/// it holds would be reported missing.
+#[test]
+fn a_drop_between_the_count_and_the_snapshot_is_answered_for_the_snapshot() {
+    let (e, _d) = engine();
+    let e = Arc::new(e);
+    let id = e.create_collection("app", "orders").unwrap().id;
+    seam::between_the_count_and_the_snapshot({
+        let e = Arc::clone(&e);
+        move || assert!(e.drop_collection("app", "orders").unwrap())
+    });
+    let read = e.newest_read().unwrap();
+    let rows = read.open_table(tables::COLLECTIONS).unwrap();
+    let stands = rows.get(("app", "orders")).unwrap().is_some();
+    assert_eq!(e.row_by_id_in(&rows, read.seen(), id).unwrap().is_some(), stands);
+    assert!(e.collection_by_id(id).unwrap().is_none(), "premise: dropped");
 }
 
 /// From the instant a commit is visible, before the writer is let go or anything is published, what it created is found and

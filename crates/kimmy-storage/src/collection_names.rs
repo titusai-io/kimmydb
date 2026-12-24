@@ -20,7 +20,8 @@
 //!    not known, settles nothing: a name kept for a row that is not there costs a point read that finds nothing.
 //!
 //! **A reader's snapshot is not this instant.** It can hold a collection dropped since, whose name is gone from here.
-//! So a reader takes [`Engine::removals_seen`] before it opens its snapshot. Where the id is not found and the count has
+//! So a snapshot is opened with the count of removals taken just before it ([`Engine::newest_read`], [`Read`]), and
+//! keeps it however long it is held. Where the id is not found and the count has
 //! not moved, no name was taken away between the two, and the id does not stand in the snapshot. Where it has moved, the
 //! snapshot itself is walked. A removal can send to that walk only the lookups under way while it lands, so its cost
 //! follows the removals and not the entries read: an id that was dropped long ago, whose entries the log still holds, is
@@ -82,9 +83,32 @@ impl Kept {
     }
 }
 
-/// The count of removals a reader took before it opened its snapshot ([`Engine::removals_seen`]).
+/// The count of removals taken before a snapshot was opened ([`Read::seen`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RemovalsSeen(u64);
+
+/// A snapshot in which a collection can be looked up by its id: a read transaction, and the count of removals as it was
+/// before the transaction was opened (module documentation).
+#[derive(Clone)]
+pub(crate) struct Read {
+    txn: Arc<redb::ReadTransaction>,
+    seen: RemovalsSeen,
+}
+
+impl Read {
+    /// What [`Engine::row_by_id_in`] asks for with a table of this snapshot.
+    pub(crate) fn seen(&self) -> RemovalsSeen {
+        self.seen
+    }
+}
+
+impl std::ops::Deref for Read {
+    type Target = redb::ReadTransaction;
+
+    fn deref(&self) -> &redb::ReadTransaction {
+        &self.txn
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -159,6 +183,18 @@ impl CollectionNames {
         self.find(id).0
     }
 
+    /// Open a snapshot of `db`, the count of removals first. The one place that opens a [`Read`], so the order cannot be got
+    /// wrong elsewhere.
+    pub(crate) fn read(
+        &self,
+        db: &redb::Database,
+    ) -> std::result::Result<Read, redb::TransactionError> {
+        let seen = RemovalsSeen(self.0.read().removals);
+        #[cfg(test)]
+        seam::counted();
+        Ok(Read { txn: Arc::new(db.begin_read()?), seen })
+    }
+
     fn find(&self, id: CollectionId) -> (Option<Arc<(String, String)>>, RemovalsSeen) {
         let inner = self.0.read();
         (inner.ids.get(&id).map(|kept| Arc::clone(&kept.name)), RemovalsSeen(inner.removals))
@@ -200,14 +236,13 @@ impl CollectionNames {
 }
 
 impl Engine {
-    /// The count of removals to hand to [`Self::row_by_id_in`], taken **before** the caller opens its snapshot.
-    pub(crate) fn removals_seen(&self) -> RemovalsSeen {
-        RemovalsSeen(self.collection_names.0.read().removals)
+    /// The newest state, to read and to look collections up in.
+    pub(crate) fn newest_read(&self) -> Result<Read> {
+        Ok(self.collection_names.read(self.db())?)
     }
 
     /// The row of the collection `id` in the snapshot `collections` was opened in, or `None` where none stands there:
-    /// one point read. `seen` is what [`Self::removals_seen`] answered before that snapshot was opened (module
-    /// documentation).
+    /// one point read. `seen` is that snapshot's own ([`Read::seen`], module documentation).
     pub(crate) fn row_by_id_in(
         &self,
         collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
@@ -235,11 +270,10 @@ impl Engine {
     /// Oplog entries carry the id, not the name, so any consumer of the log needs this to decide whether an entry is
     /// interesting. One point read, whatever the number of collections, and none for an id that no longer stands.
     pub fn collection_by_id(&self, id: CollectionId) -> Result<Option<CollectionMeta>> {
-        let seen = self.removals_seen();
-        let txn = self.db().begin_read()?;
+        let txn = self.newest_read()?;
         #[cfg(test)]
         seam::opened(self);
-        self.row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, seen, id)
+        self.row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, txn.seen(), id)
     }
 
     /// Whether an entry of the collection `id` can be the embedding worker's to act on: `false` only where nothing
@@ -304,12 +338,25 @@ pub(crate) mod seam {
     type Step = Box<dyn FnOnce(&crate::Engine)>;
 
     thread_local! {
+        static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
     }
 
     /// Run `step` once, in the next [`crate::Engine::collection_by_id`] of this thread, after its snapshot is open.
     pub(crate) fn after_the_snapshot(step: impl FnOnce(&crate::Engine) + 'static) {
         STEP.with(|held| *held.borrow_mut() = Some(Box::new(step)));
+    }
+
+    /// Run `step` once, in the next [`super::CollectionNames::read`] of this thread, after its count is taken and before its
+    /// snapshot is opened.
+    pub(crate) fn between_the_count_and_the_snapshot(step: impl FnOnce() + 'static) {
+        BETWEEN.with(|held| *held.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn counted() {
+        if let Some(step) = BETWEEN.with(|held| held.borrow_mut().take()) {
+            step();
+        }
     }
 
     pub(super) fn opened(engine: &crate::Engine) {

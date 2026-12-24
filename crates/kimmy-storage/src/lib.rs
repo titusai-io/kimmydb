@@ -56,6 +56,9 @@ mod empty_collector;
 mod empty_cutoff;
 mod ended_marks;
 mod field_write;
+mod flushed_reads;
+#[cfg(test)]
+mod flushed_reads_tests;
 pub mod health;
 pub mod hold_meter;
 pub mod index;
