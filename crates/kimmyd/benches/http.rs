@@ -36,7 +36,14 @@
 //! ```bash
 //! cargo bench -p kimmyd --bench http
 //! KIMMY_BENCH_CONCURRENCY=1,8,32,64 KIMMY_BENCH_MS=3000 cargo bench -p kimmyd --bench http
+//! KIMMY_BENCH_PARTS=cluster cargo bench -p kimmyd --bench http
 //! ```
+//!
+//! `KIMMY_BENCH_PARTS` picks from `requests` (the matrix above), `collections`
+//! (a load on a node that holds 200 collections, with the node's CPU during it
+//! and just after), `large` (a dataset larger than the page cache) and
+//! `cluster` (three nodes: how soon a write is readable on both peers, and how
+//! fast a member that was away catches up). All four by default.
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -47,10 +54,22 @@ use serde_json::{Value, json};
 
 const ROOT_PASSWORD: &str = "bench-root-password";
 const JWT_SECRET: &str = "a-bench-secret-long-enough-to-be-accepted";
+const CLUSTER_SECRET: &str = "a-bench-cluster-secret-long-enough-to-be-accepted";
 /// Documents seeded before reads are measured.
 const SEED: usize = 10_000;
 /// Requests each cell throws away before the clock starts.
 const WARMUP: usize = 200;
+/// Documents in the dataset that does not fit the page cache: 4 KiB each, so
+/// about 400 MiB of documents and as much again of their log, against a default
+/// cache of 256 MiB.
+const LARGE: usize = 100_000;
+/// Collections on the node the `collections` part loads.
+const COLLECTIONS: usize = 200;
+/// Documents written while a member is away, for it to catch up on.
+const MISSED: usize = 100_000;
+
+/// The first id of the documents seeded for the delete cell now running.
+static DELETES_FROM: AtomicUsize = AtomicUsize::new(0);
 
 // A port chosen below the ephemeral range, as the harnesses choose theirs: a
 // port the kernel handed out for an ephemeral bind and then released could be
@@ -62,11 +81,35 @@ mod ports;
 struct Node {
     child: Child,
     base: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Node {
     fn spawn(tls: bool) -> Node {
+        Self::spawn_with(tls, "")
+    }
+
+    /// Three members that name each other as seeds.
+    fn spawn_cluster() -> [Node; 3] {
+        let ports = [ports::choose(), ports::choose(), ports::choose()];
+        std::array::from_fn(|me| {
+            let seeds: Vec<String> = (0..3)
+                .filter(|peer| *peer != me)
+                .map(|peer| format!("\"127.0.0.1:{}\"", ports[peer]))
+                .collect();
+            Self::spawn_with(
+                false,
+                &format!(
+                    "\n[cluster]\nenabled = true\nbind = \"127.0.0.1:{}\"\nseeds = [{}]\n\
+                     cluster_secret = \"{CLUSTER_SECRET}\"\n",
+                    ports[me],
+                    seeds.join(", "),
+                ),
+            )
+        })
+    }
+
+    fn spawn_with(tls: bool, more_config: &str) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let port = ports::choose();
         let mut tls_block = String::new();
@@ -97,24 +140,47 @@ data_dir = "{data}"
 
 [auth]
 jwt_secret = "{JWT_SECRET}"
-{tls_block}"#,
+{tls_block}{more_config}"#,
             data = dir.path().join("data").display(),
         );
         let config_path = dir.path().join("kimmy.toml");
         std::fs::write(&config_path, config).unwrap();
 
+        let scheme = if tls { "https" } else { "http" };
+        let child = Self::start(&dir);
+        Node { child, base: format!("{scheme}://localhost:{port}"), dir }
+    }
+
+    fn start(dir: &tempfile::TempDir) -> Child {
         let log = std::fs::File::create(dir.path().join("node.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_kimmyd"))
+        Command::new(env!("CARGO_BIN_EXE_kimmyd"))
             .arg("--config")
-            .arg(&config_path)
+            .arg(dir.path().join("kimmy.toml"))
             .env("KIMMY_ROOT_PASSWORD", ROOT_PASSWORD)
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
-            .expect("spawning kimmyd");
+            .expect("spawning kimmyd")
+    }
 
-        let scheme = if tls { "https" } else { "http" };
-        Node { child, base: format!("{scheme}://localhost:{port}"), _dir: dir }
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The same node again, on the store it left.
+    fn restart(&mut self) {
+        self.child = Self::start(&self.dir);
+    }
+
+    /// The CPU time the node has used so far, where `/proc` says.
+    fn cpu(&self) -> Option<Duration> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).ok()?;
+        // After the command's name, which may hold spaces: user and system time
+        // are the 12th and 13th fields from there, in ticks of 10 ms.
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+        Some(Duration::from_millis(ticks * 10))
     }
 
     fn url(&self, path: &str) -> String {
@@ -124,8 +190,7 @@ jwt_secret = "{JWT_SECRET}"
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -134,8 +199,8 @@ struct Measurement {
     scenario: &'static str,
     /// Carried from the scenario so the report can separate reads from writes.
     /// Averaging them together would hide the finding: reads scale with
-    /// clients and writes cannot, because redb has one writer.
-    writes: bool,
+    /// clients and writes share one writer.
+    kind: Kind,
     transport: &'static str,
     concurrency: usize,
     requests: usize,
@@ -168,66 +233,115 @@ fn ms(d: Duration) -> String {
 #[derive(Clone)]
 struct Scenario {
     name: &'static str,
-    method: reqwest::Method,
-    /// Given the node's base URL and a per-request sequence number, the URL
-    /// and body to send. Takes the base rather than the node so a worker needs
-    /// nothing but a string — the child process belongs to the harness.
-    build: fn(&str, usize) -> (String, Option<Value>),
-    /// Whether repeating it writes. Writes are reported separately because
-    /// redb has a single writer: concurrency cannot help them, and averaging
-    /// them together with reads would hide exactly that.
-    writes: bool,
+    /// Given the node's base URL and a per-request sequence number, the method,
+    /// URL and body to send. Takes the base rather than the node so a worker
+    /// needs nothing but a string — the child process belongs to the harness.
+    build: fn(&str, usize) -> (reqwest::Method, String, Option<Value>),
+    kind: Kind,
+}
+
+/// What a scenario does, which is the table it is reported in.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Read,
+    Write,
+    /// A write that uses its document up, so each cell is given its own.
+    Delete,
+    Mixed,
 }
 
 fn scenarios() -> Vec<Scenario> {
     vec![
-        Scenario {
-            name: "point read",
-            method: reqwest::Method::GET,
-            build: |base, i| (format!("{base}/v1/db/bench/coll/docs/docs/{}", i % SEED), None),
-            writes: false,
-        },
+        Scenario { name: "point read", build: point_read, kind: Kind::Read },
         Scenario {
             name: "find, page of 100",
-            method: reqwest::Method::POST,
             build: |base, _| {
                 (
+                    reqwest::Method::POST,
                     format!("{base}/v1/db/bench/coll/docs/find"),
                     Some(json!({ "filter": { "qty": { "$gte": 0 } }, "limit": 100 })),
                 )
             },
-            writes: false,
+            kind: Kind::Read,
         },
         Scenario {
             name: "count, whole collection",
-            method: reqwest::Method::POST,
             build: |base, _| {
-                (format!("{base}/v1/db/bench/coll/docs/count"), Some(json!({ "filter": {} })))
+                (
+                    reqwest::Method::POST,
+                    format!("{base}/v1/db/bench/coll/docs/count"),
+                    Some(json!({ "filter": {} })),
+                )
             },
-            writes: false,
+            kind: Kind::Read,
         },
         Scenario {
             name: "insert one",
-            method: reqwest::Method::POST,
             build: |base, i| {
                 (
+                    reqwest::Method::POST,
                     format!("{base}/v1/db/bench/coll/writes/docs"),
                     Some(document(1_000_000 + i as i64)),
                 )
             },
-            writes: true,
+            kind: Kind::Write,
         },
         Scenario {
             name: "bulk insert 100",
-            method: reqwest::Method::POST,
             build: |base, i| {
                 let first = 10_000_000 + (i as i64) * 100;
                 let batch: Vec<Value> = (0..100).map(|n| document(first + n)).collect();
-                (format!("{base}/v1/db/bench/coll/writes/bulk"), Some(json!(batch)))
+                (
+                    reqwest::Method::POST,
+                    format!("{base}/v1/db/bench/coll/writes/bulk"),
+                    Some(json!(batch)),
+                )
             },
-            writes: true,
+            kind: Kind::Write,
+        },
+        Scenario { name: "replace one", build: replace, kind: Kind::Write },
+        Scenario {
+            name: "replace one, always the same document",
+            build: |base, i| {
+                let mut body = document(0);
+                body["qty"] = json!(i);
+                (
+                    reqwest::Method::PUT,
+                    format!("{base}/v1/db/bench/coll/updates/docs/0"),
+                    Some(body),
+                )
+            },
+            kind: Kind::Write,
+        },
+        Scenario {
+            name: "delete one",
+            build: |base, i| {
+                let id = DELETES_FROM.load(Ordering::Relaxed) + i;
+                (
+                    reqwest::Method::DELETE,
+                    format!("{base}/v1/db/bench/coll/deletes/docs/{id}"),
+                    None,
+                )
+            },
+            kind: Kind::Delete,
+        },
+        Scenario {
+            name: "three point reads to one replace",
+            build: |base, i| if i % 4 == 0 { replace(base, i) } else { point_read(base, i) },
+            kind: Kind::Mixed,
         },
     ]
+}
+
+fn point_read(base: &str, i: usize) -> (reqwest::Method, String, Option<Value>) {
+    (reqwest::Method::GET, format!("{base}/v1/db/bench/coll/docs/docs/{}", i % SEED), None)
+}
+
+fn replace(base: &str, i: usize) -> (reqwest::Method, String, Option<Value>) {
+    let id = i % SEED;
+    let mut body = document(id as i64);
+    body["qty"] = json!(i);
+    (reqwest::Method::PUT, format!("{base}/v1/db/bench/coll/updates/docs/{id}"), Some(body))
 }
 
 /// A document of a size a real application might store — the same shape the
@@ -270,23 +384,38 @@ async fn login(client: &reqwest::Client, node: &Node) -> String {
 }
 
 async fn seed(client: &reqwest::Client, node: &Node, token: &str) {
-    for coll in ["docs", "writes"] {
-        let res = client
-            .post(node.url("/v1/db/bench/collections"))
-            .bearer_auth(token)
-            .json(&json!({ "name": coll }))
-            .send()
-            .await
-            .expect("creating a collection");
-        assert!(res.status().is_success(), "creating {coll}: {}", res.status());
+    for coll in ["docs", "writes", "updates", "deletes"] {
+        create(client, node, token, coll).await;
     }
+    load(client, node, token, "docs", 0..SEED, document).await;
+    load(client, node, token, "updates", 0..SEED, document).await;
+}
 
-    // In batches, because seeding 10,000 documents one at a time is minutes of
-    // commits and none of it is what is being measured.
-    for chunk in (0..SEED as i64).collect::<Vec<_>>().chunks(500) {
-        let batch: Vec<Value> = chunk.iter().map(|i| document(*i)).collect();
+async fn create(client: &reqwest::Client, node: &Node, token: &str, coll: &str) {
+    let res = client
+        .post(node.url("/v1/db/bench/collections"))
+        .bearer_auth(token)
+        .json(&json!({ "name": coll }))
+        .send()
+        .await
+        .expect("creating a collection");
+    assert!(res.status().is_success(), "creating {coll}: {}", res.status());
+}
+
+/// Store the documents `ids` name. In batches, because one at a time is minutes
+/// of commits and none of it is what is being measured.
+async fn load(
+    client: &reqwest::Client,
+    node: &Node,
+    token: &str,
+    coll: &str,
+    ids: std::ops::Range<usize>,
+    document: fn(i64) -> Value,
+) {
+    for chunk in ids.collect::<Vec<_>>().chunks(500) {
+        let batch: Vec<Value> = chunk.iter().map(|i| document(*i as i64)).collect();
         let res = client
-            .post(node.url("/v1/db/bench/coll/docs/bulk"))
+            .post(node.url(&format!("/v1/db/bench/coll/{coll}/bulk")))
             .bearer_auth(token)
             .json(&batch)
             .send()
@@ -306,12 +435,20 @@ async fn measure(
     concurrency: usize,
     duration: Duration,
 ) -> Measurement {
+    if scenario.kind == Kind::Delete {
+        // More than the cell can use: a delete that finds nothing is not a delete.
+        let enough = WARMUP * 2 + 20 * duration.as_millis() as usize;
+        let from = DELETES_FROM.load(Ordering::Relaxed) + 1_000_000;
+        load(client, node, token, "deletes", from..from + enough, document).await;
+        DELETES_FROM.store(from, Ordering::Relaxed);
+    }
+
     // Warm-up, discarded. Connection setup, TLS handshakes, the first read of
     // a page from disk and the token cache all land here rather than in the
     // measurement.
     for i in 0..WARMUP {
-        let (url, body) = (scenario.build)(&node.base, i);
-        let mut req = client.request(scenario.method.clone(), url).bearer_auth(token);
+        let (method, url, body) = (scenario.build)(&node.base, i);
+        let mut req = client.request(method, url).bearer_auth(token);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -333,8 +470,8 @@ async fn measure(
             let mut latencies = Vec::new();
             while Instant::now() < deadline {
                 let i = counter.fetch_add(1, Ordering::Relaxed);
-                let (url, body) = (scenario.build)(&base, i);
-                let mut req = client.request(scenario.method.clone(), url).bearer_auth(&token);
+                let (method, url, body) = (scenario.build)(&base, i);
+                let mut req = client.request(method, url).bearer_auth(&token);
                 if let Some(body) = body {
                     req = req.json(&body);
                 }
@@ -366,7 +503,7 @@ async fn measure(
 
     Measurement {
         scenario: scenario.name,
-        writes: scenario.writes,
+        kind: scenario.kind,
         transport,
         concurrency,
         requests: latencies.len(),
@@ -378,11 +515,18 @@ async fn measure(
 fn report(measurements: &[Measurement]) {
     // Reads and writes in separate tables rather than one, because they answer
     // different questions: how far reads scale, and where writes stop.
-    for (writes, heading) in [(false, "Reads"), (true, "Writes")] {
+    for (kinds, heading) in [
+        (&[Kind::Read][..], "Reads"),
+        (&[Kind::Write, Kind::Delete][..], "Writes"),
+        (&[Kind::Mixed][..], "Reads and writes together"),
+    ] {
+        if !measurements.iter().any(|m| kinds.contains(&m.kind)) {
+            continue;
+        }
         println!("\n### {heading}\n");
         println!("| Scenario | Transport | Clients | req/s | p50 ms | p95 ms | p99 ms |");
         println!("|---|---|---:|---:|---:|---:|---:|");
-        for m in measurements.iter().filter(|m| m.writes == writes) {
+        for m in measurements.iter().filter(|m| kinds.contains(&m.kind)) {
             println!(
                 "| {} | {} | {} | **{:.0}** | {} | {} | {} |",
                 m.scenario,
@@ -417,24 +561,47 @@ async fn main() {
     );
     println!("  the load generator shares this machine with the server");
 
+    let parts = std::env::var("KIMMY_BENCH_PARTS")
+        .unwrap_or_else(|_| "requests,collections,large,cluster".to_string());
+    let part = |name: &str| parts.split(',').any(|p| p.trim() == name);
+    let most = concurrencies.iter().copied().max().unwrap_or(1);
+
+    if part("requests") {
+        requests(&concurrencies, duration).await;
+    }
+    if part("collections") {
+        many_collections(most, duration).await;
+    }
+    if part("large") {
+        larger_than_the_cache(&concurrencies, duration).await;
+    }
+    if part("cluster") {
+        cluster().await;
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        // The certificate is generated per run, so trusting it by name is not
+        // possible and not the point: this measures the cost of TLS, not of a PKI.
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("a client")
+}
+
+/// Every scenario, over plaintext and over TLS.
+async fn requests(concurrencies: &[usize], duration: Duration) {
     let mut measurements = Vec::new();
 
     for (tls, transport) in [(false, "plaintext"), (true, "TLS")] {
         let node = Node::spawn(tls);
-        let client = reqwest::Client::builder()
-            // The certificate is generated per run, so trusting it by name is
-            // not possible and not the point: this measures the cost of TLS,
-            // not of a PKI.
-            .danger_accept_invalid_certs(true)
-            .build()
-            .expect("a client");
-
+        let client = client();
         wait_ready(&client, &node).await;
         let token = login(&client, &node).await;
         seed(&client, &node, &token).await;
 
         for scenario in scenarios() {
-            for &concurrency in &concurrencies {
+            for &concurrency in concurrencies {
                 measurements.push(
                     measure(&client, &node, &token, &scenario, transport, concurrency, duration)
                         .await,
@@ -465,11 +632,228 @@ async fn main() {
         writes.clone().max_by_key(|m| (m.transport == "plaintext", m.concurrency)),
     ) {
         println!(
-            "writes do not: {:.0}/s at 1 client → {:.0}/s at {} — one redb writer, and \
-             concurrency queues rather than parallelizes",
+            "writes share commits: {:.0}/s at 1 client → {:.0}/s at {} — one redb writer, so \
+             they gain only by going to the disk together",
             one.per_second(),
             many.per_second(),
             many.concurrency,
         );
+    }
+}
+
+/// Bulk inserts into one collection, on a node that holds two collections and on
+/// one that holds [`COLLECTIONS`]. What a write costs must not depend on how many
+/// collections it is not for, and that shows in the node's CPU before it shows in
+/// the rate: a background worker behind the load is still busy when it ends.
+async fn many_collections(concurrency: usize, duration: Duration) {
+    println!("\n### Collections the load is not for\n");
+    println!(
+        "| Collections | Scenario | Clients | req/s | node CPU, cores | \
+         cores in the 2 s after |"
+    );
+    println!("|---:|---|---:|---:|---:|---:|");
+    for collections in [2, COLLECTIONS] {
+        let node = Node::spawn(false);
+        let client = client();
+        wait_ready(&client, &node).await;
+        let token = login(&client, &node).await;
+        create(&client, &node, &token, "writes").await;
+        for n in 1..collections {
+            create(&client, &node, &token, &format!("other-{n}")).await;
+        }
+        for scenario in scenarios() {
+            if !["insert one", "bulk insert 100"].contains(&scenario.name) {
+                continue;
+            }
+            let (cpu, at) = (node.cpu(), Instant::now());
+            let m = measure(&client, &node, &token, &scenario, "plaintext", concurrency, duration)
+                .await;
+            let during = cores(cpu, node.cpu(), at.elapsed());
+            let (cpu, at) = (node.cpu(), Instant::now());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let after = cores(cpu, node.cpu(), at.elapsed());
+            println!(
+                "| {collections} | {} | {concurrency} | **{:.0}** | {during} | {after} |",
+                m.scenario,
+                m.per_second(),
+            );
+        }
+    }
+}
+
+fn cores(from: Option<Duration>, to: Option<Duration>, over: Duration) -> String {
+    match (from, to) {
+        (Some(from), Some(to)) => {
+            format!("{:.2}", to.saturating_sub(from).as_secs_f64() / over.as_secs_f64())
+        }
+        _ => "not known".to_string(),
+    }
+}
+
+/// Reads and replaces spread over a dataset larger than the page cache.
+async fn larger_than_the_cache(concurrencies: &[usize], duration: Duration) {
+    /// An id far from the last one: neighbours share a page, and would be read
+    /// from the cache whatever its size.
+    fn scattered(i: usize) -> usize {
+        i.wrapping_mul(2_654_435_761) % LARGE
+    }
+    fn large(id: i64) -> Value {
+        // Varied, so that nothing on the way to the disk can shrink it.
+        let mut state = id as u64 + 1;
+        let text: String = (0..4_096 / 16)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_041);
+                format!("{state:016x}")
+            })
+            .collect();
+        json!({ "_id": id, "text": text })
+    }
+
+    let node = Node::spawn(false);
+    let client = client();
+    wait_ready(&client, &node).await;
+    let token = login(&client, &node).await;
+    create(&client, &node, &token, "large").await;
+    let at = Instant::now();
+    load(&client, &node, &token, "large", 0..LARGE, large).await;
+    println!("\n### A dataset larger than the page cache");
+    println!("\n{LARGE} documents of 4 KiB, stored in {:.1} s", at.elapsed().as_secs_f64());
+
+    let mut measurements = Vec::new();
+    for scenario in [
+        Scenario {
+            name: "point read, any of the large set",
+            build: |base, i| {
+                let id = scattered(i);
+                (reqwest::Method::GET, format!("{base}/v1/db/bench/coll/large/docs/{id}"), None)
+            },
+            kind: Kind::Read,
+        },
+        Scenario {
+            name: "replace one, any of the large set",
+            build: |base, i| {
+                let id = scattered(i);
+                let mut body = large((LARGE + i) as i64);
+                body["_id"] = json!(id);
+                (
+                    reqwest::Method::PUT,
+                    format!("{base}/v1/db/bench/coll/large/docs/{id}"),
+                    Some(body),
+                )
+            },
+            kind: Kind::Write,
+        },
+    ] {
+        for &concurrency in concurrencies {
+            measurements.push(
+                measure(&client, &node, &token, &scenario, "plaintext", concurrency, duration)
+                    .await,
+            );
+        }
+    }
+    report(&measurements);
+}
+
+/// Three members: how soon a write is readable on both peers, and how fast a
+/// member that was away catches up.
+async fn cluster() {
+    const WRITES: usize = 300;
+
+    let mut nodes = Node::spawn_cluster();
+    let client = client();
+    let mut tokens = Vec::new();
+    for node in &nodes {
+        wait_ready(&client, node).await;
+        tokens.push(login(&client, node).await);
+    }
+    create(&client, &nodes[0], &tokens[0], "docs").await;
+    load(&client, &nodes[0], &tokens[0], "docs", 0..100, document).await;
+    for peer in 1..3 {
+        until_it_holds(&client, &nodes[peer], &tokens[peer], 100).await;
+    }
+
+    let (mut sent, mut acknowledged) = (Vec::new(), Vec::new());
+    for n in 0..WRITES {
+        let id = 1_000 + n;
+        let readers: Vec<_> = (1..3)
+            .map(|peer| {
+                let (client, token) = (client.clone(), tokens[peer].clone());
+                let url = nodes[peer].url(&format!("/v1/db/bench/coll/docs/docs/{id}"));
+                tokio::spawn(async move {
+                    loop {
+                        let answer = client.get(&url).bearer_auth(&token).send().await;
+                        if answer.is_ok_and(|res| res.status().is_success()) {
+                            return Instant::now();
+                        }
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
+                })
+            })
+            .collect();
+        let at = Instant::now();
+        let res = client
+            .post(nodes[0].url("/v1/db/bench/coll/docs/docs"))
+            .bearer_auth(&tokens[0])
+            .json(&document(id as i64))
+            .send()
+            .await
+            .expect("a write");
+        assert!(res.status().is_success(), "a write: {}", res.status());
+        let acked = Instant::now();
+        let mut both = acked;
+        for reader in readers {
+            both = both.max(reader.await.expect("a reader"));
+        }
+        sent.push(both - at);
+        acknowledged.push(both - acked);
+        // Spaced, so each is a round of its own: writes close together share one.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("\n### Three members\n");
+    println!("| A write readable on both peers | p50 ms | p95 ms | p99 ms |");
+    println!("|---|---:|---:|---:|");
+    for (from, mut all) in
+        [("after the request was sent", sent), ("after its answer", acknowledged)]
+    {
+        all.sort_unstable();
+        let at = |p: f64| ms(all[((all.len() as f64 - 1.0) * p).round() as usize]);
+        println!("| {from} | {} | {} | {} |", at(0.50), at(0.95), at(0.99));
+    }
+
+    // The member is killed, as one that lost its power is, and the others go on.
+    nodes[2].stop();
+    load(&client, &nodes[0], &tokens[0], "docs", 1_000_000..1_000_000 + MISSED, document).await;
+    until_it_holds(&client, &nodes[1], &tokens[1], 100 + WRITES + MISSED).await;
+    nodes[2].restart();
+    let at = Instant::now();
+    until_it_holds(&client, &nodes[2], &tokens[2], 100 + WRITES + MISSED).await;
+    let took = at.elapsed().as_secs_f64();
+    println!(
+        "\na member started again {MISSED} documents behind held them all after {took:.1} s \
+         ({:.0} documents/s, its start included)",
+        MISSED as f64 / took,
+    );
+}
+
+async fn until_it_holds(client: &reqwest::Client, node: &Node, token: &str, documents: usize) {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        // An error is a node that is still starting, or has yet to hear of the
+        // collection.
+        if let Ok(res) = client
+            .post(node.url("/v1/db/bench/coll/docs/count"))
+            .bearer_auth(token)
+            .json(&json!({ "filter": {} }))
+            .send()
+            .await
+            && res.status().is_success()
+        {
+            let body: Value = res.json().await.expect("a count");
+            if body["count"].as_u64() == Some(documents as u64) {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "the member never held {documents} documents");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
