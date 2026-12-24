@@ -188,7 +188,15 @@ pub async fn watch_collection(
     };
 
     let (scope, semantic_ctx) = if let Some(input) = semantic_input {
-        let Some(vec_config) = meta.vector.clone() else {
+        // A configuration that only the newest state has is waited for, as a name is.
+        let vec_config = match meta.vector.clone() {
+            Some(config) => Some(config),
+            None => {
+                crate::vectors::shadow_to_follow(&state, &db, &coll)?;
+                crate::exec::collection_to_follow(&state, &db, &coll)?.vector
+            }
+        };
+        let Some(vec_config) = vec_config else {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector configuration; configure vectors before \
                  creating a semantic subscription"
@@ -1467,12 +1475,14 @@ mod tests {
             "flushed_document",
             "flushed_resolve",
             "flushed_vectors",
+            "for_each_flushed_doc_or_undecodable",
             "held_stamps_through",
             "made_visible_at",
             "position_and_witnessed",
             "present_retention_pass",
             "resume_verdict",
             "shown_for_delivery",
+            "wait_until_what_is_visible_is_flushed",
             "watch",
             "webhook_collection_view",
             "webhook_standing_stages",
@@ -1480,15 +1490,15 @@ mod tests {
             "witnessed_vector",
             "arrival_of",
         ];
-        // This member's own records of what it delivered: a subscription, its progress, a stored cursor. A record that a
-        // crash takes back is of a delivery it then makes again.
+        // This member's own records of what it delivered: the progress of a subscription, a stored cursor. A record that a
+        // crash takes back is of a delivery it then makes again. A subscription is not one: it is what a client asked for,
+        // and a pass reads it by `for_each_flushed_doc_or_undecodable`, and here only whether it still stands.
         const OWN_RECORDS: &[&str] = &[
             "create_system_collection",
             "delete",
             "document_stamp",
             "for_each_doc",
             "for_each_doc_after",
-            "for_each_doc_or_undecodable",
             "get",
             "get_collection",
             "insert",
@@ -1497,6 +1507,12 @@ mod tests {
         ];
         // Ahead of the flushed state, these refuse a token or have a receiver read again.
         const AHEAD_IS_SAFE: &[&str] = &["oplog_collected", "state_held"];
+        // What a scrape counts, of the state as it stands.
+        const FIGURES: &[&str] = &["for_each_doc_or_undecodable"];
+        // Requests about subscriptions, which ask of the state as it stands, as any request does. A registration reads the
+        // collection, its removal time and the version vector for the seed that it writes, and its commit takes whatever
+        // they told of to the disk with it.
+        const REQUESTS: &[&str] = &["create_collection", "removal_time", "version_vector"];
         // Of the process and not of the store.
         const NO_STATE: &[&str] = &["as_ref", "halt_watch", "node_id", "origin", "rewind_origin"];
 
@@ -1504,7 +1520,9 @@ mod tests {
             ("watch.rs", include_str!("watch.rs")),
             ("dispatch.rs", include_str!("dispatch.rs")),
             ("durable_cursors.rs", include_str!("durable_cursors.rs")),
+            ("webhooks.rs", include_str!("webhooks.rs")),
         ] {
+            let requests = file == "webhooks.rs";
             let production = source.split("\nmod tests {").next().unwrap();
             let production = production.split("\npub(crate) mod tests {").next().unwrap();
             let code: String = production
@@ -1522,15 +1540,16 @@ mod tests {
                 asked += 1;
                 let name = &rest[..end];
                 assert!(
-                    [FLUSHED, OWN_RECORDS, AHEAD_IS_SAFE, NO_STATE]
+                    [FLUSHED, OWN_RECORDS, AHEAD_IS_SAFE, FIGURES, NO_STATE]
                         .iter()
-                        .any(|list| list.contains(&name)),
+                        .any(|list| list.contains(&name))
+                        || (requests && REQUESTS.contains(&name)),
                     "{file} asks the engine for `{name}`: of flushed state, or why not?"
                 );
             }
             assert!(asked > 5, "premise: {file} asks the engine, {asked}");
             assert!(
-                !code.contains("exec::collection("),
+                requests || !code.contains("exec::collection("),
                 "{file} resolves a name in the newest state"
             );
             // The one collection these files find by name in the newest state is their own.

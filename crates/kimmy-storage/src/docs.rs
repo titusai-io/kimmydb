@@ -633,13 +633,26 @@ impl Engine {
         &self,
         coll: &CollectionMeta,
         scope: WalkScope,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<Document>) -> Result<bool>,
+    {
+        self.for_each_doc_or_undecodable_in(&self.db().begin_read()?, coll, scope, f)
+    }
+
+    /// [`Engine::for_each_doc_or_undecodable`] in `txn`.
+    pub(crate) fn for_each_doc_or_undecodable_in<F>(
+        &self,
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        scope: WalkScope,
         mut f: F,
     ) -> Result<()>
     where
         F: FnMut(&[u8], Option<Document>) -> Result<bool>,
     {
-        let txn = self.db().begin_read()?;
-        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        let docs = open_walk_table(txn, tables::DOCS, self.walk(scope))?;
         for entry in docs.range(doc_range_after(coll.id, None))? {
             let (key, value) = entry?;
             // not a row: a record this walk has read, reported as undecodable.

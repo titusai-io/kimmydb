@@ -42,7 +42,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "docs::Engine::collection_doc_bytes_in",
     // The collections table, read whole to find the stages that stand: the unbound stages' measure, which serves no client.
     "unbound_stages::stage_physicals_in",
-    "docs::Engine::for_each_doc_or_undecodable",
+    "docs::Engine::for_each_doc_or_undecodable_in",
     "docs::Engine::for_each_version_after",
     // Summary worker coverage scans of live documents with full RecordView metadata.
     "summaries::Engine::for_each_doc_view",
@@ -984,6 +984,11 @@ const DELEGATES: &[(&str, &str)] = &[
     ("docs::Engine::for_each_doc", "Engine::for_each_doc_after"),
     ("docs::Engine::live_unique_violations", "Engine::live_unique_violations_from_table"),
     ("docs::Engine::for_each_doc_after", "Engine::for_each_record_after"),
+    ("docs::Engine::for_each_doc_or_undecodable", "Engine::for_each_doc_or_undecodable_in"),
+    (
+        "flushed_reads::Engine::for_each_flushed_doc_or_undecodable",
+        "Engine::for_each_doc_or_undecodable_in",
+    ),
     // The stamp-only form of the walk that hands the visitor each document's version identity.
     ("docs::Engine::for_each_record_after", "Engine::for_each_version_after"),
     ("docs::Engine::count", "Engine::for_each_doc"),

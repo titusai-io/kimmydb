@@ -821,7 +821,7 @@ mod tests {
                     Ok(true)
                 })
             }),
-            // covers: docs::Engine::for_each_doc_or_undecodable
+            // covers: docs::Engine::for_each_doc_or_undecodable_in
             ("for_each_doc_or_undecodable", |e, c| {
                 e.for_each_doc_or_undecodable(c, WalkScope::Request, |_, _| Ok(true))
             }),

@@ -692,6 +692,7 @@ enum AtomicPutOutcome {
     },
     NotFound,
     Invalidated(CursorInvalidation),
+    CollectionChanged,
 }
 
 /// Create, advance, or quiet-topic refresh a durable cursor
@@ -704,6 +705,28 @@ pub fn put(
     name: &str,
     request: &PutCursorRequest,
 ) -> Result<Value, ApiError> {
+    loop {
+        if let Some(answer) =
+            put_unless_the_collection_changed(state, auth, db, coll, name, request)?
+        {
+            return Ok(answer);
+        }
+        // What changed it may not be flushed yet, and the collection is looked up in flushed state.
+        state.engine.wait_until_what_is_visible_is_flushed()?;
+    }
+}
+
+/// [`put`], or `None` with nothing written where the collection the cursor was judged by is not the one that stands
+/// when the write has the writer: dropped, made again, or changed in between. A refresh would carry the cursor past a
+/// drop that its client was never told of.
+fn put_unless_the_collection_changed(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    name: &str,
+    request: &PutCursorRequest,
+) -> Result<Option<Value>, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
     if db == CURSORS_DB && coll == CURSORS_COLLECTION {
@@ -793,6 +816,15 @@ pub fn put(
 
     // Step 2: Single atomic read-modify-write inside `write_batch`.
     let outcome = state.engine.write_batch(WriterHolder::Write, |scope| {
+        // Under the writer this is answered of the newest state, which the commit takes to the disk with it.
+        match state.engine.flushed_resolve(db, coll) {
+            Ok(standing) if standing.meta == collection => {}
+            Ok(_)
+            | Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                ..
+            })) => return Ok(AtomicPutOutcome::CollectionChanged),
+            Err(e) => return Err(e),
+        }
         if let Some(key) = own_rewind {
             let rid = rewind_doc_id(key);
             if scope.get(&cursors_meta, &DocId::String(rid.clone()))?.is_none() {
@@ -992,6 +1024,7 @@ pub fn put(
     })?;
 
     match outcome {
+        AtomicPutOutcome::CollectionChanged => Ok(None),
         AtomicPutOutcome::NotFound => {
             Err(ApiError::not_found(format!("durable cursor {name:?} not found on {db}.{coll}")))
         }
@@ -1028,7 +1061,7 @@ pub fn put(
             if let Some(reason) = invalidation {
                 out["invalidationReason"] = json!(reason.as_str());
             }
-            Ok(out)
+            Ok(Some(out))
         }
     }
 }

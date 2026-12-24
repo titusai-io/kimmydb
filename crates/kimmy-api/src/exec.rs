@@ -278,7 +278,7 @@ pub fn collection(state: &SharedState, db: &str, coll: &str) -> Result<Collectio
 }
 
 /// [`collection`] in flushed state (ADR-303): for a request that goes on to read the log under the name, as a stream
-/// does, or a durable cursor. What a client was answered is flushed, so it finds its own changes of the name here.
+/// does, or a durable cursor. A name that only the newest state has is waited for.
 pub(crate) fn collection_to_follow(
     state: &SharedState,
     db: &str,
@@ -348,7 +348,7 @@ fn collection_via(
     let resolved = match to {
         For::Reading => state.engine.resolve(db, coll),
         For::Writing => state.engine.resolve_for_write(db, coll),
-        For::Following => state.engine.flushed_resolve(db, coll),
+        For::Following => state.engine.resolve_to_follow(db, coll),
     };
     match resolved {
         // A vector shadow is not read by its name while the walk over what its vectors were made from is owed, or

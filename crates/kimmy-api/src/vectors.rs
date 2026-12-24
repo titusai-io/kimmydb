@@ -1687,7 +1687,7 @@ pub(crate) fn shadow_to_follow(
     db: &str,
     coll: &str,
 ) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
-    Ok(state.engine.flushed_vector_collection(db, coll)?)
+    Ok(state.engine.vector_collection_to_follow(db, coll)?)
 }
 
 /// Embed query text once against `config`'s server-side provider, applying `query_prefix` and

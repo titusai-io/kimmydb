@@ -98,6 +98,10 @@ impl FlushedReads {
     }
 }
 
+fn is_absent<T>(found: &Result<T>) -> bool {
+    matches!(found, Err(crate::StorageError::Core(kimmy_core::Error::CollectionNotFound { .. })))
+}
+
 /// A number of this thread's own, never 0.
 fn this_thread() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -146,10 +150,45 @@ impl Engine {
     }
 
     /// [`Self::resolve`] in flushed state: for whoever goes on to read the log under the name, so that the name and what
-    /// is read under it are of one state, or the name of an earlier one. A client that was answered its own change of the
-    /// name finds it here: it was answered after the flush.
+    /// is read under it are of one state, or the name of an earlier one.
     pub fn flushed_resolve(&self, db: &str, name: &str) -> Result<Resolved> {
         self.resolve_in(&*self.consumer_read()?, db, name)
+    }
+
+    /// [`Self::flushed_resolve`] for a request. A client that was answered its own change of the name was answered after
+    /// the flush. It can also have learned of a collection that another request, or another member, has only just made:
+    /// its own creation was refused because the name exists, or a list showed it. So a name that only the newest state
+    /// has is waited for, not answered as absent.
+    pub fn resolve_to_follow(&self, db: &str, name: &str) -> Result<Resolved> {
+        let found = self.flushed_resolve(db, name);
+        if is_absent(&found) && self.resolve(db, name).is_ok() {
+            self.wait_until_what_is_visible_is_flushed()?;
+            return self.flushed_resolve(db, name);
+        }
+        found
+    }
+
+    /// Every commit that was visible when this was called is on the disk when it returns.
+    pub fn wait_until_what_is_visible_is_flushed(&self) -> Result<()> {
+        let landed = self.flushed_reads.landed.load(Ordering::SeqCst);
+        let flushed = || self.flushed_reads.durable.load(Ordering::SeqCst) >= landed;
+        if flushed() {
+            return Ok(());
+        }
+        crate::engine::blocking(|| self.flush_what_landed(flushed))
+    }
+
+    /// [`Self::for_each_doc_or_undecodable`] in flushed state: for the subscriptions a webhook's pass delivers by.
+    pub fn for_each_flushed_doc_or_undecodable<F>(
+        &self,
+        coll: &CollectionMeta,
+        scope: crate::WalkScope,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<Document>) -> Result<bool>,
+    {
+        self.for_each_doc_or_undecodable_in(&*self.consumer_read()?, coll, scope, f)
     }
 
     /// [`Self::get`] in flushed state: the document an event shows, or is passed over for the want of.
@@ -168,6 +207,23 @@ impl Engine {
             return Ok(None);
         }
         Self::row_in(&txn, db, &kimmy_core::vector_meta::shadow_name(name)).map(Some)
+    }
+
+    /// [`Self::flushed_vector_collection`] for a request: a configuration that only the newest state has is waited for,
+    /// as [`Self::resolve_to_follow`] waits for a name.
+    pub fn vector_collection_to_follow(
+        &self,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<CollectionMeta>> {
+        let found = self.flushed_vector_collection(db, name);
+        if (is_absent(&found) || matches!(found, Ok(None)))
+            && matches!(self.vector_collection(db, name), Ok(Some(_)))
+        {
+            self.wait_until_what_is_visible_is_flushed()?;
+            return self.flushed_vector_collection(db, name);
+        }
+        found
     }
 
     /// What a webhook's receiver is owed of the state this member holds without its changes: the tops
