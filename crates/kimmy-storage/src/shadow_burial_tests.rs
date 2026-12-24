@@ -689,6 +689,7 @@ fn a_stream_opened_on_a_swap_that_is_not_flushed_begins_above_it() {
     use crate::engine::{DurabilityClass, barrier_hooks};
     let w = world();
     let (m, _d) = member_plain(&[&w.first]);
+    m.insert(&m.get_collection(DB, FIRST).unwrap(), doc! { "_id": 1, "text": "staged" }).unwrap();
     let m = std::sync::Arc::new(m);
     m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
     let queued = m.enter_active_writer();
@@ -708,4 +709,43 @@ fn a_stream_opened_on_a_swap_that_is_not_flushed_begins_above_it() {
     let (on, (told, ended)) = out.borrow_mut().take().expect("premise: it shared a flush");
     assert_eq!(on, CollectionId::derive(DB, FIRST), "premise: the name answers from the stage");
     assert_eq!((told, ended), (Vec::new(), None), "CLAIM: nothing that was staged is told");
+}
+
+/// A database or cluster stream keeps what it read of a collection until the register moves, which it does when a swap
+/// lands. What it reads between that and the flush is of the state before the swap, so it is not kept: a stream that kept
+/// it would pass over every later write of the name.
+#[test]
+fn what_a_stream_reads_before_a_swap_is_flushed_is_not_kept() {
+    use crate::engine::{DurabilityClass, barrier_hooks};
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let first = CollectionId::derive(DB, FIRST);
+    for scope in [WatchScope::Database(DB.into()), WatchScope::Cluster] {
+        let w = world();
+        let (m, _d) = member_plain(&[&w.first]);
+        let m = std::sync::Arc::new(m);
+        m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
+        let mut stream = m.watch(scope.clone(), WatchOptions::default()).unwrap();
+        m.insert(&m.get_collection(DB, FIRST).unwrap(), doc! { "_id": 1, "text": "staged" })
+            .unwrap();
+        let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let to = std::rc::Rc::clone(&out);
+        let engine = std::sync::Arc::clone(&m);
+        let queued = m.enter_active_writer();
+        barrier_hooks::at(barrier_hooks::Point::Released, move || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let told = runtime.block_on(all_it_has(&engine, &mut stream));
+            *to.borrow_mut() = Some((stream, told));
+        });
+        window(&m, std::slice::from_ref(&w.bind_first));
+        drop(queued);
+        let (mut stream, told) = out.borrow_mut().take().expect("premise: it shared a flush");
+        assert_eq!(told, (Vec::new(), None), "premise: it passed over what was staged");
+        let orders = m.resolve(DB, "orders").unwrap().meta;
+        assert_eq!(orders.id, first, "premise: the name answers from the stage");
+        // Stamped above the binding, which is ahead of the clock.
+        m.insert(&orders, doc! { "_id": 2, "text": "after the swap" }).unwrap();
+        let (told, ended) = runtime.block_on(all_it_has(&m, &mut stream));
+        assert_eq!((told, ended), (vec![first], None), "CLAIM: {scope:?}: the later write is told");
+    }
 }
