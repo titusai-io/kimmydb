@@ -444,6 +444,7 @@ async fn measure(
     });
     if let Some(end) = deletes_end {
         load(client, node, token, "deletes", NEXT.load(Ordering::Relaxed)..end, document).await;
+        until_idle(node).await;
     }
 
     // Warm-up, discarded. Connection setup, TLS handshakes, the first read of

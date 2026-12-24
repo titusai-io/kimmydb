@@ -2194,7 +2194,8 @@ mod tests {
 
         insert(0..5);
         take_everything();
-        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 5).await;
+        // The collection's creation, and its five documents.
+        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 6).await;
         assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
         insert(5..10);
         peer.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
