@@ -66,9 +66,21 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     (".resolve(", "validator.rs", 1, "a validator's removal: whether one was set"),
     (
         ".flushed_resolve(",
-        "watch.rs",
+        "dispatch.rs",
         1,
-        "which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
+        "the parent a semantic webhook's match is judged by; no vectors",
+    ),
+    (
+        ".flushed_vector_collection(",
+        "dispatch.rs",
+        1,
+        "a semantic webhook opening its parent collection's vector shadow, to follow it; no vectors",
+    ),
+    (
+        ".flushed_resolve(",
+        "watch.rs",
+        2,
+        "whether a semantic stream's configuration still stands; which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
     ),
     (
         ".resolve_for_write(",
@@ -94,7 +106,7 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
         ".vector_collection_to_follow(",
         "vectors.rs",
         1,
-        "a semantic stream or webhook opening its parent collection's vector shadow, to follow it; no vectors",
+        "a semantic stream opening its parent collection's vector shadow, to follow it; no vectors",
     ),
     (
         ".flushed_vectors(",

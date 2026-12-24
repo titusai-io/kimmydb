@@ -695,6 +695,9 @@ enum AtomicPutOutcome {
     CollectionChanged,
 }
 
+/// How long a cursor's write begins again for a collection that changes under it.
+const COLLECTION_KEEPS_CHANGING: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Create, advance, or quiet-topic refresh a durable cursor
 /// (`PUT /v1/db/{db}/coll/{coll}/cursors/{name}`).
 pub fn put(
@@ -705,14 +708,34 @@ pub fn put(
     name: &str,
     request: &PutCursorRequest,
 ) -> Result<Value, ApiError> {
+    until_the_collection_stands(COLLECTION_KEEPS_CHANGING, || {
+        let answer = put_unless_the_collection_changed(state, auth, db, coll, name, request)?;
+        if answer.is_none() {
+            // What changed it may not be flushed yet, and the collection is looked up in flushed state.
+            state.engine.wait_until_what_is_visible_is_flushed()?;
+        }
+        Ok(answer)
+    })
+}
+
+/// `attempt` until it answers, and a refusal to be retried once `limit` has passed.
+fn until_the_collection_stands<T>(
+    limit: std::time::Duration,
+    mut attempt: impl FnMut() -> Result<Option<T>, ApiError>,
+) -> Result<T, ApiError> {
+    let from = std::time::Instant::now();
     loop {
-        if let Some(answer) =
-            put_unless_the_collection_changed(state, auth, db, coll, name, request)?
-        {
+        if let Some(answer) = attempt()? {
             return Ok(answer);
         }
-        // What changed it may not be flushed yet, and the collection is looked up in flushed state.
-        state.engine.wait_until_what_is_visible_is_flushed()?;
+        if from.elapsed() >= limit {
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                crate::error::ErrorCode::Timeout,
+                "the collection kept being changed while the durable cursor was written; nothing was written, retry"
+                    .to_string(),
+            ));
+        }
     }
 }
 
@@ -1494,6 +1517,19 @@ mod tests {
     use kimmy_core::Stamp;
 
     use super::*;
+
+    #[test]
+    fn a_cursor_of_a_collection_that_keeps_changing_is_refused_and_one_that_settles_is_written() {
+        let limit = std::time::Duration::from_millis(20);
+        let refused = until_the_collection_stands(limit, || Ok(None::<()>)).unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let mut left = 3;
+        let written = until_the_collection_stands(limit, || {
+            left -= 1;
+            Ok((left == 0).then_some("written"))
+        });
+        assert_eq!(written.unwrap(), "written");
+    }
 
     fn token_at(hlc: Hlc, node: NodeId, delivered: VersionVector) -> ResumeToken {
         let origin = Origin::new(node, Epoch::ZERO);

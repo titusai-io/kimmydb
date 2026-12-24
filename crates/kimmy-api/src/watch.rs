@@ -872,9 +872,9 @@ async fn pump(
 }
 
 fn vector_config_changed(state: &SharedState, ctx: &SemanticWatchContext) -> bool {
-    match crate::exec::collection_to_follow(state, &ctx.db, &ctx.coll) {
-        Ok(meta) => {
-            meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
+    match state.engine.flushed_resolve(&ctx.db, &ctx.coll) {
+        Ok(resolved) => {
+            resolved.meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
                 != Some(ctx.semantic.config_fingerprint)
         }
         Err(_) => false,
@@ -1474,6 +1474,7 @@ mod tests {
             "flushed_collection_by_id",
             "flushed_document",
             "flushed_resolve",
+            "flushed_vector_collection",
             "flushed_vectors",
             "for_each_flushed_doc_or_undecodable",
             "held_stamps_through",

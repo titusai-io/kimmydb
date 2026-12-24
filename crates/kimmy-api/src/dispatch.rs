@@ -5256,12 +5256,13 @@ async fn dispatch_round_owned(
                     boundary: from.boundary,
                 });
                 let semantic_metas = if job.semantic.is_some() && job.shadow_id.is_some() {
-                    let parent = match crate::exec::collection_to_follow(
-                        state,
-                        &job.database,
-                        &job.collection,
-                    ) {
-                        Ok(meta) => Some(meta),
+                    // Not the forms a request asks, which can wait for a flush: every other subscription would wait too.
+                    let parent = match state
+                        .engine
+                        .flushed_resolve(&job.database, &job.collection)
+                        .map_err(crate::error::ApiError::from)
+                    {
+                        Ok(resolved) => Some(resolved.meta),
                         Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
                         Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
                             debug!(error = %e.message, "webhook dispatch ended: this node is shutting down");
@@ -5275,11 +5276,11 @@ async fn dispatch_round_owned(
                             continue 'jobs;
                         }
                     };
-                    let shadow = match crate::vectors::shadow_to_follow(
-                        state,
-                        &job.database,
-                        &job.collection,
-                    ) {
+                    let shadow = match state
+                        .engine
+                        .flushed_vector_collection(&job.database, &job.collection)
+                        .map_err(crate::error::ApiError::from)
+                    {
                         Ok(meta) => meta,
                         Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
                         Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
