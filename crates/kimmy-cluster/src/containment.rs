@@ -194,31 +194,6 @@ pub fn replace_honoured(flag: Option<Epoch>, store_epoch: Epoch) -> bool {
 /// say "halted".
 pub const MARKER_FILE: &str = "kimmy.containment";
 
-/// A test's hold between the read and the write of one directory's containment file, so that a second writer can be run there.
-/// It is taken once, by the next writer of the directory it was set for: tests share a process.
-#[cfg(test)]
-pub(crate) mod between_read_and_write {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    type Hold = Box<dyn FnOnce() + Send>;
-    static HOLDS: Mutex<Vec<(PathBuf, Hold)>> = Mutex::new(Vec::new());
-
-    pub(crate) fn hold_the_next(dir: &Path, hold: impl FnOnce() + Send + 'static) {
-        HOLDS.lock().unwrap().push((dir.to_path_buf(), Box::new(hold)));
-    }
-
-    pub(super) fn reached(dir: &Path) {
-        let hold = {
-            let mut holds = HOLDS.lock().unwrap();
-            holds.iter().position(|(held, _)| held == dir).map(|i| holds.swap_remove(i).1)
-        };
-        if let Some(hold) = hold {
-            hold();
-        }
-    }
-}
-
 /// What the containment file holds: the halt marker (if the host was halted), and the epoch a
 /// `--replace` restore minted (if the operator gave the flag). Either may be absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -463,5 +438,30 @@ pub fn halt_by_guard(engine: &kimmy_storage::Engine, address: SocketAddr) {
     });
     if let Err(e) = written {
         tracing::error!(error = %e, "the containment file could not be written beside the store");
+    }
+}
+
+/// A test's hold between the read and the write of one directory's containment file, so that a second writer can be run there.
+/// It is taken once, by the next writer of the directory it was set for: tests share a process.
+#[cfg(test)]
+pub(crate) mod between_read_and_write {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Hold = Box<dyn FnOnce() + Send>;
+    static HOLDS: Mutex<Vec<(PathBuf, Hold)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn hold_the_next(dir: &Path, hold: impl FnOnce() + Send + 'static) {
+        HOLDS.lock().unwrap().push((dir.to_path_buf(), Box::new(hold)));
+    }
+
+    pub(super) fn reached(dir: &Path) {
+        let hold = {
+            let mut holds = HOLDS.lock().unwrap();
+            holds.iter().position(|(held, _)| held == dir).map(|i| holds.swap_remove(i).1)
+        };
+        if let Some(hold) = hold {
+            hold();
+        }
     }
 }

@@ -449,7 +449,7 @@ impl World {
                 }
             };
             let is_current = row.as_ref().is_some_and(current);
-            let usable = newest.is_none() || (is_current && row.as_ref().is_some_and(&alive));
+            let usable = newest.is_none() || (is_current && row.as_ref().is_some_and(alive));
             let what = format!("{name}: a fallback exactly when the row is missing or stale");
             assert_eq!(fell_back, u64::from(!usable), "{}", say(&what));
             // only a name that has a stage row can be named by a page or a restore, so only then does a pass owe it a row

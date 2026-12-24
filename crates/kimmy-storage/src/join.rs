@@ -138,7 +138,7 @@ impl Engine {
                 .indexes
                 .iter()
                 .find(|i| i.id == id)
-                .filter(|i| i.created.as_ref().is_none_or(&above))
+                .filter(|i| i.created.as_ref().is_none_or(above))
                 .cloned();
             let q_tomb = tomb_of(&held.tombstones, id).filter(|s| above(s));
             let n_def = n.index_by_id(id).cloned();

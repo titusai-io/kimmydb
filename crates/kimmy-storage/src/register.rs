@@ -319,7 +319,7 @@ impl PostRow {
             let src_def = indexes
                 .iter()
                 .find(|i| i.id == id)
-                .filter(|i| i.created.as_ref().is_none_or(&above));
+                .filter(|i| i.created.as_ref().is_none_or(above));
             let dst_def = self.indexes.iter().find(|i| i.id == id);
             let drop = [tomb(tombstones, id).filter(|s| above(s)), tomb(&self.tombstones, id)]
                 .into_iter()
