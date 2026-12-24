@@ -4024,6 +4024,9 @@ paths:
             `resume_not_yet` — `refresh: true` cannot yet verify a foreign cursor
             token because this member has not caught up to all writes shown to
             the client.
+
+            `timeout` — the collection kept being changed while the cursor was
+            written. Nothing was written; send the request again.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

@@ -718,17 +718,18 @@ pub fn put(
     })
 }
 
-/// `attempt` until it answers, and a refusal to be retried once `limit` has passed.
+/// `attempt` until it answers, and a refusal to be retried once `limit` has passed since the first that did not. So one
+/// change is tried again whatever the wait for the writer took.
 fn until_the_collection_stands<T>(
     limit: std::time::Duration,
     mut attempt: impl FnMut() -> Result<Option<T>, ApiError>,
 ) -> Result<T, ApiError> {
-    let from = std::time::Instant::now();
+    let mut first_missed: Option<std::time::Instant> = None;
     loop {
         if let Some(answer) = attempt()? {
             return Ok(answer);
         }
-        if from.elapsed() >= limit {
+        if first_missed.get_or_insert_with(std::time::Instant::now).elapsed() >= limit {
             return Err(ApiError::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 crate::error::ErrorCode::Timeout,
@@ -1527,6 +1528,16 @@ mod tests {
         let written = until_the_collection_stands(limit, || {
             left -= 1;
             Ok((left == 0).then_some("written"))
+        });
+        assert_eq!(written.unwrap(), "written");
+        // An attempt that waited longer than the limit, and met one change.
+        let mut first = true;
+        let written = until_the_collection_stands(limit, || {
+            if std::mem::take(&mut first) {
+                std::thread::sleep(limit * 2);
+                return Ok(None);
+            }
+            Ok(Some("written"))
         });
         assert_eq!(written.unwrap(), "written");
     }
