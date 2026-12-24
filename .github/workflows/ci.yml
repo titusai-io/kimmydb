@@ -296,7 +296,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2.91.1
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       # `slice` deals the whole list of tests out in turn, so the parts always
       # cover it between them and a family of slow tests, which sit side by
@@ -362,7 +362,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2.91.1
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       - name: Test the storage-cache-metrics feature
         run: |
@@ -395,7 +395,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2.91.1
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       # The Q7 merge-state harness: the random runs, the probes and the mutants
       # of kimmy-core's `merge_state` module. Its target requires the
@@ -465,7 +465,7 @@ jobs:
         if: needs.changes.outputs.docs_only == 'true'
         uses: taiki-e/install-action@v2.91.1
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       # Every test that reads a documentation file lives in `kimmy-api`, which
       # `documentation_tests_live_in_this_crate` holds true, so this is the
@@ -475,8 +475,8 @@ jobs:
       # whoever adds a doc-reading test edit this file. It would already have
       # been stale -- the link checker joined the set the day it merged.
       #
-      # Doctests are not run on this path: there are none in the workspace, and
-      # none of them would read a documentation file.
+      # Doctests are not run on this path: none of them reads a documentation
+      # file.
       - name: Test the documentation
         id: documentation
         if: needs.changes.outputs.docs_only == 'true'
