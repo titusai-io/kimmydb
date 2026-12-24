@@ -38,7 +38,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # `RUSTFLAGS: -D warnings` and `CARGO_PROFILE_TEST_DEBUG: 0` are set on the
-# four jobs that compile the gate, not here, because the two `build kimmyd`
+# jobs that compile the gate, not here, because the two `build kimmyd`
 # jobs at the end must carry exactly the environment the release build has.
 # rust-cache hashes every `CARGO_*` and `RUST*` variable it can see into its
 # key, and cargo fingerprints every artifact with the RUSTFLAGS it was built
@@ -70,8 +70,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
-      # Whether the storage-cache-metrics feature's tests run: see that step
-      # in the `test` job.
+      # Whether the storage-cache-metrics feature's tests run: see the
+      # `test-cache-metrics` job.
       cache_feature: ${{ steps.classify.outputs.cache_feature }}
       # Whether the Decimal128 arithmetic's two architectures are run: see the
       # `decimal-arm64` job.
@@ -154,9 +154,9 @@ jobs:
             echo "decimal=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # The pull-request gate is two jobs so that the cheap verdicts arrive first:
+  # The pull-request gate is two verdicts so that the cheap one arrives first:
   # formatting and clippy are done in about a minute against a warm cache, the
-  # test suite takes most of ten. As one job, a formatting slip was reported
+  # test suite takes many. As one job, a formatting slip was reported
   # only after the tests had run to the end. Each job restores its own cache
   # rather than a shared one, because rust-cache keys on the job and the two
   # compile different things — clippy keeps check metadata, the tests keep
@@ -239,23 +239,149 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         run: ./scripts/check-vendored-hnsw.sh
 
-  test:
-    name: test
+  # The workspace's tests, cut in three. With the two jobs below it, this is
+  # what the required `test` check stands for: branch protection knows only
+  # that name, and the `test` job at the end is green only when every one of
+  # them is. As one job the parts ran one after another, and the pull request
+  # waited for their sum; as jobs it waits for the longest.
+  #
+  # Each part compiles the workspace again rather than taking test binaries
+  # built once by another job: against a warm cache the compile is a few
+  # minutes, about what packing, uploading and unpacking the binaries costs,
+  # and a job that only compiles would stand in front of them all.
+  test-shard:
+    name: test, part ${{ matrix.part }} of ${{ strategy.job-total }}
     runs-on: ubuntu-latest
     needs: changes
-    # Reports even when `changes` did not — see the note on the `lint` job.
-    if: ${{ !cancelled() }}
+    # Runs even when `changes` did not report — see the note on the `lint` job.
+    # Its outputs are then empty, which reads as not documentation-only.
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    strategy:
+      # A failure in one part does not cancel the others: a red run names every
+      # test that failed, as it did when this was one job.
+      fail-fast: false
+      matrix:
+        # Counted from 1 with none left out: the number of parts is read from
+        # the length of this list, so a gap would be tests that run nowhere.
+        part: [1, 2, 3]
     env:
       # Debug info roughly doubles CI build time and nothing here reads a
       # backtrace symbol table.
       CARGO_PROFILE_TEST_DEBUG: 0
       RUSTFLAGS: -D warnings
     steps:
-      # Not gated on there being code, unlike the `lint` job: a
-      # documentation-only change has tests of its own to run, below. Some test
-      # targets read documentation files -- which ones, and how many, changes as
-      # tests are added -- so on exactly the changes that can break them this
-      # job used to run nothing at all and report green.
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Save only from main — see the note on the `lint` job above. The key is
+      # named so that the parts, which compile the same thing, and the
+      # documentation path of the `test` job share one entry: whichever part
+      # finishes first writes it, and the others find it there.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # nextest rather than `cargo test`: every test runs in its own process,
+      # so a panic, a leaked thread or a stray global in one test cannot take
+      # the rest of its binary down with it, and a failure is reported against
+      # the test that failed rather than the binary that died. And the test
+      # binaries of all the workspace's crates run at once instead of one
+      # binary after another, which is where the time went on a workspace of
+      # a dozen small crates. nextest does not run doctests; the step at the end
+      # runs them with `cargo test --doc`, against the same build artifacts.
+      # Pinned to a release of the installer rather than its floating tag.
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: nextest
+
+      # `slice` deals the whole list of tests out in turn, so the parts always
+      # cover it between them and a family of slow tests, which sit side by
+      # side in the list, is shared rather than landing in one part.
+      - name: Test
+        env:
+          KIMMY_TEST_NODE_LOGS: ${{ runner.temp }}/node-logs
+        run: cargo nextest run --workspace --partition slice:${{ matrix.part }}/${{ strategy.job-total }}
+
+      # A test that spawns `kimmyd` and fails keeps each node's stdout and
+      # stderr here (crates/kimmyd/tests/node_logs). The runner is gone by the
+      # time anyone reads a failure, so this is the only copy. Named by part:
+      # two uploads of one name in a run are an error.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: node-logs-test-${{ matrix.part }}
+          path: ${{ runner.temp }}/node-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # In one part only: the partition is nextest's, and does not divide them.
+      - name: Doctests
+        if: matrix.part == 1
+        run: cargo test --workspace --doc
+
+  # The page cache's statistics are a build feature, off by default, so the
+  # `test-shard` job never compiles them. These are the crates that do: all of
+  # kimmy-api, whose render, golden and documentation tests change with the
+  # feature; kimmy-storage's cache tests, since the rest of that crate
+  # does not; and kimmyd, whose OTLP bridge registers the cache instruments
+  # only with the feature, linted with it and checked by the bridge tests
+  # that compare every rendered series with the instruments.
+  #
+  # Skipped when nothing the feature touches changed (the `cache_feature`
+  # output of the `changes` job); an empty output, a failed `changes`, runs it.
+  test-cache-metrics:
+    name: test, storage-cache-metrics
+    runs-on: ubuntu-latest
+    needs: changes
+    if: >-
+      ${{ !cancelled()
+      && needs.changes.outputs.docs_only != 'true'
+      && needs.changes.outputs.cache_feature != 'false' }}
+    env:
+      # Debug info roughly doubles CI build time and nothing here reads a
+      # backtrace symbol table.
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # Save only from main — see the note on the `lint` job above.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: nextest
+
+      - name: Test the storage-cache-metrics feature
+        run: |
+          cargo nextest run -p kimmy-storage -p kimmy-api -p kimmyd \
+            --features kimmy-storage/cache-metrics,kimmy-api/storage-cache-metrics,kimmyd/storage-cache-metrics \
+            -E 'package(kimmy-api) | (package(kimmy-storage) & test(/cache/)) | (package(kimmyd) & test(/bridge/))'
+          cargo clippy -p kimmyd --all-targets --features storage-cache-metrics -- -D warnings
+
+  test-merge-state:
+    name: test, merge state
+    runs-on: ubuntu-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    env:
+      # Debug info roughly doubles CI build time and nothing here reads a
+      # backtrace symbol table.
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUSTFLAGS: -D warnings
+    steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
@@ -266,67 +392,80 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # nextest rather than `cargo test`: every test runs in its own process,
-      # so a panic, a leaked thread or a stray global in one test cannot take
-      # the rest of its binary down with it, and a failure is reported against
-      # the test that failed rather than the binary that died. And the test
-      # binaries of all the workspace's crates run at once instead of one
-      # binary after another, which is where the time went on a workspace of
-      # a dozen small crates. nextest does not run doctests; the step after
-      # runs them with `cargo test --doc`, against the same build artifacts.
-      # Pinned to a release of the installer rather than its floating tag.
       - name: Install nextest
         uses: taiki-e/install-action@v2.91.1
         with:
           tool: nextest
 
-      - name: Test
-        if: needs.changes.outputs.docs_only != 'true'
-        env:
-          KIMMY_TEST_NODE_LOGS: ${{ runner.temp }}/node-logs
-        run: cargo nextest run --workspace
-
-      # The page cache's statistics are a build feature, off by default, so the
-      # run above never compiles them. These are the crates that do: all of
-      # kimmy-api, whose render, golden and documentation tests change with the
-      # feature; kimmy-storage's cache tests, since the rest of that crate
-      # does not; and kimmyd, whose OTLP bridge registers the cache instruments
-      # only with the feature, linted with it and checked by the bridge tests
-      # that compare every rendered series with the instruments.
-      - name: Test the storage-cache-metrics feature
-        if: >-
-          needs.changes.outputs.docs_only != 'true'
-          && needs.changes.outputs.cache_feature != 'false'
-        run: |
-          cargo nextest run -p kimmy-storage -p kimmy-api -p kimmyd \
-            --features kimmy-storage/cache-metrics,kimmy-api/storage-cache-metrics,kimmyd/storage-cache-metrics \
-            -E 'package(kimmy-api) | (package(kimmy-storage) & test(/cache/)) | (package(kimmyd) & test(/bridge/))'
-          cargo clippy -p kimmyd --all-targets --features storage-cache-metrics -- -D warnings
-
       # The Q7 merge-state harness: the random runs, the probes and the mutants
       # of kimmy-core's `merge_state` module. Its target requires the
-      # `merge-mutants` feature, which the workspace run above does not enable, so
+      # `merge-mutants` feature, which the `test-shard` job does not enable, so
       # it ran nowhere: a probe could start failing or a mutant start surviving and
-      # the change would merge green. The runner fails on either. About 5 minutes
-      # here.
+      # the change would merge green. The runner fails on either.
       - name: Test the merge-state harness
-        if: needs.changes.outputs.docs_only != 'true'
         run: cargo test -p kimmy-core --features merge-mutants --test merge_state_sim
 
       # The three differential tests of the same module: the flat and the nested
       # replay against the stage-A Python reference model, and the order
       # differential against the A2.1 model. All three set mutation switches (the
       # stage-A rule that a reorder is a no-op, the order switches), so their targets
-      # require `merge-mutants` too, and the workspace run above leaves them out:
+      # require `merge-mutants` too, and the `test-shard` job leaves them out:
       # between a5dbf14b and this step they ran nowhere. They start `python3`,
       # which the runner image has (the order differential replays a recorded
       # fixture). Every target with `required-features` in kimmy-core is named
       # here or in the harness step above.
       - name: Test the merge-state differentials
-        if: needs.changes.outputs.docs_only != 'true'
         run: >-
           cargo nextest run -p kimmy-core --features merge-mutants
           --test merge_state_diff --test merge_state_diff_nested --test merge_state_ord_diff
+
+  # The required check. On a change to code it runs nothing of its own and
+  # answers for the three jobs above; on a documentation-only change those are
+  # skipped and it runs the tests that read documentation.
+  #
+  # **`always()`, and a last step that reads each result.** A job skipped by
+  # its `if`, or because a job it needs failed, is counted as passing by branch
+  # protection, so `needs` alone would turn a red part into a green check. Not
+  # `!cancelled()`, as the parts have: a run cancelled while they were still
+  # going would skip this job, and leave that same passing check behind.
+  #
+  # A job added to the suite goes in `needs` here and in the last step.
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    needs: [changes, test-shard, test-cache-metrics, test-merge-state]
+    if: ${{ always() }}
+    env:
+      # The same as the `test-shard` job's, or its cache would not be found:
+      # the key hashes both.
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUSTFLAGS: -D warnings
+    steps:
+      # A documentation-only change has tests of its own to run. Some test
+      # targets read documentation files -- which ones, and how many, changes as
+      # tests are added -- so on exactly the changes that can break them this
+      # job used to run nothing at all and report green.
+      - uses: actions/checkout@v7
+        if: needs.changes.outputs.docs_only == 'true'
+
+      - name: Install Rust
+        if: needs.changes.outputs.docs_only == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      # The entry the `test-shard` job writes from main. Never saved from here:
+      # this path compiles one crate's tests, and an entry holding only that
+      # would be a cold start for the whole workspace.
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.docs_only == 'true'
+        with:
+          shared-key: test
+          save-if: false
+
+      - name: Install nextest
+        if: needs.changes.outputs.docs_only == 'true'
+        uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: nextest
 
       # Every test that reads a documentation file lives in `kimmy-api`, which
       # `documentation_tests_live_in_this_crate` holds true, so this is the
@@ -336,33 +475,50 @@ jobs:
       # whoever adds a doc-reading test edit this file. It would already have
       # been stale -- the link checker joined the set the day it merged.
       #
-      # Cost, on this runner: this step took 333 s where the whole-workspace
-      # step above takes about 14 minutes, so the fast path still saves about
-      # half. (On the development machine the same three figures were 94 s for
-      # the crate, 73 s for the targets by name, and 492 s for the workspace;
-      # a two-core runner is some 3.5x slower, so compare against the CI
-      # numbers, not those.)
-      #
-      # Doctests are not run below on this path: there are none in the
-      # workspace, and none of them would read a documentation file.
+      # Doctests are not run on this path: there are none in the workspace, and
+      # none of them would read a documentation file.
       - name: Test the documentation
+        id: documentation
         if: needs.changes.outputs.docs_only == 'true'
         run: cargo nextest run -p kimmy-api
 
-      # A test that spawns `kimmyd` and fails keeps each node's stdout and
-      # stderr here (crates/kimmyd/tests/node_logs). The runner is gone by the
-      # time anyone reads a failure, so this is the only copy.
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: node-logs-test
-          path: ${{ runner.temp }}/node-logs
-          if-no-files-found: ignore
-          retention-days: 14
+      # Anything but `success` fails: `failure`, `cancelled`, and `skipped`,
+      # which is what a part reports when something other than this change's
+      # paths kept it from running. The one skip that is right is the cache
+      # feature's, and only when the `changes` job said so.
+      - name: Every part of the suite passed
+        if: ${{ always() }}
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CACHE_FEATURE: ${{ needs.changes.outputs.cache_feature }}
+          DOCUMENTATION: ${{ steps.documentation.outcome }}
+          SHARDS: ${{ needs.test-shard.result }}
+          CACHE_METRICS: ${{ needs.test-cache-metrics.result }}
+          MERGE_STATE: ${{ needs.test-merge-state.result }}
+        run: |
+          set -euo pipefail
 
-      - name: Doctests
-        if: needs.changes.outputs.docs_only != 'true'
-        run: cargo test --workspace --doc
+          failed=0
+          require() {
+            echo "$1: ${2:-no result}"
+            if [ "$2" != "success" ]; then
+              echo "::error::$1: ${2:-no result}"
+              failed=1
+            fi
+          }
+
+          if [ "$DOCS_ONLY" = "true" ]; then
+            require "the tests that read documentation" "$DOCUMENTATION"
+          else
+            require "the workspace's tests" "$SHARDS"
+            require "the merge-state tests" "$MERGE_STATE"
+            if [ "$CACHE_FEATURE" = "false" ]; then
+              echo "the storage-cache-metrics tests: nothing they guard changed"
+            else
+              require "the storage-cache-metrics tests" "$CACHE_METRICS"
+            fi
+          fi
+          exit "$failed"
 
   # On pull requests as well as on main, so the harness reports before a
   # merge rather than after it. Skipped for a documentation-only change, which

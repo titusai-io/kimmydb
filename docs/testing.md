@@ -16,8 +16,11 @@ cargo fmt --all --check
 ```
 
 Those four are what CI runs on every pull request — `.github/workflows/ci.yml`,
-jobs `test` and `fmt, clippy` — which is why they are stated and a count is
-not. Naming the commands rather than a result is the point: a green run is
+the checks `test` and `fmt, clippy` — which is why they are stated and a count is
+not. CI cuts the first in three with nextest's `--partition` and runs the parts as
+jobs side by side, with the storage-cache-metrics and merge-state tests as two
+more; the `test` check is the job that is green only when every one of them is.
+Naming the commands rather than a result is the point: a green run is
 something the workflow decides on the day, not something this file can assert.
 There used to be one — `1398 tests passing`, with a per-crate column under it
 that summed to 874. Neither matched the other, and neither matched the
@@ -28,7 +31,7 @@ set it covered. A count in a document nothing regenerates is not a fact about
 the suite, it is a fact about the last time somebody remembered, and this file
 had two of them disagreeing.
 
-Two more run in the same jobs for the Q7 merge-state module in `kimmy-core`, whose
+Two more run under the same checks for the Q7 merge-state module in `kimmy-core`, whose
 harness is behind the `merge-mutants` feature and so is in none of the four:
 
 ```
