@@ -626,6 +626,36 @@ async fn a_request_whose_budget_ends_in_the_queue_writes_nothing() {
     engine.replace(&coll, &DocId::Int64(0), body(0, 0, 9), false).unwrap();
 }
 
+/// Inserts and updates of one wave share its commit, and with it a commit that fails: every one of them is told that its
+/// outcome is not known, and none that it was made.
+#[test]
+fn a_commit_that_fails_fails_the_inserts_and_the_updates_that_share_it() {
+    let (engine, _dir) = open(true);
+    let coll = collection(&engine, MergePolicy::Document);
+    let at = began(&engine, &coll);
+    let commits = engine.grouped_commits();
+    assert!(engine.arm_test_storage_failure("sync_data"));
+    let mut requests: Vec<Request<String>> = Vec::new();
+    for id in [40i64, 41] {
+        let coll = coll.clone();
+        requests.push(Box::new(move |engine| match engine.insert(&coll, body(id, id, 0)) {
+            Ok(_) => "inserted".to_owned(),
+            Err(e) => format!("{e:?}"),
+        }));
+    }
+    for op in [
+        Op::Replace { id: 1, email: 1, n: 7, upsert: false, at: false },
+        Op::Delete { id: 2, at: false },
+    ] {
+        let (coll, at) = (coll.clone(), at.clone());
+        requests.push(Box::new(move |engine| op.run(engine, &coll, &at)));
+    }
+    for told in in_one_wave(&engine, requests).into_iter().map(Result::unwrap) {
+        assert!(told.starts_with("OutcomeUnknown"), "{told}");
+    }
+    assert_eq!(engine.grouped_commits(), commits, "nothing is counted as made");
+}
+
 /// An answer that rests on a write of the same transaction falls with it.
 #[test]
 fn a_commit_that_fails_fails_every_answer_that_rests_on_it() {

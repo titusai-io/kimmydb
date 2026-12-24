@@ -5091,6 +5091,102 @@ pub(crate) mod tests {
         running.abort();
     }
 
+    /// Wait until every document of `ids` has a vector on `engine`.
+    async fn every_one_is_embedded(engine: &Engine, ids: std::ops::Range<i64>) {
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+        let has = |i: &i64| {
+            !engine.get_vectors(&shadow, &kimmy_core::DocId::Int64(*i)).unwrap().is_empty()
+        };
+        for _ in 0..1_000 {
+            if ids.clone().all(|i| has(&i)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let missing: Vec<i64> = ids.filter(|i| !has(i)).collect();
+        panic!("no vector for {missing:?}");
+    }
+
+    /// The configuration is made on another member, and comes here in the middle of its writes: the worker of this one
+    /// has passed over the documents that came before it, and embeds them all the same.
+    #[tokio::test]
+    async fn embedding_turned_on_by_a_peer_misses_no_document() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [peer, here] =
+            [0, 1].map(|i| Arc::new(Engine::open(&dirs[i].path().join("kimmy.redb")).unwrap()));
+        let coll = peer.create_collection("app", "docs").unwrap();
+        let insert = |ids: std::ops::Range<i64>| {
+            for i in ids {
+                peer.insert(&coll, doc! { "_id": i, "title": format!("doc {i}") }).unwrap();
+            }
+        };
+        let take_everything = || {
+            let all = kimmy_storage::WalkScope::Background;
+            let entries = peer.entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, all).unwrap();
+            let outcome = here.apply_batch(&entries.entries).unwrap();
+            assert!(!outcome.stopped(), "premise: all of it is taken: {outcome:?}");
+        };
+        let mut worker = EmbeddingWorker::new(Arc::clone(&here));
+        let fake = FakeProvider::new(4);
+        worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+        let running = tokio::spawn(async move { worker.run().await });
+
+        insert(0..5);
+        take_everything();
+        worker_is_idle(&here).await;
+        assert_eq!(fake.calls(), 0, "premise: passed over, with nothing configured");
+
+        insert(5..10);
+        peer.configure_vectors("app", "docs", config(&["title"])).unwrap();
+        insert(10..15);
+        take_everything();
+        every_one_is_embedded(&here, 0..15).await;
+        // And once the scan is over, by their own entries.
+        worker_is_idle(&here).await;
+        insert(15..20);
+        take_everything();
+        every_one_is_embedded(&here, 15..20).await;
+        running.abort();
+    }
+
+    /// The worker was stopped with the store when embedding was turned on, between writes: started again, it reads from
+    /// where it was, which is behind all of them, with a configuration that stands from the first entry it meets.
+    #[tokio::test]
+    async fn embedding_turned_on_while_the_worker_is_behind_misses_no_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let insert = |engine: &Engine, ids: std::ops::Range<i64>| {
+            let coll = engine.get_collection("app", "docs").unwrap();
+            for i in ids {
+                engine.insert(&coll, doc! { "_id": i, "title": format!("doc {i}") }).unwrap();
+            }
+        };
+        let start = |engine: &Arc<Engine>| {
+            let mut worker = EmbeddingWorker::new(Arc::clone(engine));
+            let fake = FakeProvider::new(4);
+            let coll = engine.get_collection("app", "docs").unwrap();
+            worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+            (tokio::spawn(async move { worker.run().await }), fake)
+        };
+        {
+            let engine = Arc::new(Engine::open(&path).unwrap());
+            engine.create_collection("app", "docs").unwrap();
+            let (running, fake) = start(&engine);
+            insert(&engine, 0..5);
+            worker_is_idle(&engine).await;
+            assert_eq!(fake.calls(), 0, "premise: passed over, with nothing configured");
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled(), "premise: the worker is stopped");
+            insert(&engine, 5..10);
+            engine.configure_vectors("app", "docs", config(&["title"])).unwrap();
+            insert(&engine, 10..15);
+        }
+        let engine = Arc::new(Engine::open(&path).unwrap());
+        let (running, _fake) = start(&engine);
+        every_one_is_embedded(&engine, 0..15).await;
+        running.abort();
+    }
+
     /// An entry of a collection with no vector configuration, or of one dropped since, is passed over with no
     /// row of the catalogue read, whatever the number of collections; one that concerns the worker
     /// costs one row to place.
