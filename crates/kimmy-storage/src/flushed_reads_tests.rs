@@ -601,6 +601,81 @@ fn what_a_consumer_judges_by_is_of_the_flushed_state() {
     assert!(b.engine.has_arrival(&stamp).unwrap(), "until it is flushed");
 }
 
+/// What a semantic match is judged by: the collection of a name, the definition of its vectors and the vectors themselves,
+/// each asked between the landing of a change of it and its flush.
+#[test]
+fn what_a_semantic_match_is_judged_by_is_of_the_flushed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+    let orders = engine.create_collection("shop", "orders").unwrap();
+    let config = kimmy_core::VectorConfig {
+        fields: vec!["text".into()],
+        provider: kimmy_core::ProviderConfig::Byo {},
+        dim: 2,
+        metric: Default::default(),
+        document_prefix: None,
+        query_prefix: None,
+        chunk: Default::default(),
+    };
+    engine.configure_vectors("shop", "orders", config).unwrap();
+    engine.insert(&orders, bson::doc! { "_id": 1i64, "text": "x" }).unwrap();
+    let shadow = engine.vector_collection("shop", "orders").unwrap().unwrap();
+    let id = DocId::Int64(1);
+    let put = |text: &str| {
+        let read = engine.read_source(&orders, &id, &[]).unwrap().unwrap();
+        let record = kimmy_core::VectorRecord {
+            source: id.clone(),
+            chunk: 0,
+            source_hlc: read.stamp.hlc,
+            source_node: read.stamp.node,
+            source_epoch: read.stamp.epoch,
+            source_lives: read.lives.clone(),
+            marker: false,
+            set: engine.new_vector_set(),
+            vector: vec![1.0, 0.0],
+            text: text.into(),
+            config: None,
+            source_oldest: read.oldest,
+            text_fp: None,
+        };
+        engine.put_vectors_of_a_client(&orders, &shadow, &id, &[record]).unwrap();
+    };
+    let texts = |of: Vec<kimmy_core::VectorRecord>| -> Vec<String> {
+        of.into_iter().map(|record| record.text).collect()
+    };
+    put("first");
+    engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(5));
+
+    let queued = engine.enter_active_writer();
+    let seen = before_the_flush({
+        let (engine, shadow, id) = (Arc::clone(&engine), shadow.clone(), id.clone());
+        move || {
+            let newest = engine.get_vectors(&shadow, &id).unwrap();
+            (texts(newest), texts(engine.flushed_vectors(&shadow, &id).unwrap()))
+        }
+    });
+    put("second");
+    let (newest, flushed) = seen.take().expect("premise: the vectors shared a flush");
+    assert_eq!(newest, ["second"], "premise: they have landed");
+    assert_eq!(flushed, ["first"], "CLAIM: the flushed ones");
+    assert_eq!(texts(engine.flushed_vectors(&shadow, &id).unwrap()), ["second"], "then those");
+
+    let seen = before_the_flush({
+        let engine = Arc::clone(&engine);
+        move || {
+            assert!(engine.resolve("shop", "orders").is_err(), "premise: the drop has landed");
+            let of_the_name = engine.flushed_resolve("shop", "orders").map(|r| r.meta.id);
+            let its_vectors = engine.flushed_vector_collection("shop", "orders").unwrap();
+            (of_the_name.ok(), its_vectors.map(|meta| meta.id))
+        }
+    });
+    engine.drop_collection("shop", "orders").unwrap();
+    drop(queued);
+    let found = seen.take().expect("premise: the drop shared a flush");
+    assert_eq!(found, (Some(orders.id), Some(shadow.id)), "CLAIM: both stand in flushed state");
+    assert!(engine.flushed_resolve("shop", "orders").is_err(), "and then neither");
+}
+
 /// **Every reader of the log takes flushed state, or is named here with why it need not** (ADR-303). A function of this
 /// crate that opens the newest state itself and reads the log, its positions or its vectors is a finding until it is put
 /// in one of these lists; so is one, in a file a stream or a webhook reads through, that opens it for anything, or asks
