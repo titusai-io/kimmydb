@@ -303,10 +303,13 @@ impl<T> Combined<T> {
     }
 }
 
+/// A mutation's own work, on the transaction of the wave it rides in.
+type MutationRun = Box<dyn FnOnce(&Engine, &WriteTxn<'_>) -> Result<Combined<()>> + Send>;
+
 /// A queued replace, delete or modify. `run` leaves its answer where the caller finds it, and
 /// answers with the entry it wrote, if any.
 struct Mutation {
-    run: Box<dyn FnOnce(&Engine, &WriteTxn<'_>) -> Result<Combined<()>> + Send>,
+    run: MutationRun,
     /// The caller's request deadline (ADR-266), which is its own thread's: the leader runs the
     /// mutation under this one and not under the deadline of the request it is serving itself.
     deadline: Option<Instant>,

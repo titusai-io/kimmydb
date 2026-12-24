@@ -217,11 +217,14 @@ fn told(o: crate::ModifyManyOutcome) -> String {
     format!("{counts:?} {:?}", (o.stamp.is_some(), o.version.is_some()))
 }
 
+/// What one caller of a wave does, on a thread of its own.
+type Request<T> = Box<dyn FnOnce(&Engine) -> T + Send>;
+
 /// Queue every request in order behind a held writer, then let it go: they run as one wave, or as
 /// few as the limits of a wave allow, in the order they were queued.
 fn in_one_wave<T: Send + 'static>(
     engine: &Arc<Engine>,
-    requests: Vec<Box<dyn FnOnce(&Engine) -> T + Send>>,
+    requests: Vec<Request<T>>,
 ) -> Vec<std::thread::Result<T>> {
     let hold = engine.hold_writer(WriterHolder::Ddl);
     let mut callers = Vec::new();
@@ -432,8 +435,7 @@ fn a_failure_part_way_is_its_own_callers_alone() {
         let (engine, _dir) = open(true);
         let coll = collection(&engine, MergePolicy::Document);
         let before = stored(&engine, &coll).oplog.len();
-        let mut requests: Vec<Box<dyn FnOnce(&Engine) -> Result<(), StorageError> + Send>> =
-            Vec::new();
+        let mut requests: Vec<Request<Result<(), StorageError>>> = Vec::new();
         for i in 0..7i64 {
             let coll = coll.clone();
             requests.push(if i == 3 {
