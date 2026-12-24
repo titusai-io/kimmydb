@@ -2098,7 +2098,13 @@ impl WriteTxn<'_> {
             if coalesced && inline_flush.is_none() {
                 engine.flushed_reads.landing(&engine.db, &engine.collection_names);
             }
-            let committed = crate::health::committing(is_write, || txn.commit());
+            let committed = crate::health::committing(is_write, || {
+                if coalesced && inline_flush.is_none() {
+                    txn.commit()
+                } else {
+                    engine.flushed_reads.flushing(|| txn.commit())
+                }
+            });
             let synced = engine.health.synced();
             // Cleared again once read, so the flag is only ever this commit's.
             engine.health.begin_commit();
@@ -2111,13 +2117,6 @@ impl WriteTxn<'_> {
                 } else {
                     e.into()
                 });
-            }
-            #[cfg(test)]
-            if !coalesced || inline_flush.is_some() {
-                barrier_hooks::reach(barrier_hooks::Point::VisibleNotCounted);
-            }
-            if !coalesced || inline_flush.is_some() {
-                engine.flushed_reads.made_durable();
             }
             engine
                 .commits
@@ -2387,6 +2386,10 @@ pub(crate) mod barrier_hooks {
         FlushedBeforeBookkeeping,
         /// A commit that was its own flush is visible, and not counted as flushed yet.
         VisibleNotCounted,
+        /// A durable commit is about to make its last sync.
+        Syncing,
+        /// The disk has answered that sync, and the commit has not returned.
+        Synced,
         /// A committer has let go of the writer and not yet reached the
         /// barrier.
         Released,
@@ -2627,8 +2630,13 @@ impl Engine {
         let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&locked, &inner).map_err(already_open)?;
         let grant = lock.grant();
-        let backend =
-            crate::hold_meter::MeteredBackend::new(inner, lock, std::sync::Arc::clone(&health));
+        let kept = std::sync::Arc::new(crate::flushed_reads::Kept::default());
+        let backend = crate::hold_meter::MeteredBackend::new(
+            inner,
+            lock,
+            std::sync::Arc::clone(&health),
+            std::sync::Arc::downgrade(&kept),
+        );
         cleared.confirm_under_lock(path, &locked)?;
         drop(locked);
         #[cfg(test)]
@@ -2980,7 +2988,7 @@ impl Engine {
                 crate::field_write::DEFAULT_JOIN_RETENTION_MS,
             ),
             vector_cleanup_wake: tokio::sync::Notify::new(),
-            flushed_reads: crate::flushed_reads::FlushedReads::new(),
+            flushed_reads: crate::flushed_reads::FlushedReads::new(kept),
             aside_rows: std::sync::atomic::AtomicI64::new(aside_rows_at_open),
             aside_docs_rows: std::sync::atomic::AtomicI64::new(aside_docs_rows_at_open),
             aside_inserting: std::sync::atomic::AtomicBool::new(false),
@@ -4529,6 +4537,16 @@ impl Engine {
     /// it answers a pull `BeyondHorizon` for a hole.
     pub fn note_state_held_refusal(&self) {
         self.state_held_refusals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Pages of the file in use, those a later flush is to free among them.
+    #[cfg(test)]
+    pub(crate) fn allocated_pages_for_test(&self) -> u64 {
+        let _gate = self.writer_gate.lock();
+        let txn = self.db.begin_write().unwrap();
+        let pages = txn.stats().unwrap().allocated_pages();
+        txn.abort().unwrap();
+        pages
     }
 
     /// How many durable write transactions have committed since start.
@@ -7482,8 +7500,7 @@ impl Engine {
             }
         }
         gate.commit_from = Some(std::time::Instant::now());
-        txn.commit().map_err(|e| (covered, e))?;
-        self.flushed_reads.made_durable();
+        self.flushed_reads.flushing(|| txn.commit()).map_err(|e| (covered, e))?;
         self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.flushed_start.fetch_max(started, std::sync::atomic::Ordering::SeqCst);

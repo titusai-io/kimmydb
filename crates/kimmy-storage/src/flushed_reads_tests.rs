@@ -433,6 +433,127 @@ fn the_flushed_state_is_kept_until_the_flush_and_no_longer() {
     assert!(!b.engine.flushed_reads.keeps_one_for_test(), "let go at the flush");
 }
 
+/// The snapshot goes when the disk has answered, before the commit frees the pages the last state used, and nothing is
+/// called flushed for it: a consumer that comes then waits for the commit to return. Until the answer none waits.
+#[test]
+fn the_flushed_state_is_let_go_by_the_disks_answer_and_nothing_is_shown_for_it() {
+    type Flush = (&'static str, fn(&Engine));
+    let flushes: [Flush; 2] =
+        [("the flush at the barrier", |_| ()), ("a write of its own", |b| insert(b, 50))];
+    for (what, flush) in flushes {
+        let (a, b) = pair(MergePolicy::Document);
+        a_flushed_write(&a.engine, &b.engine);
+        let before = b.engine.position_and_witnessed().unwrap();
+        insert(&a.engine, 2);
+        let seen = Rc::new(RefCell::new(None));
+        let _armed = before_the_flush({
+            let (b, seen) = (Arc::clone(&b.engine), Rc::clone(&seen));
+            move || {
+                let syncing = Rc::new(RefCell::new(None));
+                barrier_hooks::at(barrier_hooks::Point::Syncing, {
+                    let (b, syncing) = (Arc::clone(&b), Rc::clone(&syncing));
+                    move || {
+                        let shown = std::thread::scope(|scope| {
+                            scope.spawn(|| b.position_and_witnessed().unwrap()).join().unwrap()
+                        });
+                        *syncing.borrow_mut() = Some((b.flushed_reads.keeps_one_for_test(), shown));
+                    }
+                });
+                barrier_hooks::at(barrier_hooks::Point::Synced, {
+                    let b = Arc::clone(&b);
+                    move || {
+                        let kept = b.flushed_reads.keeps_one_for_test();
+                        let asks = std::thread::spawn({
+                            let b = Arc::clone(&b);
+                            move || b.position_and_witnessed().unwrap()
+                        });
+                        std::thread::sleep(Duration::from_millis(50));
+                        let waits = !asks.is_finished();
+                        *seen.borrow_mut() = Some((syncing.take(), kept, waits, asks));
+                    }
+                });
+                flush(&b);
+            }
+        });
+        pull(&b.engine, &a.engine);
+        let (syncing, kept, waits, asks) = seen.take().expect("premise: it was synced");
+        assert_eq!(
+            syncing,
+            Some((true, before.clone())),
+            "{what}: until then it is the state shown"
+        );
+        assert!(!kept, "{what}: let go");
+        assert!(waits, "{what}: what landed is not called flushed before the commit has returned");
+        let shown = asks.join().unwrap();
+        assert_ne!(shown, before, "{what}: and is shown then");
+    }
+}
+
+/// A commit that grows the file syncs it first, with redb's page state locked: a snapshot dropped at that sync waits for a
+/// reader that waits for the same lock, for good. Readers all the while, and commits that grow the file each.
+#[test]
+fn a_file_that_grows_in_a_flush_stops_neither_the_flush_nor_a_reader() {
+    let (a, b) = pair(MergePolicy::Document);
+    let (done, over) = std::sync::mpsc::channel();
+    let grown = std::thread::spawn({
+        let (a, b) = (a.clone(), b.clone());
+        move || {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::SeqCst) {
+                            b.engine.version_vector().unwrap();
+                        }
+                    });
+                }
+                let filler = "x".repeat(20_000);
+                for id in 0..400 {
+                    let doc = doc! {"_id": id, "v": format!("{id}{filler}")};
+                    a.engine.insert(&orders(&a.engine), doc).unwrap();
+                    pull(&b.engine, &a.engine);
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            done.send(()).unwrap();
+        }
+    });
+    over.recv_timeout(Duration::from_secs(120)).expect("a flush and a reader wait for each other");
+    grown.join().unwrap();
+}
+
+/// The pages a landed commit replaced are free when the flush after it ends, as they are where no snapshot is kept. Freed
+/// one flush later, every flush would write to space the file has not used.
+#[test]
+fn what_a_landed_commit_replaced_is_free_when_its_flush_ends() {
+    let (a, b) = pair(MergePolicy::Document);
+    let filler = "x".repeat(4_000);
+    for id in 0..60 {
+        a.engine.insert(&orders(&a.engine), doc! {"_id": id, "v": &filler}).unwrap();
+    }
+    pull(&b.engine, &a.engine);
+    let flush = || {
+        let mut txn = b.engine.begin_write(WriterHolder::Ddl).unwrap();
+        txn.commits_flushed();
+        txn.open_table(tables::META).unwrap().insert("test", [1].as_slice()).unwrap();
+        txn.commit().unwrap();
+    };
+    for _ in 0..4 {
+        flush();
+    }
+    for id in 0..60 {
+        let replaced = doc! {"_id": id, "v": filler.replace('x', "y")};
+        a.engine.replace(&orders(&a.engine), &DocId::Int64(id), replaced, false).unwrap();
+    }
+    let landed = early(&b.engine);
+    pull(&b.engine, &a.engine);
+    assert_eq!(early(&b.engine), landed + 1, "premise: it landed first");
+    let after = b.engine.allocated_pages_for_test();
+    flush();
+    let later = b.engine.allocated_pages_for_test();
+    assert!(after <= later + 8, "{} pages were left for the next flush to free", after - later);
+}
+
 /// The state kept is the one of before the first commit that waits, whatever lands beside it until the flush.
 #[test]
 fn a_second_landing_does_not_move_the_flushed_state() {
