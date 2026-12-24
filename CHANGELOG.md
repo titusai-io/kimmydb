@@ -18,7 +18,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Fixed
 
-- **A node could stop taking writes for good while it cleaned up after a dropped collection.** Under the default `coalesced` durability, the background removal of documents that a drop had overtaken held a lock while it waited for its commit to reach the disk. Another write that needed the same lock could hold the writer at that moment, and each then waited for the other until the node was restarted. The lock is now let go as soon as the commit is made.
+- **A node could stop taking writes for good while it cleaned up after a dropped collection.** Under the default `coalesced` durability, the background removal of documents that a drop had overtaken held a lock while it waited for its commit to reach the disk. Another write that needed the same lock could hold the writer at that moment, and each then waited for the other until the node was restarted. The lock is now let go as soon as the commit is made. The same removal could also wait for a lock it held itself, where it ended one of two concurrent inserts of a document and the vectors of the other took the place of its own; it now makes that change under the lock it holds.
 
 ## 0.72.0 - 2026-12-23
 

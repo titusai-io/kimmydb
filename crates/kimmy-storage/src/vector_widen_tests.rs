@@ -551,3 +551,99 @@ fn w5_of_two_sets_of_the_new_life_the_higher_stands_after_the_race() {
     };
     every_order_ends_with(&setup, &facts, cleanup, &["n2 zero", "n2 one"], &[]);
 }
+
+/// An upsert as [`Upsert`], whose document carries a field that only its own life wrote.
+struct UpsertWithOld;
+
+impl crate::ModifySpec for UpsertWithOld {
+    fn matches(&self, _: &bson::Document) -> kimmy_core::Result<bool> {
+        Ok(false)
+    }
+    fn compare(&self, _: &bson::Document, _: &bson::Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, _: &bson::Document) -> Result<Option<bson::Document>, String> {
+        Ok(None)
+    }
+    fn upsert(&self) -> Option<Result<bson::Document, String>> {
+        Some(Ok(doc! { "_id": 1i64, "text": "x", "old": "gone" }))
+    }
+    fn upsert_effects(
+        &self,
+        _: &bson::Document,
+    ) -> Option<Result<kimmy_core::effects::UpsertEffects, String>> {
+        use kimmy_core::merge_state::{Path, Value};
+        Some(Ok(kimmy_core::effects::UpsertEffects {
+            set: vec![
+                (Path::flat("text").unwrap(), Value::String("x".to_owned())),
+                (Path::flat("old").unwrap(), Value::String("gone".to_owned())),
+            ],
+            ..Default::default()
+        }))
+    }
+}
+
+/// A sweep holds the mark's lock and hands it to its commit, and the commit promotes a record from aside, which owes a
+/// mark too. The commit took the lock again, on the thread that held it, and the member never wrote again.
+///
+/// Two lives of a `field` document stand, the set of the first above the set of the second. A drop learned late ends the
+/// first: its sweep thins the document and takes the first's set, and the same commit promotes the second's.
+#[test]
+fn a_sweeps_commit_that_promotes_a_record_from_aside_marks_under_the_lock_it_holds() {
+    let first = member();
+    let orders_of_first = || orders(&first.engine);
+    first.engine.create_collection_with_policy("shop", "orders", MergePolicy::Field, None).unwrap();
+    first.engine.configure_vectors("shop", "orders", config()).unwrap();
+    let setup: Vec<OplogEntry> =
+        everything(&first.engine).into_iter().filter(|e| e.doc_id.is_none()).collect();
+    let (second, dropper, b) = (member(), member(), member());
+    for m in [&second, &dropper, &b] {
+        takes(m, &setup);
+    }
+    let none = crate::Candidates::Scan;
+    first.engine.find_and_modify(&orders_of_first(), &none, &UpsertWithOld).unwrap();
+    later();
+    dropper.engine.drop_collection("shop", "orders").unwrap();
+    let the_drop = everything(&dropper.engine)
+        .into_iter()
+        .find(|e| e.kind == OpKind::DropCollection && e.stamp.node == dropper.engine.node_id())
+        .unwrap();
+    later();
+    upserts(&second, "y");
+    later();
+    a_client_puts(&second, ["r zero", "r one"], 0.2);
+    later();
+    let edited = doc! { "_id": 1i64, "text": "x", "old": "gone", "new": 1 };
+    first.engine.replace(&orders_of_first(), &one(), edited, false).unwrap();
+    a_client_puts(&first, ["h zero", "h one"], 0.6);
+    for entries in [
+        own_document_entries(&first),
+        own_document_entries(&second),
+        own_vector_entries(&first),
+        own_vector_entries(&second),
+    ] {
+        takes(&b, &entries);
+    }
+    let read = || b.engine.get(&orders(&b.engine), &one()).unwrap().expect("a document stands");
+    assert!(read().contains_key("old"), "premise: both lives stand: {:?}", read());
+    assert_eq!(texts(&b.engine), ["h zero", "h one"], "premise: the first's set is stored");
+    assert_eq!(aside_texts(&b), ["r zero", "r one"], "premise: the second's set is aside");
+    assert_eq!(shadow(&b.engine).mark, Default::default(), "premise: no mark stands");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine = std::sync::Arc::clone(&b.engine);
+    std::thread::spawn(move || {
+        let _ = tx.send(engine.apply_batch(std::slice::from_ref(&the_drop)).map(|_| ()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("CLAIM: the sweep's commit does not wait for the lock its own thread holds")
+        .unwrap();
+    assert!(!read().contains_key("old"), "the first life ended with the drop: {:?}", read());
+    // The drop ended the embedding too, so the vector collection is found by its name.
+    let vectors = kimmy_core::vector_meta::shadow_name("orders");
+    let marked = b.engine.get_collection("shop", &vectors).unwrap().mark;
+    assert!(
+        marked.swept.is_some() && marked.applied.is_some(),
+        "CLAIM: the set taken and the set promoted each raise their mark: {marked:?}"
+    );
+}

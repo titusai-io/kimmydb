@@ -5746,7 +5746,7 @@ mod tests {
                     assert_eq!(
                         flushes(),
                         flushes_before,
-                        "vector_generation must bump before writer_gate release / wait_for_flush"
+                        "vector_generation must bump before the commit waits for its flush"
                     );
                     std::thread::yield_now();
                 }

@@ -1035,8 +1035,6 @@ impl Engine {
                     crate::collection_mark::Raise::Swept,
                 )?;
             }
-            // The commit is handed the mark's lock, and would take it again for an `applied` mark it owed.
-            debug_assert!(txn.owes_no_applied_mark(), "a sweep's chunk noted an applied mark");
             let will_bump_docs = txn.live_counts().lock().touches(standing.id.0);
             if recheck_shadow
                 && !chunk.changed
@@ -2403,8 +2401,6 @@ impl Engine {
                     crate::collection_mark::Raise::Swept,
                 )?;
             }
-            // The commit is handed the mark's lock, and would take it again for an `applied` mark it owed.
-            debug_assert!(txn.owes_no_applied_mark(), "the source walk noted an applied mark");
             let will_bump_docs = txn.live_counts().lock().touches(shadow.id.0);
             if found.is_empty() && !clears && buried.is_none() {
                 txn.abort()?;

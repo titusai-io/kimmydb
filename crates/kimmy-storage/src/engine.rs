@@ -1700,12 +1700,6 @@ impl WriteTxn<'_> {
         Ok(out)
     }
 
-    /// Whether this transaction owes no `applied` or `webhook` mark, so its commit takes no mark's lock. A caller that
-    /// hands its commit the lock ([`Self::commit_holding`]) asks it: the lock is not re-entrant.
-    pub(crate) fn owes_no_applied_mark(&self) -> bool {
-        self.state_applied.lock().is_empty() && self.for_webhooks_noted.lock().is_empty()
-    }
-
     /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
     /// naming the document `source` ([`Self::replicated_vector_rows`]).
     pub(crate) fn note_a_replicated_vector_row(&self, db: &str, collection: &str, source: DocId) {
@@ -1852,7 +1846,7 @@ impl WriteTxn<'_> {
     }
 
     /// [`Self::commit`], for a caller that raised a mark in this transaction and holds the mark's lock. The commit lets the
-    /// lock go once it has landed, before it waits for a flush, and wakes the streams when it is flushed. A caller that
+    /// lock go once it has landed, before it waits for a flush. A caller that
     /// held it until this returned would wait for a flush that needs the writer, while the holder of the writer waits
     /// for the lock.
     pub(crate) fn commit_holding(
@@ -1906,7 +1900,8 @@ impl WriteTxn<'_> {
         let marking = match owed.is_empty() && noted.is_empty() {
             true => marked,
             false => {
-                let held = self.engine.lock_the_mark();
+                // A caller's lock is used where it handed one over: a promotion above can owe a mark no caller foresaw.
+                let held = marked.unwrap_or_else(|| self.engine.lock_the_mark());
                 crate::collection_mark::raise(
                     self.engine,
                     &self,

@@ -2043,9 +2043,10 @@ fn a_write_of_a_stale_copy_of_the_row_lowers_no_mark_time() {
     assert_eq!(stored_row(&e).mark, standing, "CLAIM: no time of the mark is lowered");
 }
 
-/// A sweep's marking commit holds the mark's lock until it returns. Committed without its own flush it returned only
+/// A sweep's marking commit held the mark's lock until it returned. Committed without its own flush it returned only
 /// after a shared one, which needs the writer; a writer that came in between and raised a mark of its own held the
-/// writer and waited for the lock. Neither ended, and nothing was written on the member again.
+/// writer and waited for the lock. Neither ended, and nothing was written on the member again. The commit
+/// now lets the lock go once it has landed.
 #[test]
 fn a_marking_sweep_and_a_writer_that_marks_do_not_wait_for_each_other() {
     use std::sync::mpsc;
