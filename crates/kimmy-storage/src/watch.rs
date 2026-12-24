@@ -205,7 +205,7 @@ pub enum ChangeEvent {
         entry: Arc<OplogEntry>,
         token: ResumeToken,
         /// What a document event shows a client (S2): made from the member's stored document, read when the
-        /// entry was handed over, on a SHOWN stream; the entry's own image on the WAKE-UP reader's. `None` for an entry
+        /// entry was handed over, on a SHOWN stream; no document on the WAKE-UP reader's. `None` for an entry
         /// that is no document's.
         shown: Option<Shown>,
         /// What a `conflictResolved` event reports: read with the event, in its one read, on a SHOWN
@@ -256,8 +256,7 @@ fn operation_of(kind: OpKind) -> Option<&'static str> {
 }
 
 impl Shown {
-    /// The entry's own image: its operation and the document it carries (the WAKE-UP reader's, and a standing
-    /// `document` life's under S2).
+    /// The entry's own image: its operation and the document it carries (a standing `document` life's under S2).
     fn of_entry(entry: &OplogEntry) -> Option<Shown> {
         Some(Shown {
             operation: operation_of(entry.kind)?,
@@ -266,7 +265,7 @@ impl Shown {
     }
 
     /// The entry's own operation and no document (S2-H: an entry of a life that has ended, or of a collection with no
-    /// row).
+    /// row; and the WAKE-UP reader's).
     fn bare(entry: &OplogEntry) -> Option<Shown> {
         Some(Shown { operation: operation_of(entry.kind)?, document: None })
     }
@@ -317,6 +316,14 @@ pub(crate) mod served_seam {
     thread_local! {
         pub(crate) static READS: std::cell::RefCell<Vec<kimmy_core::CollectionId>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+}
+
+/// Test seam: how many times a stream on this thread read the log for what has arrived.
+#[cfg(test)]
+pub(crate) mod replay_seam {
+    thread_local! {
+        pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }
 
@@ -2388,6 +2395,8 @@ impl ChangeStream {
             tokio::task::consume_budget().await;
             let since = self.chain_pass;
             let mark_of = self.chain.as_ref().map(|chain| chain.row.clone());
+            #[cfg(test)]
+            replay_seam::READS.with(|reads| reads.set(reads.get() + 1));
             let read = crate::engine::blocking(|| {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
@@ -2483,8 +2492,16 @@ impl ChangeStream {
                         self.marked = None;
                     }
                 }
-                // The payload is deliberately ignored; see the note above.
-                Woken::Entry(Ok(_)) => {}
+                // The payload is deliberately ignored; see the note above. So are the wake-ups that wait behind it: every
+                // entry sends one, and the read that follows finds all that these are of, each having been sent once its
+                // entry could be read. Left there, each would cost a read of its own, of a log already read to the end.
+                Woken::Entry(Ok(_)) => {
+                    for _ in 0..self.rx.len() {
+                        if self.rx.try_recv().is_err() {
+                            break;
+                        }
+                    }
+                }
                 Woken::Entry(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                     debug!(skipped, "wake-up channel lagged; re-reading from the arrival index");
                 }
@@ -2678,7 +2695,8 @@ impl ChangeStream {
         }
 
         // **What the event shows** (S2): on a SHOWN stream, a document entry's event is made from one read of
-        // what this member holds, now; the WAKE-UP reader is handed the entry's own image.
+        // what this member holds, now. No document is made for the WAKE-UP reader, which takes what it needs from the
+        // entry: it meets every write of the member, most of them of collections it has nothing to do for.
         let (shown, oldest, term, report) = match (self.reader, entry.kind.is_document()) {
             // **A `conflictResolved` is a shown image**: its winner is read here, in the event's one
             // read, with the mark it is judged by and the term it adds to H.
@@ -2708,7 +2726,7 @@ impl ChangeStream {
                 }
             }
             (_, false) => (None, None, None, None),
-            (Reader::WakeUp, true) => (Shown::of_entry(&entry), None, None, None),
+            (Reader::WakeUp, true) => (Shown::bare(&entry), None, None, None),
             (Reader::Shown, true) => {
                 let named = self.named.get(&entry.collection).cloned();
                 let kept = if self.scope.is_shadow(entry.collection) {
@@ -4548,6 +4566,51 @@ mod tests {
                 return (entry, token);
             }
         }
+    }
+
+    /// Every entry sends a wake-up, and a stream that has read them all is left with one for each. They cost it one read
+    /// of the log between them, not one each, whether they were sent before it first waited or while it did.
+    #[tokio::test]
+    async fn the_wake_ups_of_entries_already_read_cost_one_read_between_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("db", "c").unwrap();
+        let many = |from: i32| (from..from + 300).map(|id| doc! { "_id": id }).collect::<Vec<_>>();
+        for options in [WatchOptions::default(), WatchOptions::wake_up(None)] {
+            let mut stream = engine.watch(WatchScope::Cluster, options).unwrap();
+            let from = engine.live_count(&coll).unwrap() as i32;
+            let reads = || replay_seam::READS.with(std::cell::Cell::get);
+            let before = reads();
+            engine.insert_many(&coll, many(from)).unwrap();
+            for id in from..from + 300 {
+                let (entry, _) = next_change(&engine, &mut stream).await;
+                assert_eq!(entry.doc_id, Some(kimmy_core::DocId::Int64(i64::from(id))));
+            }
+            let quiet = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(quiet, stream.next(&engine)).await.is_err(), "no more");
+            let read = reads() - before;
+            assert!(read <= 4, "CLAIM: 300 entries, and {read} reads of the log");
+
+            // And none is lost by it: a write after the stream has gone back to waiting wakes it.
+            engine.insert(&coll, doc! { "_id": from + 300 }).unwrap();
+            let (entry, _) = next_change(&engine, &mut stream).await;
+            assert_eq!(entry.doc_id, Some(kimmy_core::DocId::Int64(i64::from(from + 300))));
+        }
+    }
+
+    /// The reader that acts on entries is handed no document made for it: it meets every write of the member.
+    #[tokio::test]
+    async fn no_document_is_made_for_the_reader_that_acts_on_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("db", "c").unwrap();
+        let mut stream = engine.watch(WatchScope::Cluster, WatchOptions::wake_up(None)).unwrap();
+        engine.insert(&coll, doc! { "_id": 1, "v": "x" }).unwrap();
+        let Some(ChangeEvent::Change { entry, shown, .. }) = stream.next(&engine).await else {
+            panic!("a change");
+        };
+        assert_eq!(shown, Some(Shown { operation: "insert", document: None }));
+        assert!(entry.document().unwrap().is_some(), "the entry carries it");
     }
 
     /// Document changes from `stream`, in delivery order, until every id in

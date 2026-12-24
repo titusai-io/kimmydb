@@ -1098,6 +1098,8 @@ impl EmbeddingWorker {
         stream: &mut kimmy_storage::ChangeStream,
     ) -> Result<kimmy_storage::InvalidateReason> {
         let mut pending = Pending::default();
+        // The store's count of commits when what they may leave for this worker was last read.
+        let mut looked_at: Option<u64> = None;
         loop {
             // Register wakeup on an owned Engine Arc before draining due cleanups so a commit
             // arriving concurrently cannot be missed before the select below.
@@ -1105,7 +1107,14 @@ impl EmbeddingWorker {
             let cleanup_wake = cleanup_engine.wait_vector_cleanup_due();
             tokio::pin!(cleanup_wake);
             cleanup_wake.as_mut().enable();
-            self.run_due_cleanups().await?;
+            // Both of these read what a commit left, so where none has landed since they last did they would read the
+            // same: an entry of a batch already read costs no read here. The count is taken before them, and it moves
+            // before the wakeup above fires.
+            let commits = self.engine.commits();
+            let look = looked_at != Some(commits);
+            if look {
+                self.run_due_cleanups().await?;
+            }
 
             // The next collection whose provider failed and whose attempt has
             // come due, before anything else, so a start sees the scans its
@@ -1113,9 +1122,10 @@ impl EmbeddingWorker {
             // writes marks of its own (ADR-231), where it removed or changed
             // something no entry will wake this worker for: where it has
             // written one since they were last read, they are read first.
-            if self.engine.vector_rescan_sequence()? != self.marks_read_to {
+            if look && self.engine.vector_rescan_sequence()? != self.marks_read_to {
                 self.load_marks().await?;
             }
+            looked_at = Some(commits);
             self.retry_one_collection().await?;
             // A collection whose ownership moved to this member is rescanned
             // once the move has held (ADR-201). What was gathered goes first,
