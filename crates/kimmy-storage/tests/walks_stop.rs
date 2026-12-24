@@ -48,7 +48,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "summaries::Engine::for_each_doc_view",
     // One document's vector chunks, its run and its 0.50 ids, in one read
     // (ADR-239).
-    "docs::Engine::for_each_doc_after_each",
+    "docs::Engine::for_each_doc_after_each_in",
     "docs::Engine::live_unique_violations_from_oplog",
     "docs::Engine::live_unique_violations_from_table",
     // Retention's scans, which serve no client.
