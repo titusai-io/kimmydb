@@ -923,6 +923,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the newest epochs: one row per node id this member has verified in a handshake, read once, in the read transaction at the end of an open, before the member serves (ADR-274)",
     ),
     (
+        "combined_mutation_tests::stored",
+        "test code reading a store of a few dozen rows it wrote itself",
+    ),
+    (
         "arrival_position_tests::arrival_rows",
         "test code reading the arrival index of a store of a few rows it wrote itself",
     ),
@@ -959,6 +963,10 @@ const WRITES: &[&str] = &[
     // (`modify::scan_until`).
     "modify_where",
     "find_and_modify",
+    // The same two for one document, which may share a transaction with other
+    // requests (ADR-301): the walk is the same `modify::scan_until`.
+    "modify_first",
+    "find_and_modify_first",
 ];
 
 /// Public walks that iterate no table themselves, and the function each

@@ -8,16 +8,24 @@
 //! `BulkWriteTables<'txn>`, commits inline with `Durability::Immediate` (1 transaction, 1 fsync),
 //! publishes all oplog entries in HLC order, and wakes every follower with its exact result.
 //!
-//! Non-combinable writes (DDL, replication, swap mints, `replace*`, `delete*`, `write_batch`,
-//! `modify_where`, `put_vectors`) continue through `Engine::begin_write` untouched and serialize
-//! cleanly against the combiner leader on `writer_gate`, with any pending non-durable barrier
-//! tickets carried along by the combiner leader's inline durable commit.
+//! Replaces, deletes, and updates and find-and-modifies of one document ride in the same waves
+//! (ADR-301). After the inserts of a wave the leader runs them one at a time, in arrival order, on
+//! the same transaction and through the same function a transaction of its own would use, so each
+//! reads the document as the requests before it left it. A request that is refused before it has
+//! changed anything costs its neighbours nothing; one that fails after a change ends the wave, and
+//! the other requests like it run again, each in a transaction of its own.
+//!
+//! Non-combinable writes (DDL, replication, swap mints, expiry, `write_batch`, `modify_where` over
+//! many documents or a collection scan, `put_vectors`) continue through `Engine::begin_write`
+//! untouched and serialize cleanly against the combiner leader on `writer_gate`, with any pending
+//! non-durable barrier tickets carried along by the combiner leader's inline durable commit.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bson::Document;
+use kimmy_core::deadline::Deadline;
 use kimmy_core::merge_state::{MergeState, PreparedFreshTemplate, WriterId};
 use kimmy_core::{DocId, DocVersion, Error as CoreError, MergePolicy, OpKind, OplogEntry};
 use parking_lot::{Condvar, Mutex};
@@ -70,6 +78,15 @@ const EWMA_MIN_FAST_WAVE_DOCS: usize = 100;
 /// `0 µs` latency to solo writers.
 const MAX_LINGER: Duration = Duration::from_micros(350);
 
+/// How long a wave goes on taking queued replaces, deletes and updates before it commits. At least
+/// one runs in every wave, whatever this says.
+const MUTATION_BUDGET: Duration = FAST_WAVE_HOLD_THRESHOLD;
+
+/// The most [`MUTATION_BUDGET`] is stretched to on a store whose commits are slow. A wave there may
+/// spend as long on its requests as its commit takes, since a shorter one would only pay for the
+/// commit more often.
+const MAX_MUTATION_BUDGET: Duration = Duration::from_millis(100);
+
 /// Recency window for adaptive micro-linger: if no multi-writer batch completed within this
 /// interval, treat the next arrival as a solo writer (`0 µs` linger).
 const RECENT_CONCURRENCY_WINDOW: Duration = Duration::from_millis(10);
@@ -87,7 +104,9 @@ struct CombinerState {
     singles: VecDeque<Arc<Slot>>,
     /// Bulk `insert_many` queue.
     bulks: VecDeque<Arc<Slot>>,
-    /// Active non-cancelled operations currently waiting in `singles` + `bulks`.
+    /// Replaces, deletes and single-document modifies, run one at a time after a wave's inserts.
+    mutations: VecDeque<Arc<Slot>>,
+    /// Active non-cancelled operations currently waiting in the three queues.
     queued_ops: usize,
     /// Total documents across active non-cancelled operations in `singles` + `bulks`.
     queued_docs: usize,
@@ -111,9 +130,35 @@ struct CombinerState {
     /// Consecutive waves that drained zero bulks while a non-cancelled bulk was waiting
     /// (bounded anti-starvation for bulks whose `doc_count >= MAX_COMBINED_DOCS`).
     bulk_skipped_waves: u32,
+    /// EWMA of recent wave commits in microseconds (alpha = 0.25), which
+    /// [`Self::mutation_budget`] is measured against.
+    ewma_commit_us: u64,
 }
 
 impl CombinerState {
+    /// Whether a single-document request is waiting, of either kind: what keeps a wave's
+    /// document cap at [`MAX_COMBINED_DOCS`].
+    fn has_interactive(&self) -> bool {
+        !self.singles.is_empty() || !self.mutations.is_empty()
+    }
+
+    /// Take a cancelled or drained slot's share out of the queue totals.
+    fn forget(&mut self, slot: &Slot) {
+        self.queued_ops = self.queued_ops.saturating_sub(1);
+        self.queued_docs = self.queued_docs.saturating_sub(slot.doc_count);
+        self.queued_bytes = self.queued_bytes.saturating_sub(slot.payload_bytes);
+    }
+
+    fn record_commit(&mut self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.ewma_commit_us = self.ewma_commit_us.saturating_mul(3).saturating_add(us) / 4;
+    }
+
+    /// How long the wave now starting may spend on its mutations.
+    fn mutation_budget(&self) -> Duration {
+        Duration::from_micros(self.ewma_commit_us).clamp(MUTATION_BUDGET, MAX_MUTATION_BUDGET)
+    }
+
     /// Adaptive document cap for the current wave (ADR-299).
     ///
     /// Returns [`MAX_COMBINED_DOCS`] whenever:
@@ -187,6 +232,7 @@ impl WriteCombiner {
             state: Mutex::new(CombinerState {
                 singles: VecDeque::new(),
                 bulks: VecDeque::new(),
+                mutations: VecDeque::new(),
                 queued_ops: 0,
                 queued_docs: 0,
                 queued_bytes: 0,
@@ -197,6 +243,7 @@ impl WriteCombiner {
                 last_batch_ended: None,
                 ewma_wave_hold_us: None,
                 bulk_skipped_waves: 0,
+                ewma_commit_us: 0,
             }),
             leader_wake: Condvar::new(),
         }
@@ -209,6 +256,12 @@ impl WriteCombiner {
         state.window = window;
         drop(state);
         self.leader_wake.notify_all();
+    }
+
+    /// How many operations are waiting, for a test that must know a request has queued.
+    #[cfg(test)]
+    pub(crate) fn queued_ops(&self) -> usize {
+        self.state.lock().queued_ops
     }
 
     /// Wake any lingering leader immediately (called on `close_writes` and `halt_for`).
@@ -233,11 +286,72 @@ struct PreparedDoc {
 enum OpPayload {
     Single { coll: CollectionMeta, doc: Box<Result<PreparedDoc>> },
     Bulk { coll: CollectionMeta, docs: Vec<Result<PreparedDoc>> },
+    Mutation(Mutation),
+}
+
+/// What a replace, delete or modify did in the transaction it was given: [`Engine::submit_combined_mutation`].
+pub(crate) enum Combined<T> {
+    /// The caller's answer, and the entry to publish when something was written.
+    Done { answer: T, entry: Option<OplogEntry> },
+    /// Nothing was written, and the request has to run in a transaction of its own.
+    RunAlone,
+}
+
+impl<T> Combined<T> {
+    pub(crate) fn done(answer: T, entry: Option<OplogEntry>) -> Self {
+        Combined::Done { answer, entry }
+    }
+}
+
+/// A queued replace, delete or modify. `run` leaves its answer where the caller finds it, and
+/// answers with the entry it wrote, if any.
+struct Mutation {
+    run: Box<dyn FnOnce(&Engine, &WriteTxn<'_>) -> Result<Combined<()>> + Send>,
+    /// The caller's request deadline (ADR-266), which is its own thread's: the leader runs the
+    /// mutation under this one and not under the deadline of the request it is serving itself.
+    deadline: Option<Instant>,
+    /// The caller's span, so that what the mutation logs names its request.
+    span: tracing::Span,
 }
 
 enum OpOutcome {
     Single(Result<(DocId, DocVersion)>),
     Bulk(std::result::Result<Vec<(DocId, DocVersion)>, BulkInsertError>),
+    Mutation(MutationOutcome),
+}
+
+enum MutationOutcome {
+    /// It ran and the wave committed: the answer is where the caller left room for it.
+    Answered,
+    Failed(StorageError),
+    RunAlone,
+    /// It panicked. The caller's own thread takes the panic up again.
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+/// Which queue an operation waits in, and so which kind of outcome it is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    Single,
+    Bulk,
+    Mutation,
+}
+
+impl SlotKind {
+    fn holder(self) -> WriterHolder {
+        match self {
+            SlotKind::Bulk => WriterHolder::Bulk,
+            SlotKind::Single | SlotKind::Mutation => WriterHolder::Write,
+        }
+    }
+
+    fn failed(self, err: StorageError) -> OpOutcome {
+        match self {
+            SlotKind::Single => OpOutcome::Single(Err(err)),
+            SlotKind::Bulk => OpOutcome::Bulk(Err(BulkInsertError::transaction(err))),
+            SlotKind::Mutation => OpOutcome::Mutation(MutationOutcome::Failed(err)),
+        }
+    }
 }
 
 /// Lock ordering invariant: ALWAYS acquire `WriteCombiner::state` BEFORE `Slot::state` whenever
@@ -248,24 +362,32 @@ struct Slot {
     async_ready: tokio::sync::Notify,
     doc_count: usize,
     payload_bytes: usize,
-    is_bulk: bool,
+    kind: SlotKind,
 }
 
 struct SlotInner {
     payload: Option<OpPayload>,
     cancelled: bool,
     dequeued: bool,
+    /// When a leader took a mutation out of the queue: the end of its wait for the writer.
+    dequeued_at: Option<Instant>,
     promoted_to_leader: bool,
     outcome: Option<OpOutcome>,
 }
 
 impl Slot {
-    fn new(payload: OpPayload, doc_count: usize, payload_bytes: usize, is_bulk: bool) -> Arc<Self> {
+    fn new(
+        payload: OpPayload,
+        doc_count: usize,
+        payload_bytes: usize,
+        kind: SlotKind,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SlotInner {
                 payload: Some(payload),
                 cancelled: false,
                 dequeued: false,
+                dequeued_at: None,
                 promoted_to_leader: false,
                 outcome: None,
             }),
@@ -273,7 +395,7 @@ impl Slot {
             async_ready: tokio::sync::Notify::new(),
             doc_count,
             payload_bytes,
-            is_bulk,
+            kind,
         })
     }
 
@@ -329,9 +451,7 @@ impl Drop for AsyncFollowerGuard<'_> {
             if !inner.cancelled && !inner.dequeued {
                 inner.cancelled = true;
                 inner.payload = None;
-                state.queued_ops = state.queued_ops.saturating_sub(1);
-                state.queued_docs = state.queued_docs.saturating_sub(self.slot.doc_count);
-                state.queued_bytes = state.queued_bytes.saturating_sub(self.slot.payload_bytes);
+                state.forget(self.slot);
             }
             drop(inner);
             if was_promoted { promote_next_or_clear_locked(&mut state) } else { None }
@@ -398,9 +518,7 @@ impl Drop for LeaderGuard<'_> {
             if !inner.cancelled && !inner.dequeued {
                 inner.cancelled = true;
                 inner.payload = None;
-                state.queued_ops = state.queued_ops.saturating_sub(1);
-                state.queued_docs = state.queued_docs.saturating_sub(self.own_slot.doc_count);
-                state.queued_bytes = state.queued_bytes.saturating_sub(self.own_slot.payload_bytes);
+                state.forget(self.own_slot);
             }
             drop(inner);
             promote_next_or_clear_locked(&mut state)
@@ -411,12 +529,12 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
-/// Find the next non-cancelled waiting slot (singles first, then bulks) and promote it to leader,
+/// Find the next non-cancelled waiting slot (singles, then bulks, then mutations) and promote it to leader,
 /// or clear `state.leader_active = false` if no waiters remain.
 ///
 /// Caller holds `combiner.state`. Does NOT notify the condvar while holding the lock.
 fn promote_next_or_clear_locked(state: &mut CombinerState) -> Option<Arc<Slot>> {
-    for queue in [&mut state.singles, &mut state.bulks] {
+    for queue in [&mut state.singles, &mut state.bulks, &mut state.mutations] {
         while let Some(front) = queue.front() {
             let mut inner = front.state.lock();
             if inner.cancelled {
@@ -454,12 +572,7 @@ impl Drop for DrainedBatchGuard {
     fn drop(&mut self) {
         for slot in self.slots.drain(..) {
             let err = StorageError::Database("write combiner leader panicked".into());
-            let outcome = if slot.is_bulk {
-                OpOutcome::Bulk(Err(BulkInsertError::transaction(err)))
-            } else {
-                OpOutcome::Single(Err(err))
-            };
-            slot.deliver(outcome);
+            slot.deliver(slot.kind.failed(err));
         }
     }
 }
@@ -480,12 +593,33 @@ struct AcceptedWaveOp {
     docs: Vec<ValidatedWaveDoc>,
 }
 
-/// Phase 1 + Phase 2 outcome for a single drained operation before transaction commit.
+/// Outcome for a single operation before transaction commit.
 enum StagedOp {
-    /// Failed deterministically in Phase 1 with zero redb mutations and zero HLC stamps minted.
+    /// Stands whatever becomes of the transaction: an insert that failed deterministically in
+    /// Phase 1 with zero redb mutations and zero HLC stamps minted, or a mutation that changed
+    /// nothing and read nothing this transaction wrote.
     Rejected(OpOutcome),
-    /// Applied in Phase 2; awaiting `txn.commit()`.
+    /// Stands once `txn.commit()` has succeeded.
     Applied(OpOutcome),
+}
+
+/// Stands for an outcome that is replaced before anyone is answered: the operation's transaction has
+/// already failed ([`Wave::failed`]).
+const PENDING: OpOutcome = OpOutcome::Mutation(MutationOutcome::RunAlone);
+
+/// What one transaction has done so far.
+#[derive(Default)]
+struct Wave {
+    /// One per slot of the batch, in the same order.
+    staged: Vec<StagedOp>,
+    /// To publish once the transaction commits, in the order their stamps were minted.
+    entries: Vec<OplogEntry>,
+    /// Operations that wrote something.
+    succeeded_ops: usize,
+    /// Whether the transaction holds a write that a later operation may have read.
+    wrote: bool,
+    /// Why the transaction cannot be committed: an operation failed after it changed something.
+    failed: Option<StorageError>,
 }
 
 /// Prepare a single document off-lock (steps 1–6 of `check_insert`, plus `Field` compact
@@ -554,13 +688,8 @@ fn clone_shared_error(err: &StorageError) -> StorageError {
     }
 }
 
-fn shared_error_outcome(is_bulk: bool, err: &StorageError) -> OpOutcome {
-    let cloned = clone_shared_error(err);
-    if is_bulk {
-        OpOutcome::Bulk(Err(BulkInsertError::transaction(cloned)))
-    } else {
-        OpOutcome::Single(Err(cloned))
-    }
+fn shared_error_outcome(kind: SlotKind, err: &StorageError) -> OpOutcome {
+    kind.failed(clone_shared_error(err))
 }
 
 #[cfg(test)]
@@ -611,7 +740,7 @@ impl Engine {
         let slot = self.prepare_single_slot(coll, doc);
         match self.submit_combined_slot(slot) {
             OpOutcome::Single(res) => res,
-            OpOutcome::Bulk(_) => unreachable!("single slot always returns single outcome"),
+            _ => unreachable!("single slot always returns single outcome"),
         }
     }
 
@@ -625,7 +754,7 @@ impl Engine {
         let slot = self.prepare_single_slot(coll, doc);
         match self.submit_combined_slot_async(slot).await {
             OpOutcome::Single(res) => res,
-            OpOutcome::Bulk(_) => unreachable!("single slot always returns single outcome"),
+            _ => unreachable!("single slot always returns single outcome"),
         }
     }
 
@@ -641,7 +770,7 @@ impl Engine {
         let slot = self.prepare_bulk_slot(coll, docs);
         match self.submit_combined_slot(slot) {
             OpOutcome::Bulk(res) => res,
-            OpOutcome::Single(_) => unreachable!("bulk slot always returns bulk outcome"),
+            _ => unreachable!("bulk slot always returns bulk outcome"),
         }
     }
 
@@ -657,7 +786,7 @@ impl Engine {
         let slot = self.prepare_bulk_slot(coll, docs);
         match self.submit_combined_slot_async(slot).await {
             OpOutcome::Bulk(res) => res,
-            OpOutcome::Single(_) => unreachable!("bulk slot always returns bulk outcome"),
+            _ => unreachable!("bulk slot always returns bulk outcome"),
         }
     }
 
@@ -671,7 +800,7 @@ impl Engine {
             OpPayload::Single { coll: coll.clone(), doc: Box::new(prepared) },
             1,
             payload_bytes,
-            false,
+            SlotKind::Single,
         )
     }
 
@@ -687,17 +816,61 @@ impl Engine {
             OpPayload::Bulk { coll: coll.clone(), docs: prepared },
             doc_count,
             payload_bytes,
-            true,
+            SlotKind::Bulk,
         )
+    }
+
+    /// Run `run` in a transaction shared with the other clients' writes that are waiting for the
+    /// writer, and answer once that transaction is durable (ADR-301).
+    ///
+    /// `run` is one request's whole write except the transaction's lifecycle, and may run on another
+    /// caller's thread. It sees every write that ran before it in the transaction. An error it
+    /// returns is its own caller's alone if it has changed nothing by then, which the shared writers
+    /// note as they begin ([`WriteTxn::note_mutation`]).
+    ///
+    /// `None` when the request has to be made again in a transaction of its own: `run` asked for
+    /// that, or another request of the wave failed part way and took the transaction with it.
+    /// Nothing of this one was written then.
+    pub(crate) fn submit_combined_mutation<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Engine, &WriteTxn<'_>) -> Result<Combined<T>> + Send + 'static,
+    ) -> Option<Result<T>> {
+        let answer = Arc::new(Mutex::new(None));
+        let room = Arc::clone(&answer);
+        let mutation = Mutation {
+            run: Box::new(move |engine, txn| {
+                Ok(match run(engine, txn)? {
+                    Combined::Done { answer, entry } => {
+                        *room.lock() = Some(answer);
+                        Combined::done((), entry)
+                    }
+                    Combined::RunAlone => Combined::RunAlone,
+                })
+            }),
+            deadline: Deadline::current(),
+            span: tracing::Span::current(),
+        };
+        let slot = Slot::new(OpPayload::Mutation(mutation), 1, 0, SlotKind::Mutation);
+        let OpOutcome::Mutation(outcome) = self.submit_combined_slot(slot) else {
+            unreachable!("a mutation slot always returns a mutation outcome")
+        };
+        match outcome {
+            MutationOutcome::Answered => {
+                Some(Ok(answer.lock().take().expect("a mutation that ran left its answer")))
+            }
+            MutationOutcome::Failed(err) => Some(Err(err)),
+            MutationOutcome::RunAlone => None,
+            MutationOutcome::Panicked(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     fn enqueue_slot(&self, slot: &Arc<Slot>) -> bool {
         let combiner = self.combiner();
         let mut state = combiner.state.lock();
-        if slot.is_bulk {
-            state.bulks.push_back(Arc::clone(slot));
-        } else {
-            state.singles.push_back(Arc::clone(slot));
+        match slot.kind {
+            SlotKind::Single => state.singles.push_back(Arc::clone(slot)),
+            SlotKind::Bulk => state.bulks.push_back(Arc::clone(slot)),
+            SlotKind::Mutation => state.mutations.push_back(Arc::clone(slot)),
         }
         state.queued_ops += 1;
         state.queued_docs += slot.doc_count;
@@ -708,7 +881,7 @@ impl Engine {
             true
         } else {
             let target_ops = state.linger_target_ops();
-            let doc_cap = state.effective_doc_cap(!state.singles.is_empty());
+            let doc_cap = state.effective_doc_cap(state.has_interactive());
             // Wake a lingering leader immediately if we reached the wave target, doc cap, or byte cap.
             if (state.last_batch_ops > 1 && state.queued_ops >= target_ops)
                 || state.queued_docs >= doc_cap
@@ -727,17 +900,11 @@ impl Engine {
         self.record_writer_wait_timeout();
         warn!(
             waited_ms = waited.as_millis() as u64,
-            caller =
-                if slot.is_bulk { WriterHolder::Bulk.label() } else { WriterHolder::Write.label() },
+            caller = slot.kind.holder().label(),
             "a combined write gave up waiting for the storage writer; another transaction \
              held it for the whole wait"
         );
-        let err = StorageError::WriterBusy { waited };
-        if slot.is_bulk {
-            OpOutcome::Bulk(Err(BulkInsertError::transaction(err)))
-        } else {
-            OpOutcome::Single(Err(err))
-        }
+        slot.kind.failed(StorageError::WriterBusy { waited })
     }
 
     /// Enqueue `slot`, wait as a follower or run as leader, and return its outcome.
@@ -757,7 +924,16 @@ impl Engine {
         // Follower path: wait on our private slot condvar inside `blocking(...)`, honoring
         // `write_wait_budget()` only until a leader dequeues our slot.
         match self.wait_as_follower(&slot, deadline) {
-            WaitEvent::Done(outcome) => outcome,
+            WaitEvent::Done(outcome) => {
+                // The wait a transaction of its own would have recorded as it took the writer.
+                let dequeued_at = slot.state.lock().dequeued_at;
+                if let Some(at) = dequeued_at {
+                    let waited = at.saturating_duration_since(enqueued_at);
+                    self.record_writer_wait(waited);
+                    meter_writer_wait(waited);
+                }
+                outcome
+            }
             WaitEvent::BecameLeader => self.run_combiner_leader(&slot),
             WaitEvent::TimedOut => self.timeout_outcome(&slot, enqueued_at),
         }
@@ -847,9 +1023,7 @@ impl Engine {
                 }
                 inner.cancelled = true;
                 inner.payload = None;
-                state.queued_ops = state.queued_ops.saturating_sub(1);
-                state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
-                state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+                state.forget(slot);
                 drop_guard.disarm();
                 return WaitEvent::TimedOut;
             }
@@ -906,9 +1080,7 @@ impl Engine {
                     }
                     inner.cancelled = true;
                     inner.payload = None;
-                    state.queued_ops = state.queued_ops.saturating_sub(1);
-                    state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
-                    state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+                    state.forget(slot);
                     return WaitEvent::TimedOut;
                 }
             }
@@ -939,9 +1111,7 @@ impl Engine {
 
             // Phase B: Acquire a `WriteTxn` via `Engine::begin_write_for_combiner` BEFORE draining
             // queues, so any writers arriving while we wait on `writer_gate` ride in this wave.
-            let initial_holder =
-                if own_slot.is_bulk { WriterHolder::Bulk } else { WriterHolder::Write };
-            let mut txn = match self.begin_write_for_combiner(initial_holder) {
+            let mut txn = match self.begin_write_for_combiner(own_slot.kind.holder()) {
                 Ok(txn) => txn,
                 Err(StorageError::WriterBusy { waited }) => {
                     // Only this leader's budget expired; leave followers untouched in FIFO order
@@ -952,11 +1122,7 @@ impl Engine {
                         if !inner.cancelled && !inner.dequeued {
                             inner.cancelled = true;
                             inner.payload = None;
-                            state.queued_ops = state.queued_ops.saturating_sub(1);
-                            state.queued_docs =
-                                state.queued_docs.saturating_sub(own_slot.doc_count);
-                            state.queued_bytes =
-                                state.queued_bytes.saturating_sub(own_slot.payload_bytes);
+                            state.forget(own_slot);
                         }
                         drop(inner);
                         leader_guard.active = false;
@@ -965,12 +1131,7 @@ impl Engine {
                     if let Some(next_slot) = next {
                         next_slot.notify();
                     }
-                    let err = StorageError::WriterBusy { waited };
-                    return if own_slot.is_bulk {
-                        OpOutcome::Bulk(Err(BulkInsertError::transaction(err)))
-                    } else {
-                        OpOutcome::Single(Err(err))
-                    };
+                    return own_slot.kind.failed(StorageError::WriterBusy { waited });
                 }
                 Err(err) => {
                     // Engine is stopping, halted, or failed to open a write transaction:
@@ -984,7 +1145,7 @@ impl Engine {
                     };
                     let mut own_outcome = None;
                     for slot in all_slots {
-                        let outcome = shared_error_outcome(slot.is_bulk, &err);
+                        let outcome = shared_error_outcome(slot.kind, &err);
                         if Arc::ptr_eq(&slot, own_slot) {
                             own_outcome = Some(outcome);
                         } else {
@@ -992,7 +1153,7 @@ impl Engine {
                         }
                     }
                     return own_outcome
-                        .unwrap_or_else(|| shared_error_outcome(own_slot.is_bulk, &err));
+                        .unwrap_or_else(|| shared_error_outcome(own_slot.kind, &err));
                 }
             };
             let hold_started = Instant::now();
@@ -1000,14 +1161,16 @@ impl Engine {
             #[cfg(test)]
             panic_hook::maybe_panic_before_drain(self);
 
-            // Phase C: Drain the batch (singles first with bounded bulk anti-starvation).
-            let (drained_slots, payloads, batch_docs, has_bulk) = {
+            // Phase C: Drain the inserts (singles first with bounded bulk anti-starvation). The
+            // mutations stay queued until each is run.
+            let (drained_slots, payloads, batch_docs, has_bulk, has_mutations, budget) = {
                 let mut state = combiner.state.lock();
-                drain_batch_locked(&mut state)
+                let (slots, payloads, docs, has_bulk) = drain_batch_locked(&mut state);
+                let has_mutations = has_live_locked(&mut state.mutations);
+                (slots, payloads, docs, has_bulk, has_mutations, state.mutation_budget())
             };
-            let batch_ops = drained_slots.len();
-            if batch_ops == 0 {
-                debug_assert!(batch_ops > 0, "combiner leader drained an empty batch");
+            if drained_slots.is_empty() && !has_mutations {
+                debug_assert!(has_mutations, "combiner leader drained an empty batch");
                 let _ = txn.abort();
                 if let Some(outcome) = own_slot.take_outcome() {
                     if let Some(next) = leader_guard.handoff_only() {
@@ -1024,7 +1187,7 @@ impl Engine {
                         next.notify();
                     }
                     let err = StorageError::Database("combiner leader lost its own slot".into());
-                    return shared_error_outcome(own_slot.is_bulk, &err);
+                    return shared_error_outcome(own_slot.kind, &err);
                 }
                 continuation = true;
                 continue;
@@ -1037,11 +1200,45 @@ impl Engine {
             #[cfg(test)]
             panic_hook::maybe_panic_in_batch(self);
 
-            // Phase D: Execute every op with 2-phase zero-mutation isolation over one `BulkWriteTables`.
-            let (staged, entries, succeeded_ops) = self.execute_combined_batch(&txn, payloads);
+            // From here to the end of the commit this thread works for every request of the wave,
+            // so the deadline of the one it is serving itself is set aside (ADR-266).
+            let leaders_deadline = Deadline::suspend();
+
+            // Phase D: Execute every insert with 2-phase zero-mutation isolation over one
+            // `BulkWriteTables`, then the mutations, each seeing what ran before it.
+            let mut wave = if payloads.is_empty() {
+                Wave::default()
+            } else {
+                self.execute_combined_batch(&txn, payloads)
+            };
+            let mut mutating = Duration::ZERO;
+            if wave.failed.is_none() {
+                let started = Instant::now();
+                self.run_mutations(&txn, &mut batch_guard, &mut wave, budget);
+                mutating = started.elapsed();
+            }
+            let Wave { staged, entries, succeeded_ops, failed, .. } = wave;
+            let batch_ops = batch_guard.slots.len();
 
             // Phase E: Commit (or abort if 0 ops succeeded), publish, hand off, and wake followers.
-            let final_outcomes: Vec<OpOutcome> = if succeeded_ops == 0 {
+            let mut committing = None;
+            let final_outcomes: Vec<OpOutcome> = if let Some(err) = failed {
+                // An operation failed after it had changed something, and nothing takes its changes
+                // back but the abort. A mutation is made again by its caller; an insert, whose
+                // documents were consumed, is answered with what happened.
+                let _ = txn.abort();
+                staged
+                    .into_iter()
+                    .zip(&batch_guard.slots)
+                    .map(|(s, slot)| match s {
+                        StagedOp::Rejected(o) => o,
+                        StagedOp::Applied(_) if slot.kind == SlotKind::Mutation => {
+                            OpOutcome::Mutation(MutationOutcome::RunAlone)
+                        }
+                        StagedOp::Applied(_) => shared_error_outcome(slot.kind, &err),
+                    })
+                    .collect()
+            } else if succeeded_ops == 0 {
                 let _ = txn.abort();
                 staged
                     .into_iter()
@@ -1051,7 +1248,10 @@ impl Engine {
                     .collect()
             } else {
                 txn.set_combined_inline(succeeded_ops as u64);
-                match txn.commit() {
+                let commit_started = Instant::now();
+                let committed = txn.commit();
+                committing = Some(commit_started.elapsed());
+                match committed {
                     Ok(()) => {
                         // Publish ALL oplog entries in exact HLC order BEFORE waking any caller!
                         if !entries.is_empty() {
@@ -1073,18 +1273,24 @@ impl Engine {
                             .enumerate()
                             .map(|(idx, s)| match s {
                                 StagedOp::Rejected(o) => o,
-                                StagedOp::Applied(_) => shared_error_outcome(
-                                    batch_guard.slots[idx].is_bulk,
-                                    &commit_err,
-                                ),
+                                StagedOp::Applied(_) => {
+                                    shared_error_outcome(batch_guard.slots[idx].kind, &commit_err)
+                                }
                             })
                             .collect()
                     }
                 }
             };
 
+            drop(leaders_deadline);
+
             let ended_at = Instant::now();
-            let wave_hold = ended_at.saturating_duration_since(hold_started);
+            // The bulk cap follows what the inserts and the commit cost, not the mutations.
+            let wave_hold =
+                ended_at.saturating_duration_since(hold_started).saturating_sub(mutating);
+            if let Some(took) = committing {
+                combiner.state.lock().record_commit(took);
+            }
             let slots = batch_guard.take_slots();
             let own_in_batch = slots.iter().any(|s| Arc::ptr_eq(s, own_slot));
 
@@ -1139,7 +1345,7 @@ impl Engine {
             return;
         }
         let target_ops = state.linger_target_ops();
-        let doc_cap = state.effective_doc_cap(!state.singles.is_empty());
+        let doc_cap = state.effective_doc_cap(state.has_interactive());
         if state.queued_ops >= target_ops
             || state.queued_docs >= doc_cap
             || state.queued_bytes >= MAX_COMBINED_BYTES
@@ -1161,7 +1367,7 @@ impl Engine {
         };
         blocking(|| {
             while state.queued_ops < state.linger_target_ops()
-                && state.queued_docs < state.effective_doc_cap(!state.singles.is_empty())
+                && state.queued_docs < state.effective_doc_cap(state.has_interactive())
                 && state.queued_bytes < MAX_COMBINED_BYTES
                 && !self.is_writes_closed()
                 && !self.is_halted()
@@ -1178,23 +1384,15 @@ impl Engine {
     /// Execute all drained operations inside a single `WriteTxn` over one `BulkWriteTables<'txn>`
     /// using a wave-wide Phase 1 (read-only validation) -> Phase 2 (sorted `CursorMut` table-by-table
     /// bulk-splicing) split with strict all-or-nothing per-request error isolation (ADR-299).
-    fn execute_combined_batch(
-        &self,
-        txn: &WriteTxn<'_>,
-        payloads: Vec<OpPayload>,
-    ) -> (Vec<StagedOp>, Vec<OplogEntry>, usize) {
+    fn execute_combined_batch(&self, txn: &WriteTxn<'_>, payloads: Vec<OpPayload>) -> Wave {
         let op_count = payloads.len();
-        let op_is_bulk: Vec<bool> =
-            payloads.iter().map(|p| matches!(p, OpPayload::Bulk { .. })).collect();
 
         let mut tables = match BulkWriteTables::open_for_write(txn) {
             Ok(t) => t,
             Err(e) => {
-                let staged = op_is_bulk
-                    .into_iter()
-                    .map(|is_bulk| StagedOp::Applied(shared_error_outcome(is_bulk, &e)))
-                    .collect();
-                return (staged, Vec::new(), 0);
+                // Every op is answered with the failure, and no mutation runs after it.
+                let staged = payloads.iter().map(|_| StagedOp::Applied(PENDING)).collect();
+                return Wave { staged, failed: Some(e), ..Wave::default() };
             }
         };
 
@@ -1275,15 +1473,16 @@ impl Engine {
                         }
                     }
                 }
+                OpPayload::Mutation(_) => unreachable!("mutations are not drained with inserts"),
             }
         }
 
         if accepted.is_empty() {
-            let final_staged = staged
+            let staged = staged
                 .into_iter()
                 .map(|s| s.expect("every rejected op recorded its outcome"))
                 .collect();
-            return (final_staged, Vec::new(), 0);
+            return Wave { staged, ..Wave::default() };
         }
 
         // ---- Wave-Wide Phase 2 (mint stamps in exact apply order, then bulk-splice sorted) ----
@@ -1378,25 +1577,90 @@ impl Engine {
         })();
 
         if let Err(phase2_err) = phase2_result {
-            let final_staged = staged
-                .into_iter()
-                .zip(op_is_bulk)
-                .map(|(slot, is_bulk)| match slot {
-                    Some(StagedOp::Rejected(o)) => StagedOp::Rejected(o),
-                    Some(StagedOp::Applied(_)) | None => {
-                        StagedOp::Applied(shared_error_outcome(is_bulk, &phase2_err))
-                    }
-                })
-                .collect();
-            return (final_staged, Vec::new(), 0);
+            let staged =
+                staged.into_iter().map(|slot| slot.unwrap_or(StagedOp::Applied(PENDING))).collect();
+            return Wave { staged, failed: Some(phase2_err), ..Wave::default() };
         }
 
         if any_loss_entries {
             oplog_entries.retain(|e| e.kind != OpKind::LossRecord);
         }
-        let final_staged =
+        let staged =
             staged.into_iter().map(|s| s.expect("every op produced a staged outcome")).collect();
-        (final_staged, oplog_entries, succeeded_ops)
+        Wave { staged, entries: oplog_entries, succeeded_ops, wrote: true, failed: None }
+    }
+
+    /// Run the queued mutations on the wave's transaction, oldest first, until none is waiting or
+    /// the wave is full. Requests that arrive meanwhile are taken too.
+    ///
+    /// Each slot goes to `batch` as it leaves its queue, with its outcome at the same place in
+    /// `wave.staged`. An outcome that rests on writes of this transaction, its own or an earlier
+    /// request's, is `Applied` and stands only if the transaction commits.
+    fn run_mutations(
+        &self,
+        txn: &WriteTxn<'_>,
+        batch: &mut DrainedBatchGuard,
+        wave: &mut Wave,
+        budget: Duration,
+    ) {
+        let started = Instant::now();
+        let mut bytes = 0usize;
+        let mut ran = 0usize;
+        while ran == 0
+            || (batch.slots.len() < MAX_COMBINED_OPS
+                && bytes < MAX_COMBINED_BYTES
+                && started.elapsed() < budget)
+        {
+            let Some((slot, mutation)) = pop_mutation_locked(&mut self.combiner().state.lock())
+            else {
+                break;
+            };
+            ran += 1;
+            batch.slots.push(slot);
+
+            let _deadline = Deadline::adopt(mutation.deadline);
+            txn.take_mutated();
+            let run = mutation.run;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mutation.span.in_scope(|| run(self, txn))
+            }));
+            let changed = txn.take_mutated();
+            let rests_on_writes = wave.wrote || changed;
+
+            let (outcome, failure) = match result {
+                Ok(Ok(Combined::Done { entry, .. })) => {
+                    debug_assert_eq!(entry.is_some(), changed, "a mutation logs what it changes");
+                    if let Some(entry) = entry {
+                        bytes += entry.body.as_ref().map_or(0, Vec::len);
+                        wave.entries.push(entry);
+                        wave.succeeded_ops += 1;
+                        wave.wrote = true;
+                    }
+                    (MutationOutcome::Answered, None)
+                }
+                Ok(Ok(Combined::RunAlone)) => (MutationOutcome::RunAlone, None),
+                Ok(Err(err)) => {
+                    let shared = changed.then(|| clone_shared_error(&err));
+                    (MutationOutcome::Failed(err), shared)
+                }
+                Err(panic) => (
+                    MutationOutcome::Panicked(panic),
+                    changed.then(|| StorageError::Database("a combined write panicked".into())),
+                ),
+            };
+            let outcome = OpOutcome::Mutation(outcome);
+            if failure.is_some() {
+                // Its own answer is the failure, whatever becomes of the others.
+                wave.staged.push(StagedOp::Rejected(outcome));
+                wave.failed = failure;
+                return;
+            }
+            wave.staged.push(if rests_on_writes {
+                StagedOp::Applied(outcome)
+            } else {
+                StagedOp::Rejected(outcome)
+            });
+        }
     }
 
     /// Read-only Phase 1 validation for a single-document insert inside a wave.
@@ -1624,16 +1888,36 @@ fn probe_existing_for_insert(
     Ok(prior_meta)
 }
 
-/// Prune any cancelled slots at the front of `bulks` and report whether a live bulk is waiting.
-fn has_live_bulk_locked(bulks: &mut VecDeque<Arc<Slot>>) -> bool {
-    while let Some(front) = bulks.front() {
+/// Prune any cancelled slots at the front of `queue` and report whether a live one is waiting.
+fn has_live_locked(queue: &mut VecDeque<Arc<Slot>>) -> bool {
+    while let Some(front) = queue.front() {
         if front.state.lock().cancelled {
-            bulks.pop_front();
+            queue.pop_front();
             continue;
         }
         return true;
     }
     false
+}
+
+/// Take the oldest waiting mutation, marking its slot `dequeued = true`.
+fn pop_mutation_locked(state: &mut CombinerState) -> Option<(Arc<Slot>, Mutation)> {
+    while let Some(slot) = state.mutations.pop_front() {
+        let mut inner = slot.state.lock();
+        if inner.cancelled {
+            continue;
+        }
+        inner.dequeued = true;
+        inner.dequeued_at = Some(Instant::now());
+        let payload = inner.payload.take().expect("non-cancelled queued slot carries payload");
+        drop(inner);
+        state.forget(&slot);
+        let OpPayload::Mutation(mutation) = payload else {
+            unreachable!("only mutations wait in their queue")
+        };
+        return Some((slot, mutation));
+    }
+    None
 }
 
 /// Drain up to `MAX_COMBINED_OPS` / `effective_doc_cap` / `MAX_COMBINED_BYTES` from `singles`
@@ -1663,9 +1947,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
             inner.dequeued = true;
             let payload = inner.payload.take().expect("non-cancelled queued slot carries payload");
             drop(inner);
-            state.queued_ops = state.queued_ops.saturating_sub(1);
-            state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
-            state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+            state.forget(&slot);
             docs_in_batch += slot.doc_count;
             bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
             has_bulk = true;
@@ -1701,9 +1983,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
         inner.dequeued = true;
         let payload = inner.payload.take().expect("non-cancelled queued slot carries payload");
         drop(inner);
-        state.queued_ops = state.queued_ops.saturating_sub(1);
-        state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
-        state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+        state.forget(&slot);
         docs_in_batch += slot.doc_count;
         bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
         has_singles = true;
@@ -1714,7 +1994,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
     // 2. Drain bulks while respecting MAX_COMBINED_OPS, the EWMA-budgeted effective doc cap
     // (strictly `MAX_COMBINED_DOCS` whenever singles rode in this wave or EWMA hold >= 20 ms),
     // and MAX_COMBINED_BYTES (always taking at least one op if `slots` is empty).
-    let doc_cap = state.effective_doc_cap(has_singles);
+    let doc_cap = state.effective_doc_cap(has_singles || !state.mutations.is_empty());
     while slots.len() < MAX_COMBINED_OPS {
         let Some(front) = state.bulks.front() else {
             break;
@@ -1738,9 +2018,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
         inner.dequeued = true;
         let payload = inner.payload.take().expect("non-cancelled queued slot carries payload");
         drop(inner);
-        state.queued_ops = state.queued_ops.saturating_sub(1);
-        state.queued_docs = state.queued_docs.saturating_sub(slot.doc_count);
-        state.queued_bytes = state.queued_bytes.saturating_sub(slot.payload_bytes);
+        state.forget(&slot);
         docs_in_batch += slot.doc_count;
         bytes_in_batch = bytes_in_batch.saturating_add(slot.payload_bytes);
         has_bulk = true;
@@ -1750,7 +2028,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
 
     if has_bulk {
         state.bulk_skipped_waves = 0;
-    } else if has_live_bulk_locked(&mut state.bulks) {
+    } else if has_live_locked(&mut state.bulks) {
         state.bulk_skipped_waves = state.bulk_skipped_waves.saturating_add(1);
     } else {
         state.bulk_skipped_waves = 0;
@@ -1763,7 +2041,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
 /// terminal engine error (`Stopping`, `Halted`, or database failure).
 fn drain_all_for_failure_locked(state: &mut CombinerState) -> Vec<Arc<Slot>> {
     let mut out = Vec::with_capacity(state.queued_ops);
-    for queue in [&mut state.singles, &mut state.bulks] {
+    for queue in [&mut state.singles, &mut state.bulks, &mut state.mutations] {
         while let Some(slot) = queue.pop_front() {
             let mut inner = slot.state.lock();
             if inner.cancelled {

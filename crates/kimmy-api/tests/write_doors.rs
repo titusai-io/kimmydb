@@ -16,9 +16,15 @@ const ENGINE_WRITERS: &[&str] = &[
     "replace_if_state(",
     "delete_if_state(",
     "modify_where(",
+    "modify_first(",
     "find_and_modify(",
+    "find_and_modify_first(",
     "write_documents(",
 ];
+
+/// The function of `exec.rs` that calls an engine writer for its callers: a call of it is a call of one, and its callers are the
+/// doors.
+const HELPER: &str = "write_matching";
 
 /// The functions of `exec.rs` that call one, as `(function, line)`: the client write doors.
 const DOORS: &[&str] = &[
@@ -72,15 +78,17 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     // 1. every call of an engine writer is in a door of the list, and every door of the list authorizes for Write
     let mut found: Vec<(String, usize)> = Vec::new();
     for (i, l) in exec.iter().enumerate() {
-        if l.trim_start().starts_with("//")
-            || !l.contains("state.engine.")
-            || !ENGINE_WRITERS.iter().any(|w| l.contains(w))
-        {
+        let writes = l.contains("state.engine.") && ENGINE_WRITERS.iter().any(|w| l.contains(w));
+        let through_the_helper = l.contains(&format!("{HELPER}(")) && is_fn_line(l).is_none();
+        if l.trim_start().starts_with("//") || !(writes || through_the_helper) {
             continue;
         }
         let at =
             (0..=i).rev().find(|j| is_fn_line(&exec[*j]).is_some()).expect("inside a function");
-        found.push((is_fn_line(&exec[at]).unwrap(), i + 1));
+        let function = is_fn_line(&exec[at]).unwrap();
+        if function != HELPER {
+            found.push((function, i + 1));
+        }
     }
     let mut names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
     names.sort_unstable();

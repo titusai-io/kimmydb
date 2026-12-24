@@ -462,8 +462,10 @@ fn parallel_arrays(index: &IndexMeta, doc: &Document) -> Option<(String, String)
 /// document write, so the index cannot end up describing a state that never
 /// existed.
 ///
-/// Unique constraints are checked *before* anything is mutated, so a rejected
-/// write leaves the index untouched. A document any index cannot key is
+/// Unique constraints are checked, and every key of both images is computed,
+/// *before* anything is mutated, so a rejected write leaves the index untouched
+/// and the transaction can go on to another request's write (ADR-301). An entry
+/// both images have is left where it is. A document any index cannot key is
 /// rejected here too: a unique index for the reason on [`unique_keys`], every
 /// other for the one on [`refuse_unkeyed`].
 ///
@@ -474,13 +476,13 @@ fn parallel_arrays(index: &IndexMeta, doc: &Document) -> Option<(String, String)
 /// array's keys.
 pub(crate) fn maintain(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::engine::WriteTxn<'_>,
     coll: &crate::CollectionMeta,
     old: Option<&Document>,
     new: Option<&Document>,
     doc_key: &[u8],
 ) -> Result<Vec<u32>> {
-    Ok(maintain_local(engine, txn, coll, old, new, doc_key, true)?.0)
+    Ok(maintain_local(engine, txn, coll, old, new, doc_key, Some(txn))?.0)
 }
 
 /// [`maintain`] for the one caller that is not a client write: a rewind puts
@@ -498,7 +500,7 @@ pub(crate) fn maintain_rewound(
     new: Option<&Document>,
     doc_key: &[u8],
 ) -> Result<(Vec<u32>, Vec<UnkeyedFiling>)> {
-    maintain_local(engine, txn, coll, old, new, doc_key, false)
+    maintain_local(engine, txn, coll, old, new, doc_key, None)
 }
 
 fn maintain_local(
@@ -508,8 +510,10 @@ fn maintain_local(
     old: Option<&Document>,
     new: Option<&Document>,
     doc_key: &[u8],
-    refuse: bool,
+    client: Option<&crate::engine::WriteTxn<'_>>,
 ) -> Result<(Vec<u32>, Vec<UnkeyedFiling>)> {
+    // A client's write is refused where a rewind's is filed unkeyed.
+    let refuse = client.is_some();
     let indexes = current_indexes(txn, coll)?;
     if indexes.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -541,7 +545,7 @@ fn maintain_local(
         }
     }
 
-    apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key)
+    apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key, client)
 }
 
 /// Planned index entries for a single local insert: `(index_position, encoded_keys, multikey)`.
@@ -789,7 +793,7 @@ pub(crate) fn maintain_remote(
     }
 
     let (newly_multikey, unkeyed) =
-        apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key)?;
+        apply_entries(engine, &mut table, coll, &indexes, old, new, doc_key, None)?;
     Ok((violations, newly_multikey, unkeyed))
 }
 
@@ -809,6 +813,13 @@ pub(crate) fn maintain_remote(
 /// the new image is unkeyed under an index the old image (or no old image) was
 /// not. A document that stays unkeyed across a re-save is filed again and
 /// counted again, but is not a new fact, so it is not returned.
+///
+/// The keys are computed for every index before the first entry is touched.
+/// `client` is the transaction of a client's write: it is told when the first
+/// change is about to be made, and an entry that both images have is not
+/// rewritten. A rewind and a replicated write remove and file every entry, as
+/// the image they hold as the old one may not be the one that was filed.
+#[allow(clippy::too_many_arguments)]
 fn apply_entries(
     engine: &crate::Engine,
     table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
@@ -817,13 +828,30 @@ fn apply_entries(
     old: Option<&Document>,
     new: Option<&Document>,
     doc_key: &[u8],
+    client: Option<&crate::engine::WriteTxn<'_>>,
 ) -> Result<(Vec<u32>, Vec<UnkeyedFiling>)> {
+    let mut planned = Vec::with_capacity(indexes.len());
+    for index in indexes {
+        let mut before = old.map(|old| document_keys(index, old)).transpose()?;
+        let mut after = new.map(|new| document_keys(index, new)).transpose()?;
+        if client.is_some()
+            && let Some(DocumentKeys::Keyed { keys: before, .. }) = &mut before
+            && let Some(DocumentKeys::Keyed { keys: after, .. }) = &mut after
+        {
+            keep_changed(before, after);
+        }
+        planned.push((index, before, after));
+    }
+    if let Some(txn) = client {
+        txn.note_mutation();
+    }
+
     let mut newly_multikey = Vec::new();
     let mut filings = Vec::new();
-    for index in indexes {
+    for (index, before, after) in planned {
         let mut was_unkeyed = false;
-        if let Some(old) = old {
-            match document_keys(index, old)? {
+        if let Some(before) = before {
+            match before {
                 DocumentKeys::Keyed { keys, .. } => {
                     for key in keys {
                         table.remove((coll.id.0, index.id, key.as_slice(), doc_key))?;
@@ -835,8 +863,8 @@ fn apply_entries(
                 }
             }
         }
-        if let Some(new) = new {
-            let (multikey, unkeyed) = match document_keys(index, new)? {
+        if let (Some(new), Some(after)) = (new, after) {
+            let (multikey, unkeyed) = match after {
                 DocumentKeys::Keyed { keys, multikey } => {
                     for key in keys {
                         table.insert((coll.id.0, index.id, key.as_slice(), doc_key), ())?;
@@ -875,6 +903,20 @@ fn apply_entries(
         }
     }
     Ok((newly_multikey, filings))
+}
+
+/// Leave in each list of keys the ones the other does not have. An update that leaves an indexed
+/// field alone has the same keys on both sides, in the same order, and so none left.
+fn keep_changed(before: &mut Vec<Vec<u8>>, after: &mut Vec<Vec<u8>>) {
+    if before == after {
+        before.clear();
+        after.clear();
+        return;
+    }
+    let was: std::collections::HashSet<Vec<u8>> = before.iter().cloned().collect();
+    let is: std::collections::HashSet<Vec<u8>> = after.iter().cloned().collect();
+    before.retain(|key| !is.contains(key));
+    after.retain(|key| !was.contains(key));
 }
 
 /// A page of [`Engine::unkeyed_documents`].

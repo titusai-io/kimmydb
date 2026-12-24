@@ -1568,9 +1568,24 @@ pub(crate) struct WriteTxn<'a> {
     /// Replicated non-insert mutations applied to an `append_only` collection in this transaction;
     /// flushed into `Engine::append_only_replicated_mutations` once the commit lands.
     append_only_replicated_mutations: std::sync::atomic::AtomicU64,
+    /// Whether a client write has changed a table through this transaction since the flag was last
+    /// taken ([`Self::take_mutated`]). Raised by the shared writers of index entries, documents and
+    /// the oplog just before their first change, so a combined wave can tell a request that was
+    /// refused with nothing written from one that failed part way (ADR-301).
+    mutated: std::sync::atomic::AtomicBool,
 }
 
 impl WriteTxn<'_> {
+    /// Note that this transaction is about to change a table (see [`Self::take_mutated`]).
+    pub(crate) fn note_mutation(&self) {
+        self.mutated.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether anything was changed since the last call, and forget it.
+    pub(crate) fn take_mutated(&self) -> bool {
+        self.mutated.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Mark this transaction as a combined multi-writer batch of `ops` logical commits
     /// (`WriteCombiner`, ADR-295).
     pub(crate) fn set_combined_inline(&mut self, ops: u64) {
@@ -7021,6 +7036,7 @@ impl Engine {
             collections_removed: Default::default(),
             unbound_stages_touched: Default::default(),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
+            mutated: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -11717,6 +11733,7 @@ fn append_row(
 ) -> Result<bool> {
     let key = codec::oplog_key(&entry.stamp);
     let mut oplog = txn.open_table(tables::OPLOG)?;
+    txn.note_mutation();
     let existed =
         oplog.insert(key.as_slice(), codec::encode_oplog_entry(entry).as_slice())?.is_some();
     // The one way a violation entry enters the oplog, and so the one place its
@@ -12144,6 +12161,7 @@ impl<'txn> BulkWriteTables<'txn> {
         if let Some((pos, planned)) =
             self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None, None)?
         {
+            txn.note_mutation();
             self.apply_planned_indexes_for_insert(coll, pos, doc_key, planned)?;
         }
         Ok(())
@@ -12164,6 +12182,7 @@ impl<'txn> BulkWriteTables<'txn> {
             entry.kind != OpKind::UniqueViolation,
             "UniqueViolation entries belong in append_row"
         );
+        txn.note_mutation();
         let key = codec::oplog_key(&entry.stamp);
         let existed = self
             .oplog

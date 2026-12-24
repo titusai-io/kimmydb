@@ -33663,3 +33663,31 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 - *Caching parsed definitions in each worker:* every cache would need its own rule for when a definition changes, and an entry of a dropped collection would still reach the store.
 
 **Costs.** One small allocation per standing collection beyond what the map held, and one lock taken for reading per lookup. The checks a purge chunk, the covered-mark sweep and the digest self-check make inside a write transaction (`collection_stands_under`) still walk the catalogue: they run per chunk or per collection, not per entry, and a purge's last safeguard should not rest on memory.
+
+---
+
+## ADR-301 — Replaces, deletes and one-document updates share a transaction with the writes waiting beside them
+
+**Status:** accepted, for 0.73.0. Extends [ADR-295](#adr-295--local-insert-fast-path-bulkwritetables--fresh-field-compact-encoder-and-multi-writer-single-transaction-group-commit-writecombiner) and [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), which combined inserts only.
+
+**Decision.**
+1. **A third queue in `WriteCombiner`.** Under adaptive coalesced durability a replace, a delete by `_id`, and an `update`, `delete` or `find_and_modify` of one document wait in a `mutations` queue. After the inserts of a wave the leader runs the queued mutations one at a time, in the order they arrived, on the wave's own transaction, and commits once for all of them.
+2. **The same code as a transaction of its own.** A mutation runs `replace_in_txn`, `delete_in_txn`, or the body of `modify_where` / `find_and_modify` without its transaction. Each reads the stored document as the requests before it in the transaction left it, so conditions, unique keys, validators, "not found" and an unchanged body are decided exactly as they would be one after another. Everything queued is concurrent, so running a wave's inserts first is one of the orders the clients could have seen anyway.
+3. **A refusal is its caller's alone, and it is known to be one.** `WriteTxn::note_mutation` is called by the shared writers of index entries, documents and the oplog just before their first change. An error with nothing noted leaves the transaction as it was, and the wave goes on. Everything that can refuse a request is therefore asked before the first change: `index::maintain` computes every key of both images before it touches an entry, and the merge state of a `field` document that is created is dry-run before its index entries are filed.
+4. **A failure part way ends the wave.** redb cannot take back part of a transaction, so an error (or a panic) after a noted change aborts it. The request that failed is told why. The other mutations that rested on the transaction are made again by their own callers, each in a transaction of its own. Inserts of the wave, whose documents were consumed, are answered with the failure, as under ADR-299. Only a storage fault or a defect gets here.
+5. **An answer stands only as firmly as what it read.** If the commit fails, every mutation that wrote, or that was decided after an earlier write of the transaction, gets the commit's error, a "stale" or "not found" included. One decided before any write keeps its answer.
+6. **What rides, and for how long.** A modify rides only if its document is named by `_id` or by complete index keys, and only while it examines at most 64 documents; past that it gives up with nothing written and runs alone. Scans, ranges that gather keys, multi-document writes, `write_batch`, expiry, replication and schema changes keep their own transactions, and so do all writes under `durable` or a fixed window. A wave takes mutations until 256 operations, 4 MiB of new bodies, or a time budget: 20 ms, stretched to the average recent commit where that is longer, never over 100 ms, and always at least one mutation.
+7. **The caller's context goes with the request.** Its deadline ([ADR-266](#adr-266--the-request-deadline-ends-synchronous-work-at-its-next-check)) and its log span are put in force around it on the leader's thread, and the leader's own deadline is set aside for the whole wave. A panic is taken up again on the caller's thread.
+8. **An index entry both images have is left alone.** A client's update used to remove and re-file every entry of the document. Replicated writes and rewinds still do.
+
+**Why.** Under contention each update held the writer for a whole transaction of its own: about 356 us with 32 writers, 147 us of it commit, against 310 us with one writer. Each also ran on a different thread and so with cold CPU caches: pinned to one core, 32 writers made 3,252 replaces a second where unpinned they made 2,355. One leader thread that runs many of them and commits once removes both costs.
+
+**Alternatives rejected.**
+- *Evaluating an update off the writer and checking the version before writing:* it moves the evaluation off the writer, but requests for one document invalidate each other and have to retry, which is the case that is slow.
+- *Validating a wave's mutations together before applying any, as inserts are:* a mutation's answer depends on the ones before it, so a second copy of every rule would have to model the state in between.
+- *A savepoint per request:* redb refuses one once a transaction has opened a table.
+
+**Costs.**
+- A request early in a wave waits for the ones after it and for their commit, within the budget above.
+- An expensive filter or pipeline runs on the leader's thread and delays the whole wave, where it used to delay the writers queued behind it.
+- A replace copies its document once more, on its caller's thread, so that it can be made again.

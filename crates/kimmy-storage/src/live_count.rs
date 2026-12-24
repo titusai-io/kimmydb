@@ -302,6 +302,7 @@ fn put_record_inner(
     record: &[u8],
     after: &codec::RecordView,
 ) -> Result<()> {
+    txn.note_mutation();
     let before = match docs.insert((collection, key), record)? {
         Some(previous) => Some(codec::doc_record_view(previous.value())?),
         None => None,

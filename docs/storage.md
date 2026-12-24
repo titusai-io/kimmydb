@@ -556,7 +556,7 @@ per node, whichever collection is asked about.
 
 | Class | Mechanism | Durable when the response returns? | What a crash can lose | Cost |
 |---|---|---|---|---|
-| `coalesced` (default in `kimmyd`) | Concurrent local inserts combine into a single `Durability::Immediate` write transaction with per-request error isolation ([ADR-295](decisions.md)); other write paths upgrade inline to `Durability::Immediate` when uncontended or at wave tail, and share a barrier flush up to `commit_coalesce_ms` (default 5) under contention ([ADR-291](decisions.md)) | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; concurrent inserts share one transaction and one fsync; up to `commit_coalesce_ms` wait cap under sustained contention |
+| `coalesced` (default in `kimmyd`) | Concurrent local inserts, replaces, deletes and one-document updates combine into a single `Durability::Immediate` write transaction with per-request error isolation ([ADR-295](decisions.md), [ADR-301](decisions.md)); other write paths upgrade inline to `Durability::Immediate` when uncontended or at wave tail, and share a barrier flush up to `commit_coalesce_ms` (default 5) under contention ([ADR-291](decisions.md)) | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; concurrent inserts share one transaction and one fsync; up to `commit_coalesce_ms` wait cap under sustained contention |
 | `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
 
 There is deliberately no third class. A "fast" class — respond before the

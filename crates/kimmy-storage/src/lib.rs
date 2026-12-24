@@ -46,6 +46,8 @@ mod append_only_tests;
 #[cfg(test)]
 mod collection_replaced_stream_tests;
 #[cfg(test)]
+mod combined_mutation_tests;
+#[cfg(test)]
 mod conflict_event_tests;
 mod conflict_winner;
 #[cfg(test)]

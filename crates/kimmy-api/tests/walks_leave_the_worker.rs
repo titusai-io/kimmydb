@@ -44,7 +44,7 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 33] = [
+const WALKS: [&str; 35] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
     ".for_each_doc_after(",
@@ -81,6 +81,9 @@ const WALKS: [&str; 33] = [
     // range's fallback, the whole collection walked in the write transaction.
     ".modify_where(",
     ".find_and_modify(",
+    // The same for one document, whose plan may still fall back to the walk.
+    ".modify_first(",
+    ".find_and_modify_first(",
     // A peer's window: as long as whatever its entries carry, an index build
     // or a collection drop included.
     ".apply_peer_batch_into(",

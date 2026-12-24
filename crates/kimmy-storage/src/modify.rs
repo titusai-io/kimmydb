@@ -40,12 +40,14 @@
 //! instead of a chosen one, so the two cannot drift apart.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use bson::Document;
 use kimmy_core::effects::Effects;
 use kimmy_core::{DocId, DocRecord, MergePolicy, OpKind, OplogEntry, Stamp};
 use redb::ReadableTable;
 
+use crate::combiner::Combined;
 use crate::docs::extract_id;
 use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
@@ -103,6 +105,49 @@ pub enum Candidates {
         /// or charging `KeyHold` (ADR-270, second addendum, item 11(b)).
         exact: bool,
     },
+}
+
+/// The most documents a write that shares its transaction with other requests may examine to find
+/// the one it changes (ADR-301). A write that would examine more runs in a transaction of its own,
+/// so that a filter with few matches does not hold up the requests that ride with it.
+pub(crate) const MAX_COMBINED_EXAMINED: u64 = 64;
+
+impl Candidates {
+    /// Whether a write that looks here can share its transaction with other requests: by key, or
+    /// by complete index keys, which are read one at a time. A collection scan is not worth
+    /// starting under [`MAX_COMBINED_EXAMINED`], and an inexact range gathers every key it covers
+    /// before the first document is looked at.
+    fn may_combine(&self) -> bool {
+        match self {
+            Candidates::Scan => false,
+            Candidates::Keys(keys) => keys.len() as u64 <= MAX_COMBINED_EXAMINED,
+            Candidates::Index { exact, .. } => *exact,
+        }
+    }
+}
+
+/// How [`Engine::collect_matches`] looks through the candidates.
+struct Scan<'a> {
+    limit: Option<usize>,
+    after: Option<&'a [u8]>,
+    keep_bodies: bool,
+    examine_at_most: Option<u64>,
+}
+
+/// What [`Engine::collect_matches`] found.
+struct Found {
+    matches: Vec<Match>,
+    examined: u64,
+    /// The scan ended at [`Scan::examine_at_most`], so `matches` may lack some.
+    gave_up: bool,
+}
+
+/// The document [`Engine::choose`] picked.
+enum Choice {
+    One(Match),
+    Nothing,
+    /// More documents would have to be examined than the caller allows.
+    GaveUp,
 }
 
 /// What the caller decides, as pure functions over documents.
@@ -427,8 +472,9 @@ impl Engine {
                 .map_err(none)?;
         // The matches are let go of when the chunk is, the write of them included.
         let _given_back = GivesBackMatches(spec.match_hold());
-        let (matches, examined) =
-            match self.collect_matches(&txn, coll, candidates, spec, Some(budget), after, true) {
+        let scan = Scan { limit: Some(budget), after, keep_bodies: true, examine_at_most: None };
+        let Found { matches, examined, .. } =
+            match self.collect_matches(&txn, coll, candidates, spec, scan) {
                 Ok(found) => found,
                 Err(e) => {
                     txn.abort().map_err(none)?;
@@ -475,6 +521,99 @@ impl Engine {
         }
     }
 
+    /// [`Self::modify_where`] for the first match only, sharing one commit with the other
+    /// clients' writes waiting for the writer (`WriteCombiner`, ADR-301).
+    ///
+    /// The same answer as `modify_where(.., Some(1))`, which is what runs when the engine does
+    /// not combine writes, or when finding the match may examine more than
+    /// [`MAX_COMBINED_EXAMINED`] documents. The spec is shared because another caller's thread
+    /// may run it.
+    pub fn modify_first(
+        &self,
+        coll: &CollectionMeta,
+        candidates: &Arc<Candidates>,
+        spec: &Arc<dyn ModifySpec + Send + Sync>,
+    ) -> Result<ModifyManyOutcome> {
+        if self.combiner_enabled() && candidates.may_combine() {
+            kimmy_core::deadline::check()?;
+            let (meta, at, of) = (coll.clone(), Arc::clone(candidates), Arc::clone(spec));
+            let done = self.submit_combined_mutation(move |engine, txn| {
+                Ok(match engine.modify_first_in_txn(txn, &meta, &at, &*of)? {
+                    Some((outcome, entry)) => Combined::done(outcome, entry),
+                    None => Combined::RunAlone,
+                })
+            });
+            if let Some(result) = done {
+                return result;
+            }
+        }
+        self.modify_where(coll, candidates, &**spec, Some(1))
+    }
+
+    /// The whole of [`Self::modify_first`] except the transaction's lifecycle: `None` when more
+    /// than [`MAX_COMBINED_EXAMINED`] documents would have to be examined, with nothing written.
+    fn modify_first_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        coll: &CollectionMeta,
+        candidates: &Candidates,
+        spec: &dyn ModifySpec,
+    ) -> Result<Option<(ModifyManyOutcome, Option<OplogEntry>)>> {
+        let _given_back = GivesBackMatches(spec.match_hold());
+        let scan = Scan {
+            limit: Some(1),
+            after: None,
+            keep_bodies: true,
+            examine_at_most: Some(MAX_COMBINED_EXAMINED),
+        };
+        let found = self.collect_matches(txn, coll, candidates, spec, scan)?;
+        if found.gave_up {
+            return Ok(None);
+        }
+        let mut outcome =
+            ModifyManyOutcome { examined: found.examined, ..ModifyManyOutcome::default() };
+        let Some(first) = found.matches.first() else {
+            if spec.expected_stamp().is_some() {
+                // The caller expected a version to be there, and nothing was.
+                return Err(StorageError::Stale { current: None });
+            }
+            return Ok(Some((outcome, None)));
+        };
+        outcome.matched = 1;
+        let (_, entry) = self.modify_in_txn(txn, coll, first, spec)?;
+        if let Some(entry) = &entry {
+            outcome.modified = 1;
+            outcome.commits = 1;
+            outcome.stamp = Some(entry.stamp);
+            outcome.version = Some(crate::docs::version_of_entry(entry));
+        }
+        Ok(Some((outcome, entry)))
+    }
+
+    /// [`Self::find_and_modify`], sharing one commit with the other clients' writes waiting for
+    /// the writer, on the terms of [`Self::modify_first`].
+    pub fn find_and_modify_first(
+        &self,
+        coll: &CollectionMeta,
+        candidates: &Arc<Candidates>,
+        spec: &Arc<dyn ModifySpec + Send + Sync>,
+    ) -> Result<ModifyOutcome> {
+        if self.combiner_enabled() && candidates.may_combine() {
+            let (meta, at, of) = (coll.clone(), Arc::clone(candidates), Arc::clone(spec));
+            let done = self.submit_combined_mutation(move |engine, txn| {
+                let most = Some(MAX_COMBINED_EXAMINED);
+                Ok(match engine.find_and_modify_in_txn(txn, &meta, &at, &*of, most)? {
+                    Some((outcome, entry)) => Combined::done(outcome, entry),
+                    None => Combined::RunAlone,
+                })
+            });
+            if let Some(result) = done {
+                return result;
+            }
+        }
+        self.find_and_modify(coll, candidates, &**spec)
+    }
+
     /// Find one document, change it, and return it — atomically.
     pub fn find_and_modify(
         &self,
@@ -483,119 +622,113 @@ impl Engine {
         spec: &dyn ModifySpec,
     ) -> Result<ModifyOutcome> {
         let txn = self.begin_write(WriterHolder::Write)?;
+        // Unchanged, or nothing matched and nothing to insert: nothing was written, so nothing
+        // is committed, minted or published, and the document keeps the stamp it had (ADR-208).
+        match self.find_and_modify_in_txn(&txn, coll, candidates, spec, None) {
+            Ok(Some((outcome, Some(entry)))) => {
+                txn.commit()?;
+                self.publish(vec![entry]);
+                Ok(outcome)
+            }
+            Ok(Some((outcome, None))) => {
+                txn.abort()?;
+                Ok(outcome)
+            }
+            Ok(None) => unreachable!("only a bounded examination gives up"),
+            Err(e) => {
+                txn.abort()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// The whole of [`Self::find_and_modify`] except the transaction's lifecycle: the outcome,
+    /// and the entry to publish once the caller has committed, `None` when nothing was written.
+    ///
+    /// With `examine_at_most`, answers `None`, with nothing written, when choosing the document
+    /// would examine more documents than that.
+    fn find_and_modify_in_txn(
+        &self,
+        txn: &WriteTxn<'_>,
+        coll: &CollectionMeta,
+        candidates: &Candidates,
+        spec: &dyn ModifySpec,
+        examine_at_most: Option<u64>,
+    ) -> Result<Option<(ModifyOutcome, Option<OplogEntry>)>> {
         // Every match is held to sort them, and the chosen one to write it: let go of
         // together, when the write is over.
         let _given_back = GivesBackMatches(spec.match_hold());
 
-        let chosen = match self.choose(&txn, coll, candidates, spec) {
-            Ok(chosen) => chosen,
-            Err(e) => {
-                txn.abort()?;
-                return Err(e);
-            }
-        };
-
-        let Some(chosen) = chosen else {
-            // Nothing matched. A caller that expected a version finds it
-            // gone; otherwise an upsert inserts, and anything else is a
-            // no-op that must not mint an oplog entry or publish an event.
-            if spec.expected_stamp().is_some() {
-                txn.abort()?;
-                return Err(StorageError::Stale { current: None });
-            }
-            let Some(doc) = spec.upsert() else {
-                txn.abort()?;
-                return Ok(ModifyOutcome::default());
-            };
-            let doc = match doc {
-                Ok(doc) => doc,
-                Err(e) => {
-                    txn.abort()?;
-                    // The caller's reason for refusing to insert, worded as the same
-                    // refusal on a matched document is: the engine reports `apply`'s
-                    // string as an `InvalidQuery`, and this is the same string.
-                    // A seed stopped by the request's deadline (a pipeline update's stage)
-                    // arrives as that string too: it is the timeout it was (ADR-266).
-                    kimmy_core::deadline::check().map_err(StorageError::Core)?;
-                    return Err(StorageError::Core(
-                        spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
-                    ));
+        let chosen = match self.choose(txn, coll, candidates, spec, examine_at_most)? {
+            Choice::One(chosen) => chosen,
+            Choice::GaveUp => return Ok(None),
+            Choice::Nothing => {
+                // Nothing matched. A caller that expected a version finds it
+                // gone; otherwise an upsert inserts, and anything else is a
+                // no-op that must not mint an oplog entry or publish an event.
+                if spec.expected_stamp().is_some() {
+                    return Err(StorageError::Stale { current: None });
                 }
-            };
-            let creation = if coll.merge_policy == MergePolicy::Field {
-                match spec.upsert_effects(&doc) {
-                    Some(Ok(fx)) => Some(fx),
-                    Some(Err(e)) => {
-                        txn.abort()?;
+                let Some(doc) = spec.upsert() else {
+                    return Ok(Some((ModifyOutcome::default(), None)));
+                };
+                let doc = match doc {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        // The caller's reason for refusing to insert, worded as the same
+                        // refusal on a matched document is: the engine reports `apply`'s
+                        // string as an `InvalidQuery`, and this is the same string.
+                        // A seed stopped by the request's deadline (a pipeline update's stage)
+                        // arrives as that string too: it is the timeout it was (ADR-266).
+                        kimmy_core::deadline::check().map_err(StorageError::Core)?;
                         return Err(StorageError::Core(
                             spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
                         ));
                     }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let (id, entry) = match self.insert_created_in_txn(&txn, coll, doc, creation.as_ref()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    txn.abort()?;
-                    return Err(e);
-                }
-            };
-            let inserted: Document = bson::deserialize_from_slice(
-                entry.body.as_deref().expect("an insert carries its body"),
-            )?;
-            txn.commit()?;
-            let stamp = entry.stamp;
-            let version = crate::docs::version_of_entry(&entry);
-            self.publish(vec![entry]);
-            return Ok(ModifyOutcome {
-                before: None,
-                after: Some(inserted),
-                matched: false,
-                // Created, not modified: `modified` counts changes to
-                // documents that were there (ADR-208).
-                modified: false,
-                upserted: Some(id),
-                stamp: Some(stamp),
-                version: Some(version),
-            });
-        };
-
-        let (next, entry) = match self.modify_in_txn(&txn, coll, &chosen, spec) {
-            Ok(done) => done,
-            Err(e) => {
-                txn.abort()?;
-                return Err(e);
+                };
+                let creation = if coll.merge_policy == MergePolicy::Field {
+                    match spec.upsert_effects(&doc) {
+                        Some(Ok(fx)) => Some(fx),
+                        Some(Err(e)) => {
+                            return Err(StorageError::Core(
+                                spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
+                            ));
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let (id, entry) = self.insert_created_in_txn(txn, coll, doc, creation.as_ref())?;
+                let inserted: Document = bson::deserialize_from_slice(
+                    entry.body.as_deref().expect("an insert carries its body"),
+                )?;
+                let outcome = ModifyOutcome {
+                    before: None,
+                    after: Some(inserted),
+                    matched: false,
+                    // Created, not modified: `modified` counts changes to
+                    // documents that were there (ADR-208).
+                    modified: false,
+                    upserted: Some(id),
+                    stamp: Some(entry.stamp),
+                    version: Some(crate::docs::version_of_entry(&entry)),
+                };
+                return Ok(Some((outcome, Some(entry))));
             }
         };
 
-        // Unchanged: nothing was written, so nothing is committed, minted or
-        // published, and the document keeps the stamp it had (ADR-208).
-        let (stamp, version) = match entry {
-            Some(entry) => {
-                txn.commit()?;
-                let stamp = entry.stamp;
-                let version = crate::docs::version_of_entry(&entry);
-                self.publish(vec![entry]);
-                (Some(stamp), Some(version))
-            }
-            None => {
-                txn.abort()?;
-                (None, None)
-            }
-        };
-
-        Ok(ModifyOutcome {
+        let (next, entry) = self.modify_in_txn(txn, coll, &chosen, spec)?;
+        let outcome = ModifyOutcome {
             before: Some(chosen.doc),
             after: next,
             matched: true,
-            modified: stamp.is_some(),
+            modified: entry.is_some(),
             upserted: None,
-            stamp,
-            version,
-        })
+            stamp: entry.as_ref().map(|entry| entry.stamp),
+            version: entry.as_ref().map(crate::docs::version_of_entry),
+        };
+        Ok(Some((outcome, entry)))
     }
 
     /// Apply the spec to one matched document and write the result.
@@ -680,16 +813,21 @@ impl Engine {
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
-    ) -> Result<Option<Match>> {
+        examine_at_most: Option<u64>,
+    ) -> Result<Choice> {
         // Every match, because the sort has to see them all to pick one —
         // without their stored bodies, which only the chosen one needs: up
         // to `MAX_CANDIDATES` of them would otherwise be held twice over
         // under the writer.
-        let (mut matches, _) =
-            self.collect_matches(txn, coll, candidates, spec, None, None, false)?;
+        let scan = Scan { limit: None, after: None, keep_bodies: false, examine_at_most };
+        let Found { mut matches, gave_up, .. } =
+            self.collect_matches(txn, coll, candidates, spec, scan)?;
 
+        if gave_up {
+            return Ok(Choice::GaveUp);
+        }
         if matches.is_empty() {
-            return Ok(None);
+            return Ok(Choice::Nothing);
         }
         // The keys of every match are taken before any two are compared, so a document the sort
         // cannot read refuses it whether or not it would have been compared.
@@ -712,7 +850,7 @@ impl Engine {
             StorageError::Corrupt("a document matched in this transaction is not stored".into())
         })?;
         chosen.body = codec::decode_doc_record(raw.value())?.body;
-        Ok(Some(chosen))
+        Ok(Choice::One(chosen))
     }
 
     /// Every live document among the candidates that the spec matches, in
@@ -728,26 +866,30 @@ impl Engine {
     /// order, so it is a bound, not a filter. `keep_bodies` keeps each
     /// match's stored body for the unchanged comparison (ADR-208); without
     /// it the body is left empty, for the caller to read for the one match
-    /// it writes.
-    #[allow(clippy::too_many_arguments)]
+    /// it writes. `examine_at_most` ends the scan at the document past that
+    /// many, and says so in [`Found::gave_up`].
     fn collect_matches(
         &self,
         txn: &redb::WriteTransaction,
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
-        limit: Option<usize>,
-        after: Option<&[u8]>,
-        keep_bodies: bool,
-    ) -> Result<(Vec<Match>, u64)> {
+        scan: Scan<'_>,
+    ) -> Result<Found> {
+        let Scan { limit, after, keep_bodies, examine_at_most } = scan;
         let mut matches: Vec<Match> = Vec::new();
         let mut examined = 0u64;
+        let mut gave_up = false;
 
         // `Ok(false)` asks the scan to stop: the limit is reached.
         let mut consider =
             |record: DocRecord, doc: Document, matches: &mut Vec<Match>| -> Result<bool> {
                 // Every candidate examined, whichever way it was found (ADR-266).
                 kimmy_core::deadline::tick()?;
+                if examine_at_most.is_some_and(|most| examined >= most) {
+                    gave_up = true;
+                    return Ok(false);
+                }
                 examined += 1;
                 if !spec.matches(&doc).map_err(StorageError::Core)? {
                     return Ok(true);
@@ -844,6 +986,9 @@ impl Engine {
                         )?);
                     }
                     lookup(keys, &mut matches)?;
+                } else if examine_at_most.is_some() {
+                    // The whole collection would have to be walked.
+                    return Ok(Found { matches: Vec::new(), examined: 0, gave_up: true });
                 } else {
                     scan_until(&docs, coll, after, &mut |record, doc| {
                         consider(record, doc, &mut matches)
@@ -855,7 +1000,7 @@ impl Engine {
             })?,
         }
 
-        Ok((matches, examined))
+        Ok(Found { matches, examined, gave_up })
     }
 
     fn index_usable_in_write(

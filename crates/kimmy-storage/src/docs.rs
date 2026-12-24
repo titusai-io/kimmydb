@@ -18,6 +18,7 @@ use redb::{ReadableDatabase, ReadableTable};
 use tracing::warn;
 
 use crate::codec;
+use crate::combiner::Combined;
 use crate::engine::{
     BulkWriteTables, Engine, Position, WriteTxn, WriterHolder, append_oplog, doc_range_after,
 };
@@ -1125,7 +1126,30 @@ impl Engine {
         creation: Option<&kimmy_core::effects::UpsertEffects>,
     ) -> Result<(DocId, OplogEntry)> {
         let mut tables = BulkWriteTables::open_for_write(txn)?;
-        let (doc, checked) = self.check_insert(txn, &mut tables, coll, doc, None)?;
+        let (doc, checked) = self.check_unfiled(&tables, coll, doc, None)?;
+        // What the merge state can refuse is refused before the indexes are touched, so a refusal
+        // leaves nothing behind in the transaction (ADR-301).
+        if coll.merge_policy == MergePolicy::Field {
+            let writer = self.field_writer(coll)?;
+            let prior_meta = checked.prior_meta.as_deref();
+            match creation {
+                Some(effects) => {
+                    let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
+                    let mut probe =
+                        field_write::provisional(writer.writer, &prior.clone().unwrap_or_default());
+                    // The creation takes a stamp, and the increments beside it a later one.
+                    let mut mint = || {
+                        probe.hlc.wall_ms += 1;
+                        probe
+                    };
+                    field_write::upsert(writer, prior, effects, &doc, &mut mint)?;
+                }
+                None => {
+                    field_write::validate_insert(writer, prior_meta, &doc)?;
+                }
+            }
+        }
+        tables.maintain_indexes_for_insert(self, txn, coll, &doc, &checked.key)?;
         let mode = match creation {
             Some(effects) => InsertMode::Upsert(effects),
             None => InsertMode::Plain,
@@ -1144,6 +1168,23 @@ impl Engine {
         &self,
         txn: &'txn WriteTxn<'_>,
         tables: &mut BulkWriteTables<'txn>,
+        coll: &CollectionMeta,
+        doc: Document,
+        seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
+    ) -> Result<(Document, CheckedInsert)> {
+        let (doc, checked) = self.check_unfiled(tables, coll, doc, seen)?;
+        // Same transaction as the document write, so the index cannot describe
+        // a state that never existed. A unique violation returns here, before
+        // anything is minted, and the caller aborts, which discards the index
+        // entries with the rest.
+        tables.maintain_indexes_for_insert(self, txn, coll, &doc, &checked.key)?;
+        Ok((doc, checked))
+    }
+
+    /// [`Self::check_insert`] up to the indexes: it changes nothing.
+    fn check_unfiled(
+        &self,
+        tables: &BulkWriteTables<'_>,
         coll: &CollectionMeta,
         doc: Document,
         seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
@@ -1201,11 +1242,6 @@ impl Engine {
             let named = doc.get(ID_FIELD).map_or_else(|| id.to_string(), ToString::to_string);
             return Err(CoreError::DuplicateKey(named).into());
         }
-        // Same transaction as the document write, so the index cannot describe
-        // a state that never existed. A unique violation returns here, before
-        // anything is minted, and the caller aborts, which discards the index
-        // entries with the rest.
-        tables.maintain_indexes_for_insert(self, txn, coll, &doc, &key)?;
         Ok((doc, CheckedInsert { id, key, body, prior_meta }))
     }
 
@@ -1507,15 +1543,22 @@ impl Engine {
         if self.caps_apply() {
             kimmy_core::limits::check_id(id)?;
         }
+        let condition = Condition { stamp: expected, state: expected_state };
+        if self.combiner_enabled() {
+            // One commit for the clients' writes waiting for the writer (ADR-301). The copy of
+            // the document is made here, on the caller's own thread, for the leader to consume.
+            let (meta, key, next) = (coll.clone(), id.clone(), doc.clone());
+            let done = self.submit_combined_mutation(move |engine, txn| {
+                let (outcome, entry) =
+                    engine.replace_in_txn(txn, &meta, &key, next, upsert, condition)?;
+                Ok(Combined::done(outcome, entry))
+            });
+            if let Some(result) = done {
+                return result;
+            }
+        }
         let txn = self.begin_write(WriterHolder::Write)?;
-        match self.replace_in_txn(
-            &txn,
-            coll,
-            id,
-            doc,
-            upsert,
-            Condition { stamp: expected, state: expected_state },
-        ) {
+        match self.replace_in_txn(&txn, coll, id, doc, upsert, condition) {
             Ok((outcome, Some(entry))) => {
                 txn.commit()?;
                 self.publish(vec![entry]);
@@ -1660,6 +1703,14 @@ impl Engine {
             // The validator, on the image to be stored, against the stored document
             // when there is one (ADR-257): an upsert that creates it is an insert.
             self.check_validation(coll, previous.as_ref(), &doc)?;
+            // The merge state of a document that is created, or created again over a
+            // tombstone, can refuse a value too (a stored one went through the dry run
+            // above). Asked before the indexes are touched, so a refusal leaves nothing
+            // behind in the transaction (ADR-301).
+            if field && !existed {
+                let prior_meta = existing.as_ref().and_then(|record| record.meta.as_deref());
+                field_write::validate_insert(self.field_writer(coll)?, prior_meta, &doc)?;
+            }
             // Same transaction as the document write, so the index cannot
             // describe a state that never existed. A unique violation returns
             // here, before anything is minted, and the caller aborts, which
@@ -1736,7 +1787,7 @@ impl Engine {
     /// arrives from a peer later; removing the key outright would make that
     /// insert look brand new and silently undo the delete.
     pub fn delete(&self, coll: &CollectionMeta, id: &DocId) -> Result<bool> {
-        Ok(self.delete_where(WriterHolder::Write, coll, id, None, |_, _| Ok(true))?.is_some())
+        Ok(self.delete_if_state(coll, id, None, None)?.is_some())
     }
 
     /// [`Engine::delete`], conditional on the document's current version,
@@ -1767,21 +1818,32 @@ impl Engine {
         expected: Option<Stamp>,
         expected_state: Option<kimmy_core::StateHash>,
     ) -> Result<Option<kimmy_core::DocVersion>> {
-        let Some(expected) = expected else {
-            return self.delete_where(WriterHolder::Write, coll, id, None, |_, _| Ok(true));
+        // A state hash is the second half of a condition, and means nothing without the first.
+        let expected_state = expected.and(expected_state);
+        let guard = move |current: Stamp, _: &Document| match expected {
+            Some(expected) if current != expected => {
+                Err(StorageError::Stale { current: Some(current) })
+            }
+            _ => Ok(true),
         };
         // The absent case is decided here rather than in the guard, which
         // only ever sees a live document.
-        match self.delete_where(WriterHolder::Write, coll, id, expected_state, |current, _| {
-            if current == expected {
-                Ok(true)
-            } else {
-                Err(StorageError::Stale { current: Some(current) })
+        let answer = move |version: Option<kimmy_core::DocVersion>| match version {
+            None if expected.is_some() => Err(StorageError::Stale { current: None }),
+            version => Ok(version),
+        };
+        if self.combiner_enabled() {
+            // One commit for the clients' writes waiting for the writer (ADR-301).
+            let (meta, key) = (coll.clone(), id.clone());
+            let done = self.submit_combined_mutation(move |engine, txn| {
+                let entry = engine.delete_in_txn(txn, &meta, &key, expected_state, guard)?;
+                Ok(Combined::done(answer(entry.as_ref().map(version_of_entry))?, entry))
+            });
+            if let Some(result) = done {
+                return result;
             }
-        })? {
-            Some(version) => Ok(Some(version)),
-            None => Err(StorageError::Stale { current: None }),
         }
+        answer(self.delete_where(WriterHolder::Write, coll, id, expected_state, guard)?)
     }
 
     /// [`Engine::delete`], but only if `guard` still approves the document it
@@ -2664,6 +2726,7 @@ impl Engine {
         let options = self.field_writer(coll)?.options();
         let floor = Self::floor_of(txn, coll)?;
         let mut refused = crate::loss_pending::Refusals::default();
+        txn.note_mutation();
         let entered = crate::loss_pending::fold_into(
             txn,
             coll.id.0,

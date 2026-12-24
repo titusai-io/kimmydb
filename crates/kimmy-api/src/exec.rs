@@ -9,6 +9,8 @@
 //! So every function here takes an [`Auth`] and checks it *first*. A caller
 //! cannot reach the engine without passing through one of these.
 
+use std::sync::Arc;
+
 use bson::Document;
 use kimmy_auth::Action;
 use kimmy_core::DocId;
@@ -2607,22 +2609,16 @@ pub fn update(
     // `find_and_modify` has, over every match.
     let candidates = candidates_for(&filter, &meta);
     let modify = Modify {
-        filter: &filter,
-        sort: &[],
-        update: Some(&update),
+        filter: Arc::new(filter),
+        sort: Vec::new(),
+        update: Some(update),
         upsert: None,
         now: now_millis(),
         expected,
         answer: None,
         failures: Default::default(),
-        keys: Modify::keys_for(state, &candidates),
     };
-    // A scan's candidates, and a multikey range's fallback, are the whole
-    // collection walked in the write transaction: off the async worker
-    // (ADR-199).
-    let outcome = kimmy_storage::blocking(|| {
-        state.engine.modify_where(&meta, &candidates, &modify, stop_after)
-    })?;
+    let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
     // The answer is built from counts, but nothing after the engine's commits may be cut.
     let _written = deadline::Deadline::suspend();
 
@@ -2750,42 +2746,75 @@ pub struct FindAndModifySpec {
 
 /// The caller's half of [`kimmy_storage::ModifySpec`] — pure functions over
 /// documents, evaluated inside the engine's write transaction.
-struct Modify<'a> {
-    filter: &'a filter::Filter,
-    sort: &'a [shape::SortKey],
+///
+/// It owns all it reads: a write of one document may be run by the thread of another request that
+/// is committing at the time (ADR-301).
+struct Modify {
+    filter: Arc<filter::Filter>,
+    sort: Vec<shape::SortKey>,
     /// `None` means remove.
-    update: Option<&'a update::Update>,
+    update: Option<update::Update>,
     upsert: Option<std::result::Result<Document, String>>,
     now: i64,
     /// The version the write is conditional on, if any.
     expected: Option<kimmy_core::DocVersion>,
     /// A `findAndModify`'s positional projection and the image it answers
     /// with. Checked in `apply`, where a refusal writes nothing.
-    answer: Option<(&'a shape::FindProjection, ReturnDocument)>,
+    answer: Option<(Arc<shape::FindProjection>, ReturnDocument)>,
     /// The typed refusals behind the strings `apply` and the seed reported, so a
     /// size limit (`ValueTooLarge`) reaches the client as the `413` it is, as on
     /// an aggregate, and not as the `400` of the string it travelled in.
     failures: std::sync::Mutex<Vec<(String, kimmy_core::Error)>>,
-    /// Where the keys the engine gathers from an index range are charged: `Some` for a plan
-    /// that is an index range, and `None` for every other (a scan, an `_id` lookup), which
-    /// gather none and never touch the pool. Owned by the spec, so the lease it makes is
-    /// given back when the request's spec is dropped, whichever way the request ends.
-    keys: Option<IndexKeys<'a>>,
 }
 
-impl<'a> Modify<'a> {
+/// A [`Modify`] whose plan is an index range that gathers its keys: they are charged to the node's
+/// pool, by a lease that is given back when this is dropped, whichever way the request ends. Every
+/// other plan (a scan, an `_id` lookup, exact index keys) gathers none and never touches the pool.
+struct Gathering<'a> {
+    modify: &'a Modify,
+    keys: IndexKeys<'a>,
+}
+
+/// Run a filtered write of every match, or of the first `stop_after` of them.
+///
+/// A write of one document shares its commit with the writes waiting beside it, where its plan
+/// lets it ([`kimmy_storage::Engine::modify_first`]).
+fn write_matching(
+    state: &SharedState,
+    meta: &CollectionMeta,
+    candidates: kimmy_storage::Candidates,
+    modify: Modify,
+    stop_after: Option<usize>,
+) -> kimmy_storage::Result<kimmy_storage::ModifyManyOutcome> {
+    // A scan's candidates, and a multikey range's fallback, are the whole
+    // collection walked in the write transaction: off the async worker
+    // (ADR-199).
+    kimmy_storage::blocking(|| {
+        if let Some(gathering) = Gathering::of(state, &candidates, &modify) {
+            return state.engine.modify_where(meta, &candidates, &gathering, stop_after);
+        }
+        if stop_after == Some(1) {
+            let spec: Arc<dyn kimmy_storage::ModifySpec + Send + Sync> = Arc::new(modify);
+            return state.engine.modify_first(meta, &Arc::new(candidates), &spec);
+        }
+        state.engine.modify_where(meta, &candidates, &modify, stop_after)
+    })
+}
+
+impl<'a> Gathering<'a> {
     /// The hold for the keys `candidates` gathers (inexact index ranges only;
     /// exact ranges stream directly without holding keys).
-    fn keys_for(
+    fn of(
         state: &'a SharedState,
         candidates: &kimmy_storage::Candidates,
-    ) -> Option<IndexKeys<'a>> {
+        modify: &'a Modify,
+    ) -> Option<Self> {
         matches!(candidates, kimmy_storage::Candidates::Index { exact: false, .. })
-            .then(|| IndexKeys::of_a_write(state.aggregate_memory()))
+            .then(|| Gathering { modify, keys: IndexKeys::of_a_write(state.aggregate_memory()) })
     }
 }
 
-impl Modify<'_> {
+impl Modify {
     /// The string an update's refusal is reported as; a refusal that is a size
     /// limit is also kept, typed, for [`kimmy_storage::ModifySpec::refusal_for`].
     fn reported(
@@ -2812,8 +2841,8 @@ impl Modify<'_> {
         matched: &Document,
         answered: &Document,
     ) -> std::result::Result<(), String> {
-        if let Some((projection, _)) = self.answer {
-            projection.project_returned(self.filter, matched, answered).map_err(|e| match e {
+        if let Some((projection, _)) = &self.answer {
+            projection.project_returned(&self.filter, matched, answered).map_err(|e| match e {
                 kimmy_core::Error::InvalidQuery(reason) => reason,
                 other => other.to_string(),
             })?;
@@ -2822,7 +2851,7 @@ impl Modify<'_> {
     }
 }
 
-impl kimmy_storage::ModifySpec for Modify<'_> {
+impl kimmy_storage::ModifySpec for Modify {
     fn expected_stamp(&self) -> Option<kimmy_core::Stamp> {
         self.expected.map(|v| v.stamp())
     }
@@ -2832,21 +2861,21 @@ impl kimmy_storage::ModifySpec for Modify<'_> {
     }
 
     fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
-        filter::matches(self.filter, doc)
+        filter::matches(&self.filter, doc)
     }
 
     fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
-        shape::compare(self.sort, a, b)
+        shape::compare(&self.sort, a, b)
     }
 
     /// The keys of a match, taken before any two are compared: refused with the reference's
     /// 16746 when the sort reads a position beside a field of that name.
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
-        shape::sort_keys(self.sort, doc).map(|_| ())
+        shape::sort_keys(&self.sort, doc).map(|_| ())
     }
 
     fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
-        let Some(update) = self.update else {
+        let Some(update) = &self.update else {
             // A removal answers with the document as it was.
             self.check_answer(doc, doc)?;
             return Ok(None);
@@ -2855,9 +2884,9 @@ impl kimmy_storage::ModifySpec for Modify<'_> {
         // The engine reports this string as an `InvalidQuery`, so a refusal
         // that already is one gives its reason alone, rather than
         // `invalid query: invalid query: …`.
-        update::apply_matched(update, self.filter, &mut next, self.now)
+        update::apply_matched(update, &self.filter, &mut next, self.now)
             .map_err(|e| Self::reported(&self.failures, e))?;
-        let answered = match self.answer {
+        let answered = match &self.answer {
             Some((projection, ReturnDocument::After)) => {
                 projection.check_update(update).map_err(|e| match e {
                     kimmy_core::Error::InvalidQuery(reason) => reason,
@@ -2877,10 +2906,10 @@ impl kimmy_storage::ModifySpec for Modify<'_> {
         &self,
         doc: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::Effects, String>> {
-        let update = self.update?;
+        let update = self.update.as_ref()?;
         match kimmy_query::update_effects::apply_with_effects(
             update,
-            Some(self.filter),
+            Some(&*self.filter),
             doc,
             self.now,
         ) {
@@ -2894,8 +2923,8 @@ impl kimmy_storage::ModifySpec for Modify<'_> {
         &self,
         _doc: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::UpsertEffects, String>> {
-        let update = self.update?;
-        match kimmy_query::update_effects::plan_upsert(update, self.filter, self.now) {
+        let update = self.update.as_ref()?;
+        match kimmy_query::update_effects::plan_upsert(update, &self.filter, self.now) {
             Ok(kimmy_query::update_effects::UpsertPlan::Effects { effects, .. }) => {
                 Some(Ok(effects))
             }
@@ -2913,13 +2942,61 @@ impl kimmy_storage::ModifySpec for Modify<'_> {
         let at = held.iter().position(|(text, _)| text == reported)?;
         Some(held.remove(at).1)
     }
+}
 
+impl kimmy_storage::ModifySpec for Gathering<'_> {
     fn key_hold(&self) -> Option<&dyn kimmy_storage::KeyHold> {
-        self.keys.as_ref().map(|keys| keys as &dyn kimmy_storage::KeyHold)
+        Some(&self.keys)
     }
 
     fn match_hold(&self) -> Option<&dyn kimmy_storage::MatchHold> {
-        self.keys.as_ref().map(|keys| keys as &dyn kimmy_storage::MatchHold)
+        Some(&self.keys)
+    }
+
+    fn expected_stamp(&self) -> Option<kimmy_core::Stamp> {
+        self.modify.expected_stamp()
+    }
+
+    fn expected_state(&self) -> Option<kimmy_core::StateHash> {
+        self.modify.expected_state()
+    }
+
+    fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+        self.modify.matches(doc)
+    }
+
+    fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
+        self.modify.compare(a, b)
+    }
+
+    fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
+        self.modify.check_sortable(doc)
+    }
+
+    fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+        self.modify.apply(doc)
+    }
+
+    fn effects(
+        &self,
+        doc: &Document,
+    ) -> Option<std::result::Result<kimmy_core::effects::Effects, String>> {
+        self.modify.effects(doc)
+    }
+
+    fn upsert_effects(
+        &self,
+        doc: &Document,
+    ) -> Option<std::result::Result<kimmy_core::effects::UpsertEffects, String>> {
+        self.modify.upsert_effects(doc)
+    }
+
+    fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+        self.modify.upsert()
+    }
+
+    fn refusal_for(&self, reported: &str) -> Option<kimmy_core::Error> {
+        self.modify.refusal_for(reported)
     }
 }
 
@@ -2966,7 +3043,7 @@ pub fn find_and_modify(
         ));
     }
 
-    let filter = parse_filter(spec.filter.as_ref())?;
+    let filter = Arc::new(parse_filter(spec.filter.as_ref())?);
     let sort = match &spec.sort {
         Some(value) => shape::parse_sort(&json_to_document(value)?)?,
         None => Vec::new(),
@@ -2985,12 +3062,12 @@ pub fn find_and_modify(
         sort
     };
     let projection = match &spec.projection {
-        Some(value) => shape::parse_find_projection(&json_to_document(value)?)?,
+        Some(value) => shape::parse_find_projection(&json_to_document(value)?)?.map(Arc::new),
         None => None,
     };
-    refuse_positional_without_filter(projection.as_ref(), &filter)?;
-    let positional = projection.as_ref().filter(|p| p.is_positional());
-    if positional.is_some() && spec.upsert && spec.return_document == ReturnDocument::After {
+    refuse_positional_without_filter(projection.as_deref(), &filter)?;
+    let positional = projection.as_ref().is_some_and(|p| p.is_positional());
+    if positional && spec.upsert && spec.return_document == ReturnDocument::After {
         // An upsert may insert, and the inserted document has no element the
         // filter matched. Said for the request, not for the data, so that a
         // request is refused or accepted whatever the collection holds.
@@ -3004,8 +3081,8 @@ pub fn find_and_modify(
         Some(value) => Some(parse_update(value, &spec.array_filters)?),
         None => None,
     };
-    if let (Some(projection), Some(update), ReturnDocument::After) =
-        (positional, &update, spec.return_document)
+    if let (true, Some(projection), Some(update), ReturnDocument::After) =
+        (positional, &projection, &update, spec.return_document)
     {
         // Said for the request, not for the data: a request that no document
         // matches is refused as the one that some document matches would be.
@@ -3065,16 +3142,16 @@ pub fn find_and_modify(
         // must be there, at this version". Both at once has no reading.
         return Err(ApiError::bad_request("`if_stamp` cannot be combined with `upsert`"));
     }
+    let answer = positional.then(|| projection.clone()).flatten();
     let modify = Modify {
-        filter: &filter,
-        sort: &sort,
-        update: update.as_ref(),
+        filter: Arc::clone(&filter),
+        sort,
+        update,
         upsert: upsert_doc,
         now,
         expected,
-        answer: positional.map(|p| (p, spec.return_document)),
+        answer: answer.map(|p| (p, spec.return_document)),
         failures,
-        keys: Modify::keys_for(state, &candidates),
     };
 
     // The last look before the transaction: an upsert on a primary key that is not there
@@ -3083,8 +3160,13 @@ pub fn find_and_modify(
     deadline::check()?;
     // As `update`'s: a scan walks the collection in the write transaction
     // (ADR-199).
-    let outcome =
-        kimmy_storage::blocking(|| state.engine.find_and_modify(&meta, &candidates, &modify))?;
+    let outcome = kimmy_storage::blocking(|| {
+        if let Some(gathering) = Gathering::of(state, &candidates, &modify) {
+            return state.engine.find_and_modify(&meta, &candidates, &gathering);
+        }
+        let spec: Arc<dyn kimmy_storage::ModifySpec + Send + Sync> = Arc::new(modify);
+        state.engine.find_and_modify_first(&meta, &Arc::new(candidates), &spec)
+    })?;
     #[cfg(test)]
     if let Some(hook) = AFTER_ENGINE.take() {
         hook();
@@ -3171,22 +3253,16 @@ pub fn delete(
     // tombstoned, with no read-then-write gap for another writer.
     let candidates = candidates_for(&filter, &meta);
     let modify = Modify {
-        filter: &filter,
-        sort: &[],
+        filter: Arc::new(filter),
+        sort: Vec::new(),
         update: None,
         upsert: None,
         now: now_millis(),
         expected,
         answer: None,
         failures: Default::default(),
-        keys: Modify::keys_for(state, &candidates),
     };
-    // A scan's candidates, and a multikey range's fallback, are the whole
-    // collection walked in the write transaction: off the async worker
-    // (ADR-199).
-    let outcome = kimmy_storage::blocking(|| {
-        state.engine.modify_where(&meta, &candidates, &modify, stop_after)
-    })?;
+    let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
     // The answer is built from counts, but nothing after the engine's commits may be cut.
     let _written = deadline::Deadline::suspend();
 
@@ -7681,15 +7757,14 @@ mod positional_answer {
         let update = update::parse(&update).unwrap();
         let projection = shape::parse_find_projection(&doc! { "items.$": 1 }).unwrap().unwrap();
         let modify = Modify {
-            filter: &filter,
-            sort: &[],
-            update: Some(&update),
+            filter: Arc::new(filter),
+            sort: Vec::new(),
+            update: Some(update),
             upsert: None,
             now: 0,
             expected: None,
-            answer: Some((&projection, after)),
+            answer: Some((Arc::new(projection), after)),
             failures: Default::default(),
-            keys: None,
         };
         modify.apply(stored)
     }

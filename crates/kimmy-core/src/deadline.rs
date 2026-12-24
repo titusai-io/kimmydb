@@ -286,6 +286,23 @@ impl Deadline {
         Deadline { previous, _thread_bound: PhantomData }
     }
 
+    /// The deadline in force on this thread, for a step of the same request that another
+    /// thread carries out: that thread puts it in force with [`Deadline::adopt`].
+    pub fn current() -> Option<Instant> {
+        DEADLINE.get()
+    }
+
+    /// Put `deadline` in force in place of whatever this thread has, until the guard drops.
+    ///
+    /// Unlike [`Deadline::scope`] this does not keep the earlier of the two: the thread is
+    /// doing a step of another request, whose deadline ([`Deadline::current`], read on the
+    /// thread that has it) is the only one that applies to that step.
+    pub fn adopt(deadline: Option<Instant>) -> Deadline {
+        let previous = DEADLINE.replace(deadline);
+        restart_shared();
+        Deadline { previous, _thread_bound: PhantomData }
+    }
+
     /// Whether this thread has a deadline in force.
     pub fn is_set() -> bool {
         DEADLINE.get().is_some()
