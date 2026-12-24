@@ -1715,7 +1715,6 @@ fn a_post_drop_row_unique_index_at_or_below_a_plain_drop_is_not_built_by_the_fli
     let unique_wall = wall + 20;
     let plain_drop_wall = wall + 30;
     let second_stage_wall = wall + 40;
-    let second_bind_wall = wall + 60;
 
     // Bind FIRST, then drop logically at logical_drop_wall so the name reads dropped and holds a post-drop row.
     window(&m, std::slice::from_ref(&w.bind_first));
@@ -1750,7 +1749,7 @@ fn a_post_drop_row_unique_index_at_or_below_a_plain_drop_is_not_built_by_the_fli
         author2.node_id(),
         author2.epoch(),
     ));
-    let deadline = Hlc::new(second_bind_wall + 60_000, 0);
+    let deadline = Hlc::new(second_stage_wall + 60_000, 0);
     author2
         .create_stage(DB, SECOND, MergePolicy::Document, deadline)
         .expect("author2 creates SECOND above db drop");
@@ -1760,6 +1759,9 @@ fn a_post_drop_row_unique_index_at_or_below_a_plain_drop_is_not_built_by_the_fli
             e.kind == OpKind::CreateCollection && e.collection == CollectionId::derive(DB, SECOND)
         })
         .expect("SECOND stage creation entry");
+    // Above the creation as it was stamped, which is by the clock where that has passed `second_stage_wall`: one writer never
+    // gives two entries one stamp.
+    let second_bind_wall = second_stage_entry.stamp.hlc.wall_ms + 20;
     m.apply_batch(std::slice::from_ref(&second_stage_entry)).expect("SECOND stage applied");
     let second = m.get_collection(DB, SECOND).expect("SECOND held");
     for id in [501i64, 502] {

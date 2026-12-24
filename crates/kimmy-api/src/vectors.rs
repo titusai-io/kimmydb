@@ -1680,14 +1680,14 @@ async fn resolve_query_vector<'a>(
     Ok(Cow::Owned(embed_query_text(state, config, text).await?))
 }
 
-/// Look up a collection's vector shadow metadata (`{coll}.__vectors`), reusing the sanctioned
-/// vector-shadow lookup door in this module.
-pub(crate) fn shadow_collection(
+/// Look up a collection's vector shadow metadata (`{coll}.__vectors`) in flushed state, for whoever reads the log
+/// under it (ADR-303).
+pub(crate) fn shadow_to_follow(
     state: &SharedState,
     db: &str,
     coll: &str,
 ) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
-    Ok(state.engine.vector_collection(db, coll)?)
+    Ok(state.engine.vector_collection_to_follow(db, coll)?)
 }
 
 /// Embed query text once against `config`'s server-side provider, applying `query_prefix` and

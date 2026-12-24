@@ -919,6 +919,15 @@ async fn wait_for_pull_wake(
     }
 }
 
+/// The loop's next tick: at once where `now` is set, which this takes, and by the ticker otherwise.
+///
+/// Ready the first time it is polled with `now` set, so the turn that takes the flag is the turn that runs the tick.
+async fn tick_or_now(ticker: &mut tokio::time::Interval, now: &mut bool) {
+    if !std::mem::take(now) {
+        ticker.tick().await;
+    }
+}
+
 /// Run anti-entropy against known peers, forever.
 pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     let mut discovered: BTreeSet<SocketAddr> = BTreeSet::new();
@@ -1105,6 +1114,8 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     };
     #[cfg(not(test))]
     let mut pull_pool = crate::pool::PeerStreamPool::new();
+    // Set by a wake: the next turn is a tick, whatever the ticker says.
+    let mut pull_now = false;
 
     loop {
         let pool_reap_sleep = async {
@@ -1278,13 +1289,17 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                                 woken_peers.extend(ready_targets);
                                 tick_is_a_wake = true;
                                 last_wake_at = Some(now);
-                                sync.reset_immediately();
+                                // The next turn of this loop runs the pull, without the timer: a timer
+                                // made due now still fires at its next millisecond, or the one after,
+                                // and a write waits for it on every member that pulls it.
+                                sync.reset();
+                                pull_now = true;
                             }
                         }
                     }
                 }
             }
-            _ = sync.tick() => {
+            () = tick_or_now(&mut sync, &mut pull_now) => {
                 // The catching-up wait counts from the first of these (ADR-202).
                 if let Some(catch_up) = &config.catch_up {
                     catch_up.first_tick(Instant::now());
@@ -5882,6 +5897,23 @@ mod tests {
         assert!(stalls.pulls_held_for_test().contains(&peer), "in memory too");
     }
 
+    /// A woken pull runs on the loop's next turn, once: the first poll is ready, with no timer in it, and the next is the
+    /// ticker's again.
+    #[tokio::test]
+    async fn a_pull_asked_for_is_ready_at_once_and_only_once() {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        ticker.tick().await;
+        let mut now = true;
+        let mut polled = |now: &mut bool| {
+            let mut turn = std::pin::pin!(tick_or_now(&mut ticker, now));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            turn.as_mut().poll(&mut context).is_ready()
+        };
+        assert!(polled(&mut now), "ready the first time it is polled");
+        assert!(!now, "and taken");
+        assert!(!polled(&mut now), "the periodic round keeps its own schedule");
+    }
+
     /// The count a judgement is held to is read ahead of the tick's first contact, once, and
     /// handed to the judgement: read any later, it would take in the marks made while the tick
     /// was reading what it is judged on. A guard on the source text.
@@ -5895,7 +5927,7 @@ mod tests {
         let read = dense
             .find("letmarks_before=config.catch_up.as_ref().map(|catch_up|catch_up.marks_seen());")
             .expect("the count is read for the tick");
-        let tick = dense.find("_=sync.tick()=>").expect("the tick's arm");
+        let tick = dense.find("()=tick_or_now(&mutsync,&mutpull_now)=>").expect("the tick's arm");
         assert!(tick < read, "read by each tick, and not once ahead of the loop");
         let contact = dense.find("dial_for_round(").expect("the tick's first contact");
         assert!(read < contact, "read ahead of the first contact");

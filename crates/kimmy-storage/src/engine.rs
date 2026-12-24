@@ -132,6 +132,9 @@ pub enum FailPoint {
 pub const ARMED_FAULT: &str = "a fault a test armed";
 
 pub struct Engine {
+    /// Which commits are flushed, and the last flushed state for the consumers of the oplog (ADR-303). Before `db`,
+    /// so that a snapshot it keeps is let go first.
+    pub(crate) flushed_reads: crate::flushed_reads::FlushedReads,
     db: Database,
     /// Whether the storage has hit an I/O error, shared with the backend that
     /// records it (ADR-188).
@@ -1574,6 +1577,11 @@ pub(crate) struct WriteTxn<'a> {
     /// the oplog just before their first change, so a combined wave can tell a request that was
     /// refused with nothing written from one that failed part way (ADR-301).
     mutated: std::sync::atomic::AtomicBool,
+    /// Asked for by a small window of a peer's documents: visible before it is flushed ([`Self::show_early`]).
+    show_early: bool,
+    /// An entry appended here is not a document change another member made: a schema change, an observation or
+    /// a write of this member's own (of any of its epochs), a snapshot's row.
+    not_only_documents: std::sync::atomic::AtomicBool,
 }
 
 impl WriteTxn<'_> {
@@ -1617,6 +1625,39 @@ impl WriteTxn<'_> {
                 .expect("an immediate commit is always allowed");
             self.coalesced = false;
         }
+    }
+
+    /// Ask for this transaction to be visible to document reads as soon as it lands, with the flush after (ADR-303).
+    /// For a small window of document writes made by other members, which hold them: a crash before the flush takes
+    /// them back here and catch-up brings them again. [`Self::commit`] grants it only where the transaction did
+    /// nothing else ([`Self::wrote_only_documents`]), and the call still returns after the flush.
+    pub(crate) fn show_early(&mut self) {
+        self.show_early = true;
+    }
+
+    /// Whether all this transaction did was store document changes of other members: no schema change, burial or
+    /// swap, no observation or loss record of this member's own, no mark raised, no record taken from the side, no
+    /// vector row.
+    fn wrote_only_documents(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        !self.not_only_documents.load(Relaxed)
+            && !self.settled_changed.load(Relaxed)
+            && !self.settled_a_name.load(Relaxed)
+            && !self.flush_owed.load(Relaxed)
+            && !self.hold_purge.load(Relaxed)
+            && !self.aside_touched.load(Relaxed)
+            && self.aside_docs_rows.load(Relaxed) == 0
+            && self.out_loss_minted.load(Relaxed) == 0
+            && self.out_loss_dropped.iter().all(|dropped| dropped.load(Relaxed) == 0)
+            && self.loss_minted.lock().iter().all(|minted| *minted == 0)
+            && self.burials.lock().is_empty()
+            && *self.swaps.lock() == 0
+            && self.out_loss_written.lock().is_empty()
+            && self.collection_replaced_written.lock().is_empty()
+            && self.collections_written.lock().is_empty()
+            && self.collections_removed.lock().is_empty()
+            && self.unbound_stages_touched.lock().is_empty()
+            && self.vector_generation_bumps.lock().is_empty()
     }
 
     /// Record that the row `meta` was written to `tables::COLLECTIONS` in this transaction.
@@ -1802,6 +1843,7 @@ impl WriteTxn<'_> {
         if self.gate.is_some() {
             // Cleared while the gate is still held (ADR-220).
             self.engine.writer_hold.clear();
+            self.engine.flushed_reads.held_by_this_thread(false);
             drop(self.gate.take());
             // Decrement `active_writers` after `gate` is free so a woken
             // coalescer leader acquires the writer gate immediately (ADR-291).
@@ -1971,6 +2013,13 @@ impl WriteTxn<'_> {
         let engine = self.engine;
         let coalesced = self.coalesced;
         let combined_ops = self.combined_ops;
+        // Landed without its own flush even when no other writer is there, so that it is visible for the length of
+        // the flush that follows. What reads the oplog does not see it until then (`crate::flushed_reads`).
+        let early = self.show_early
+            && marking.is_none()
+            && rows.is_empty()
+            && chunks.is_empty()
+            && self.wrote_only_documents();
         let is_write = self.holder == WriterHolder::Write;
         // The standing lives this transaction buried by a seed or a replicated drop: counted and reported once the inner commit has landed,
         // and by nothing else
@@ -2007,6 +2056,7 @@ impl WriteTxn<'_> {
                     _ => Some(InlineFlush::Solo),
                 }
             } else if coalesced
+                && !early
                 && engine.active_writers.load(std::sync::atomic::Ordering::Acquire) == 1
             {
                 let guard = engine.coalescer.lock();
@@ -2045,6 +2095,9 @@ impl WriteTxn<'_> {
             // Before any reader can see a row this commit writes, its name is there to find it by
             // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
             engine.collection_names.announce(&self.collections_written.lock());
+            if coalesced && inline_flush.is_none() {
+                engine.flushed_reads.landing(&engine.db, &engine.collection_names);
+            }
             let committed = crate::health::committing(is_write, || txn.commit());
             let synced = engine.health.synced();
             // Cleared again once read, so the flag is only ever this commit's.
@@ -2058,6 +2111,13 @@ impl WriteTxn<'_> {
                 } else {
                     e.into()
                 });
+            }
+            #[cfg(test)]
+            if !coalesced || inline_flush.is_some() {
+                barrier_hooks::reach(barrier_hooks::Point::VisibleNotCounted);
+            }
+            if !coalesced || inline_flush.is_some() {
+                engine.flushed_reads.made_durable();
             }
             engine
                 .commits
@@ -2102,20 +2162,26 @@ impl WriteTxn<'_> {
             if cleanup_marked {
                 engine.vector_cleanup_wake.notify_waiters();
             }
-            // The mark's commit has landed: its lock is let go, and the open streams are woken to read it.
-            if let Some(held) = marking {
-                drop(held);
-                engine.wake_for_a_mark();
-            }
+            // The mark's commit has landed: its lock is let go. The open streams are told below, once it is flushed.
+            let marked = marking.is_some();
+            drop(marking);
+            // What this commit tells of itself is told once it is flushed (ADR-303): the entries it publishes, in order,
+            // and the burials that have none. A stream reads nothing that is not flushed, so one woken before would find
+            // nothing and wait on, with nothing left to wake it; and one ended by a notice would have been told what a
+            // crash could still take back.
+            let mut told = Vec::new();
+            let mut buried_told = Vec::new();
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
             for (db, name, burial, cause, told_as, count_as_swap) in
                 std::mem::take(&mut *self.burials.lock())
             {
+                // The register's own burial: one with an entry would publish it here, before the flush.
+                debug_assert!(burial.logged.is_none(), "a burial of the register mints no entry");
                 let ids = engine.finish_burial(&db, &name, burial);
                 // ... and announced, under the name of the physical that was buried and with the ids that went with it: a replicated
                 // burial mints no entry, so this is all the vector cache and a stream of the collection are told. The cause it is
                 // announced with is this member's own, as the count's is; it is the count's but for a name made again.
-                crate::database_tombstone::Notify::Each
+                crate::database_tombstone::Notify::Collect(&mut buried_told)
                     .buried_with_cause(engine, &db, &name, &ids, told_as);
                 if count_as_swap {
                     engine.out_buried[cause as usize]
@@ -2128,7 +2194,7 @@ impl WriteTxn<'_> {
                 engine.count_unkeyed(joined.unkeyed_count);
             }
             if !joined.unkeyed.is_empty() {
-                engine.publish(joined.unkeyed);
+                told.extend(joined.unkeyed);
             }
             let join_violations = joined.violations;
             // ... and the swaps their passes saw take effect, counted once, by the commit that made them
@@ -2189,13 +2255,9 @@ impl WriteTxn<'_> {
             let unbound_touched = std::mem::take(&mut *self.unbound_stages_touched.lock());
             let collection_replaced_written =
                 std::mem::take(&mut *self.collection_replaced_written.lock());
-            if !collection_replaced_written.is_empty() {
-                engine.publish(collection_replaced_written);
-            }
+            told.extend(collection_replaced_written);
             let out_loss_written = std::mem::take(&mut *self.out_loss_written.lock());
-            if !out_loss_written.is_empty() {
-                engine.publish(out_loss_written);
-            }
+            told.extend(out_loss_written);
             // A commit by a class task is a local success and a beat (ADR-213).
             crate::class_step::commit_ok();
             // Record inline durable flush coverage (or take a barrier ticket)
@@ -2273,6 +2335,14 @@ impl WriteTxn<'_> {
             } else {
                 engine.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            // Flushed: the streams are woken to read the mark, and what was written of the commit's own.
+            if marked {
+                engine.wake_for_a_mark();
+            }
+            for collection in buried_told {
+                engine.send_buried(vec![collection]);
+            }
+            engine.publish(told);
             // The commit touched a swapped name or a stage, durable and with the writer let go: refresh only the touched
             // logical names (their bounded `{logical}.__stg.` prefix ranges) rather than scanning the whole catalogue
             // (ADR-272, decision 15). Plain collection DDL touches nothing here. The bytes each stage holds are kept, not
@@ -2315,6 +2385,8 @@ pub(crate) mod barrier_hooks {
         /// The leader's flush has committed and let go of the writer, and
         /// the leader has not yet recorded what it covered.
         FlushedBeforeBookkeeping,
+        /// A commit that was its own flush is visible, and not counted as flushed yet.
+        VisibleNotCounted,
         /// A committer has let go of the writer and not yet reached the
         /// barrier.
         Released,
@@ -2908,6 +2980,7 @@ impl Engine {
                 crate::field_write::DEFAULT_JOIN_RETENTION_MS,
             ),
             vector_cleanup_wake: tokio::sync::Notify::new(),
+            flushed_reads: crate::flushed_reads::FlushedReads::new(),
             aside_rows: std::sync::atomic::AtomicI64::new(aside_rows_at_open),
             aside_docs_rows: std::sync::atomic::AtomicI64::new(aside_docs_rows_at_open),
             aside_inserting: std::sync::atomic::AtomicBool::new(false),
@@ -5394,9 +5467,10 @@ impl Engine {
             .collect())
     }
 
-    /// [`Self::figure_vector_in`] in a read of its own.
+    /// [`Self::figure_vector_in`] in a read of its own, of flushed commits only: a member tells another nothing a
+    /// crash could take back (ADR-303).
     pub fn figure_vector(&self) -> Result<kimmy_core::VersionVector> {
-        let txn = self.db.begin_read()?;
+        let txn = self.consumer_read()?;
         Self::figure_vector_in(&txn)
     }
 
@@ -5429,11 +5503,11 @@ impl Engine {
             .collect())
     }
 
-    /// [`Self::witnessed_figure_in`] in a read of its own.
+    /// [`Self::witnessed_figure_in`] in a read of its own, of flushed commits only, as [`Self::figure_vector`]'s is.
     pub fn witnessed_figure(&self) -> Result<kimmy_core::VersionVector> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.fail_if_armed(FailPoint::WitnessedRead)?;
-        let txn = self.db.begin_read()?;
+        let txn = self.consumer_read()?;
         Self::witnessed_figure_in(&txn)
     }
 
@@ -6560,9 +6634,10 @@ impl Engine {
 
     /// What this node holds, summarized per originating node.
     ///
-    /// The half of anti-entropy a peer needs in order to work out what to send.
+    /// The half of anti-entropy a peer needs in order to work out what to send. Of flushed commits only, as every
+    /// vector this member is known by to its peers is (ADR-303).
     pub fn version_vector(&self) -> Result<kimmy_core::VersionVector> {
-        Self::read_versions(&self.db, tables::OPLOG_VERSIONS)
+        Self::read_versions_in(&*self.consumer_read()?, tables::OPLOG_VERSIONS)
     }
 
     /// What this node has **processed**, per origin — appended or not.
@@ -6574,7 +6649,7 @@ impl Engine {
     pub fn witnessed_vector(&self) -> Result<kimmy_core::VersionVector> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.fail_if_armed(FailPoint::WitnessedRead)?;
-        Self::read_versions(&self.db, tables::OPLOG_WITNESSED)
+        Self::read_versions_in(&*self.consumer_read()?, tables::OPLOG_WITNESSED)
     }
 
     /// Make the next `times` calls at `point` answer an I/O error, as a full disk would
@@ -7004,6 +7079,7 @@ impl Engine {
                 .expect("no persistent savepoint was touched in a fresh transaction");
         }
         self.writer_hold.publish(holder);
+        self.flushed_reads.held_by_this_thread(true);
         // a writer begins with no life burial noted: one a transaction that did not commit left is not this one's
         crate::register::forget_life_burials();
         crate::ended_marks::forget_noted();
@@ -7050,6 +7126,8 @@ impl Engine {
             unbound_stages_touched: Default::default(),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             mutated: std::sync::atomic::AtomicBool::new(false),
+            show_early: false,
+            not_only_documents: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -7272,6 +7350,25 @@ impl Engine {
         }
     }
 
+    /// Wait until `flushed` answers yes, for a reader that found a commit visible and not durable
+    /// ([`Self::consumer_read`]): at the barrier with the committers, and by a flush of its own where the barrier has
+    /// nothing to wait for (the commit has landed and not taken its ticket, or the barrier was replaced).
+    pub(crate) fn flush_what_landed(&self, flushed: impl Fn() -> bool) -> Result<()> {
+        if flushed() {
+            return Ok(());
+        }
+        let newest = self
+            .coalescer
+            .lock()
+            .as_ref()
+            .map(|c| Ticket { generation: c.generation, number: c.issued });
+        self.wait_for_flush(newest)?;
+        if !flushed() {
+            self.flush_now(None).map_err(|(_, e)| e)?;
+        }
+        Ok(())
+    }
+
     /// One durable commit that also carries every earlier non-durable one to
     /// the disk. Writes a marker so the transaction is never empty — an
     /// empty commit is one redb could reasonably skip, and the point here is
@@ -7386,6 +7483,7 @@ impl Engine {
         }
         gate.commit_from = Some(std::time::Instant::now());
         txn.commit().map_err(|e| (covered, e))?;
+        self.flushed_reads.made_durable();
         self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.flushed_start.fetch_max(started, std::sync::atomic::Ordering::SeqCst);
@@ -10234,7 +10332,15 @@ impl Engine {
     }
 
     pub fn get_collection(&self, db: &str, name: &str) -> Result<CollectionMeta> {
-        let txn = self.db.begin_read()?;
+        Self::row_in(&self.db.begin_read()?, db, name)
+    }
+
+    /// [`Self::get_collection`] in `txn`.
+    pub(crate) fn row_in(
+        txn: &redb::ReadTransaction,
+        db: &str,
+        name: &str,
+    ) -> Result<CollectionMeta> {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         match collections.get((db, name))? {
             Some(v) => Ok(serde_json::from_slice(v.value())?),
@@ -11782,6 +11888,12 @@ pub(crate) fn append_row(
     position: Position,
     applied: bool,
 ) -> Result<Appended> {
+    if !entry.kind.is_document()
+        || entry.stamp.node == tables.txn().engine.node_id()
+        || matches!(position, Position::Hold)
+    {
+        tables.txn().not_only_documents.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let key = codec::oplog_key(&entry.stamp);
     tables.txn().note_mutation();
     let oplog = tables.oplog()?;

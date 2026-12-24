@@ -467,8 +467,16 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     pub fn get(&self, coll: &CollectionMeta, id: &DocId) -> Result<Option<Document>> {
+        Self::get_in(&self.db().begin_read()?, coll, id)
+    }
+
+    /// [`Self::get`] in a read transaction the caller holds.
+    pub(crate) fn get_in(
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        id: &DocId,
+    ) -> Result<Option<Document>> {
         let key = doc_key(id)?;
-        let txn = self.db().begin_read()?;
         let docs = txn.open_table(tables::DOCS)?;
         match docs.get((coll.id.0, key.as_slice()))? {
             Some(raw) => {
@@ -525,13 +533,27 @@ impl Engine {
         coll: &CollectionMeta,
         afters: &[Vec<u8>],
         scope: WalkScope,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, DocId, Document) -> Result<bool>,
+    {
+        self.for_each_doc_after_each_in(&self.db().begin_read()?, coll, afters, scope, f)
+    }
+
+    /// [`Engine::for_each_doc_after_each`] in `txn`.
+    pub(crate) fn for_each_doc_after_each_in<F>(
+        &self,
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        afters: &[Vec<u8>],
+        scope: WalkScope,
         mut f: F,
     ) -> Result<()>
     where
         F: FnMut(usize, DocId, Document) -> Result<bool>,
     {
-        let txn = self.db().begin_read()?;
-        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        let docs = open_walk_table(txn, tables::DOCS, self.walk(scope))?;
         for (place, after) in afters.iter().enumerate() {
             for entry in docs.range(doc_range_after(coll.id, Some(after)))? {
                 let (_, value) = entry?;
@@ -611,13 +633,26 @@ impl Engine {
         &self,
         coll: &CollectionMeta,
         scope: WalkScope,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<Document>) -> Result<bool>,
+    {
+        self.for_each_doc_or_undecodable_in(&self.db().begin_read()?, coll, scope, f)
+    }
+
+    /// [`Engine::for_each_doc_or_undecodable`] in `txn`.
+    pub(crate) fn for_each_doc_or_undecodable_in<F>(
+        &self,
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        scope: WalkScope,
         mut f: F,
     ) -> Result<()>
     where
         F: FnMut(&[u8], Option<Document>) -> Result<bool>,
     {
-        let txn = self.db().begin_read()?;
-        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        let docs = open_walk_table(txn, tables::DOCS, self.walk(scope))?;
         for entry in docs.range(doc_range_after(coll.id, None))? {
             let (key, value) = entry?;
             // not a row: a record this walk has read, reported as undecodable.

@@ -87,10 +87,3 @@ pub(crate) fn record(txn: &redb::WriteTransaction, highest: u64) -> Result<u64> 
     meta.insert(tables::META_RETENTION_PASS, pass.to_be_bytes().as_slice())?;
     Ok(pass)
 }
-
-/// The present pass, read in a transaction of its own: where a reader that chooses its start begins, read before any
-/// refusal of its open.
-pub(crate) fn present_pass_of(db: &redb::Database) -> Result<u64> {
-    use redb::ReadableDatabase;
-    present_pass_in(&db.begin_read()?)
-}

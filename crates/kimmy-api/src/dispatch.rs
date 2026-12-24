@@ -938,7 +938,8 @@ fn semantic_invalidated_for(
         return Ok(None);
     };
     let id = semantic_invalidated_id(subscription);
-    let Some(doc) = state.engine.get(&meta, &id)? else {
+    // Of flushed state, as the subscription it is asked for is: the change of a subscription removes this with it.
+    let Some(doc) = state.engine.flushed_document(&meta, &id)? else {
         return Ok(None);
     };
     Ok(doc.get_i64("fingerprint").ok().map(|bits| bits as u64))
@@ -2183,14 +2184,7 @@ fn pays_of(
     behind_a_drop: bool,
     rewinds: &[Origin],
 ) -> kimmy_storage::Result<Pays> {
-    let tops = state.engine.state_held()?;
-    let mark = match state.engine.resolve(&job.database, &job.collection) {
-        Ok(resolved) => resolved.meta.mark.for_webhooks(),
-        Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
-            ..
-        })) => None,
-        Err(e) => return Err(e),
-    };
+    let (tops, mark) = state.engine.webhook_state_owed(&job.database, &job.collection)?;
     let member = state.engine.origin();
     let mut due = SpanDue::default();
     for (origin, top) in tops.iter() {
@@ -2978,7 +2972,7 @@ fn assemble(
                 continue;
             }
             let mut chunks = window_vector_groups.get(&set_key).cloned().unwrap_or_default();
-            if let Ok(stored) = engine.get_vectors(sem_ctx.shadow_meta, &record.source) {
+            if let Ok(stored) = engine.flushed_vectors(sem_ctx.shadow_meta, &record.source) {
                 for s in stored {
                     if VectorSetKey::of(&s) == set_key && !chunks.iter().any(|r| r.chunk == s.chunk)
                     {
@@ -2995,7 +2989,8 @@ fn assemble(
                 out.filtered += 1;
                 continue;
             };
-            let Some(parent_doc) = engine.get(sem_ctx.parent_meta, &matched.source)? else {
+            let Some(parent_doc) = engine.flushed_document(sem_ctx.parent_meta, &matched.source)?
+            else {
                 in_batch_seen.insert(set_key);
                 out.stamps.push(entry.stamp);
                 out.filtered += 1;
@@ -3580,12 +3575,17 @@ pub struct SubscriptionCounts {
 ///
 /// A walk of the registry: the dispatcher calls it inside the plan's
 /// `blocking` (ADR-199).
+///
+/// **In flushed state** (ADR-303), as the rest of the pass is: a subscription changed and not flushed would be judged
+/// against a collection from before the change, and what it no longer asks for would be passed over for good if a crash
+/// then took the change back. One removed and not flushed is left out: its progress may be gone with it, and a pass
+/// that found none would begin again.
 fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
     let Some(meta) = registry(&state.engine)? else {
         return Ok(Vec::new());
     };
-    let mut jobs = Vec::new();
-    state.engine.for_each_doc_or_undecodable(
+    let mut jobs: Vec<Job> = Vec::new();
+    state.engine.for_each_flushed_doc_or_undecodable(
         &meta,
         kimmy_storage::WalkScope::Background,
         |key, document| {
@@ -3703,7 +3703,13 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
             Ok(true)
         },
     )?;
-    Ok(jobs)
+    let mut standing = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if state.engine.get(&meta, &kimmy_core::DocId::String(job.id.clone()))?.is_some() {
+            standing.push(job);
+        }
+    }
+    Ok(standing)
 }
 
 /// Where a scanned window ended: the oplog's end, or the last entry it examined.
@@ -5250,12 +5256,13 @@ async fn dispatch_round_owned(
                     boundary: from.boundary,
                 });
                 let semantic_metas = if job.semantic.is_some() && job.shadow_id.is_some() {
-                    let parent = match crate::exec::collection(
-                        state,
-                        &job.database,
-                        &job.collection,
-                    ) {
-                        Ok(meta) => Some(meta),
+                    // Not the forms a request asks, which can wait for a flush: every other subscription would wait too.
+                    let parent = match state
+                        .engine
+                        .flushed_resolve(&job.database, &job.collection)
+                        .map_err(crate::error::ApiError::from)
+                    {
+                        Ok(resolved) => Some(resolved.meta),
                         Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
                         Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
                             debug!(error = %e.message, "webhook dispatch ended: this node is shutting down");
@@ -5269,11 +5276,11 @@ async fn dispatch_round_owned(
                             continue 'jobs;
                         }
                     };
-                    let shadow = match crate::vectors::shadow_collection(
-                        state,
-                        &job.database,
-                        &job.collection,
-                    ) {
+                    let shadow = match state
+                        .engine
+                        .flushed_vector_collection(&job.database, &job.collection)
+                        .map_err(crate::error::ApiError::from)
+                    {
                         Ok(meta) => meta,
                         Err(e) if e.code == crate::error::ErrorCode::NotFound => None,
                         Err(e) if e.code == crate::error::ErrorCode::NodeStopping => {
@@ -8609,6 +8616,434 @@ pub(crate) mod tests {
         );
         let t = t_of_the_drop(&s);
         assert_the_drops_invalidate(&receiver, t, "WH-34b, the invalidate");
+    }
+
+    /// e, a change of the life, and then the collection's drop have landed and neither is flushed when the pass runs
+    /// (ADR-303). The pass reads T, what is held at or below it, its cap and its window, and the last two are of flushed
+    /// state. So T is as well: with the drop shown and e not, the `invalidate` would go in this pass, and e, at or below
+    /// the T the receiver was then told of, would never be sent. CLAIM: the receiver applies e, then the `invalidate`.
+    #[tokio::test]
+    async fn a_change_and_a_drop_landed_and_not_flushed_send_e_then_the_invalidate() {
+        let subscription = "wh_unflushed_drop";
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        subscribe(&s, subscription, hook_for(addr, true));
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(receiver.held().is_some(), "premise: the first delivery was accepted");
+        let at = receiver.applied().len();
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let on = s.engine.get_collection("shop", "orders").unwrap();
+        let change = {
+            let (engine, on) = (Arc::clone(&s.engine), on.clone());
+            std::thread::spawn(move || {
+                engine.insert(&on, bson::doc! { "_id": E, "v": "e" }).unwrap();
+            })
+        };
+        while s.engine.live_count(&on).unwrap() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let drop_of_it = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while s.engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let view = s.engine.webhook_collection_view("shop", "orders").unwrap();
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(
+            !change.is_finished() && !drop_of_it.is_finished(),
+            "premise: neither was flushed when the pass was over"
+        );
+        assert!(
+            matches!(view.removal, kimmy_storage::RemovalTime::Nothing),
+            "a pass is not shown a drop before it is flushed: {:?}",
+            view.removal
+        );
+        change.join().unwrap();
+        drop_of_it.join().unwrap();
+        for _ in 0..4 {
+            a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        }
+        assert_eq!(
+            applied_order_from(&receiver, at),
+            vec![serde_json::json!(E).to_string(), "inv".to_string()],
+            "CLAIM: e, then the invalidate: {:?}",
+            summary(&receiver.heard())
+        );
+    }
+
+    /// A semantic subscription's match is flushed, and a drop of its collection has landed and is not. The definitions the
+    /// match is judged by are of flushed state, as its window is: read of the newest, there would be none, the match would
+    /// be passed over with the window that holds it, and a crash that takes the drop back would leave it never sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_semantic_match_is_sent_beside_a_drop_that_is_not_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let config = kimmy_core::VectorConfig {
+            fields: vec!["v".into()],
+            provider: kimmy_core::ProviderConfig::Byo {},
+            dim: 2,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        };
+        s.engine.configure_vectors("shop", "orders", config.clone()).unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let semantic = ResolvedSemantic {
+            query: None,
+            query_vector: vec![1.0, 0.0],
+            min_score: 0.5,
+            metric: Default::default(),
+            config_fingerprint: config.fingerprint(),
+        };
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec!["insert".to_string(), SEMANTIC_MATCH.to_string()]);
+        hook.insert("semantic", semantic.to_bson_doc());
+        subscribe(&s, "wh_semantic_unflushed_drop", hook);
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(receiver.held().is_some(), "premise: the first delivery was accepted");
+        let at = receiver.applied().len();
+        write_of(&s, 5, "e");
+        {
+            let engine = &s.engine;
+            let orders = engine.get_collection("shop", "orders").unwrap();
+            let shadow = engine.vector_collection("shop", "orders").unwrap().unwrap();
+            let read = engine.read_source(&orders, &DocId::Int64(5), &[]).unwrap().unwrap();
+            let record = kimmy_core::VectorRecord {
+                source: DocId::Int64(5),
+                chunk: 0,
+                source_hlc: read.stamp.hlc,
+                source_node: read.stamp.node,
+                source_epoch: read.stamp.epoch,
+                source_lives: read.lives.clone(),
+                marker: false,
+                set: engine.new_vector_set(),
+                vector: vec![1.0, 0.0],
+                text: "e".into(),
+                config: None,
+                source_oldest: read.oldest,
+                text_fp: None,
+            };
+            engine.put_vectors_of_a_client(&orders, &shadow, &DocId::Int64(5), &[record]).unwrap();
+        }
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let drop_of_it = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while s.engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let heard = receiver.heard().len();
+        let pass = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+            })
+        };
+        while receiver.heard().len() == heard {
+            assert!(!pass.is_finished(), "premise: the pass sends something");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!drop_of_it.is_finished(), "premise: it was sent before the drop was flushed");
+        pass.await.unwrap();
+        let sent: Vec<String> = receiver.applied()[at..]
+            .iter()
+            .map(|e| e["operationType"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(sent, ["insert", SEMANTIC_MATCH], "CLAIM: the match is sent");
+        drop_of_it.join().unwrap();
+    }
+
+    fn until(what: impl Fn() -> bool) {
+        let from = std::time::Instant::now();
+        while !what() {
+            assert!(from.elapsed() < Duration::from_secs(20), "premise: it lands");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn root() -> crate::state::Auth {
+        crate::state::Auth(kimmy_auth::Principal::superuser("root"))
+    }
+
+    fn vectors_of(field: &str) -> kimmy_core::VectorConfig {
+        kimmy_core::VectorConfig {
+            fields: vec![field.into()],
+            provider: kimmy_core::ProviderConfig::Byo {},
+            dim: 2,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        }
+    }
+
+    fn matches_of(config: &kimmy_core::VectorConfig) -> bson::Document {
+        ResolvedSemantic {
+            query: None,
+            query_vector: vec![1.0, 0.0],
+            min_score: 0.5,
+            metric: Default::default(),
+            config_fingerprint: config.fingerprint(),
+        }
+        .to_bson_doc()
+    }
+
+    fn registry_of(s: &SharedState) -> kimmy_storage::CollectionMeta {
+        s.engine.get_collection(WEBHOOKS_DB, WEBHOOKS_COLLECTION).unwrap()
+    }
+
+    /// A subscription narrowed by a change that is not flushed is still delivered as it was: passed over for what it no
+    /// longer asks for, the change would be covered by the token sent, and a crash that takes the narrowing back would
+    /// leave it never sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_subscription_changed_and_not_flushed_is_delivered_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec!["insert".to_string(), "delete".to_string()]);
+        subscribe(&s, "wh_n", hook.clone());
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(receiver.held().is_some(), "premise: the first delivery was accepted");
+        let at = receiver.applied().len();
+        write_of(&s, 5, "e");
+        let orders = s.engine.get_collection("shop", "orders").unwrap();
+        s.engine.delete(&orders, &DocId::Int64(1)).unwrap();
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let (registry, id) = (registry_of(&s), DocId::String("wh_n".into()));
+        let narrowing = {
+            let (engine, registry, id) = (Arc::clone(&s.engine), registry.clone(), id.clone());
+            let mut narrowed = bson::doc! { "_id": "wh_n" };
+            hook.insert("operations", vec!["delete".to_string()]);
+            narrowed.extend(hook);
+            std::thread::spawn(move || engine.replace(&registry, &id, narrowed, false).unwrap())
+        };
+        until(|| {
+            let held = s.engine.get(&registry, &id).unwrap().unwrap();
+            held.get_array("operations").unwrap().len() == 1
+        });
+        let heard = receiver.heard().len();
+        let pass = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+            })
+        };
+        while receiver.heard().len() == heard {
+            assert!(!pass.is_finished(), "premise: the pass sends something");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!narrowing.is_finished(), "premise: it was sent before the change was flushed");
+        pass.await.unwrap();
+        let sent: Vec<String> = receiver.applied()[at..]
+            .iter()
+            .map(|e| e["operationType"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(sent, ["insert", "delete"]);
+        narrowing.join().unwrap();
+    }
+
+    /// A subscription made for a vector configuration that is not flushed is not told that the configuration changed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_subscription_made_for_a_configuration_that_is_not_flushed_is_told_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        s.engine.configure_vectors("shop", "orders", vectors_of("v")).unwrap();
+        let next = vectors_of("w");
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec![SEMANTIC_MATCH.to_string()]);
+        hook.insert("semantic", matches_of(&next));
+        subscribe(&s, "wh_other", bson::doc! { "database": "none" });
+        progress_collection(&s).unwrap();
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let configuring = {
+            let (engine, next) = (Arc::clone(&s.engine), next.clone());
+            std::thread::spawn(move || engine.configure_vectors("shop", "orders", next).unwrap())
+        };
+        until(|| {
+            s.engine.get_collection("shop", "orders").unwrap().vector.map(|v| v.fingerprint())
+                == Some(next.fingerprint())
+        });
+        let registering = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || subscribe(&s, "wh_c", hook))
+        };
+        let registry = registry_of(&s);
+        until(|| s.engine.get(&registry, &DocId::String("wh_c".into())).unwrap().is_some());
+        assert!(!registering.is_finished(), "premise: neither is flushed");
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        configuring.join().unwrap();
+        registering.join().unwrap();
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        let told: Vec<_> = receiver.applied().iter().map(|e| e["reason"].clone()).collect();
+        assert!(!told.iter().any(|reason| *reason == VECTOR_CONFIG_CHANGED), "{told:?}");
+    }
+
+    /// A paused semantic subscription that a change is about to resume is not told of its pause again: the record that it
+    /// was told goes with the change, and is read in the same flushed state as the subscription.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pause_already_told_is_not_told_again_beside_a_change_that_is_not_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        s.engine.configure_vectors("shop", "orders", vectors_of("v")).unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec![SEMANTIC_MATCH.to_string()]);
+        hook.insert("semantic", matches_of(&vectors_of("v")));
+        subscribe(&s, "wh_p", hook.clone());
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        let next = vectors_of("w");
+        s.engine.configure_vectors("shop", "orders", next.clone()).unwrap();
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        let pauses =
+            || receiver.applied().iter().filter(|e| e["reason"] == VECTOR_CONFIG_CHANGED).count();
+        assert_eq!(pauses(), 1, "premise: it is told of the pause");
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let (registry, progress) = (registry_of(&s), progress_collection(&s).unwrap());
+        let resuming = {
+            let (engine, registry) = (Arc::clone(&s.engine), registry.clone());
+            let mut resumed = bson::doc! { "_id": "wh_p" };
+            hook.insert("semantic", matches_of(&next));
+            resumed.extend(hook);
+            std::thread::spawn(move || {
+                engine
+                    .write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+                        scope.replace(&registry, &DocId::String("wh_p".into()), resumed, false)?;
+                        scope.delete(&progress, &semantic_invalidated_id("wh_p"))?;
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+        };
+        let progress = progress_collection(&s).unwrap();
+        until(|| s.engine.get(&progress, &semantic_invalidated_id("wh_p")).unwrap().is_none());
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert_eq!(pauses(), 1, "CLAIM: not again");
+        resuming.join().unwrap();
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert_eq!(pauses(), 1);
+    }
+
+    /// A subscription removed by a commit that is not flushed is sent nothing: its progress can be gone already.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_subscription_removed_and_not_flushed_is_sent_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec!["insert".to_string()]);
+        subscribe(&s, "wh_r", hook);
+        assert_eq!(load_jobs(&s).unwrap().len(), 1, "premise: it is delivered");
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let (registry, id) = (registry_of(&s), DocId::String("wh_r".into()));
+        let removing = {
+            let (engine, registry, id) = (Arc::clone(&s.engine), registry.clone(), id.clone());
+            std::thread::spawn(move || engine.delete(&registry, &id).unwrap())
+        };
+        until(|| s.engine.get(&registry, &id).unwrap().is_none());
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(!removing.is_finished(), "premise: the removal is not flushed");
+        assert!(receiver.heard().is_empty());
+        removing.join().unwrap();
+    }
+
+    /// A collection, or a vector configuration, that another request has made and not flushed is there for a client that
+    /// learned of it: a stream of it waits for the flush, and is not refused.
+    #[test]
+    fn what_another_request_made_and_did_not_flush_can_be_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "first").unwrap();
+        assert!(crate::exec::collection_to_follow(&s, "shop", "orders").is_err());
+        assert!(crate::vectors::shadow_to_follow(&s, "shop", "first").unwrap().is_none());
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_000));
+        let creating = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.create_collection("shop", "orders").unwrap())
+        };
+        until(|| s.engine.get_collection("shop", "orders").is_ok());
+        assert!(s.engine.flushed_resolve("shop", "orders").is_err(), "premise: not flushed");
+        let found = crate::exec::collection_to_follow(&s, "shop", "orders").unwrap();
+        assert_eq!(found.id, creating.join().unwrap().id);
+        let configuring = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || {
+                engine.configure_vectors("shop", "orders", vectors_of("v")).unwrap()
+            })
+        };
+        until(|| s.engine.get_collection("shop", "orders").unwrap().vector.is_some());
+        assert!(
+            s.engine.flushed_vector_collection("shop", "orders").unwrap().is_none(),
+            "premise: not flushed"
+        );
+        assert!(crate::vectors::shadow_to_follow(&s, "shop", "orders").unwrap().is_some());
+        configuring.join().unwrap();
+    }
+
+    /// A cursor refreshed beside a drop that is not flushed is refused as one of an absent collection: carried past the
+    /// drop, its client would never be told of it. Beside a change that leaves the collection standing, it is refreshed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cursor_is_not_carried_past_a_drop_that_is_not_flushed() {
+        use crate::durable_cursors::{PutCursorRequest, get, put};
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        let orders = s.engine.create_collection("shop", "orders").unwrap();
+        let mut stream = s
+            .engine
+            .watch(
+                kimmy_storage::WatchScope::Database("shop".into()),
+                kimmy_storage::WatchOptions::default(),
+            )
+            .unwrap();
+        write_of(&s, 1, "first");
+        let event = stream.next(&s.engine).await.unwrap();
+        let kimmy_storage::ChangeEvent::Change { token, .. } = event else { panic!("{event:?}") };
+        let ask = |resume_token, refresh| PutCursorRequest { resume_token, refresh, reset: false };
+        put(&s, &root(), "shop", "orders", "c", &ask(Some(token.encode()), false)).unwrap();
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_000));
+
+        let configuring = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || {
+                engine.configure_vectors("shop", "orders", vectors_of("v")).unwrap()
+            })
+        };
+        until(|| s.engine.get_collection("shop", "orders").unwrap().vector.is_some());
+        let answer = put(&s, &root(), "shop", "orders", "c", &ask(None, true)).unwrap();
+        assert_eq!(answer["refreshed"], true, "{answer}");
+        configuring.join().unwrap();
+
+        let dropping = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        until(|| s.engine.get_collection("shop", "orders").is_err());
+        assert!(s.engine.flushed_resolve("shop", "orders").is_ok(), "premise: not flushed");
+        let refused = put(&s, &root(), "shop", "orders", "c", &ask(None, true)).unwrap_err();
+        assert_eq!(refused.code, crate::error::ErrorCode::NotFound, "{}", refused.message);
+        dropping.join().unwrap();
+        s.engine.purge_dropped_collection(orders.id).unwrap();
+        s.engine.create_collection("shop", "orders").unwrap();
+        let later = get(&s, &root(), "shop", "orders", "c").unwrap();
+        assert_eq!(later["invalidated"], true, "CLAIM: its client is told of the drop: {later}");
     }
 
     // --- The cap, V1 and V1-W ---------------------------------------------------------------------------------------------

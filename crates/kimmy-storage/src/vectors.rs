@@ -1127,6 +1127,16 @@ impl crate::Engine {
         Ok(Held::read(self, shadow, source)?.served())
     }
 
+    /// [`Self::get_vectors`] in flushed state: for whoever judges by them an entry it read in the log (ADR-303).
+    pub fn flushed_vectors(
+        &self,
+        shadow: &CollectionMeta,
+        source: &DocId,
+    ) -> Result<Vec<VectorRecord>> {
+        let view = FlushedShadow { engine: self, read: self.consumer_read()? };
+        Ok(Held::read(&view, shadow, source)?.served())
+    }
+
     /// Visit every vector belonging to one source document, in chunk order.
     ///
     /// The bounded form of [`Engine::for_each_vector`]: it reads one
@@ -2497,6 +2507,23 @@ impl ShadowRead for crate::Engine {
         // One document's chunks, which is bounded: `Request`, so only the drain's
         // deadline ends it.
         self.for_each_doc_after_each(shadow, afters, WalkScope::Request, f)
+    }
+}
+
+/// The shadow in the last flushed state ([`crate::Engine::consumer_read`]).
+struct FlushedShadow<'e> {
+    engine: &'e crate::Engine,
+    read: crate::collection_names::Read,
+}
+
+impl ShadowRead for FlushedShadow<'_> {
+    fn docs_after_each(
+        &self,
+        shadow: &CollectionMeta,
+        afters: &[Vec<u8>],
+        f: &mut dyn FnMut(usize, DocId, bson::Document) -> Result<bool>,
+    ) -> Result<()> {
+        self.engine.for_each_doc_after_each_in(&self.read, shadow, afters, WalkScope::Request, f)
     }
 }
 

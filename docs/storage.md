@@ -560,9 +560,18 @@ per node, whichever collection is asked about.
 | `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
 
 There is deliberately no third class. A "fast" class — respond before the
-fsync — would make an acknowledged write losable, and because replication
-and change streams read the oplog before the disk has it, a peer could hold
-an entry this node then forgets. `/metrics` shows the effect of `coalesced`
+fsync — would make an acknowledged write losable.
+
+Visible is not the same as durable under `coalesced`. A commit that shares a
+flush can be read before that flush, and a small window of documents
+replicated from a peer always can ([ADR-303](decisions.md)): if this node
+crashes first it comes back without them, and catch-up brings them again from
+the peer that wrote them. A write made here is still answered only once it is
+flushed. Change streams, webhooks and durable cursors never see an unflushed
+commit, and the version vector this node gives its peers holds only what it has
+flushed.
+
+`/metrics` shows the effect of `coalesced`
 as the gap between `kimmy_commits` and `kimmy_fsyncs`, and counts the shared
 ones as `kimmy_commits_grouped_total`.
 

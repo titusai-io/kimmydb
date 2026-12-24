@@ -125,16 +125,18 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     );
     let authorize = body_of(&exec, "authorize_resolved");
     assert!(
-        authorize.contains("collection_via(") && authorize.contains("Action::Write"),
+        authorize.contains("collection_via(")
+            && authorize.contains("if action == Action::Write { For::Writing }"),
         "authorize resolves for a write when the action is Write"
     );
     let authorize_delete = body_of(&exec, "authorize_delete");
     assert!(
-        authorize_delete.contains("collection_via(state, db, coll, true)"),
+        authorize_delete.contains("collection_via(state, db, coll, For::Writing)"),
         "authorize_delete resolves for a write"
     );
     assert!(
-        body_of(&exec, "collection_via").contains("resolve_for_write("),
+        body_of(&exec, "collection_via")
+            .contains("For::Writing => state.engine.resolve_for_write("),
         "the write form of the resolution calls Engine::resolve_for_write"
     );
     // 4. the vector writes authorize the same way

@@ -158,7 +158,7 @@ pub async fn watch_collection(
             None
         }
     };
-    let meta = crate::exec::collection(&state, &db, &coll)?;
+    let meta = crate::exec::collection_to_follow(&state, &db, &coll)?;
 
     let resume_after = match (&q.resume_after, &q.cursor_name) {
         (Some(raw), None) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
@@ -188,13 +188,21 @@ pub async fn watch_collection(
     };
 
     let (scope, semantic_ctx) = if let Some(input) = semantic_input {
-        let Some(vec_config) = meta.vector.clone() else {
+        // A configuration that only the newest state has is waited for, as a name is.
+        let vec_config = match meta.vector.clone() {
+            Some(config) => Some(config),
+            None => {
+                crate::vectors::shadow_to_follow(&state, &db, &coll)?;
+                crate::exec::collection_to_follow(&state, &db, &coll)?.vector
+            }
+        };
+        let Some(vec_config) = vec_config else {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector configuration; configure vectors before \
                  creating a semantic subscription"
             )));
         };
-        if crate::vectors::shadow_collection(&state, &db, &coll)?.is_none() {
+        if crate::vectors::shadow_to_follow(&state, &db, &coll)?.is_none() {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector shadow collection"
             )));
@@ -205,7 +213,7 @@ pub async fn watch_collection(
         let resolved = ResolvedSemantic::resolve(&state, &vec_config, input).await?;
         // Re-check live collection metadata after awaiting the embedding provider so a concurrent
         // `ConfigureVectors` or `DELETE /vector` during `.await` cannot open a silent stale stream.
-        let fresh_meta = crate::exec::collection(&state, &db, &coll)?;
+        let fresh_meta = crate::exec::collection_to_follow(&state, &db, &coll)?;
         if fresh_meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
             != Some(resolved.config_fingerprint)
         {
@@ -214,7 +222,7 @@ pub async fn watch_collection(
                  subscription; retry with the current configuration"
             )));
         }
-        let Some(fresh_shadow) = crate::vectors::shadow_collection(&state, &db, &coll)? else {
+        let Some(fresh_shadow) = crate::vectors::shadow_to_follow(&state, &db, &coll)? else {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector shadow collection"
             )));
@@ -554,7 +562,7 @@ async fn pump(
                             // across all chunks immediately without buffering.
                             let stored_same_set: Vec<kimmy_core::VectorRecord> = state
                                 .engine
-                                .get_vectors(&ctx.shadow_meta, &record.source)
+                                .flushed_vectors(&ctx.shadow_meta, &record.source)
                                 .unwrap_or_default()
                                 .into_iter()
                                 .filter(|r| VectorSetKey::of(r) == set_key)
@@ -864,9 +872,9 @@ async fn pump(
 }
 
 fn vector_config_changed(state: &SharedState, ctx: &SemanticWatchContext) -> bool {
-    match crate::exec::collection(state, &ctx.db, &ctx.coll) {
-        Ok(meta) => {
-            meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
+    match state.engine.flushed_resolve(&ctx.db, &ctx.coll) {
+        Ok(resolved) => {
+            resolved.meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
                 != Some(ctx.semantic.config_fingerprint)
         }
         Err(_) => false,
@@ -962,7 +970,7 @@ async fn evaluate_and_emit_semantic(
         )
         .await;
     };
-    let parent_doc = match state.engine.get(&ctx.parent_meta, &matched.source) {
+    let parent_doc = match state.engine.flushed_document(&ctx.parent_meta, &matched.source) {
         Ok(Some(doc)) => doc,
         _ => {
             return record_skipped_or_checkpoint(
@@ -1041,7 +1049,8 @@ fn name_for_stream(
 
 /// [`name_for_stream`] for an id it has not met, or a hidden physical: the collection's
 /// definition for the first, and the register for the second. Both are reads of
-/// the store, so this is called only under `kimmy_storage::blocking`, which
+/// the store, of flushed state as the entry is (ADR-303): a drop or a swap that a crash could
+/// take back hides no event it would leave. This is called only under `kimmy_storage::blocking`, which
 /// `walks_leave_the_worker.rs` holds it to.
 fn name_from_store(
     engine: &kimmy_storage::Engine,
@@ -1051,7 +1060,7 @@ fn name_from_store(
     let (db, physical) = match cache.get(&id) {
         Some(found) => found.clone(),
         None => {
-            let Some(meta) = engine.collection_by_id(id).ok().flatten() else {
+            let Some(meta) = engine.flushed_collection_by_id(id).ok().flatten() else {
                 return Named::Unknown;
             };
             cache.insert(id, (meta.db.clone(), meta.name.clone()));
@@ -1067,7 +1076,7 @@ fn name_from_store(
         .or_else(|| kimmy_core::logical_of_recreation(root));
     match logical {
         Some(logical)
-            if engine.resolve(&db, logical).is_ok_and(|served| served.physical == root) =>
+            if engine.flushed_resolve(&db, logical).is_ok_and(|served| served.physical == root) =>
         {
             let suffix = &physical[root.len()..];
             let named = format!("{logical}{suffix}");
@@ -1426,5 +1435,133 @@ mod tests {
             .is_none(),
             "a loss record is not rendered as a document change"
         );
+    }
+
+    /// A database or cluster stream names an event's collection of flushed state (ADR-303): one dropped by a commit that is
+    /// not flushed is still named, or its flushed events would be passed over, and a crash would leave them never sent.
+    #[test]
+    fn a_collection_dropped_and_not_flushed_is_still_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let orders = engine.create_collection("shop", "orders").unwrap();
+        engine.set_durability_fixed_window(std::time::Duration::from_millis(1_000));
+        let drop_of_it = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
+        assert!(!drop_of_it.is_finished(), "premise: the drop has landed and is not flushed");
+        assert!(matches!(&named, Named::As(db, name) if db == "shop" && name == "orders"));
+        drop_of_it.join().unwrap();
+        let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
+        assert!(matches!(named, Named::Unknown), "flushed, nothing stands under it");
+    }
+
+    /// **Whatever follows the log asks the engine for flushed state, or is named here with why it need not** (ADR-303): a
+    /// stream, a webhook's pass, a durable cursor. A guard on the source text, as
+    /// `every_reader_of_the_log_is_flushed_or_named_here` is for the store: a call these files do not make today is a
+    /// finding until it is put in a list.
+    #[test]
+    fn what_follows_the_log_asks_for_flushed_state_or_is_named_here() {
+        const FLUSHED: &[&str] = &[
+            "entries_after_arrival_bounded",
+            "entries_for_delivery",
+            "entries_for_delivery_bounded",
+            "entries_for_delivery_passing",
+            "flushed_collection_by_id",
+            "flushed_document",
+            "flushed_resolve",
+            "flushed_vector_collection",
+            "flushed_vectors",
+            "for_each_flushed_doc_or_undecodable",
+            "held_stamps_through",
+            "made_visible_at",
+            "position_and_witnessed",
+            "present_retention_pass",
+            "resume_verdict",
+            "shown_for_delivery",
+            "wait_until_what_is_visible_is_flushed",
+            "watch",
+            "webhook_collection_view",
+            "webhook_standing_stages",
+            "webhook_state_owed",
+            "witnessed_vector",
+            "arrival_of",
+        ];
+        // This member's own records of what it delivered: the progress of a subscription, a stored cursor. A record that a
+        // crash takes back is of a delivery it then makes again. A subscription is not one: it is what a client asked for,
+        // and a pass reads it by `for_each_flushed_doc_or_undecodable`, and here only whether it still stands.
+        const OWN_RECORDS: &[&str] = &[
+            "create_system_collection",
+            "delete",
+            "document_stamp",
+            "for_each_doc",
+            "for_each_doc_after",
+            "get",
+            "get_collection",
+            "insert",
+            "replace",
+            "write_batch",
+        ];
+        // Ahead of the flushed state, these refuse a token or have a receiver read again.
+        const AHEAD_IS_SAFE: &[&str] = &["oplog_collected", "state_held"];
+        // What a scrape counts, of the state as it stands.
+        const FIGURES: &[&str] = &["for_each_doc_or_undecodable"];
+        // Requests about subscriptions, which ask of the state as it stands, as any request does. A registration reads the
+        // collection, its removal time and the version vector for the seed that it writes, and its commit takes whatever
+        // they told of to the disk with it.
+        const REQUESTS: &[&str] = &["create_collection", "removal_time", "version_vector"];
+        // Of the process and not of the store.
+        const NO_STATE: &[&str] = &["as_ref", "halt_watch", "node_id", "origin", "rewind_origin"];
+
+        for (file, source) in [
+            ("watch.rs", include_str!("watch.rs")),
+            ("dispatch.rs", include_str!("dispatch.rs")),
+            ("durable_cursors.rs", include_str!("durable_cursors.rs")),
+            ("webhooks.rs", include_str!("webhooks.rs")),
+        ] {
+            let requests = file == "webhooks.rs";
+            let production = source.split("\nmod tests {").next().unwrap();
+            let production = production.split("\npub(crate) mod tests {").next().unwrap();
+            let code: String = production
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+                .collect();
+            let mut asked = 0;
+            for (at, _) in code.match_indices("engine.") {
+                let rest = &code[at + "engine.".len()..];
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap();
+                if !rest[end..].starts_with('(') {
+                    continue;
+                }
+                asked += 1;
+                let name = &rest[..end];
+                assert!(
+                    [FLUSHED, OWN_RECORDS, AHEAD_IS_SAFE, FIGURES, NO_STATE]
+                        .iter()
+                        .any(|list| list.contains(&name))
+                        || (requests && REQUESTS.contains(&name)),
+                    "{file} asks the engine for `{name}`: of flushed state, or why not?"
+                );
+            }
+            assert!(asked > 5, "premise: {file} asks the engine, {asked}");
+            assert!(
+                requests || !code.contains("exec::collection("),
+                "{file} resolves a name in the newest state"
+            );
+            // The one collection these files find by name in the newest state is their own.
+            for (at, _) in code.match_indices("engine.get_collection(") {
+                let of = &code[at + "engine.get_collection(".len()..];
+                assert!(
+                    of.starts_with("WEBHOOKS_DB") || of.starts_with("CURSORS_DB"),
+                    "{file} finds a collection in the newest state: {}",
+                    &of[..40.min(of.len())]
+                );
+            }
+        }
     }
 }

@@ -130,7 +130,12 @@ pub(crate) fn authorize_resolved(
     }
     // A write is refused while this member knows of a register event that supersedes what the name answers from and has not made
     // a newer one visible (ADR-272, decision 7; D10); a read is not
-    collection_via(state, db, coll, action == Action::Write)
+    collection_via(
+        state,
+        db,
+        coll,
+        if action == Action::Write { For::Writing } else { For::Reading },
+    )
 }
 
 /// Authorize a document deletion (`delete_by_id` or `delete`).
@@ -138,7 +143,7 @@ pub(crate) fn authorize_resolved(
 /// On an ordinary collection, deletion requires `Action::Write`. On an `append_only` collection,
 /// `Action::Write` is insert-only and deletion requires `Action::Ddl` (for operational erasure /
 /// GDPR deletion). Checking `Write || Ddl` before resolving preserves non-existence privacy for
-/// callers holding neither grant, and resolving through `collection_via(..., true)` enforces the
+/// callers holding neither grant, and resolving through `collection_via(.., For::Writing)` enforces the
 /// swap-register write guard uniformly.
 fn authorize_delete(
     state: &SharedState,
@@ -155,7 +160,7 @@ fn authorize_delete(
     if kimmy_core::summary_meta::is_shadow(coll) {
         return Err(refuse_a_write_by_the_name_of_a_summary_collection(db, coll));
     }
-    let meta = collection_via(state, db, coll, true)?.meta;
+    let meta = collection_via(state, db, coll, For::Writing)?.meta;
     if meta.append_only {
         if !auth.0.can(Action::Ddl, db, Some(coll)) {
             return Err(ApiError::append_only_collection(format!(
@@ -269,7 +274,17 @@ fn refuse_a_write_by_the_name_of_a_summary_collection(db: &str, coll: &str) -> A
 /// the honest hint is `elsewhere`: another member has it, and this one will
 /// shortly. A node with no peers keeps `no` — there is nowhere else.
 pub fn collection(state: &SharedState, db: &str, coll: &str) -> Result<CollectionMeta, ApiError> {
-    collection_via(state, db, coll, false).map(|resolved| resolved.meta)
+    collection_via(state, db, coll, For::Reading).map(|resolved| resolved.meta)
+}
+
+/// [`collection`] in flushed state (ADR-303): for a request that goes on to read the log under the name, as a stream
+/// does, or a durable cursor. A name that only the newest state has is waited for.
+pub(crate) fn collection_to_follow(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<CollectionMeta, ApiError> {
+    collection_via(state, db, coll, For::Following).map(|resolved| resolved.meta)
 }
 
 /// [`collection`], resolved through the register for a write so a superseded
@@ -279,7 +294,7 @@ pub(crate) fn collection_for_write(
     db: &str,
     coll: &str,
 ) -> Result<CollectionMeta, ApiError> {
-    collection_via(state, db, coll, true).map(|resolved| resolved.meta)
+    collection_via(state, db, coll, For::Writing).map(|resolved| resolved.meta)
 }
 
 /// Map a storage error from collection resolution with the cluster `Retry::Elsewhere` hint.
@@ -303,13 +318,22 @@ fn map_collection_err(
     }
 }
 
-/// [`collection`], resolved for a write when `write` (ADR-272, decision 7; D10), returning the
-/// full [`kimmy_storage::Resolved`] record.
+/// What a name is resolved for.
+#[derive(Clone, Copy)]
+enum For {
+    Reading,
+    /// Refused where the name is superseded (ADR-272, decision 7; D10).
+    Writing,
+    /// In flushed state (ADR-303).
+    Following,
+}
+
+/// [`collection`], resolved for what `to` says, returning the full [`kimmy_storage::Resolved`] record.
 fn collection_via(
     state: &SharedState,
     db: &str,
     coll: &str,
-    write: bool,
+    to: For,
 ) -> Result<kimmy_storage::Resolved, ApiError> {
     // A stage of a replacing `$out` is never served (ADR-272, decision 15): its name carries the reserved mark, so no collection a client
     // can name is one, and it is answered as an absent collection, whether or not the stage is held on this member.
@@ -321,10 +345,10 @@ fn collection_via(
         .into());
     }
     // Through the register (ADR-272, Q6.4 item 0): a name that a swap rebound resolves to the bound physical
-    let resolved = if write {
-        state.engine.resolve_for_write(db, coll)
-    } else {
-        state.engine.resolve(db, coll)
+    let resolved = match to {
+        For::Reading => state.engine.resolve(db, coll),
+        For::Writing => state.engine.resolve_for_write(db, coll),
+        For::Following => state.engine.resolve_to_follow(db, coll),
     };
     match resolved {
         // A vector shadow is not read by its name while the walk over what its vectors were made from is owed, or
@@ -1195,7 +1219,7 @@ async fn find_response_inner(
 
     let resolved = match pre_resolved {
         Some(resolved) => resolved,
-        None => collection_via(state, db, coll, false)?,
+        None => collection_via(state, db, coll, For::Reading)?,
     };
     let prepared = prepare_find(state, &resolved, db, coll, &params)?;
     if prepared.sorted && prepared.window > MAX_SORT_WINDOW {
@@ -1655,7 +1679,7 @@ pub fn get_doc_response(
             // Preserve collection-resolution-before-parse_id error ordering
             // (404 / 503 vectors_settling before 400) without re-running
             // `auth.require` and emitting a duplicate `kimmy::audit` record.
-            let _ = collection_via(state, db, coll, false)?;
+            let _ = collection_via(state, db, coll, For::Reading)?;
             return Err(err);
         }
     };
@@ -5174,7 +5198,7 @@ fn write_sink(
             // Re-resolve before writing so a target that became append_only while the pipeline ran
             // (for example via concurrent creation convergence or drop-and-recreate) is refused
             // before write_documents touches it.
-            let current = collection_via(state, &db, &coll, true)?.meta;
+            let current = collection_via(state, &db, &coll, For::Writing)?.meta;
             refuse_if_append_only(&current, &db, &coll, stage.name())?;
             current
         }

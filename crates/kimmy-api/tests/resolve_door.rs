@@ -5,7 +5,7 @@
 //!
 //! **And the engine has ways to a collection that pass the API's own door** (`exec::collection_via`), where a client's read
 //! of a vector shadow by its name is refused while it may hold what a drop removed (ADR-231): `resolve`,
-//! `resolve_for_write` and `vector_collection`. Their callers are counted the same way, each listed with why it serves
+//! `resolve_for_write` and `vector_collection`, and their forms in flushed state (ADR-303). Their callers are counted the same way, each listed with why it serves
 //! no stored vector the drop removed. A new one has neither the door nor the test a search makes of each hit.
 
 use std::path::Path;
@@ -44,17 +44,19 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
         "the door itself; an index build's report, a count; the index listing, after the door",
     ),
     (
-        ".resolve(",
+        ".webhook_state_owed(",
         "dispatch.rs",
         1,
         "which physical a name answers from, for the webhook mark check; no client",
     ),
     (
-        ".resolve(",
+        ".flushed_resolve(",
         "durable_cursors.rs",
-        1,
-        "which physical a name answers from, for the durable cursor lag gauge; no client",
+        2,
+        "which physical a name answers from, for the durable cursor lag gauge, no client; whether the collection a \
+         cursor was judged by still stands, after the door",
     ),
+    (".resolve_to_follow(", "exec.rs", 1, "the door itself, for a request that follows the log"),
     (
         ".resolve(",
         "expiry.rs",
@@ -63,10 +65,22 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     ),
     (".resolve(", "validator.rs", 1, "a validator's removal: whether one was set"),
     (
-        ".resolve(",
-        "watch.rs",
+        ".flushed_resolve(",
+        "dispatch.rs",
         1,
-        "which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
+        "the parent a semantic webhook's match is judged by; no vectors",
+    ),
+    (
+        ".flushed_vector_collection(",
+        "dispatch.rs",
+        1,
+        "a semantic webhook opening its parent collection's vector shadow, to follow it; no vectors",
+    ),
+    (
+        ".flushed_resolve(",
+        "watch.rs",
+        2,
+        "whether a semantic stream's configuration still stands; which physical a name answers from, to name a scoped stream's event as a listing does; reads nothing of it",
     ),
     (
         ".resolve_for_write(",
@@ -83,10 +97,30 @@ const PAST_THE_DOOR: &[(&str, &str, usize, &str)] = &[
     (
         ".vector_collection(",
         "vectors.rs",
-        7,
+        6,
         "vectors turned off and the graph's invalidation, the id; a client's vectors written (single and put_vectors_bulk) \
          and deleted, a count; the document's vectors read, which drop what an owed walk will remove from what \
-         they answer; semantic subscriptions opening their parent collection's vector shadow",
+         they answer",
+    ),
+    (
+        ".vector_collection_to_follow(",
+        "vectors.rs",
+        1,
+        "a semantic stream opening its parent collection's vector shadow, to follow it; no vectors",
+    ),
+    (
+        ".flushed_vectors(",
+        "watch.rs",
+        1,
+        "the document's vectors a semantic stream judges a match by, which drop what an owed walk will remove from \
+         what they answer",
+    ),
+    (
+        ".flushed_vectors(",
+        "dispatch.rs",
+        1,
+        "the document's vectors a semantic webhook judges a match by, which drop what an owed walk will remove from \
+         what they answer",
     ),
     (
         ".vector_shadow_and_live_count(",
@@ -166,8 +200,14 @@ fn no_data_door_of_the_api_or_the_mcp_resolves_a_logical_name_without_the_regist
 fn no_caller_reaches_a_collection_past_the_api_door_but_those_listed() {
     for call in [
         ".resolve(",
+        ".flushed_resolve(",
+        ".resolve_to_follow(",
+        ".webhook_state_owed(",
         ".resolve_for_write(",
         ".vector_collection(",
+        ".flushed_vector_collection(",
+        ".vector_collection_to_follow(",
+        ".flushed_vectors(",
         ".vector_shadow_and_live_count(",
     ] {
         let found = callers_of_the_api_and_the_mcp(call);

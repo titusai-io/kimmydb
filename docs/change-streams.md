@@ -503,6 +503,16 @@ on a background thread while a subscriber reads a prefix, disconnects, and
 resumes from its token — then asserts the delivered sequence is exactly
 `0..500`, in order, with nothing missing or repeated.
 
+### Only what is on the disk
+
+A stream never delivers an event this node could still lose. A document
+replicated from a peer can be readable here a moment before it is flushed; a
+stream sees it, and a resume token covers it, only after
+([ADR-303](decisions.md)). The same holds when a stream is opened from the
+start or resumed at any moment, for webhooks, and for durable cursors. So after
+a crash this node still holds every event its streams delivered, and their
+tokens resume without a gap.
+
 ### Deduplicating the overlap
 
 Replay and the live channel overlap by construction. Every delivered event

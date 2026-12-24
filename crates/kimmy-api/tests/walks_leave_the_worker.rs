@@ -44,9 +44,11 @@ use std::path::Path;
 
 /// Storage calls whose cost is the size of a collection, the oplog or the
 /// store rather than of one key.
-const WALKS: [&str; 35] = [
+const WALKS: [&str; 36] = [
     ".for_each_doc(",
     ".for_each_doc_or_undecodable(",
+    // The same walk in flushed state.
+    ".for_each_flushed_doc_or_undecodable(",
     ".for_each_doc_after(",
     ".for_each_record_after(",
     // The same walk, handing the visitor each document's version identity.

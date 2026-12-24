@@ -692,7 +692,11 @@ enum AtomicPutOutcome {
     },
     NotFound,
     Invalidated(CursorInvalidation),
+    CollectionChanged,
 }
+
+/// How long a cursor's write begins again for a collection that changes under it.
+const COLLECTION_KEEPS_CHANGING: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Create, advance, or quiet-topic refresh a durable cursor
 /// (`PUT /v1/db/{db}/coll/{coll}/cursors/{name}`).
@@ -704,6 +708,48 @@ pub fn put(
     name: &str,
     request: &PutCursorRequest,
 ) -> Result<Value, ApiError> {
+    until_the_collection_stands(COLLECTION_KEEPS_CHANGING, || {
+        let answer = put_unless_the_collection_changed(state, auth, db, coll, name, request)?;
+        if answer.is_none() {
+            // What changed it may not be flushed yet, and the collection is looked up in flushed state.
+            state.engine.wait_until_what_is_visible_is_flushed()?;
+        }
+        Ok(answer)
+    })
+}
+
+/// `attempt` until it answers, and a refusal to be retried once `limit` has passed.
+fn until_the_collection_stands<T>(
+    limit: std::time::Duration,
+    mut attempt: impl FnMut() -> Result<Option<T>, ApiError>,
+) -> Result<T, ApiError> {
+    let from = std::time::Instant::now();
+    loop {
+        if let Some(answer) = attempt()? {
+            return Ok(answer);
+        }
+        if from.elapsed() >= limit {
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                crate::error::ErrorCode::Timeout,
+                "the collection kept being changed while the durable cursor was written; nothing was written, retry"
+                    .to_string(),
+            ));
+        }
+    }
+}
+
+/// [`put`], or `None` with nothing written where the collection the cursor was judged by is not the one that stands
+/// when the write has the writer: dropped, made again, or changed in between. A refresh would carry the cursor past a
+/// drop that its client was never told of.
+fn put_unless_the_collection_changed(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    name: &str,
+    request: &PutCursorRequest,
+) -> Result<Option<Value>, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
     if db == CURSORS_DB && coll == CURSORS_COLLECTION {
@@ -711,7 +757,7 @@ pub fn put(
             "cannot create a durable cursor on the internal cursor registry",
         ));
     }
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     if request.resume_token.is_none() && !request.refresh {
         return Err(ApiError::bad_request("must specify `resumeToken` or `refresh: true`"));
@@ -793,6 +839,15 @@ pub fn put(
 
     // Step 2: Single atomic read-modify-write inside `write_batch`.
     let outcome = state.engine.write_batch(WriterHolder::Write, |scope| {
+        // Under the writer this is answered of the newest state, which the commit takes to the disk with it.
+        match state.engine.flushed_resolve(db, coll) {
+            Ok(standing) if standing.meta == collection => {}
+            Ok(_)
+            | Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {
+                ..
+            })) => return Ok(AtomicPutOutcome::CollectionChanged),
+            Err(e) => return Err(e),
+        }
         if let Some(key) = own_rewind {
             let rid = rewind_doc_id(key);
             if scope.get(&cursors_meta, &DocId::String(rid.clone()))?.is_none() {
@@ -992,6 +1047,7 @@ pub fn put(
     })?;
 
     match outcome {
+        AtomicPutOutcome::CollectionChanged => Ok(None),
         AtomicPutOutcome::NotFound => {
             Err(ApiError::not_found(format!("durable cursor {name:?} not found on {db}.{coll}")))
         }
@@ -1028,7 +1084,7 @@ pub fn put(
             if let Some(reason) = invalidation {
                 out["invalidationReason"] = json!(reason.as_str());
             }
-            Ok(out)
+            Ok(Some(out))
         }
     }
 }
@@ -1044,7 +1100,7 @@ pub fn get(
 ) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Err(ApiError::not_found(format!(
@@ -1076,7 +1132,7 @@ pub fn get(
 /// collection.
 pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Ok(json!({ "cursors": [], "count": 0 }));
@@ -1226,7 +1282,7 @@ pub fn delete(
 ) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
-    let _collection = crate::exec::collection(state, db, coll)?;
+    let _collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Err(ApiError::not_found(format!(
@@ -1364,7 +1420,8 @@ pub fn max_cursor_lag_ms(state: &AppState) -> kimmy_storage::Result<u64> {
     let mut min_foreign_from: Option<Hlc> = None;
 
     for stored in &cursors {
-        let Ok(resolved) = state.engine.resolve(&stored.database, &stored.collection) else {
+        let Ok(resolved) = state.engine.flushed_resolve(&stored.database, &stored.collection)
+        else {
             continue;
         };
         let collection = resolved.meta;
@@ -1460,6 +1517,19 @@ mod tests {
     use kimmy_core::Stamp;
 
     use super::*;
+
+    #[test]
+    fn a_cursor_of_a_collection_that_keeps_changing_is_refused_and_one_that_settles_is_written() {
+        let limit = std::time::Duration::from_millis(20);
+        let refused = until_the_collection_stands(limit, || Ok(None::<()>)).unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let mut left = 3;
+        let written = until_the_collection_stands(limit, || {
+            left -= 1;
+            Ok((left == 0).then_some("written"))
+        });
+        assert_eq!(written.unwrap(), "written");
+    }
 
     fn token_at(hlc: Hlc, node: NodeId, delivered: VersionVector) -> ResumeToken {
         let origin = Origin::new(node, Epoch::ZERO);
