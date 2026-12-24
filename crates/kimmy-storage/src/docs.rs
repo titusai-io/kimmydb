@@ -533,13 +533,27 @@ impl Engine {
         coll: &CollectionMeta,
         afters: &[Vec<u8>],
         scope: WalkScope,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, DocId, Document) -> Result<bool>,
+    {
+        self.for_each_doc_after_each_in(&self.db().begin_read()?, coll, afters, scope, f)
+    }
+
+    /// [`Engine::for_each_doc_after_each`] in `txn`.
+    pub(crate) fn for_each_doc_after_each_in<F>(
+        &self,
+        txn: &redb::ReadTransaction,
+        coll: &CollectionMeta,
+        afters: &[Vec<u8>],
+        scope: WalkScope,
         mut f: F,
     ) -> Result<()>
     where
         F: FnMut(usize, DocId, Document) -> Result<bool>,
     {
-        let txn = self.db().begin_read()?;
-        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        let docs = open_walk_table(txn, tables::DOCS, self.walk(scope))?;
         for (place, after) in afters.iter().enumerate() {
             for entry in docs.range(doc_range_after(coll.id, Some(after)))? {
                 let (_, value) = entry?;

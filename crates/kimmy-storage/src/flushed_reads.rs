@@ -37,8 +37,6 @@ pub(crate) struct FlushedReads {
     landed: AtomicU64,
     /// What `landed` was at the last commit that was durable, which took every earlier one to the disk with it.
     durable: AtomicU64,
-    /// What `landed` became with the last of them that changed a collection's row or the register.
-    schema: AtomicU64,
     /// The thread that holds the writer, or 0.
     writer: AtomicU64,
     /// The last flushed state, from before the first commit that is not flushed becomes visible until a flush. `None`
@@ -51,7 +49,6 @@ impl FlushedReads {
         Self {
             landed: AtomicU64::new(0),
             durable: AtomicU64::new(0),
-            schema: AtomicU64::new(0),
             writer: AtomicU64::new(0),
             kept: Mutex::new(None),
         }
@@ -65,17 +62,12 @@ impl FlushedReads {
     /// A commit that is not durable of itself is about to be made. Before it, so that no reader can hold a snapshot
     /// with it in and find it uncounted, and so that what is kept here is without it. One that then fails leaves the
     /// count ahead until the next flush: a reader goes on being answered the state kept, which is still the flushed one.
-    ///
-    /// `schema` says whether it changes a collection's row or the register ([`Engine::schema_flushed`]).
-    pub(crate) fn landing(&self, db: &redb::Database, names: &CollectionNames, schema: bool) {
+    pub(crate) fn landing(&self, db: &redb::Database, names: &CollectionNames) {
         let landed = self.landed.load(Ordering::SeqCst);
         if landed == self.durable.load(Ordering::SeqCst) {
             // Under the writer and with every commit flushed, so this is exactly the last flushed state. Kept before the
             // count moves: a reader that finds the counts apart finds it. A failure keeps none, and a reader waits.
             *self.kept.lock() = names.read(db).ok();
-        }
-        if schema {
-            self.schema.store(landed + 1, Ordering::SeqCst);
         }
         self.landed.store(landed + 1, Ordering::SeqCst);
     }
@@ -147,27 +139,15 @@ impl Engine {
         Ok((newest, true))
     }
 
-    /// Wait until no change of a collection's row or of the register that had landed when this was called waits for its
-    /// flush. For a caller that resolved a name in the newest state and goes on to read flushed state under it (a stream
-    /// being opened, a cursor being judged): without it, a collection could be named by a swap that the state it then
-    /// reads does not hold. Nearly always there is none, and this reads two counts.
-    pub fn schema_flushed(&self) -> Result<()> {
-        let reads = &self.flushed_reads;
-        let landed = reads.schema.load(Ordering::SeqCst);
-        let flushed = || reads.durable.load(Ordering::SeqCst) >= landed;
-        if flushed() || reads.writer.load(Ordering::SeqCst) == this_thread() {
-            return Ok(());
-        }
-        crate::engine::blocking(|| self.flush_what_landed(flushed))
-    }
-
     /// [`Self::collection_by_id`] in flushed state: for what a stream decides of an entry it read there.
     pub fn flushed_collection_by_id(&self, id: CollectionId) -> Result<Option<CollectionMeta>> {
         let txn = self.consumer_read()?;
         self.row_by_id_in(&txn.open_table(tables::COLLECTIONS)?, txn.seen(), id)
     }
 
-    /// [`Self::resolve`] in flushed state, for the same.
+    /// [`Self::resolve`] in flushed state: for whoever goes on to read the log under the name, so that the name and what
+    /// is read under it are of one state, or the name of an earlier one. A client that was answered its own change of the
+    /// name finds it here: it was answered after the flush.
     pub fn flushed_resolve(&self, db: &str, name: &str) -> Result<Resolved> {
         self.resolve_in(&*self.consumer_read()?, db, name)
     }
@@ -175,6 +155,19 @@ impl Engine {
     /// [`Self::get`] in flushed state: the document an event shows, or is passed over for the want of.
     pub fn flushed_document(&self, coll: &CollectionMeta, id: &DocId) -> Result<Option<Document>> {
         Self::get_in(&*self.consumer_read()?, coll, id)
+    }
+
+    /// [`Self::vector_collection`] in flushed state, both rows of one read.
+    pub fn flushed_vector_collection(
+        &self,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<CollectionMeta>> {
+        let txn = self.consumer_read()?;
+        if Self::row_in(&txn, db, name)?.vector.is_none() {
+            return Ok(None);
+        }
+        Self::row_in(&txn, db, &kimmy_core::vector_meta::shadow_name(name)).map(Some)
     }
 
     /// What a webhook's receiver is owed of the state this member holds without its changes: the tops

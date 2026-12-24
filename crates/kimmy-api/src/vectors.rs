@@ -1690,6 +1690,15 @@ pub(crate) fn shadow_collection(
     Ok(state.engine.vector_collection(db, coll)?)
 }
 
+/// [`shadow_collection`] in flushed state, for whoever reads the log under it (ADR-303).
+pub(crate) fn shadow_to_follow(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+) -> Result<Option<kimmy_storage::CollectionMeta>, ApiError> {
+    Ok(state.engine.flushed_vector_collection(db, coll)?)
+}
+
 /// Embed query text once against `config`'s server-side provider, applying `query_prefix` and
 /// enforcing provider policy and vector searchability. Shared by vector search and semantic
 /// subscriptions.

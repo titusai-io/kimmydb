@@ -505,6 +505,9 @@ fn lacks_by_cause(
 impl Engine {
     /// Open a change stream.
     ///
+    /// All of it is read of flushed state (ADR-303), so a caller that has a name and not an id resolves it there too
+    /// ([`Self::flushed_resolve`]).
+    ///
     /// Fails only if the resume token predates the retained oplog, which is a
     /// condition the caller must handle rather than silently skip past.
     pub fn watch(&self, scope: WatchScope, options: WatchOptions) -> Result<ChangeStream> {
@@ -518,8 +521,6 @@ impl Engine {
         let buried = scope.primary_collection().map(|id| (id, self.subscribe_buried()));
         // And the signal that a mark rose, before the resolve for the same reason.
         let marked = scope.primary_collection().map(|_| self.marked.subscribe());
-        // The caller resolved the scope in the newest state, and from here on all is read of flushed state (ADR-303).
-        self.schema_flushed()?;
 
         // Step 2: find where the stream starts. A resume on a member that did
         // not issue the token walks the arrival index, and with a large oplog

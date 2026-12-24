@@ -2029,9 +2029,6 @@ impl WriteTxn<'_> {
             self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty() || settled_changed;
         let changes_register =
             changes_collections || self.settled_a_name.load(std::sync::atomic::Ordering::Relaxed);
-        let changes_schema = changes_register
-            || !self.collections_written.lock().is_empty()
-            || !self.collections_removed.lock().is_empty();
         // The fsync (or the wait at the barrier) is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
@@ -2099,7 +2096,7 @@ impl WriteTxn<'_> {
             // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
             engine.collection_names.announce(&self.collections_written.lock());
             if coalesced && inline_flush.is_none() {
-                engine.flushed_reads.landing(&engine.db, &engine.collection_names, changes_schema);
+                engine.flushed_reads.landing(&engine.db, &engine.collection_names);
             }
             let committed = crate::health::committing(is_write, || txn.commit());
             let synced = engine.health.synced();
@@ -2114,6 +2111,10 @@ impl WriteTxn<'_> {
                 } else {
                     e.into()
                 });
+            }
+            #[cfg(test)]
+            if !coalesced || inline_flush.is_some() {
+                barrier_hooks::reach(barrier_hooks::Point::VisibleNotCounted);
             }
             if !coalesced || inline_flush.is_some() {
                 engine.flushed_reads.made_durable();
@@ -2384,6 +2385,8 @@ pub(crate) mod barrier_hooks {
         /// The leader's flush has committed and let go of the writer, and
         /// the leader has not yet recorded what it covered.
         FlushedBeforeBookkeeping,
+        /// A commit that was its own flush is visible, and not counted as flushed yet.
+        VisibleNotCounted,
         /// A committer has let go of the writer and not yet reached the
         /// barrier.
         Released,
@@ -10329,7 +10332,15 @@ impl Engine {
     }
 
     pub fn get_collection(&self, db: &str, name: &str) -> Result<CollectionMeta> {
-        let txn = self.db.begin_read()?;
+        Self::row_in(&self.db.begin_read()?, db, name)
+    }
+
+    /// [`Self::get_collection`] in `txn`.
+    pub(crate) fn row_in(
+        txn: &redb::ReadTransaction,
+        db: &str,
+        name: &str,
+    ) -> Result<CollectionMeta> {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         match collections.get((db, name))? {
             Some(v) => Ok(serde_json::from_slice(v.value())?),

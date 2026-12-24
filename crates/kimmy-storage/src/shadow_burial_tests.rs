@@ -682,10 +682,11 @@ fn a_stream_that_missed_notices_is_not_ended_by_a_swap_that_is_not_flushed() {
     assert_eq!(seen.ended, None, "CLAIM: not ended by what is not flushed");
 }
 
-/// A stream opened on the physical a swap made its name answer from, before that swap is flushed: the open waits for the
-/// flush, so it begins above the binding, and what was staged is not told as changes of the name.
+/// Whoever opens a stream finds the collection of its name in flushed state, as the stream reads all else: beside a swap
+/// that is not flushed the name is still the collection the swap replaces, whose changes are told, and nothing of what was
+/// staged is told as changes of the name.
 #[test]
-fn a_stream_opened_on_a_swap_that_is_not_flushed_begins_above_it() {
+fn a_stream_opened_beside_a_swap_that_is_not_flushed_is_of_the_name_before_it() {
     use crate::engine::{DurabilityClass, barrier_hooks};
     let w = world();
     let (m, _d) = member_plain(&[&w.first]);
@@ -697,18 +698,106 @@ fn a_stream_opened_on_a_swap_that_is_not_flushed_begins_above_it() {
     let to = std::rc::Rc::clone(&out);
     let engine = std::sync::Arc::clone(&m);
     barrier_hooks::at(barrier_hooks::Point::Released, move || {
-        let on = engine.resolve(DB, "orders").unwrap().meta.id;
-        let from_start =
-            WatchOptions { start_at: Some(kimmy_core::Hlc::ZERO), ..Default::default() };
-        let mut stream = engine.watch(WatchScope::Collection(on), from_start).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        *to.borrow_mut() = Some((on, runtime.block_on(all_it_has(&engine, &mut stream))));
+        let newest = engine.resolve(DB, "orders").unwrap().meta.id;
+        let on = engine.flushed_resolve(DB, "orders").unwrap().meta.id;
+        let mut stream = engine.watch(WatchScope::Collection(on), from_the_start()).unwrap();
+        *to.borrow_mut() =
+            Some((newest, on, one_thread().block_on(all_it_has(&engine, &mut stream))));
     });
     window(&m, std::slice::from_ref(&w.bind_first));
     drop(queued);
-    let (on, (told, ended)) = out.borrow_mut().take().expect("premise: it shared a flush");
-    assert_eq!(on, CollectionId::derive(DB, FIRST), "premise: the name answers from the stage");
-    assert_eq!((told, ended), (Vec::new(), None), "CLAIM: nothing that was staged is told");
+    let (newest, on, told) = out.borrow_mut().take().expect("premise: it shared a flush");
+    assert_eq!(newest, CollectionId::derive(DB, FIRST), "premise: the swap has landed");
+    assert_eq!(on, orders_id(), "CLAIM: the name is the collection before the swap");
+    assert_eq!(told, (vec![orders_id()], None), "CLAIM: its own change is told, and no staged one");
+}
+
+/// The same where the swap's commit is its own flush, and takes an earlier landing to the disk with it: it is visible a
+/// moment before it is counted as flushed.
+#[test]
+fn a_stream_opened_as_a_swap_becomes_visible_tells_nothing_that_was_staged() {
+    use crate::engine::{DurabilityClass, WriterHolder, barrier_hooks};
+    let w = world();
+    let (m, _d) = member_plain(&[&w.first]);
+    m.insert(&m.get_collection(DB, FIRST).unwrap(), doc! { "_id": 1, "text": "staged" }).unwrap();
+    let m = std::sync::Arc::new(m);
+    m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
+    let out = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let (to, engine) = (std::sync::Arc::clone(&out), std::sync::Arc::clone(&m));
+    let bind = w.bind_first.clone();
+    // Kept for the length of the test process: the hook lets the queued writer go, and must own what it borrows.
+    let kept: &'static std::sync::Arc<Engine> = Box::leak(Box::new(std::sync::Arc::clone(&m)));
+    let queued = kept.enter_active_writer();
+    barrier_hooks::at(barrier_hooks::Point::Released, move || {
+        // This one has landed and is not flushed. Nobody else is queued from here, so the swap is its own flush.
+        drop(queued);
+        let (to, beside) = (std::sync::Arc::clone(&to), std::sync::Arc::clone(&engine));
+        barrier_hooks::at(barrier_hooks::Point::VisibleNotCounted, move || {
+            // On another thread: this one holds the writer.
+            let opened = std::thread::spawn(move || {
+                let newest = beside.resolve(DB, "orders").unwrap().meta.id;
+                let on = beside.flushed_resolve(DB, "orders").unwrap().meta.id;
+                (newest, on, beside.watch(WatchScope::Collection(on), from_the_start()).unwrap())
+            });
+            *to.lock() = Some(opened.join().unwrap());
+        });
+        window(&engine, std::slice::from_ref(&bind));
+    });
+    let txn = m.begin_write(WriterHolder::Write).unwrap();
+    txn.open_table(crate::tables::META).unwrap().insert("test", [1].as_slice()).unwrap();
+    txn.commit().unwrap();
+    let (newest, on, mut stream) = out.lock().take().expect("premise: the swap flushed itself");
+    assert_eq!(newest, CollectionId::derive(DB, FIRST), "premise: the swap is visible");
+    assert_eq!(on, orders_id(), "CLAIM: and not yet what a stream is opened on");
+    let (told, _) = one_thread().block_on(all_it_has(&m, &mut stream));
+    assert!(!told.contains(&newest), "CLAIM: nothing that was staged is told: {told:?}");
+}
+
+/// Opening a stream waits for no writer, whatever has landed and is not flushed: here a drop of another collection, with
+/// the writer held since.
+#[test]
+fn a_stream_opens_while_the_writer_is_held_and_a_drop_is_not_flushed() {
+    use crate::engine::{DurabilityClass, WriterHolder, barrier_hooks};
+    let (m, _d) = member_plain(&[]);
+    m.create_collection(DB, "other").unwrap();
+    let m = std::sync::Arc::new(m);
+    m.set_durability(DurabilityClass::Coalesced, Duration::from_millis(5));
+    let queued = m.enter_active_writer();
+    let engine = std::sync::Arc::clone(&m);
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let to = std::rc::Rc::clone(&ran);
+    barrier_hooks::at(barrier_hooks::Point::Released, move || {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (let_go, asked) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let engine = std::sync::Arc::clone(&engine);
+            move || {
+                let txn = engine.begin_write(WriterHolder::IndexBuild).unwrap();
+                held.send(()).unwrap();
+                let opened_first = asked.recv_timeout(Duration::from_secs(20)).is_ok();
+                txn.abort().unwrap();
+                opened_first
+            }
+        });
+        is_held.recv().unwrap();
+        assert!(engine.get_collection(DB, "orders").is_err(), "premise: the drop has landed");
+        let other = engine.flushed_resolve(DB, "other").unwrap().meta.id;
+        engine.watch(WatchScope::Collection(other), WatchOptions::default()).unwrap();
+        let_go.send(()).ok();
+        assert!(holder.join().unwrap(), "CLAIM: it opened while the writer was held");
+        to.set(true);
+    });
+    m.drop_collection(DB, "orders").unwrap();
+    drop(queued);
+    assert!(ran.get(), "premise: the drop shared a flush");
+}
+
+fn from_the_start() -> WatchOptions {
+    WatchOptions { start_at: Some(kimmy_core::Hlc::ZERO), ..Default::default() }
+}
+
+fn one_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
 }
 
 /// A database or cluster stream keeps what it read of a collection until the register moves, which it does when a swap

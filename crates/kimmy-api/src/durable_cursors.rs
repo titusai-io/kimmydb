@@ -428,8 +428,6 @@ fn evaluate_invalidation(
     // whereas `ResumeToken::issued.mark_told` is webhook-only and always empty on
     // WebSocket watch tokens. Genuine `rewind.discarded(&stamp)` and
     // `lacks.members.is_empty() && lacks.rewound` are still reported.
-    // `collection` was resolved in the newest state, and what follows reads flushed state.
-    engine.schema_flushed()?;
     let verdict = engine.resume_verdict(collection.id, &stored.token, &[])?;
     if let Some(refusal) = verdict.refused {
         let reason = match refusal {
@@ -713,7 +711,7 @@ pub fn put(
             "cannot create a durable cursor on the internal cursor registry",
         ));
     }
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     if request.resume_token.is_none() && !request.refresh {
         return Err(ApiError::bad_request("must specify `resumeToken` or `refresh: true`"));
@@ -1046,7 +1044,7 @@ pub fn get(
 ) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Err(ApiError::not_found(format!(
@@ -1078,7 +1076,7 @@ pub fn get(
 /// collection.
 pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
-    let collection = crate::exec::collection(state, db, coll)?;
+    let collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Ok(json!({ "cursors": [], "count": 0 }));
@@ -1228,7 +1226,7 @@ pub fn delete(
 ) -> Result<Value, ApiError> {
     require_watch(auth, db, coll)?;
     validate_cursor_name(name)?;
-    let _collection = crate::exec::collection(state, db, coll)?;
+    let _collection = crate::exec::collection_to_follow(state, db, coll)?;
 
     let Some(cursors_meta) = cursors_collection_if_any(&state.engine)? else {
         return Err(ApiError::not_found(format!(
@@ -1366,7 +1364,8 @@ pub fn max_cursor_lag_ms(state: &AppState) -> kimmy_storage::Result<u64> {
     let mut min_foreign_from: Option<Hlc> = None;
 
     for stored in &cursors {
-        let Ok(resolved) = state.engine.resolve(&stored.database, &stored.collection) else {
+        let Ok(resolved) = state.engine.flushed_resolve(&stored.database, &stored.collection)
+        else {
             continue;
         };
         let collection = resolved.meta;

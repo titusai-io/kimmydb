@@ -2971,7 +2971,7 @@ fn assemble(
                 continue;
             }
             let mut chunks = window_vector_groups.get(&set_key).cloned().unwrap_or_default();
-            if let Ok(stored) = engine.get_vectors(sem_ctx.shadow_meta, &record.source) {
+            if let Ok(stored) = engine.flushed_vectors(sem_ctx.shadow_meta, &record.source) {
                 for s in stored {
                     if VectorSetKey::of(&s) == set_key && !chunks.iter().any(|r| r.chunk == s.chunk)
                     {
@@ -5244,7 +5244,7 @@ async fn dispatch_round_owned(
                     boundary: from.boundary,
                 });
                 let semantic_metas = if job.semantic.is_some() && job.shadow_id.is_some() {
-                    let parent = match crate::exec::collection(
+                    let parent = match crate::exec::collection_to_follow(
                         state,
                         &job.database,
                         &job.collection,
@@ -5263,7 +5263,7 @@ async fn dispatch_round_owned(
                             continue 'jobs;
                         }
                     };
-                    let shadow = match crate::vectors::shadow_collection(
+                    let shadow = match crate::vectors::shadow_to_follow(
                         state,
                         &job.database,
                         &job.collection,
@@ -8661,6 +8661,92 @@ pub(crate) mod tests {
             "CLAIM: e, then the invalidate: {:?}",
             summary(&receiver.heard())
         );
+    }
+
+    /// A semantic subscription's match is flushed, and a drop of its collection has landed and is not. The definitions the
+    /// match is judged by are of flushed state, as its window is: read of the newest, there would be none, the match would
+    /// be passed over with the window that holds it, and a crash that takes the drop back would leave it never sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_semantic_match_is_sent_beside_a_drop_that_is_not_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::state::tests::a_state(&dir);
+        s.engine.create_collection("shop", "orders").unwrap();
+        let config = kimmy_core::VectorConfig {
+            fields: vec!["v".into()],
+            provider: kimmy_core::ProviderConfig::Byo {},
+            dim: 2,
+            metric: Default::default(),
+            document_prefix: None,
+            query_prefix: None,
+            chunk: Default::default(),
+        };
+        s.engine.configure_vectors("shop", "orders", config.clone()).unwrap();
+        write_of(&s, 1, "first");
+        let (addr, receiver) = a_keeping_receiver().await;
+        let semantic = ResolvedSemantic {
+            query: None,
+            query_vector: vec![1.0, 0.0],
+            min_score: 0.5,
+            metric: Default::default(),
+            config_fingerprint: config.fingerprint(),
+        };
+        let mut hook = hook_for(addr, true);
+        hook.insert("operations", vec!["insert".to_string(), SEMANTIC_MATCH.to_string()]);
+        hook.insert("semantic", semantic.to_bson_doc());
+        subscribe(&s, "wh_semantic_unflushed_drop", hook);
+        a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+        assert!(receiver.held().is_some(), "premise: the first delivery was accepted");
+        let at = receiver.applied().len();
+        write_of(&s, 5, "e");
+        {
+            let engine = &s.engine;
+            let orders = engine.get_collection("shop", "orders").unwrap();
+            let shadow = engine.vector_collection("shop", "orders").unwrap().unwrap();
+            let read = engine.read_source(&orders, &DocId::Int64(5), &[]).unwrap().unwrap();
+            let record = kimmy_core::VectorRecord {
+                source: DocId::Int64(5),
+                chunk: 0,
+                source_hlc: read.stamp.hlc,
+                source_node: read.stamp.node,
+                source_epoch: read.stamp.epoch,
+                source_lives: read.lives.clone(),
+                marker: false,
+                set: engine.new_vector_set(),
+                vector: vec![1.0, 0.0],
+                text: "e".into(),
+                config: None,
+                source_oldest: read.oldest,
+                text_fp: None,
+            };
+            engine.put_vectors_of_a_client(&orders, &shadow, &DocId::Int64(5), &[record]).unwrap();
+        }
+        s.engine.set_durability_fixed_window(Duration::from_millis(1_500));
+        let drop_of_it = {
+            let engine = Arc::clone(&s.engine);
+            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
+        };
+        while s.engine.get_collection("shop", "orders").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let heard = receiver.heard().len();
+        let pass = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                a_keeping_pass(&s, node(0x34), &mut Backoff::default()).await;
+            })
+        };
+        while receiver.heard().len() == heard {
+            assert!(!pass.is_finished(), "premise: the pass sends something");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!drop_of_it.is_finished(), "premise: it was sent before the drop was flushed");
+        pass.await.unwrap();
+        let sent: Vec<String> = receiver.applied()[at..]
+            .iter()
+            .map(|e| e["operationType"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(sent, ["insert", SEMANTIC_MATCH], "CLAIM: the match is sent");
+        drop_of_it.join().unwrap();
     }
 
     // --- The cap, V1 and V1-W ---------------------------------------------------------------------------------------------

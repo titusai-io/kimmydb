@@ -158,7 +158,7 @@ pub async fn watch_collection(
             None
         }
     };
-    let meta = crate::exec::collection(&state, &db, &coll)?;
+    let meta = crate::exec::collection_to_follow(&state, &db, &coll)?;
 
     let resume_after = match (&q.resume_after, &q.cursor_name) {
         (Some(raw), None) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
@@ -194,7 +194,7 @@ pub async fn watch_collection(
                  creating a semantic subscription"
             )));
         };
-        if crate::vectors::shadow_collection(&state, &db, &coll)?.is_none() {
+        if crate::vectors::shadow_to_follow(&state, &db, &coll)?.is_none() {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector shadow collection"
             )));
@@ -205,7 +205,7 @@ pub async fn watch_collection(
         let resolved = ResolvedSemantic::resolve(&state, &vec_config, input).await?;
         // Re-check live collection metadata after awaiting the embedding provider so a concurrent
         // `ConfigureVectors` or `DELETE /vector` during `.await` cannot open a silent stale stream.
-        let fresh_meta = crate::exec::collection(&state, &db, &coll)?;
+        let fresh_meta = crate::exec::collection_to_follow(&state, &db, &coll)?;
         if fresh_meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
             != Some(resolved.config_fingerprint)
         {
@@ -214,7 +214,7 @@ pub async fn watch_collection(
                  subscription; retry with the current configuration"
             )));
         }
-        let Some(fresh_shadow) = crate::vectors::shadow_collection(&state, &db, &coll)? else {
+        let Some(fresh_shadow) = crate::vectors::shadow_to_follow(&state, &db, &coll)? else {
             return Err(ApiError::bad_request(format!(
                 "collection {coll:?} has no vector shadow collection"
             )));
@@ -554,7 +554,7 @@ async fn pump(
                             // across all chunks immediately without buffering.
                             let stored_same_set: Vec<kimmy_core::VectorRecord> = state
                                 .engine
-                                .get_vectors(&ctx.shadow_meta, &record.source)
+                                .flushed_vectors(&ctx.shadow_meta, &record.source)
                                 .unwrap_or_default()
                                 .into_iter()
                                 .filter(|r| VectorSetKey::of(r) == set_key)
@@ -864,7 +864,7 @@ async fn pump(
 }
 
 fn vector_config_changed(state: &SharedState, ctx: &SemanticWatchContext) -> bool {
-    match crate::exec::collection(state, &ctx.db, &ctx.coll) {
+    match crate::exec::collection_to_follow(state, &ctx.db, &ctx.coll) {
         Ok(meta) => {
             meta.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint)
                 != Some(ctx.semantic.config_fingerprint)
@@ -1452,20 +1452,98 @@ mod tests {
         assert!(matches!(named, Named::Unknown), "flushed, nothing stands under it");
     }
 
-    /// What this file decides of an event it decides of flushed state. A guard on the source text.
+    /// **Whatever follows the log asks the engine for flushed state, or is named here with why it need not** (ADR-303): a
+    /// stream, a webhook's pass, a durable cursor. A guard on the source text, as
+    /// `every_reader_of_the_log_is_flushed_or_named_here` is for the store: a call these files do not make today is a
+    /// finding until it is put in a list.
     #[test]
-    fn a_stream_asks_nothing_of_the_newest_state() {
-        let source = include_str!("watch.rs");
-        let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-        let asks: Vec<&str> = production
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .filter(|line| {
-                [".collection_by_id(", ".get_collection(", ".resolve(", "engine.get("]
-                    .iter()
-                    .any(|ask| line.contains(ask) && !line.contains(".flushed_"))
-            })
-            .collect();
-        assert!(asks.is_empty(), "read of the newest state: {asks:?}");
+    fn what_follows_the_log_asks_for_flushed_state_or_is_named_here() {
+        const FLUSHED: &[&str] = &[
+            "entries_after_arrival_bounded",
+            "entries_for_delivery",
+            "entries_for_delivery_bounded",
+            "entries_for_delivery_passing",
+            "flushed_collection_by_id",
+            "flushed_document",
+            "flushed_resolve",
+            "flushed_vectors",
+            "held_stamps_through",
+            "made_visible_at",
+            "position_and_witnessed",
+            "present_retention_pass",
+            "resume_verdict",
+            "shown_for_delivery",
+            "watch",
+            "webhook_collection_view",
+            "webhook_standing_stages",
+            "webhook_state_owed",
+            "witnessed_vector",
+            "arrival_of",
+        ];
+        // This member's own records of what it delivered: a subscription, its progress, a stored cursor. A record that a
+        // crash takes back is of a delivery it then makes again.
+        const OWN_RECORDS: &[&str] = &[
+            "create_system_collection",
+            "delete",
+            "document_stamp",
+            "for_each_doc",
+            "for_each_doc_after",
+            "for_each_doc_or_undecodable",
+            "get",
+            "get_collection",
+            "insert",
+            "replace",
+            "write_batch",
+        ];
+        // Ahead of the flushed state, these refuse a token or have a receiver read again.
+        const AHEAD_IS_SAFE: &[&str] = &["oplog_collected", "state_held"];
+        // Of the process and not of the store.
+        const NO_STATE: &[&str] = &["as_ref", "halt_watch", "node_id", "origin", "rewind_origin"];
+
+        for (file, source) in [
+            ("watch.rs", include_str!("watch.rs")),
+            ("dispatch.rs", include_str!("dispatch.rs")),
+            ("durable_cursors.rs", include_str!("durable_cursors.rs")),
+        ] {
+            let production = source.split("\nmod tests {").next().unwrap();
+            let production = production.split("\npub(crate) mod tests {").next().unwrap();
+            let code: String = production
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+                .collect();
+            let mut asked = 0;
+            for (at, _) in code.match_indices("engine.") {
+                let rest = &code[at + "engine.".len()..];
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap();
+                if !rest[end..].starts_with('(') {
+                    continue;
+                }
+                asked += 1;
+                let name = &rest[..end];
+                assert!(
+                    [FLUSHED, OWN_RECORDS, AHEAD_IS_SAFE, NO_STATE]
+                        .iter()
+                        .any(|list| list.contains(&name)),
+                    "{file} asks the engine for `{name}`: of flushed state, or why not?"
+                );
+            }
+            assert!(asked > 5, "premise: {file} asks the engine, {asked}");
+            for newest in ["exec::collection(", "vectors::shadow_collection("] {
+                assert!(
+                    !code.contains(newest),
+                    "{file} resolves a name in the newest state: {newest}"
+                );
+            }
+            // The one collection these files find by name in the newest state is their own.
+            for (at, _) in code.match_indices("engine.get_collection(") {
+                let of = &code[at + "engine.get_collection(".len()..];
+                assert!(
+                    of.starts_with("WEBHOOKS_DB") || of.starts_with("CURSORS_DB"),
+                    "{file} finds a collection in the newest state: {}",
+                    &of[..40.min(of.len())]
+                );
+            }
+        }
     }
 }
