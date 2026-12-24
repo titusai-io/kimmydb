@@ -63,6 +63,13 @@ nested differential replay (default 300). `merge_state_min_a2b1` needs no
 feature: it replays every stamp order of an exhaustive class through the writers
 and compares each with the model's recorded document hash.
 
+`kimmy-core` alone is optimised in a test build (`[profile.test.package.kimmy-core]`
+in `Cargo.toml`, level 1), with debug assertions and overflow checks on, so an
+assertion that only a debug build makes is still made. Its simulators are
+arithmetic. The rest of the workspace is not optimised: a test that writes on one
+engine and then on another takes the second write for the later one, and stamps
+count milliseconds, so it needs each commit to take at least one.
+
 What each crate is *for* does not rot, so that is what the table keeps.
 
 | Crate | Focus |

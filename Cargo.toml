@@ -264,6 +264,20 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 [profile.dev]
 debug = "line-tables-only"
 
+# `kimmy-core` is optimised in a test build, and stays checked:
+# `debug-assertions` and `overflow-checks` are what the test profile already
+# sets, on, and are named so that nothing here reads as turning them off. Its
+# tests are simulators and differentials, which are arithmetic and wait for
+# nothing. The other crates stay unoptimised on purpose. Their tests take their
+# time order from commits: two engines in one process stamp from the wall clock
+# in milliseconds, and a test that writes on one and then on the other means the
+# second write to be the later. A build fast enough to commit both inside one
+# millisecond leaves that to the tie-break on the node id.
+[profile.test.package.kimmy-core]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
 [profile.release]
 opt-level = 3
 lto = "thin"

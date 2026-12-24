@@ -6442,7 +6442,10 @@ optimised.
 **And Jenkins was never the faster option, only the cheaper one.** ADR-113
 argued a persistent agent with a warm `target/` would speed up the gate. Four
 measurements said otherwise: the test stage took 762s warm against 777s cold,
-nextest brought it to 710s, and optimising the test profile made it worse.
+nextest brought it to 710s, and optimising the test profile made it worse. *(True
+of the suite then. By 0.72.0 it had grown simulators and replays that are arithmetic
+and not `fsync`, and since 0.73.0 a test build optimises `kimmy-core`, whose
+simulators they are, with debug assertions and overflow checks on.)*
 `nextest` reports 613s executing 1725 tests against roughly 110s compiling, with
 a floor at the slowest single test — four run 248–270s, inserting thousands of
 documents where every insert is a real redb write transaction. A warm cache can
