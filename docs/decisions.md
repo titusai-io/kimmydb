@@ -33639,3 +33639,27 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 **Costs.**
 - `execute_combined_batch` stages wave-level `doc_writes` and `index_writes` vectors in RAM before sorting and splicing (bounded by `MAX_COMBINED_BYTES = 4 MiB` and `MAX_ADAPTIVE_COMBINED_DOCS = 3_200`).
 - `PreparedFreshTemplate` stores a `Vec<u32>` of HLC offsets per prepared `Field` document until Phase 2 stamps and drops it.
+
+---
+
+## ADR-300 — A collection is found by its id from memory, and background workers are told which collections concern them
+
+**Status:** accepted, for 0.73.0.
+
+**Decision.**
+1. **One point read, checked.** An oplog entry names its collection by id, and the catalogue (`COLLECTIONS`) is keyed by database and name. `Engine::collection_by_id`, and the reads a change stream and a webhook make for an entry, now take the name from an in-memory map of the standing collections and read that one row from their own snapshot. The row is used only if it carries the id asked for. The map (`collection_names.rs`) is the one that already refused hash collisions at a creation; it was seeded at open and still is.
+2. **The invariant: every id that stands in the catalogue as committed is in the map.** `WriteTxn::commit` keeps it under the writer by order: names written are added *before* the inner commit, names removed are taken away *after* it has landed. A reader can therefore never see a row before its name. A name kept too long (a removal just landed, a commit that failed) finds no row, or a row with another id, and is turned down.
+3. **A miss is an answer.** A reader whose snapshot is older than the map may hold a collection whose name is already gone, and "no such collection" would then be wrong for that snapshot: a stream would judge a replaced collection's entry as one of a dropped collection. So the reader takes a count of removals before it opens its snapshot. If the id is not found and the count has not moved, the id does not stand in the snapshot. If it has moved, the snapshot is walked. Only a lookup in progress while a removal lands can reach that walk. An entry of a collection dropped long ago, which stays in the oplog, reads no row at all.
+4. **Workers ask before they read.** The map also keeps whether the collection has a vector configuration, and whether it has summaries or holds another's. The embedding and summary workers pass over an entry of any other collection with no row read (`may_concern_vectors`, `may_concern_summaries`). While a commit that changes the answer is in progress, the map says "ask the row".
+
+**A feature turned on in the middle of a stream.** An entry passed over was met before the configuration was visible, so its document already stands when the `ConfigureVectors` or `ConfigureSummaries` entry is reached. That entry starts a scan of the whole collection on its owner, as it did before, and the scan covers the earlier documents. An entry written after the configuration is judged under it.
+
+**Why.** Each lookup walked the catalogue and parsed every definition up to the match. The two workers look up every entry, whether or not its collection uses either feature, so their cost was the write rate times the number of collections, and they fell behind a bulk load and went on using about two cores after it ended. Measured with a release build on four cores, loading 100,000 documents over HTTP in batches of 500 with neither feature configured: with 200 collections the node spent 265 to 278 µs of CPU per document and was idle 8 to 10 s after the last write; now it spends 54 to 57 µs and is idle at once. With 2 collections the figures are 66 to 80 µs before and about 58 µs after.
+
+**Alternatives rejected.**
+- *An id-to-name table on disk:* a storage schema change for something the catalogue already implies.
+- *A walk on every miss:* entries of dropped collections stay in the oplog until retention, so it would be paid once per entry.
+- *Never forgetting a name:* every snapshot would be answered without the count, but each replacing `$out` makes a stage with a name of its own, so the map would grow for as long as the process runs.
+- *Caching parsed definitions in each worker:* every cache would need its own rule for when a definition changes, and an entry of a dropped collection would still reach the store.
+
+**Costs.** One small allocation per standing collection beyond what the map held, and one lock taken for reading per lookup. The checks a purge chunk, the covered-mark sweep and the digest self-check make inside a write transaction (`collection_stands_under`) still walk the catalogue: they run per chunk or per collection, not per entry, and a purge's last safeguard should not rest on memory.

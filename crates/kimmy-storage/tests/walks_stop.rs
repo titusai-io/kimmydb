@@ -697,8 +697,13 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     ("engine::Engine::create_collection_in_txn", "one row of each table: whether an id is free"),
     (
-        "engine::Engine::load_collection_ids",
-        "at open, before the node serves: the collection registry, one row per collection, to seed the in-memory id-to-name map",
+        "collection_names::CollectionNames::load",
+        "at open, before the node serves: the collection registry, one row per collection, to seed the in-memory names by id",
+    ),
+    (
+        "collection_names::walk_for_id",
+        "the collection registry: one row per collection, however many documents; read only by a lookup by id that was \
+         under way while a collection was removed, never once per entry",
     ),
     (
         "engine::Engine::decide_violations_ready",
@@ -908,17 +913,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "snapshot::Engine::collection_states",
         "the collection registry: one row per collection, however many documents",
-    ),
-    (
-        "vectors::Engine::collection_by_id",
-        "the collection registry: one row per collection, however many documents",
-    ),
-    (
-        "watch::row_by_id_in",
-        "the collection registry: one row per collection, however many documents; read by a SHOWN stream once per \
-         collection it meets and has not named (unit ST, S2), and by a database or cluster stream once per collection \
-         it meets and has not named (one with no row too) and again only once the register generation moved, to ask \
-         what the register says of its entries",
     ),
     (
         "watch::Engine::read_arrival_from",

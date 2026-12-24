@@ -78,7 +78,7 @@ pub(crate) fn mark_in(
 /// `held` until `txn` has committed, and wakes the streams after.
 pub(crate) fn raise(
     engine: &Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::engine::WriteTxn<'_>,
     _held: &MarkGuard<'_>,
     collections: &[(String, String)],
     raise: Raise,

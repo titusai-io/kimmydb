@@ -163,12 +163,11 @@ pub struct Engine {
     /// holds: a schema change that writes metadata alone, a creation or a
     /// burial. The sweep's memo is valid only at the generation it was made at.
     pub(crate) collections_generation: std::sync::atomic::AtomicU64,
-    /// Standing collections indexed by `CollectionId` -> `(db, name)`, seeded once at
-    /// [`Engine::open_with`] from `tables::COLLECTIONS` and updated by commits while holding
-    /// the writer lock. Lets [`Engine::create_collection_in_txn`] check for 64-bit id hash
-    /// collisions in O(1) (verified by a point read of `tables::COLLECTIONS` on hit) instead
-    /// of scanning and deserialising every existing collection on every create.
-    collection_ids: Mutex<std::collections::HashMap<CollectionId, (String, String)>>,
+    /// The name of each standing collection by its id, seeded once at [`Engine::open_with`] from
+    /// `tables::COLLECTIONS` and kept by commits under the writer. Every lookup of a collection by id goes through
+    /// it ([`Engine::collection_by_id`]), and [`Engine::create_collection_in_txn`] checks for 64-bit id hash
+    /// collisions with it; both read one row of `tables::COLLECTIONS` and none of the others.
+    pub(crate) collection_names: crate::collection_names::CollectionNames,
     /// Bumped once a commit that can change what the register says of a collection has landed: one that
     /// settled a swapped name (a stage's creation, a binding, an abandon, a logical drop, a recreation),
     /// changed the catalogue or buried a physical; and by every burial notice ([`Self::send_buried`]). What
@@ -1555,13 +1554,13 @@ pub(crate) struct WriteTxn<'a> {
     /// `settle_register_from_fold_in_txn` hold purges indefinitely (`u64::MAX` in `PURGE_NOT_BEFORE`)
     /// until released by `Engine::release_carry_purge_holds_in_txn` in the grant transaction.
     hold_purge: std::sync::atomic::AtomicBool,
-    /// Standing collection ids inserted in this transaction, applied to `Engine::collection_ids`
-    /// after commit while the writer lock is still held.
-    collection_ids_added:
-        parking_lot::Mutex<std::collections::HashMap<CollectionId, (String, String)>>,
-    /// Standing collection ids removed in this transaction, applied to `Engine::collection_ids`
-    /// after commit while the writer lock is still held.
-    collection_ids_removed: parking_lot::Mutex<std::collections::HashSet<CollectionId>>,
+    /// The collections whose row this transaction wrote and left standing, for `Engine::collection_names`: announced
+    /// before the inner commit and settled after it, while the writer lock is still held.
+    collections_written:
+        parking_lot::Mutex<std::collections::HashMap<CollectionId, crate::collection_names::Kept>>,
+    /// The collections whose row this transaction removed, taken from `Engine::collection_names` once the inner commit
+    /// has landed, while the writer lock is still held.
+    collections_removed: parking_lot::Mutex<std::collections::HashSet<CollectionId>>,
     /// Logical `(db, logical)` names whose unbound-stage set may have changed in this transaction
     /// (settled swapped names, created stages, buried stages): refreshed per name after commit
     /// instead of rescanning the whole catalogue.
@@ -1604,16 +1603,16 @@ impl WriteTxn<'_> {
         }
     }
 
-    /// Record that `id` was inserted into `tables::COLLECTIONS` under `(db, name)` in this transaction.
-    pub(crate) fn note_collection_id_added(&self, id: CollectionId, db: &str, name: &str) {
-        self.collection_ids_removed.lock().remove(&id);
-        self.collection_ids_added.lock().insert(id, (db.to_string(), name.to_string()));
+    /// Record that the row `meta` was written to `tables::COLLECTIONS` in this transaction.
+    pub(crate) fn note_collection_written(&self, meta: &CollectionMeta) {
+        self.collections_removed.lock().remove(&meta.id);
+        self.collections_written.lock().insert(meta.id, crate::collection_names::Kept::of(meta));
     }
 
     /// Record that `id` was removed from `tables::COLLECTIONS` in this transaction.
     pub(crate) fn note_collection_id_removed(&self, id: CollectionId) {
-        self.collection_ids_added.lock().remove(&id);
-        self.collection_ids_removed.lock().insert(id);
+        self.collections_written.lock().remove(&id);
+        self.collections_removed.lock().insert(id);
     }
 
     /// Record that `(db, logical)` may have gained, lost, bound, or buried an unbound stage in this transaction.
@@ -2026,6 +2025,9 @@ impl WriteTxn<'_> {
             // Read while the writer is still held, so the flag is this
             // commit's: commits are serialized by the writer.
             engine.health.begin_commit();
+            // Before any reader can see a row this commit writes, its name is there to find it by
+            // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
+            engine.collection_names.announce(&self.collections_written.lock());
             let committed = crate::health::committing(is_write, || txn.commit());
             let synced = engine.health.synced();
             // Cleared again once read, so the flag is only ever this commit's.
@@ -2157,19 +2159,13 @@ impl WriteTxn<'_> {
             if changes_collections {
                 engine.collections_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            {
-                let removed = std::mem::take(&mut *self.collection_ids_removed.lock());
-                let added = std::mem::take(&mut *self.collection_ids_added.lock());
-                if !removed.is_empty() || !added.is_empty() {
-                    let mut ids = engine.collection_ids.lock();
-                    for id in removed {
-                        ids.remove(&id);
-                    }
-                    for (id, pair) in added {
-                        ids.insert(id, pair);
-                    }
-                }
-            }
+            // Only now that the inner commit has landed, and still under the writer (`crate::collection_names`).
+            engine.collection_names.settle(
+                std::mem::take(&mut *self.collections_removed.lock()),
+                std::mem::take(&mut *self.collections_written.lock()),
+            );
+            #[cfg(test)]
+            engine.collection_names.assert_is_the_catalogue(&engine.db);
             if changes_register {
                 engine.register_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2841,7 +2837,10 @@ impl Engine {
         let (aside_rows_raw, aside_docs_rows_raw) = crate::vector_aside::rows_at_open(&db)?;
         let aside_rows_at_open = i64::try_from(aside_rows_raw).unwrap_or(i64::MAX);
         let aside_docs_rows_at_open = i64::try_from(aside_docs_rows_raw).unwrap_or(i64::MAX);
-        let collection_ids_at_open = Self::load_collection_ids(&db)?;
+        let collection_names = {
+            let txn = db.begin_read()?;
+            crate::collection_names::CollectionNames::load(&txn.open_table(tables::COLLECTIONS)?)?
+        };
         let engine = Self {
             db,
             health,
@@ -2854,7 +2853,7 @@ impl Engine {
             buried: broadcast::channel(EVENT_BUFFER).0,
             swept: Mutex::new(Default::default()),
             collections_generation: std::sync::atomic::AtomicU64::new(0),
-            collection_ids: Mutex::new(collection_ids_at_open),
+            collection_names,
             register_generation: std::sync::atomic::AtomicU64::new(0),
             vector_generations: Mutex::new(Default::default()),
             docs_generations: Mutex::new(Default::default()),
@@ -3068,25 +3067,6 @@ impl Engine {
         engine.load_met_peer()?;
 
         Ok(engine)
-    }
-
-    /// Seed the in-memory `CollectionId -> (db, name)` index once at open from `tables::COLLECTIONS`,
-    /// so [`Self::create_collection_in_txn`] can check for 64-bit id hash collisions in O(1).
-    fn load_collection_ids(
-        db: &Database,
-    ) -> Result<std::collections::HashMap<CollectionId, (String, String)>> {
-        let txn = db.begin_read()?;
-        let collections = txn.open_table(tables::COLLECTIONS)?;
-        let mut ids = std::collections::HashMap::new();
-        for row in collections.iter()? {
-            let (key, value) = row?;
-            let (db_name, coll_name) = key.value();
-            let id = serde_json::from_slice::<CollectionMeta>(value.value())
-                .map(|meta| meta.id)
-                .unwrap_or_else(|_| CollectionId::derive(db_name, coll_name));
-            ids.insert(id, (db_name.to_string(), coll_name.to_string()));
-        }
-        Ok(ids)
     }
 
     /// How long callers have waited for the writer, since start (ADR-151).
@@ -7048,8 +7028,8 @@ impl Engine {
             settled_changed: std::sync::atomic::AtomicBool::new(false),
             settled_a_name: std::sync::atomic::AtomicBool::new(false),
             hold_purge: std::sync::atomic::AtomicBool::new(false),
-            collection_ids_added: Default::default(),
-            collection_ids_removed: Default::default(),
+            collections_written: Default::default(),
+            collections_removed: Default::default(),
             unbound_stages_touched: Default::default(),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
         })
@@ -8341,24 +8321,25 @@ impl Engine {
             // principle. Checked rather than trusted, because the failure would
             // be two unrelated collections quietly sharing storage — refusing
             // to create the second one is recoverable, merging them is not.
-            // Looked up in O(1) from the in-memory `collection_ids` index (plus
+            // Looked up in O(1) from the in-memory `collection_names` (plus
             // pending changes in this transaction) and verified by a single
             // point read of `COLLECTIONS` on hit, rather than scanning and
             // deserialising the whole catalogue on every create.
             let candidate = txn
-                .collection_ids_added
+                .collections_written
                 .lock()
                 .get(&id)
-                .cloned()
+                .map(|kept| Arc::clone(kept.name()))
                 .or_else(|| {
-                    if txn.collection_ids_removed.lock().contains(&id) {
+                    if txn.collections_removed.lock().contains(&id) {
                         None
                     } else {
-                        self.collection_ids.lock().get(&id).cloned()
+                        self.collection_names.name_of(id)
                     }
                 })
-                .filter(|(other_db, other_name)| other_db != db || other_name != name);
-            if let Some((other_db, other_name)) = candidate
+                .filter(|other| other.0 != db || other.1 != name);
+            if let Some(other) = candidate
+                && let (other_db, other_name) = &*other
                 && let Some(raw) = collections.get((other_db.as_str(), other_name.as_str()))?
             {
                 let other: CollectionMeta = serde_json::from_slice(raw.value())?;
@@ -8467,7 +8448,7 @@ impl Engine {
             // incarnation starts with no digest row, so the old one's highest
             // stamps do not make it look busy (B3 design 2.1).
             crate::live_digest::reset(txn, id)?;
-            txn.note_collection_id_added(id, db, name);
+            txn.note_collection_written(&meta);
             if let Some(logical) = kimmy_core::swap::logical_of_stage(name) {
                 txn.note_unbound_stage_logical(db, logical);
             }
@@ -10264,8 +10245,8 @@ impl Engine {
     /// collections included — one read transaction over the whole
     /// `collections` table, in key order (database, then name).
     ///
-    /// The one catalogue walk. [`Self::all_collection_ids`],
-    /// [`Self::live_collections`] and [`Self::collection_by_id`] are each a
+    /// The one catalogue walk. [`Self::all_collection_ids`] and
+    /// [`Self::live_collections`] are each a
     /// view over this rather than their own `list_databases` ×
     /// `list_collections` loop, which was a read transaction per database and
     /// had been written four times over. Metadata only: a JSON parse per
@@ -11030,10 +11011,7 @@ impl Engine {
         Ok(serde_json::to_vec(&decoded)? == serde_json::to_vec(read)?)
     }
 
-    pub(crate) fn put_collection_meta(
-        txn: &redb::WriteTransaction,
-        meta: &CollectionMeta,
-    ) -> Result<()> {
+    pub(crate) fn put_collection_meta(txn: &WriteTxn<'_>, meta: &CollectionMeta) -> Result<()> {
         let created = {
             let mut collections = txn.open_table(tables::COLLECTIONS)?;
             // **The row's mark is never lowered by a write of the row (plan 1.2):** a writer that read the row
@@ -11059,6 +11037,8 @@ impl Engine {
                 )?
                 .is_none()
         };
+        // Its name if it arrived, and what its configuration now asks of the background workers
+        txn.note_collection_written(meta);
         // A write of metadata that made the collection arrive is an arrival like any other
         if created {
             crate::register::forget_visible_row(txn, &meta.db, &meta.name)?;

@@ -1822,6 +1822,15 @@ impl EmbeddingWorker {
             return Ok(Prepared::Done(self.backfill_from_entry(entry).await?));
         }
 
+        // Most entries of most stores are of collections with no vector configuration, and this
+        // worker is shown every one of them: answered from memory, with no row read. Nothing is
+        // missed when a configuration arrives in the middle of the stream: an entry passed over
+        // here was met before the change was visible, so its document is there for the scan the
+        // change's own entry starts, above.
+        if !self.engine.may_concern_vectors(entry.collection) {
+            return Ok(Prepared::Done(Outcome::Skipped));
+        }
+
         let Some(source) = entry.doc_id.clone() else {
             return Ok(Prepared::Done(Outcome::Skipped));
         };
@@ -5010,6 +5019,103 @@ pub(crate) mod tests {
             assert_eq!(vectors.len(), 1, "document {i} must be embedded");
         }
         let _ = coll;
+    }
+
+    /// The worker is running, and has been shown entries of the collection, when embedding is turned
+    /// on: the documents it passed over are embedded by the change's own scan, and the ones written
+    /// after it as they arrive. Then the collection is dropped and made again with no
+    /// configuration, whose entries concern it no more, and configured again.
+    #[tokio::test]
+    async fn embedding_turned_on_in_the_middle_of_a_stream_misses_no_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let coll = engine.create_collection("app", "docs").unwrap();
+        let mut worker = EmbeddingWorker::new(Arc::clone(&engine));
+        let fake = FakeProvider::new(4);
+        worker.set_provider(coll.id.0, Arc::clone(&fake) as Arc<dyn EmbeddingProvider>);
+        let running = tokio::spawn(async move { worker.run().await });
+
+        let insert = |coll: &CollectionMeta, ids: std::ops::Range<i64>| {
+            for i in ids {
+                engine.insert(coll, doc! { "_id": i, "title": format!("doc {i}") }).unwrap();
+            }
+        };
+        let embedded = |ids: std::ops::Range<i64>| {
+            let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+            ids.filter(|i| {
+                !engine.get_vectors(&shadow, &kimmy_core::DocId::Int64(*i)).unwrap().is_empty()
+            })
+            .count()
+        };
+        let all_embedded = async |ids: std::ops::Range<i64>| {
+            let expected = usize::try_from(ids.end - ids.start).unwrap();
+            for _ in 0..1_000 {
+                if embedded(ids.clone()) == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("{} of {expected} documents embedded", embedded(ids));
+        };
+
+        insert(&coll, 0..5);
+        worker_is_idle(&engine).await;
+        assert_eq!(fake.calls(), 0, "premise: passed over, with nothing configured");
+
+        // Written on both sides of the change with the worker reading all the while.
+        insert(&coll, 5..10);
+        engine.configure_vectors("app", "docs", config(&["title"])).unwrap();
+        insert(&coll, 10..15);
+        all_embedded(0..15).await;
+        // And once the scan is over, which could have covered those: each by its own entry.
+        worker_is_idle(&engine).await;
+        insert(&coll, 15..20);
+        all_embedded(15..20).await;
+
+        engine.drop_collection("app", "docs").unwrap();
+        // The rows of the life before are the purger's to remove before the name is free (ADR-189).
+        engine.finish_purges_now().unwrap();
+        let again = engine.create_collection("app", "docs").unwrap();
+        assert_eq!(again.id, coll.id, "premise: the same id");
+        worker_is_idle(&engine).await;
+        let calls = fake.calls();
+        insert(&again, 100..105);
+        worker_is_idle(&engine).await;
+        assert_eq!(fake.calls(), calls, "the new life has no configuration");
+        engine.configure_vectors("app", "docs", config(&["title"])).unwrap();
+        insert(&again, 105..110);
+        all_embedded(100..110).await;
+        worker_is_idle(&engine).await;
+        insert(&again, 110..115);
+        all_embedded(110..115).await;
+        running.abort();
+    }
+
+    /// An entry of a collection with no vector configuration, or of one dropped since, is passed over with no
+    /// row of the catalogue read, whatever the number of collections; one that concerns the worker
+    /// costs one row to place.
+    #[tokio::test]
+    async fn an_entry_that_is_not_the_workers_reads_no_collection() {
+        let (engine, coll, mut worker, _dir) = setup().await;
+        for i in 0..50 {
+            engine.create_collection("app", &format!("c{i:03}")).unwrap();
+        }
+        let plain = engine.create_collection("app", "plain").unwrap();
+        let gone = engine.create_collection("app", "gone").unwrap();
+        let entry_of = |coll: &CollectionMeta| {
+            engine.insert(coll, doc! { "_id": 1i64, "title": "t" }).unwrap();
+            last_entry(&engine)
+        };
+        let (of_plain, of_gone, of_configured) =
+            (entry_of(&plain), entry_of(&gone), entry_of(&coll));
+        engine.drop_collection("app", "gone").unwrap();
+        let read = kimmy_storage::collection_names::row_reads::on_this_thread;
+        for (entry, rows) in [(&of_plain, 0), (&of_gone, 0), (&of_configured, 1)] {
+            let before = read();
+            let outcome = worker.process(entry).await.unwrap();
+            assert_eq!(read() - before, rows, "{outcome:?}");
+            assert_eq!(outcome == Outcome::Skipped, rows == 0, "{outcome:?}");
+        }
     }
 
     #[test]

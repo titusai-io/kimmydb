@@ -37,6 +37,9 @@ pub mod gc;
 pub mod own_clock;
 // The mark: what changed a read of a collection with no event of its own (R2).
 mod collection_mark;
+pub mod collection_names;
+#[cfg(test)]
+mod collection_names_tests;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]
 mod append_only_tests;

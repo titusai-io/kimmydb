@@ -4643,7 +4643,7 @@ impl Engine {
     /// # Why this is not `restore_collection_drop` in a loop
     ///
     /// It was, and that cost the receiver `O(tombstones × collections)` per
-    /// page. `restore_collection_drop` asks `collection_by_id`, which is a
+    /// page. `restore_collection_drop` asks `collection_by_id`, which was then a
     /// **full walk of `COLLECTIONS` with a `serde_json` deserialise per row**,
     /// and `record_collection_drop` opens a second read transaction after it.
     /// Per tombstone, on every page. `sync::Memo` does not help: it caches by
@@ -7568,7 +7568,10 @@ mod tests {
             Some(created);
         let db = engine.db();
         let txn = db.begin_write().unwrap();
-        Engine::put_collection_meta(&txn, &meta).unwrap();
+        txn.open_table(crate::tables::COLLECTIONS)
+            .unwrap()
+            .insert((meta.db.as_str(), collection), serde_json::to_vec(&meta).unwrap().as_slice())
+            .unwrap();
         txn.commit().unwrap();
     }
 

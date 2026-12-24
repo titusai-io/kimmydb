@@ -1000,6 +1000,13 @@ impl SummaryWorker {
             _ => return Ok(()),
         }
 
+        // Answered from memory for the entries of every collection with no summaries, which are most
+        // of what this worker is shown. One passed over here was met before a configuration was
+        // visible, and the change's own entry schedules the reconcile that reads its document.
+        if !self.engine.may_concern_summaries(entry.collection) {
+            return Ok(());
+        }
+
         let Some(coll) =
             kimmy_storage::blocking(|| self.engine.collection_by_id(entry.collection))?
         else {
@@ -2081,6 +2088,100 @@ mod tests {
             calls_before_restart,
             "restart on current summaries must make 0 LLM calls"
         );
+    }
+
+    /// The worker is running, and has been shown entries of the collection, when summaries are turned on: the summary
+    /// covers the documents it passed over and the ones written after. The same after the collection is dropped and
+    /// made again, whose entries concern the worker only once it is configured.
+    #[tokio::test]
+    async fn summaries_turned_on_in_the_middle_of_a_stream_cover_every_document() {
+        let (engine, _dir) = test_engine();
+        let coll = engine.create_collection("app", "msgs").unwrap();
+        let provider = Arc::new(FakeSummaryProvider::new());
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
+        let opened = worker.opened_watches();
+        let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+
+        let insert = |coll: &kimmy_storage::CollectionMeta, ids: std::ops::Range<i64>| {
+            for i in ids {
+                engine.insert(coll, doc! { "_id": i, "seq": i, "text": "t" }).unwrap();
+            }
+        };
+        let covers = async |count: i64| {
+            let all = DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into());
+            wait_until(Duration::from_secs(10), || {
+                let shadow = engine.summary_collection("app", "msgs").unwrap().unwrap();
+                engine.get(&shadow, &all).unwrap().and_then(|d| {
+                    d.get_document("coverage").ok().and_then(|c| c.get_i64("sourceCount").ok())
+                }) == Some(count)
+            })
+            .await;
+        };
+
+        insert(&coll, 0..5);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
+        insert(&coll, 5..10);
+        engine.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
+        insert(&coll, 10..15);
+        covers(15).await;
+        // And once the reconcile is over, which could have covered those: by their own entries.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        insert(&coll, 15..20);
+        covers(20).await;
+
+        engine.drop_collection("app", "msgs").unwrap();
+        // The rows of the life before are the purger's to remove before the name is free (ADR-189).
+        engine.finish_purges_now().unwrap();
+        let again = engine.create_collection("app", "msgs").unwrap();
+        assert_eq!(again.id, coll.id, "premise: the same id");
+        insert(&again, 0..3);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        engine.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
+        insert(&again, 3..6);
+        covers(6).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        insert(&again, 6..9);
+        covers(9).await;
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// An entry of a collection with no summaries, or of one dropped since, is passed over with no row of the catalogue
+    /// read, whatever the number of collections; one that concerns the worker costs one row to place.
+    #[tokio::test]
+    async fn an_entry_that_is_not_the_workers_reads_no_collection() {
+        let (engine, _dir) = test_engine();
+        for i in 0..50 {
+            engine.create_collection("app", &format!("c{i:03}")).unwrap();
+        }
+        let [plain, gone, summed] =
+            ["plain", "gone", "summed"].map(|n| engine.create_collection("app", n).unwrap());
+        engine.configure_summaries("app", "summed", summary_config(None, 20, 10, 600)).unwrap();
+        for coll in [&plain, &gone, &summed] {
+            engine.insert(coll, doc! { "_id": 1, "text": "t" }).unwrap();
+        }
+        engine.drop_collection("app", "gone").unwrap();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), Shutdown::new());
+        let log = engine
+            .read_oplog_from(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        let read = kimmy_storage::collection_names::row_reads::on_this_thread;
+        for (coll, rows) in [(&plain, 0), (&gone, 0), (&summed, 1)] {
+            let entry = log
+                .iter()
+                .find(|e| e.collection == coll.id && e.kind == OpKind::Insert)
+                .expect("premise: its entry is in the log");
+            let before = read();
+            worker.handle_oplog_entry(entry, Instant::now()).unwrap();
+            assert_eq!(read() - before, rows, "an entry of {}", coll.name);
+        }
+        assert_eq!(worker.collections.len(), 1, "only the configured collection is the worker's");
     }
 
     #[tokio::test]

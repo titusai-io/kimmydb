@@ -12,6 +12,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ## Unreleased
 
+### Changed
+
+- **Background workers no longer read the whole collection catalogue for every write ([ADR-300](docs/decisions.md#adr-300--a-collection-is-found-by-its-id-from-memory-and-background-workers-are-told-which-collections-concern-them)).** The embedding and summary workers look up the collection of every write, and each lookup walked and parsed the definitions of all collections, even on a node that uses neither feature. A collection is now found by its id with one checked read, and the workers pass over writes to collections that use neither feature without reading anything. With 200 collections and neither feature configured, a bulk load of 100,000 documents used about 270 µs of CPU per document and left the node busy for 8 to 10 s afterwards; it now uses about 55 µs and leaves no backlog, whatever the number of collections. Change streams and webhooks used the same lookup and gain the same way. Turning on embedding or summaries still covers the documents already in the collection.
+
 ### Fixed
 
 - **A node could stop taking writes for good while it cleaned up after a dropped collection.** Under the default `coalesced` durability, the background removal of documents that a drop had overtaken held a lock while it waited for its commit to reach the disk. Another write that needed the same lock could hold the writer at that moment, and each then waited for the other until the node was restarted. The lock is now let go as soon as the commit is made.

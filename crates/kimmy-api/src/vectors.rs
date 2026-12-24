@@ -329,7 +329,7 @@ pub fn invalidator(state: &SharedState) -> impl std::future::Future<Output = ()>
                     // the only one of the two that can hold a graph. So one
                     // id is reconciled, by one point read of the shadow's
                     // name; the parent is never looked up. The fallback, for a
-                    // body this node cannot read, is the whole-catalogue walk
+                    // body this node cannot read, is the lookup
                     // by the entry's own id — which then names the parent, and
                     // forgets nothing, on a parent's drop; that is the case
                     // `Lagged` below and the startup sweep still cover.

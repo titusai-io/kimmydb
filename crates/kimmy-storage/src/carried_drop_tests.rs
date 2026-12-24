@@ -1989,6 +1989,7 @@ fn a_row_naming_a_collection_that_is_gone_falls_back_to_the_events_and_counts_it
         let removed = collections.remove((DB, STAGE1)).unwrap();
         assert!(removed.is_some(), "premise: the stage's collection was held");
     }
+    txn.note_collection_id_removed(kimmy_core::CollectionId::derive(DB, STAGE1));
     txn.commit().unwrap();
     assert_eq!(
         the_row(&s.sender).map(|row| row.physical),
