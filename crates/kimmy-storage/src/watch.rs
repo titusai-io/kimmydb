@@ -4569,7 +4569,7 @@ mod tests {
     }
 
     /// Every entry sends a wake-up, and a stream that has read them all is left with one for each. They cost it one read
-    /// of the log between them, not one each, whether they were sent before it first waited or while it did.
+    /// of the log between them, not one each.
     #[tokio::test]
     async fn the_wake_ups_of_entries_already_read_cost_one_read_between_them() {
         let dir = tempfile::tempdir().unwrap();

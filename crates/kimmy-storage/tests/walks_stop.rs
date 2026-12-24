@@ -674,7 +674,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "vectors::Engine::vector_cleanups_due",
-        "bounded batch of at most `limit` pending document cleanups from VECTOR_CLEANUP_DUE, read by the embedding worker on each loop turn and cleared one transaction per document",
+        "bounded batch of at most `limit` pending document cleanups from VECTOR_CLEANUP_DUE, read by the embedding worker where something was committed since it last did, and cleared one transaction per document",
     ),
     (
         "late_drop::Engine::remove_stragglers",

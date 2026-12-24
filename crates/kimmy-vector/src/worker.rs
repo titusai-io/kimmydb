@@ -1109,7 +1109,8 @@ impl EmbeddingWorker {
             cleanup_wake.as_mut().enable();
             // Both of these read what a commit left, so where none has landed since they last did they would read the
             // same: an entry of a batch already read costs no read here. The count is taken before them, and it moves
-            // before the wakeup above fires.
+            // before the wakeup above fires. It moves just after the commit can be read, so a turn in between looks one
+            // turn late, at most a deferral tick.
             let commits = self.engine.commits();
             let look = looked_at != Some(commits);
             if look {
