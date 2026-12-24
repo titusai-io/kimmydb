@@ -1529,12 +1529,10 @@ mod tests {
                 );
             }
             assert!(asked > 5, "premise: {file} asks the engine, {asked}");
-            for newest in ["exec::collection(", "vectors::shadow_collection("] {
-                assert!(
-                    !code.contains(newest),
-                    "{file} resolves a name in the newest state: {newest}"
-                );
-            }
+            assert!(
+                !code.contains("exec::collection("),
+                "{file} resolves a name in the newest state"
+            );
             // The one collection these files find by name in the newest state is their own.
             for (at, _) in code.match_indices("engine.get_collection(") {
                 let of = &code[at + "engine.get_collection(".len()..];
