@@ -38,7 +38,7 @@ pub(crate) enum Raise {
     Webhook,
 }
 
-/// Held from before a marking commit's mint until that commit has returned, and by an open from before its read
+/// Held from before a marking commit's mint until that commit has landed, and by an open from before its read
 /// until it has minted its `opened` (plan 1.4). A leaf: nothing else is taken under it but the clock's own lock.
 pub(crate) struct MarkGuard<'e>(#[allow(dead_code)] parking_lot::MutexGuard<'e, ()>);
 

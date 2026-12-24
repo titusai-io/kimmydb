@@ -1715,12 +1715,6 @@ impl WriteTxn<'_> {
         Ok(out)
     }
 
-    /// Whether this transaction owes no `applied` or `webhook` mark, so its commit takes no mark's lock. A caller that
-    /// holds the lock across its commit asks it: the lock is not re-entrant.
-    pub(crate) fn owes_no_applied_mark(&self) -> bool {
-        self.state_applied.lock().is_empty() && self.for_webhooks_noted.lock().is_empty()
-    }
-
     /// Note that this transaction stored a row of the vector collection of `db.collection` that another member wrote,
     /// naming the document `source` ([`Self::replicated_vector_rows`]).
     pub(crate) fn note_a_replicated_vector_row(&self, db: &str, collection: &str, source: DocId) {
@@ -1862,7 +1856,18 @@ impl WriteTxn<'_> {
         self.collection_replaced_written.lock().push(entry);
     }
 
-    pub(crate) fn commit(mut self) -> Result<()> {
+    pub(crate) fn commit(self) -> Result<()> {
+        self.commit_holding(None)
+    }
+
+    /// [`Self::commit`], for a caller that raised a mark in this transaction and holds the mark's lock. The commit lets the
+    /// lock go once it has landed, before it waits for a flush. A caller that
+    /// held it until this returned would wait for a flush that needs the writer, while the holder of the writer waits
+    /// for the lock.
+    pub(crate) fn commit_holding(
+        mut self,
+        marked: Option<crate::collection_mark::MarkGuard<'_>>,
+    ) -> Result<()> {
         // The one span in this crate, at the one place a write reaches the
         // disk. `commits_are_counted_at_one_chokepoint` already proves this is
         // the only such place, so the span inherits that proof: redb has a
@@ -1908,9 +1913,10 @@ impl WriteTxn<'_> {
             .filter(|collection| !owed.contains(collection))
             .collect();
         let marking = match owed.is_empty() && noted.is_empty() {
-            true => None,
+            true => marked,
             false => {
-                let held = self.engine.lock_the_mark();
+                // A caller's lock is used where it handed one over: a promotion above can owe a mark no caller foresaw.
+                let held = marked.unwrap_or_else(|| self.engine.lock_the_mark());
                 crate::collection_mark::raise(
                     self.engine,
                     &self,
@@ -7038,6 +7044,12 @@ impl Engine {
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             mutated: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Writers active or queued.
+    #[cfg(test)]
+    pub(crate) fn active_writers_for_test(&self) -> usize {
+        self.active_writers.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The records the side holds, as the last commit left them (`crate::vector_aside`).
