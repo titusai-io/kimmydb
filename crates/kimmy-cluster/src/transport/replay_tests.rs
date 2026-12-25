@@ -1604,6 +1604,47 @@ async fn a_page_boundary_between_two_epochs_at_one_hlc_drops_neither_outbound() 
     assert_eq!(held, [true, true], "both tied writes are back after {contacts} contacts");
 }
 
+/// A page may hold nothing of A's: C has taken in more of a third member's writes than the vector it told names, and they
+/// fill the page. Its last row ties with a lost write of A's that sorts after it, so the walk has not reached that write. The
+/// next ask is served it.
+#[tokio::test]
+async fn a_page_full_of_anothers_writes_does_not_pass_over_a_tied_one() {
+    let f = fixture(0, 0);
+    let (c, theirs) = (f.c.node_id(), f.c.version_vector().unwrap());
+    let (origin, last) = theirs.iter().max_by_key(|(_, at)| *at).unwrap();
+    let third = NodeId::from_bytes([0; 16]);
+    assert!(third < f.a.node_id(), "premise: sorts first at a tie");
+    let at = |k: usize| Hlc::new(last.wall_ms + 1, k as u16);
+    let mut landed: Vec<_> = (0..MAX_BATCH)
+        .map(|k| {
+            let mut entry = own_entry(&f, at(k), &format!("third{k}"));
+            entry.stamp = Stamp::new(at(k), third, Epoch::ZERO);
+            entry
+        })
+        .collect();
+    let mut lost = own_entry(&f, at(MAX_BATCH - 1), "lost");
+    lost.stamp.epoch = origin.epoch;
+    landed.push(lost);
+    f.c.apply_batch(&landed).unwrap();
+
+    let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+    let serving = serve_peer(&f.c, far, SECRET, BINDING, None, ServeBudgets::serving(), None);
+    let asking = async {
+        open_handshake(&f.a, &mut ours, SECRET, BINDING).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let clock = RoundClock::default();
+        let asked =
+            replay_own_origin(&f.a, &mut ours, addr(), c, &theirs, &f.catch_up, deadline, &clock);
+        let done = asked.await;
+        drop(ours);
+        done
+    };
+    let (_, done) = tokio::join!(serving, asking);
+    done.unwrap();
+    assert!(f.catch_up.replay_answered(c), "premise: answered");
+    assert!(f.holds("lost"), "and with the tied write");
+}
+
 /// A replay cursor leaves each epoch of its node where a window that ends `Through` it leaves it
 /// (`coverage_up_to`): an epoch at or before the cursor's read through its HLC, one after it
 /// through the HLC before, so the walk the `held` drives serves an entry of a later epoch at

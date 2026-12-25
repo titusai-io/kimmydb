@@ -3209,7 +3209,12 @@ where
         };
         clock.heard_now();
         let (entries, exhausted, scanned_to) = entries;
-        let scanned_to = crate::catchup::replay_after(scanned_to, me);
+        // A page that is not the end was cut after its last row, which can be another member's: one that landed there since
+        // `theirs` was told. Where that row ties with a write of this member's that sorts after it, the write is still to come.
+        let scanned_to = match entries.last() {
+            Some(last) => replay_position_through(last.stamp, me),
+            None => crate::catchup::replay_after(scanned_to, me),
+        };
         match replay_apply(
             engine,
             catch_up,
