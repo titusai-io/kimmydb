@@ -33802,3 +33802,116 @@ The pages of one collection lie close together, because they were written togeth
 - A disk that answers slowly because it is overloaded or throttled, and not because it seeks, is asked for more.
 - A purge of a small collection spread thinly over a large file on a spinning disk reads megabytes for a page or two each, at about one seek more than before for each.
 - 1 MiB of memory is allocated for the length of each such read.
+
+---
+
+## ADR-305 — A commit is durable in a preallocated log before it is in the database file
+
+**Status:** accepted, for 0.74.0. Amends [ADR-088](#adr-088--two-durability-classes-and-the-one-there-is-not), [ADR-188](#adr-188--a-storage-engine-that-hits-an-io-error-stops-the-process), [ADR-190](#adr-190--a-store-is-checked-before-it-is-opened-for-writing), [ADR-192](#adr-192--a-request-that-commits-more-than-once-keeps-going-after-its-first-commit-and-a-failure-after-it-says-what-landed), [ADR-291](#adr-291--adaptive-group-commit-coalesced-flushes-immediately-when-uncontended-and-is-the-default-storagedurability-mode) and [ADR-303](#adr-303--a-peer-shows-a-replicated-document-before-it-flushes-it-and-no-stream-webhook-or-cursor-sees-it-until-then).
+
+This is the decision for the whole change. The log itself is `crates/kimmy-storage/src/wal/`. What fills its frames, the checkpoints, the replay and the engine's use of it are separate changes that land in the same release; until they do, nothing calls the log.
+
+**Decision.**
+
+*The rule*
+
+1. **Replaying the log after a crash gives exactly the rows that a durable commit to the database file would have given.** Each write transaction either writes one self-contained frame, or is a barrier: it commits durably to the database file and writes no frame.
+2. **A commit is appended to the log and is durable there before it is committed to the database file without a flush, and before anyone can read it.** What a client, a stream, a webhook, a cursor or a peer is shown is therefore always durable. The transaction holds the writer meanwhile. A peer no longer shows a replicated document early (ADR-303): it shows it once its append is durable.
+3. **Once an append has begun, nothing fails softly.** An error stops the process (ADR-188) and the client is told that the outcome is unknown. An append or a sync that failed is never tried again.
+
+*What a frame holds*
+
+4. **A frame holds what the transaction wrote, not what it was asked to do.** In order:
+   - an **entry record**: the row of `OPLOG`, its key and value as stored, with the body and the merge state once, and the arrival position if it took one;
+   - a **document reference**: the row of `DOCS` is the one that entry *n* of this frame gives;
+   - a **row put** or a **row delete**, with table, key and value.
+5. **The writer uses a document reference only where the bytes it gives equal the bytes that were stored.** Everywhere else the row is written out. Replay never concludes from an entry that a document has to be written.
+6. **Every write to a table is recorded by the type that opens it.** A write transaction does not give out the storage engine's own transaction, so a write that is not recorded does not compile.
+7. **A transaction whose recorded bytes pass 16 MiB becomes a barrier.** So does an index build, an index drop and a rewind, from their start. Nothing else is a barrier by its kind.
+
+*The frame*
+
+8. A frame starts on a block boundary (4 KiB) and is padded to one with zeros. All integers are little endian.
+
+| Field | Bytes | Meaning |
+|---|---|---|
+| magic | 4 | `KWLF` |
+| format | 2 | Of the frame and of how a document reference is composed |
+| flags | 2 | None is defined. An unknown flag is refused |
+| run | 16 | The random id of the run that wrote it |
+| lsn | 8 | One more than the transaction before it |
+| durable through | 8 | The last LSN known to be durable when this frame was issued; below its own |
+| items | 4 | How many the payload holds |
+| length | 4 | Of the payload; at most the limit of point 7 |
+| header checksum | 8 | XXH3 over the fields above |
+| payload | length | |
+| payload checksum | 8 | XXH3 over everything before it, header checksum included |
+
+   The header keeps this layout in every format, so that a frame of a newer build is told from damage. A reader does not look at the padding: a commit that is whole is not given up for a bit after its end.
+
+9. **The run id is new and random at every start.** It is part of every checksum, is never logged or shown, not in a file's name either, and keeps a frame of an earlier run, or bytes stored in a document, from being taken for a frame.
+10. The reader of a release accepts the frame format of the release before it. Format 1 is the first.
+
+*Segments*
+
+11. Segments are 64 MiB and are written with zeros and synced, with their directory, before they are used, so that an append changes no metadata. A segment's first block names the store, the run, the segment's number and its first LSN, and the size of a segment and of the ring, so that a log is read in the shape it was written in. The first LSN is written when the segment is taken into use, after every commit before it is durable, and so says that they were.
+12. The log is a ring of 4 segments, 256 MiB. **A transaction that finds it full commits as a barrier.** It cannot wait for a checkpoint, because it holds the writer that a checkpoint needs, and a barrier is a checkpoint. Whoever does not hold the writer yet can wait for room first.
+13. **Appends use direct, synchronous writes where the filesystem takes them, and otherwise a write followed by a data sync.** The choice is made once, when the log is opened, and is logged. A filesystem that refuses direct writes has not failed: its answer makes the choice.
+14. **A segment is used again only after the sync of the checkpoint that covers its last frame has returned.** The log holds nothing that only the log has: `OPLOG` keeps the body of its entries.
+
+*Checkpoints*
+
+15. Every transaction of the database file, flushed or not, writes its LSN to `META` as `wal_applied_lsn`. A barrier takes an LSN too.
+16. A checkpoint is a durable commit of the database file. It holds the writer while it writes the pages changed since the last one. One is made when the changed pages or the log pass a threshold, when a time has passed, and when the node is told to stop. The thresholds are constants, in one place.
+17. **The drop purger, retention and index builds wait for the writer while the changed pages are over the threshold. Client writes do not.** The flush of each chunk was what held them back before.
+
+*Recovery*
+
+18. In this order:
+    1. The format file and the header are checked (ADR-190).
+    2. The database file is opened, and repaired if it was not closed.
+    3. The frames of the run named in `META` that come after `wal_applied_lsn` are applied in order, and committed durably.
+    4. Segments of a new run are made and synced. Then the new run is committed durably to `META`. Then the old segments go. Until then both rings are on the disk. The id of the store, which the segments name, is kept in `META` beside the run and made with the first one, because the node's identity is only read after this.
+    5. Only then migrations, the clock, the node's identity and everything else that reads the store.
+19. **Torn tail or damage.** The log is read whole, block by block, and what follows `wal_applied_lsn` without a gap is what it holds. If a frame of the run anywhere in it whose header checks out, or the first LSN of a segment, says that a commit past that end was durable, the log is damaged and the node refuses to start. If nothing says so, a crash interrupted what follows, nobody was told of it, and it is left out. A start that leaves out a frame it can still recognise says so in the log. Damage to a frame that the database file holds already is no reason to refuse.
+20. **A missing LSN is refused.** It was a barrier, and the database file no longer has it; or it was a frame, and is damaged past recognition.
+21. **A database file that was not closed and whose log is missing, or is of another run, is refused.** Acknowledged writes may be in that log. So is a ring of which a file is missing, of another length, or from another time than the others: every segment was on the disk before the run was named, so no crash leaves that. A start forced past a refusal takes a new epoch ([ADR-273](#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both)). A file that was closed cleanly needs no log.
+
+*Around it*
+
+22. `durable` is one durable write per commit. `coalesced` lets waiting commits share one.
+23. The database file's blocks are allocated when it grows, not when they are first written, so that a full disk still fails a write before it is acknowledged. If there is no room to replay all the same, the node refuses to start and says how much space it needs.
+24. The stop budget covers the drain. The last checkpoint is started at the stop signal. If it is not done by the deadline, the process exits without it, and the next start replays.
+25. A backup takes no checkpoint. A restore leaves out what `META` says of the log, and refuses a directory that holds a log.
+26. The storage schema becomes 18. The cluster protocol does not change: a peer sees the same entries.
+
+**Why.** A commit to the database file writes every page that changed, the pages above them and a header, and flushes the file. For one small document that is many times its size, and the client waits for all of it. An append writes the document once, in one place, to blocks that exist. The pages are written later, once for many commits.
+
+*Rows and not operations.* An operation gives the same rows again only with the same clock, the same random ids, the same settings, the same code and the same state before it. A merge of concurrent writes reads what is stored. A commit adds rows its caller never sees: counts, digests, version vectors, marks, and what the settle of a name decides. Stream tokens name arrival positions, and peers may already hold the stamps. Rows need none of that.
+
+*Compared and not assumed.* Usually a document's row is its entry in another order, and writing both would double the log. But a merge can store more than the entry brought. A member keeps entries it does not apply, and applies some that change nothing. The report of a write lost in a swap names a document and carries a body, and storing that would bring the lost write back. A list of such cases would have to stay complete. Comparing bytes does not.
+
+*A run id.* After a torn frame is cut off, the next run writes a frame with the same number in its place, and the frame that stood behind it is valid and next in order. A sequence number cannot tell them apart.
+
+*Durable through.* If two frames are on their way at once, a power cut can keep the second and lose the first. That is no damage, and a node must start after it. Appends are made one at a time now, so every frame says it of the one before it, and the reader does not depend on that.
+
+**Alternatives rejected.**
+- *Logging operations.* Smaller for an update of a large document. Every write path would have to be deterministic for good, across releases.
+- *Logging changed pages.* No recorder is needed, but a one-document commit changes several pages, and the storage engine does not hand them out.
+- *Both rows in every frame.* Simpler, and about twice the bytes on the path the client waits for.
+- *Bodies only in the log.* The log would have to live as long as the oplog's retention, hours instead of seconds. Peers, streams, restore, backup and `check-store` would depend on it.
+- *A barrier for the drop purger.* It commits every 1,000 rows for minutes, and each barrier writes everybody's changed pages while it holds the writer.
+- *Showing a commit before it is durable.* A reader could act on a write that a crash takes back.
+- *Starting without a missing log.* It would lose acknowledged writes in silence.
+
+**Costs.**
+- **Everything is written twice**, once to the log and once at the checkpoint. The checkpoint writes a page once however often it changed.
+- A checkpoint holds the writer for as long as its pages take.
+- **Damage to the very last acknowledged frame cannot be told from a torn tail.** The node starts without that write and refuses nothing. The database file on its own did the same: if the pages of its last commit were damaged, an unclean start went back to the commit before and reported `rolled_back`, and a start that leaves out a torn frame reports it too. If the last two commits were damaged it refused to start, and so does the log, unless the headers of all the damaged frames but the first are damaged as well: then those commits are lost together.
+- The start after a crash repairs the database file, as before, and then replays up to a full log.
+- If the disk is full when a node has crashed, replay may have no room, and the node does not start. Before, it started and served reads. Point 23 makes this rare.
+- 256 MiB of disk in every data directory, also in small ones, and twice that while a node starts. Every start writes the new ring once with zeros.
+- On a filesystem that writes a block to a new place each time, the blocks of a segment are not the ones an append gets, so a full disk can fail an append.
+- A copy of the data directory of a node that was not stopped cleanly has to include the log.
+- One copy in memory of what a transaction writes, up to 16 MiB.
+- Metrics that count flushes of the database file now count checkpoints.
