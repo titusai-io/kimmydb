@@ -22,8 +22,9 @@ use std::sync::{Once, OnceLock};
 /// The first I/O error the storage backend returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageFailure {
-    /// The backend call that failed: `read`, `write`, `sync_data`, `set_len`
-    /// or `len`.
+    /// The call that failed: `read`, `write`, `sync_data`, `set_len` or `len`
+    /// of the database file's backend, or one of the commit log's, whose names
+    /// begin with `wal_` ([`crate::wal`]).
     pub call: &'static str,
     /// The error's kind, such as `StorageFull`.
     pub kind: std::io::ErrorKind,

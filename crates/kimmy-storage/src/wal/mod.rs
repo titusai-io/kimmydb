@@ -1,0 +1,104 @@
+//! The commit log (ADR-305): a ring of preallocated segments that takes one frame a commit.
+//!
+//! The payload of a frame is opaque here. What this module promises is about frames:
+//!
+//! - an append that returned is on the disk, and is found again after a power cut;
+//! - after a crash, what is read back is every commit up to some point, without a hole, and that
+//!   point is not before the last append that returned;
+//! - a log that cannot promise that is refused, with an error that says what is wrong with it.
+//!
+//! The one exception is damage to the very last frame, which looks like an append that a power
+//! cut interrupted (see [`recover`]).
+//!
+//! The order of a start, which the types hold a caller to where they can:
+//!
+//! 1. [`recover`] with the run and the applied number of the database file, unless that file was
+//!    closed cleanly; then its frames are applied and committed durably.
+//! 2. [`prepare`] makes the segments of a new run. They are on the disk when it returns.
+//! 3. The caller commits [`Prepared::run`] durably to the database file.
+//! 4. [`Prepared::committed`] removes the older segments and gives the [`Log`]. There is no
+//!    other way to one, so nothing is appended to a run the database file does not name.
+
+mod error;
+mod file;
+mod frame;
+mod log;
+mod prepare;
+mod recover;
+mod segment;
+#[cfg(test)]
+mod tests;
+
+// Nothing outside of this module uses the log yet.
+#[allow(unused_imports)]
+pub(crate) use self::{
+    error::WalError,
+    file::{RealDir, WalDir},
+    log::{Log, LogState},
+    prepare::{Prepared, prepare},
+    recover::{Recovered, Replayed, Torn, recover},
+    segment::{RunId, StoreId},
+};
+
+/// The directory of the log, inside the data directory.
+pub(crate) const DIRECTORY: &str = "wal";
+
+/// Every frame and every segment's header starts on a multiple of this, and every write is a
+/// multiple of it long: the alignment a direct write needs.
+pub(crate) const BLOCK: usize = 4096;
+
+/// The size of a segment.
+pub(crate) const SEGMENT_BYTES: u64 = 64 << 20;
+
+/// How many segments the ring has.
+pub(crate) const SEGMENTS: u32 = 4;
+
+/// The longest payload of a frame. A transaction that recorded more commits as a barrier.
+pub(crate) const MAX_PAYLOAD: usize = 16 << 20;
+
+/// The size of the ring and of what goes into it. A log is read back in the shape it was written
+/// in, which its segments name, so a build can change these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub(crate) segment_bytes: u64,
+    pub(crate) segments: u32,
+    pub(crate) max_payload: usize,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self { segment_bytes: SEGMENT_BYTES, segments: SEGMENTS, max_payload: MAX_PAYLOAD }
+    }
+}
+
+impl Shape {
+    /// What the ring takes on the disk.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.segment_bytes * u64::from(self.segments)
+    }
+}
+
+// The longest frame fits a segment behind its header, whatever the constants are set to.
+const _: () = assert!(
+    SEGMENT_BYTES.is_multiple_of(BLOCK as u64)
+        && SEGMENTS >= 2
+        && BLOCK as u64 + frame::padded(MAX_PAYLOAD as u64) <= SEGMENT_BYTES
+);
+
+/// How an append reaches the disk. Chosen once, by whether the filesystem takes direct writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteMode {
+    /// One direct, synchronous write: it is durable when it returns.
+    Direct,
+    /// A write, then a sync of the file's data.
+    Synced,
+}
+
+impl std::fmt::Display for WriteMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Direct => "direct synchronous writes",
+            Self::Synced => "a write and a data sync",
+        })
+    }
+}

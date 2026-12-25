@@ -1336,17 +1336,34 @@ const SWALLOWS: [&str; 11] = [
     ".count()",
 ];
 
+/// The crate's source files at any depth, by their path below `src` without
+/// `.rs`, but for `walk.rs`: the wrapper itself, whose iterations are the
+/// checked ones.
+fn source_files() -> Vec<(String, std::path::PathBuf)> {
+    fn read(dir: &Path, below: &str, out: &mut Vec<(String, std::path::PathBuf)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                read(&path, &format!("{below}{name}/"), out);
+            } else if let Some(stem) = name.strip_suffix(".rs") {
+                out.push((format!("{below}{stem}"), path));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "", &mut out);
+    out.retain(|(stem, _)| stem != "walk");
+    out.sort();
+    out
+}
+
 /// The fields and tuple variants of the storage crate that hold a walk
 /// table's rows, `rows: Rows<..>` and `Held(Rows<..>)`: a walk kept across
 /// calls, a step at a time, whose rows are a walk's as much as a `range`'s.
 fn rows_holders() -> Vec<String> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "walk.rs") {
-            continue;
-        }
+    for (_, path) in source_files() {
         let body = std::fs::read_to_string(&path).unwrap();
         for line in body.lines() {
             let trimmed = line.trim_start();
@@ -1398,18 +1415,9 @@ fn held_rows_taken(f: &Function, holders: &[String]) -> Vec<usize> {
 }
 
 fn storage_functions() -> Vec<(String, Function)> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths: Vec<_> = std::fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
-    paths.sort();
     let mut out = Vec::new();
-    for path in paths {
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        // The wrapper itself, whose iterations are the checked ones.
-        if !name.ends_with(".rs") || name == "walk.rs" {
-            continue;
-        }
+    for (stem, path) in source_files() {
         let body = std::fs::read_to_string(&path).unwrap();
-        let stem = name.trim_end_matches(".rs").to_string();
         out.extend(functions(&body).into_iter().map(|f| (stem.clone(), f)));
     }
     out

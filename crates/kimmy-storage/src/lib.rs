@@ -140,6 +140,7 @@ pub mod verified;
 pub mod violations_table;
 #[cfg(test)]
 mod violations_table_tests;
+mod wal;
 pub mod walk;
 pub use validator::{
     Compiled as CompiledValidator, VIOLATIONS_PAGE_MAX, VIOLATIONS_SCAN_PAGE, ValidationCount,
