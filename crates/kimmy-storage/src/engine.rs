@@ -15396,8 +15396,9 @@ mod tests {
                 engine.insert(&coll, doc! {"_id": i}).unwrap();
             }));
         }
+        // Queued, and not only counted: a writer is counted before it queues, and one between the two would miss the wave.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 4 {
+        while engine.combiner().queued_ops() < 4 {
             assert!(Instant::now() < deadline, "all 4 writers never queued");
             std::thread::sleep(Duration::from_millis(1));
         }
