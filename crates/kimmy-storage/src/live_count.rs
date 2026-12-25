@@ -1849,10 +1849,8 @@ mod tests {
         // which the first open rebuilds; `faults.rs` stores test-only records that
         // are not documents, for readers that must survive them; and this module.
         const EXEMPT: [&str; 4] = ["live_count.rs", "migrate.rs", "backup.rs", "faults.rs"];
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
+        for path in crate::source_files::all() {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             if path.extension().is_none_or(|e| e != "rs") || EXEMPT.contains(&name.as_str()) {
                 continue;

@@ -120,6 +120,8 @@ mod replicated_tables;
 mod retention_record;
 pub mod rewind;
 pub mod snapshot;
+#[cfg(test)]
+mod source_files;
 mod store_lock;
 pub mod summaries;
 pub mod sync;

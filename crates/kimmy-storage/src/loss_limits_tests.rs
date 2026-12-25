@@ -348,10 +348,8 @@ fn the_options_every_route_builds_carry_the_collections_limits_and_not_the_nodes
 /// would cap at the widest limits and never at the collection's.
 #[test]
 fn no_storage_route_builds_join_options_from_the_default() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "field_write.rs" {
             continue;

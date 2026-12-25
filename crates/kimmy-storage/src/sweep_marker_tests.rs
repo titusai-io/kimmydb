@@ -1446,10 +1446,8 @@ fn a_page_restores_no_unstamped_index_of_a_life_at_or_below_what_is_owed() {
 
 /// Every product line of this crate that names the row's own floor, by file.
 fn direct_reads_of_the_floor() -> Vec<(String, String)> {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let file = path.file_name().unwrap().to_str().unwrap().to_string();
         if !file.ends_with(".rs") || file.ends_with("_tests.rs") {
             continue;
@@ -1898,10 +1896,8 @@ fn calls_of_the_source_test() -> Vec<(String, String)> {
         "classify_vector_body(",
         "chunks_made_from_history(",
     ];
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let file = path.file_name().unwrap().to_str().unwrap().to_string();
         if !file.ends_with(".rs") || file.ends_with("_tests.rs") {
             continue;
@@ -3470,10 +3466,8 @@ fn every_writer_of_the_documents_table_is_listed() {
     .into_iter()
     .map(|(file, calls)| (file.to_string(), calls))
     .collect();
-    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(sources).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
             continue;

@@ -150,10 +150,8 @@ fn a_sender_keeps_serving_the_entries_of_a_collection_it_dropped() {
 fn the_receivers_sweep_calls_the_one_predicate_and_nothing_else_decides_the_drop() {
     // One predicate at both ends in the text (ADR-169 amendment); in the build only the receiver calls it, because the sender's
     // omission is permitted and not built. Counted over the non-test sources: the definition and one call, inside the sweep.
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut uses = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if path.extension().is_none_or(|e| e != "rs") || name.ends_with("_tests.rs") {
             continue;
@@ -168,6 +166,7 @@ fn the_receivers_sweep_calls_the_one_predicate_and_nothing_else_decides_the_drop
     }
     assert_eq!(uses.len(), 2, "the definition and the one call: {uses:?}");
     assert!(uses.iter().all(|u| u.starts_with("engine.rs:")), "{uses:?}");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let engine = std::fs::read_to_string(src.join("engine.rs")).unwrap();
     let sweep_at = engine.find("pub(crate) fn drop_superseded_covered_marks").unwrap();
     let sweep_end = engine[sweep_at..].find("\n}\n").unwrap() + sweep_at;
