@@ -3571,6 +3571,41 @@ fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
     }
 }
 
+/// A member that starts asks each peer once (ADR-303), so most of those asked hold nothing it lost. One says so whatever it
+/// has collected of other members' writes: those are for a pull to judge, and "beyond the horizon" would leave the replay
+/// owed. C's horizon has moved past what A holds, as it can between the vector C told and the question.
+#[tokio::test]
+async fn a_peer_with_nothing_more_says_so_before_it_judges_the_horizon() {
+    let f = fixture_with_tail(0, 0, 50);
+    let backup_at = f.catch_up.replay_from(f.c.node_id(), f.a.node_id());
+    let now = backup_at.hlc.wall_ms + 6 + 1_000;
+    f.c.collect_garbage_at(now, kimmy_storage::RetentionPolicy::new(1, 1)).unwrap();
+    let held = f.a.version_vector().unwrap();
+    assert!(!f.c.can_serve_peer_holding(&held).unwrap(), "premise: out of a pull's reach");
+
+    let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
+    let serving = serve_peer(&f.c, far, SECRET, BINDING, None, ServeBudgets::serving(), None);
+    let asking = async {
+        open_handshake(&f.a, &mut ours, SECRET, BINDING).await.unwrap();
+        let ask = Message::AskEntries {
+            from: backup_at.hlc,
+            limit: MAX_BATCH,
+            held: Some(held),
+            marked: Vec::new(),
+            partial: false,
+        };
+        write_frame(&mut ours, &ask).await.unwrap();
+        let answer = read_frame(&mut ours).await;
+        drop(ours);
+        answer
+    };
+    let (_, answer) = tokio::join!(serving, asking);
+    assert!(
+        matches!(&answer, Ok(Message::Entries { entries, exhausted: true, .. }) if entries.is_empty()),
+        "that is all: {answer:?}"
+    );
+}
+
 /// A's own round with C.
 async fn a_dials_c(f: &Fixture, heard: bool) -> Result<SyncOutcome, ProtocolError> {
     let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
