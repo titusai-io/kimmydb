@@ -14939,9 +14939,23 @@ mod tests {
         for i in 0..50 {
             b.insert(&orders, bson::doc! { "_id": i }).unwrap();
         }
-        // A requester that holds all of it: every row is passed over, and
-        // only the cap can end the walk short of the tail.
+        // A requester that holds all of it but one later write of its own: a
+        // whole window is its replay of those (ADR-303), and one with nothing
+        // to replay is answered without a walk. Every row before that one is
+        // passed over, and only the cap can end the walk short of it.
         let held = b.version_vector().unwrap();
+        let a_dir = tempfile::tempdir().unwrap();
+        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
+        let last = held.iter().map(|(_, hlc)| hlc).max().unwrap();
+        b.apply_batch(&[OplogEntry {
+            stamp: kimmy_core::Stamp::new(Hlc::new(last.wall_ms + 1, 0), a.node_id(), a.epoch()),
+            kind: kimmy_core::OpKind::Insert,
+            collection: orders.id,
+            doc_id: Some(kimmy_core::DocId::Int64(50)),
+            body: Some(bson::serialize_to_vec(&bson::doc! { "_id": 50 }).unwrap()),
+            meta: None,
+        }])
+        .unwrap();
 
         const SECRET: &str = "a-cap-test-secret";
         const BINDING: &[u8] = b"a-cap-test-binding";
@@ -14950,8 +14964,6 @@ mod tests {
             let failures = Arc::clone(&failures);
             Arc::new(move |reason| failures.lock().push(reason))
         };
-        let a_dir = tempfile::tempdir().unwrap();
-        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
         let (mut ours, theirs) = tokio::io::duplex(MAX_FRAME);
         let serving = serve_connection(
             &b,
