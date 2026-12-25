@@ -1417,15 +1417,15 @@ and the earlier view of a replicated document
 | | |
 |---|---|
 | Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption, `schedutil` CPU governor, `cargo bench` release profile |
-| Date | 2026-12-24 |
+| Date | 2026-12-24 and 2026-12-25 |
 | Comparison | `0.72.0` (`dd0eb705`) vs `0.73.0` (`26ea25e2`), on the same quiet host, in alternating runs except for the full Criterion suites, which ran once each. Both were driven by the `0.73.0` harnesses |
 | Suites | `kimmyd` (`http`, 10,000 docs, 2 to 6 s/cell after 200 warm-up requests, default `coalesced` durability), `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`) and, for the baseline, `kimmy-vector` (`vector_index`) |
 
 The harness of the `0.72.0` section used the same ids again from one cell to the
 next and counted the inserts that were refused for it, so its write figures at 8
-and 32 clients are too high. This one never sends an id or a body twice and
-counts only what succeeded. Compare the columns here with each other, and not
-with that section.
+and 32 clients are too high. This one never inserts an id twice or replaces a
+document with the body it has, and counts only what succeeded. Compare the
+columns here with each other, and not with that section.
 
 ### HTTP writes
 
@@ -1452,21 +1452,28 @@ of `delete one` from 34–39 ms to 12–15 ms.
 Reads at 8 and 32 clients (`point read`, `find` and `count`) are within 5% of
 `0.72.0`. At 1 client the harness gives a lower rate for `0.73.0` over plaintext
 in each of three rounds (medians: `point read` 0.82×, `count` 0.74×, `find`
-0.95×) and no steady difference over TLS. That is not a slower read: with both
-versions running side by side and one client that asked them in turns, twelve
-slices of a second each, `point read` gave 12,552 and 12,857 req/s and `count`
-10,622 and 9,554 (10,434 and 10,964 beside two busy processes), and a
-`point read` cost 51 µs of CPU in both.
+0.95×), and over TLS for `find` (0.92×), with no steady difference for the other
+two. Why it does is not known. A direct comparison does not show it: both
+versions running side by side over plaintext, and one client that asked them in
+turns, in 12 slices of 1 s or 24 slices of 0.6 s each:
+
+| 1 client | `0.72.0` req/s | `0.73.0` req/s | Node CPU per request, `0.72.0` → `0.73.0` |
+|---|---:|---:|---:|
+| `point read`, 12 slices | 12,552 | 12,857 | 51 → 51 µs |
+| `find`, 24 slices | 831 | 869 | 1,177 → 1,128 µs |
+| `count`, 12 slices | 10,622 | 9,554 | 75 → 82 µs |
+| `count`, 24 slices | 9,924 | 10,491 | 79 → 77 µs |
 
 ### Bulk inserts, and a CPU that is kept awake
 
-`bulk insert 100` is about a tenth slower here at 32 clients, and so is
-`insert one` on a node with 200 collections. The likely reason is the CPU and not
-the write path. `0.72.0` spends 3.6 cores on the bulk load and `0.73.0` spends
-2.2. The difference is what the background workers did for collections that use
-neither vectors nor summaries, and on this machine that work kept the CPU at a
-high clock and out of its deep sleep states. Five set-ups in turns, three rounds,
-32 clients, plaintext, req/s from the lowest to the highest:
+`bulk insert 100` is about 10% slower here at 32 clients, and 18% in one set of
+runs; `insert one` is about 10% slower on a node with 200 collections. The
+likely reason is the CPU and not the write path. `0.72.0` spends 3.6 cores on
+the bulk load and `0.73.0` spends 2.2. The difference is what the background
+workers did for collections that use neither vectors nor summaries, and on this
+machine that work kept the CPU at a high clock and out of its deep sleep states.
+Five set-ups in turns, three rounds, 32 clients, plaintext, req/s from the
+lowest to the highest:
 
 | | `bulk insert 100`, 2 collections | `bulk insert 100`, 200 collections | `insert one`, 200 collections |
 |---|---:|---:|---:|
@@ -1476,12 +1483,13 @@ high clock and out of its deep sleep states. Five set-ups in turns, three rounds
 | `0.72.0` beside two processes that keep a CPU busy | 373 / 392 / 400 | 320 / 361 / 367 | 2,828 / 3,100 / 3,142 |
 | `0.73.0` beside two processes that keep a CPU busy | 399 / 408 / 423 | 376 / 392 / 405 | 2,994 / 3,023 / 3,059 |
 
-Without its background workers `0.72.0` loses the same share, and beside the busy
-processes `0.73.0` is level with `0.72.0` or ahead of it. Earlier runs are less
-clear: `0.73.0` beside the busy processes gave 365 and 380 req/s with two
-collections, and two builds from between the versions gave 335 to 370 although
-their workers still used the CPU. So this explains most of the difference, and
-perhaps not all of it.
+Without its background workers `0.72.0` is slower too: by 10% for `insert one`,
+where `0.73.0` is 12% slower, and by 7% and 24% for the bulk loads, where
+`0.73.0` is 18% and 13% slower. Beside the busy processes `0.73.0` is level with
+`0.72.0` or ahead of it. Earlier runs are less clear: `0.73.0` beside the busy
+processes gave 365 and 380 req/s with two collections, and two builds from
+between the versions gave 335 to 370 although their workers still used the CPU.
+So this probably explains much of the difference, but not certainly all of it.
 
 In an earlier run the other writes gained as well beside the busy processes, on
 both versions: `replace one` reached 1,942 and 2,056 req/s against 1,219 and
@@ -1502,7 +1510,8 @@ measured.
 
 What a write costs no longer depends on how many collections the node holds,
 and nothing is left to work off when the load ends. The rate itself is about a
-tenth lower at 200 collections, for the reason given above.
+tenth lower for bulk inserts, and for `insert one` at 200 collections, probably
+for the reason given above.
 
 ### Three members
 
@@ -1539,12 +1548,13 @@ stay inside the bound and fail unless every entry was written. Their entries in
 the baseline rise from 1.3 ms to 14 to 17 ms for that reason and no other.
 
 **The rest of the storage suites is level.** Client writes at the engine
-(`insert`, `insert_one`, `bulk`, `bulk_new`, `mutation`, `writers_coalesced` at 1
-to 16 writers) and reads (`find_10k`, `count_10k`, `point_read`) show no
-difference that repeats. Four groups looked up to 37% slower in the one full run:
+(`insert`, `insert_one`, `bulk`, `bulk_new`, `mutation`, `writers_coalesced` at
+1 to 16 writers) and reads (`find_10k`, `count_10k`, `point_read`) show no clear
+difference in one full run, apart from four groups that took up to 58% longer:
 `count_10k/scan`, `bulk/batch_size/1000`, `put_vectors/chunks/32` and
 `replace_one_field/field`. Three more rounds of each version in turns did not
-repeat that, so the baseline holds the median of those rounds for them:
+repeat that, so the baseline holds the median of those rounds for them. Five of
+the nine benchmarks in those groups; the others are as close:
 
 | Benchmark | `0.72.0`, three rounds | `0.73.0`, three rounds |
 |---|---:|---:|
@@ -1554,8 +1564,9 @@ repeat that, so the baseline holds the median of those rounds for them:
 | `replace_one_field/field/5` | 4.06 / 4.04 / 4.21 ms | 4.15 / 4.15 / 3.99 ms |
 | `replace_one_field/field/100` | 9.49 / 9.49 / 9.83 ms | 9.66 / 9.41 / 9.39 ms |
 
-`delete_then_insert/field` gives no answer here: it moved between 43 and 119 ms
-from one size to the next, in no order and in both versions.
+`delete_then_insert/field` gives no answer here: `0.73.0` moved between 43 and
+119 ms from one size to the next, in no order, and `0.72.0` between 83 and 96
+ms.
 
 `scripts/bench-baseline.json` was refreshed from this run across all 107
 Criterion benchmarks. The vector ones ran on `0.73.0` only, whose search and
