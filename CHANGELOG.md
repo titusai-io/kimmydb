@@ -23,6 +23,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Fixed
 
 - **A node could stop taking writes for good while it cleaned up after a dropped collection.** Under the default `coalesced` durability, the background removal of documents that a drop had overtaken held a lock while it waited for its commit to reach the disk. Another write that needed the same lock could hold the writer at that moment, and each then waited for the other until the node was restarted. The lock is now let go as soon as the commit is made. The same removal could also wait for a lock it held itself, where it ended one of two concurrent inserts of a document and the vectors of the other took the place of its own; it now makes that change under the lock it holds.
+- **A member started from an older copy could miss one of its own lost writes for good.** Such a member asks its peers for the writes it made and no longer holds, a page at a time. Where a page was filled by another member's new writes, and its last one had the same timestamp as a lost write, the member went on past the lost write and took the peer's answer as complete. It now goes on from the exact row where the page ended.
 
 ## 0.72.0 - 2026-12-23
 

@@ -606,11 +606,19 @@ fn a_peer_is_served_nothing_that_is_not_flushed() {
                 entries.iter().filter(|e| e.stamp.hlc > told.get(e.stamp.origin())).count()
             };
             let none = kimmy_core::VersionVector::new();
-            (held(&b, 2), above(&served(None).entries), above(&served(Some(&none)).entries))
+            // As a peer's pull is served, by the listener.
+            let pulled = |held: Option<&kimmy_core::VersionVector>| {
+                b.serve_entries_to_peer(Hlc::ZERO, 100, held, &[], None).unwrap()
+            };
+            let windows = [served(None), served(Some(&none)), pulled(None), pulled(Some(&none))];
+            // A replay of a peer's own writes is of the newest state, and says so by its own name.
+            let budget = crate::ExamineBudget::time(Duration::from_secs(60));
+            let replayed = b.serve_replay_to_peer(Hlc::ZERO, 100, &none, budget).unwrap();
+            (held(&b, 2), windows.map(|w| above(&w.entries)), above(&replayed.entries))
         }
     });
     pull(&b.engine, &a.engine);
-    assert_eq!(seen.take(), Some((true, 0, 0)), "readable, and in neither walk's window");
+    assert_eq!(seen.take(), Some((true, [0; 4], 1)), "readable, and in no window but a replay's");
     let after = b.engine.entries_for_peer(Hlc::ZERO, 100, WalkScope::Background).unwrap();
     assert_eq!(after.entries.iter().filter(|e| e.kind.is_document()).count(), 2, "flushed");
 }

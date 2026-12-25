@@ -1554,7 +1554,7 @@ where
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
                 // A whole window beside what the requester holds is its replay of its own writes (`replay_own_origin_at`):
-                // a pull takes a partial window, and a digest repair names nothing held.
+                // a pull takes a partial window, and the repair of a count names nothing held.
                 let replay = if partial { None } else { held.as_ref() };
                 if let Some(held) = replay {
                     // Answered of the newest state, flushed or not: nothing asks again once this is all (ADR-303).
@@ -3209,7 +3209,12 @@ where
         };
         clock.heard_now();
         let (entries, exhausted, scanned_to) = entries;
-        let scanned_to = crate::catchup::replay_after(scanned_to, me);
+        // A page that is not the end was cut after its last row, which can be another member's: one that landed there since
+        // `theirs` was told. Where that row ties with a write of this member's that sorts after it, the write is still to come.
+        let scanned_to = match entries.last() {
+            Some(last) => replay_position_through(last.stamp, me),
+            None => crate::catchup::replay_after(scanned_to, me),
+        };
         match replay_apply(
             engine,
             catch_up,
@@ -3955,6 +3960,9 @@ where
                         // round's: it ends the contact quietly (`ProtocolError::Stopping`).
                         Err(e) => return Err(from_storage(e, ProtocolError::Local)),
                     };
+                    // The last row the walk read: another member's, where a full page holds one that landed after `held`
+                    // was read.
+                    let last_read = window.entries.last().map(|entry| entry.stamp);
                     let mut entries: Vec<_> = window
                         .entries
                         .into_iter()
@@ -3977,8 +3985,9 @@ where
                         exhausted,
                         false,
                         // An empty page that is not the end was cut by the budget at
-                        // `passed_through`, the exact last row the walk examined.
-                        window.passed_through.map_or(
+                        // `passed_through`, the exact last row the walk examined, or at
+                        // the page's own last row.
+                        window.passed_through.or(last_read).map_or(
                             crate::catchup::replay_after(window.scanned_to, their_node),
                             |p| replay_position_through(p, their_node),
                         ),
