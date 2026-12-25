@@ -2724,7 +2724,7 @@ fn decode_rescan(raw: &[u8]) -> Result<(bool, u64)> {
 /// Write the mark of `collection` into `txn`, under a new number. **A mark write keeps the stronger kind:** a `check`
 /// written over a standing `force` would lose a forced backfill at the next start.
 pub(crate) fn mark_for_rescan_in_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: CollectionId,
     force: bool,
 ) -> Result<RescanPut> {

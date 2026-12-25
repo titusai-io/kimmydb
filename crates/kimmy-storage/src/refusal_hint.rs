@@ -29,7 +29,7 @@
 //! rows.
 
 use kimmy_core::{CollectionId, Stamp};
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
 
 use crate::codec;
 use crate::definition_digest::{DefinitionHash, DefinitionKey, DefinitionKind};
@@ -229,7 +229,7 @@ impl Engine {
     /// [`Self::record_refusal_hint`] in a transaction the caller holds.
     /// Whether it wrote.
     pub(crate) fn record_refusal_hint_in(
-        txn: &WriteTransaction,
+        txn: &crate::capture::Txn,
         hint: &RefusalHint,
     ) -> Result<bool> {
         let key = hint.row_key();
@@ -279,7 +279,7 @@ impl Engine {
     /// single place a collection's rows go (the purge) and a `DropIndex` call
     /// this. Returns how many went.
     pub(crate) fn clear_refusal_hints_in(
-        txn: &WriteTransaction,
+        txn: &crate::capture::Txn,
         collection: CollectionId,
     ) -> Result<usize> {
         let mut meta = txn.open_table(tables::META)?;
@@ -368,7 +368,7 @@ impl Engine {
     /// and a row that outlived the change would explain a later, different loss
     /// of the same definition as the refusal that is long since mended.
     pub(crate) fn clear_refusal_hints_for_in(
-        txn: &WriteTransaction,
+        txn: &crate::capture::Txn,
         collection: CollectionId,
         definition: &DefinitionKey,
     ) -> Result<usize> {

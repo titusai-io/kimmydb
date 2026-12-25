@@ -554,7 +554,7 @@ fn restore_to_temp(
     let mut marked = 0usize;
 
     {
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         // Opened up front so that an empty backup still produces a database
         // with the shape a node expects, rather than one missing tables.
         {

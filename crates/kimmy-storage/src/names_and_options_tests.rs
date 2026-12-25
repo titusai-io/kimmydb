@@ -37,7 +37,7 @@ fn st(hlc: u64, origin: u8) -> Stamp {
 }
 
 /// Run `f` in a write transaction of the engine and commit it.
-fn in_txn<T>(e: &Engine, f: impl FnOnce(&redb::WriteTransaction) -> T) -> T {
+fn in_txn<T>(e: &Engine, f: impl FnOnce(&crate::capture::Txn) -> T) -> T {
     let txn = e.begin_write(WriterHolder::Ddl).unwrap();
     let out = f(&txn);
     txn.commit().unwrap();

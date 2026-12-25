@@ -494,7 +494,7 @@ pub(crate) fn maintain(
 /// path that files a document unkeyed does.
 pub(crate) fn maintain_rewound(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: &crate::CollectionMeta,
     old: Option<&Document>,
     new: Option<&Document>,
@@ -505,7 +505,7 @@ pub(crate) fn maintain_rewound(
 
 fn maintain_local(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: &crate::CollectionMeta,
     old: Option<&Document>,
     new: Option<&Document>,
@@ -564,7 +564,7 @@ pub(crate) type WaveUniqueKeys =
 /// optional `intra_batch_unique` keys already validated for earlier documents in the same op.
 pub(crate) fn plan_insert_indexes_with_table(
     engine: &crate::Engine,
-    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &[IndexMeta],
     doc: &Document,
@@ -588,7 +588,7 @@ pub(crate) fn plan_insert_indexes_with_table(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_insert_indexes_with_wave(
     engine: &crate::Engine,
-    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &[IndexMeta],
     doc: &Document,
@@ -661,7 +661,7 @@ pub(crate) fn plan_insert_indexes_with_wave(
 /// Phase 2 index write for a local insert validated by [`plan_insert_indexes_with_table`].
 /// Updates `indexes[idx_pos].multikey` in place and returns the ids of indexes newly made multikey.
 pub(crate) fn apply_planned_insert_indexes_with_table(
-    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &mut [IndexMeta],
     doc_key: &[u8],
@@ -686,7 +686,7 @@ pub(crate) fn apply_planned_insert_indexes_with_table(
 /// the same transaction do not report it again). Returns the ids of indexes newly made multikey.
 pub(crate) fn maintain_insert_with_table(
     engine: &crate::Engine,
-    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &mut [IndexMeta],
     doc: &Document,
@@ -706,7 +706,7 @@ pub(crate) fn maintain_insert_with_table(
 /// caller's handle still names the collection; only the definitions are
 /// re-read.
 pub(crate) fn current_indexes(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: &crate::CollectionMeta,
 ) -> Result<Vec<IndexMeta>> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
@@ -757,7 +757,7 @@ pub struct UniqueViolation {
 /// caller can report each transition into the unkeyed run once it commits.
 pub(crate) fn maintain_remote(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: &crate::CollectionMeta,
     old: Option<&Document>,
     new: Option<&Document>,
@@ -774,7 +774,7 @@ pub(crate) fn maintain_remote(
 /// [`maintain_remote`] over the open `INDEX_ENTRIES` and the index definitions as the transaction holds them.
 pub(crate) fn maintain_remote_in(
     engine: &crate::Engine,
-    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &[IndexMeta],
     old: Option<&Document>,
@@ -834,7 +834,7 @@ pub(crate) fn maintain_remote_in(
 #[allow(clippy::too_many_arguments)]
 fn apply_entries(
     engine: &crate::Engine,
-    table: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: &crate::CollectionMeta,
     indexes: &[IndexMeta],
     old: Option<&Document>,
@@ -1124,7 +1124,7 @@ fn id_of(doc: &Document) -> String {
 /// resurrect anything that changed in between. Setting a flag that is already
 /// set is a harmless no-op, which is what makes racing observers safe.
 pub(crate) fn mark_multikey(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     collection: &str,
     index_ids: &[u32],
@@ -1233,7 +1233,7 @@ pub(crate) fn scan_range(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_range_in_write(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: CollectionId,
     index_id: u32,
     lower: &[u8],
@@ -1256,7 +1256,7 @@ pub(crate) fn scan_range_in_write(
 /// stop and the request's deadline on every row (`WalkScope::Request`).
 pub(crate) fn visit_exact_keys_in_write<F>(
     engine: &crate::Engine,
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     coll: CollectionId,
     index_id: u32,
     ranges: &[(Vec<u8>, Vec<u8>)],
@@ -1293,7 +1293,7 @@ where
 /// One exact probe inside a write transaction: already in document-key order,
 /// seeking strictly past `after` and stopping as soon as `visit` returns false.
 fn exact_one_run_in_write<F>(
-    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: CollectionId,
     index_id: u32,
     lower: &[u8],
@@ -1325,7 +1325,7 @@ where
 /// merged in ascending document-key order inside a write transaction, holding
 /// one head per probe and deduplicating adjacent identical document keys.
 fn exact_merged_runs_in_write<F>(
-    table: &WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: CollectionId,
     index_id: u32,
     keys: &[Vec<u8>],
@@ -3969,7 +3969,7 @@ pub(crate) mod clear_hooks {
 /// either way (measured in release, with this function's body replaced by a
 /// `retain_in`).
 pub(crate) fn clear_index_entries(
-    entries: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    entries: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     range: impl redb::KeyRange<tables::IndexKey<'static>> + Clone + 'static,
 ) -> Result<usize> {
     clear_index_entries_upto(entries, range, usize::MAX).map(|(removed, _)| removed)
@@ -3981,7 +3981,7 @@ pub(crate) fn clear_index_entries(
 /// index (the schema 5 migration's drain). Answers how many keys it removed and
 /// whether the range is now empty, which the caller commits with the last part.
 pub(crate) fn clear_index_entries_upto(
-    entries: &mut WalkTable<'_, redb::Table<'_, tables::IndexKey<'static>, ()>>,
+    entries: &mut WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     range: impl redb::KeyRange<tables::IndexKey<'static>> + Clone + 'static,
     budget: usize,
 ) -> Result<(usize, bool)> {
@@ -7174,6 +7174,7 @@ mod clearing {
             let coll = clearing.get_collection("shop", "t").unwrap();
             let db = clearing.db();
             let txn = db.begin_write().unwrap();
+            let txn = crate::capture::Unlogged::new(txn);
             let outcome = {
                 let mut entries = open_walk_table_in(
                     &txn,

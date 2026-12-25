@@ -17,7 +17,7 @@
 //! build's restore still does -- never carries the record, whichever build
 //! restores it.
 
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
 
 use tracing::warn;
 
@@ -117,7 +117,7 @@ pub(crate) fn read_db(db: &redb::Database, schema: u8) -> Result<Option<Verified
 /// Record that the vector covers the oplog, as `walk` found it. Only ever
 /// called in the transaction that leaves invariant I holding: the open's
 /// walk, and a rewind's lowering of the vectors.
-pub(crate) fn write(txn: &WriteTransaction, schema: u8, walk: &VerifiedWalk) -> Result<()> {
+pub(crate) fn write(txn: &crate::capture::Txn, schema: u8, walk: &VerifiedWalk) -> Result<()> {
     txn.open_table(tables::VECTOR_VERIFIED)?.insert(KEY, encode(schema, walk).as_slice())?;
     Ok(())
 }
@@ -227,9 +227,10 @@ mod tests {
     // --- helpers ---
 
     /// Change the raw store under a closed engine.
-    fn raw(path: &Path, f: impl FnOnce(&redb::WriteTransaction)) {
+    fn raw(path: &Path, f: impl FnOnce(&crate::capture::Txn)) {
         let db = redb::Database::create(path).unwrap();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         f(&txn);
         txn.commit().unwrap();
     }
@@ -245,7 +246,7 @@ mod tests {
         table.get(KEY).unwrap().map(|v| v.value().to_vec())
     }
 
-    fn wipe_vector(txn: &redb::WriteTransaction) {
+    fn wipe_vector(txn: &crate::capture::Txn) {
         txn.open_table(tables::OPLOG_VERSIONS).unwrap().retain(|_, _| false).unwrap();
     }
 
@@ -301,7 +302,7 @@ mod tests {
         other_epoch[0] = I_EPOCH + 1;
         let mut other_schema = good.clone();
         other_schema[1] = schema - 1;
-        type Spoil = Box<dyn Fn(&redb::WriteTransaction)>;
+        type Spoil = Box<dyn Fn(&crate::capture::Txn)>;
         let cases: [(&str, Spoil); 5] = [
             (
                 "no table",

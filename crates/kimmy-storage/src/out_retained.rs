@@ -68,7 +68,7 @@ pub(crate) fn judge_kept_entry(key: &[u8], value: &[u8]) -> Result<OplogEntry> {
     judge_entry(key, value, None)
 }
 
-fn has_table(txn: &redb::WriteTransaction) -> Result<bool> {
+fn has_table(txn: &crate::capture::Txn) -> Result<bool> {
     use redb::TableHandle as _;
     let name = tables::OUT_RETAINED_VERSIONS.name();
     Ok(txn.list_tables()?.any(|held| held.name() == name))
@@ -158,7 +158,7 @@ pub(crate) fn carried_rows(txn: &redb::ReadTransaction) -> Result<Vec<(Vec<u8>, 
 }
 
 /// Restore a row from a backup, judged first: a row that does not judge is a damaged backup, refused whole.
-pub(crate) fn restore_row(txn: &redb::WriteTransaction, key: &[u8], value: &[u8]) -> Result<()> {
+pub(crate) fn restore_row(txn: &crate::capture::Txn, key: &[u8], value: &[u8]) -> Result<()> {
     judge_row(key, value).map_err(|e| {
         StorageError::Database(format!(
             "the backup is refused as damaged: {e}; nothing was restored"

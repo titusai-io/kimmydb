@@ -48,7 +48,7 @@ fn expires_at(loser: Hlc, retention_ms: u64) -> u64 {
 /// Park the record of `entry` for the document `key` of `collection`, unless it is already out of the window at
 /// `now_ms`. Written under the entry's oplog key, so one entry parks once.
 pub(crate) fn park(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: u64,
     key: &[u8],
     entry_key: &[u8],
@@ -68,7 +68,7 @@ pub(crate) fn park(
 }
 
 /// Whether anything is parked for the document: one range read, the cost every write of a field row pays.
-pub(crate) fn any(txn: &redb::WriteTransaction, collection: u64, key: &[u8]) -> Result<bool> {
+pub(crate) fn any(txn: &crate::capture::Txn, collection: u64, key: &[u8]) -> Result<bool> {
     let table = txn.open_table(tables::LOSS_PENDING)?;
     Ok(table
         .range((collection, key, &[][..])..=(collection, key, &[0xff; 64][..]))?
@@ -159,7 +159,7 @@ impl Refusals {
 /// records that entered the state, with their values. The caller writes the state, in this same transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_into(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: u64,
     key: &[u8],
     state: &mut MergeState,
@@ -199,7 +199,7 @@ pub(crate) fn is_expired(value: &[u8], now_ms: u64) -> Result<bool> {
 }
 
 /// The retention pass: delete every parked record whose window has closed at `now_ms`. Returns how many.
-pub(crate) fn expire(txn: &redb::WriteTransaction, now_ms: u64) -> Result<usize> {
+pub(crate) fn expire(txn: &crate::capture::Txn, now_ms: u64) -> Result<usize> {
     let mut table = txn.open_table(tables::LOSS_PENDING)?;
     let mut gone: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
     for row in table.iter()? {
@@ -217,7 +217,7 @@ pub(crate) fn expire(txn: &redb::WriteTransaction, now_ms: u64) -> Result<usize>
 
 /// A rewind to `until`: delete the parked records whose entry was stamped above it, as the rewind discards the
 /// entries themselves. The entry's oplog key is the third part of the row's key. Returns how many.
-pub(crate) fn remove_above(txn: &redb::WriteTransaction, until: Hlc) -> Result<usize> {
+pub(crate) fn remove_above(txn: &crate::capture::Txn, until: Hlc) -> Result<usize> {
     let mut table = txn.open_table(tables::LOSS_PENDING)?;
     let mut gone: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
     for row in table.iter()? {
@@ -238,7 +238,7 @@ pub(crate) fn remove_above(txn: &redb::WriteTransaction, until: Hlc) -> Result<u
 /// belongs to the new incarnation, which the fold's floor check judges), or all of them where the register has buried the id
 /// ([`crate::ended_marks::Floor::Ended`]). Returns how many.
 pub(crate) fn remove_collection_chunk(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: u64,
     dropped: crate::ended_marks::Floor,
     limit: usize,

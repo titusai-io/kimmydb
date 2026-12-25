@@ -146,7 +146,7 @@ pub(crate) fn newest_stored_event_read(
 
 /// [`newest_stored_event_read`] inside a write transaction (the pass).
 pub(crate) fn newest_stored_event(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
 ) -> Result<Option<Stamp>> {
@@ -170,7 +170,7 @@ fn newest_event_of(
 /// a row whose `newest_event` is `None` is not written and removes any row there, so every writer obeys the rule and none can leave a
 /// row for a name that has nothing to cache (a stage's creation runs the pass with no event; a restore names every nameable name).
 pub(crate) fn write_visible_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     row: &VisibleRow,
@@ -193,7 +193,7 @@ pub(crate) fn write_visible_row(
 /// recreation), in the transaction that makes the collection arrive or leave: a row that may be stale is never left. A missing row is a
 /// counted fallback to the computation, which is always right; the pass, where it runs, writes the row again.
 pub(crate) fn forget_visible_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     physical: &str,
 ) -> Result<()> {
@@ -240,7 +240,7 @@ pub(crate) fn register_opened_for_tests() -> usize {
 }
 
 /// Create the register's tables that exist from the open, so a read of them never meets a missing table.
-pub(crate) fn open_tables(txn: &redb::WriteTransaction) -> Result<()> {
+pub(crate) fn open_tables(txn: &crate::capture::Txn) -> Result<()> {
     let _ = txn.open_table(tables::REGISTER)?;
     let _ = txn.open_table(tables::REGISTER_INFO)?;
     let _ = txn.open_table(tables::REGISTER_STAGES)?;
@@ -369,7 +369,7 @@ impl PostRow {
 
 /// Write the post-drop row of `logical`, or delete it when it holds nothing.
 pub(crate) fn write_post_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     row: &PostRow,
@@ -384,14 +384,14 @@ pub(crate) fn write_post_row(
 }
 
 /// Delete the post-drop row of `logical`, in the transaction that joins it into the next physical.
-pub(crate) fn delete_post_row(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<()> {
+pub(crate) fn delete_post_row(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<()> {
     txn.open_table(tables::REGISTER_POST)?.remove(post_key(db, logical).as_slice())?;
     Ok(())
 }
 
 /// The post-drop row of `logical`, if it has one.
 pub(crate) fn post_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
 ) -> Result<Option<PostRow>> {
@@ -478,7 +478,7 @@ fn stage_row_bytes(
 /// Keep a stage's creation. Written in the transaction of the creation itself and never removed. Whatever rebuilds a stage's row from
 /// its creation entry rebuilds the names with it: they are the entry's own `db` and `name`.
 pub(crate) fn write_stage_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     physical: &str,
     stage: &StageMeta,
@@ -501,7 +501,7 @@ pub(crate) fn write_stage_row(
 
 /// What the register keeps of the creation of the stage `physical`, if it ever held one.
 pub(crate) fn stage_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     physical: CollectionId,
 ) -> Result<Option<StageMeta>> {
     stage_in(&txn.open_table(tables::REGISTER_STAGES)?, physical)
@@ -509,7 +509,7 @@ pub(crate) fn stage_row(
 
 /// [`stage_row`] with the names of the stage: the row a staging write for a stage this member holds no collection of is judged by.
 pub(crate) fn stage_row_named(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     physical: CollectionId,
 ) -> Result<Option<StageRow>> {
     named_in(&txn.open_table(tables::REGISTER_STAGES)?, physical)
@@ -520,7 +520,7 @@ pub(crate) fn stage_row_named(
 /// of it sorts below the abandon. Answers whether the row now holds it. A stage this member never met keeps nothing: its creation is
 /// of the abandon's origin and sorts below it, so in position it is met first.
 pub(crate) fn note_abandon(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     physical: &str,
     stamp: Stamp,
@@ -611,7 +611,7 @@ fn stage_in(
 /// The events of `logical` held in `table`, as a [`Timeline`]. Each stored binding is judged again by the same door; one that
 /// no longer passes means the table was written around it, which is corruption.
 fn timeline_of(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
     db: &str,
     logical: &str,
@@ -783,7 +783,7 @@ fn timeline_read_of(
 }
 
 fn stage_of(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     event: &RegisterEvent,
 ) -> Result<Option<StageMeta>> {
@@ -794,18 +794,18 @@ fn stage_of(
 }
 
 /// The register events of `logical` in effect on this member.
-pub(crate) fn timeline(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<Timeline> {
+pub(crate) fn timeline(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<Timeline> {
     timeline_of(txn, tables::REGISTER, db, logical)
 }
 
 /// The register events of `logical` this member knows and that are not yet in effect (ahead of their position).
-pub(crate) fn parked(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<Timeline> {
+pub(crate) fn parked(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<Timeline> {
     timeline_of(txn, tables::REGISTER_INFO, db, logical)
 }
 
 /// Put an event in effect, through the one door: [`Timeline::insert`] with the stage the event names.
 pub(crate) fn put(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     stamp: Stamp,
@@ -817,7 +817,7 @@ pub(crate) fn put(
 /// Record an event that arrived ahead of its position: known, not in effect. The same door, so a binding that could never
 /// take effect is not parked either.
 pub(crate) fn park(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     stamp: Stamp,
@@ -837,7 +837,7 @@ pub(crate) fn park(
 }
 
 fn clear_burial_drop_at_same_stamp(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: &Stamp,
     event: &RegisterEvent,
@@ -864,7 +864,7 @@ fn clear_burial_drop_at_same_stamp(
 }
 
 fn store(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
     db: &str,
     logical: &str,
@@ -907,7 +907,7 @@ fn store(
 /// An event ahead of its position is now covered: it leaves the information table and takes effect. `None` if no such
 /// event is parked.
 pub(crate) fn release(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     stamp: &Stamp,
@@ -933,7 +933,7 @@ pub(crate) fn release(
 
 /// The stamps of `LogicalDrop` events currently parked in `REGISTER_INFO` for `(db, logical)`.
 pub(crate) fn parked_drops_of(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
 ) -> Result<std::collections::BTreeSet<Stamp>> {
@@ -961,7 +961,7 @@ pub(crate) fn has_parked_drop_read(
 /// Park a database drop at `stamp` in `REGISTER_INFO` for every swapped name in `db` that has a stage created at or below
 /// `stamp.hlc` or already holds a register event (in effect or parked). Returns `true` if at least one swapped name parked it.
 pub(crate) fn park_database_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     stamp: Stamp,
 ) -> Result<bool> {
@@ -988,7 +988,7 @@ pub(crate) fn park_database_drop_in(
 /// Release a parked database drop at `stamp` across every swapped name in `db` that parked it in `REGISTER_INFO`, noting each
 /// name so the commit's settle pass applies the database drop to all of them.
 pub(crate) fn release_database_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     stamp: &Stamp,
 ) -> Result<Vec<String>> {
@@ -1027,7 +1027,7 @@ pub(crate) fn release_database_drop_in(
 /// computed by the register function (`answer.register`). Does not re-note the name (called from inside the settle pass).
 /// If a newly derived drop buries a standing identity created after it, notes the life burial for the commit's counter.
 pub(crate) fn sync_logical_drops_from_fold(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     register_events: &[(Stamp, kimmy_core::register_function::FoldEvent)],
@@ -1105,7 +1105,7 @@ pub(crate) struct ParkedAround {
 
 /// [`parked_below`] and [`is_parked`] in one read under the writer, where a release asks both.
 pub(crate) fn parked_around_under_writer(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     stamp: &Stamp,
 ) -> Result<ParkedAround> {
     let info = txn.open_table(tables::REGISTER_INFO)?;
@@ -1129,7 +1129,7 @@ pub(crate) fn parked_oplog_keys(
 
 /// [`parked_oplog_keys`] under the writer, for a caller that removes entries in the transaction it asks in.
 pub(crate) fn parked_oplog_keys_under_writer(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
 ) -> Result<std::collections::HashSet<Vec<u8>>> {
     oplog_keys_of(&txn.open_table(tables::REGISTER_INFO)?)
 }
@@ -1183,7 +1183,7 @@ pub(crate) fn is_parked(txn: &redb::ReadTransaction, stamp: &Stamp) -> Result<bo
 }
 
 /// The stamps of the information rows (events known ahead of their position) that are among `stamps`.
-fn parked_among(txn: &redb::WriteTransaction, stamps: &[Stamp]) -> Result<Vec<Stamp>> {
+fn parked_among(txn: &crate::capture::Txn, stamps: &[Stamp]) -> Result<Vec<Stamp>> {
     let info = txn.open_table(tables::REGISTER_INFO)?;
     let mut found = Vec::new();
     for row in info.iter()? {
@@ -1201,7 +1201,7 @@ fn parked_among(txn: &redb::WriteTransaction, stamps: &[Stamp]) -> Result<Vec<St
 /// position, so with none parked this reads one empty table. Returns the `(db, logical)` of each that took effect, for the caller
 /// to settle (the bound-out burial, Q6.4 item 1).
 pub(crate) fn release_covered(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     released: &[Stamp],
 ) -> Result<Vec<(String, String, Stamp)>> {
     if released.is_empty() {
@@ -1243,10 +1243,7 @@ pub(crate) fn release_covered(
 
 /// Build item (a), FIX-4: once the mark of the entry at `stamp` is released, no register event of that stamp is still only
 /// information. A release that raised the coverage and left the event parked would serve a window the member does not act on.
-pub(crate) fn check_released_took_effect(
-    txn: &redb::WriteTransaction,
-    stamp: &Stamp,
-) -> Result<()> {
+pub(crate) fn check_released_took_effect(txn: &crate::capture::Txn, stamp: &Stamp) -> Result<()> {
     if parked_among(txn, std::slice::from_ref(stamp))?.is_empty() {
         Ok(())
     } else {
@@ -1257,7 +1254,7 @@ pub(crate) fn check_released_took_effect(
 /// Why a member serving `served` refuses writes to `logical` (decision 7): an event in effect supersedes it or, failing
 /// that, one known ahead of its position would.
 pub(crate) fn refusal(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     served: &str,
@@ -1332,7 +1329,7 @@ fn note_life_burial(burial: LifeBurial) {
 /// drop is the drop's to end as any drop ends it, and is no loss of this kind; a name with no life standing has none to bury. A newer event of
 /// the name that the pass finds above the drop buries the life all the same.
 pub(crate) fn note_drop_burial(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     dropped: Stamp,
@@ -1378,7 +1375,7 @@ pub(crate) fn owns_id(txn: &redb::ReadTransaction, id: CollectionId) -> Result<b
 }
 
 /// [`owns_id`] in a write transaction: a reader that runs inside a writer's transaction asks the same question of the same rows.
-pub(crate) fn owns_id_in_write(txn: &redb::WriteTransaction, id: CollectionId) -> Result<bool> {
+pub(crate) fn owns_id_in_write(txn: &crate::capture::Txn, id: CollectionId) -> Result<bool> {
     if txn.open_table(tables::REGISTER_STAGES)?.get(id.0.to_be_bytes().as_slice())?.is_some() {
         return Ok(true);
     }
@@ -1768,7 +1765,7 @@ pub(crate) fn names_of(
 /// a function of its names, so one already held is left as it is, and one held under the same id for other names (a hash collision) is
 /// corrupt. Returns whether a row was written.
 pub(crate) fn note_names(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     physical: &str,
@@ -1789,7 +1786,7 @@ pub(crate) fn note_names(
 
 /// The names a register event brings: its logical name's identity, and for a recreation the new physical it names.
 fn note_event_names(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     event: &RegisterEvent,
@@ -1938,10 +1935,7 @@ fn options_rise(
 
 /// Keep the base options of a creation seen on any route, applied or judged history, when they rise ([`options_rise`]). The row's key is
 /// the collection's id and derives from the names it holds. Returns whether a row was written.
-pub(crate) fn note_base_options(
-    txn: &redb::WriteTransaction,
-    options: &BaseOptions,
-) -> Result<bool> {
+pub(crate) fn note_base_options(txn: &crate::capture::Txn, options: &BaseOptions) -> Result<bool> {
     let key = CollectionId::derive(&options.db, &options.name).0.to_be_bytes();
     let value = serde_json::to_vec(options)?;
     let mut table = txn.open_table(tables::COLLECTION_BASE_OPTIONS)?;
@@ -1976,7 +1970,7 @@ pub(crate) fn base_options_of(
 /// The options row of `id` as the writer `txn` sees it (the remake reads it under the writer, after a carry's merge wrote it in the
 /// same transaction): `None` when the row is absent.
 pub(crate) fn base_options_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
 ) -> Result<Option<BaseOptions>> {
     let key = id.0.to_be_bytes();
@@ -2010,7 +2004,7 @@ pub(crate) fn a_pull_is_in_flight_read(txn: &redb::ReadTransaction) -> Result<bo
 
 /// Whether `SNAPSHOT_PROGRESS` currently records an inbound pull in flight (write transaction),
 /// without creating the table if absent.
-pub(crate) fn a_pull_is_in_flight_write(txn: &redb::WriteTransaction) -> Result<bool> {
+pub(crate) fn a_pull_is_in_flight_write(txn: &crate::capture::Txn) -> Result<bool> {
     use redb::TableHandle as _;
     let name = tables::SNAPSHOT_PROGRESS.name();
     if !txn.list_tables()?.any(|held| held.name() == name) {
@@ -2098,7 +2092,7 @@ pub(crate) fn options_rows_nothing_holds(
 /// Remove the options rows a scan found, each re-checked under the writer: the row is still the one the scan saw, no pull is in flight, and nothing
 /// holds it (a creation, a drop or a pull since the scan keeps it). Returns how many went. Names rows are never collected here.
 pub(crate) fn remove_options_rows(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     seen: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<usize> {
     if a_pull_is_in_flight_write(txn)? {
@@ -2276,10 +2270,7 @@ pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<C
 
 /// Merge a judged names/options row of the carry into its table: a names row is kept if absent (it is a function of its names), an options row rises by
 /// the rule that orders them. Returns whether a row was written.
-pub(crate) fn merge_carried_row(
-    txn: &redb::WriteTransaction,
-    row: &CarriedRowKind,
-) -> Result<bool> {
+pub(crate) fn merge_carried_row(txn: &crate::capture::Txn, row: &CarriedRowKind) -> Result<bool> {
     match row {
         CarriedRowKind::Names { db, logical, physical } => note_names(txn, db, logical, physical),
         CarriedRowKind::Options(options) => note_base_options(txn, options),
@@ -2291,15 +2282,15 @@ pub(crate) fn merge_carried_row(
 /// table that is not there yet holds nothing, and is not opened (opening a table in a write transaction creates it, and a table is created
 /// by its first row).
 pub(crate) struct CarryTables<'txn> {
-    txn: &'txn redb::WriteTransaction,
-    stages: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
-    register: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
-    names: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
-    options: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    txn: &'txn crate::capture::Txn,
+    stages: Option<crate::capture::Table<'txn, &'static [u8], &'static [u8]>>,
+    register: Option<crate::capture::Table<'txn, &'static [u8], &'static [u8]>>,
+    names: Option<crate::capture::Table<'txn, &'static [u8], &'static [u8]>>,
+    options: Option<crate::capture::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
 impl<'txn> CarryTables<'txn> {
-    pub(crate) fn open(txn: &'txn redb::WriteTransaction) -> Result<Self> {
+    pub(crate) fn open(txn: &'txn crate::capture::Txn) -> Result<Self> {
         use redb::TableHandle as _;
         let held: Vec<String> = txn.list_tables()?.map(|table| table.name().to_string()).collect();
         let open = |definition: redb::TableDefinition<'static, &'static [u8], &'static [u8]>| {
@@ -2580,7 +2571,7 @@ pub(crate) fn not_alive_stage_ids(txn: &redb::ReadTransaction) -> Result<Vec<Vec
 /// whose physical is the logical name itself names the identity. An id with no such row stays unnamed. The table is looked for before it is
 /// opened, since opening a table in a write transaction creates it.
 fn name_from_names_table(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     unnamed: &std::collections::BTreeSet<u64>,
     names: &mut std::collections::BTreeMap<u64, (String, String)>,
 ) -> Result<()> {
@@ -2605,7 +2596,7 @@ fn name_from_names_table(
 /// name is the part of its physical name before the mark, or the collection itself, which IS the name (the identity of a swapped name that
 /// a stale member still holds). The id derives from the database and the name (a register row does not carry its name).
 fn name_from_held_collections(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     unnamed: &std::collections::BTreeSet<u64>,
     names: &mut std::collections::BTreeMap<u64, (String, String)>,
 ) -> Result<()> {
@@ -2648,7 +2639,7 @@ pub(crate) struct StagedRegisterWork {
 /// Apply one chunk of carried stage rows (held to `granted`), recording names and returning
 /// `(wrote, fresh_logical_ids, names)`.
 pub(crate) fn apply_carried_stages_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     stage_rows: &[(Vec<u8>, Vec<u8>)],
     granted: &kimmy_core::VersionVector,
     fresh: &mut std::collections::BTreeSet<u64>,
@@ -2700,7 +2691,7 @@ pub(crate) fn apply_carried_stages_in(
 
 /// Apply one chunk of carried drop facts and register drop rows (held to `granted`).
 pub(crate) fn apply_carried_drops_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     drop_facts: &[crate::ended_marks::DropFact],
     register_drops: &[(CollectionId, Stamp, u8)],
     granted: &kimmy_core::VersionVector,
@@ -2724,7 +2715,7 @@ pub(crate) fn apply_carried_drops_in(
 /// Apply one chunk of carried register event rows (held to `granted`), returning the touched
 /// logical names to settle in this transaction.
 pub(crate) fn apply_carried_events_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     event_rows: &[(Vec<u8>, Vec<u8>)],
     granted: &kimmy_core::VersionVector,
     fresh: &std::collections::BTreeSet<u64>,
@@ -2833,7 +2824,7 @@ pub(crate) fn apply_carried_events_in(
 
 /// Apply post-drop rows on the grant page (held to `granted`), only for names that read dropped.
 pub(crate) fn apply_carried_posts_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     posts: &[(Vec<u8>, Vec<u8>)],
     granted: &kimmy_core::VersionVector,
 ) -> Result<bool> {
@@ -2888,7 +2879,7 @@ pub(crate) fn apply_carried_posts_in(
 
 /// Put a single-unit register carry into effect in one write transaction.
 pub(crate) fn apply_carried(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     work: &StagedRegisterWork,
     granted: &kimmy_core::VersionVector,
 ) -> Result<CarryApplied> {
@@ -3025,7 +3016,7 @@ pub(crate) struct NameInputs {
 /// name (`{logical}.__stg.…`) is the logical name's, in `db`: a scan of the stage table, which holds a row for each stage a swapped
 /// name has ever made and nothing for any other collection.
 pub(crate) fn name_inputs(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
 ) -> Result<NameInputs> {
@@ -3053,7 +3044,7 @@ pub(crate) fn name_inputs(
 
 /// The physical the names row under `id` holds, if that row names it a physical of `logical` in `db`. Asked without making the table.
 pub(crate) fn physical_named(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     db: &str,
     logical: &str,
@@ -3072,7 +3063,7 @@ pub(crate) fn physical_named(
 }
 
 /// Whether the names table exists in this transaction: it is created by its first write, and a read must not create it.
-fn names_table_exists(txn: &redb::WriteTransaction) -> Result<bool> {
+fn names_table_exists(txn: &crate::capture::Txn) -> Result<bool> {
     use redb::TableHandle as _;
     let name = tables::REGISTER_NAMES.name();
     Ok(txn.list_tables()?.any(|held| held.name() == name))
@@ -3080,7 +3071,7 @@ fn names_table_exists(txn: &redb::WriteTransaction) -> Result<bool> {
 
 /// The (database, logical) of the swapped name whose identity has the id `id`, if the names table says so.
 pub(crate) fn identity_named_by(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
 ) -> Result<Option<(String, String)>> {
     if !names_table_exists(txn)? {
@@ -3096,7 +3087,7 @@ pub(crate) fn identity_named_by(
 }
 
 /// Every swapped name this member can name, as (database, logical): the identity rows of the names table.
-pub(crate) fn identity_names(txn: &redb::WriteTransaction) -> Result<Vec<(String, String)>> {
+pub(crate) fn identity_names(txn: &crate::capture::Txn) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (key, value) in raw_rows(txn, Carried::Names)? {
         if let Ok((db, logical, physical)) = names_of(&key, &value)
@@ -3163,14 +3154,14 @@ pub(crate) fn a_drop_is_logical(
 }
 
 /// [`is_swapped`] under the writer.
-pub(crate) fn is_swapped_in(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<bool> {
+pub(crate) fn is_swapped_in(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<bool> {
     is_swapped_with(txn, &txn.open_table(tables::COLLECTIONS)?, db, logical)
 }
 
 /// [`is_swapped_in`] with the collections table the caller already holds open: a table opened twice in one write transaction is an error
 /// in redb, and the creation path holds the catalogue open while it judges a vector shadow by its parent's name.
 pub(crate) fn is_swapped_with(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
     db: &str,
     logical: &str,
@@ -3200,7 +3191,7 @@ fn stage_of_the_name_is_held(
 /// The name of a register entry that is held ahead of its position here (its event is only information), or `None`: a drop
 /// entry that is held for any other reason, and the old rule's, is not a register event.
 pub(crate) fn parked_target(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     stamp: &Stamp,
     kind: &kimmy_core::OpKind,
     body: &[u8],
@@ -3216,7 +3207,7 @@ pub(crate) fn parked_target(
 }
 
 /// [`has_events`] under the writer.
-pub(crate) fn has_events_in(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<bool> {
+pub(crate) fn has_events_in(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<bool> {
     let id = CollectionId::derive(db, logical);
     id_has_an_event(&txn.open_table(tables::REGISTER)?, &txn.open_table(tables::REGISTER_INFO)?, id)
 }
@@ -3409,7 +3400,7 @@ pub(crate) fn stored_row_count_for_tests(
 
 /// One row of a backup, written as it was read. The restore transcribes and never judges: [`check_restored`] judges the whole.
 pub(crate) fn restore_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     which: Carried,
     key: &[u8],
     value: &[u8],
@@ -3424,7 +3415,7 @@ fn damaged(what: &str) -> StorageError {
     ))
 }
 
-fn raw_rows(txn: &redb::WriteTransaction, which: Carried) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn raw_rows(txn: &crate::capture::Txn, which: Carried) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     // Opening a table in a write transaction creates it, so the two tables that are created by their first write are looked for first:
     // a backup that carries no row of them restores a store that holds neither.
     if matches!(which, Carried::Names | Carried::Options) {
@@ -3451,7 +3442,7 @@ fn raw_rows(txn: &redb::WriteTransaction, which: Carried) -> Result<Vec<(Vec<u8>
 /// stamp, which its name carries, is above the carried vector); no row of REGISTER is above the carried vector; no row of
 /// REGISTER_INFO is at or below it, and each has its entry; and what a flip leaves cannot be below its own floor (check 4).
 /// It also writes the visibility row of every name it can name, from what check 4 computes (the row is derived and not carried).
-pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
+pub(crate) fn check_restored(txn: &crate::capture::Txn) -> Result<()> {
     use kimmy_core::register_state::{Ready, Visible};
 
     // the vector the backup carries
@@ -3846,7 +3837,7 @@ pub(crate) fn first_parked_at_or_below(
 /// Whether this member records `fact` unparked in `REGISTER` or `REGISTER_STAGES` inside the
 /// caller's write transaction (used at a whole-database pull's grant to judge discharge).
 pub(crate) fn detector_has_fact_in_write_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     fact: &crate::register_detector::RegisterFact,
 ) -> Result<bool> {
     use crate::register_detector::RegisterFactKind;
@@ -4040,7 +4031,7 @@ fn snapshot_for_compaction_read(txn: &redb::ReadTransaction) -> Result<Compactio
     })
 }
 
-fn snapshot_for_compaction_write(txn: &redb::WriteTransaction) -> Result<CompactionSnapshot> {
+fn snapshot_for_compaction_write(txn: &crate::capture::Txn) -> Result<CompactionSnapshot> {
     let live_collections = read_live_collections(&txn.open_table(tables::COLLECTIONS)?)?;
     let stages = read_stages_all(&txn.open_table(tables::REGISTER_STAGES)?)?;
     let register_rows = read_register_table_grouped(&txn.open_table(tables::REGISTER)?)?;
@@ -4402,7 +4393,7 @@ pub(crate) fn has_compactable_register_rows(
 /// `tombstone_cutoff`, `OUT_LATE_FROM` for every compacted physical, alive/owed/pending physicals,
 /// stage rows within `effective_deadline + max_clock_skew_ms`, and referenced `REGISTER_NAMES`.
 pub(crate) fn compact_register_below(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     tombstone_cutoff: Hlc,
     max_clock_skew_ms: u64,
     owed_ids: &std::collections::HashSet<CollectionId>,

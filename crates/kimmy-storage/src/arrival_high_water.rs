@@ -45,7 +45,7 @@ pub(crate) fn next_position_in(txn: &redb::ReadTransaction, last: Option<u64>) -
 
 /// Raise the high-water to `removed`, the highest position removed in `txn`, in that transaction. Never lowers it.
 /// The caller holds no `META` table open.
-pub(crate) fn raise(txn: &redb::WriteTransaction, removed: u64) -> Result<()> {
+pub(crate) fn raise(txn: &crate::capture::Txn, removed: u64) -> Result<()> {
     let mut meta = txn.open_table(tables::META)?;
     if high_water(&meta)?.is_none_or(|at| removed > at) {
         meta.insert(tables::META_ARRIVAL_HIGH_WATER, removed.to_be_bytes().as_slice())?;

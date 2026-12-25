@@ -112,6 +112,10 @@ const STOP_AWARE_WALKS: &[&str] = &[
 /// `(file::function, why it cannot hold a stop up)`.
 const BOUNDED_READS: &[(&str, &str)] = &[
     (
+        "capture/txn::Table::range",
+        "redb's own range, passed on by the type that every write opens its tables through; it reads no row itself, and what iterates its answer is judged where it does",
+    ),
+    (
         "vector_aside::side_rows_of_in",
         "the records one document holds aside, one run of the side: at most one set per list of lives of the document, each of its chunks (ADR-287)",
     ),
@@ -2187,9 +2191,7 @@ fn a_walk_that_does_not_stop_is_inside_a_write() {
         }
         if uses
             && !f.code.iter().any(|l| {
-                l.contains("WriteTransaction")
-                    || l.contains("begin_write(")
-                    || l.contains("WriteTxn")
+                l.contains("capture::Txn") || l.contains("begin_write(") || l.contains("WriteTxn")
             })
         {
             problems.push(format!("{key} uses WalkStop::in_write() outside a write transaction"));

@@ -1294,11 +1294,7 @@ impl Rewound {
 /// `until ‖ origin count (u16) ‖ (node ‖ epoch ‖ hlc)*`, one after another per rewind.
 const REWIND_ORIGIN_LEN: usize = kimmy_core::Origin::LEN + kimmy_core::HLC_ENCODED_LEN;
 
-fn record_rewind(
-    txn: &redb::WriteTransaction,
-    until: Hlc,
-    discarded: &VersionVector,
-) -> Result<()> {
+fn record_rewind(txn: &crate::capture::Txn, until: Hlc, discarded: &VersionVector) -> Result<()> {
     let mut meta = txn.open_table(tables::META)?;
     let mut record = match meta.get(tables::META_REWOUND)? {
         Some(raw) => raw.value().to_vec(),

@@ -150,7 +150,7 @@ impl Marks {
 }
 
 /// Create the three tables, so that a read of one finds it.
-pub(crate) fn open_tables(txn: &redb::WriteTransaction) -> Result<()> {
+pub(crate) fn open_tables(txn: &crate::capture::Txn) -> Result<()> {
     txn.open_table(tables::DROP_FACTS)?;
     txn.open_table(tables::ENDED_MARKS)?;
     txn.open_table(tables::REGISTER_DROPS)?;
@@ -204,7 +204,7 @@ pub(crate) struct DropFact {
 }
 
 fn write_fact(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     scope: CollectionId,
     stamp: &Stamp,
     names: Option<(&str, &str)>,
@@ -273,7 +273,7 @@ pub(crate) fn marks_of(txn: &redb::ReadTransaction, id: CollectionId) -> Result<
 }
 
 fn store_marks(
-    table: &mut redb::Table<'_, u64, &'static [u8]>,
+    table: &mut crate::capture::Table<'_, u64, &'static [u8]>,
     id: CollectionId,
     marks: &Marks,
 ) -> Result<()> {
@@ -287,7 +287,7 @@ fn store_marks(
 
 /// Raise one cause's mark of `id` to `stamp` where it holds nothing newer. Returns `true` if raised.
 fn raise(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: &Stamp,
     slot: fn(&mut Marks) -> &mut Option<Stamp>,
@@ -349,7 +349,7 @@ pub(crate) fn cause_for_the_shadow(cause: Cause) -> Cause {
 /// Record a drop of the collection `id` (named `names` when the caller knows them) at `stamp`, for `cause`.
 /// Returns `true` if any drop fact or ended mark was newly written or raised.
 pub(crate) fn record_collection_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     cause: Cause,
     id: CollectionId,
     names: Option<(&str, &str)>,
@@ -384,7 +384,7 @@ pub(crate) fn record_collection_drop_in(
 
 /// Raise `by_register` under `id` (and its shadow, when `names` are known) to `stamp`.
 pub(crate) fn record_register_mark_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     names: Option<(&str, &str)>,
     stamp: &Stamp,
@@ -415,7 +415,7 @@ pub(crate) fn has_fact_read(
 /// below a higher mark already held (for example, a binding's burial stamp on a swapped name's identity) so the register
 /// function still sees the drop fact. Returns `true` if the fact was newly inserted.
 pub(crate) fn record_drop_fact_only_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     names: Option<(&str, &str)>,
     stamp: &Stamp,
@@ -446,7 +446,7 @@ pub(crate) fn record_drop_fact_only_in(
 /// where the caller has it), and the `by_database` marks that carried the previous drop of the database, which move on with the
 /// tombstones that follow it.
 pub(crate) fn record_database_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     db: Option<&str>,
     previous: Option<&Stamp>,
@@ -466,7 +466,7 @@ pub(crate) fn record_database_drop_in(
 /// previous drop's stamp: the same expansion the tombstone itself makes. Only marks whose effective tombstone is still `*previous`
 /// move — an id that holds a newer collection-own drop fact, another newer mark, or a register mark does not move.
 pub(crate) fn move_database_marks(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     previous: &Stamp,
     stamp: &Stamp,
 ) -> Result<()> {
@@ -547,7 +547,7 @@ impl EndedReads for redb::ReadTransaction {
     }
 }
 
-impl EndedReads for redb::WriteTransaction {
+impl EndedReads for crate::capture::Txn {
     fn facts_under(&self, id: CollectionId) -> Result<Vec<DropFact>> {
         facts_in(&self.open_table(tables::DROP_FACTS)?, id)
     }
@@ -820,9 +820,7 @@ pub(crate) fn all_ended_ids(txn: &redb::ReadTransaction) -> Result<BTreeSet<Coll
 }
 
 /// Every distinct id present in `DROP_FACTS` or `ENDED_MARKS` (write transaction).
-pub(crate) fn all_ended_ids_in_write(
-    txn: &redb::WriteTransaction,
-) -> Result<BTreeSet<CollectionId>> {
+pub(crate) fn all_ended_ids_in_write(txn: &crate::capture::Txn) -> Result<BTreeSet<CollectionId>> {
     let mut ids = BTreeSet::new();
     {
         let table = txn.open_table(tables::DROP_FACTS)?;
@@ -958,7 +956,7 @@ pub(crate) fn scan_expired_drops(
 /// Re-check under the writer that no newer collectible drop fact or mark arrived for `id` since the scan saw
 /// `seen`, then collect facts and collectible marks strictly below `cutoff`. Returns `true` if any row was removed.
 pub(crate) fn collect_expired_id(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     seen: &[u8],
     cutoff: kimmy_core::Hlc,
@@ -1105,7 +1103,7 @@ pub(crate) fn judge_carried_register_drop(
 }
 
 /// Whether storing `fact` in `DROP_FACTS` would add or enrich a row.
-pub(crate) fn drop_fact_is_news(txn: &redb::WriteTransaction, fact: &DropFact) -> Result<bool> {
+pub(crate) fn drop_fact_is_news(txn: &crate::capture::Txn, fact: &DropFact) -> Result<bool> {
     use redb::TableHandle as _;
     if !txn.list_tables()?.any(|t| t.name() == tables::DROP_FACTS.name()) {
         return Ok(true);
@@ -1120,7 +1118,7 @@ pub(crate) fn drop_fact_is_news(txn: &redb::WriteTransaction, fact: &DropFact) -
 
 /// Whether storing `(id, stamp, kind)` in `REGISTER_DROPS` would change the table.
 pub(crate) fn register_drop_is_news(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: &Stamp,
     kind: u8,
@@ -1139,7 +1137,7 @@ pub(crate) fn register_drop_is_news(
 /// shadow too so a whole-page join matches the entries route. Notes the scope so any swapped name
 /// depending on it settles at commit.
 pub(crate) fn record_carried_drop_fact_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     fact: &DropFact,
 ) -> Result<bool> {
     let mut wrote = false;
@@ -1180,7 +1178,7 @@ pub(crate) fn record_carried_drop_fact_in(
 /// Record a carried register drop row into `REGISTER_DROPS` (idempotent). Notes the logical id so
 /// the name settles at commit.
 pub(crate) fn record_carried_register_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: &Stamp,
     kind: u8,
@@ -1249,17 +1247,14 @@ fn take_noted() -> Noted {
 
 /// The swapped names the writers noted since the transaction began, resolved to `(database, logical)`.
 pub(crate) fn take_names_to_settle(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
 ) -> Result<BTreeSet<(String, String)>> {
     let noted = take_noted();
     names_to_settle(txn, noted)
 }
 
 /// The swapped names the noted names and ids stand for, as (database, logical).
-fn names_to_settle(
-    txn: &redb::WriteTransaction,
-    noted: Noted,
-) -> Result<BTreeSet<(String, String)>> {
+fn names_to_settle(txn: &crate::capture::Txn, noted: Noted) -> Result<BTreeSet<(String, String)>> {
     let mut names = BTreeSet::new();
     let wanted_ids: BTreeSet<u64> = noted.ids;
     let by_name: BTreeSet<(String, String)> = noted.names;
@@ -1324,7 +1319,7 @@ fn definition_floor_from_fold(
 
 /// The function's answer for the swapped name `logical` of `db`, from what this member holds: the stage rows, the register's events and
 /// the drops it has seen (the drop facts under the identity's id and the database's).
-pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> Result<Settled> {
+pub(crate) fn settle(txn: &crate::capture::Txn, db: &str, logical: &str) -> Result<Settled> {
     let (answer, physicals, definition_floor) = fold_of_what_is_held(txn, db, logical)?;
     let mut ids = BTreeMap::new();
     for physical in &physicals {
@@ -1348,7 +1343,7 @@ pub(crate) fn settle(txn: &redb::WriteTransaction, db: &str, logical: &str) -> R
 /// `DatabaseDrop` kind, and a database drop parked ahead of its position in `REGISTER_INFO` or still held in
 /// `OPLOG_HELD` is withheld until its release.
 pub(crate) fn fold_of_what_is_held(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
 ) -> Result<(kimmy_core::register_function::Answer, BTreeSet<String>, Option<kimmy_core::Hlc>)> {
@@ -1437,7 +1432,7 @@ pub(crate) fn fold_of_what_is_held(
 /// register event (`Bind` or `Create`) arrives at that exact stamp (proving the earlier tombstone at that
 /// stamp was the event's own burial carried as a bare tombstone, not a collection drop).
 pub(crate) fn clear_drop_fact_and_register_drop_at(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: &Stamp,
 ) -> Result<()> {
@@ -1449,7 +1444,7 @@ pub(crate) fn clear_drop_fact_and_register_drop_at(
 
 /// Remove a compacted `LogicalDrop` row `(logical, stamp)` from `REGISTER_DROPS`.
 pub(crate) fn remove_register_drop_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     logical: CollectionId,
     stamp: &Stamp,
 ) -> Result<bool> {
@@ -1459,16 +1454,13 @@ pub(crate) fn remove_register_drop_in(
 
 /// Clear `by_register` in `ENDED_MARKS` for a compacted physical (or its shadow), removing the
 /// marks row if no other mark remains.
-pub(crate) fn clear_register_mark_in(
-    txn: &redb::WriteTransaction,
-    id: CollectionId,
-) -> Result<bool> {
+pub(crate) fn clear_register_mark_in(txn: &crate::capture::Txn, id: CollectionId) -> Result<bool> {
     set_register_mark_in(txn, id, None)
 }
 
 /// The current `by_register` mark for `id` inside a write transaction.
 pub(crate) fn register_mark_in_write(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
 ) -> Result<Option<Stamp>> {
     let table = txn.open_table(tables::ENDED_MARKS)?;
@@ -1478,7 +1470,7 @@ pub(crate) fn register_mark_in_write(
 /// Update `by_register` in `ENDED_MARKS` for `id` to `stamp`, removing the row if all marks are
 /// now `None`. Returns `true` when the row changed.
 pub(crate) fn set_register_mark_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     stamp: Option<Stamp>,
 ) -> Result<bool> {
@@ -1493,9 +1485,7 @@ pub(crate) fn set_register_mark_in(
 }
 
 /// All `(logical_id, stamp)` keys currently in `REGISTER_DROPS` (write transaction).
-pub(crate) fn register_drop_keys(
-    txn: &redb::WriteTransaction,
-) -> Result<Vec<(CollectionId, Stamp)>> {
+pub(crate) fn register_drop_keys(txn: &crate::capture::Txn) -> Result<Vec<(CollectionId, Stamp)>> {
     let table = txn.open_table(tables::REGISTER_DROPS)?;
     let mut out = Vec::new();
     for row in table.iter()? {
@@ -1537,7 +1527,7 @@ pub(crate) fn register_drop_keys_read(
 /// Write the register's `by_register` marks (for every physical and its shadow) and `REGISTER_DROPS` rows
 /// derived from `answer` in `txn`.
 pub(crate) fn write_settled_marks_and_drops(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     db: &str,
     logical: &str,
     answer: &kimmy_core::register_function::Answer,
@@ -1610,7 +1600,7 @@ pub(crate) fn write_settled_marks_and_drops(
 /// fact outlives its retention. The id is noted, so that the pass reruns for the name behind it and (changing nothing) shows the answer
 /// stands. `None` collects every age, for a hook that forgets a tombstone whole.
 pub(crate) fn collect_id(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     cutoff: Option<kimmy_core::Hlc>,
 ) -> Result<bool> {
@@ -1655,7 +1645,7 @@ pub(crate) fn collect_id(
 /// Forget every drop fact and every mark but the register's of `id`, whatever its age: a test hook that forgets a collection's tombstone
 /// forgets what the tombstone was kept beside.
 #[cfg(any(test, feature = "test-hooks"))]
-pub(crate) fn forget_id_for_test(txn: &redb::WriteTransaction, id: CollectionId) -> Result<()> {
+pub(crate) fn forget_id_for_test(txn: &crate::capture::Txn, id: CollectionId) -> Result<()> {
     let _ = collect_id(txn, id, None)?;
     Ok(())
 }
@@ -1707,7 +1697,7 @@ pub(crate) fn carried_rows(
 
 /// One row of a backup, written as it was read. The restore transcribes and never judges: [`check_restored`] judges the whole.
 pub(crate) fn restore_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     which: Carried,
     key: &[u8],
     value: &[u8],
@@ -1735,7 +1725,7 @@ pub(crate) fn restore_row(
 /// tombstone it is a part of); and a `by_register` under an id that no name the backup carries explains. The register's mark is then
 /// written, for every id the register names, from the rows the backup carries: it is derived data, so what the backup held of it is
 /// replaced and not judged.
-pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> Result<()> {
+pub(crate) fn check_restored(txn: &crate::capture::Txn) -> Result<()> {
     {
         let facts = txn.open_table(tables::DROP_FACTS)?;
         for row in facts.iter()? {
@@ -1890,7 +1880,7 @@ pub(crate) fn all_register_drops_read(
 /// Whether `DROP_FACTS` holds `(scope, stamp)` inside the caller's write transaction.
 /// Never reads `ENDED_MARKS`.
 pub(crate) fn has_fact_in_write_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     scope: CollectionId,
     stamp: &Stamp,
 ) -> Result<bool> {
@@ -1900,7 +1890,7 @@ pub(crate) fn has_fact_in_write_txn(
 /// Whether `REGISTER_DROPS` holds `(logical, stamp)` with kind byte `kind` inside the caller's
 /// write transaction. Never reads `ENDED_MARKS`.
 pub(crate) fn has_register_drop_in_write_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     logical: CollectionId,
     stamp: &Stamp,
     kind: u8,
@@ -1916,7 +1906,7 @@ pub(crate) fn has_register_drop_in_write_txn(
 /// Change the marks of `id` as `f` says, with nothing noted: a test's way to hold a store another build, or damage, could leave.
 #[cfg(test)]
 pub(crate) fn set_marks_for_test(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     id: CollectionId,
     f: impl FnOnce(&mut Marks),
 ) -> Result<()> {
@@ -1929,7 +1919,7 @@ pub(crate) fn set_marks_for_test(
 /// Write a drop fact as it is, with nothing noted and no mark.
 #[cfg(test)]
 pub(crate) fn set_fact_for_test(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     scope: CollectionId,
     stamp: &Stamp,
     names: Option<(&str, &str)>,
@@ -1942,7 +1932,7 @@ pub(crate) fn set_fact_for_test(
 /// Write a register drop row as it is, with nothing noted: the row the pass would write for a drop the function names.
 #[cfg(test)]
 pub(crate) fn set_register_drop_for_test(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     logical: CollectionId,
     stamp: &Stamp,
     database_drop: bool,
@@ -1955,14 +1945,14 @@ pub(crate) fn set_register_drop_for_test(
 
 /// The marks of `id` as the writer's own transaction sees them.
 #[cfg(test)]
-pub(crate) fn marks_in_txn(txn: &redb::WriteTransaction, id: CollectionId) -> Result<Marks> {
+pub(crate) fn marks_in_txn(txn: &crate::capture::Txn, id: CollectionId) -> Result<Marks> {
     marks_in(&txn.open_table(tables::ENDED_MARKS)?, id)
 }
 
 /// Remove a single `REGISTER_DROPS` row by hand, simulating a member missing a register drop row.
 #[cfg(test)]
 pub(crate) fn remove_register_drop_for_test(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     logical: CollectionId,
     stamp: &Stamp,
 ) -> Result<bool> {

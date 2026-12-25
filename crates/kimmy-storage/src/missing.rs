@@ -26,7 +26,7 @@ use crate::tables;
 const RECORD: usize = Origin::LEN + kimmy_core::HLC_ENCODED_LEN;
 
 /// The table, as the functions below take it.
-pub(crate) type Rows<'txn> = redb::Table<'txn, (u64, &'static [u8]), &'static [u8]>;
+pub(crate) type Rows<'txn> = crate::capture::Table<'txn, (u64, &'static [u8]), &'static [u8]>;
 
 fn corrupt() -> StorageError {
     StorageError::Corrupt("a missing-through row is not a whole number of records".into())
@@ -82,7 +82,7 @@ pub(crate) fn raise(
 
 /// [`raise`] in a write transaction that has the table closed.
 pub(crate) fn raise_in_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: u64,
     key: &[u8],
     writes: impl IntoIterator<Item = (Origin, Hlc)>,
@@ -104,11 +104,7 @@ pub(crate) fn read(
 }
 
 /// Remove the row of `key` in `collection` (the document's tombstone was collected).
-pub(crate) fn remove_in_txn(
-    txn: &redb::WriteTransaction,
-    collection: u64,
-    key: &[u8],
-) -> Result<()> {
+pub(crate) fn remove_in_txn(txn: &crate::capture::Txn, collection: u64, key: &[u8]) -> Result<()> {
     txn.open_table(tables::MISSING_THROUGH)?.remove((collection, key))?;
     Ok(())
 }
@@ -116,7 +112,7 @@ pub(crate) fn remove_in_txn(
 /// Remove up to `limit` rows of a purged collection, and say how many went: the drop purger asks again while it
 /// is as many as it asked for.
 pub(crate) fn remove_collection_chunk(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     collection: u64,
     limit: usize,
 ) -> Result<usize> {

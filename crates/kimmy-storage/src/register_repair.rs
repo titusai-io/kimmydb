@@ -60,7 +60,7 @@ pub struct RegisterGrantDischarge {
     pub cursor_rows_updated: usize,
 }
 
-fn read_witnessed_in_write(txn: &redb::WriteTransaction) -> Result<VersionVector> {
+fn read_witnessed_in_write(txn: &crate::capture::Txn) -> Result<VersionVector> {
     let table = txn.open_table(tables::OPLOG_WITNESSED)?;
     let mut vv = VersionVector::new();
     for row in table.iter()? {
@@ -78,7 +78,7 @@ fn read_witnessed_in_write(txn: &redb::WriteTransaction) -> Result<VersionVector
     Ok(vv)
 }
 
-fn next_record_id_in_txn(txn: &redb::WriteTransaction, max_existing: u64) -> Result<u64> {
+fn next_record_id_in_txn(txn: &crate::capture::Txn, max_existing: u64) -> Result<u64> {
     let mut meta = txn.open_table(tables::META)?;
     let stored = match meta.get(tables::META_REGISTER_REPAIR_NEXT_ID)? {
         Some(raw) => {
@@ -98,7 +98,7 @@ fn next_record_id_in_txn(txn: &redb::WriteTransaction, max_existing: u64) -> Res
 }
 
 fn raise_next_record_id_in_table(
-    meta: &mut redb::Table<'_, &str, &[u8]>,
+    meta: &mut crate::capture::Table<'_, &str, &[u8]>,
     restored_id: u64,
 ) -> Result<()> {
     let stored = match meta.get(tables::META_REGISTER_REPAIR_NEXT_ID)? {
@@ -116,7 +116,7 @@ fn raise_next_record_id_in_table(
 
 /// Whether this member currently records `fact` unparked inside `txn` (after carry apply and
 /// settle in the grant transaction). Never reads `ENDED_MARKS`.
-fn fact_recorded_in_write_txn(txn: &redb::WriteTransaction, fact: &RegisterFact) -> Result<bool> {
+fn fact_recorded_in_write_txn(txn: &crate::capture::Txn, fact: &RegisterFact) -> Result<bool> {
     match fact.kind {
         RegisterFactKind::Binding
         | RegisterFactKind::Recreation
@@ -152,7 +152,7 @@ fn fact_recorded_in_write_txn(txn: &redb::WriteTransaction, fact: &RegisterFact)
 /// 3. Removes every discharged record ID from every stored cursor row in `SNAPSHOT_PROGRESS` in
 ///    this same transaction.
 pub(crate) fn evaluate_register_repair_grant_in_txn(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     self_node: NodeId,
     granted: &VersionVector,
     pull_notes: &[CarriedFactNote],
@@ -225,8 +225,8 @@ pub(crate) fn evaluate_register_repair_grant_in_txn(
 /// Restore and validate one `T_REGISTER_REPAIR_RECORDS` backup record inside the restore write
 /// transaction.
 pub(crate) fn restore_repair_record_row(
-    repair_records: &mut redb::Table<'_, u64, &[u8]>,
-    meta: &mut redb::Table<'_, &str, &[u8]>,
+    repair_records: &mut crate::capture::Table<'_, u64, &[u8]>,
+    meta: &mut crate::capture::Table<'_, &str, &[u8]>,
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {

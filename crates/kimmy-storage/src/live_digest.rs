@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 
 use kimmy_core::{Hlc, Origin, Stamp};
-use redb::{ReadableTable, WriteTransaction};
+use redb::ReadableTable;
 
 use crate::codec::RecordView;
 use crate::error::{Result, StorageError};
@@ -256,7 +256,7 @@ impl Delta {
 /// Apply what a transaction gathered, in that transaction. Each collection's
 /// row is read, moved and written once however many writes it held.
 pub(crate) fn flush(
-    txn: &WriteTransaction,
+    txn: &crate::capture::Txn,
     deltas: &std::collections::BTreeMap<u64, Delta>,
 ) -> Result<()> {
     let deltas: Vec<_> = deltas.iter().filter(|(_, d)| !d.moves_nothing()).collect();
@@ -306,14 +306,14 @@ pub(crate) fn mark_bytes(mark: &[u8]) -> Vec<u8> {
 
 /// Record, in the transaction of the write that moved it, that the digests are
 /// kept through `mark` (the counts' mark bytes).
-pub(crate) fn mark_through(txn: &WriteTransaction, mark: &[u8]) -> Result<()> {
+pub(crate) fn mark_through(txn: &crate::capture::Txn, mark: &[u8]) -> Result<()> {
     txn.open_table(tables::LIVE_DIGESTS_THROUGH)?.insert(THROUGH, mark_bytes(mark).as_slice())?;
     Ok(())
 }
 
 /// Carry the digest mark from `before` to `after` across a removal that
 /// appends nothing, **only if it matched `before`** (the counts' rule).
-pub(crate) fn carry_mark(txn: &WriteTransaction, before: &[u8], after: &[u8]) -> Result<()> {
+pub(crate) fn carry_mark(txn: &crate::capture::Txn, before: &[u8], after: &[u8]) -> Result<()> {
     let mut table = txn.open_table(tables::LIVE_DIGESTS_THROUGH)?;
     let current = table.get(THROUGH)?.is_some_and(|stored| stored.value() == mark_bytes(before));
     if current {
@@ -332,7 +332,7 @@ pub(crate) fn mark_matches(
 
 /// A collection created again under an id a dropped one held starts with no
 /// row.
-pub(crate) fn reset(txn: &WriteTransaction, collection: kimmy_core::CollectionId) -> Result<()> {
+pub(crate) fn reset(txn: &crate::capture::Txn, collection: kimmy_core::CollectionId) -> Result<()> {
     txn.open_table(tables::LIVE_DIGESTS)?.remove(collection.0)?;
     Ok(())
 }

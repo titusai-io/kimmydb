@@ -1423,14 +1423,14 @@ impl Drop for ActiveWriterGuard<'_> {
 ///
 /// Aborts are not counted, deliberately: an abort does not fsync, and the
 /// question this exists to answer is how many times a write path reaches the
-/// disk. Derefs to the redb transaction, so `open_table` and the rest are
-/// unchanged at the call sites.
+/// disk. Derefs to the transaction that opens its tables
+/// ([`crate::capture::Txn`]), and never to redb's own.
 type PendingBurial = (String, String, Burial, BuryCause, BuryCause, bool);
 
 pub(crate) struct WriteTxn<'a> {
     /// `None` only once `commit` or `abort` has taken it; `Drop` handles the
     /// transaction that was neither, which redb aborts.
-    txn: Option<redb::WriteTransaction>,
+    txn: Option<crate::capture::Txn>,
     engine: &'a Engine,
     /// Whether this transaction was opened without its own fsync and must
     /// wait at the barrier after committing.
@@ -1780,7 +1780,7 @@ impl WriteTxn<'_> {
     }
 
     /// Note that this transaction mutated vectors of `shadow`, so its
-    /// `vector_generation` bumps immediately after `redb::WriteTransaction::commit()`
+    /// `vector_generation` bumps immediately after redb's own commit
     /// succeeds, before releasing `writer_gate` and before `wait_for_flush`.
     pub(crate) fn note_vector_generation(&self, shadow: CollectionId) {
         self.vector_generation_bumps.lock().insert(shadow);
@@ -2436,7 +2436,7 @@ impl Drop for WriteTxn<'_> {
 }
 
 impl std::ops::Deref for WriteTxn<'_> {
-    type Target = redb::WriteTransaction;
+    type Target = crate::capture::Txn;
 
     fn deref(&self) -> &Self::Target {
         self.txn.as_ref().expect("a transaction is taken only by commit or abort")
@@ -2770,7 +2770,7 @@ impl Engine {
             let name = tables::OUT_LATE_FROM.name();
             !db.begin_read()?.list_tables()?.any(|held| held.name() == name)
         };
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         {
             {
                 // The redb that writes this store, recorded in the first commit
@@ -4646,7 +4646,7 @@ impl Engine {
         clock: &mut HlcClock,
         floor: Option<Epoch>,
     ) -> Result<Identity> {
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         let identity = {
             let mut meta = txn.open_table(tables::META)?;
             let (node_id, generated) = Self::node_id_in(&mut meta)?;
@@ -4677,7 +4677,7 @@ impl Engine {
     /// The node id: the row if the store has one, else a fresh one, written to it. The flag says
     /// it was generated.
     fn node_id_in(
-        meta: &mut redb::Table<'_, &'static str, &'static [u8]>,
+        meta: &mut crate::capture::Table<'_, &'static str, &'static [u8]>,
     ) -> Result<(NodeId, bool)> {
         // Read guards borrow the table, so copy out what we need before
         // any insert.
@@ -4706,7 +4706,7 @@ impl Engine {
     /// mint reads no value from the store: a row is read back only as this member's own earlier
     /// mint, and a restore does not carry it (`backup.rs`).
     fn epoch_in(
-        meta: &mut redb::Table<'_, &'static str, &'static [u8]>,
+        meta: &mut crate::capture::Table<'_, &'static str, &'static [u8]>,
         clock: &mut HlcClock,
         floor: Option<Epoch>,
     ) -> Result<(Epoch, bool)> {
@@ -4825,7 +4825,7 @@ impl Engine {
             <[u8; codec::STAMP_LEN]>::try_from(bytes)
                 .map_err(|_| StorageError::Corrupt("an arrival index key is not a stamp".into()))
         };
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         let (kept, dropped, recovered, appended) = {
             let oplog = txn.open_table(tables::OPLOG)?;
             let mut arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -4920,7 +4920,9 @@ impl Engine {
     }
 
     /// Empty the arrival index's stamp half, a batch at a time.
-    fn clear_stamp_half(by_stamp: &mut redb::Table<'_, &'static [u8], u64>) -> Result<()> {
+    fn clear_stamp_half(
+        by_stamp: &mut crate::capture::Table<'_, &'static [u8], u64>,
+    ) -> Result<()> {
         loop {
             let batch: Vec<Vec<u8>> = by_stamp
                 .iter()?
@@ -4946,7 +4948,7 @@ impl Engine {
     /// are kept: every position this member has issued a token for still names
     /// the entry it named.
     fn rebuild_stamp_half_from_positions(db: &Database) -> Result<()> {
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         let rebuilt = {
             let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
             let mut by_stamp = txn.open_table(tables::OPLOG_ARRIVAL_SEQ)?;
@@ -5094,7 +5096,7 @@ impl Engine {
         // The raise and the record in one transaction: the record says I
         // holds, and it does only once the raise has landed.
         let schema = Self::current_schema(db)?;
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         if raised {
             let mut figure = txn.open_table(tables::OPLOG_FIGURE)?;
             for origin in &raised_at {
@@ -5224,7 +5226,7 @@ impl Engine {
                     "a failure injected after the arrival repair commits".into(),
                 ));
             }
-            let txn = db.begin_write()?;
+            let txn = crate::capture::Unlogged::new(db.begin_write()?);
             crate::verified::write(&txn, Self::current_schema(db)?, &walk)?;
             txn.commit()?;
         }
@@ -5295,7 +5297,7 @@ impl Engine {
     /// `collected[X]`, and at or below the horizon, which is at or below `until`,
     /// so it stays covered.
     pub(crate) fn lower_vectors_in(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         schema: u8,
         until: Hlc,
         floor: Option<Hlc>,
@@ -5730,7 +5732,7 @@ impl Engine {
     /// must be no instant in which the index is gone with no record that it
     /// was dropped, exactly as `drop_collection_inner` keeps for collections.
     pub(crate) fn record_index_drop_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         collection: CollectionId,
         index_id: u32,
         stamp: Stamp,
@@ -5794,7 +5796,7 @@ impl Engine {
     /// history it holds no entries for, if it does: the grant is above the
     /// servable vector now, in the caller's transaction. Only ever raises.
     pub(crate) fn record_state_held_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         stamp: &Stamp,
     ) -> Result<bool> {
         let servable = {
@@ -5818,7 +5820,7 @@ impl Engine {
     /// vector is below `hlc`: a state applied as state (a page document, a carried delete) can hold
     /// writes the servable vector already claims, and there is no entry for them either way.
     pub(crate) fn record_state_held_at_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         origin: Origin,
         hlc: Hlc,
     ) -> Result<bool> {
@@ -5910,7 +5912,7 @@ impl Engine {
     /// [`Self::stored_snapshot_scope`] for why the row is one per peer and
     /// what decides which pull owns it.
     pub(crate) fn persist_snapshot_progress_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         peer: NodeId,
         progress: &crate::snapshot::SnapshotProgress,
     ) -> Result<(crate::snapshot::CursorLiveReasons, Option<u64>)> {
@@ -6000,7 +6002,7 @@ impl Engine {
     /// a row that is not there. A row belonging to a pull of a different scope
     /// is not one to forget, and reads the same way: nothing written.
     pub(crate) fn forget_snapshot_progress_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         peer: NodeId,
         scope: Option<CollectionId>,
     ) -> Result<bool> {
@@ -6247,7 +6249,7 @@ impl Engine {
     /// `SNAPSHOT_PROGRESS` inside the discharging grant's transaction. Returns how many cursor
     /// rows were modified.
     pub(crate) fn remove_discharged_records_from_cursors_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         discharged: &[u64],
     ) -> Result<usize> {
         if discharged.is_empty() {
@@ -6526,7 +6528,7 @@ impl Engine {
 
     /// Raise `oplog_collected_figure:<origin>` in `meta` to `hlc` (never lowering it).
     pub(crate) fn raise_collected_figure_in_meta(
-        meta: &mut redb::Table<&str, &[u8]>,
+        meta: &mut crate::capture::Table<&str, &[u8]>,
         origin: Origin,
         hlc: Hlc,
     ) -> Result<()> {
@@ -6544,7 +6546,7 @@ impl Engine {
     /// Record `oplog_collected_figure:<origin> = Hlc::ZERO` when absent, marking that retention
     /// has collected only local observations (no replicated entries) for `origin`.
     pub(crate) fn note_collected_observation_only_in_meta(
-        meta: &mut redb::Table<&str, &[u8]>,
+        meta: &mut crate::capture::Table<&str, &[u8]>,
         origin: Origin,
     ) -> Result<()> {
         let key = format!("{}{}", tables::META_OPLOG_COLLECTED_FIGURE_PREFIX, origin);
@@ -6606,7 +6608,7 @@ impl Engine {
             return Ok(());
         }
 
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         let mut seeded = 0usize;
         {
             if needs_collected_seed {
@@ -6772,7 +6774,7 @@ impl Engine {
     /// question, answered separately by comparing this batch's own witnessed
     /// vector against `mine` — not by anything this function returns.
     pub(crate) fn absorb_witnessed_in_txn(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         seen: &kimmy_core::VersionVector,
     ) -> Result<()> {
         for (origin, hlc) in seen.iter() {
@@ -7087,7 +7089,7 @@ impl Engine {
             drop(gate);
             return Err(StorageError::Stopping(reason));
         }
-        let mut txn = blocking(|| self.db.begin_write())?;
+        let mut txn = crate::capture::Txn::new(blocking(|| self.db.begin_write())?);
         // Counted here rather than at any one caller, so the guard that a
         // window of documents already held opens no write transaction is an
         // allowlist: a new replication write path is counted by existing here,
@@ -7493,8 +7495,8 @@ impl Engine {
         let io = |e: String| {
             redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(e)))
         };
-        let mut txn =
-            blocking(|| self.db.begin_write()).map_err(|e| (covered, io(e.to_string())))?;
+        let txn = blocking(|| self.db.begin_write()).map_err(|e| (covered, io(e.to_string())))?;
+        let mut txn = crate::capture::Txn::new(txn);
         txn.set_durability(redb::Durability::Immediate).expect("Immediate is always permitted");
         {
             let mut meta =
@@ -9597,7 +9599,7 @@ impl Engine {
 
     /// Two-sided `buried_here` predicate for compacted swap physicals (write transaction).
     pub(crate) fn is_compacted_buried_in_write(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         db: &str,
         name: &str,
         id: CollectionId,
@@ -11131,10 +11133,7 @@ impl Engine {
         ))
     }
 
-    pub(crate) fn definition_is(
-        txn: &redb::WriteTransaction,
-        read: &CollectionMeta,
-    ) -> Result<bool> {
+    pub(crate) fn definition_is(txn: &crate::capture::Txn, read: &CollectionMeta) -> Result<bool> {
         #[cfg(test)]
         if definition_hooks::never() {
             return Ok(false);
@@ -11513,7 +11512,7 @@ fn decode_origin(bytes: &[u8]) -> Result<Origin> {
 /// version vector (the figure is the vector again). A row is only ever of this member's own origins: only it appends
 /// observations.
 pub(crate) fn note_figure(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     stamp: &Stamp,
     observation: bool,
 ) -> Result<()> {
@@ -11543,7 +11542,7 @@ pub(crate) fn note_figure(
 }
 
 pub(crate) fn raise_version(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
     stamp: &Stamp,
 ) -> Result<bool> {
@@ -11553,7 +11552,7 @@ pub(crate) fn raise_version(
 /// [`raise_version`] for an origin and a position, which is what a vector holds: the table is
 /// keyed by the origin's 34 bytes (node, then epoch).
 pub(crate) fn raise_origin_version(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     table: redb::TableDefinition<&'static [u8], &'static [u8]>,
     origin: Origin,
     hlc: Hlc,
@@ -11729,7 +11728,7 @@ impl Engine {
     /// table is untrusted: `through` is cleared, so the backfill starts from
     /// zero. O(1) in the oplog: two edge reads.
     pub(crate) fn decide_violations_ready(db: &redb::Database) -> Result<bool> {
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         let ready = {
             let oplog = txn.open_table(tables::OPLOG)?;
             let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
@@ -12010,11 +12009,12 @@ pub(crate) fn append_row(
 /// `index::mark_multikey` updates to [`Self::finish`].
 pub(crate) struct BulkWriteTables<'txn> {
     pub(crate) docs: crate::live_count::Docs<'txn>,
-    oplog: redb::Table<'txn, &'static [u8], &'static [u8]>,
-    arrival: redb::Table<'txn, u64, &'static [u8]>,
-    by_stamp: redb::Table<'txn, &'static [u8], u64>,
-    index_entries:
-        Option<crate::walk::WalkTable<'txn, redb::Table<'txn, tables::IndexKey<'static>, ()>>>,
+    oplog: crate::capture::Table<'txn, &'static [u8], &'static [u8]>,
+    arrival: crate::capture::Table<'txn, u64, &'static [u8]>,
+    by_stamp: crate::capture::Table<'txn, &'static [u8], u64>,
+    index_entries: Option<
+        crate::walk::WalkTable<'txn, crate::capture::Table<'txn, tables::IndexKey<'static>, ()>>,
+    >,
     next_arrival_seq: u64,
     held_empty: bool,
     unapplied_empty: bool,
@@ -12642,7 +12642,7 @@ fn release_held(
 ///
 /// A covered mark whose entry is NOT superseded is a genuine gap and stays (and is still asked for). DDL marks are not
 /// touched: a mark whose entry names no document is left to the path that releases it.
-pub(crate) fn drop_superseded_covered_marks(txn: &redb::WriteTransaction) -> Result<usize> {
+pub(crate) fn drop_superseded_covered_marks(txn: &crate::capture::Txn) -> Result<usize> {
     let mut drop_keys: Vec<Vec<u8>> = Vec::new();
     {
         let held = txn.open_table(tables::OPLOG_HELD)?;
@@ -12723,7 +12723,7 @@ pub(crate) fn drop_superseded_covered_marks(txn: &redb::WriteTransaction) -> Res
 /// the receiver of a covered held mark and, in the text of the amendment, by a sender that omits an entry from a window (the
 /// product's sender omits nothing more than before, so only the receiver calls it). Today: a live collection stands under `id`
 /// ([`collection_stands_under`]); from the swap on, one that is not buried joins the question here and nowhere else.
-pub(crate) fn physical_is_alive(txn: &redb::WriteTransaction, id: CollectionId) -> Result<bool> {
+pub(crate) fn physical_is_alive(txn: &crate::capture::Txn, id: CollectionId) -> Result<bool> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     collection_stands_under(&collections, id)
 }
@@ -13253,6 +13253,7 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         let dropped = drop_superseded_covered_marks(&txn).unwrap();
         txn.commit().unwrap();
         assert_eq!(dropped, 0, "a field entry's mark is not dropped by the stamp test");
@@ -13288,9 +13289,16 @@ mod tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
 
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let mut paths = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { dirs.push(path) } else { paths.push(path) }
+            }
+        }
+        for path in paths {
+            let name = path.strip_prefix(&src).unwrap().to_string_lossy().to_string();
             if path.extension().is_none_or(|e| e != "rs") || NO_ENGINE_YET.contains(&name.as_str())
             {
                 continue;
@@ -13594,7 +13602,7 @@ mod tests {
                 // a read transaction called `txn` is not a writer, and
                 // must not buy a write path an exemption.
                 if signature.contains("txn: &WriteTxn")
-                    || signature.contains("txn: &redb::WriteTransaction")
+                    || signature.contains("txn: &crate::capture::Txn")
                 {
                     continue;
                 }

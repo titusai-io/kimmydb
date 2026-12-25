@@ -37,8 +37,9 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use redb::{ReadableTable, Table, WriteTransaction};
+use redb::ReadableTable;
 
+use crate::capture::Table;
 use crate::codec;
 use crate::engine::WriteTxn;
 use crate::error::Result;
@@ -86,13 +87,13 @@ fn counted() {
 }
 
 /// [`tables::LIVE_COUNTS`], open for writing and counted.
-fn open_counts(txn: &WriteTransaction) -> Result<Table<'_, u64, u64>> {
+fn open_counts(txn: &crate::capture::Txn) -> Result<Table<'_, u64, u64>> {
     counted();
     Ok(txn.open_table(tables::LIVE_COUNTS)?)
 }
 
 /// [`tables::LIVE_COUNTS_THROUGH`], open for writing and counted.
-fn open_through(txn: &WriteTransaction) -> Result<Table<'_, &'static str, &'static [u8]>> {
+fn open_through(txn: &crate::capture::Txn) -> Result<Table<'_, &'static str, &'static [u8]>> {
     counted();
     Ok(txn.open_table(tables::LIVE_COUNTS_THROUGH)?)
 }
@@ -610,7 +611,7 @@ pub(crate) fn remove_record(
 /// Called by `WriteTxn::commit` and nowhere else. The three commits that run
 /// before an engine exists (`Engine::open`, the migration, a restore) write
 /// through `live_walk` or not at all.
-pub(crate) fn flush(txn: &WriteTransaction, pending: &Pending) -> Result<()> {
+pub(crate) fn flush(txn: &crate::capture::Txn, pending: &Pending) -> Result<()> {
     // The control writes nothing at all (`--cfg kimmy_bench_no_live_counts`).
     if cfg!(kimmy_bench_no_live_counts) {
         let _ = (txn, pending);
@@ -688,7 +689,7 @@ pub(crate) fn counts_are_current(txn: &redb::ReadTransaction) -> Result<bool> {
 
 /// Record, in the transaction of the write that moved it, that the counts are
 /// kept through `mark` ([`mark_of`], read after the write).
-pub(crate) fn mark_through(txn: &WriteTransaction, mark: &[u8]) -> Result<()> {
+pub(crate) fn mark_through(txn: &crate::capture::Txn, mark: &[u8]) -> Result<()> {
     open_through(txn)?.insert(THROUGH, mark)?;
     Ok(())
 }
