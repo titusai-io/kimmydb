@@ -3960,6 +3960,9 @@ where
                         // round's: it ends the contact quietly (`ProtocolError::Stopping`).
                         Err(e) => return Err(from_storage(e, ProtocolError::Local)),
                     };
+                    // The last row the walk read: another member's, where a full page holds one that landed after `held`
+                    // was read.
+                    let last_read = window.entries.last().map(|entry| entry.stamp);
                     let mut entries: Vec<_> = window
                         .entries
                         .into_iter()
@@ -3982,8 +3985,9 @@ where
                         exhausted,
                         false,
                         // An empty page that is not the end was cut by the budget at
-                        // `passed_through`, the exact last row the walk examined.
-                        window.passed_through.map_or(
+                        // `passed_through`, the exact last row the walk examined, or at
+                        // the page's own last row.
+                        window.passed_through.or(last_read).map_or(
                             crate::catchup::replay_after(window.scanned_to, their_node),
                             |p| replay_position_through(p, their_node),
                         ),
