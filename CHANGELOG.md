@@ -10,12 +10,13 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## 0.73.0 - 2026-12-24
+## 0.73.0 - 2026-12-25
 
 **Read before upgrading**
 
 - **0.73.0 upgrades a 0.72.x, 0.71.x, 0.70.x, 0.69.x, or 0.68.x store in place: stop every member, copy each data directory aside, start every member on 0.73.0. No wipe, no reseed.** Storage schema stays **17**, cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1** (0.68.x performs the schema 16 -> 17 upgrade on startup). Default `storage.durability` remains `"coalesced"`, HNSW `SNAPSHOT_FORMAT` remains **3**, and no configuration keys, error codes, or Prometheus metric names changed. Stop every member before starting them on 0.73.0; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
 - **A read on a peer can go backwards after that peer crashes.** Under the default `coalesced` durability a member now shows a small window of another member's writes just before it has flushed them. If it crashes in that moment, it comes back without them and is sent them again. No acknowledged write is lost, because the member that took it had it on disk before it answered, and change streams, webhooks and durable cursors deliver only what is flushed. This could already happen while another writer was active. `storage.durability = "durable"` rules it out, but every commit then flushes on its own, and concurrent writes are much slower.
+- **Inserts can be somewhat slower on a machine whose CPU goes to sleep between writes.** On the test machine, a laptop processor under the `schedutil` governor, bulk inserts from 32 clients are about 10% slower than on 0.72.0, and so are single inserts on a node with 200 collections. The likely reason is that the node now uses up to 60% less CPU for them, so the CPU sleeps deeper and clocks lower: with the CPU kept busy 0.73.0 is level with 0.72.0 or ahead of it. See [the measurements](docs/benchmarks.md#bulk-inserts-and-a-cpu-that-is-kept-awake).
 
 ### Changed
 
