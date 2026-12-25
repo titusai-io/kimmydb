@@ -691,8 +691,8 @@ origin** (`oplog_collected`), and a peer sends its witnessed vector with
 the peer trails, does it lack something collected? If not, it is served from
 the threshold, however far below the coarse horizon that is — everything under
 it is the peer's own coverage. If so, `BeyondHorizon` as before. A request that
-carries no vector (the replay of the requester's own origin) is judged by the
-threshold alone ([ADR-097](decisions.md)).
+carries no vector (the repair of a collection whose count was found different) is
+judged by the threshold alone ([ADR-097](decisions.md)).
 
 The same per-origin record refines the stale-rejoiner verdict ([ADR-085](decisions.md)):
 a peer trailing this node by more than tombstone retention is named only at an

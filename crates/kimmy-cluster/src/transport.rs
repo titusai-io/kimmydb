@@ -1554,7 +1554,7 @@ where
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
                 // A whole window beside what the requester holds is its replay of its own writes (`replay_own_origin_at`):
-                // a pull takes a partial window, and a digest repair names nothing held.
+                // a pull takes a partial window, and the repair of a count names nothing held.
                 let replay = if partial { None } else { held.as_ref() };
                 if let Some(held) = replay {
                     // Answered of the newest state, flushed or not: nothing asks again once this is all (ADR-303).
