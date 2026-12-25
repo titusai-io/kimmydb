@@ -1402,6 +1402,134 @@ Criterion benchmarks (the 102 `0.71.0` entries plus the 5 new
 
 ---
 
+## 0.73.0 performance baseline
+
+Before-and-after measurements comparing `0.72.0` against `0.73.0` on the same
+machine with identical fixtures, covering the collection lookup from memory
+([ADR-300](decisions.md#adr-300--a-collection-is-found-by-its-id-from-memory-and-background-workers-are-told-which-collections-concern-them)),
+the shared commit of replaces, deletes and one-document updates
+([ADR-301](decisions.md#adr-301--replaces-deletes-and-one-document-updates-share-a-transaction-with-the-writes-waiting-beside-them)),
+the open tables of a replicated run
+([ADR-302](decisions.md#adr-302--a-replicated-run-keeps-its-tables-open-from-one-entry-to-the-next)),
+and the earlier view of a replicated document
+([ADR-303](decisions.md#adr-303--a-peer-shows-a-replicated-document-before-it-flushes-it-and-no-stream-webhook-or-cursor-sees-it-until-then)).
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption, `schedutil` CPU governor, `cargo bench` release profile |
+| Date | 2026-12-24 |
+| Comparison | `0.72.0` (`dd0eb705`) vs `0.73.0` (`26ea25e2`), on the same quiet host, in alternating runs except for the full Criterion suites, which ran once each. Both were driven by the `0.73.0` harnesses |
+| Suites | `kimmyd` (`http`, 10,000 docs, 2 to 6 s/cell after 200 warm-up requests, default `coalesced` durability), `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`) and, for the baseline, `kimmy-vector` (`vector_index`) |
+
+The harness of the `0.72.0` section used the same ids again from one cell to the
+next and counted the inserts that were refused for it, so its write figures at 8
+and 32 clients are too high. This one never sends an id or a body twice and
+counts only what succeeded. Compare the columns here with each other, and not
+with that section.
+
+### HTTP writes
+
+At 32 clients each figure is the median of three runs; at 1 and 8 clients it is
+one run.
+
+| Scenario | Transport | Clients | `0.72.0` req/s | `0.73.0` req/s | Ratio |
+|---|---|---:|---:|---:|---:|
+| `replace one` | Plaintext | 1 / 8 / 32 | 173 / 598 / 998 | 179 / **851** / **1,717** | 1.03× / **1.42×** / **1.72×** |
+| `replace one` | TLS | 1 / 8 / 32 | 177 / 599 / 1,006 | 171 / **826** / **1,681** | 0.97× / **1.38×** / **1.67×** |
+| `replace one`, always the same document | Plaintext | 1 / 8 / 32 | 183 / 613 / 1,020 | 187 / **862** / **1,797** | 1.02× / **1.41×** / **1.76×** |
+| `replace one`, always the same document | TLS | 1 / 8 / 32 | 214 / 603 / 1,026 | 180 / **867** / **1,740** | 0.84× / **1.44×** / **1.70×** |
+| `delete one` | Plaintext | 1 / 8 / 32 | 206 / 768 / 1,375 | 208 / **1,202** / **2,900** | 1.01× / **1.57×** / **2.11×** |
+| `delete one` | TLS | 1 / 8 / 32 | 202 / 758 / 1,369 | 198 / **1,151** / **2,855** | 0.98× / **1.52×** / **2.09×** |
+| three point reads to one replace | Plaintext | 1 / 8 / 32 | 627 / 2,388 / 3,708 | 616 / **2,980** / **5,882** | 0.98× / **1.25×** / **1.59×** |
+| `insert one` | Plaintext | 1 / 8 / 32 | 195 / 714 / 2,604 | 198 / 732 / 2,675 | 1.02× / 1.03× / 1.03× |
+| `insert one` | TLS | 1 / 8 / 32 | 196 / 722 / 2,556 | 200 / 736 / 2,647 | 1.02× / 1.02× / 1.04× |
+| `bulk insert 100` | Plaintext | 1 / 8 / 32 | 98 / 293 / 404 | 100 / 277 / 357 | 1.02× / 0.95× / **0.88×** |
+| `bulk insert 100` | TLS | 1 / 8 / 32 | 95 / 295 / 400 | 97 / 269 / 359 | 1.02× / 0.91× / **0.90×** |
+
+At 32 clients, plaintext, the p99 of `replace one` falls from 42–44 ms to 22–26 ms and that
+of `delete one` from 34–39 ms to 12–15 ms.
+
+Reads at 8 and 32 clients (`point read`, `find` and `count`) are within 5% of
+`0.72.0`. At 1 client, one run each, they range from 0.80× (`count`, plaintext) to
+1.11× (`count`, TLS), and that is about how far two runs of one version differ
+there.
+
+### Bulk inserts, and a CPU that is kept awake
+
+`bulk insert 100` is about a tenth slower here, and the write path is not the
+reason. `0.72.0` spends 3.6 cores on this load and `0.73.0` spends 2.2. The
+difference is what the background workers did for collections that use neither
+vectors nor summaries, and on this machine that work kept the CPU at a high
+clock and out of its deep sleep states. Three observations, 32 clients:
+
+| `bulk insert 100`, plaintext | Runs, req/s |
+|---|---|
+| `0.72.0` | 279, 393, 402, 408, 409 |
+| `0.72.0` with both background workers turned off | 321, 328 |
+| `0.73.0` | 303, 332, 368, 371, 371 |
+| `0.72.0` beside two processes that keep a CPU busy | 300, 372 |
+| `0.73.0` beside two processes that keep a CPU busy | 400, 403 |
+
+Beside the busy processes the other writes gain as well, on both versions:
+`replace one` reaches 1,942 and 2,056 req/s against 1,219 and 1,279, and
+`delete one` 3,328 and 3,569 against 1,633 and 1,764. A server whose CPU
+governor is `performance` should be nearer to those figures; that was not
+measured.
+
+### A node that holds many collections
+
+32 clients, one collection written to, median of three runs:
+
+| Collections | Scenario | `0.72.0` cores | `0.73.0` cores | Cores in the 2 s after, `0.72.0` → `0.73.0` |
+|---:|---|---:|---:|---:|
+| 2 | `insert one` | 1.62 | **1.31** | 0.00 → 0.00 |
+| 2 | `bulk insert 100` | 3.59 | **2.25** | 0.03 → 0.00 |
+| 200 | `insert one` | 3.08 | **1.30** | 0.02 → 0.00 |
+| 200 | `bulk insert 100` | 3.43 | **2.16** | **1.99 → 0.00** |
+
+What a write costs no longer depends on how many collections the node holds,
+and nothing is left to work off when the load ends.
+
+### Three members
+
+Three nodes on one host, their peer traffic over TLS as always; the median of
+six runs with 300 spaced writes in each:
+
+| A write readable on both peers | `0.72.0` p50 / p95 / p99 | `0.73.0` p50 / p95 / p99 |
+|---|---:|---:|
+| after its answer | 8.62 / 10.98 / 12.71 ms | **2.66 / 3.08 / 5.73 ms** |
+| after the request was sent | 13.95 / 17.07 / 19.12 ms | **7.93 / 9.41 / 12.10 ms** |
+
+A member that was killed, and started again 100,000 documents behind, held them
+all after a median of 13.9 s with `0.72.0` (13.5 to 15.0 s) and of **10.9 s**
+with `0.73.0` (10.4 to 12.7 s, and one run of 15.2 s), its start included.
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+**A batch from a peer (`write_path`, 1,024 entries in one commit, 15 trials each):**
+
+| Benchmark | `0.72.0` | `0.73.0` | Ratio |
+|---|---:|---:|---:|
+| `batch_new`, documents new to the node | 27.94 ms (36,650 entries/s) | **14.50 ms (70,620 entries/s)** | **1.93×** |
+| `batch_update`, replacements | 30.58 ms (33,480 entries/s) | **16.74 ms (61,150 entries/s)** | **1.83×** |
+
+The median of a trial was 27.7 to 34.6 ms and 14.2 to 44.1 ms for `batch_new`;
+two of the fifteen trials of `0.73.0` met a stall of the drive.
+
+**These two benchmarks measured nothing from `0.62.0` to `0.72.0`.** They stamped
+their entries 1,000 s ahead of the clock. Since `0.62.0` a node refuses an entry
+of a `document` collection more than
+`storage.max_clock_skew_secs` (300 s) ahead, so every batch was refused, in about
+1.3 ms, and that is what `scripts/bench-baseline.json` held for them. They now
+stay inside the bound and fail unless every entry was written. Their entries in
+the baseline rise from 1.3 ms to 14 to 17 ms for that reason and no other.
+
+`scripts/bench-baseline.json` was refreshed from this run across all 107
+Criterion benchmarks. The vector ones ran on `0.73.0` only, whose search and
+graph code is that of `0.72.0`; each is within 25% of its earlier entry.
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to

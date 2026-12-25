@@ -434,30 +434,53 @@ fn batch_apply(c: &mut Criterion) {
         // One origin for the whole trial: a fresh node id per entry would add a
         // version-vector row per document and measure that instead.
         let origin = NodeId::generate();
-        // Above anything the fixture wrote, so every entry wins its conflict and
-        // the batch does the work a real one does rather than being superseded
-        // and writing nothing.
-        let base = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 1_000_000;
+        let base = above_the_fixture();
         let mut next = 0u64;
         group.bench_function(format!("trial_{trial}"), |b| {
             b.iter(|| {
                 let entries: Vec<OplogEntry> = (0..BATCH)
                     .map(|_| {
                         next += 1;
-                        entry(origin, base + next, coll.id, next as i64)
+                        entry(origin, base, next, coll.id, next as i64)
                     })
                     .collect();
-                black_box(engine.apply_batch(&entries).unwrap())
+                apply(engine, &entries)
             });
         });
     }
     group.finish();
 }
 
-/// A replicated insert of document `id`, stamped at `wall` from `origin`.
-fn entry(origin: NodeId, wall: u64, collection: kimmy_core::CollectionId, id: i64) -> OplogEntry {
+/// Applies a batch, and holds it to having written every entry of it. A batch
+/// that is refused or superseded costs about a millisecond and looks like a fast
+/// one: from 0.62.0, which brought the clock bound to `document` collections, to
+/// 0.72.0 these benchmarks stamped their entries past it, and what they reported
+/// was the refusal.
+fn apply(engine: &Engine, entries: &[OplogEntry]) {
+    let outcome = black_box(engine.apply_batch(entries).unwrap());
+    assert_eq!(outcome.applied, entries.len(), "the batch wrote every entry");
+}
+
+/// A wall clock above anything the fixture wrote, so every entry wins its
+/// conflict, and well inside `storage.max_clock_skew_secs`, past which a node
+/// refuses an entry from a peer.
+fn above_the_fixture() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 60_000
+}
+
+/// A replicated insert of document `id`, the `nth` its `origin` stamped from
+/// `base` on. The stamps count up in the logical half first, so that however many
+/// a run makes, they stay inside the clock bound.
+fn entry(
+    origin: NodeId,
+    base: u64,
+    nth: u64,
+    collection: kimmy_core::CollectionId,
+    id: i64,
+) -> OplogEntry {
+    let stamp = Hlc::new(base + (nth >> 16), nth as u16);
     OplogEntry {
-        stamp: Stamp::new(Hlc::new(wall, 0), origin, Epoch::ZERO),
+        stamp: Stamp::new(stamp, origin, Epoch::ZERO),
         kind: OpKind::Insert,
         collection,
         doc_id: Some(DocId::Int64(id)),
@@ -487,22 +510,22 @@ fn batch_update(c: &mut Criterion) {
         let engine = &store.engine;
         let coll = collection(engine, "batch_update");
         let origin = NodeId::generate();
-        let base = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 1_000_000;
+        let base = above_the_fixture();
 
         // The documents the batch updates, written once at the lowest stamps so
         // that every round after this one out-stamps them and wins.
         let seed: Vec<OplogEntry> =
-            (0..BATCH).map(|i| entry(origin, base + i, coll.id, i as i64)).collect();
-        engine.apply_batch(&seed).unwrap();
+            (0..BATCH).map(|i| entry(origin, base, i, coll.id, i as i64)).collect();
+        apply(engine, &seed);
 
         let mut round = 0u64;
         group.bench_function(format!("trial_{trial}"), |b| {
             b.iter(|| {
                 round += 1;
                 let entries: Vec<OplogEntry> = (0..BATCH)
-                    .map(|i| entry(origin, base + round * BATCH * 2 + i, coll.id, i as i64))
+                    .map(|i| entry(origin, base, round * BATCH + i, coll.id, i as i64))
                     .collect();
-                black_box(engine.apply_batch(&entries).unwrap())
+                apply(engine, &entries);
             });
         });
     }
