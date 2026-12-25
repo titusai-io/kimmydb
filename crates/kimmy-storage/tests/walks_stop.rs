@@ -112,6 +112,10 @@ const STOP_AWARE_WALKS: &[&str] = &[
 /// `(file::function, why it cannot hold a stop up)`.
 const BOUNDED_READS: &[(&str, &str)] = &[
     (
+        "capture/equivalence::CopyTo::table",
+        "a test build's second store, filled from the store of one test; no build that ships has it",
+    ),
+    (
         "capture/txn::Table::range",
         "redb's own range, passed on by the type that every write opens its tables through; it reads no row itself, and what iterates its answer is judged where it does",
     ),

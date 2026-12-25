@@ -652,6 +652,7 @@ impl Engine {
         let mut unkeyed = Vec::new();
         let schema = Engine::schema_for_record(self.db())?;
         let txn = self.begin_write(WriterHolder::Rewind)?;
+        txn.hold_as_barrier(crate::capture::Barrier::Rewind);
         {
             // The loss records parked from the entries this rewind discards are discarded with them.
             crate::loss_pending::remove_above(&txn, until)?;

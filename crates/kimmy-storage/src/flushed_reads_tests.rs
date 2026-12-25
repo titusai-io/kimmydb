@@ -493,6 +493,8 @@ fn the_flushed_state_is_let_go_by_the_disks_answer_and_nothing_is_shown_for_it()
 /// reader that waits for the same lock, for good. Readers all the while, and commits that grow the file each.
 #[test]
 fn a_file_that_grows_in_a_flush_stops_neither_the_flush_nor_a_reader() {
+    // It has a time limit, and writes more than the check reads back in it.
+    crate::capture::equivalence::not_in_this_test();
     let (a, b) = pair(MergePolicy::Document);
     let (done, over) = std::sync::mpsc::channel();
     let grown = std::thread::spawn({

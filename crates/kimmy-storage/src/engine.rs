@@ -443,6 +443,11 @@ pub struct Engine {
     /// (`kimmy_append_only_replicated_mutation_total`): e.g. from a concurrent creation race before options converged.
     /// Per member, since start, in no state and no digest.
     append_only_replicated_mutations: std::sync::atomic::AtomicU64,
+    /// [`Self::records_commits`].
+    records_commits: std::sync::atomic::AtomicBool,
+    /// The second store that every commit of this engine is replayed into and compared with, in a test that asks for it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    capture_check: Option<crate::capture::equivalence::Check>,
     /// The applies in flight that can change the applied register state the observe-only state check hashes
     /// ([`crate::register_detector::ApplyFence`]). In memory only.
     register_apply_fence: crate::register_detector::ApplyFence,
@@ -1582,6 +1587,9 @@ pub(crate) struct WriteTxn<'a> {
     /// An entry appended here is not a document change another member made: a schema change, an observation or
     /// a write of this member's own (of any of its epochs), a snapshot's row.
     not_only_documents: std::sync::atomic::AtomicBool,
+    /// The call that began this transaction, for the report of [`crate::capture::equivalence`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    begun_at: &'static std::panic::Location<'static>,
 }
 
 impl WriteTxn<'_> {
@@ -2007,6 +2015,12 @@ impl WriteTxn<'_> {
             crate::live_count::flush(&txn, &pending)?;
             pending.touched_collections()
         };
+        // The last row is written. Nothing reads the record of them yet but the check of a test build.
+        let captured = txn.take_captured();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let landing = self.engine.landing(captured, self.begun_at);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        drop(captured);
         self.counted_at = Some(std::time::Instant::now());
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Commit);
@@ -2117,6 +2131,10 @@ impl WriteTxn<'_> {
                 } else {
                     e.into()
                 });
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(landing) = landing {
+                landing.landed(&engine.db);
             }
             engine
                 .commits
@@ -2938,6 +2956,8 @@ impl Engine {
             let txn = db.begin_read()?;
             crate::collection_names::CollectionNames::load(&txn.open_table(tables::COLLECTIONS)?)?
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let capture_check = crate::capture::equivalence::Check::asked_for();
         let engine = Self {
             db,
             health,
@@ -3045,6 +3065,12 @@ impl Engine {
             out_swaps: std::sync::atomic::AtomicU64::new(0),
             out_vector_config_discarded: std::sync::atomic::AtomicU64::new(0),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            records_commits: std::sync::atomic::AtomicBool::new(capture_check.is_some()),
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            records_commits: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            capture_check,
             register_apply_fence: crate::register_detector::ApplyFence::default(),
             state_skipped_busy: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6980,6 +7006,47 @@ impl Engine {
         self.writer_hold.reading().is_some_and(|hold| hold.holder == WriterHolder::Expiry)
     }
 
+    /// Whether the rows of each commit are recorded ([`crate::capture`]). Nothing reads the record yet, so this is
+    /// `false` in every build that ships.
+    pub(crate) fn records_commits(&self) -> bool {
+        self.records_commits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record the rows of each commit from here on, or stop.
+    #[cfg(test)]
+    pub(crate) fn record_commits(&self, record: bool) {
+        self.records_commits.store(record, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Check what each commit records from here on, and keep the differences for [`Self::capture_check`].
+    #[cfg(test)]
+    pub(crate) fn check_captures(&mut self) {
+        self.capture_check = Some(crate::capture::equivalence::Check::new(false));
+        self.record_commits(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_check(&self) -> &crate::capture::equivalence::Check {
+        self.capture_check.as_ref().expect("this test checks captures")
+    }
+
+    pub(crate) fn recorded(&self, txn: redb::WriteTransaction) -> crate::capture::Txn {
+        match self.records_commits() {
+            true => crate::capture::Txn::recording(txn, crate::capture::recorder::Recorder::new()),
+            false => crate::capture::Txn::new(txn),
+        }
+    }
+
+    /// The check of what a commit recorded, if this engine makes one ([`crate::capture::equivalence`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn landing(
+        &self,
+        captured: Option<crate::capture::Captured>,
+        begun_at: &'static std::panic::Location<'static>,
+    ) -> Option<crate::capture::equivalence::Landing<'_>> {
+        Some(self.capture_check.as_ref()?.landing(&self.db, captured?, begun_at))
+    }
+
     /// Begin a counted write transaction, held as `holder`.
     ///
     /// Every write an open engine performs goes through here rather than
@@ -6995,12 +7062,14 @@ impl Engine {
     /// span, so that a new write path cannot be added without naming what it
     /// is: the attribution is a compile error to omit, which is the only way
     /// it stays complete (ADR-159).
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub(crate) fn begin_write(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
         self.begin_write_as(holder, Continuing::No)
     }
 
     /// Begin a write transaction on behalf of [`crate::combiner::WriteCombiner`]'s leader.
     /// Honors `write_wait_budget()` without double-counting `active_writers`.
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub(crate) fn begin_write_for_combiner(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
         self.begin_write_as(holder, Continuing::Combiner)
     }
@@ -7015,10 +7084,12 @@ impl Engine {
     /// can be passed over indefinitely. Once it holds the writer it checks
     /// [`Self::is_stopping`], and refuses with [`StorageError::Stopping`],
     /// having written nothing, if the node is past its drain deadline.
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub(crate) fn begin_write_continuing(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
         self.begin_write_as(holder, Continuing::Yes)
     }
 
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub(crate) fn begin_write_as(
         &self,
         holder: WriterHolder,
@@ -7089,7 +7160,7 @@ impl Engine {
             drop(gate);
             return Err(StorageError::Stopping(reason));
         }
-        let mut txn = crate::capture::Txn::new(blocking(|| self.db.begin_write())?);
+        let mut txn = self.recorded(blocking(|| self.db.begin_write())?);
         // Counted here rather than at any one caller, so the guard that a
         // window of documents already held opens no write transaction is an
         // allowlist: a new replication write path is counted by existing here,
@@ -7155,6 +7226,8 @@ impl Engine {
             mutated: std::sync::atomic::AtomicBool::new(false),
             show_early: false,
             not_only_documents: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            begun_at: std::panic::Location::caller(),
         })
     }
 
@@ -7496,7 +7569,7 @@ impl Engine {
             redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(e)))
         };
         let txn = blocking(|| self.db.begin_write()).map_err(|e| (covered, io(e.to_string())))?;
-        let mut txn = crate::capture::Txn::new(txn);
+        let mut txn = self.recorded(txn);
         txn.set_durability(redb::Durability::Immediate).expect("Immediate is always permitted");
         {
             let mut meta =
@@ -7508,8 +7581,17 @@ impl Engine {
                 meta.insert(key, value).map_err(|e| (covered, io(e.to_string())))?;
             }
         }
+        let captured = txn.take_captured();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let landing = self.landing(captured, std::panic::Location::caller());
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        drop(captured);
         gate.commit_from = Some(std::time::Instant::now());
         self.flushed_reads.flushing(|| txn.commit()).map_err(|e| (covered, e))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(landing) = landing {
+            landing.landed(&self.db);
+        }
         self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.flushed_start.fetch_max(started, std::sync::atomic::Ordering::SeqCst);
@@ -13279,11 +13361,12 @@ mod tests {
         // Where a commit happens before or outside an open `Engine`, and so
         // cannot be counted by one. Each is a whole-file exemption because each
         // file's entire job is one of these.
-        const NO_ENGINE_YET: [&str; 4] = [
-            "migrate.rs",   // runs on the raw database during `Engine::open`
-            "live_walk.rs", // the open's rebuild of the counts and digests, in chunks
-            "backup.rs",    // restores into a fresh file that no engine has opened
-            "engine.rs",    // `Engine::open` itself, plus the chokepoint
+        const NO_ENGINE_YET: [&str; 5] = [
+            "capture/equivalence.rs", // a test build's second store, in memory
+            "migrate.rs",             // runs on the raw database during `Engine::open`
+            "live_walk.rs",           // the open's rebuild of the counts and digests, in chunks
+            "backup.rs",              // restores into a fresh file that no engine has opened
+            "engine.rs",              // `Engine::open` itself, plus the chokepoint
         ];
 
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -14034,6 +14117,8 @@ mod tests {
     /// read ahead.
     #[test]
     fn a_purge_chunk_on_a_cold_cache_reads_its_pages_outside_the_writer() {
+        // It counts what is read under the writer.
+        crate::capture::equivalence::not_in_this_test();
         let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(6, Some(512 * 1024));
         let slot = WriterHolder::Drop.slot();
         let before =
@@ -14125,6 +14210,8 @@ mod tests {
     /// with none.
     #[test]
     fn a_purge_chunk_reads_its_index_entries_outside_the_writer_too() {
+        // It counts what is read under the writer.
+        crate::capture::equivalence::not_in_this_test();
         let (engine, id, _dir) =
             a_dropped_indexed_collection_on_a_cold_cache(2, 3, Some(512 * 1024));
         let slot = WriterHolder::Drop.slot();

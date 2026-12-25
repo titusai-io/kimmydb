@@ -3,9 +3,12 @@
 use std::borrow::Borrow;
 use std::ops::{Bound, Deref, DerefMut};
 
+use super::numbers;
+use super::recorder::Recorder;
+use super::{Barrier, Captured};
 use redb::{
     AccessGuard, Key, KeyRange, Range, ReadableTable, ReadableTableMetadata, StorageError,
-    TableDefinition, TableError, TableStats, UntypedTableHandle, Value,
+    TableDefinition, TableError, TableHandle as _, TableStats, UntypedTableHandle, Value,
 };
 
 type Row<'a, K, V> = (AccessGuard<'a, K>, AccessGuard<'a, V>);
@@ -13,11 +16,30 @@ type Row<'a, K, V> = (AccessGuard<'a, K>, AccessGuard<'a, V>);
 /// A write transaction whose tables are opened as [`Table`]s.
 pub(crate) struct Txn {
     txn: redb::WriteTransaction,
+    /// What records the rows written, where anything reads them.
+    recorder: Option<Recorder>,
 }
 
 impl Txn {
     pub(crate) fn new(txn: redb::WriteTransaction) -> Self {
-        Self { txn }
+        Self { txn, recorder: None }
+    }
+
+    /// A transaction that records what is written through it.
+    pub(crate) fn recording(txn: redb::WriteTransaction, recorder: Recorder) -> Self {
+        Self { txn, recorder: Some(recorder) }
+    }
+
+    /// Make this transaction a barrier from here on: nothing more of it is recorded.
+    pub(crate) fn hold_as_barrier(&self, cause: Barrier) {
+        if let Some(recorder) = &self.recorder {
+            recorder.barrier(cause);
+        }
+    }
+
+    /// What was recorded, once the last row is written. `None` for a transaction that records nothing.
+    pub(crate) fn take_captured(&mut self) -> Option<Captured> {
+        self.recorder.take().map(Recorder::finish)
     }
 
     /// Open `table` for reading and writing. As with redb, the table is made if the store has none.
@@ -26,7 +48,14 @@ impl Txn {
         &self,
         table: TableDefinition<K, V>,
     ) -> Result<Table<'_, K, V>, TableError> {
-        Ok(Table { table: self.txn.open_table(table)? })
+        let log = self.recorder.as_ref().and_then(|recorder| {
+            let number = numbers::number_of(table.name());
+            if number.is_none() {
+                recorder.barrier(Barrier::UnnumberedTable);
+            }
+            Some(Log { recorder, table: number? })
+        });
+        Ok(Table { table: self.txn.open_table(table)?, log })
     }
 
     pub(crate) fn list_tables(
@@ -52,6 +81,7 @@ impl Txn {
 
     #[cfg(test)]
     pub(crate) fn delete_table(&self, table: impl redb::TableHandle) -> Result<bool, TableError> {
+        self.hold_as_barrier(Barrier::UnnumberedTable);
         self.txn.delete_table(table)
     }
 }
@@ -96,6 +126,27 @@ impl DerefMut for Unlogged {
 /// A table open in a [`Txn`]. It reads as redb's table does, and writes one row at a time.
 pub(crate) struct Table<'txn, K: Key + 'static, V: Value + 'static> {
     table: redb::Table<'txn, K, V>,
+    log: Option<Log<'txn>>,
+}
+
+/// Where the rows of one table are recorded.
+#[derive(Clone, Copy)]
+struct Log<'txn> {
+    recorder: &'txn Recorder,
+    table: u8,
+}
+
+impl Log<'_> {
+    // Not in line: a write that is not recorded costs one test of an `Option`.
+    #[inline(never)]
+    fn put<K: Value, V: Value>(&self, key: &K::SelfType<'_>, value: &V::SelfType<'_>) {
+        self.recorder.put(self.table, K::as_bytes(key).as_ref(), V::as_bytes(value).as_ref());
+    }
+
+    #[inline(never)]
+    fn delete<K: Value>(&self, key: &K::SelfType<'_>) {
+        self.recorder.delete(self.table, K::as_bytes(key).as_ref());
+    }
 }
 
 impl<K: Key + 'static, V: Value + 'static> Table<'_, K, V> {
@@ -105,7 +156,12 @@ impl<K: Key + 'static, V: Value + 'static> Table<'_, K, V> {
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<Option<AccessGuard<'_, V>>, StorageError> {
-        self.table.insert(key, value)
+        let (key, value) = (key.borrow(), value.borrow());
+        let before = self.table.insert(key, value)?;
+        if let Some(log) = &self.log {
+            log.put::<K, V>(key, value);
+        }
+        Ok(before)
     }
 
     /// Remove `key`, and give back what was there.
@@ -113,29 +169,47 @@ impl<K: Key + 'static, V: Value + 'static> Table<'_, K, V> {
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
     ) -> Result<Option<AccessGuard<'_, V>>, StorageError> {
-        self.table.remove(key)
+        let key = key.borrow();
+        let before = self.table.remove(key)?;
+        // A key that was not there: nothing was written.
+        if let Some(log) = &self.log
+            && before.is_some()
+        {
+            log.delete::<K>(key);
+        }
+        Ok(before)
     }
 
     pub(crate) fn lower_bound_mut<'k>(
         &mut self,
         bound: Bound<impl Borrow<K::SelfType<'k>>>,
     ) -> Result<Cursor<'_, K, V>, StorageError> {
-        Ok(Cursor { cursor: self.table.lower_bound_mut(bound)? })
+        Ok(Cursor { cursor: self.table.lower_bound_mut(bound)?, log: self.log })
     }
 
     pub(crate) fn upper_bound_mut<'k>(
         &mut self,
         bound: Bound<impl Borrow<K::SelfType<'k>>>,
     ) -> Result<Cursor<'_, K, V>, StorageError> {
-        Ok(Cursor { cursor: self.table.upper_bound_mut(bound)? })
+        Ok(Cursor { cursor: self.table.upper_bound_mut(bound)?, log: self.log })
     }
 
     #[cfg(test)]
     pub(crate) fn retain<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
-        keep: F,
+        mut keep: F,
     ) -> Result<(), StorageError> {
-        self.table.retain(keep)
+        let log = self.log;
+        self.table.retain(|key, value| {
+            let gone = log.map(|log| (log, K::as_bytes(&key).as_ref().to_vec()));
+            let kept = keep(key, value);
+            if let Some((log, key)) = gone
+                && !kept
+            {
+                log.recorder.delete(log.table, &key);
+            }
+            kept
+        })
     }
 }
 
@@ -187,6 +261,7 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
 /// A place between two rows of a [`Table`], to store rows in the order of their keys.
 pub(crate) struct Cursor<'a, K: Key + 'static, V: Value + 'static> {
     cursor: redb::CursorMut<'a, K, V>,
+    log: Option<Log<'a>>,
 }
 
 impl<K: Key + 'static, V: Value + 'static> Cursor<'_, K, V> {
@@ -196,7 +271,12 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<'_, K, V> {
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<(), redb::CursorError> {
-        self.cursor.insert_before(key, value)
+        let (key, value) = (key.borrow(), value.borrow());
+        self.cursor.insert_before(key, value)?;
+        if let Some(log) = &self.log {
+            log.put::<K, V>(key, value);
+        }
+        Ok(())
     }
 
     pub(crate) fn close(self) -> Result<(), StorageError> {

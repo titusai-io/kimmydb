@@ -2148,6 +2148,7 @@ impl crate::Engine {
             }
 
             let txn = self.begin_write(WriterHolder::IndexBuild)?;
+            txn.hold_as_barrier(crate::capture::Barrier::IndexBuild);
             // The build reads every document of the collection, so it ends at
             // the stop: a client's build at the drain's deadline, answered
             // `node_stopping` with nothing written; a peer's at the signal, and
@@ -2476,6 +2477,7 @@ impl crate::Engine {
             // every entry of the index in one transaction, so the hold scales
             // with the index and is not judged a wedge (ADR-220).
             let txn = self.begin_write(WriterHolder::IndexDrop)?;
+            txn.hold_as_barrier(crate::capture::Barrier::IndexDrop);
             // The definition written back below was read before the writer
             // (`Engine::definition_is`).
             if !crate::Engine::definition_is(&txn, &read)? {
