@@ -20601,7 +20601,7 @@ The last row belongs to the spawn lint (ADR-184). That walk ends a `#[cfg(test)]
 
 **Decision.** The first I/O error the storage backend returns, of any kind, marks the engine failed, and the daemon stops the process with status 70 so that it is restarted. On restart redb repairs the file before the node serves. This applies the ruling that a poisoned engine exits rather than failing liveness: exiting is the restart that works in every deployment, and compose consumes no health signal. It uses ADR-184's exit path.
 
-- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`).
+- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). One read is left out: the one the drop purger makes around a page it has already read ([ADR-304](#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek)), whose bytes nothing uses.
 - **What reads it:** `Engine::storage_failed`. `/readyz` answers 503 on it before it touches the engine.
 - **What acts on it:** the one reaction `Engine::on_storage_failure` installs. In `kimmyd` that is a structured `ERROR`, a line on stderr, the exit marker `storage_failed` with the call and error as its cause, a flush of both streams, and `exit(70)`. The next start announces the marker at `WARN`.
 - **A repair is logged:** a start that repairs an existing file logs `repairing the database after an unclean stop` and how long the repair took. redb repairs silently otherwise. Since ADR-204 the line also says whether the repair rolled back the latest commit, and `kimmy_store_repairs_total{rolled_back}` counts it.
@@ -20816,7 +20816,8 @@ re-read are exactly as they were, and a write that runs between the read and
 the chunk changes nothing under a dead id. The hold is then the deletes and the
 commit. The purge's total time is unchanged: the same pages are read, one chunk
 at a time, by the purger alone, which is what a purge on a cold cache is bound
-by; what changed is who waits. A cache that has dropped some of them leaves the
+by ([ADR-304](#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek)
+later cut the seeks); what changed is who waits. A cache that has dropped some of them leaves the
 chunk to read the rest in its hold, as it did, at the price of a second pass
 over the rows. The daemon's cache is at least 8 MiB and a chunk's pages are its
 thousand rows' size, and redb's cache is shared between what is read and what
@@ -33761,3 +33762,43 @@ On a disk the flush of the commit is added, one for a run whatever its length, a
 - A window shown early is two commits, its own and the flush's, where a lone one was a single immediate commit.
 - One read transaction is opened for each flush that commits share, and held until the disk has answered it. A commit that lands meanwhile frees fewer of the pages written since the last flush, so a group can use a few more.
 - A read of a document can show a write that a crash of this member takes back until catch-up returns it. It could already do so when another writer was active.
+
+---
+
+## ADR-304 — The drop purger reads the megabyte around a page that took a seek
+
+**Status:** accepted. Amends the 2026-10-01 addendum of [ADR-189](#adr-189--a-collection-drop-is-its-burial-and-one-supervised-task-removes-what-it-held).
+
+**Decision.**
+
+1. **A page read of the purger's read ahead that takes 4 ms or longer is followed by a read of the megabyte of the file around it**, at a multiple of its size and up to the end of the file (`read_around`). What it reads is dropped: the point is that those pages are in the operating system's file cache when the purger comes to them.
+2. **The time of the read decides, and nothing else.** There is no setting and no test for the kind of disk. A page from the file cache takes microseconds, and so does one from an SSD that is not kept waiting, and then nothing more is read. An SSD whose queue is full can pass the 4 ms too: on one NVMe drive none of 39,854 random page reads did while it was idle, and 59 of 11,545 did beside four writers that flushed each write.
+3. **Only the read ahead of a purge chunk does it** (`warm_purge_chunk`). It is outside the writer, serves no request, and is known to need the pages of one collection from first to last. The chunk's hold, requests, streams and a peer's pull read as before.
+4. **An error of that read does not stop the node**, and it ends the reading around for the rest of the chunk. The page the purger asked for was read by then, and the window can hold pages nobody uses. The first I/O error stops the node ([ADR-188](#adr-188--a-storage-engine-that-hits-an-io-error-stops-the-process)), and it should be the error of a page that something needs. That page's own read records it.
+
+**Why.** The read ahead takes the rows in key order, a page at a time. An index's key order is not its order in the file, so with a file cache too small for the store it keeps coming to pages that are no longer cached. Each of those is a seek, and the disk's other work comes between two of them. On a three-member lab, each member limited to 2 GiB with its file cache counted, all on one spinning disk under client writes, a drop of 400,000 documents and their index entries (1,560,002 rows) kept a peer reading for 19 to 21 minutes. The name was created again meanwhile, and the new collection could not appear on that peer until the purge ended.
+
+The pages of one collection lie close together, because they were written together. The purge above read about 115,000 pages out of 1,500 windows of a megabyte, some 75 to each, and a third of the bytes in those windows were its own. A seek costs a spinning disk about as much time as a megabyte read in one piece.
+
+**Measured** on that lab, for the two members that were not the one dropping. Two runs without the change and one with it:
+
+| | Before | After |
+|---|---|---|
+| The whole purge of 1,560,002 rows | 1,297 to 1,411 s | 726 and 779 s |
+| of it reading ahead | 1,154 to 1,261 s | 220 and 261 s |
+| The collection created again appears, after its creation | not within 600 s | 286 and 336 s |
+| Reads from the disk, a member, whole run | 97,000 to 117,000 | 37,000 and 43,000 |
+| Bytes read from the disk, a member, whole run | 1.3 to 1.4 GB | 2.2 and 2.4 GB |
+
+**Alternatives rejected.**
+- *A window of 256 KiB.* On two members in the same run, it read around 5,263 pages where a megabyte read around 1,528, and the purge spent 606 s reading against 213 s.
+- *Several page reads in flight.* The purger learns the next page only by reading up to it, and the number of seeks stays the same.
+- *Reading the window before the page.* It would save the first seek, but every window would be read whether its pages were cached or not, on an SSD too.
+- *A setting for the window.* Nobody could say what to set it to without measuring as above, and it is only used where it helps.
+
+**Costs.**
+- The purge now does its work beside the client writes that used to run ahead of it, and takes more of a disk they share. On the lab, whose three members share one, the slowest client writes during the purge took longer (p99 758 ms, 562 and 643 ms before), and the member that dropped the collection could create it again later (after 443 s, 382 and 408 s before).
+- **More is read from the disk in all**, and most when the file cache holds only a small part of the collection's pages: a window is then pushed out before the purger comes back to it, and is read again. In a simulation from the reads of a real purge (200,000 documents, three indexes), a file cache of a quarter of the span those pages cover read 6.7 to 9.7 GB instead of 138 to 195 MB, in a fifth of the slow reads. At a twentieth of it, with `_id`s in random order, 34.7 GB in two thirds of the slow reads, which would make that purge about a quarter slower. What is read also takes the place of other pages in the file cache.
+- A disk that answers slowly because it is overloaded or throttled, and not because it seeks, is asked for more.
+- A purge of a small collection spread thinly over a large file on a spinning disk reads megabytes for a page or two each, at about one seek more than before for each.
+- 1 MiB of memory is allocated for the length of each such read.

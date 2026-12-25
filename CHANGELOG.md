@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Fixed
+
+- **A dropped collection's rows are removed sooner on a spinning disk ([ADR-304](docs/decisions.md#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek)).** Where a node's file cache was too small for its store, the background removal read the rows one page at a time, each a seek, and a collection created again under the name could not appear on that node until it had ended. When a page takes 4 ms or longer to read, the removal now reads the megabyte of the file around it too. In a three-member lab on one spinning disk, a member's purge of 1.56 million rows took about 750 s instead of 1,300 to 1,400 s. The purge reads more bytes in all and competes more with client writes for the disk: the slowest writes during it (p99) took 758 ms there, 562 to 643 ms before. An SSD rarely takes that long, so little changes there. There is no setting, and nothing changes in the store, the protocol or the configuration.
+
 ## 0.73.0 - 2026-12-25
 
 **Read before upgrading**

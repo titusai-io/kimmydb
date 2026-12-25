@@ -1090,7 +1090,12 @@ it up:
 
 A `wait_ms` that grows is a purge queued behind other writers, and
 `kimmy_write_lock_held_seconds` says which. A `between_ms` that grows is a
-purger that is neither reading nor writing.
+purger that is neither reading nor writing. A `warm_ms` that is most of
+`elapsed_ms` is a purge whose pages the operating system's file cache no longer
+holds, on a disk that is slow to answer, as a spinning disk or an overloaded one
+is. Where a page took 4 ms or longer, the purger also reads the megabyte around
+it ([ADR-304](decisions.md)). More memory for the file cache leaves it less to
+read; a container's memory limit counts its file cache too.
 
 A purge that removes no rows logs no end line. The end line usually comes
 from the purge's last chunk. When an idle wait is the first to find that a

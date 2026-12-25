@@ -10867,6 +10867,10 @@ impl Engine {
         // writer yet: the chunk read its cold pages in the hold, and the stop
         // exited 75 with the store unclosed. A cold pass is up to a thousand
         // page reads, which a stop must not wait out.
+        //
+        // On a disk that seeks, a page the file cache no longer holds brings the
+        // megabyte around it (`read_around`).
+        let _around = crate::read_around::ReadAround::here();
         let txn = self.db.begin_read()?;
         let docs = crate::walk::open_walk_table(
             &txn,
@@ -14045,6 +14049,64 @@ mod tests {
             "the holds read {bytes} bytes of a cold collection: the chunks' pages are read \
              inside the writer"
         );
+    }
+
+    /// **On a disk that seeks, the read ahead reads the pages around each page.**
+    /// With every page the cache does not hold made to cost a seek, a chunk reads
+    /// windows of the file ahead of its hold (ADR-304). A read of the same cold
+    /// rows by anyone else reads none, at the same cost a page.
+    #[test]
+    fn a_purge_chunk_reads_around_a_page_that_took_a_seek_and_other_reads_do_not() {
+        let windows = || crate::read_around::WINDOWS.get();
+        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
+        assert_eq!(windows(), 0);
+        engine.set_test_page_read_delay(crate::read_around::SEEK);
+        assert_eq!(rows_under(&engine, id).0, DROP_PURGE_CHUNK);
+        assert_eq!(windows(), 0, "a scan read around its pages");
+
+        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
+        engine.set_test_page_read_delay(crate::read_around::SEEK);
+        let reads = || crate::hold_meter::test_hooks::BACKEND_CALLS.get()[0];
+        let before = reads();
+        engine.warm_purge_chunk(id).unwrap();
+        let pages = reads() - before;
+        assert!(pages > 0, "the chunk's pages were not cold");
+        assert_eq!(windows(), pages, "a window for each page that took a seek");
+    }
+
+    /// **The hold reads no window.** With a cache too small for the chunk, the hold
+    /// reads again what the cache dropped, at the cost of a seek a page. It holds
+    /// the writer, so it reads those pages and nothing around them (ADR-304).
+    #[test]
+    fn a_purge_chunk_reads_nothing_around_the_pages_it_reads_in_its_hold() {
+        use crate::hold_meter::test_hooks::{BACKEND_CALLS, METERED_CALLS};
+        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(32 * 1024));
+        engine.set_test_page_read_delay(crate::read_around::SEEK);
+        let before = (BACKEND_CALLS.get()[0], METERED_CALLS.get()[0]);
+        assert_eq!(engine.purge_chunk(id).unwrap(), DROP_PURGE_CHUNK);
+        let all = BACKEND_CALLS.get()[0] - before.0;
+        let held = METERED_CALLS.get()[0] - before.1;
+        let windows = crate::read_around::WINDOWS.get();
+        assert!(held > 0, "the hold read nothing, so this shows nothing");
+        assert!(windows > 0, "the read ahead read no window");
+        assert!(
+            windows <= all - held,
+            "{windows} windows for {all} page reads, {held} in the hold"
+        );
+    }
+
+    /// **A window that cannot be read fails nothing** (ADR-304): the page the
+    /// purger asked for was read. The purge goes on, and the store is not taken
+    /// for failed.
+    #[test]
+    fn a_window_that_cannot_be_read_fails_neither_the_purge_nor_the_store() {
+        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
+        engine.set_test_page_read_delay(crate::read_around::SEEK);
+        crate::read_around::FAIL.set(true);
+        assert_eq!(engine.purge_chunk(id).unwrap(), DROP_PURGE_CHUNK);
+        assert_eq!(crate::read_around::WINDOWS.get(), 1, "one error ends it for the chunk");
+        assert!(engine.storage_failed().is_none());
+        assert_eq!(rows_under(&engine, id), (0, 0));
     }
 
     /// **The index entries are read ahead too.** After a collection's documents
