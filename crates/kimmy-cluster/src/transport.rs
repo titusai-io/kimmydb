@@ -1553,6 +1553,27 @@ where
                 write_frame(&mut stream, &Message::Witnessed(witnessed)).await?;
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
+                // A whole window beside what the requester holds is its replay of its own writes (`replay_own_origin_at`):
+                // a pull takes a partial window, and a digest repair names nothing held.
+                let replay = if partial { None } else { held.as_ref() };
+                if let Some(held) = replay {
+                    // Answered of the newest state, flushed or not: nothing asks again once this is all (ADR-303).
+                    let ours = kimmy_storage::blocking(|| engine.newest_figure_vector())
+                        .map_err(|e| from_storage(e, ProtocolError::Local))?;
+                    if !ours.iter().any(|(at, hlc)| at.node == peer && hlc > held.get(at)) {
+                        write_frame(
+                            &mut stream,
+                            &Message::Entries {
+                                entries: Vec::new(),
+                                scanned_to: from,
+                                exhausted: true,
+                                passed_through: None,
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
                 // Tell a peer below the horizon rather than serving it what is
                 // left: it would apply that, advance its version vector, and
                 // never learn what had been collected. Judged per origin when
@@ -1606,7 +1627,16 @@ where
                     // mid-walk waits on the start line instead of guessing from
                     // which connections are open.
                     let _walk = ServeWalk::begin(peer);
-                    engine.serve_entries_to_peer(from, limit, held.as_ref(), &marked, Some(budget))
+                    match replay {
+                        Some(held) => engine.serve_replay_to_peer(from, limit, held, budget),
+                        None => engine.serve_entries_to_peer(
+                            from,
+                            limit,
+                            held.as_ref(),
+                            &marked,
+                            Some(budget),
+                        ),
+                    }
                 }) {
                     Ok(window) => window,
                     // The walk ended at this node's stop, so it can close its
@@ -3120,12 +3150,8 @@ where
 {
     let me = engine.node_id();
     let mut from = catch_up.replay_from(their_node, me);
-    // The peer holds nothing of this member's node after where the replay starts:
-    // nothing of ours that this store lacks.
-    if !holds_after(theirs, from) {
-        catch_up.replay_finished(their_node);
-        return Ok(());
-    }
+    // Asked whatever `theirs` says: it names what the peer has flushed, and the peer may hold more of this member's writes
+    // than that (ADR-303). One that holds nothing more says so without a walk.
     let mut limit = MAX_BATCH;
     loop {
         // Everything of every other origin is "held", so the peer's walk passes
@@ -3850,7 +3876,8 @@ pub(crate) enum ReplayServed {
 /// pages, each answered by an ack, until the peer has all of them, a page cap, the
 /// time box, a stall (which the ordinary pull must first clear) or a stop.
 ///
-/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`.
+/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`. It reads the newest state, flushed or not
+/// (ADR-303): the peer keeps what it is sent, and its next write, stamped above, would cover for good what was left out.
 /// The cursor is this member's own last-sent stamp; the ack is a check on it, and
 /// the replay ends for this contact when the ack does not advance it.
 async fn serve_replay<S>(
@@ -3879,7 +3906,8 @@ where
         // the rest unread and uncounted, and the horizon is judged for that origin
         // alone (a peer that lacks another origin's collected entries must not be
         // told the replay is out of reach).
-        let ours = engine.figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
+        let ours =
+            engine.newest_figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
         let mut held = theirs.clone();
         for (origin, _) in ours.iter() {
             // by node across epochs: the peer's lost writes sit in its earlier epochs,
@@ -3920,13 +3948,7 @@ where
                     };
                     let window = match kimmy_storage::blocking(|| {
                         let _walk = ServeWalk::begin(their_node);
-                        engine.serve_entries_to_peer(
-                            from.hlc,
-                            MAX_BATCH,
-                            Some(&held),
-                            &[],
-                            Some(budget),
-                        )
+                        engine.serve_replay_to_peer(from.hlc, MAX_BATCH, &held, budget)
                     }) {
                         Ok(window) => window,
                         // This node's own stop is neither the peer's failure nor the
@@ -14917,9 +14939,23 @@ mod tests {
         for i in 0..50 {
             b.insert(&orders, bson::doc! { "_id": i }).unwrap();
         }
-        // A requester that holds all of it: every row is passed over, and
-        // only the cap can end the walk short of the tail.
+        // A requester that holds all of it but one later write of its own: a
+        // whole window is its replay of those (ADR-303), and one with nothing
+        // to replay is answered without a walk. Every row before that one is
+        // passed over, and only the cap can end the walk short of it.
         let held = b.version_vector().unwrap();
+        let a_dir = tempfile::tempdir().unwrap();
+        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
+        let last = held.iter().map(|(_, hlc)| hlc).max().unwrap();
+        b.apply_batch(&[OplogEntry {
+            stamp: kimmy_core::Stamp::new(Hlc::new(last.wall_ms + 1, 0), a.node_id(), a.epoch()),
+            kind: kimmy_core::OpKind::Insert,
+            collection: orders.id,
+            doc_id: Some(kimmy_core::DocId::Int64(50)),
+            body: Some(bson::serialize_to_vec(&bson::doc! { "_id": 50 }).unwrap()),
+            meta: None,
+        }])
+        .unwrap();
 
         const SECRET: &str = "a-cap-test-secret";
         const BINDING: &[u8] = b"a-cap-test-binding";
@@ -14928,8 +14964,6 @@ mod tests {
             let failures = Arc::clone(&failures);
             Arc::new(move |reason| failures.lock().push(reason))
         };
-        let a_dir = tempfile::tempdir().unwrap();
-        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
         let (mut ours, theirs) = tokio::io::duplex(MAX_FRAME);
         let serving = serve_connection(
             &b,

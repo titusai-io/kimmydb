@@ -713,7 +713,7 @@ fn a_stream_opened_beside_a_swap_that_is_not_flushed_is_of_the_name_before_it() 
 }
 
 /// The same where the swap's commit is its own flush, and takes an earlier landing to the disk with it: it is visible a
-/// moment before it is counted as flushed.
+/// moment before it is counted as flushed, and a stream opened then waits that moment.
 #[test]
 fn a_stream_opened_as_a_swap_becomes_visible_tells_nothing_that_was_staged() {
     use crate::engine::{DurabilityClass, WriterHolder, barrier_hooks};
@@ -739,16 +739,19 @@ fn a_stream_opened_as_a_swap_becomes_visible_tells_nothing_that_was_staged() {
                 let on = beside.flushed_resolve(DB, "orders").unwrap().meta.id;
                 (newest, on, beside.watch(WatchScope::Collection(on), from_the_start()).unwrap())
             });
-            *to.lock() = Some(opened.join().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            *to.lock() = Some((opened.is_finished(), opened));
         });
         window(&engine, std::slice::from_ref(&bind));
     });
     let txn = m.begin_write(WriterHolder::Write).unwrap();
     txn.open_table(crate::tables::META).unwrap().insert("test", [1].as_slice()).unwrap();
     txn.commit().unwrap();
-    let (newest, on, mut stream) = out.lock().take().expect("premise: the swap flushed itself");
+    let (answered, opened) = out.lock().take().expect("premise: the swap flushed itself");
+    assert!(!answered, "CLAIM: no stream is opened between the two");
+    let (newest, on, mut stream) = opened.join().unwrap();
     assert_eq!(newest, CollectionId::derive(DB, FIRST), "premise: the swap is visible");
-    assert_eq!(on, orders_id(), "CLAIM: and not yet what a stream is opened on");
+    assert_eq!(on, newest, "CLAIM: and what a stream is opened on, once it is flushed");
     let (told, _) = one_thread().block_on(all_it_has(&m, &mut stream));
     assert!(!told.contains(&newest), "CLAIM: nothing that was staged is told: {told:?}");
 }

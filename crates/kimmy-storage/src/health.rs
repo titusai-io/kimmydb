@@ -171,6 +171,12 @@ impl StorageHealth {
         self.resized.store(resized, Ordering::SeqCst);
     }
 
+    /// Whether the last call that changed the file resized it.
+    #[cfg(test)]
+    pub(crate) fn resized_last(&self) -> bool {
+        self.resized.load(Ordering::SeqCst)
+    }
+
     /// Whether the commit in progress has attempted a `sync_data`.
     pub(crate) fn synced(&self) -> bool {
         self.synced.load(Ordering::SeqCst)

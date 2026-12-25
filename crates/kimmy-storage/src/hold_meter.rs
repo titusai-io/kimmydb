@@ -755,6 +755,8 @@ pub(crate) struct MeteredBackend {
     /// byte the engine reads or writes passes through this backend, and it
     /// sees each error at the call where redb latches it.
     health: std::sync::Arc<crate::health::StorageHealth>,
+    /// The flushed state kept for the oplog's consumers, let go when a flush is on the disk (ADR-303).
+    kept: std::sync::Weak<crate::flushed_reads::Kept>,
 }
 
 impl MeteredBackend {
@@ -762,8 +764,9 @@ impl MeteredBackend {
         inner: redb::backends::FileBackend,
         lock: crate::store_lock::StoreLock,
         health: std::sync::Arc<crate::health::StorageHealth>,
+        kept: std::sync::Weak<crate::flushed_reads::Kept>,
     ) -> Self {
-        Self { inner, lock, health }
+        Self { inner, lock, health, kept }
     }
 
     /// `call`, with the test switch's injected error ahead of it and any error
@@ -824,12 +827,33 @@ impl redb::StorageBackend for MeteredBackend {
     fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::Sync);
+        // The sync of a file that grew is made with redb's page state locked, so no hook runs in it.
+        #[cfg(test)]
+        let last = self.kept.upgrade().is_some_and(|kept| kept.lets_go_at_this_sync());
+        #[cfg(test)]
+        if last {
+            crate::engine::barrier_hooks::reach(crate::engine::barrier_hooks::Point::Syncing);
+        }
         // Before the call: a commit that attempted a sync and then failed,
         // here or later, may have reached the disk.
         self.health.sync_attempted();
         let synced = self.checked("sync_data", || io(Io::Sync, 0, || self.inner.sync_data()));
+        if synced.is_ok()
+            && let Some(kept) = self.kept.upgrade()
+        {
+            #[cfg(test)]
+            assert!(
+                !(self.health.resized_last() && kept.lets_go_at_this_sync()),
+                "the sync of a file that grew is taken for a commit's last"
+            );
+            kept.synced();
+        }
         #[cfg(test)]
         self.health.note_resize(false);
+        #[cfg(test)]
+        if last {
+            crate::engine::barrier_hooks::reach(crate::engine::barrier_hooks::Point::Synced);
+        }
         synced
     }
 
@@ -838,6 +862,11 @@ impl redb::StorageBackend for MeteredBackend {
         test_hooks::backend_call(Io::Write);
         #[cfg(test)]
         self.health.note_resize(false);
+        if offset == 0
+            && let Some(kept) = self.kept.upgrade()
+        {
+            kept.header_written();
+        }
         self.checked("write", || io(Io::Write, data.len(), || self.inner.write(offset, data)))
     }
 
@@ -1962,7 +1991,7 @@ mod tests {
         let shared = file.try_clone().unwrap();
         let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&shared, &inner).unwrap();
-        let backend = MeteredBackend::new(inner, lock, Default::default());
+        let backend = MeteredBackend::new(inner, lock, Default::default(), Default::default());
         let other = std::fs::File::open(&path).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "held");
         backend.close().unwrap();
