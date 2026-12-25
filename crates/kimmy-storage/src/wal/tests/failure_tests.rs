@@ -65,6 +65,7 @@ fn a_failure_ends_a_wait_for_room() {
         log.append(1, &payload(lsn, 50)).unwrap();
     }
     std::thread::scope(|s| {
+        // UNSUPERVISED: a test's own thread, joined by the scope, so a panic in it fails the test.
         let waiter = s.spawn(|| log.wait_for_room(50, Instant::now() + Duration::from_secs(60)));
         std::thread::sleep(Duration::from_millis(20));
         assert!(!waiter.is_finished());
