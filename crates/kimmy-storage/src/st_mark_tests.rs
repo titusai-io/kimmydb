@@ -1734,11 +1734,9 @@ const THE_NOTE: &str = "note_state_applied(";
 /// holding a replicated apply notes the mark it owes, which the transaction's commit raises.
 #[test]
 fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found: Vec<String> = Vec::new();
     let mut texts: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if path.extension().is_none_or(|e| e != "rs") || name.ends_with("_tests.rs") {
             continue;

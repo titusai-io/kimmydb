@@ -265,9 +265,7 @@ fn a_document_collection_is_written_and_updated_without_a_join_retention() {
 /// are built in one place from the collection's own `R`, so no production code names the library default.
 #[test]
 fn no_production_code_builds_join_options_from_a_local_source() {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "field_write.rs" {
             continue;

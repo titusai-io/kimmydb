@@ -939,10 +939,8 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
             .all(|word| word.starts_with("pub(") || words.contains(&word))
             .then(|| line[before + 3..].split(|c: char| !c.is_alphanumeric() && c != '_').next())?
     }
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name.ends_with("_bench.rs") {
             continue;

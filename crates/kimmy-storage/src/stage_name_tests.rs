@@ -128,11 +128,9 @@ fn the_system_path_that_makes_a_stage_is_not_refused() {
 fn every_local_schema_change_refuses_a_stage_name_before_anything_else() {
     // Every function that guards a local schema change with the own-stamps refusal (U1 (b)) must refuse the stage name FIRST: the
     // name is the whole question, and a state-dependent refusal ahead of it would answer differently on different members.
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut checked = Vec::new();
     let mut offenders = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let file = path.file_name().unwrap().to_string_lossy().to_string();
         if path.extension().is_none_or(|e| e != "rs") || file.ends_with("_tests.rs") {
             continue;

@@ -131,9 +131,7 @@ fn every_file_that_writes_a_document_record_is_a_route_the_audit_names() {
     .into_iter()
     .collect();
     let mut found = std::collections::BTreeSet::new();
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
             continue;

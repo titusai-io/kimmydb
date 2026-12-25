@@ -449,10 +449,8 @@ fn a_state_held_row_is_keyed_by_the_origin_and_survives_a_restore() {
 /// whole stamp). A source guard in the style of `verified.rs`.
 #[test]
 fn no_table_key_is_built_from_a_nodes_bytes_alone() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in crate::source_files::all() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.extension().is_none_or(|e| e != "rs")
             || name.ends_with("_tests.rs")

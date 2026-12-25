@@ -591,10 +591,8 @@ mod tests {
     /// `a_delete_of_a_vector_row_by_name_and_a_replicated_delete_of_it_are_logged_not_recorded` holds that.
     #[test]
     fn every_writer_that_removes_a_row_says_which_case_it_is() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found: Vec<(String, String, usize)> = Vec::new();
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
+        for path in crate::source_files::all() {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             if path.extension().is_none_or(|e| e != "rs") || name.ends_with("_tests.rs") {
                 continue;
@@ -652,10 +650,8 @@ mod tests {
     /// is; and a reason that is never said is not left standing in the list.
     #[test]
     fn every_unnamed_refusal_says_its_reason_somewhere() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut product = String::new();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let path = entry.unwrap().path();
+        for path in crate::source_files::all() {
             let file = path.file_name().unwrap().to_str().unwrap().to_string();
             if !file.ends_with(".rs") || file.ends_with("_tests.rs") || file == "vector_removal.rs"
             {
