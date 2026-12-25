@@ -709,6 +709,16 @@ pub(crate) fn after_attempt(
     budget.map(|(b, floor)| (ExamineBudget { time: b.time.saturating_sub(spent), ..b }, floor))
 }
 
+/// The state a window for a peer is read of (ADR-303).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServedState {
+    /// Every commit in it is flushed, as in the vector this member is known by: a pull keeps nothing above that vector, so an
+    /// entry served from ahead of it is sent for nothing and asked for again.
+    Flushed,
+    /// For a replay of the peer's own writes ([`Engine::serve_replay_to_peer`]).
+    Newest,
+}
+
 impl Engine {
     /// Merge a batch a peer served in answer to `AskEntries`, and record what
     /// the batch proved about coverage.
@@ -1044,7 +1054,17 @@ impl Engine {
         scope: WalkScope,
     ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0);
-        self.entries_for_peer_counting(from, limit, held, marked, scope, &passed, None, None)
+        self.entries_for_peer_counting(
+            from,
+            limit,
+            held,
+            marked,
+            scope,
+            &passed,
+            None,
+            None,
+            ServedState::Flushed,
+        )
     }
 
     /// [`Self::entries_for_peer_holding`], ended by `budget` (ADR-194): a
@@ -1068,6 +1088,7 @@ impl Engine {
             &passed,
             Some(budget),
             Some(ServeWalk::Push),
+            ServedState::Flushed,
         )
     }
 
@@ -1084,7 +1105,17 @@ impl Engine {
         budget: ExamineBudget,
     ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0);
-        self.entries_for_peer_counting(from, limit, held, &[], scope, &passed, Some(budget), None)
+        self.entries_for_peer_counting(
+            from,
+            limit,
+            held,
+            &[],
+            scope,
+            &passed,
+            Some(budget),
+            None,
+            ServedState::Flushed,
+        )
     }
 
     /// [`Self::entries_for_peer_marked`], for a window this node is serving a
@@ -1104,6 +1135,31 @@ impl Engine {
         marked: &[MarkedRange],
         budget: Option<ExamineBudget>,
     ) -> Result<OplogWindow> {
+        self.serve_to_peer(from, limit, held, marked, budget, ServedState::Flushed)
+    }
+
+    /// [`Self::serve_entries_to_peer`] for a replay of the peer's own writes: of the newest state (ADR-303). The peer keeps
+    /// what it is served of its own and asks no more once told that this is all, so what this member shows and has not
+    /// flushed is among it.
+    pub fn serve_replay_to_peer(
+        &self,
+        from: Hlc,
+        limit: usize,
+        held: &VersionVector,
+        budget: ExamineBudget,
+    ) -> Result<OplogWindow> {
+        self.serve_to_peer(from, limit, Some(held), &[], Some(budget), ServedState::Newest)
+    }
+
+    fn serve_to_peer(
+        &self,
+        from: Hlc,
+        limit: usize,
+        held: Option<&VersionVector>,
+        marked: &[MarkedRange],
+        budget: Option<ExamineBudget>,
+        state: ServedState,
+    ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0u64);
         let walk = crate::hold_meter::Scope::walk();
         let walked_from = std::time::Instant::now();
@@ -1117,6 +1173,7 @@ impl Engine {
             &passed,
             budget,
             Some(ServeWalk::Serve),
+            state,
         );
         let walked = walked_from.elapsed();
         let (read, _) = walk.finish();
@@ -1157,6 +1214,7 @@ impl Engine {
         passed: &std::cell::Cell<u64>,
         budget: Option<ExamineBudget>,
         served: Option<ServeWalk>,
+        state: ServedState,
     ) -> Result<OplogWindow> {
         let marked = if held.is_some() { marked } else { &[] };
         let start = marked.iter().map(|span| span.from).fold(from, Hlc::min);
@@ -1178,10 +1236,10 @@ impl Engine {
             }
         };
 
-        // Of flushed state (ADR-303), as the vector this member is known by is: a pull keeps nothing above that vector, so an
-        // entry served from ahead of it is sent for nothing and asked for again. A replay of a peer's own writes does, and
-        // whoever serves one waits for the flush first.
-        let txn = self.consumer_read()?;
+        let txn = match state {
+            ServedState::Flushed => self.consumer_read()?,
+            ServedState::Newest => self.newest_read()?,
+        };
         let mut path = WalkPath::Linear;
         let mut budget = budget;
         if held.is_some() && !crate::watch::serve_walk_forced_linear() {

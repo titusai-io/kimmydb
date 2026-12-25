@@ -55,8 +55,8 @@ struct Slot {
 }
 
 impl Kept {
-    /// The file's header is written. A commit does so once, after its last page and before its last sync. The syncs
-    /// before it are of a file that grew, and redb makes those with its page state locked: a snapshot dropped there would
+    /// The file's header is written. A commit of one phase, as these are, does so once, after its last page and before the
+    /// sync that makes it durable. The syncs before that are of a file that grew, and redb makes those with its page state locked: a snapshot dropped there would
     /// wait for a reader that waits for that lock.
     pub(crate) fn header_written(&self) {
         if self.flushing.swap(false, Ordering::SeqCst) {

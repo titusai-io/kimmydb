@@ -5492,6 +5492,13 @@ impl Engine {
         Self::figure_vector_in(&txn)
     }
 
+    /// [`Self::figure_vector`] of the newest state, for what this member holds of a peer's own writes when it replays them to
+    /// that peer. Never told to a peer.
+    pub fn newest_figure_vector(&self) -> Result<kimmy_core::VersionVector> {
+        let txn = self.newest_read()?;
+        Self::figure_vector_in(&txn)
+    }
+
     /// **The witnessed figure** (ADR-282): the witnessed vector with each of this member's
     /// origins at the figure where [`tables::OPLOG_FIGURE`] holds one and nothing above
     /// [`tables::OPLOG_VERSIONS`] was witnessed, so that it stands on no local observation.
@@ -13411,6 +13418,7 @@ mod tests {
                 "exempt: see `every_acquisition_of_the_writer_gate_is_a_measured_hold`",
             ),
             ("try_raw_gate_for_test", "exempt: a test's raw look at the gate"),
+            ("allocated_pages_for_test", "exempt: a test's count of pages"),
             ("writer_gate_acquisitions", "exempt: the test counter"),
             ("writer_gate_offers", "exempt: the test counter of offers"),
         ];
@@ -13462,6 +13470,8 @@ mod tests {
             "decide_violations_ready",
             "begin_write_as",
             "flush_holding_with",
+            // a test's count of pages: it takes the gate itself, and aborts
+            "allocated_pages_for_test",
         ];
         let raw = mentions(".begin_write()");
         for (name, code) in &raw {

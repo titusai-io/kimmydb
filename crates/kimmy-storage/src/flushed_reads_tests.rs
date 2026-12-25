@@ -856,7 +856,8 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("violations_table.rs", "violations_backfill_scan"),
     ];
     // Between members. The digests and register states compared are of the newest state: a comparison that differs is asked
-    // again. The vector a member is known by, its figure, and the window a peer is served are not among them: they are flushed.
+    // again. The vector a member is known by, its figure, and the window a pull is served are not among them: they are flushed.
+    // A replay of a peer's own writes is: it is told once that this is all, and keeps what it is served.
     const BETWEEN_MEMBERS: &[(&str, &str)] = &[
         ("digest_probe.rs", "digest_answer"),
         ("digest_probe.rs", "digest_marks"),
@@ -866,6 +867,8 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("register_detector.rs", "register_detector_finding"),
         ("register_detector.rs", "register_detector_reply_with_state"),
         ("engine.rs", "count_probe_reading"),
+        ("engine.rs", "newest_figure_vector"),
+        ("sync.rs", "entries_for_peer_counting"),
         ("sync.rs", "held_marks_covered_by"),
         ("watch.rs", "read_oplog_budgeted"),
     ];

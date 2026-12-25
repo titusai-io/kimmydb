@@ -1399,11 +1399,6 @@ where
                 // (ADR-213), so the echo on the reply names what is held.
                 if let Some(members) = members {
                     if let Some(facts) = facts {
-                        // A process not heard from before may have been started from an older copy, and judges by the
-                        // vector below whether this member holds writes that it lost.
-                        if members.echo_for(peer).boot != facts.boot {
-                            flushed_for_a_replay(engine)?;
-                        }
                         members.record_peer_facts(
                             peer,
                             facts,
@@ -1558,9 +1553,26 @@ where
                 write_frame(&mut stream, &Message::Witnessed(witnessed)).await?;
             }
             Message::AskEntries { from, limit, held, marked, partial } => {
-                // Only a replay of the peer's own writes asks for a whole window: every pull takes a partial one.
-                if !partial {
-                    flushed_for_a_replay(engine)?;
+                // A whole window beside what the requester holds is its replay of its own writes (`replay_own_origin_at`):
+                // a pull takes a partial window, and a digest repair names nothing held.
+                let replay = if partial { None } else { held.as_ref() };
+                if let Some(held) = replay {
+                    // Answered of the newest state, flushed or not: nothing asks again once this is all (ADR-303).
+                    let ours = kimmy_storage::blocking(|| engine.newest_figure_vector())
+                        .map_err(|e| from_storage(e, ProtocolError::Local))?;
+                    if !ours.iter().any(|(at, hlc)| at.node == peer && hlc > held.get(at)) {
+                        write_frame(
+                            &mut stream,
+                            &Message::Entries {
+                                entries: Vec::new(),
+                                scanned_to: from,
+                                exhausted: true,
+                                passed_through: None,
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
                 }
                 // Tell a peer below the horizon rather than serving it what is
                 // left: it would apply that, advance its version vector, and
@@ -1615,7 +1627,16 @@ where
                     // mid-walk waits on the start line instead of guessing from
                     // which connections are open.
                     let _walk = ServeWalk::begin(peer);
-                    engine.serve_entries_to_peer(from, limit, held.as_ref(), &marked, Some(budget))
+                    match replay {
+                        Some(held) => engine.serve_replay_to_peer(from, limit, held, budget),
+                        None => engine.serve_entries_to_peer(
+                            from,
+                            limit,
+                            held.as_ref(),
+                            &marked,
+                            Some(budget),
+                        ),
+                    }
                 }) {
                     Ok(window) => window,
                     // The walk ended at this node's stop, so it can close its
@@ -3129,12 +3150,8 @@ where
 {
     let me = engine.node_id();
     let mut from = catch_up.replay_from(their_node, me);
-    // The peer holds nothing of this member's node after where the replay starts:
-    // nothing of ours that this store lacks.
-    if !holds_after(theirs, from) {
-        catch_up.replay_finished(their_node);
-        return Ok(());
-    }
+    // Asked whatever `theirs` says: it names what the peer has flushed, and the peer may hold more of this member's writes
+    // than that (ADR-303). One that holds nothing more says so without a walk.
     let mut limit = MAX_BATCH;
     loop {
         // Everything of every other origin is "held", so the peer's walk passes
@@ -3854,21 +3871,13 @@ pub(crate) enum ReplayServed {
     OutOfStep,
 }
 
-/// Wait for the flush of what this member shows and has not flushed, before it tells a peer what it holds of that peer's
-/// own writes (ADR-303). A peer is told of flushed writes only, and an ordinary pull asks again for the rest. A replay
-/// does not: "that is all" ends it, and the peer's next write, stamped above, covers what was left out.
-fn flushed_for_a_replay(engine: &Engine) -> Result<(), ProtocolError> {
-    engine
-        .wait_until_what_is_visible_is_flushed()
-        .map_err(|e| from_storage(e, ProtocolError::Local))
-}
-
 /// Serve the replay a peer asked for on this connection (ADR-212's addendum):
 /// the entries this member holds of the **peer's own origin** above `asked`, in
 /// pages, each answered by an ack, until the peer has all of them, a page cap, the
 /// time box, a stall (which the ordinary pull must first clear) or a stop.
 ///
-/// **A read only**, under `kimmy_storage::blocking`, once what this member shows is flushed ([`flushed_for_a_replay`]).
+/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`. It reads the newest state, flushed or not
+/// (ADR-303): the peer keeps what it is sent, and its next write, stamped above, would cover for good what was left out.
 /// The cursor is this member's own last-sent stamp; the ack is a check on it, and
 /// the replay ends for this contact when the ack does not advance it.
 async fn serve_replay<S>(
@@ -3883,8 +3892,6 @@ async fn serve_replay<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // Before the clock starts: the wait is the store's, and no part of what the serve may take.
-    flushed_for_a_replay(engine)?;
     let started = Instant::now();
     let counters = replay_counters();
     let mut from = asked;
@@ -3899,7 +3906,8 @@ where
         // the rest unread and uncounted, and the horizon is judged for that origin
         // alone (a peer that lacks another origin's collected entries must not be
         // told the replay is out of reach).
-        let ours = engine.figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
+        let ours =
+            engine.newest_figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
         let mut held = theirs.clone();
         for (origin, _) in ours.iter() {
             // by node across epochs: the peer's lost writes sit in its earlier epochs,
@@ -3940,13 +3948,7 @@ where
                     };
                     let window = match kimmy_storage::blocking(|| {
                         let _walk = ServeWalk::begin(their_node);
-                        engine.serve_entries_to_peer(
-                            from.hlc,
-                            MAX_BATCH,
-                            Some(&held),
-                            &[],
-                            Some(budget),
-                        )
+                        engine.serve_replay_to_peer(from.hlc, MAX_BATCH, &held, budget)
                     }) {
                         Ok(window) => window,
                         // This node's own stop is neither the peer's failure nor the

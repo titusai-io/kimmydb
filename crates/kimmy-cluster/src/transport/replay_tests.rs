@@ -3524,13 +3524,19 @@ async fn a_later_pass_that_fails_after_its_vectors_keeps_its_own_reads() {
 
 /// C holds a lost write of A in a window that is visible and not flushed (ADR-303). A replay answered without it would
 /// lose it: "that is all" ends the replay, A's next write is stamped above it, and no pull asks for it again. So whichever
-/// member dials, and whether or not C holds others beside it, A has it once the replay is answered.
+/// member dials, and whether or not C holds others beside it, A has it once the replay is answered, and C answers before
+/// its flush: one that waited would keep A for as long as another writer holds the store.
 #[test]
 fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
     // (A dials, C has heard from this run of A before, the others)
-    for (a_dials, heard, others) in
-        [(false, false, 5), (false, false, 0), (true, false, 5), (true, false, 0), (true, true, 5)]
-    {
+    for (a_dials, heard, others) in [
+        (false, false, 5),
+        (false, false, 0),
+        (true, false, 5),
+        (true, false, 0),
+        (true, true, 5),
+        (true, true, 0),
+    ] {
         let what = format!("a_dials={a_dials} heard={heard} others={others}");
         let f = fixture(others, 0);
         // After what C holds of the run that wrote them, and under that run's epoch.
@@ -3538,7 +3544,8 @@ fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
             f.c.version_vector().unwrap().iter().max_by_key(|(_, at)| *at).unwrap();
         let mut late = own_entry(&f, Hlc::new(last.wall_ms + 1, 0), "late");
         late.stamp.epoch = origin.epoch;
-        f.c.set_durability_fixed_window(Duration::from_millis(1_000));
+        // Longer than the replay takes, so what follows is answered with the write unflushed and the flush waiting.
+        f.c.set_durability_fixed_window(Duration::from_millis(3_000));
         let id = kimmy_core::DocId::String("late".into());
         let at_c = f.c.get_collection("shop", "orders").unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -3555,6 +3562,8 @@ fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
                     f.round().await.unwrap();
                 }
             });
+            // On its own round C then applies what it pulls of A, and that waits for its flush.
+            assert!(!a_dials || !lands.is_finished(), "{what}: the answer waits for no flush");
         });
         assert!(f.catch_up.replay_answered(f.c.node_id()), "premise, {what}: answered");
         let at_a = f.a.get_collection("shop", "orders").unwrap();
