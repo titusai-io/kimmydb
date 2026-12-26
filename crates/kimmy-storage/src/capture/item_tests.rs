@@ -171,7 +171,10 @@ fn every_table_of_the_store_has_a_number() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                dirs.push(path);
+                // A directory of tests has tables of its own, which no store has.
+                if !path.ends_with("tests") {
+                    dirs.push(path);
+                }
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().to_string();
