@@ -74,8 +74,9 @@ const POLL: Duration = Duration::from_millis(200);
 /// The backup's META table.
 const T_META: u8 = 1;
 
-/// The backup tags of the documents, the log, its arrival order (by sequence, then by key) and the version vectors.
+/// The backup tags of the documents, the index entries, the log, its arrival order (by sequence, then by key) and the version vectors.
 const T_DOCS: u8 = 4;
+const T_INDEX_ENTRIES: u8 = 5;
 const T_OPLOG: u8 = 6;
 const T_OPLOG_ARRIVAL: u8 = 7;
 const T_OPLOG_ARRIVAL_SEQ: u8 = 8;
@@ -86,19 +87,16 @@ const T_VECTOR_ASIDE: u8 = 26;
 const T_VECTOR_ASIDE_DOCS: u8 = 27;
 
 /// The META rows a start of another build writes on its own, and so the only records of a backup that may differ across
-/// the upgrade: the schema (the upgrade's own mark), the tombstone horizon (which a start under another build than the
-/// one that last wrote the store resets to the start's time; it never lowers), and `durability_flush`, which a node
-/// starting under the default `coalesced` durability (ADR-291) writes on its first barrier flush when upgrading from a
-/// previous release that defaulted to `durable`.
-const MAY_DIFFER: &[(u8, &str)] =
-    &[(T_META, "format_version"), (T_META, "gc:tombstone_horizon"), (T_META, "durability_flush")];
+/// the upgrade: the schema (the upgrade's own mark) and the tombstone horizon (which a start under another build than the
+/// one that last wrote the store resets to the start's time; it never lowers).
+const MAY_DIFFER: &[(u8, &str)] = &[(T_META, "format_version"), (T_META, "gc:tombstone_horizon")];
 
 /// The META rows a restore does not carry: the epoch, which the restored store's first open mints again, and the epoch the
 /// store was founded with (ADR-274).
 const RESTORE_MAY_DIFFER: &[(u8, &str)] = &[(T_META, "epoch"), (T_META, "founding_epoch")];
 
 /// The backup records the steps rewrite, by table tag and key prefix. Each is checked by [`check_steps`]. None: the step to
-/// schema 16 changes no row.
+/// schema 18 changes no row.
 const STEP_CHANGES: &[(u8, &[u8])] = &[];
 
 /// The tables the single node's seed must leave rows in, by backup tag, so that the comparison covers each (vectors are
@@ -458,6 +456,12 @@ impl Node {
             assert!(Instant::now() < deadline, "{} did not stop", self.label);
             std::thread::sleep(POLL);
         }
+    }
+
+    /// End it as a crash would, with nothing closed.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     async fn api(&self) -> Api {
@@ -1098,12 +1102,12 @@ async fn check_step_answers(api: &Api) {
     assert_eq!(
         desc["appendOnly"],
         json!(false),
-        "collections upgraded from schema 16 default to appendOnly: false: {desc}"
+        "collections upgraded from schema 17 keep appendOnly: false: {desc}"
     );
     assert_eq!(
         desc["summary"],
         Value::Null,
-        "collections upgraded from schema 16 default to summary: null: {desc}"
+        "collections upgraded from schema 17 keep summary: null: {desc}"
     );
     let (status, sum_cfg) = api.call("GET", "/v1/db/shop/coll/orders/summary", None).await;
     assert_eq!(status, 200, "GET /summary on upgraded collection: {sum_cfg}");
@@ -1287,6 +1291,41 @@ async fn a_store_and_a_backup_of_the_previous_release_upgrade_with_every_row_kep
     assert_same_answers(&answers_before, &answers(&api).await, "after the restore");
     check_step_answers(&api).await;
     node.stop(&restored);
+}
+
+/// A store that the previous release never closed is upgraded as well, with every write it had answered: the database file is
+/// repaired first, and has no log yet. The start that upgraded it is killed too, and leaves a store that this build opens.
+#[tokio::test]
+#[ignore = "needs the previous release's binary: see the module docs"]
+async fn a_store_the_previous_release_was_killed_on_upgrades_with_every_write_kept() {
+    let (home, node) = Home::new().start(&previous(), "previous").await;
+    let api = node.api().await;
+    seed(&api).await;
+    let (_, before) = api.settled_backup().await;
+    let answers_before = answers(&api).await;
+    check_seed(&answers_before);
+    node.kill();
+    assert_eq!(home.sidecar().0, kimmy_storage::migrate::UPGRADES_FROM);
+    let mut home = home;
+    for label in ["upgraded", "again"] {
+        let (at, node) = home.start(&this_build(), label).await;
+        home = at;
+        let api = node.api().await;
+        assert_same_answers(&answers_before, &answers(&api).await, label);
+        let (_, after) = api.settled_backup().await;
+        assert_eq!(after.node, before.node, "the same node");
+        let index_entries = |of: &Backup| -> Vec<_> {
+            of.records.iter().filter(|(tag, _, _)| *tag == T_INDEX_ENTRIES).cloned().collect()
+        };
+        assert!(index_entries(&before) == index_entries(&after), "{label}: the index entries");
+        // By key: a start of another build changes this member's own document in the node registry.
+        let documents = |of: &Backup| -> Vec<_> {
+            of.records.iter().filter(|(tag, _, _)| *tag == T_DOCS).map(|r| r.1.clone()).collect()
+        };
+        assert!(documents(&before) == documents(&after), "{label}: the documents");
+        node.kill();
+    }
+    assert_eq!(home.sidecar().0, kimmy_storage::migrate::SCHEMA_VERSION);
 }
 
 /// What every member of a converged cluster answers alike: [`probes`], and the writes the cluster test makes on each
