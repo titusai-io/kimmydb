@@ -1596,9 +1596,10 @@ take longer than before, and so does the first start of a store.
 takes a burst quickly and a long load slowly. Rested, it wrote and synced 1 GiB
 at 1.0 GB/s. After hours of these benchmarks it wrote the zeros of a new log at
 27 to 75 MB/s, 41 in the median, and every write figure of both versions fell,
-those of bulk loads the most. So the HTTP tables are of a drive that had rested
-for 12 minutes and then for one minute before each node, and what the tired one
-gave is said beside them. The engine and Criterion runs had only seconds of
+those of bulk loads the most. So the HTTP tables are of a drive that had
+rested for 4 to 12 minutes, and for one minute before each run. The second node
+of a run (TLS, or 200 collections) had no rest of its own. What the tired drive
+gave is said beside the tables. The engine and Criterion runs had only seconds of
 rest, for both versions alike. Compare the columns with each other, and not with
 another section.
 
@@ -1673,7 +1674,8 @@ On the tired drive the other writes were faster than on `0.73.1` too, by 1.2 to
 one` over plaintext, 27 to 42 ms before.
 
 Reads (`point read`, `find` and `count`) at 8 and 32 clients are within 3% of
-`0.73.1`.
+`0.73.1`. At 1 client single runs differ by up to a quarter in both directions:
+`point read` had 9,875 → 7,445 req/s over plaintext and 5,698 → 7,206 over TLS.
 
 With 100,000 documents of 4 KiB, more than the page cache holds, reads are level
 at 8 and 32 clients too, and replacing any one of them is faster: 86 → 277 req/s
@@ -1777,14 +1779,15 @@ one, two, or for `bulk` four, in turns:
 | `put_vectors/chunks/1` | 7.34 ms | **2.40 ms** | 3.1× |
 | `put_vectors/chunks/32` | 16.34 ms | **10.82 ms** | 1.5× |
 
-- **A batch from a peer is as fast or faster.** `batch_new` took 14.6 ms (five trials,
+- **A batch from a peer takes about as long, or less.** `batch_new` took 14.6 ms (five trials,
   14.1 to 22.1) and takes 16.3 ms (13.4 to 17.7), which is level. `batch_update` took
   37.1 ms (16.8 to 39.5) and takes 16.5 ms (13.5 to 18.2); the drive explains part of
   that, since the same benchmark gave 16.7 ms for `0.73.0`.
 - **`bulk_new` is not slower.** The one full run had it at 13.8 ms, 11.3 ms before.
   Three more rounds in turns gave a median of 12.4 ms (8.0 to 25.1) and of 30.7 ms (11.1
   to 42.3) before.
-- **`delete_then_insert/field` looks slower and is not.** A round of it costs more the
+- **`delete_then_insert/field` looks slower and is not.** Criterion has it at 66 → 119 ms
+  with 20 fields and at 110 → 195 ms with 100. A round of it costs more the
   more rounds there were before it on the same document, and the faster version makes
   more of them in the time that Criterion gives. For the same 400 rounds, by hundreds,
   `0.74.0` took 10, 22, 45 and 131 ms for each at 100 fields and `0.73.1` 21, 71, 107
