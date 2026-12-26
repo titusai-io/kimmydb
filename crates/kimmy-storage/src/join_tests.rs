@@ -702,7 +702,9 @@ fn a_create_and_a_drop_at_one_hlc_by_two_origins_end_the_same_on_the_apply_and_t
     let (lo, hi) = if p.node_id() < q.node_id() { (&p, &q) } else { (&q, &p) };
     for create_is_higher in [true, false] {
         let (creator, dropper) = if create_is_higher { (hi, lo) } else { (lo, hi) };
-        let wall = physical_now_ms() + 30;
+        // Above the clock of every member built below, as in `world`: a drop stamped under a member's own creation of the
+        // identity is aimed at an earlier life of it.
+        let wall = physical_now_ms() + 30_000;
         let create = {
             let mut e = index_entry(creator, "orders", "i5", "v", wall);
             e.collection = CollectionId::derive(DB, "orders");
