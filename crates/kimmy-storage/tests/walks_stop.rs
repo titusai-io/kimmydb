@@ -60,6 +60,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // The read ahead of a drop purge chunk, which serves no client: the stop is
     // its error, so the chunk never reaches the writer during the drain.
     "engine::Engine::warm_purge_chunk",
+    "purge_order::Engine::warm_spans",
     // The pass that completes the violations table, which serves no client.
     "violations_table::Engine::violations_backfill_scan",
     // An index build's fill, and every read of an index's entries.
@@ -150,6 +151,14 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "vector_widen_tests::an_unreadable_row_of_the_documents_aside_is_skipped",
         "test code rewriting the documents aside of a store it wrote itself: one document",
+    ),
+    (
+        "leaf_order_tests::a_plan_of_a_range_has_each_of_its_rows_once",
+        "test code reading the index entries of one leaf at a time, in a store it wrote itself",
+    ),
+    (
+        "purge_order_tests::rows",
+        "test code reading every document and index entry of a store it wrote itself, to compare it with another",
     ),
     (
         "commit_log/crash_tests::table",
@@ -737,7 +746,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     ("engine::Engine::list_databases", "the database registry: one row per database"),
     (
-        "engine::Engine::purge_chunk",
+        "engine::Engine::purge_step",
         "one chunk of DROP_PURGE_CHUNK rows, in a write: close_writes bounds it (ADR-192)",
     ),
     ("engine::Engine::read_versions_in", "a version vector: one row per origin"),
@@ -858,7 +867,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "missing::remove_collection_chunk",
-        "at most the purge chunk's rows left over (DROP_PURGE_CHUNK, a thousand, less what the chunk already removed) of one collection, in the one write of `purge_chunk`: close_writes bounds it (ADR-192), and the stop lands between chunks, where `warm_purge_chunk` has read ahead stop-aware",
+        "at most the purge chunk's rows left over (DROP_PURGE_CHUNK, a thousand, less what the chunk already removed) of one collection, in the one write of `purge_step`: close_writes bounds it (ADR-192), and the stop lands between chunks, where `warm_purge_chunk` has read ahead stop-aware",
     ),
     (
         "loss_pending::any",
@@ -891,8 +900,8 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     ),
     (
         "loss_pending::remove_collection_chunk",
-        "at most the purge chunk's removals (what `purge_chunk` has left of DROP_PURGE_CHUNK) of one collection's \
-         parked records, in the one write of `purge_chunk`: close_writes bounds it (ADR-192)",
+        "at most the purge chunk's removals (what `purge_step` has left of DROP_PURGE_CHUNK) of one collection's \
+         parked records, in the one write of `purge_step`: close_writes bounds it (ADR-192)",
     ),
     (
         "loss_pending::Engine::rebuild_loss_pending_if_needed",
