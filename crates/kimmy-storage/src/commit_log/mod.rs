@@ -22,6 +22,8 @@ mod open_tests;
 mod room_tests;
 #[cfg(test)]
 mod shown_tests;
+#[cfg(test)]
+mod tool_tests;
 
 pub(crate) use commit::{CommitLog, number};
 #[cfg(test)]
