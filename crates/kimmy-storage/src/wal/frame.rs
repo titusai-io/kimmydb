@@ -59,8 +59,9 @@ pub(super) struct FrameHeader {
 pub(super) enum Header {
     /// The header of a frame of this run. Its payload is not checked yet.
     Frame(FrameHeader),
-    /// Bytes that begin as a frame of this run does and do not check out: the commit they claim.
-    Broken { lsn: u64 },
+    /// Bytes that begin as a frame of this run does and do not check out: the commit they claim,
+    /// and whether they name the run, which nothing but the log can.
+    Broken { lsn: u64, of_run: bool },
     /// No frame of this run: zeros, the middle of a frame, or a frame of another run.
     Nothing,
     /// A frame of this run in a format this build does not read.
@@ -124,7 +125,7 @@ pub(super) fn read_header(bytes: &[u8], run: &RunId) -> Header {
         return Header::Nothing;
     }
     if !magic || xxh3_64(&bytes[..HEADER_CHECKED]) != u64_at(bytes, HEADER_CHECKED) {
-        return Header::Broken { lsn };
+        return Header::Broken { lsn, of_run };
     }
     if !of_run {
         return Header::Nothing;
@@ -136,7 +137,7 @@ pub(super) fn read_header(bytes: &[u8], run: &RunId) -> Header {
     }
     let durable_through = u64_at(bytes, 32);
     if durable_through >= lsn {
-        return Header::Broken { lsn };
+        return Header::Broken { lsn, of_run };
     }
     Header::Frame(FrameHeader {
         lsn,

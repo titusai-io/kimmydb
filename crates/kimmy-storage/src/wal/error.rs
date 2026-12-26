@@ -24,20 +24,17 @@ pub(crate) enum WalError {
     Io { call: &'static str, file: String, source: io::Error },
 
     #[error(
-        "there is no room for the commit log: it needs {} MiB in the data directory, beside the \
-         log of the last start, which is removed once the new one is in use",
+        "there is no room for the commit log: it needs {} MiB in the data directory",
         needed.div_ceil(1 << 20)
     )]
     NoSpace { needed: u64 },
 
     /// The frame may be on the disk or not, and the next start may apply it.
-    #[error(
-        "the commit log could not be written, so it is not known whether this commit is kept: {0}"
-    )]
+    #[error("the commit log failed, so it is not known whether this commit is kept: {0}")]
     AppendFailed(String),
 
     /// An earlier write of the log failed. Nothing of this one was written.
-    #[error("the commit log takes no more commits, because an earlier write to it failed: {0}")]
+    #[error("the commit log takes no more commits, because it has failed: {0}")]
     Poisoned(String),
 
     /// The ring has no room before a checkpoint gives some back. Nothing was written, and the log
@@ -50,8 +47,9 @@ pub(crate) enum WalError {
     #[error("a frame of {bytes} bytes is over the commit log's limit of {limit}")]
     TooLarge { bytes: usize, limit: usize },
 
-    /// A barrier committed under another number than the log had for it.
-    #[error("the commit log is at commit {expected}, and a commit was made as number {given}")]
+    /// The database file and the log do not agree on how many commits there are. Nothing of this
+    /// one was written, and the log takes no other.
+    #[error("the commit log expects commit {expected}, and was given commit {given}")]
     WrongNumber { expected: u64, given: u64 },
 
     #[error(
@@ -84,10 +82,10 @@ pub(crate) enum WalError {
     SegmentLength { file: String, found: u64, expected: u64 },
 
     #[error(
-        "the commit log's file {file} is from another point in time than the files beside it: \
-         it holds part {found} of the log where part {expected} belongs. {}", remedy!()
+        "the commit log's file {file} is from another point in time than the files beside it, or \
+         its first block was not written when the disk said that it was. {}", remedy!()
     )]
-    SegmentStale { file: String, found: u64, expected: u64 },
+    SegmentStale { file: String },
 
     #[error(
         "the commit log's file {file} is in format {found}, which this build does not read: it \

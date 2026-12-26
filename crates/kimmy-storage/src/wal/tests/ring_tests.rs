@@ -12,7 +12,7 @@ fn a_ring_goes_around_and_old_frames_behind_its_end_are_not_read() {
     let mut stale_after_end = 0;
     for lsn in 1..=120u64 {
         let size = |lsn: u64| sizes[(lsn % 7) as usize];
-        assert_eq!(log.append(2, &payload(lsn, size(lsn))).unwrap(), lsn);
+        assert_eq!(log.push(2, &payload(lsn, size(lsn))).unwrap(), lsn);
         let applied = log.state().released;
         let (read, torn) = read(&disk, &run, applied).unwrap();
         assert_eq!(torn, None, "after {lsn}");
@@ -45,10 +45,10 @@ fn the_state_says_what_a_checkpoint_would_free() {
     let block = BLOCK as u64;
     let empty = LogState { next_lsn: 1, durable: 0, released: 0, held: 0, capacity: 15 * block };
     assert_eq!(log.state(), empty);
-    log.append(1, &payload(1, 5000)).unwrap();
-    log.append(1, &payload(2, 50)).unwrap();
+    log.push(1, &payload(1, 5000)).unwrap();
+    log.push(1, &payload(2, 50)).unwrap();
     assert_eq!(log.state().held, 4 * block);
-    log.append(1, &payload(3, 5000)).unwrap();
+    log.push(1, &payload(3, 5000)).unwrap();
     assert_eq!(log.state().held, 7 * block);
     log.release(1);
     assert_eq!(log.state().held, 7 * block, "commit 2 is in the first segment");
@@ -69,19 +69,19 @@ fn a_full_log_takes_nothing_until_a_release() {
     let disk = Disk::default();
     let (log, run) = new_log(&disk, SMALL);
     for lsn in 1..=12 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
     let full = disk.now();
     log.release(3);
     for _ in 0..2 {
-        assert!(matches!(log.append(1, b"one more"), Err(WalError::Full)));
+        assert!(matches!(log.push(1, b"one more"), Err(WalError::Full)));
     }
     assert!(!log.wait_for_room(8, Instant::now()).unwrap());
     assert_eq!(disk.now(), full);
-    assert_eq!(log.next_lsn(), 13);
+    assert_eq!(log.state().next_lsn, 13);
     log.release(4);
     assert!(log.wait_for_room(8, Instant::now()).unwrap());
-    assert_eq!(log.append(1, b"one more").unwrap(), 13);
+    assert_eq!(log.push(1, b"one more").unwrap(), 13);
     let (read, _) = read(&disk, &run, 4).unwrap();
     assert_eq!(read.iter().map(|f| f.0).collect::<Vec<_>>(), (5..=13).collect::<Vec<_>>());
 }
@@ -93,31 +93,60 @@ fn a_barrier_takes_a_number_and_empties_the_log() {
     let disk = Disk::default();
     let (log, run) = new_log(&disk, SMALL);
     for lsn in 1..=12 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
-    assert!(matches!(log.append(1, b"x"), Err(WalError::Full)));
-    assert_eq!(log.next_lsn(), 13);
+    assert!(matches!(log.push(1, b"x"), Err(WalError::Full)));
+    assert_eq!(log.state().next_lsn, 13);
     log.barrier(13).unwrap();
     assert_eq!((log.state().held, log.state().durable, log.state().released), (0, 13, 13));
-    assert_eq!(log.append(1, b"x").unwrap(), 14);
+    assert_eq!(log.push(1, b"x").unwrap(), 14);
     assert_eq!(read(&disk, &run, 13).unwrap().0, vec![(14, b"x".to_vec())]);
 }
 
-/// The database file holds a number that is not the log's. Nothing can be trusted after that.
+/// The log was not told of a barrier, or was given a number of its own making. A frame under a
+/// number that is taken would be left out by replay, so nothing is written; and since nothing can
+/// be written from now on, the process is told to stop.
 #[test]
-fn a_barrier_of_another_number_ends_the_log() {
-    let (log, _) = new_log(&Disk::default(), SMALL);
-    log.append(1, b"x").unwrap();
+fn a_commit_under_another_number_is_refused_before_it_is_written() {
+    for given in [1, 3] {
+        let disk = Disk::default();
+        let health = health();
+        let base = NoLogNeeded::marked(0);
+        let dir = Arc::new(disk.clone());
+        let log = prepare(dir, Arc::clone(&health), SMALL, STORE, base).unwrap().committed();
+        log.append(1, 1, b"x").unwrap();
+        let before = disk.now();
+        let wrong = log.append(given, 1, b"x").unwrap_err();
+        assert!(matches!(wrong, WalError::WrongNumber { expected: 2, .. }), "{wrong}");
+        assert!(matches!(crate::StorageError::from(wrong), crate::StorageError::Transaction(_)));
+        assert_eq!(disk.now(), before);
+        assert_eq!(health.failed().unwrap().call, "wal_number");
+        assert!(matches!(log.append(2, 1, b"x"), Err(WalError::Poisoned(_))));
+    }
+}
+
+/// The same of a barrier. Its commit is in the database file by then, so the client is told that
+/// the outcome is unknown and not that it failed.
+#[test]
+fn a_barrier_of_another_number_stops_the_process() {
+    let health = health();
+    let base = NoLogNeeded::marked(0);
+    let dir = Arc::new(Disk::default());
+    let log = prepare(dir, Arc::clone(&health), SMALL, STORE, base).unwrap().committed();
+    log.append(1, 1, b"x").unwrap();
     let wrong = log.barrier(3).unwrap_err();
-    assert!(matches!(wrong, WalError::WrongNumber { expected: 2, given: 3 }), "{wrong}");
-    assert!(matches!(log.append(1, b"x"), Err(WalError::Poisoned(_))));
+    assert!(wrong.to_string().contains("expects commit 2, and was given commit 3"), "{wrong}");
+    let answer = crate::StorageError::from(wrong);
+    assert!(matches!(answer, crate::StorageError::OutcomeUnknown(_)), "{answer:?}");
+    assert_eq!(health.failed().unwrap().call, "wal_number");
+    assert!(matches!(log.append(2, 1, b"x"), Err(WalError::Poisoned(_))));
 }
 
 #[test]
 fn a_wait_for_room_ends_at_the_release() {
     let (log, _) = new_log(&Disk::default(), SMALL);
     for lsn in 1..=12 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
     std::thread::scope(|s| {
         // UNSUPERVISED: a test's own thread, joined by the scope, so a panic in it fails the test.
@@ -139,40 +168,92 @@ fn a_payload_over_the_limit_is_refused_and_the_longest_one_fits_an_empty_segment
     let disk = Disk::default();
     let (log, run) = new_log(&disk, shape);
     let longest = payload(1, 4 * BLOCK - 64);
-    assert_eq!(log.append(1, &longest).unwrap(), 1);
-    let refused = log.append(1, &payload(2, longest.len() + 1)).unwrap_err();
+    assert_eq!(log.push(1, &longest).unwrap(), 1);
+    let refused = log.push(1, &payload(2, longest.len() + 1)).unwrap_err();
     assert!(matches!(refused, WalError::TooLarge { .. }), "{refused}");
-    assert_eq!(log.append(1, b"").unwrap(), 2);
+    assert_eq!(log.push(1, b"").unwrap(), 2);
     assert_eq!(read(&disk, &run, 0).unwrap().0, vec![(1, longest), (2, vec![])]);
 }
 
-/// A run that follows another starts after its last commit, in segments of its own, and the old
-/// ones stay until the caller has committed the new run.
+/// The next run on this disk, which starts after commit `last`.
+fn next_run(disk: &Disk, shape: Shape, last: u64) -> (Log, RunId) {
+    let base = NoLogNeeded::marked(last);
+    let prepared = prepare(Arc::new(disk.clone()), health(), shape, STORE, base).unwrap();
+    let run = *prepared.run();
+    (prepared.committed(), run)
+}
+
+/// A run writes over the ring of the one before it. That one's frames stay where they are, whole
+/// and with numbers that follow, and are no part of the new log.
 #[test]
-fn the_old_run_stays_until_the_new_one_is_committed() {
+fn a_ring_is_used_again_by_the_next_run() {
     let disk = Disk::default();
-    let (log, old) = new_log(&disk, SMALL);
-    for lsn in 1..=5 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+    let (log, mut old) = new_log(&disk, SMALL);
+    for lsn in 1..=11 {
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
-    let dir: Arc<dyn WalDir> = Arc::new(disk.clone());
-    let next = |current: &RunId| {
-        prepare(Arc::clone(&dir), health(), SMALL, STORE, Some(current), 5).unwrap()
-    };
-    // Two starts that failed before the commit leave one spare ring, and not two.
-    let _failed = next(&old);
-    let _failed = next(&old);
-    assert_eq!(disk.now().len(), 6);
-    assert_eq!(read(&disk, &old, 0).unwrap().0.len(), 5);
-    let prepared = next(&old);
-    let new = *prepared.run();
-    assert_ne!(new, old);
-    assert_eq!(read(&disk, &new, 5).unwrap(), (vec![], None));
-    let log = prepared.committed().unwrap();
-    assert_eq!(disk.now().len(), 3);
-    assert!(matches!(read(&disk, &old, 0), Err(WalError::OtherRun)));
-    assert_eq!(log.append(1, b"six").unwrap(), 6);
-    assert_eq!(read(&disk, &new, 5).unwrap().0, vec![(6, b"six".to_vec())]);
+    let made = disk.calls().iter().filter(|c| **c == Call::Allocate).count();
+    // Each run starts where a crash cut the one before it to a few commits.
+    for last in [2, 1, 3] {
+        let (log, run) = next_run(&disk, SMALL, last);
+        assert_ne!(run, old);
+        assert!(matches!(read(&disk, &old, 0), Err(WalError::OtherRun)));
+        assert_eq!(read(&disk, &run, last).unwrap(), (vec![], None));
+        for lsn in last + 1..=last + 6 {
+            assert_eq!(log.push(1, &payload(lsn + 100, 60)).unwrap(), lsn);
+            let (read, torn) = read(&disk, &run, last).unwrap();
+            assert_eq!(torn, None);
+            assert_eq!(read.last(), Some(&(lsn, payload(lsn + 100, 60))));
+            assert_eq!(read.len() as u64, lsn - last);
+        }
+        old = run;
+    }
+    assert_eq!(disk.calls().iter().filter(|c| **c == Call::Allocate).count(), made);
+}
+
+/// A ring that is not whole, or not of this shape, is removed before another is made.
+#[test]
+fn a_ring_that_cannot_be_used_again_is_replaced() {
+    let (one, two) = ("001.wal", "002.wal");
+    type Spoil = fn(&Disk);
+    let spoilt: [(&str, Spoil); 6] = [
+        ("a file is gone", |d| d.remove("001.wal").unwrap()),
+        ("a header is damaged", |d| d.edit("001.wal", |f| f[30] ^= 1)),
+        ("a file is shorter", |d| d.edit("001.wal", |f| f.truncate(4 * BLOCK))),
+        ("a file is longer", |d| d.edit("001.wal", |f| f.resize(6 * BLOCK, 0))),
+        ("a file is empty", |d| d.edit("001.wal", Vec::clear)),
+        ("there is a file too many", |d| drop(d.create("003.wal").unwrap())),
+    ];
+    for (what, spoil) in spoilt {
+        let disk = Disk::default();
+        let (log, _) = new_log(&disk, SMALL);
+        log.push(1, &payload(1, 50)).unwrap();
+        spoil(&disk);
+        // The old one is gone before the first byte of the new one is written.
+        disk.fail(Call::Allocate, 0, libc::ENOSPC);
+        let base = NoLogNeeded::marked(1);
+        let failed = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).err();
+        assert!(matches!(failed, Some(WalError::NoSpace { .. })), "{what}");
+        assert!(disk.now().values().all(Vec::is_empty), "{what}");
+        disk.heal();
+        let (log, run) = next_run(&disk, SMALL, 1);
+        let now = disk.now();
+        assert_eq!(now.len(), 3, "{what}");
+        assert!(now[one][BLOCK..].iter().chain(&now[two][BLOCK..]).all(|b| *b == 0), "{what}");
+        log.push(1, b"x").unwrap();
+        assert_eq!(read(&disk, &run, 1).unwrap().0, vec![(2, b"x".to_vec())], "{what}");
+    }
+    for shape in
+        [Shape { segments: 2, ..SMALL }, Shape { segment_bytes: 6 * BLOCK as u64, ..SMALL }]
+    {
+        let disk = Disk::default();
+        let _ = new_log(&disk, SMALL);
+        let (log, run) = next_run(&disk, shape, 0);
+        assert_eq!(disk.now().len(), shape.segments as usize);
+        assert!(disk.now().values().all(|f| f.len() as u64 == shape.segment_bytes));
+        log.push(1, b"x").unwrap();
+        assert_eq!(read(&disk, &run, 0).unwrap().0.len(), 1);
+    }
 }
 
 /// The shape is read from the log, so a build with other constants reads it.
@@ -182,7 +263,7 @@ fn a_log_of_another_shape_is_read() {
     let shape = Shape { segment_bytes: 3 * BLOCK as u64, segments: 5, max_payload: 100 };
     let (log, run) = new_log(&disk, shape);
     for lsn in 1..=9 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
     assert_eq!(read(&disk, &run, 0).unwrap().0.len(), 9);
 }

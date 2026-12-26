@@ -27,9 +27,22 @@ fn health() -> Arc<StorageHealth> {
 
 /// A log on an empty disk, and its run.
 fn new_log(disk: &Disk, shape: Shape) -> (Log, RunId) {
-    let prepared = prepare(Arc::new(disk.clone()), health(), shape, STORE, None, 0).unwrap();
+    let base = NoLogNeeded::marked(0);
+    let prepared = prepare(Arc::new(disk.clone()), health(), shape, STORE, base).unwrap();
     let run = *prepared.run();
-    (prepared.committed().unwrap(), run)
+    (prepared.committed(), run)
+}
+
+/// An append under the number the log expects, for a test that has no store to count by.
+trait Push {
+    fn push(&self, items: u32, payload: &[u8]) -> Result<u64, WalError>;
+}
+
+impl Push for Log {
+    fn push(&self, items: u32, payload: &[u8]) -> Result<u64, WalError> {
+        let lsn = self.state().next_lsn;
+        self.append(lsn, items, payload).map(|()| lsn)
+    }
 }
 
 /// The payload of commit `lsn`, `bytes` long and unlike any other.

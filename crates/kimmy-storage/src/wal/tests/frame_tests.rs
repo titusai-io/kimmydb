@@ -4,7 +4,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::super::frame::{
     FrameHeader, HEADER, Header, encode, encoded, padded, read_header, read_payload,
 };
-use super::super::segment::{First, SegmentHeader, SegmentName};
+use super::super::segment::{First, SegmentHeader, file_name, slot_of};
 use super::*;
 
 const RUN: RunId = RunId(*b"run-of-this-test");
@@ -112,7 +112,10 @@ fn an_unknown_format_or_flag_is_told_from_damage() {
 /// make the log damaged at a commit that never was.
 #[test]
 fn a_frame_that_calls_itself_durable_does_not_check_out() {
-    assert_eq!(read_header(&frame(9, 9, b"payload"), &RUN), Header::Broken { lsn: 9 });
+    assert_eq!(
+        read_header(&frame(9, 9, b"payload"), &RUN),
+        Header::Broken { lsn: 9, of_run: true }
+    );
 }
 
 #[test]
@@ -122,13 +125,11 @@ fn a_run_id_has_no_text() {
 
 #[test]
 fn a_segments_file_name_is_read_back_and_no_other_is() {
-    let name = SegmentName { ring: 12, slot: 3 };
-    assert_eq!(name.file(), "00000012-003.wal");
-    assert_eq!(SegmentName::parse("00000012-003.wal"), Some((name, true)));
-    assert_eq!(SegmentName::parse("00000012-003.wal.new"), Some((name, false)));
-    for other in ["", "db", "12-3.wal", "00000012-003", "00000012-+03.wal", "00000012-003.wal.old"]
-    {
-        assert_eq!(SegmentName::parse(other), None, "{other}");
+    assert_eq!(file_name(3), "003.wal");
+    assert_eq!(slot_of("003.wal"), Some(3));
+    assert_eq!(slot_of("1003.wal"), Some(1003));
+    for other in ["", "db", "3.wal", "003", "+03.wal", "003.wal.old", "0003.wal"] {
+        assert_eq!(slot_of(other), None, "{other}");
     }
 }
 

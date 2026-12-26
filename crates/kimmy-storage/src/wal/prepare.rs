@@ -1,37 +1,61 @@
-//! The segments of a new run, made beside the ones of the run before it.
+//! The ring of a new run.
+//!
+//! It is only made once the database file says that it needs no log, so whatever ring is there
+//! is not needed either: it is used again if it can be, and is otherwise removed before another
+//! is made. Two rings are never on the disk, and a crash anywhere in here leaves a store that
+//! still needs no log.
 
+use std::collections::BTreeSet;
+use std::io;
 use std::sync::Arc;
 
 use super::error::{Result, WalError, checked};
 use super::file::{AlignedBuffer, WalDir, WalFile, refuses_direct};
 use super::log::{Log, slot};
-use super::recover::{first_block, rings};
-use super::segment::{First, RunId, SegmentHeader, SegmentName, StoreId};
+use super::recover::Recovered;
+use super::segment::{First, RunId, SegmentHeader, StoreId, file_name, read_first, slot_of};
 use super::{BLOCK, Shape, WriteMode, frame};
 use crate::health::StorageHealth;
 
-/// A new run whose segments are on the disk and which no store names yet.
-#[must_use = "the segments of the run before are kept until the new run is committed"]
-pub(crate) struct Prepared {
-    dir: Arc<dyn WalDir>,
-    health: Arc<StorageHealth>,
-    run: RunId,
-    log: Log,
-    old: Vec<String>,
+/// That the database file holds every commit and says **durably** that it needs no log.
+pub(crate) struct NoLogNeeded {
+    last_lsn: u64,
 }
 
-/// Make the ring of a new run, whose first commit is the one after `last_lsn`.
-///
-/// `current` is the run the database file names, or `None` if it names none. Its segments stay,
-/// since a crash before the new run is committed needs them again; what an earlier start left
-/// unfinished goes, so that starts that fail one after another do not fill the disk.
+impl NoLogNeeded {
+    /// The database file names no run, because it was closed cleanly, or was marked by a start
+    /// that got no further, or never had a log. `last_lsn` is its last commit.
+    ///
+    /// **It has to be synced since it was opened.** What a process that was killed wrote to it
+    /// can be read before it is on the disk, and a power cut would bring back a database file
+    /// that needs the log which is about to be overwritten.
+    pub(crate) fn marked(last_lsn: u64) -> Self {
+        Self { last_lsn }
+    }
+}
+
+impl Recovered<'_> {
+    /// Every frame is applied, and one durable commit of the database file holds them all and
+    /// says that it needs no log.
+    pub(crate) fn applied(self) -> NoLogNeeded {
+        NoLogNeeded { last_lsn: self.last_lsn() }
+    }
+}
+
+/// A new run whose segments are on the disk and which no store names yet.
+#[must_use = "the log is not used before the new run is committed"]
+pub(crate) struct Prepared {
+    run: RunId,
+    log: Log,
+}
+
+/// Make the ring of a new run, whose first commit is the one after the last of the store.
 pub(crate) fn prepare(
     dir: Arc<dyn WalDir>,
     health: Arc<StorageHealth>,
     shape: Shape,
     store: StoreId,
-    current: Option<&RunId>,
-    last_lsn: u64,
+    store_is: NoLogNeeded,
 ) -> Result<Prepared> {
     assert!(
         shape.segments >= 2
@@ -40,89 +64,100 @@ pub(crate) fn prepare(
         "a commit log of this shape cannot hold its longest frame"
     );
     checked(&health, "wal_make_dir", "", dir.make())?;
-    let (ring, old) = clear(&*dir, &health, current)?;
+    // Also when the directory was there: who made it may not have got to its sync.
+    checked(&health, "wal_sync_dir", "", dir.sync_parent())?;
+    let files = checked(&health, "wal_list", "", dir.list())?;
+    let slots: BTreeSet<u32> = files.iter().filter_map(|f| slot_of(f)).collect();
+    if !reusable(&*dir, &shape, &slots) {
+        for slot in slots {
+            let name = file_name(slot);
+            checked(&health, "wal_remove", &name, dir.remove(&name))?;
+        }
+        checked(&health, "wal_sync_dir", "", dir.sync())?;
+        allocate(&*dir, &health, &shape)?;
+    }
 
     let run = RunId::random();
-    let first = SegmentHeader::first_of_run(store, run, last_lsn + 1, &shape);
-    let mut mode = WriteMode::Direct;
-    let mut slots = Vec::new();
-    let mut block = AlignedBuffer::default();
-    for i in 0..shape.segments {
-        let name = SegmentName { ring, slot: i };
-        let unfinished = name.unfinished();
-        let file = checked(&health, "wal_create", &unfinished, dir.create(&unfinished))?;
+    let first = SegmentHeader::first_of_run(store, run, store_is.last_lsn + 1, &shape);
+    let (mode, slots) = take(&*dir, &health, &first)?;
+    // Of a ring used again too: who made it may not have got to this.
+    checked(&health, "wal_sync_dir", "", dir.sync())?;
+    Ok(Prepared { run, log: Log::new(shape, mode, health, first, slots) })
+}
+
+/// Whether the files are one whole ring of this shape, with every header readable. Of which run
+/// each is does not matter. An error of the disk is an answer too: these files are not needed.
+fn reusable(dir: &dyn WalDir, shape: &Shape, slots: &BTreeSet<u32>) -> bool {
+    slots.iter().copied().eq(0..shape.segments)
+        && slots.iter().all(|slot| match read_first(dir, &file_name(*slot)) {
+            Ok((First::Header(h), _, length)) => {
+                length == shape.segment_bytes
+                    && h.bytes == shape.segment_bytes
+                    && h.segments == shape.segments
+            }
+            _ => false,
+        })
+}
+
+/// Make the files of a ring, full of zeros. No header is written before all of them are on the
+/// disk, so a file with a header has its blocks.
+fn allocate(dir: &dyn WalDir, health: &StorageHealth, shape: &Shape) -> Result<()> {
+    for slot in 0..shape.segments {
+        let name = file_name(slot);
+        let file = checked(health, "wal_create", &name, dir.create(&name))?;
         let allocated = file.allocate(shape.segment_bytes);
-        let full = matches!(&allocated, Err(e) if e.kind() == std::io::ErrorKind::StorageFull);
-        checked(&health, "wal_allocate", &unfinished, allocated).map_err(|e| match full {
+        let full = matches!(&allocated, Err(e) if e.kind() == io::ErrorKind::StorageFull);
+        checked(health, "wal_allocate", &name, allocated).map_err(|e| match full {
             true => WalError::NoSpace { needed: shape.bytes() },
             false => e,
         })?;
-        checked(&health, "wal_sync", &unfinished, file.sync())?;
-        let header = if i == 0 { first } else { first.numbered(u64::from(i) + 1, 0) };
+        checked(health, "wal_sync", &name, file.sync())?;
+    }
+    Ok(())
+}
+
+/// Write the headers of the new run over the ones there. Nothing written before in the segments
+/// is of this run, so nothing of it is read as part of the log.
+fn take(
+    dir: &dyn WalDir,
+    health: &StorageHealth,
+    first: &SegmentHeader,
+) -> Result<(WriteMode, Vec<super::log::Slot>)> {
+    let mut mode = WriteMode::Direct;
+    let mut slots = Vec::new();
+    let mut block = AlignedBuffer::default();
+    for i in 0..first.segments {
+        let name = file_name(i);
+        let header = if i == 0 { *first } else { first.numbered(u64::from(i) + 1, 0) };
         let out = block.get(BLOCK);
         header.encode(out);
         // The first header tries out whether the filesystem takes direct writes.
-        let mut opened = None;
+        let mut file = None;
         if mode == WriteMode::Direct {
-            match direct(&*dir, &unfinished, out) {
+            match direct(dir, &name, out) {
                 Err(e) if i == 0 && refuses_direct(&e) => mode = WriteMode::Synced,
-                result => opened = Some(checked(&health, "wal_write", &unfinished, result)?),
+                result => file = Some(checked(health, "wal_write", &name, result)?),
             }
         }
-        let file = match opened {
+        let file = match file {
             Some(file) => file,
             None => {
-                checked(&health, "wal_write", &unfinished, file.write(out, 0))?;
-                checked(&health, "wal_sync", &unfinished, file.sync())?;
+                let opened = dir.open(&name, WriteMode::Synced);
+                let file = checked(health, "wal_open", &name, opened)?;
+                checked(health, "wal_write", &name, file.write(out, 0))?;
+                checked(health, "wal_sync", &name, file.sync())?;
                 file
             }
         };
-        let finished = name.file();
-        checked(&health, "wal_rename", &unfinished, dir.rename(&unfinished, &finished))?;
-        slots.push(slot(finished, file, i == 0));
+        slots.push(slot(name, file, i == 0));
     }
-    checked(&health, "wal_sync_dir", "", dir.sync())?;
-    let log = Log::new(shape, mode, Arc::clone(&health), first, slots);
-    Ok(Prepared { dir, health, run, log, old })
+    Ok((mode, slots))
 }
 
-fn direct(dir: &dyn WalDir, name: &str, header: &[u8]) -> std::io::Result<Box<dyn WalFile>> {
+fn direct(dir: &dyn WalDir, name: &str, header: &[u8]) -> io::Result<Box<dyn WalFile>> {
     let file = dir.open(name, WriteMode::Direct)?;
     file.write(header, 0)?;
     Ok(file)
-}
-
-/// Remove everything of the log but the ring of `current`. The number of the next ring, and the
-/// files of that one.
-fn clear(
-    dir: &dyn WalDir,
-    health: &StorageHealth,
-    current: Option<&RunId>,
-) -> Result<(u32, Vec<String>)> {
-    let mut old = Vec::new();
-    let mut next = 1;
-    for (ring, names) in rings(dir, health)? {
-        next = next.max(ring.wrapping_add(1));
-        let mut is_current = false;
-        for name in &names {
-            let first = first_block(dir, health, &name.file())?.0;
-            is_current |= matches!(first, First::Header(h) if Some(&h.run) == current);
-        }
-        if is_current {
-            old.extend(names.iter().map(SegmentName::file));
-        }
-    }
-    let mut removed = false;
-    for file in checked(health, "wal_list", "", dir.list())? {
-        if SegmentName::parse(&file).is_some() && !old.contains(&file) {
-            checked(health, "wal_remove", &file, dir.remove(&file))?;
-            removed = true;
-        }
-    }
-    if removed {
-        checked(health, "wal_sync_dir", "", dir.sync())?;
-    }
-    Ok((next, old))
 }
 
 impl Prepared {
@@ -132,14 +167,8 @@ impl Prepared {
         &self.run
     }
 
-    /// The database file names the new run: the old segments go, and the log can be used.
-    pub(crate) fn committed(self) -> Result<Log> {
-        for file in &self.old {
-            checked(&self.health, "wal_remove", file, self.dir.remove(file))?;
-        }
-        if !self.old.is_empty() {
-            checked(&self.health, "wal_sync_dir", "", self.dir.sync())?;
-        }
-        Ok(self.log)
+    /// The database file names the new run, so the log can be used.
+    pub(crate) fn committed(self) -> Log {
+        self.log
     }
 }

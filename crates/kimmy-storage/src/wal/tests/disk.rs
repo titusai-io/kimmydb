@@ -1,8 +1,9 @@
 //! A disk that journals what is asked of it and gives the images a power cut could leave.
 //!
 //! What a cut keeps: a write before a sync of its file that returned, a direct write that
-//! returned, and a change of a name before a sync of the directory that returned. Of
-//! everything else any part, in any order, and the last write torn at any sector.
+//! returned, a change of a name before a sync of the directory that returned, and the log's
+//! directory itself before a sync of the one it is in. Of everything else any part, in any
+//! order, each write as any set of its sectors.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -15,6 +16,9 @@ use super::super::WriteMode;
 use super::super::file::{WalDir, WalFile};
 
 const SECTOR: usize = 512;
+
+/// The file of the store that uses the log. It is not in the log's directory.
+pub(super) const DB: &str = "db";
 
 /// The files of a disk after a power cut.
 pub(super) type Image = BTreeMap<String, Vec<u8>>;
@@ -39,22 +43,33 @@ enum Op {
     Sync {
         file: usize,
     },
-    Name {
-        from: Option<String>,
-        to: Option<(String, usize)>,
+    Create {
+        name: String,
+        file: usize,
+    },
+    Remove {
+        name: String,
     },
     SyncDir,
+    MakeDir,
+    SyncParent,
     /// The caller was told that this commit is durable, or could read it.
     Acknowledged(u64),
 }
 
-#[derive(Default)]
-struct Inner {
-    /// The files as they were before the journal begins, by number.
-    before: Vec<Vec<u8>>,
-    names_before: BTreeMap<String, usize>,
+/// The files by number, their names, and whether the log's directory is there.
+#[derive(Clone, Default)]
+struct Held {
     files: Vec<Vec<u8>>,
     names: BTreeMap<String, usize>,
+    made: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The disk as it was before the journal begins, and as it is with the power on.
+    before: Held,
+    now: Held,
     journal: Vec<Op>,
     fail: Option<(Call, usize, i32)>,
     calls: Vec<Call>,
@@ -77,12 +92,12 @@ impl Inner {
     }
 
     fn write(&mut self, file: usize, offset: usize, data: &[u8], direct: bool) {
-        put(&mut self.files[file], offset, data);
+        put(&mut self.now.files[file], offset, data);
         self.journal.push(Op::Write { file, offset, data: data.into(), direct });
     }
 
     fn found(&self, name: &str) -> io::Result<usize> {
-        self.names.get(name).copied().ok_or_else(|| io::ErrorKind::NotFound.into())
+        self.now.names.get(name).copied().ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 }
 
@@ -98,28 +113,38 @@ pub(super) struct Disk(Arc<Mutex<Inner>>);
 
 impl Disk {
     pub(super) fn holding(image: &Image) -> Self {
-        let files: Vec<_> = image.values().cloned().collect();
-        let names: BTreeMap<_, _> = image.keys().cloned().zip(0..).collect();
-        Self(Arc::new(Mutex::new(Inner {
-            before: files.clone(),
-            names_before: names.clone(),
-            files,
-            names,
-            ..Inner::default()
-        })))
+        let held = Held {
+            files: image.values().cloned().collect(),
+            names: image.keys().cloned().zip(0..).collect(),
+            made: image.keys().any(|name| name != DB),
+        };
+        Self(Arc::new(Mutex::new(Inner { before: held.clone(), now: held, ..Inner::default() })))
     }
 
     /// What is on it with the power on.
     pub(super) fn now(&self) -> Image {
         let inner = self.0.lock();
-        inner.names.iter().map(|(n, f)| (n.clone(), inner.files[*f].clone())).collect()
+        inner.now.names.iter().map(|(n, f)| (n.clone(), inner.now.files[*f].clone())).collect()
+    }
+
+    /// The disk as the next process finds it if this one was killed after `cut` calls: all that
+    /// was written can be read, and what was not synced can still be lost to a power cut.
+    pub(super) fn killed(&self, cut: usize) -> Self {
+        let inner = self.0.lock();
+        // The call that `at_cut` counts as begun was not made here.
+        let (journal, open, before) = at_cut(&inner, cut);
+        let journal: Vec<Op> =
+            open.iter().filter(|i| **i < cut).map(|i| journal[*i].clone()).collect();
+        let all: Vec<usize> = (0..journal.len()).collect();
+        let now = play(before.clone(), &journal, &all, &|_, _| true);
+        Self(Arc::new(Mutex::new(Inner { before, now, journal, ..Inner::default() })))
     }
 
     /// Change a file behind the log's back.
     pub(super) fn edit(&self, name: &str, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut inner = self.0.lock();
         let file = inner.found(name).unwrap();
-        edit(&mut inner.files[file]);
+        edit(&mut inner.now.files[file]);
     }
 
     /// The call after `skip` others of its kind, and every one after it, fails.
@@ -155,22 +180,35 @@ impl Disk {
         inner.journal[..cut].iter().filter_map(acked).max().unwrap_or(0)
     }
 
+    /// Some of the images a power cut can leave, with less left whole than [`Disk::images`] has:
+    /// of each open call whether it was kept, of each open write any set of its sectors, and all
+    /// of them in any order.
+    pub(super) fn shredded(&self, cut: usize, count: usize, seed: u64) -> Vec<Image> {
+        let inner = self.0.lock();
+        let (journal, open, held) = at_cut(&inner, cut);
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let images = (0..count).map(|_| {
+            let mut order = open.clone();
+            order.retain(|_| random.next() % 4 > 0);
+            for i in (1..order.len()).rev() {
+                order.swap(i, (random.next() % (i as u64 + 1)) as usize);
+            }
+            // Mostly there, or mostly not, for the images where one sector makes the difference.
+            let (salt, rate) = (random.next(), [2, 8, 14][(random.next() % 3) as usize]);
+            let sector = |op: usize, sector: usize| {
+                let mixed = salt ^ ((op as u64) << 32 | sector as u64);
+                Random(mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1).next() % 16 < rate
+            };
+            image(play(held.clone(), journal, &order, &sector))
+        });
+        images.collect()
+    }
+
     /// The images a power cut can leave after `cut` calls returned, while the next one is made.
     /// All of them, up to 2^`exhaustive` choices of what was kept; beyond that some, by `seed`.
     pub(super) fn images(&self, cut: usize, exhaustive: usize, seed: u64) -> Vec<Image> {
         let inner = self.0.lock();
-        let journal = &inner.journal[..inner.journal.len().min(cut + 1)];
-        let kept = |i: usize| match &journal[i] {
-            // The call at the cut has begun and has not returned.
-            _ if i >= cut => false,
-            Op::Write { direct: true, .. } => true,
-            Op::Write { file, .. } => {
-                journal[i..cut].iter().any(|op| matches!(op, Op::Sync { file: f } if f == file))
-            }
-            Op::Name { .. } => journal[i..cut].iter().any(|op| matches!(op, Op::SyncDir)),
-            _ => true,
-        };
-        let open: Vec<usize> = (0..journal.len()).filter(|i| !kept(*i)).collect();
+        let (journal, open, held) = at_cut(&inner, cut);
         let mut images = Vec::new();
         for chosen in choices(open.len(), exhaustive, seed) {
             let chosen: Vec<usize> = chosen.into_iter().map(|c| open[c]).collect();
@@ -187,17 +225,15 @@ impl Disk {
             }
             for tear in tears {
                 for reversed in [false, true] {
-                    let mut order: Vec<usize> = (0..journal.len()).filter(|i| kept(*i)).collect();
+                    let mut order = chosen.clone();
                     if reversed {
-                        order.extend(chosen.iter().rev());
-                    } else {
-                        order.extend(&chosen);
-                        order.sort_unstable();
+                        order.reverse();
                     }
                     if reversed && !overlap(journal, &chosen) {
                         continue;
                     }
-                    images.push(build(&inner, journal, &order, last.copied(), &tear));
+                    let sector = |op, sector| last != Some(&op) || tear.contains(&sector);
+                    images.push(image(play(held.clone(), journal, &order, &sector)));
                 }
             }
         }
@@ -217,35 +253,74 @@ fn overlap(journal: &[Op], chosen: &[usize]) -> bool {
     })
 }
 
-fn build(
-    inner: &Inner,
+/// The calls up to the cut, the one it interrupts included; which of them it can take back; and
+/// the disk after the others.
+fn at_cut(inner: &Inner, cut: usize) -> (&[Op], Vec<usize>, Held) {
+    let journal = &inner.journal[..inner.journal.len().min(cut + 1)];
+    let kept = |i: usize| match &journal[i] {
+        // The call at the cut has begun and has not returned.
+        _ if i >= cut => false,
+        Op::Write { direct: true, .. } => true,
+        Op::Write { file, .. } => {
+            journal[i..cut].iter().any(|op| matches!(op, Op::Sync { file: f } if f == file))
+        }
+        Op::Create { .. } | Op::Remove { .. } => {
+            journal[i..cut].iter().any(|op| matches!(op, Op::SyncDir))
+        }
+        Op::MakeDir => journal[i..cut].iter().any(|op| matches!(op, Op::SyncParent)),
+        _ => true,
+    };
+    let (kept, open): (Vec<_>, Vec<_>) = (0..journal.len()).partition(|i| kept(*i));
+    let held = play(inner.before.clone(), journal, &kept, &|_, _| true);
+    (journal, open, held)
+}
+
+/// The disk after these calls in this order, each write with the sectors that `kept` says.
+fn play(
+    mut disk: Held,
     journal: &[Op],
     order: &[usize],
-    torn: Option<usize>,
-    tear: &std::ops::Range<usize>,
-) -> Image {
-    let mut files = inner.before.clone();
-    files.resize(inner.files.len(), Vec::new());
-    let mut names = inner.names_before.clone();
+    kept: &dyn Fn(usize, usize) -> bool,
+) -> Held {
     for &i in order {
+        if let Op::Write { file, .. } | Op::Create { file, .. } = &journal[i]
+            && disk.files.len() <= *file
+        {
+            disk.files.resize(file + 1, Vec::new());
+        }
         match &journal[i] {
-            Op::Write { file, offset, data, .. } if torn == Some(i) => {
-                let part = tear.start * SECTOR..(tear.end * SECTOR).min(data.len());
-                put(&mut files[*file], offset + part.start, &data[part]);
-            }
-            Op::Write { file, offset, data, .. } => put(&mut files[*file], *offset, data),
-            Op::Name { from, to } => {
-                if let Some(from) = from {
-                    names.remove(from);
-                }
-                if let Some((to, file)) = to {
-                    names.insert(to.clone(), *file);
+            Op::Write { file, offset, data, .. } => {
+                for (n, sector) in data.chunks(SECTOR).enumerate().filter(|(n, _)| kept(i, *n)) {
+                    put(&mut disk.files[*file], offset + n * SECTOR, sector);
                 }
             }
+            Op::Create { name, file } => {
+                disk.names.insert(name.clone(), *file);
+            }
+            Op::Remove { name } => {
+                disk.names.remove(name);
+            }
+            Op::MakeDir => disk.made = true,
             _ => {}
         }
     }
-    names.into_iter().map(|(name, file)| (name, files[file].clone())).collect()
+    disk
+}
+
+fn image(disk: Held) -> Image {
+    let there = disk.names.into_iter().filter(|(name, _)| disk.made || name == DB);
+    there.map(|(name, file)| (name, disk.files[file].clone())).collect()
+}
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 >> 16
+    }
 }
 
 /// Which of `n` open calls were kept: every choice, or for a larger `n` none, all, all but each
@@ -257,16 +332,9 @@ fn choices(n: usize, exhaustive: usize, seed: u64) -> Vec<Vec<usize>> {
     }
     let mut all = vec![of(&|_| false), of(&|_| true)];
     all.extend((0..n).map(|dropped| of(&|i| i != dropped)));
-    let mut state = seed | 1;
+    let mut random = Random(seed | 1);
     for _ in 0..40 {
-        let bits: Vec<bool> = (0..n)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state >> 32 & 1 == 1
-            })
-            .collect();
+        let bits: Vec<bool> = (0..n).map(|_| random.next() % 2 == 1).collect();
         all.push(of(&|i| bits[i]));
     }
     all
@@ -274,23 +342,37 @@ fn choices(n: usize, exhaustive: usize, seed: u64) -> Vec<Vec<usize>> {
 
 impl WalDir for Disk {
     fn make(&self) -> io::Result<()> {
+        let mut inner = self.0.lock();
+        if !inner.now.made {
+            inner.now.made = true;
+            inner.journal.push(Op::MakeDir);
+        }
+        Ok(())
+    }
+
+    fn sync_parent(&self) -> io::Result<()> {
+        let mut inner = self.0.lock();
+        if !inner.lies {
+            inner.journal.push(Op::SyncParent);
+        }
         Ok(())
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
-        Ok(self.0.lock().names.keys().cloned().collect())
+        Ok(self.0.lock().now.names.keys().cloned().collect())
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn WalFile>> {
         let mut inner = self.0.lock();
-        if inner.names.contains_key(name) {
+        if inner.now.names.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let file = inner.files.len();
-        inner.files.push(Vec::new());
-        inner.names.insert(name.to_string(), file);
-        inner.journal.push(Op::Name { from: None, to: Some((name.to_string(), file)) });
-        Ok(Box::new(DiskFile { disk: self.clone(), file, direct: false, honest: name == "db" }))
+        assert!(inner.now.made || name == DB, "a file in a directory that is not there");
+        let file = inner.now.files.len();
+        inner.now.files.push(Vec::new());
+        inner.now.names.insert(name.to_string(), file);
+        inner.journal.push(Op::Create { name: name.to_string(), file });
+        Ok(Box::new(DiskFile { disk: self.clone(), file, direct: false, honest: name == DB }))
     }
 
     fn open(&self, name: &str, mode: WriteMode) -> io::Result<Box<dyn WalFile>> {
@@ -301,25 +383,14 @@ impl WalDir for Disk {
         }
         let file = inner.found(name)?;
         drop(inner);
-        Ok(Box::new(DiskFile { disk: self.clone(), file, direct, honest: name == "db" }))
-    }
-
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let mut inner = self.0.lock();
-        let file = inner.found(from)?;
-        inner.names.remove(from);
-        inner.names.insert(to.to_string(), file);
-        inner
-            .journal
-            .push(Op::Name { from: Some(from.to_string()), to: Some((to.to_string(), file)) });
-        Ok(())
+        Ok(Box::new(DiskFile { disk: self.clone(), file, direct, honest: name == DB }))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
         let mut inner = self.0.lock();
         inner.found(name)?;
-        inner.names.remove(name);
-        inner.journal.push(Op::Name { from: Some(name.to_string()), to: None });
+        inner.now.names.remove(name);
+        inner.journal.push(Op::Remove { name: name.to_string() });
         Ok(())
     }
 
@@ -342,13 +413,13 @@ struct DiskFile {
 
 impl WalFile for DiskFile {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.disk.0.lock().files[self.file].len() as u64)
+        Ok(self.disk.0.lock().now.files[self.file].len() as u64)
     }
 
     fn read(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
         let inner = self.disk.0.lock();
         let offset = offset as usize;
-        let bytes = inner.files[self.file]
+        let bytes = inner.now.files[self.file]
             .get(offset..offset + out.len())
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         out.copy_from_slice(bytes);

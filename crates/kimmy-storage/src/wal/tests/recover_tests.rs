@@ -5,14 +5,14 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::super::frame::{HEADER, encode};
 use super::*;
 
-const FIRST: &str = "00000001-000.wal";
+const FIRST: &str = "000.wal";
 
 /// A log of these payloads, all in the first segment, and its run.
 fn log_of(sizes: &[usize]) -> (Disk, Log, RunId) {
     let disk = Disk::default();
     let (log, run) = new_log(&disk, SMALL);
     for (i, size) in sizes.iter().enumerate() {
-        assert_eq!(log.append(1, &payload(i as u64 + 1, *size)).unwrap(), i as u64 + 1);
+        assert_eq!(log.push(1, &payload(i as u64 + 1, *size)).unwrap(), i as u64 + 1);
     }
     (disk, log, run)
 }
@@ -44,7 +44,11 @@ fn a_log_cut_at_every_byte_gives_the_frames_before_the_cut() {
             assert_eq!((torn.after, torn.file.as_str()), (kept as u64, FIRST));
         }
         let start = [BLOCK, 2 * BLOCK, 4 * BLOCK, 5 * BLOCK][kept];
-        assert_eq!(torn.is_some(), cut >= start + 4 && kept < 3, "cut at {cut}");
+        if kept == 3 || cut <= start {
+            assert_eq!(torn, None, "cut at {cut}");
+        } else if cut >= start + 24 {
+            assert!(torn.is_some(), "cut at {cut}");
+        }
     }
 }
 
@@ -121,8 +125,8 @@ fn a_damaged_frame_still_says_what_was_durable_before_it() {
 #[test]
 fn a_segments_header_says_that_what_is_before_it_was_durable() {
     let (disk, log, run) = log_of(&[100, 100, 100, 100]);
-    log.append(1, b"in the next segment").unwrap();
-    let second = "00000001-001.wal";
+    log.push(1, b"in the next segment").unwrap();
+    let second = "001.wal";
     disk.edit(second, |f| f[BLOCK..].fill(0));
     assert_eq!(read(&disk, &run, 0).unwrap().0.len(), 4);
     disk.edit(FIRST, |f| f[4 * BLOCK + 70] ^= 1);
@@ -137,7 +141,7 @@ fn a_later_frame_without_the_one_before_it_is_no_damage() {
     let disk = Disk::default();
     disk.fail(Call::DirectOpen, 0, libc::EINVAL);
     let (log, run) = new_log(&disk, SMALL);
-    log.append(1, &payload(1, 50)).unwrap();
+    log.push(1, &payload(1, 50)).unwrap();
     log.write_only(1, &payload(2, 50)).unwrap();
     log.write_only(1, &payload(3, 50)).unwrap();
     let mut seen = std::collections::BTreeSet::new();
@@ -152,7 +156,7 @@ fn a_later_frame_without_the_one_before_it_is_no_damage() {
 
     // Once they are durable, the next frame says so.
     log.sync_only().unwrap();
-    log.append(1, &payload(4, 50)).unwrap();
+    log.push(1, &payload(4, 50)).unwrap();
     disk.edit(FIRST, |f| f[2 * BLOCK..3 * BLOCK].fill(0));
     let missing = read(&disk, &run, 0).unwrap_err();
     assert!(matches!(missing, WalError::MissingCommit { lsn: 2 }), "{missing}");
@@ -187,8 +191,8 @@ fn bytes_of_a_frame_in_a_payload_are_not_read_as_one() {
     encode(&guess, 2, 1, 1, b"never committed", &mut forged[BLOCK - HEADER..]);
     let disk = Disk::default();
     let (log, run) = new_log(&disk, SMALL);
-    log.append(1, &payload(1, 50)).unwrap();
-    log.append(1, &forged).unwrap();
+    log.push(1, &payload(1, 50)).unwrap();
+    log.push(1, &forged).unwrap();
     assert!(disk.now()[FIRST][3 * BLOCK..].starts_with(b"KWLF"), "it starts a block");
     assert_eq!(read(&disk, &run, 0).unwrap().0.len(), 2);
     disk.edit(FIRST, |f| f[2 * BLOCK + 100] ^= 1);
@@ -202,7 +206,7 @@ fn bytes_of_a_frame_in_a_payload_are_not_read_as_one() {
 fn a_commit_in_neither_the_log_nor_the_database_file_is_refused() {
     let (disk, log, run) = log_of(&[50, 50]);
     log.barrier(3).unwrap();
-    log.append(1, &payload(4, 50)).unwrap();
+    log.push(1, &payload(4, 50)).unwrap();
     assert_eq!(read(&disk, &run, 3).unwrap().0, vec![(4, payload(4, 50))]);
     let missing = read(&disk, &run, 2).unwrap_err();
     assert!(matches!(missing, WalError::MissingCommit { lsn: 3 }), "{missing}");
@@ -217,7 +221,7 @@ fn laps() -> (Disk, RunId, Vec<disk::Image>) {
     let (log, run) = new_log(&disk, SMALL);
     let mut images = vec![disk.now()];
     for lsn in 1..=18 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
         log.release(lsn - 1);
         if lsn % 4 == 1 {
             images.push(disk.now());
@@ -241,7 +245,7 @@ fn a_segment_from_an_earlier_lap_is_refused_under_every_number() {
             let mut mixed = now.clone();
             mixed.insert(name.clone(), image[name].clone());
             match read(&Disk::holding(&mixed), &run, 9) {
-                Err(WalError::SegmentStale { file, .. } | WalError::Damaged { file, .. }) => {
+                Err(WalError::SegmentStale { file } | WalError::Damaged { file, .. }) => {
                     assert_eq!(&file, name);
                     refused += 1;
                 }
@@ -326,7 +330,7 @@ fn every_refusal_says_what_happened_and_what_to_do() {
         (WalError::SegmentMissing { file: file() }, "is missing"),
         (WalError::SegmentUnreadable { file: file() }, "damaged"),
         (WalError::SegmentLength { file: file(), found: 1, expected: 2 }, "damaged"),
-        (WalError::SegmentStale { file: file(), found: 1, expected: 4 }, "another point in time"),
+        (WalError::SegmentStale { file: file() }, "another point in time"),
         (WalError::Damaged { lsn: 7, file: file(), offset: 4096 }, "commit 7 cannot be read"),
         (WalError::MissingCommit { lsn: 7 }, "neither in the commit log nor in the database"),
     ];
@@ -390,4 +394,78 @@ fn a_log_can_be_read_again() {
     let before = disk.now();
     assert_eq!(read(&disk, &run, 0).unwrap(), read(&disk, &run, 0).unwrap());
     assert_eq!(disk.now(), before);
+}
+
+/// The disk said that it wrote the header that took a segment into use, and did not. The frames
+/// behind it are whole and were acknowledged, so they cannot be passed over. In a new ring, and
+/// in one that an earlier run has filled.
+#[test]
+fn a_segment_whose_header_was_not_written_is_refused_in_every_lap() {
+    let disk = Disk::default();
+    let mut run = new_log(&disk, SMALL).1;
+    for ring_of_run in 1..=2 {
+        let base = NoLogNeeded::marked(0);
+        let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).unwrap();
+        assert_ne!(run, *prepared.run());
+        run = *prepared.run();
+        let log = prepared.committed();
+        let mut before = disk.now();
+        for lsn in 1..=26 {
+            log.push(1, &payload(lsn, 50)).unwrap();
+            log.release(lsn - 1);
+            let now = disk.now();
+            if lsn > 1 && lsn % 4 == 1 {
+                let name = now.keys().find(|n| now[*n][..BLOCK] != before[*n][..BLOCK]).unwrap();
+                let mut lost = now.clone();
+                lost.get_mut(name).unwrap()[..BLOCK].copy_from_slice(&before[name][..BLOCK]);
+                let refused = read(&Disk::holding(&lost), &run, lsn - 1);
+                assert!(refused.is_err(), "ring {ring_of_run}: commit {lsn} is dropped");
+                if lsn < 12 {
+                    let stale =
+                        matches!(&refused, Err(WalError::SegmentStale { file }) if file == name);
+                    assert!(stale, "{refused:?}");
+                }
+            }
+            before = now;
+        }
+    }
+}
+
+/// Only what can be the commit after the last one is said to be torn: not a damaged frame that
+/// the database file holds already, nor what an earlier lap left behind the end, though a client
+/// chose it to begin as a frame does.
+#[test]
+fn what_cannot_be_the_next_commit_is_not_called_torn() {
+    let (disk, _log, run) = log_of(&[40, 40]);
+    let whole = disk.now()[FIRST].clone();
+    for bit in 0..104 * 8 {
+        disk.edit(FIRST, |f| {
+            f.copy_from_slice(&whole);
+            f[2 * BLOCK + bit / 8] ^= 1 << (bit % 8);
+        });
+        let (frames, torn) = read(&disk, &run, 2).unwrap();
+        assert!(frames.is_empty());
+        // A number that was made into the next one by the damage cannot be told from it.
+        if !(24..32).contains(&(bit / 8)) {
+            assert_eq!(torn, None, "bit {bit}");
+        }
+        let (frames, torn) = read(&disk, &run, 1).unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(torn.map(|t| t.after), Some(1), "bit {bit}");
+    }
+
+    let disk = Disk::default();
+    let (log, run) = new_log(&disk, SMALL);
+    let mut bait = vec![0; 2 * BLOCK - HEADER];
+    bait[BLOCK - HEADER..][..4].copy_from_slice(b"KWLF");
+    for lsn in 1..=3 {
+        log.push(1, &bait).unwrap();
+        log.release(lsn);
+        log.push(1, &payload(lsn, 0)).unwrap();
+        log.release(log.state().durable);
+    }
+    let end = log.push(1, b"x").unwrap();
+    let left = disk.now()[FIRST][2 * BLOCK..].starts_with(b"KWLF");
+    assert!(left, "premise: what the client chose stands behind the end");
+    assert_eq!(read(&disk, &run, end - 1).unwrap(), (vec![(end, b"x".to_vec())], None));
 }

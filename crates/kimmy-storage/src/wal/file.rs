@@ -10,15 +10,16 @@ use super::{BLOCK, WriteMode};
 
 /// The log's directory. Names are the names of files in it.
 pub(crate) trait WalDir: Send + Sync {
-    /// Make the directory if it is not there, and sync the one it is in.
+    /// Make the directory if it is not there.
     fn make(&self) -> io::Result<()>;
+    /// Sync the directory it is in, without which a power cut can take it away with all its files.
+    fn sync_parent(&self) -> io::Result<()>;
     /// The files in it; none if it is not there.
     fn list(&self) -> io::Result<Vec<String>>;
     /// A new, empty file.
     fn create(&self, name: &str) -> io::Result<Box<dyn WalFile>>;
     /// An existing file, for reading and for writes of `mode`.
     fn open(&self, name: &str, mode: WriteMode) -> io::Result<Box<dyn WalFile>>;
-    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
 }
@@ -57,7 +58,13 @@ impl RealDir {
 
 impl WalDir for RealDir {
     fn make(&self) -> io::Result<()> {
-        std::fs::create_dir_all(&self.path)?;
+        match std::fs::create_dir(&self.path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn sync_parent(&self) -> io::Result<()> {
         // `parent` of a relative one-part path is empty, which names no directory.
         match self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => File::open(parent)?.sync_all(),
@@ -97,10 +104,6 @@ impl WalDir for RealDir {
             direct(&mut options)?;
         }
         Ok(Box::new(RealFile(options.open(self.path.join(name))?)))
-    }
-
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        std::fs::rename(self.path.join(from), self.path.join(to))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {

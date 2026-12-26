@@ -6,8 +6,9 @@ use super::*;
 
 fn log_with(disk: &Disk) -> Result<(Log, Arc<StorageHealth>), WalError> {
     let health = health();
-    let prepared = prepare(Arc::new(disk.clone()), Arc::clone(&health), SMALL, STORE, None, 0)?;
-    Ok((prepared.committed()?, health))
+    let base = NoLogNeeded::marked(0);
+    let prepared = prepare(Arc::new(disk.clone()), Arc::clone(&health), SMALL, STORE, base)?;
+    Ok((prepared.committed(), health))
 }
 
 fn synced(disk: &Disk) {
@@ -33,10 +34,10 @@ fn a_failed_append_or_sync_ends_the_log() {
                 }
                 let (log, health) = log_with(&disk).unwrap();
                 for lsn in 1..=appends_before {
-                    log.append(1, &payload(lsn, 50)).unwrap();
+                    log.push(1, &payload(lsn, 50)).unwrap();
                 }
                 disk.fail(call, skipped, libc::EIO);
-                let failed = log.append(1, b"fails").unwrap_err();
+                let failed = log.push(1, b"fails").unwrap_err();
                 assert!(matches!(failed, WalError::AppendFailed(_)), "{failed}");
                 assert!(failed.to_string().contains(name), "{failed}");
                 assert_eq!(health.failed().unwrap().call, name);
@@ -45,11 +46,12 @@ fn a_failed_append_or_sync_ends_the_log() {
                 disk.heal();
                 let calls = disk.calls().len();
                 for _ in 0..2 {
-                    let refused = log.append(1, b"later").unwrap_err();
+                    let refused = log.push(1, b"later").unwrap_err();
                     assert!(matches!(refused, WalError::Poisoned(_)), "{refused}");
                     assert!(refused.to_string().contains(name), "{refused}");
                 }
-                assert!(matches!(log.barrier(appends_before + 1), Err(WalError::Poisoned(_))));
+                // Its commit is in the database file, so it is not said that nothing was written.
+                assert!(matches!(log.barrier(appends_before + 1), Err(WalError::AppendFailed(_))));
                 assert!(matches!(log.wait_for_room(8, Instant::now()), Err(WalError::Poisoned(_))));
                 assert_eq!(disk.calls().len(), calls, "nothing was asked of the disk again");
             }
@@ -62,7 +64,7 @@ fn a_failed_append_or_sync_ends_the_log() {
 fn a_failure_ends_a_wait_for_room() {
     let (log, _) = log_with(&Disk::default()).unwrap();
     for lsn in 1..=12 {
-        log.append(1, &payload(lsn, 50)).unwrap();
+        log.push(1, &payload(lsn, 50)).unwrap();
     }
     std::thread::scope(|s| {
         // UNSUPERVISED: a test's own thread, joined by the scope, so a panic in it fails the test.
@@ -91,7 +93,7 @@ fn a_filesystem_without_direct_writes_gets_a_write_and_a_sync() {
         assert_eq!(log.mode(), WriteMode::Synced);
         assert_eq!(health.failed(), None);
         let before = disk.calls().len();
-        log.append(1, b"x").unwrap();
+        log.push(1, b"x").unwrap();
         assert_eq!(disk.calls()[before..], [Call::Write, Call::Sync]);
     }
 }
@@ -114,7 +116,9 @@ fn a_full_disk_fails_the_start_and_says_what_is_needed() {
     disk.fail(Call::Allocate, 1, libc::ENOSPC);
     let health = health();
     let shape = Shape { segment_bytes: 1 << 20, ..SMALL };
-    let error = prepare(Arc::new(disk), Arc::clone(&health), shape, STORE, None, 0).err().unwrap();
+    let error = prepare(Arc::new(disk), Arc::clone(&health), shape, STORE, NoLogNeeded::marked(0))
+        .err()
+        .unwrap();
     assert!(matches!(error, WalError::NoSpace { needed } if needed == 3 << 20), "{error}");
     assert!(error.to_string().contains("needs 3 MiB"), "{error}");
     assert_eq!(health.failed().unwrap().call, "wal_allocate");

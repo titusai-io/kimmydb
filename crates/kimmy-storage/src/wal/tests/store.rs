@@ -1,12 +1,13 @@
 //! The smallest store that uses the log as the engine has to: its database file is one sector
-//! with the run, the last commit it holds, and a digest of every commit up to that one.
+//! with the run whose log it needs, or none; the last commit it holds; and a digest of every commit
+//! up to that one.
 
 use std::sync::Arc;
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::super::*;
-use super::disk::{Disk, Image};
+use super::disk::{DB, Disk, Image};
 use super::{STORE, health};
 
 /// The digest of the store after each commit, by number: what a store that lost nothing and
@@ -25,10 +26,21 @@ pub(super) struct Store {
     db: Box<dyn file::WalFile>,
 }
 
-const DB: &str = "db";
+/// A rule of the start that a test breaks to see that it is needed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Broken {
+    Nothing,
+    /// The syncs of the new run's segments are not done.
+    SegmentsNotSynced,
+    /// The database file is believed as it is found, though a killed process may have written it.
+    StoreNotSynced,
+}
+
+/// In place of a run: every commit is in the database file.
+const NO_LOG: RunId = RunId([0; 16]);
 
 struct Db {
-    run: RunId,
+    run: Option<RunId>,
     applied: u64,
     state: u64,
 }
@@ -42,7 +54,7 @@ fn read_db(image: &Image) -> Option<Db> {
     let bytes = image.get(DB)?;
     let at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
     (bytes.len() == 32).then(|| Db {
-        run: RunId(bytes[..16].try_into().unwrap()),
+        run: Some(RunId(bytes[..16].try_into().unwrap())).filter(|run| *run != NO_LOG),
         applied: at(16),
         state: at(24),
     })
@@ -53,51 +65,68 @@ fn write_db(db: &dyn file::WalFile, run: &RunId, applied: u64, state: u64) {
     db.sync().unwrap();
 }
 
+/// Say in the database file that no log is needed.
+pub(super) fn mark(disk: &Disk) {
+    let found = read_db(&disk.now()).unwrap();
+    let db = disk.open(DB, WriteMode::Synced).unwrap();
+    write_db(&*db, &NO_LOG, found.applied, found.state);
+}
+
 impl Store {
-    /// Open as after a crash: recover, commit what the log held, prepare a new run, commit it,
-    /// and only then let the old one go.
+    /// Open as after a crash, in the order that `wal`'s documentation gives.
     pub(super) fn open(disk: &Disk, shape: Shape) -> Result<Self, WalError> {
-        Self::open_on(disk, shape, false)
+        Self::open_broken(disk, shape, Broken::Nothing)
     }
 
-    /// `lying`: the disk does not do the syncs of the new run's segments.
-    pub(super) fn open_on(disk: &Disk, shape: Shape, lying: bool) -> Result<Self, WalError> {
+    pub(super) fn open_broken(disk: &Disk, shape: Shape, broken: Broken) -> Result<Self, WalError> {
         let db = disk.open(DB, WriteMode::Synced).unwrap();
+        if broken != Broken::StoreNotSynced {
+            db.sync().unwrap();
+        }
         let mut history = vec![0];
         let (mut applied, mut state) = (0, 0);
-        let found = read_db(&disk.now());
-        if let Some(found) = &found {
-            (applied, state) = (found.applied, found.state);
+        let mut run = None;
+        if let Some(found) = read_db(&disk.now()) {
+            (run, applied, state) = (found.run, found.applied, found.state);
             history = vec![0; applied as usize + 1];
             history[applied as usize] = state;
-            let health = health();
-            let recovered = recover(disk, &health, &STORE, &found.run, applied)?;
-            for frame in recovered.frames() {
-                let frame = frame?;
-                assert_eq!(frame.lsn, applied + 1);
-                (applied, state) = (frame.lsn, after(state, &frame.payload));
-                history.push(state);
-            }
-            write_db(&*db, &found.run, applied, state);
         }
-        disk.lie(lying);
-        let current = found.map(|f| f.run);
-        let prepared =
-            prepare(Arc::new(disk.clone()), health(), shape, STORE, current.as_ref(), applied)?;
+        let health = health();
+        let base = match run {
+            None => NoLogNeeded::marked(applied),
+            Some(run) => {
+                let recovered = recover(disk, &health, &STORE, &run, applied)?;
+                for frame in recovered.frames() {
+                    let frame = frame?;
+                    assert_eq!(frame.lsn, applied + 1);
+                    (applied, state) = (frame.lsn, after(state, &frame.payload));
+                    history.push(state);
+                }
+                write_db(&*db, &NO_LOG, applied, state);
+                recovered.applied()
+            }
+        };
+        disk.lie(broken == Broken::SegmentsNotSynced);
+        let prepared = prepare(Arc::new(disk.clone()), super::health(), shape, STORE, base)?;
         let run = *prepared.run();
         write_db(&*db, &run, applied, state);
-        let log = prepared.committed()?;
+        let log = prepared.committed();
         disk.lie(false);
         // From here on its readers see what was recovered.
         disk.acknowledge(applied);
         Ok(Self { disk: disk.clone(), log, run, history, db })
     }
 
+    /// The number of the next commit, by the store's own count.
+    fn next(&self) -> u64 {
+        self.history.len() as u64
+    }
+
     /// Commit a frame, or a barrier if the log is full, as the engine has to.
     pub(super) fn commit(&mut self, payload: &[u8]) {
-        match self.log.append(1, payload) {
-            Ok(lsn) => {
-                assert_eq!(lsn, self.history.len() as u64);
+        let lsn = self.next();
+        match self.log.append(lsn, 1, payload) {
+            Ok(()) => {
                 self.history.push(after(*self.history.last().unwrap(), payload));
                 self.disk.acknowledge(lsn);
             }
@@ -107,7 +136,7 @@ impl Store {
     }
 
     pub(super) fn barrier(&mut self, payload: &[u8]) {
-        let lsn = self.log.next_lsn();
+        let lsn = self.next();
         self.history.push(after(*self.history.last().unwrap(), payload));
         write_db(&*self.db, &self.run, lsn, self.history[lsn as usize]);
         self.log.barrier(lsn).unwrap();
@@ -118,6 +147,12 @@ impl Store {
         let last = self.history.len() as u64 - 1;
         write_db(&*self.db, &self.run, last, self.history[last as usize]);
         self.log.release(last);
+    }
+
+    /// The last checkpoint of a clean stop.
+    pub(super) fn stop(&mut self) {
+        let last = self.next() - 1;
+        write_db(&*self.db, &NO_LOG, last, self.history[last as usize]);
     }
 }
 
@@ -142,17 +177,22 @@ pub(super) fn judge(
 }
 
 /// Cut the power at every point from `from` on, and give the first thing found wrong and how many
-/// images there were.
-pub(super) fn cut_everywhere(store: &Store, shape: Shape, from: usize) -> (usize, Option<String>) {
-    let mut images = 0;
+/// images there were. `images` gives the images of a cut.
+pub(super) fn cut_everywhere(
+    store: &Store,
+    shape: Shape,
+    from: usize,
+    images: &dyn Fn(&Disk, usize) -> Vec<Image>,
+) -> (usize, Option<String>) {
+    let mut seen = 0;
     for cut in from..store.disk.cuts() {
         let acknowledged = store.disk.acknowledged(cut);
-        for image in store.disk.images(cut, 7, cut as u64 * 2_654_435_761) {
-            images += 1;
+        for image in images(&store.disk, cut) {
+            seen += 1;
             if let Err(e) = judge(&image, shape, acknowledged, &store.history) {
-                return (images, Some(format!("cut {cut}, image {images}: {e}")));
+                return (seen, Some(format!("cut {cut}, image {seen}: {e}")));
             }
         }
     }
-    (images, None)
+    (seen, None)
 }

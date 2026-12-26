@@ -117,22 +117,27 @@ impl Log {
         self.mode
     }
 
-    /// The number the next commit gets, a frame or a barrier. It is written to the database file
-    /// in that commit's own transaction, so it is asked for under the writer.
-    pub(crate) fn next_lsn(&self) -> u64 {
-        self.ring.lock().next_lsn
-    }
-
-    /// Append a frame and return its number once it is durable.
+    /// Append the frame of commit `lsn`. It is durable when this returns.
     ///
-    /// [`WalError::Full`], [`WalError::TooLarge`] and [`WalError::Poisoned`] say that nothing was
-    /// written. After [`WalError::AppendFailed`] the frame may be on the disk, and the log takes
-    /// no other.
-    pub(crate) fn append(&self, items: u32, payload: &[u8]) -> Result<u64> {
+    /// `lsn` is the caller's own count, one more than the last commit that its transaction finds
+    /// in the database file, and is not asked of the log: a barrier that the log was not told of
+    /// shows in the difference, and would otherwise leave two commits with one number, of which
+    /// replay leaves out the second.
+    ///
+    /// [`WalError::Full`] and [`WalError::TooLarge`] say that nothing was written and that the
+    /// transaction can commit as a barrier; [`WalError::Poisoned`] and [`WalError::WrongNumber`]
+    /// that nothing was written and nothing will be. After [`WalError::AppendFailed`] the frame
+    /// may be on the disk, and the log takes no other.
+    pub(crate) fn append(&self, lsn: u64, items: u32, payload: &[u8]) -> Result<()> {
         let mut ring = self.ring.lock();
-        let lsn = self.write(&mut ring, items, payload)?;
-        self.sync(&mut ring)?;
-        Ok(lsn)
+        ring.usable()?;
+        if lsn != ring.next_lsn {
+            let wrong = WalError::WrongNumber { expected: ring.next_lsn, given: lsn };
+            self.lost_count(&mut ring, wrong.to_string());
+            return Err(wrong);
+        }
+        self.write(&mut ring, items, payload)?;
+        self.sync(&mut ring)
     }
 
     /// Write a frame without syncing it. Every frame says how far the log was durable when it was
@@ -214,16 +219,28 @@ impl Log {
         Err(WalError::AppendFailed(first))
     }
 
-    /// A barrier has committed durably to the database file under `lsn`, which [`Log::next_lsn`]
-    /// gave. It takes that number, leaves no frame, and is a checkpoint.
+    /// The log and the database file count differently, which a restart puts right and nothing
+    /// else. It is the storage's failure like one of the disk, so that the process stops instead
+    /// of refusing every write from now on.
+    fn lost_count(&self, ring: &mut Ring, what: String) {
+        ring.failed = Some(what.clone());
+        self.changed.notify_all();
+        self.health.record("wal_number", &std::io::Error::other(what));
+    }
+
+    /// A barrier has committed durably to the database file as `lsn`, the caller's count as for
+    /// [`Log::append`]. It takes that number, leaves no frame, and is a checkpoint.
+    ///
+    /// The commit is made by then, so an error does not say that it was not.
     pub(crate) fn barrier(&self, lsn: u64) -> Result<()> {
         let mut ring = self.ring.lock();
-        ring.usable()?;
+        if let Some(first) = &ring.failed {
+            return Err(WalError::AppendFailed(first.clone()));
+        }
         if lsn != ring.next_lsn {
-            let wrong = WalError::WrongNumber { expected: ring.next_lsn, given: lsn };
-            ring.failed = Some(wrong.to_string());
-            self.changed.notify_all();
-            return Err(wrong);
+            let wrong = WalError::WrongNumber { expected: ring.next_lsn, given: lsn }.to_string();
+            self.lost_count(&mut ring, wrong.clone());
+            return Err(WalError::AppendFailed(wrong));
         }
         ring.next_lsn += 1;
         ring.durable = lsn;

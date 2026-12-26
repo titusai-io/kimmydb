@@ -15,16 +15,17 @@
 //!
 //! **What this cannot see:** if the newest frame is damaged, nothing after it says that it was
 //! durable. It is left out like an interrupted one, though it may have been acknowledged. So are
-//! several, if the headers of all but the first are damaged too.
-//! [`Recovered::torn`] names it, so that a start can say so.
+//! several, if the headers of all but the first are damaged too. [`Recovered::torn`] names what is
+//! left out, if it can still be known for a frame. And if the file of the newest segment is put
+//! back whole as it was before that segment was used, the log ends with the segment before it.
 
 use std::collections::BTreeMap;
 
+use super::BLOCK;
 use super::error::{Result, WalError, checked};
 use super::file::{WalDir, WalFile};
 use super::frame::{self, FrameHeader, HEADER, Header};
-use super::segment::{First, RunId, SegmentHeader, SegmentName, StoreId};
-use super::{BLOCK, WriteMode};
+use super::segment::{First, RunId, SegmentHeader, StoreId, file_name, read_first, slot_of};
 use crate::health::StorageHealth;
 
 /// What a log holds after the last commit of the database file.
@@ -90,6 +91,8 @@ struct Broken {
     segment: usize,
     offset: u64,
     lsn: u64,
+    /// Whether it names this run. If not, it only has the magic of a frame.
+    of_run: bool,
     /// How far it says the log was durable, if its header checks out and only its payload does
     /// not; otherwise 0.
     durable_through: u64,
@@ -135,20 +138,30 @@ pub(crate) fn recover<'a>(
         next || f.header.lsn <= applied
     });
     // What the log ends with, or its beginning.
-    let end =
-        frames.iter().rfind(|f| f.header.lsn <= last_lsn).map_or((0, BLOCK as u64), Found::end);
-    // The number a broken frame claims may be what is broken, so its place counts too.
-    let first_broken = broken.iter().find(|b| {
-        let at = (b.segment, b.offset);
-        at == end || (at > end && b.lsn > last_lsn)
-    });
+    let last = frames.iter().rfind(|f| f.header.lsn <= last_lsn);
+    let end = last.map_or((0, BLOCK as u64), Found::end);
     if durable > last_lsn {
-        return Err(match first_broken {
+        // The number a broken frame claims may be what is broken, so its place counts too.
+        let culprit = broken.iter().find(|b| {
+            let at = (b.segment, b.offset);
+            at == end || (at > end && b.lsn > last_lsn)
+        });
+        return Err(match culprit {
             Some(b) => damaged(&segments, last_lsn + 1, b.segment, b.offset),
             None => WalError::MissingCommit { lsn: last_lsn + 1 },
         });
     }
-    let torn = first_broken.map(|b| Torn {
+    // Only what can be the next commit is said to be torn. What an earlier lap left can look
+    // broken too, and so can a commit that the database file holds already.
+    let ends_with_last = last.is_some_and(|f| f.header.lsn == last_lsn);
+    let is_next = |b: &&Broken| {
+        let at = (b.segment, b.offset);
+        let its_place = (at == end && ends_with_last)
+            || (b.offset == BLOCK as u64 && segments[b.segment].header.first_lsn - 1 == last_lsn);
+        let its_number = b.lsn.checked_sub(1) == Some(last_lsn);
+        (its_place && (b.of_run || its_number)) || (at >= end && b.of_run && its_number)
+    };
+    let torn = broken.iter().find(is_next).map(|b| Torn {
         after: last_lsn,
         file: segments[b.segment].name.clone(),
         offset: b.offset,
@@ -195,131 +208,88 @@ fn damaged(segments: &[Segment], lsn: u64, segment: usize, offset: u64) -> WalEr
     WalError::Damaged { lsn, file: segments[segment].name.clone(), offset }
 }
 
-/// The finished segments in the directory, by ring.
-pub(super) fn rings(
-    dir: &dyn WalDir,
-    health: &StorageHealth,
-) -> Result<BTreeMap<u32, Vec<SegmentName>>> {
-    let mut rings: BTreeMap<u32, Vec<SegmentName>> = BTreeMap::new();
-    for file in checked(health, "wal_list", "", dir.list())? {
-        if let Some((name, true)) = SegmentName::parse(&file) {
-            rings.entry(name.ring).or_default().push(name);
-        }
-    }
-    rings.values_mut().for_each(|ring| ring.sort_unstable());
-    Ok(rings)
-}
-
-/// The first block of a segment, and its file.
-pub(super) fn first_block(
-    dir: &dyn WalDir,
-    health: &StorageHealth,
-    name: &str,
-) -> Result<(First, Box<dyn WalFile>, u64)> {
-    let file = checked(health, "wal_open", name, dir.open(name, WriteMode::Synced))?;
-    let length = checked(health, "wal_len", name, file.len())?;
-    if length < BLOCK as u64 {
-        return Ok((First::Unreadable, file, length));
-    }
-    let mut block = vec![0; BLOCK];
-    checked(health, "wal_read", name, file.read(&mut block, 0))?;
-    Ok((SegmentHeader::decode(&block), file, length))
-}
-
-/// The segments of `run` that are in use, in the order of the log. Every segment of the ring was
-/// on the disk before the database file named the run, and a header is written in one sector, so
-/// no crash leaves one missing or unreadable.
+/// The segments of `run` that are in use, in the order of the log. Every header of the ring was on
+/// the disk before the database file named the run, and is written in one sector, so no crash
+/// leaves one missing, unreadable or of another run.
 fn ring_of(
     dir: &dyn WalDir,
     health: &StorageHealth,
     store: &StoreId,
     run: &RunId,
 ) -> Result<Vec<Segment>> {
-    let rings = rings(dir, health)?;
-    if rings.is_empty() {
+    let mut slots = BTreeMap::new();
+    for slot in checked(health, "wal_list", "", dir.list())?.iter().filter_map(|f| slot_of(f)) {
+        let name = file_name(slot);
+        slots.insert(slot, checked(health, "wal_read", &name, read_first(dir, &name))?);
+    }
+    if slots.is_empty() {
         return Err(WalError::Missing);
     }
-    let mut unreadable = None;
-    let mut unknown = None;
-    let mut other_store = false;
-    let mut other_run = false;
-    for (&ring, names) in &rings {
-        let mut firsts = Vec::new();
-        for name in names {
-            let first = first_block(dir, health, &name.file())?;
-            match first.0 {
-                First::Header(h) if h.store != *store => other_store = true,
-                First::Header(h) if h.run != *run => other_run = true,
-                First::Header(_) => {}
-                First::Unreadable => unreadable = unreadable.or(Some(name.file())),
-                First::UnknownFormat(found) => unknown = unknown.or(Some((name.file(), found))),
-            }
-            firsts.push((*name, first));
-        }
-        let of_run =
-            |first: &First| matches!(first, First::Header(h) if h.store == *store && h.run == *run);
-        if firsts.iter().any(|(_, (first, ..))| of_run(first)) {
-            return whole_ring(ring, firsts, store, run);
-        }
+    // A log that is not this one is said to be another, and only then what is wrong with this one.
+    let headers = || slots.values().filter_map(|(first, ..)| first.header());
+    let of_run = headers().any(|h| h.store == *store && h.run == *run);
+    if !of_run && headers().next().is_some() {
+        return Err(match headers().any(|h| h.store == *store) {
+            true => WalError::OtherRun,
+            false => WalError::OtherStore,
+        });
     }
-    // None of them is of the run. The first thing that could explain it is said.
-    Err(match (unknown, unreadable) {
-        (Some((file, found)), _) => WalError::UnknownFormat { file, found },
-        (None, Some(file)) if !other_run && !other_store => WalError::SegmentUnreadable { file },
-        _ if other_store && !other_run => WalError::OtherStore,
-        _ => WalError::OtherRun,
-    })
-}
-
-type ReadSegment = (SegmentName, (First, Box<dyn WalFile>, u64));
-
-/// Check that the ring is all there and from one point in time.
-fn whole_ring(
-    ring: u32,
-    read: Vec<ReadSegment>,
-    store: &StoreId,
-    run: &RunId,
-) -> Result<Vec<Segment>> {
-    let mut slots = BTreeMap::new();
-    for (name, (first, file, length)) in read {
+    let mut whole = BTreeMap::new();
+    for (slot, (first, file, length)) in slots {
+        let name = file_name(slot);
         let header = match first {
-            First::Header(h) if h.store != *store => return Err(WalError::OtherStore),
-            First::Header(h) if h.run != *run => return Err(WalError::OtherRun),
+            First::Header(h) if h.store != *store || h.run != *run => {
+                return Err(WalError::OtherRun);
+            }
             First::Header(h) => h,
-            First::Unreadable => return Err(WalError::SegmentUnreadable { file: name.file() }),
+            First::Unreadable => return Err(WalError::SegmentUnreadable { file: name }),
             First::UnknownFormat(found) => {
-                return Err(WalError::UnknownFormat { file: name.file(), found });
+                return Err(WalError::UnknownFormat { file: name, found });
             }
         };
         if length != header.bytes {
             let (found, expected) = (length, header.bytes);
-            return Err(WalError::SegmentLength { file: name.file(), found, expected });
+            return Err(WalError::SegmentLength { file: name, found, expected });
         }
-        slots.insert(name.slot, (header, file));
+        whole.insert(slot, (header, file));
     }
     // The newest in use says what every other has to be.
     let newest =
-        slots.values().map(|(h, _)| *h).filter(|h| h.first_lsn > 0).max_by_key(|h| h.number);
+        whole.values().map(|(h, _)| *h).filter(|h| h.first_lsn > 0).max_by_key(|h| h.number);
     let Some(newest) = newest else {
-        return Err(WalError::SegmentMissing { file: SegmentName { ring, slot: 0 }.file() });
+        return Err(WalError::SegmentMissing { file: file_name(0) });
     };
     let mut in_use = Vec::new();
     for slot in 0..newest.segments {
-        let name = SegmentName { ring, slot }.file();
-        let Some((header, file)) = slots.remove(&slot) else {
+        let name = file_name(slot);
+        let Some((header, file)) = whole.remove(&slot) else {
             return Err(WalError::SegmentMissing { file: name });
         };
         let expected = number_in(slot, newest.number, newest.segments);
         let used = expected <= newest.number;
         if header.number != expected || (header.first_lsn > 0) != used {
-            return Err(WalError::SegmentStale { file: name, found: header.number, expected });
+            return Err(WalError::SegmentStale { file: name });
         }
+        let segment = Segment { name, file, header };
         if used {
-            in_use.push(Segment { name, file, header });
+            in_use.push(segment);
+        } else if holds_a_frame(health, &segment)? {
+            return Err(WalError::SegmentStale { file: segment.name });
         }
     }
     in_use.sort_unstable_by_key(|s| s.header.number);
     Ok(in_use)
+}
+
+/// Whether something of this run stands where the first frame of a segment goes. The header that
+/// takes a segment into use is on the disk before that, so where the header says that the segment
+/// was not used, the disk has lost a write that it had confirmed. (In a segment used before by an
+/// earlier run, a whole header of that run stands there.)
+fn holds_a_frame(health: &StorageHealth, segment: &Segment) -> Result<bool> {
+    let mut start = [0; HEADER];
+    let read = segment.file.read(&mut start, BLOCK as u64);
+    checked(health, "wal_read", &segment.name, read)?;
+    Ok(frame::read_header(&start, &segment.header.run) != Header::Nothing)
 }
 
 /// The number the segment in `slot` has when `newest` is the newest in a ring of `segments`: the
@@ -361,12 +331,18 @@ fn scan(
                         frames.push(Found { segment: index, offset, header: h });
                     } else {
                         let (lsn, durable_through) = (h.lsn, h.durable_through);
-                        broken.push(Broken { segment: index, offset, lsn, durable_through });
+                        broken.push(Broken {
+                            segment: index,
+                            offset,
+                            lsn,
+                            of_run: true,
+                            durable_through,
+                        });
                     }
                 }
             }
-            Header::Broken { lsn } => {
-                broken.push(Broken { segment: index, offset, lsn, durable_through: 0 });
+            Header::Broken { lsn, of_run } => {
+                broken.push(Broken { segment: index, offset, lsn, of_run, durable_through: 0 });
             }
             Header::Nothing => {}
             Header::UnknownFormat(found) => {

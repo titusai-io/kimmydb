@@ -12,12 +12,18 @@
 //!
 //! The order of a start, which the types hold a caller to where they can:
 //!
-//! 1. [`recover`] with the run and the applied number of the database file, unless that file was
-//!    closed cleanly; then its frames are applied and committed durably.
-//! 2. [`prepare`] makes the segments of a new run. They are on the disk when it returns.
-//! 3. The caller commits [`Prepared::run`] durably to the database file.
-//! 4. [`Prepared::committed`] removes the older segments and gives the [`Log`]. There is no
-//!    other way to one, so nothing is appended to a run the database file does not name.
+//! 1. The database file is opened **and synced**. A process that was killed can have left it
+//!    holding what a power cut would still take back, and what is decided here rests on it.
+//! 2. If it names a run, [`recover`] reads that log after the last commit it holds. The frames
+//!    are applied, and one durable commit holds them all and says that no log is needed:
+//!    [`Recovered::applied`]. The last checkpoint of a clean stop says the same, and a store
+//!    that never had a log does by naming no run: [`NoLogNeeded::marked`].
+//! 3. Only with that, [`prepare`] makes the ring of a new run, out of the one that is there if it
+//!    can be used. It is on the disk when this returns.
+//! 4. The caller commits [`Prepared::run`] durably to the database file, which from then on needs
+//!    the log.
+//! 5. [`Prepared::committed`] gives the [`Log`]. There is no other way to one, so nothing is
+//!    appended to a run the database file does not name.
 
 mod error;
 mod file;
@@ -35,7 +41,7 @@ pub(crate) use self::{
     error::WalError,
     file::{RealDir, WalDir},
     log::{Log, LogState},
-    prepare::{Prepared, prepare},
+    prepare::{NoLogNeeded, Prepared, prepare},
     recover::{Recovered, Replayed, Torn, recover},
     segment::{RunId, StoreId},
 };

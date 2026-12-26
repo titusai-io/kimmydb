@@ -3,16 +3,18 @@
 //! Little endian: magic 4, format 2, flags 2, store 16, run 16, number 8, first LSN 8, bytes of
 //! the segment 8, segments in the ring 4, XXH3 of all that 8; then zeros to the end of the block.
 //!
-//! A segment keeps its file for the length of its run and gets a new number at each lap, so the
-//! file of slot *s* in a ring of *n* holds the numbers *s* + 1, *s* + 1 + *n*, and so on. A
-//! segment prepared and not used yet has first LSN 0.
+//! A segment gets a new number at each lap of its run, so the file of slot *s* in a ring of *n*
+//! holds the numbers *s* + 1, *s* + 1 + *n*, and so on. A segment prepared and not used yet has
+//! first LSN 0.
 //!
-//! The header is shorter than a sector, so a power cut leaves the old one or the new one.
+//! The header is shorter than a sector. The write of a sector of 512 bytes is taken to be atomic,
+//! so that a power cut leaves the old header or the new one.
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use super::file::{WalDir, WalFile};
 use super::frame::{u16_at, u32_at, u64_at};
-use super::{BLOCK, Shape};
+use super::{BLOCK, Shape, WriteMode};
 
 const MAGIC: [u8; 4] = *b"KWLS";
 const FORMAT: u16 = 1;
@@ -58,6 +60,12 @@ pub(super) enum First {
     Header(SegmentHeader),
     Unreadable,
     UnknownFormat(u16),
+}
+
+impl First {
+    pub(super) fn header(&self) -> Option<&SegmentHeader> {
+        if let Self::Header(header) = self { Some(header) } else { None }
+    }
 }
 
 impl SegmentHeader {
@@ -123,34 +131,28 @@ impl SegmentHeader {
     }
 }
 
-/// The file of a segment: the ring it is of, counted up from run to run, and its slot in it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct SegmentName {
-    pub(super) ring: u32,
-    pub(super) slot: u32,
+/// The name of the file in a slot of the ring.
+pub(super) fn file_name(slot: u32) -> String {
+    format!("{slot:03}.wal")
 }
 
-const SUFFIX: &str = ".wal";
-/// Of a file still being written. Only a whole segment is renamed to its own name.
-const UNFINISHED: &str = ".new";
+/// The slot a file is of. `None` for a file that is not the log's.
+pub(super) fn slot_of(file: &str) -> Option<u32> {
+    let slot = file.strip_suffix(".wal")?.parse().ok()?;
+    (file_name(slot) == file).then_some(slot)
+}
 
-impl SegmentName {
-    pub(super) fn file(&self) -> String {
-        format!("{:08}-{:03}{SUFFIX}", self.ring, self.slot)
+/// What the first block of a segment's file is, the file, and its length.
+pub(super) fn read_first(
+    dir: &dyn WalDir,
+    name: &str,
+) -> std::io::Result<(First, Box<dyn WalFile>, u64)> {
+    let file = dir.open(name, WriteMode::Synced)?;
+    let length = file.len()?;
+    if length < BLOCK as u64 {
+        return Ok((First::Unreadable, file, length));
     }
-
-    pub(super) fn unfinished(&self) -> String {
-        format!("{}{UNFINISHED}", self.file())
-    }
-
-    /// The segment a file is, and whether it is finished. `None` for a file that is not the log's.
-    pub(super) fn parse(file: &str) -> Option<(Self, bool)> {
-        let (whole, finished) = match file.strip_suffix(UNFINISHED) {
-            Some(whole) => (whole, false),
-            None => (file, true),
-        };
-        let (ring, slot) = whole.strip_suffix(SUFFIX)?.split_once('-')?;
-        let name = Self { ring: ring.parse().ok()?, slot: slot.parse().ok()? };
-        (name.file() == whole).then_some((name, finished))
-    }
+    let mut block = vec![0; BLOCK];
+    file.read(&mut block, 0)?;
+    Ok((SegmentHeader::decode(&block), file, length))
 }

@@ -12,9 +12,11 @@ fn a_log_on_a_real_filesystem_is_read_back() {
     let health = health();
     let shape = Shape { segment_bytes: 3 << 20, segments: 2, max_payload: 2 << 20 };
     assert!(real.list().unwrap().is_empty(), "a directory that is not there");
-    let prepared = prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, None, 0).unwrap();
+    let prepared =
+        prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, NoLogNeeded::marked(0))
+            .unwrap();
     let run = *prepared.run();
-    let log = prepared.committed().unwrap();
+    let log = prepared.committed();
     println!("this filesystem gets {}", log.mode());
     for file in std::fs::read_dir(&path).unwrap() {
         let meta = file.unwrap().metadata().unwrap();
@@ -24,7 +26,7 @@ fn a_log_on_a_real_filesystem_is_read_back() {
     // Frames on both sides of what the reader holds in memory, and one longer than it.
     let sizes = [100, 1_000_000, 0, 60_000, 1_500_000, 5];
     for (size, lsn) in sizes.iter().zip(1..) {
-        log.append(1, &payload(lsn, *size)).unwrap();
+        log.push(1, &payload(lsn, *size)).unwrap();
     }
     let recovered = recover(&*real, &health, &STORE, &run, 1).unwrap();
     let frames: Vec<_> = recovered.frames().map(Result::unwrap).collect();
@@ -35,12 +37,14 @@ fn a_log_on_a_real_filesystem_is_read_back() {
     }
     assert_eq!(recovered.last_lsn(), 6);
 
-    let next =
-        prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, Some(&run), 6).unwrap();
-    assert_eq!(real.list().unwrap().len(), 4);
-    let log = next.committed().unwrap();
+    let first = std::fs::metadata(path.join("000.wal")).unwrap().ino();
+    let base = recovered.applied();
+    let next = prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, base).unwrap();
     assert_eq!(real.list().unwrap().len(), 2);
-    assert_eq!(log.append(1, b"x").unwrap(), 7);
+    let again = std::fs::metadata(path.join("000.wal")).unwrap().ino();
+    assert_eq!(first, again, "the same file is used again");
+    let log = next.committed();
+    assert_eq!(log.push(1, b"x").unwrap(), 7);
     assert_eq!(health.failed(), None);
 }
 
