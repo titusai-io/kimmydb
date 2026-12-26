@@ -575,7 +575,8 @@ already there. The database file is not flushed for it.
   instead, with everything before them: one that wrote more than 16 MiB, an index
   build, an index drop and a rewind, and any commit while the log is full or the
   disk has no room for all of the database file. They are as durable, and slower.
-- **The log is 256 MiB for every node**, allocated at its first start. There is no
+- **The log is 256 MiB for every node**, allocated at its first start or by
+  `kimmyd restore`. There is no
   setting for its size, and no way to run without it.
 - **A start that cannot trust the log refuses** and changes nothing, because it may
   hold writes that were acknowledged and are nowhere else. Each refusal, and what to
