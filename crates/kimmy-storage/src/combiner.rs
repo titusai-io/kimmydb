@@ -2088,27 +2088,36 @@ mod tests {
         let (engine, _dir, path) = open_coalesced();
         let coll = engine.create_collection("app", "items").unwrap();
 
-        let c0 = engine.commits();
-        let f0 = engine.fsyncs();
-        let g0 = engine.grouped_commits();
+        // Each insert is alone. A linger would be in every one of them, and a stall of a runner's disk, 228 ms once,
+        // in one: so the quickest counts.
         let dur_slot = WriterHolder::Durability.slot();
-        let dh0 = engine.writer_hold().count[dur_slot];
+        let mut quickest = Duration::MAX;
+        for n in 1..=5 {
+            let c0 = engine.commits();
+            let f0 = engine.fsyncs();
+            let g0 = engine.grouped_commits();
+            let dh0 = engine.writer_hold().count[dur_slot];
 
-        let started = Instant::now();
-        let id = engine.insert(&coll, doc! { "_id": "solo-1", "v": 42 }).unwrap();
-        let elapsed = started.elapsed();
+            let started = Instant::now();
+            let id =
+                engine.insert(&coll, doc! { "_id": format!("solo-{n}"), "v": 41 + n }).unwrap();
+            quickest = quickest.min(started.elapsed());
 
-        assert_eq!(id, DocId::String("solo-1".into()));
-        assert!(elapsed < Duration::from_millis(100), "solo insert lingered: {elapsed:?}");
-        assert_eq!(engine.commits() - c0, 1);
-        assert_eq!(engine.fsyncs() - f0, 1);
-        assert_eq!(engine.grouped_commits() - g0, 0);
-        assert_eq!(engine.writer_hold().count[dur_slot] - dh0, 0);
+            assert_eq!(id, DocId::String(format!("solo-{n}")));
+            assert_eq!(engine.commits() - c0, 1);
+            assert_eq!(engine.fsyncs() - f0, 1);
+            assert_eq!(engine.grouped_commits() - g0, 0);
+            assert_eq!(engine.writer_hold().count[dur_slot] - dh0, 0);
+        }
+        assert!(quickest < Duration::from_millis(100), "solo inserts lingered: {quickest:?}");
 
         drop(engine);
         let reopened = Engine::open(&path).unwrap();
         let coll = reopened.get_collection("app", "items").unwrap();
-        assert_eq!(reopened.get(&coll, &id).unwrap().unwrap().get_i32("v").unwrap(), 42);
+        for n in 1..=5 {
+            let id = DocId::String(format!("solo-{n}"));
+            assert_eq!(reopened.get(&coll, &id).unwrap().unwrap().get_i32("v").unwrap(), 41 + n);
+        }
     }
 
     #[test]
