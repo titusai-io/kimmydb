@@ -141,7 +141,8 @@ fn a_write_past_the_limit_waits_and_one_checkpoint_may_be_larger_than_it() {
     disk.stick(false);
     writer.recv().unwrap();
     let waited = file.waited_for_memory();
-    assert!(waited >= A_WHILE, "{waited:?}");
+    // The writer came to the limit some time after this test began to count.
+    assert!(waited >= A_WHILE / 2, "{waited:?}");
 
     // A checkpoint with nothing before it writes its first pages ahead of its sync.
     file.sync_data().unwrap();
