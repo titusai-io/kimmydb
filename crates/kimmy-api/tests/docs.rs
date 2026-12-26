@@ -584,6 +584,11 @@ fn nothing_the_endpoint_exposes_depends_on_the_engine_readings() {
         fsyncs: 5,
         commits_grouped: 6,
         storage_bytes: 7,
+        commit_log: kimmy_storage::CommitLogReading {
+            applied_at_open: 33,
+            blocks_missing: true,
+            ..Default::default()
+        },
         oplog_entries: 26,
         epoch_origins: 32,
         oplog_verified: kimmy_storage::VerifiedWalk { rows: 27, logical_bytes: 28, elapsed_ms: 29 },

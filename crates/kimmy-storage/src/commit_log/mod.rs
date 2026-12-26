@@ -7,12 +7,15 @@ mod checkpoint;
 mod commit;
 mod hooks;
 mod load;
+mod meters;
 mod open;
 
 #[cfg(test)]
 mod checkpoint_tests;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod meters_tests;
 #[cfg(test)]
 mod open_tests;
 #[cfg(test)]
@@ -23,6 +26,9 @@ mod shown_tests;
 pub(crate) use commit::{CommitLog, number};
 #[cfg(test)]
 pub(crate) use hooks::in_a_test;
+pub use meters::{
+    CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings,
+};
 pub(crate) use open::{awaiting, take_over};
 
 /// The directory of the commit log of the store at `database`, beside it like its format file.

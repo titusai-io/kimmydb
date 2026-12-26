@@ -2540,10 +2540,12 @@ impl Engine {
         let capture_check = crate::capture::equivalence::Check::asked_for();
         // The last commit of the open that is durable on its own: from here on the database file needs the log, and every
         // write goes through `begin_write`.
+        let applied = log.recovery.commits;
         let log = crate::commit_log::CommitLog::new(
             log.name(&db)?,
             ordered,
             std::sync::Arc::clone(&health),
+            applied,
         );
         let engine = Self {
             log,
@@ -4092,7 +4094,7 @@ impl Engine {
         pages
     }
 
-    /// How many durable write transactions have committed since start.
+    /// How many durable write transactions have committed since start, each logical one of a shared commit counted.
     ///
     /// One per unit of work is the expectation. Anything that turns one
     /// client-visible write into two commits doubles what that write costs,

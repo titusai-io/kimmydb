@@ -82,7 +82,7 @@ pub struct Inputs {
     /// The sidecar's `written_by` as read before this start rewrites it.
     pub sidecar_written_by: Option<String>,
     pub now_ms: u64,
-    /// The database's modification age for an unclean end. Said in the decision
+    /// How long ago the store was last written to, for an unclean end. Said in the decision
     /// line; **never used to measure the run's length**.
     pub last_write_secs_ago: Option<u64>,
 }

@@ -137,8 +137,11 @@ fn a_write_past_the_limit_waits_and_one_checkpoint_may_be_larger_than_it() {
     };
     assert_eq!(writer.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout));
     assert_eq!(file.state.lock().bytes, 64 << 10);
+    assert_eq!(file.waited_for_memory(), Duration::ZERO, "a wait counts once it is over");
     disk.stick(false);
     writer.recv().unwrap();
+    let waited = file.waited_for_memory();
+    assert!(waited >= A_WHILE, "{waited:?}");
 
     // A checkpoint with nothing before it writes its first pages ahead of its sync.
     file.sync_data().unwrap();

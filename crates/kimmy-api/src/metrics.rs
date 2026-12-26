@@ -81,6 +81,8 @@ pub struct StorageReadings {
     pub fsyncs: u64,
     pub commits_grouped: u64,
     pub storage_bytes: u64,
+    /// The commit log and its checkpoints (`Engine::commit_log_reading`, ADR-305).
+    pub commit_log: kimmy_storage::CommitLogReading,
     /// Entries in the oplog now (`Engine::oplog_entries`), and what the walk
     /// that last verified the version vector read, which is zero with no
     /// record: the next open walks (`Engine::version_vector_verified`,
@@ -524,6 +526,8 @@ pub struct MetricsSnapshot {
     pub fsyncs: u64,
     pub commits_grouped: u64,
     pub storage_bytes: u64,
+    /// As [`StorageReadings::commit_log`]. The bridge has the sums and counts of its two histograms.
+    pub commit_log: kimmy_storage::CommitLogReading,
     /// As [`StorageReadings::oplog_entries`] and [`StorageReadings::oplog_verified`].
     pub oplog_entries: u64,
     /// As [`StorageReadings::epoch_origins`].
@@ -1839,6 +1843,7 @@ impl Metrics {
             fsyncs: readings.fsyncs,
             commits_grouped: readings.commits_grouped,
             storage_bytes: readings.storage_bytes,
+            commit_log: readings.commit_log,
             oplog_entries: readings.oplog_entries,
             epoch_origins: readings.epoch_origins,
             oplog_verified: readings.oplog_verified,
@@ -2254,13 +2259,13 @@ impl Metrics {
              # HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: once in the background after start and in each retention pass; 0 when none is held. Per member.\n\
              # TYPE kimmy_out_unbound_stage_bytes gauge\n\
              kimmy_out_unbound_stage_bytes {out_unbound_stage_bytes}\n\
-             # HELP kimmy_commits Durable write transactions committed by the storage engine.\n\
+             # HELP kimmy_commits Writes committed by the storage engine, each durable before it was acknowledged and before anyone could read it. Writes that shared a commit under storage.durability = coalesced count one each.\n\
              # TYPE kimmy_commits counter\n\
              kimmy_commits {commits}\n\
-             # HELP kimmy_fsyncs Times the disk was asked to make something durable: one per commit under durable, one per shared flush under coalesced.\n\
+             # HELP kimmy_fsyncs Times the disk was asked to make something durable, whether or not that took an fsync call: one append to the commit log for each commit (a durable commit of the database file for one that is not in the log), one for the commit that writes shared under coalesced, and one for each checkpoint.\n\
              # TYPE kimmy_fsyncs counter\n\
              kimmy_fsyncs {fsyncs}\n\
-             # HELP kimmy_commits_grouped_total Commits made durable by a shared flush rather than their own fsync.\n\
+             # HELP kimmy_commits_grouped_total Writes made durable by the one append of a commit they shared rather than one of their own. 0 under storage.durability = durable.\n\
              # TYPE kimmy_commits_grouped_total counter\n\
              kimmy_commits_grouped_total {grouped}\n\
              {writer_wait}\
@@ -2272,11 +2277,11 @@ impl Metrics {
              kimmy_write_lock_held_seconds_max {writer_hold_max}\n\
              {writer_hold}\
              {hold_decomposition}\
-             # HELP kimmy_storage_bytes Size of the database file on disk.\n\
+             # HELP kimmy_storage_bytes Size of the database file on disk. The commit log beside it (kimmy_commit_log_size_bytes) is not in it.\n\
              # TYPE kimmy_storage_bytes gauge\n\
              kimmy_storage_bytes {storage}\n\
              {storage_cache}\
-             # HELP kimmy_store_repairs_total Repairs redb made when this process opened the store, after an unclean stop: rolled_back=\"false\" kept every commit; rolled_back=\"true\" discarded the latest commit, which failed verification - the commit the stop interrupted, or damage to it. At most one per process. A rollback after a clean shutdown means a damaged store.\n\
+             # HELP kimmy_store_repairs_total What this process had to repair when it opened a store that was not closed: rolled_back=\"false\" kept every commit, and applied from the commit log those that only the log had; rolled_back=\"true\" found a last commit that was not whole, which nobody was told had succeeded unless the disk lost or damaged it, and discarded it. At most one per process. A repair after a clean shutdown means a damaged store.\n\
              # TYPE kimmy_store_repairs_total counter\n\
              kimmy_store_repairs_total{{rolled_back=\"false\"}} {repairs_kept}\n\
              kimmy_store_repairs_total{{rolled_back=\"true\"}} {repairs_rolled_back}\n\
@@ -3109,6 +3114,7 @@ impl Metrics {
         render_violations(&mut out, &readings.violations);
         render_validation(&mut out, readings);
         render_aggregate_memory(&mut out, readings);
+        render_commit_log(&mut out, &readings.commit_log);
         render_ownership(&mut out, &readings.ownership);
         out
     }
@@ -3175,7 +3181,7 @@ fn render_sync_pulls(out: &mut String, pulls: &kimmy_cluster::PullReport) {
     use std::fmt::Write;
 
     out.push_str(
-        "# HELP kimmy_sync_pull_seconds Where a sync pull's time went, by phase, one observation per pull of a peer's oplog. serve: from asking the peer for a window to holding it - the peer walking its oplog and the wire. wait: applying the window, waiting for this node's single writer behind whatever else was writing. apply: applying the window less that wait - every entry's work, the commits and their fsync. The three add up to the pull, and each is a different fix. Under storage.durability = coalesced, the wait for the shared flush's window and for the flush another committer leads is in apply, so there apply includes queueing behind other committers. A snapshot page is not a pull and is not observed here.\n\
+        "# HELP kimmy_sync_pull_seconds Where a sync pull's time went, by phase, one observation per pull of a peer's oplog. serve: from asking the peer for a window to holding it - the peer walking its oplog and the wire. wait: applying the window, waiting for this node's single writer behind whatever else was writing. apply: applying the window less that wait - every entry's work, the commits and their appends to the commit log. The three add up to the pull, and each is a different fix. A snapshot page is not a pull and is not observed here.\n\
          # TYPE kimmy_sync_pull_seconds histogram\n",
     );
     for (phase, histogram) in
@@ -3217,13 +3223,101 @@ fn render_sync_pulls(out: &mut String, pulls: &kimmy_cluster::PullReport) {
     let _ = writeln!(out, "kimmy_sync_entry_wait_seconds_count {}", wait.count);
 }
 
+/// The commit log and its checkpoints (ADR-305, ADR-306).
+fn render_commit_log(out: &mut String, log: &kimmy_storage::CommitLogReading) {
+    use std::fmt::Write;
+
+    let _ = write!(
+        out,
+        "# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three quarters of kimmy_commit_log_size_bytes on, writes are held back; one that finds no room is made durable in the database file instead.\n\
+         # TYPE kimmy_commit_log_uncovered_bytes gauge\n\
+         kimmy_commit_log_uncovered_bytes {}\n\
+         # HELP kimmy_commit_log_size_bytes Size of the commit log's ring of files, kimmy.wal beside the database file, allocated at the first start and never larger.\n\
+         # TYPE kimmy_commit_log_size_bytes gauge\n\
+         kimmy_commit_log_size_bytes {}\n\
+         # HELP kimmy_commit_log_applied_at_start Commits that only the commit log held when this process opened the store, and that it applied to the database file. 0 after a clean stop.\n\
+         # TYPE kimmy_commit_log_applied_at_start gauge\n\
+         kimmy_commit_log_applied_at_start {}\n\
+         # HELP kimmy_commit_log_direct_writes 1 when appends go to the disk past the page cache, 0 when the filesystem refuses that and each append is written and then synced with fdatasync.\n\
+         # TYPE kimmy_commit_log_direct_writes gauge\n\
+         kimmy_commit_log_direct_writes {}\n",
+        log.uncovered_bytes,
+        log.size_bytes,
+        log.applied_at_open,
+        u64::from(log.direct),
+    );
+    render_log_timings(
+        out,
+        "kimmy_commit_log_append_seconds",
+        "How long one append to the commit log took until the disk had it: the part of a commit that is the disk's. The count is the appends that succeeded; a commit made durable in the database file instead is not in it.",
+        &kimmy_storage::LOG_APPEND_BUCKETS_US,
+        &log.appends,
+    );
+    out.push_str(
+        "# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: held back because the log, or the memory for the database file, was filling up. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. background: drops, retention and index builds that waited for a checkpoint, where no client waits.\n\
+         # TYPE kimmy_commit_log_wait_seconds_total counter\n",
+    );
+    for why in kimmy_storage::LogWait::ALL {
+        let _ = writeln!(
+            out,
+            "kimmy_commit_log_wait_seconds_total{{cause=\"{}\"}} {}",
+            why.label(),
+            log.waited_us[why.slot()] as f64 / 1e6
+        );
+    }
+    render_log_timings(
+        out,
+        "kimmy_checkpoint_seconds",
+        "How long a checkpoint took, from its commit until the database file held it durably. No client waits for one. The count is the checkpoints made.",
+        &kimmy_storage::CHECKPOINT_BUCKETS_US,
+        &log.checkpoints,
+    );
+    let _ = write!(
+        out,
+        "# HELP kimmy_checkpoint_failures_total Checkpoints that failed. A storage error stops the process (exit 70), so anything but 0 is the last this process has to say.\n\
+         # TYPE kimmy_checkpoint_failures_total counter\n\
+         kimmy_checkpoint_failures_total {}\n\
+         # HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. Part of the process's memory, outside storage.cache_bytes.\n\
+         # TYPE kimmy_checkpoint_held_bytes gauge\n\
+         kimmy_checkpoint_held_bytes {}\n\
+         # HELP kimmy_storage_blocks_missing 1 while the disk had no room to allocate all of the database file: every commit is then made durable in that file, which is slower, and a write fails when the disk is full. Free space on the volume. 0 otherwise, also on a filesystem that cannot allocate ahead.\n\
+         # TYPE kimmy_storage_blocks_missing gauge\n\
+         kimmy_storage_blocks_missing {}\n",
+        log.checkpoint_failures,
+        log.held_bytes,
+        u64::from(log.blocks_missing),
+    );
+}
+
+/// One histogram, in Prometheus's cumulative-bucket form.
+fn render_log_timings(
+    out: &mut String,
+    series: &str,
+    help: &str,
+    bounds: &[u64],
+    timings: &kimmy_storage::LogTimings,
+) {
+    use std::fmt::Write;
+
+    let _ = writeln!(out, "# HELP {series} {help}\n# TYPE {series} histogram");
+    let mut cumulative = 0u64;
+    for (upper, bucket) in bounds.iter().zip(timings.buckets) {
+        cumulative += bucket;
+        let le = *upper as f64 / 1e6;
+        let _ = writeln!(out, "{series}_bucket{{le=\"{le}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{series}_bucket{{le=\"+Inf\"}} {}", timings.count);
+    let _ = writeln!(out, "{series}_sum {}", timings.sum_us as f64 / 1e6);
+    let _ = writeln!(out, "{series}_count {}", timings.count);
+}
+
 /// The writer-wait histogram, in Prometheus's cumulative-bucket form
 /// (ADR-151); the same shape as `render_latency`, from the engine's buckets.
 fn render_writer_wait(wait: &kimmy_storage::WriterWaitSnapshot) -> String {
     use std::fmt::Write;
 
     let mut out = String::from(
-        "# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write.\n\
+        "# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time a write is held back for a checkpoint (kimmy_commit_log_wait_seconds_total).\n\
          # TYPE kimmy_write_lock_wait_seconds histogram\n",
     );
     let mut cumulative = 0u64;
@@ -3289,7 +3383,7 @@ fn render_hold_decomposition(d: &kimmy_storage::HoldDecomposition) -> String {
 
     let seconds = |ns: u64| ns as f64 / 1e9;
     let mut out = String::from(
-        "# HELP kimmy_write_lock_held_component_seconds_total Seconds holds of the storage writer spent, by holder and by what the holding thread was doing. read, write, sync: inside the storage file's page reads, page writes and fsyncs. cpu: on the CPU outside those - B-tree work over cached pages, encoding, index keys, bookkeeping. off_cpu: the rest - off the CPU outside any file call, which is scheduler delay or a wait on a lock inside the storage engine. The five add up to kimmy_write_lock_held_seconds_sum. off_cpu is a residual, so anything the other four fail to capture lands there too; read it beside kimmy_write_lock_held_write_estimated_seconds_total. cpu and off_cpu leave out holds counted in kimmy_write_lock_held_cpu_unmeasured_total.\n\
+        "# HELP kimmy_write_lock_held_component_seconds_total Seconds holds of the storage writer spent, by holder and by what the holding thread was doing. read, write, sync: inside the database file's page reads and page writes, and inside what makes a commit durable: its append to the commit log, or a sync of the database file. cpu: on the CPU outside those - B-tree work over cached pages, encoding, index keys, bookkeeping. off_cpu: the rest - off the CPU outside any file call, which is scheduler delay or a wait on a lock inside the storage engine. The five add up to kimmy_write_lock_held_seconds_sum. off_cpu is a residual, so anything the other four fail to capture lands there too; read it beside kimmy_write_lock_held_write_estimated_seconds_total. cpu and off_cpu leave out holds counted in kimmy_write_lock_held_cpu_unmeasured_total.\n\
          # TYPE kimmy_write_lock_held_component_seconds_total counter\n",
     );
     for holder in WriterHolder::ALL {
@@ -3304,7 +3398,7 @@ fn render_hold_decomposition(d: &kimmy_storage::HoldDecomposition) -> String {
         }
     }
     out.push_str(
-        "# HELP kimmy_write_lock_held_phase_seconds_total Seconds holds of the storage writer spent, by holder and by where in the transaction. work: from taking the writer to asking to commit, the whole hold of one that aborted. counts: writing the collections' live document counts, once per transaction. commit: the storage engine's commit, its page writes and fsync, to letting go. The three add up to kimmy_write_lock_held_seconds_sum.\n\
+        "# HELP kimmy_write_lock_held_phase_seconds_total Seconds holds of the storage writer spent, by holder and by where in the transaction. work: from taking the writer to asking to commit, the whole hold of one that aborted. counts: writing the collections' live document counts, once per transaction. commit: the append to the commit log and the storage engine's commit, to letting go. The three add up to kimmy_write_lock_held_seconds_sum.\n\
          # TYPE kimmy_write_lock_held_phase_seconds_total counter\n",
     );
     for holder in WriterHolder::ALL {
@@ -3319,7 +3413,7 @@ fn render_hold_decomposition(d: &kimmy_storage::HoldDecomposition) -> String {
         }
     }
     out.push_str(
-        "# HELP kimmy_write_lock_held_io_bytes_total Bytes holds of the storage writer read from and wrote to the storage file, by holder. Beside the read and write components: more bytes is more pages, and the same bytes in more seconds is slower pages.\n\
+        "# HELP kimmy_write_lock_held_io_bytes_total Bytes holds of the storage writer read from and wrote to the database file, by holder; what is appended to the commit log is not in it. Beside the read and write components: more bytes is more pages, and the same bytes in more seconds is slower pages.\n\
          # TYPE kimmy_write_lock_held_io_bytes_total counter\n",
     );
     for holder in WriterHolder::ALL {
@@ -4107,6 +4201,26 @@ mod tests {
             fsyncs: 45,
             commits_grouped: 46,
             storage_bytes: 47,
+            commit_log: kimmy_storage::CommitLogReading {
+                uncovered_bytes: 1_701,
+                size_bytes: 1_702,
+                appends: kimmy_storage::LogTimings {
+                    buckets: [1, 0, 2, 0, 0, 0, 0, 0, 0, 1],
+                    count: 5,
+                    sum_us: 4_250_000,
+                },
+                checkpoints: kimmy_storage::LogTimings {
+                    buckets: [0, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+                    count: 4,
+                    sum_us: 90_500_000,
+                },
+                checkpoint_failures: 1_703,
+                waited_us: [1_250_000, 2_250_000, 3_250_000, 5_250_000],
+                applied_at_open: 1_704,
+                direct: true,
+                held_bytes: 1_705,
+                blocks_missing: true,
+            },
             // Values of their own, so no other series' line can match them.
             oplog_entries: 1_301,
             epoch_origins: 1_305,
@@ -4354,16 +4468,16 @@ kimmy_out_oldest_unbound_stage_age_seconds 8237
 # HELP kimmy_out_unbound_stage_bytes Stored bytes (the keys and values of `DOCS` only, with no index entries, oplog or page overhead) across alive unbound `$out` stages on this member (ADR-272, decision 15), as last measured: once in the background after start and in each retention pass; 0 when none is held. Per member.
 # TYPE kimmy_out_unbound_stage_bytes gauge
 kimmy_out_unbound_stage_bytes 8238
-# HELP kimmy_commits Durable write transactions committed by the storage engine.
+# HELP kimmy_commits Writes committed by the storage engine, each durable before it was acknowledged and before anyone could read it. Writes that shared a commit under storage.durability = coalesced count one each.
 # TYPE kimmy_commits counter
 kimmy_commits 44
-# HELP kimmy_fsyncs Times the disk was asked to make something durable: one per commit under durable, one per shared flush under coalesced.
+# HELP kimmy_fsyncs Times the disk was asked to make something durable, whether or not that took an fsync call: one append to the commit log for each commit (a durable commit of the database file for one that is not in the log), one for the commit that writes shared under coalesced, and one for each checkpoint.
 # TYPE kimmy_fsyncs counter
 kimmy_fsyncs 45
-# HELP kimmy_commits_grouped_total Commits made durable by a shared flush rather than their own fsync.
+# HELP kimmy_commits_grouped_total Writes made durable by the one append of a commit they shared rather than one of their own. 0 under storage.durability = durable.
 # TYPE kimmy_commits_grouped_total counter
 kimmy_commits_grouped_total 46
-# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write.
+# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time a write is held back for a checkpoint (kimmy_commit_log_wait_seconds_total).
 # TYPE kimmy_write_lock_wait_seconds histogram
 kimmy_write_lock_wait_seconds_bucket{le=\"0.001\"} 1
 kimmy_write_lock_wait_seconds_bucket{le=\"0.005\"} 3
@@ -4534,7 +4648,7 @@ kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"300\"} 16
 kimmy_write_lock_held_seconds_bucket{holder=\"summary\",le=\"+Inf\"} 17
 kimmy_write_lock_held_seconds_sum{holder=\"summary\"} 22.5
 kimmy_write_lock_held_seconds_count{holder=\"summary\"} 17
-# HELP kimmy_write_lock_held_component_seconds_total Seconds holds of the storage writer spent, by holder and by what the holding thread was doing. read, write, sync: inside the storage file's page reads, page writes and fsyncs. cpu: on the CPU outside those - B-tree work over cached pages, encoding, index keys, bookkeeping. off_cpu: the rest - off the CPU outside any file call, which is scheduler delay or a wait on a lock inside the storage engine. The five add up to kimmy_write_lock_held_seconds_sum. off_cpu is a residual, so anything the other four fail to capture lands there too; read it beside kimmy_write_lock_held_write_estimated_seconds_total. cpu and off_cpu leave out holds counted in kimmy_write_lock_held_cpu_unmeasured_total.
+# HELP kimmy_write_lock_held_component_seconds_total Seconds holds of the storage writer spent, by holder and by what the holding thread was doing. read, write, sync: inside the database file's page reads and page writes, and inside what makes a commit durable: its append to the commit log, or a sync of the database file. cpu: on the CPU outside those - B-tree work over cached pages, encoding, index keys, bookkeeping. off_cpu: the rest - off the CPU outside any file call, which is scheduler delay or a wait on a lock inside the storage engine. The five add up to kimmy_write_lock_held_seconds_sum. off_cpu is a residual, so anything the other four fail to capture lands there too; read it beside kimmy_write_lock_held_write_estimated_seconds_total. cpu and off_cpu leave out holds counted in kimmy_write_lock_held_cpu_unmeasured_total.
 # TYPE kimmy_write_lock_held_component_seconds_total counter
 kimmy_write_lock_held_component_seconds_total{holder=\"write\",component=\"read\"} 0.101
 kimmy_write_lock_held_component_seconds_total{holder=\"write\",component=\"write\"} 0.102
@@ -4611,7 +4725,7 @@ kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"wri
 kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"sync\"} 1.503
 kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"cpu\"} 1.504
 kimmy_write_lock_held_component_seconds_total{holder=\"summary\",component=\"off_cpu\"} 1.505
-# HELP kimmy_write_lock_held_phase_seconds_total Seconds holds of the storage writer spent, by holder and by where in the transaction. work: from taking the writer to asking to commit, the whole hold of one that aborted. counts: writing the collections' live document counts, once per transaction. commit: the storage engine's commit, its page writes and fsync, to letting go. The three add up to kimmy_write_lock_held_seconds_sum.
+# HELP kimmy_write_lock_held_phase_seconds_total Seconds holds of the storage writer spent, by holder and by where in the transaction. work: from taking the writer to asking to commit, the whole hold of one that aborted. counts: writing the collections' live document counts, once per transaction. commit: the append to the commit log and the storage engine's commit, to letting go. The three add up to kimmy_write_lock_held_seconds_sum.
 # TYPE kimmy_write_lock_held_phase_seconds_total counter
 kimmy_write_lock_held_phase_seconds_total{holder=\"write\",phase=\"work\"} 0.111
 kimmy_write_lock_held_phase_seconds_total{holder=\"write\",phase=\"counts\"} 0.112
@@ -4658,7 +4772,7 @@ kimmy_write_lock_held_phase_seconds_total{holder=\"violations\",phase=\"commit\"
 kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"work\"} 1.511
 kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"counts\"} 1.512
 kimmy_write_lock_held_phase_seconds_total{holder=\"summary\",phase=\"commit\"} 1.513
-# HELP kimmy_write_lock_held_io_bytes_total Bytes holds of the storage writer read from and wrote to the storage file, by holder. Beside the read and write components: more bytes is more pages, and the same bytes in more seconds is slower pages.
+# HELP kimmy_write_lock_held_io_bytes_total Bytes holds of the storage writer read from and wrote to the database file, by holder; what is appended to the commit log is not in it. Beside the read and write components: more bytes is more pages, and the same bytes in more seconds is slower pages.
 # TYPE kimmy_write_lock_held_io_bytes_total counter
 kimmy_write_lock_held_io_bytes_total{holder=\"write\",io=\"read\"} 1001
 kimmy_write_lock_held_io_bytes_total{holder=\"write\",io=\"write\"} 1002
@@ -4727,10 +4841,10 @@ kimmy_write_lock_held_overcounted_total{holder=\"summary\"} 75
 # HELP kimmy_write_lock_held_cpu_unmeasured_total Holds of the storage writer, of any holder, whose thread CPU time could not be read, so they are not in the cpu and off_cpu components. Rises on every hold on a platform without a per-thread CPU clock; 0 on Linux and macOS.
 # TYPE kimmy_write_lock_held_cpu_unmeasured_total counter
 kimmy_write_lock_held_cpu_unmeasured_total 99
-# HELP kimmy_storage_bytes Size of the database file on disk.
+# HELP kimmy_storage_bytes Size of the database file on disk. The commit log beside it (kimmy_commit_log_size_bytes) is not in it.
 # TYPE kimmy_storage_bytes gauge
 kimmy_storage_bytes 47
-# HELP kimmy_store_repairs_total Repairs redb made when this process opened the store, after an unclean stop: rolled_back=\"false\" kept every commit; rolled_back=\"true\" discarded the latest commit, which failed verification - the commit the stop interrupted, or damage to it. At most one per process. A rollback after a clean shutdown means a damaged store.
+# HELP kimmy_store_repairs_total What this process had to repair when it opened a store that was not closed: rolled_back=\"false\" kept every commit, and applied from the commit log those that only the log had; rolled_back=\"true\" found a last commit that was not whole, which nobody was told had succeeded unless the disk lost or damaged it, and discarded it. At most one per process. A repair after a clean shutdown means a damaged store.
 # TYPE kimmy_store_repairs_total counter
 kimmy_store_repairs_total{rolled_back=\"false\"} 1401
 kimmy_store_repairs_total{rolled_back=\"true\"} 1402
@@ -5316,7 +5430,7 @@ kimmy_backup_duration_seconds_bucket{le=\"3600\"} 1
 kimmy_backup_duration_seconds_bucket{le=\"+Inf\"} 1
 kimmy_backup_duration_seconds_sum 42
 kimmy_backup_duration_seconds_count 1
-# HELP kimmy_sync_pull_seconds Where a sync pull's time went, by phase, one observation per pull of a peer's oplog. serve: from asking the peer for a window to holding it - the peer walking its oplog and the wire. wait: applying the window, waiting for this node's single writer behind whatever else was writing. apply: applying the window less that wait - every entry's work, the commits and their fsync. The three add up to the pull, and each is a different fix. Under storage.durability = coalesced, the wait for the shared flush's window and for the flush another committer leads is in apply, so there apply includes queueing behind other committers. A snapshot page is not a pull and is not observed here.
+# HELP kimmy_sync_pull_seconds Where a sync pull's time went, by phase, one observation per pull of a peer's oplog. serve: from asking the peer for a window to holding it - the peer walking its oplog and the wire. wait: applying the window, waiting for this node's single writer behind whatever else was writing. apply: applying the window less that wait - every entry's work, the commits and their appends to the commit log. The three add up to the pull, and each is a different fix. A snapshot page is not a pull and is not observed here.
 # TYPE kimmy_sync_pull_seconds histogram
 kimmy_sync_pull_seconds_bucket{phase=\"serve\",le=\"0.001\"} 0
 kimmy_sync_pull_seconds_bucket{phase=\"serve\",le=\"0.005\"} 1
@@ -5463,6 +5577,63 @@ kimmy_aggregate_memory_pool_refusals_total 1612
 # HELP kimmy_aggregate_memory_pool_used_bytes The BSON bytes of the pool of aggregation memory reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits.
 # TYPE kimmy_aggregate_memory_pool_used_bytes gauge
 kimmy_aggregate_memory_pool_used_bytes 1613
+# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three quarters of kimmy_commit_log_size_bytes on, writes are held back; one that finds no room is made durable in the database file instead.
+# TYPE kimmy_commit_log_uncovered_bytes gauge
+kimmy_commit_log_uncovered_bytes 1701
+# HELP kimmy_commit_log_size_bytes Size of the commit log's ring of files, kimmy.wal beside the database file, allocated at the first start and never larger.
+# TYPE kimmy_commit_log_size_bytes gauge
+kimmy_commit_log_size_bytes 1702
+# HELP kimmy_commit_log_applied_at_start Commits that only the commit log held when this process opened the store, and that it applied to the database file. 0 after a clean stop.
+# TYPE kimmy_commit_log_applied_at_start gauge
+kimmy_commit_log_applied_at_start 1704
+# HELP kimmy_commit_log_direct_writes 1 when appends go to the disk past the page cache, 0 when the filesystem refuses that and each append is written and then synced with fdatasync.
+# TYPE kimmy_commit_log_direct_writes gauge
+kimmy_commit_log_direct_writes 1
+# HELP kimmy_commit_log_append_seconds How long one append to the commit log took until the disk had it: the part of a commit that is the disk's. The count is the appends that succeeded; a commit made durable in the database file instead is not in it.
+# TYPE kimmy_commit_log_append_seconds histogram
+kimmy_commit_log_append_seconds_bucket{le=\"0.0001\"} 1
+kimmy_commit_log_append_seconds_bucket{le=\"0.00025\"} 1
+kimmy_commit_log_append_seconds_bucket{le=\"0.0005\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.001\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.0025\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.005\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.01\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.05\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"0.25\"} 3
+kimmy_commit_log_append_seconds_bucket{le=\"1\"} 4
+kimmy_commit_log_append_seconds_bucket{le=\"+Inf\"} 5
+kimmy_commit_log_append_seconds_sum 4.25
+kimmy_commit_log_append_seconds_count 5
+# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: held back because the log, or the memory for the database file, was filling up. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. background: drops, retention and index builds that waited for a checkpoint, where no client waits.
+# TYPE kimmy_commit_log_wait_seconds_total counter
+kimmy_commit_log_wait_seconds_total{cause=\"crowded\"} 1.25
+kimmy_commit_log_wait_seconds_total{cause=\"background\"} 2.25
+kimmy_commit_log_wait_seconds_total{cause=\"no_room\"} 3.25
+kimmy_commit_log_wait_seconds_total{cause=\"memory\"} 5.25
+# HELP kimmy_checkpoint_seconds How long a checkpoint took, from its commit until the database file held it durably. No client waits for one. The count is the checkpoints made.
+# TYPE kimmy_checkpoint_seconds histogram
+kimmy_checkpoint_seconds_bucket{le=\"0.005\"} 0
+kimmy_checkpoint_seconds_bucket{le=\"0.01\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"0.025\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"0.05\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"0.1\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"0.25\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"1\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"5\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"15\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"60\"} 3
+kimmy_checkpoint_seconds_bucket{le=\"+Inf\"} 4
+kimmy_checkpoint_seconds_sum 90.5
+kimmy_checkpoint_seconds_count 4
+# HELP kimmy_checkpoint_failures_total Checkpoints that failed. A storage error stops the process (exit 70), so anything but 0 is the last this process has to say.
+# TYPE kimmy_checkpoint_failures_total counter
+kimmy_checkpoint_failures_total 1703
+# HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. Part of the process's memory, outside storage.cache_bytes.
+# TYPE kimmy_checkpoint_held_bytes gauge
+kimmy_checkpoint_held_bytes 1705
+# HELP kimmy_storage_blocks_missing 1 while the disk had no room to allocate all of the database file: every commit is then made durable in that file, which is slower, and a write fails when the disk is full. Free space on the volume. 0 otherwise, also on a filesystem that cannot allocate ahead.
+# TYPE kimmy_storage_blocks_missing gauge
+kimmy_storage_blocks_missing 1
 # HELP kimmy_ownership_peers Live peers by how this member sees them: eligible to own work by the block they last sent (within its lease); ineligible_catching_up (the catching-up marker is set, which no class overrides); ineligible_yielding (at least one class given up); unknown (no block held from the peer's current process: an older version, one not yet heard, or one this member dropped on SWIM down or its own rejoin; an unknown peer is no longer a candidate for webhooks or embeddings); stale (a block past its lease with no fresh one, which keeps saying what it last said). Each member reports its own view, and views differ while blocks converge.
 # TYPE kimmy_ownership_peers gauge
 kimmy_ownership_peers{state=\"eligible\"} 1501
@@ -6100,6 +6271,28 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_aggregate_memory_pool_used_bytes {}\n",
             s.aggregate_pool_used_bytes
         ));
+        let log = s.commit_log;
+        expect(&format!("kimmy_commit_log_uncovered_bytes {}\n", log.uncovered_bytes));
+        expect(&format!("kimmy_commit_log_size_bytes {}\n", log.size_bytes));
+        expect(&format!("kimmy_commit_log_applied_at_start {}\n", log.applied_at_open));
+        expect(&format!("kimmy_commit_log_direct_writes {}\n", u64::from(log.direct)));
+        for (series, timings) in [
+            ("kimmy_commit_log_append_seconds", log.appends),
+            ("kimmy_checkpoint_seconds", log.checkpoints),
+        ] {
+            expect(&format!("{series}_sum {}\n", timings.sum_us as f64 / 1e6));
+            expect(&format!("{series}_count {}\n", timings.count));
+        }
+        for why in kimmy_storage::LogWait::ALL {
+            expect(&format!(
+                "kimmy_commit_log_wait_seconds_total{{cause=\"{}\"}} {}\n",
+                why.label(),
+                log.waited_us[why.slot()] as f64 / 1e6
+            ));
+        }
+        expect(&format!("kimmy_checkpoint_failures_total {}\n", log.checkpoint_failures));
+        expect(&format!("kimmy_checkpoint_held_bytes {}\n", log.held_bytes));
+        expect(&format!("kimmy_storage_blocks_missing {}\n", u64::from(log.blocks_missing)));
 
         expect(&format!("kimmy_embed_documents_total {}\n", s.embed_documents_embedded));
         expect(&format!("kimmy_embed_chunks_total {}\n", s.embed_chunks_embedded));
@@ -6555,6 +6748,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // `kimmy_clock_own_stamps_refused_seconds`.
             + 2
             // Since Q7 Step 1, `kimmy_epoch_origins`.
+            // The commit log and its checkpoints: seven scalars (`kimmy_storage_blocks_missing` is one), the time writes
+            // waited by cause, and the append and the checkpoint histogram, each its buckets, +Inf, sum and count.
+            + 7
+            + kimmy_storage::LogWait::COUNT
+            + kimmy_storage::LOG_APPEND_BUCKETS_US.len() + 3
+            + kimmy_storage::CHECKPOINT_BUCKETS_US.len() + 3
             + 1 + 108 + 6 + 17
                 + 3 * 19
                 + 14

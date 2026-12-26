@@ -581,6 +581,9 @@ mod log_capture;
 pub use live_walk::stop_open_after_rows_for_test;
 
 pub use clock_bound::{ClockBound, ClockRefusal, ClockStop, DEFAULT_MAX_CLOCK_SKEW_MS};
+pub use commit_log::{
+    CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings as LogTimings,
+};
 pub use conflict_winner::{ConflictReport, ConflictWinner};
 pub use database_tombstone::{Buried, BuriedCollection, Swept};
 pub use definition_digest::{DefinitionKey, DefinitionKind};

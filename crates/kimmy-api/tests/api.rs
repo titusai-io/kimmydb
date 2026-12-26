@@ -12473,6 +12473,30 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_aggregate_memory_limit_refusals_total",
         "kimmy_aggregate_memory_pool_refusals_total",
         "kimmy_aggregate_memory_pool_used_bytes",
+        "kimmy_commit_log_uncovered_bytes",
+        "kimmy_commit_log_size_bytes",
+        "kimmy_commit_log_applied_at_start",
+        "kimmy_commit_log_direct_writes",
+    ])
+    .chain(std::iter::repeat_n(
+        "kimmy_commit_log_append_seconds_bucket",
+        kimmy_storage::LOG_APPEND_BUCKETS_US.len() + 1,
+    ))
+    .chain(["kimmy_commit_log_append_seconds_sum", "kimmy_commit_log_append_seconds_count"])
+    .chain(std::iter::repeat_n(
+        "kimmy_commit_log_wait_seconds_total",
+        kimmy_storage::LogWait::COUNT,
+    ))
+    .chain(std::iter::repeat_n(
+        "kimmy_checkpoint_seconds_bucket",
+        kimmy_storage::CHECKPOINT_BUCKETS_US.len() + 1,
+    ))
+    .chain([
+        "kimmy_checkpoint_seconds_sum",
+        "kimmy_checkpoint_seconds_count",
+        "kimmy_checkpoint_failures_total",
+        "kimmy_checkpoint_held_bytes",
+        "kimmy_storage_blocks_missing",
     ])
     .chain(std::iter::repeat_n("kimmy_ownership_peers", kimmy_cluster::PeerState::ALL.len()))
     .chain(std::iter::repeat_n(
