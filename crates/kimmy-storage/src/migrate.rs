@@ -192,7 +192,7 @@ pub(crate) struct Step {
     /// redb keeps every page the transaction replaces until it commits.
     pub(crate) rewrites: bool,
     /// The step, inside the transaction that records the new schema.
-    pub(crate) run: fn(&redb::WriteTransaction) -> Result<()>,
+    pub(crate) run: fn(&crate::capture::Unlogged) -> Result<()>,
 }
 
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
@@ -252,7 +252,7 @@ fn refuse_reserved_summary_names_before_upgrade(db: &Database) -> Result<()> {
     Ok(())
 }
 
-fn refuse_reserved_summary_names_in_txn(txn: &redb::WriteTransaction) -> Result<()> {
+fn refuse_reserved_summary_names_in_txn(txn: &crate::capture::Unlogged) -> Result<()> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     let reserved = collect_reserved_summary_names(&collections)?;
     if !reserved.is_empty() {
@@ -283,7 +283,7 @@ fn steps_from(found: u8, build: &crate::format::BuildVersions) -> Result<Vec<&'s
 /// the new schema there. A store of `build`'s schema is left alone. A schema this build does not upgrade, and a gap in the steps, are
 /// refused, and the transaction is the caller's to drop.
 pub(crate) fn upgrade_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Unlogged,
     found: u8,
     build: &crate::format::BuildVersions,
 ) -> Result<()> {
@@ -303,8 +303,8 @@ pub(crate) fn upgrade_in(
     // A pull in flight starts again at its first page: its stored cursor is the meaning the sender's previous build gave it, and the
     // carry it staged goes with it, as every forgetting of a pull takes it. A purge the pull's carry holds is released by the grant of
     // the pull that starts again, as after any pull that is forgotten. A restored store holds neither table.
-    txn.delete_table(tables::SNAPSHOT_PROGRESS)?;
-    txn.delete_table(tables::SNAPSHOT_CARRY_STAGE)?;
+    txn.raw().delete_table(tables::SNAPSHOT_PROGRESS)?;
+    txn.raw().delete_table(tables::SNAPSHOT_CARRY_STAGE)?;
     txn.open_table(tables::META)?.insert(tables::META_FORMAT_VERSION, [build.schema].as_slice())?;
     Ok(())
 }
@@ -382,7 +382,7 @@ pub(crate) fn upgrade(
     if hooks::STOP_AFTER_RAISE.with(|s| s.get()) {
         return Err(StorageError::Database("stopped after the sidecar's raise".into()));
     }
-    let txn = db.begin_write()?;
+    let txn = crate::capture::Unlogged::new(db.begin_write()?);
     upgrade_in(&txn, found, build)?;
     txn.commit()?;
     crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
@@ -515,7 +515,7 @@ pub(crate) fn record_redb_version(
         Some(stored) => return Err(refuse_redb(&stored, path, build)),
         None => {}
     }
-    let txn = db.begin_write()?;
+    let txn = crate::capture::Unlogged::new(db.begin_write()?);
     txn.open_table(tables::META)?.insert(crate::format::META_REDB_VERSION, ours.as_bytes())?;
     txn.commit()?;
     Ok(())
@@ -637,7 +637,7 @@ pub(crate) mod hooks {
 }
 
 fn write_version(db: &Database, version: u8) -> Result<()> {
-    let txn = db.begin_write()?;
+    let txn = crate::capture::Unlogged::new(db.begin_write()?);
     {
         let mut meta = txn.open_table(tables::META)?;
         meta.insert(tables::META_FORMAT_VERSION, [version].as_slice())?;

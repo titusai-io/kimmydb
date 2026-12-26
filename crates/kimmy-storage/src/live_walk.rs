@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::time::Instant;
 
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use tracing::{info, warn};
 
 use crate::codec;
@@ -195,7 +195,7 @@ impl Cursor {
 ///
 /// A cursor is kept when both marks were already absent: that is a walk this
 /// build stopped, which the resume rule decides about on its own evidence.
-pub(crate) fn force_marks_deleted(txn: &WriteTransaction) -> Result<()> {
+pub(crate) fn force_marks_deleted(txn: &crate::capture::Txn) -> Result<()> {
     let mut counts = txn.open_table(tables::LIVE_COUNTS_THROUGH)?;
     let mut digests = txn.open_table(tables::LIVE_DIGESTS_THROUGH)?;
     let any_mark =
@@ -247,7 +247,7 @@ pub(crate) fn run(db: &Database, forced: Option<&'static str>) -> Result<Option<
         // (the completing commit deletes it), and is removed so that it can
         // never be resumed over rows it was not taken for.
         if cursor.is_some() {
-            let txn = db.begin_write()?;
+            let txn = crate::capture::Unlogged::new(db.begin_write()?);
             txn.open_table(tables::LIVE_DIGESTS_THROUGH)?.remove(live_digest::WALK)?;
             txn.commit()?;
         }
@@ -286,15 +286,15 @@ pub(crate) fn run(db: &Database, forced: Option<&'static str>) -> Result<Option<
     let mut last_collection = cursor.after.as_ref().map(|(collection, _)| *collection);
 
     loop {
-        let txn = db.begin_write()?;
+        let txn = crate::capture::Unlogged::new(db.begin_write()?);
         if chunks == 0 && !resumed {
             // The first commit of a fresh walk: both marks go, and the
             // derived tables start empty, in the transaction that writes the
             // first rows and the cursor.
             txn.open_table(tables::LIVE_COUNTS_THROUGH)?.remove(THROUGH)?;
             txn.open_table(tables::LIVE_DIGESTS_THROUGH)?.remove(live_digest::THROUGH)?;
-            txn.open_table(tables::LIVE_COUNTS)?.retain(|_, _| false)?;
-            txn.open_table(tables::LIVE_DIGESTS)?.retain(|_, _| false)?;
+            txn.raw().open_table(tables::LIVE_COUNTS)?.retain(|_, _| false)?;
+            txn.raw().open_table(tables::LIVE_DIGESTS)?.retain(|_, _| false)?;
         }
 
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();

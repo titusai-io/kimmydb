@@ -14,8 +14,9 @@
 //! [`ReplicatedTables::within`] is the set opened for one call.
 
 use kimmy_core::{CollectionId, Stamp};
-use redb::{ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 
+use crate::capture::Table;
 use crate::ended_marks::Floor;
 use crate::engine::{WriteTxn, note_figure, raise_version};
 use crate::error::Result;

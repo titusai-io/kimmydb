@@ -248,7 +248,7 @@ pub(crate) fn carried_rows(
 
 /// Restore a row of `which` from a backup, judged first: a row that does not judge is a damaged backup, refused whole.
 pub(crate) fn restore_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     which: Carried,
     key: &[u8],
     value: &[u8],
@@ -269,7 +269,7 @@ pub(crate) fn restore_row(
 /// Whether `txn` holds the table `table` (a table of a swap's loss records is made by its first row: an absent one is empty, and asking
 /// does not make it).
 fn has_table(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     table: TableDefinition<'static, &'static [u8], &'static [u8]>,
 ) -> Result<bool> {
     use redb::TableHandle as _;
@@ -278,7 +278,7 @@ fn has_table(
 }
 
 /// Whether this member holds the record keyed `key` in effect.
-pub(crate) fn holds_in_effect(txn: &redb::WriteTransaction, key: &[u8]) -> Result<bool> {
+pub(crate) fn holds_in_effect(txn: &crate::capture::Txn, key: &[u8]) -> Result<bool> {
     if !has_table(txn, tables::OUT_LOSS_RECORDS)? {
         return Ok(false);
     }
@@ -288,7 +288,7 @@ pub(crate) fn holds_in_effect(txn: &redb::WriteTransaction, key: &[u8]) -> Resul
 /// Whether this member holds the record keyed `key`, of a write addressed to `physical`, in effect or waiting for that physical's burial:
 /// the collapse. A record held only as an entry of the oplog, taken ahead of its position, is not held.
 pub(crate) fn holds(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     key: &[u8; RECORD_KEY_LEN],
     physical: CollectionId,
 ) -> Result<bool> {
@@ -342,7 +342,7 @@ enum PhysicalHere {
 /// `tombstone_horizon`) is gone, and any other named physical is gone when the register's own
 /// answer ends it (`dead`); otherwise it is not known to be buried yet and waits.
 fn physical_here(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     loss: &OutLoss,
     answer: Option<&kimmy_core::register_function::Answer>,
 ) -> Result<PhysicalHere> {
@@ -671,7 +671,7 @@ pub(crate) fn has_late_from_read(
 
 /// Whether `OUT_LATE_FROM` holds a row for `physical` (write transaction).
 pub(crate) fn has_late_from_write(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     physical: CollectionId,
 ) -> Result<bool> {
     use redb::TableHandle as _;
@@ -686,7 +686,7 @@ pub(crate) fn has_late_from_write(
 /// any lower existing stamp and any existing `walk` cursor. Called before swap register compaction
 /// deletes a `Bind` or `Create` event (or advances past the earliest event for the identity).
 pub(crate) fn ensure_late_from_in(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     physical: CollectionId,
     superseded: &Stamp,
     db: &str,
@@ -736,7 +736,7 @@ pub(crate) fn pending_loss_physical_ids_read(
 /// Distinct physical collection ids that currently have at least one waiting row in
 /// `OUT_LOSS_PENDING` (write transaction).
 pub(crate) fn pending_loss_physical_ids(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
 ) -> Result<std::collections::HashSet<CollectionId>> {
     if !has_table(txn, tables::OUT_LOSS_PENDING)? {
         return Ok(Default::default());
@@ -775,7 +775,7 @@ pub(crate) fn owed_scan_physical_ids_read(
 /// Physical collection ids whose `OUT_LATE_FROM` row still owes a stored-row late-write scan
 /// (`walk: Some(_)`) (write transaction).
 pub(crate) fn owed_scan_physical_ids(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
 ) -> Result<std::collections::HashSet<CollectionId>> {
     let table = txn.open_table(tables::OUT_LATE_FROM)?;
     let mut ids = std::collections::HashSet::new();
@@ -807,7 +807,7 @@ pub(crate) fn all_late_from_physical_ids_read(
 
 /// All physical collection ids present in `OUT_LATE_FROM` (write transaction).
 pub(crate) fn all_late_from_physical_ids_write(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
 ) -> Result<Vec<CollectionId>> {
     use redb::TableHandle as _;
     let name = tables::OUT_LATE_FROM.name();
@@ -877,7 +877,7 @@ fn judge_late_from_row(key: &[u8], value: &[u8]) -> Result<(CollectionId, LateFr
 
 /// Restore a backed-up `OUT_LATE_FROM` row, refusing damaged keys or values.
 pub(crate) fn restore_late_from_row(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {

@@ -937,7 +937,7 @@ impl Engine {
     /// since a walk of the log read `tail`: the writes of a retention pass's
     /// walk.
     fn collections_arrived_after(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         tail: Option<u64>,
     ) -> Result<Option<std::collections::HashSet<u64>>> {
         let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
@@ -1081,9 +1081,7 @@ fn owed_ids_in_read(
 }
 
 /// Collection ids that still owe rows to the drop purger or late-write row scan (write transaction).
-fn owed_ids_in_write(
-    txn: &redb::WriteTransaction,
-) -> Result<std::collections::HashSet<CollectionId>> {
+fn owed_ids_in_write(txn: &crate::capture::Txn) -> Result<std::collections::HashSet<CollectionId>> {
     let mut owed = crate::out_loss::owed_scan_physical_ids(txn)?;
     let mut ended = crate::ended_marks::all_ended_ids_in_write(txn)?;
     ended.extend(crate::out_loss::all_late_from_physical_ids_write(txn)?);

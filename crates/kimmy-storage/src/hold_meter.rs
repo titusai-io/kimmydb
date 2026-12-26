@@ -1376,6 +1376,8 @@ mod tests {
 
     #[test]
     fn a_page_the_cache_does_not_hold_is_a_read() {
+        // It counts the pages read from the file.
+        crate::capture::equivalence::not_in_this_test();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         let filler = "x".repeat(1_000);

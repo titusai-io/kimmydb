@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 /// Every `.rs` file under `src`, at any depth, in order: a guard that read only the top level would not see a module
 /// that has a directory.
 pub(crate) fn all() -> Vec<PathBuf> {
+    under(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+}
+
+/// The same of any directory.
+pub(crate) fn under(dir: &Path) -> Vec<PathBuf> {
     fn read(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -16,7 +21,7 @@ pub(crate) fn all() -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+    read(dir, &mut out);
     out.sort();
     out
 }

@@ -1232,6 +1232,8 @@ mod tests {
     /// and the count is then re-found by probing.
     #[test]
     fn a_killed_store_cut_short_is_damaged() {
+        // It cuts the file where the store is known to have pages.
+        crate::capture::equivalence::not_in_this_test();
         let (_dir, path) = an_unclean_store_with(300);
         let len = std::fs::metadata(&path).unwrap().len();
         std::fs::OpenOptions::new()

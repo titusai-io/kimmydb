@@ -17,7 +17,7 @@
 //! build's restore still does -- never carries the record, whichever build
 //! restores it.
 
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
 
 use tracing::warn;
 
@@ -117,7 +117,7 @@ pub(crate) fn read_db(db: &redb::Database, schema: u8) -> Result<Option<Verified
 /// Record that the vector covers the oplog, as `walk` found it. Only ever
 /// called in the transaction that leaves invariant I holding: the open's
 /// walk, and a rewind's lowering of the vectors.
-pub(crate) fn write(txn: &WriteTransaction, schema: u8, walk: &VerifiedWalk) -> Result<()> {
+pub(crate) fn write(txn: &crate::capture::Txn, schema: u8, walk: &VerifiedWalk) -> Result<()> {
     txn.open_table(tables::VECTOR_VERIFIED)?.insert(KEY, encode(schema, walk).as_slice())?;
     Ok(())
 }
@@ -227,9 +227,10 @@ mod tests {
     // --- helpers ---
 
     /// Change the raw store under a closed engine.
-    fn raw(path: &Path, f: impl FnOnce(&redb::WriteTransaction)) {
+    fn raw(path: &Path, f: impl FnOnce(&crate::capture::Txn)) {
         let db = redb::Database::create(path).unwrap();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         f(&txn);
         txn.commit().unwrap();
     }
@@ -245,7 +246,7 @@ mod tests {
         table.get(KEY).unwrap().map(|v| v.value().to_vec())
     }
 
-    fn wipe_vector(txn: &redb::WriteTransaction) {
+    fn wipe_vector(txn: &crate::capture::Txn) {
         txn.open_table(tables::OPLOG_VERSIONS).unwrap().retain(|_, _| false).unwrap();
     }
 
@@ -301,7 +302,7 @@ mod tests {
         other_epoch[0] = I_EPOCH + 1;
         let mut other_schema = good.clone();
         other_schema[1] = schema - 1;
-        type Spoil = Box<dyn Fn(&redb::WriteTransaction)>;
+        type Spoil = Box<dyn Fn(&crate::capture::Txn)>;
         let cases: [(&str, Spoil); 5] = [
             (
                 "no table",
@@ -953,14 +954,14 @@ mod tests {
     /// What may be called on a watched table without changing it.
     const READERS: [&str; 7] = ["get", "iter", "range", "len", "is_empty", "first", "last"];
 
-    /// The writers audited for I, as (file, function). `faults.rs` is test
+    /// The writers audited for I, as (file, function), the file by its path below `src`. `faults.rs` is test
     /// and `test-hooks` code as a whole. `key_walk_tests.rs` is test code that
     /// damages the store on purpose to show what the key walk does about it, and
     /// `violations_table_tests.rs` writes the violations table to build the stores
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 24] = [
+    const AUDITED_FNS: [(&str, &str); 25] = [
         ("engine.rs", "append_row"),
         // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
         // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
@@ -997,6 +998,8 @@ mod tests {
         ("out_loss_record_tests.rs", "release_without_entering"),
         // test code: holds an entry as information under a mark, as an entry ahead of its position is
         ("out_loss_record_tests.rs", "hold_as_information"),
+        // a test build's second store, in memory: every row of the store of an engine, as it is, in one transaction
+        ("capture/equivalence.rs", "table"),
     ];
 
     /// `body` with its `#[cfg(test)]` modules blanked, line for line, so the
@@ -1193,13 +1196,10 @@ mod tests {
     /// table.
     fn offenders_in(dir: &Path) -> Vec<String> {
         let mut found = Vec::new();
-        let mut paths: Vec<_> =
-            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-        paths.sort();
-        for path in paths {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if path.extension().is_none_or(|e| e != "rs") || AUDITED_FILES.contains(&name.as_str())
-            {
+        for path in crate::source_files::under(dir) {
+            // From `dir`, so a file below it is not taken for one of its name at the top.
+            let name = path.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+            if AUDITED_FILES.contains(&name.as_str()) {
                 continue;
             }
             let body = without_test_modules(&std::fs::read_to_string(&path).unwrap());
@@ -1323,6 +1323,12 @@ mod tests {
 "#,
         )
         .unwrap();
+        std::fs::create_dir(dir.path().join("below")).unwrap();
+        std::fs::write(
+            dir.path().join("below/engine.rs"),
+            "fn append_row(txn: &WriteTxn) {\n    txn.open_table(tables::OPLOG)?.insert(k, v)?;\n}\n",
+        )
+        .unwrap();
         let found = offenders_in(dir.path());
         let in_ = |f: &str| found.iter().any(|o| o.contains(&format!(" in {f}:")));
         assert!(in_("sneak"), "a mutable binding: {found:?}");
@@ -1342,7 +1348,11 @@ mod tests {
         assert!(!in_("reader_of_the_run"), "a read of one is not a write: {found:?}");
         assert!(!in_("reader"), "readers are not writers: {found:?}");
         assert!(!in_("t"), "a test module is not read: {found:?}");
-        assert_eq!(found.len(), 11, "{found:?}");
+        assert!(
+            found.iter().any(|o| o.starts_with("below/engine.rs:2 in append_row")),
+            "a file in a directory, of an audited name: {found:?}"
+        );
+        assert_eq!(found.len(), 12, "{found:?}");
         // Reported at the file's own line numbers.
         assert!(found.iter().any(|o| o.starts_with("mutant.rs:2 in sneak")), "{found:?}");
     }

@@ -1864,6 +1864,8 @@ mod tests {
     /// without waiting for the entire queue to drain.
     #[test]
     fn mid_turn_held_back_reporting_fires_while_another_purge_runs() {
+        // It gives the purger 400 ms for its turn.
+        crate::capture::equivalence::not_in_this_test();
         let dir = tempfile::tempdir().unwrap();
         let engine = open(&dir);
         let held_id = a_large_collection(&engine, "held_orders");

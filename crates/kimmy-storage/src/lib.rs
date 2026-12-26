@@ -13,6 +13,7 @@
 
 mod arrival_high_water;
 pub mod backup;
+mod capture;
 pub mod check;
 mod checkpoint_sync;
 pub mod class_step;

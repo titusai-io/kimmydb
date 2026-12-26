@@ -169,7 +169,7 @@ impl<K: Key + 'static, V: Value + 'static> TableTypes for redb::ReadOnlyTable<K,
     type V = V;
 }
 
-impl<K: Key + 'static, V: Value + 'static> TableTypes for redb::Table<'_, K, V> {
+impl<K: Key + 'static, V: Value + 'static> TableTypes for crate::capture::Table<'_, K, V> {
     type K = K;
     type V = V;
 }
@@ -230,7 +230,7 @@ where
 }
 
 /// A write transaction's walk table also writes, a key at a time.
-impl<'t, K: Key + 'static, V: Value + 'static> WalkTable<'_, redb::Table<'t, K, V>> {
+impl<'t, K: Key + 'static, V: Value + 'static> WalkTable<'_, crate::capture::Table<'t, K, V>> {
     pub(crate) fn insert<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
@@ -355,10 +355,10 @@ pub(crate) fn open_walk_table_if_exists<'e, K: Key + 'static, V: Value + 'static
 /// stops inside a write transaction returns its error before the commit, so
 /// the transaction is dropped and nothing of it is written.
 pub(crate) fn open_walk_table_in<'t, 'e, K: Key + 'static, V: Value + 'static>(
-    txn: &'t redb::WriteTransaction,
+    txn: &'t crate::capture::Txn,
     table: TableDefinition<K, V>,
     walk: WalkStop<'e>,
-) -> Result<WalkTable<'e, redb::Table<'t, K, V>>> {
+) -> Result<WalkTable<'e, crate::capture::Table<'t, K, V>>> {
     Ok(WalkTable { table: txn.open_table(table)?, walk })
 }
 
@@ -523,6 +523,7 @@ mod tests {
         engine.set_stopping();
         let db = engine.db();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         let docs = open_walk_table_in(&txn, crate::tables::DOCS, WalkStop::in_write()).unwrap();
         let rows = docs.range(crate::engine::doc_range(coll.id)).unwrap().count();
         assert_eq!(rows, 3);
@@ -558,6 +559,7 @@ mod tests {
         // Nor is a walk inside a write transaction.
         let db = engine.db();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         let docs = open_walk_table_in(&txn, crate::tables::DOCS, WalkStop::in_write()).unwrap();
         assert_eq!(docs.range(crate::engine::doc_range(coll.id)).unwrap().count(), 5);
     }

@@ -2658,6 +2658,8 @@ mod tests {
     /// read-only fallback with no sidecar, the read-write open with one.
     #[test]
     fn a_verified_primary_root_of_the_wrong_order_is_refused_untouched() {
+        // It damages the root pages of a file laid out one way.
+        crate::capture::equivalence::not_in_this_test();
         for case in SIDECAR_CASES {
             let (_dir, path) = a_store();
             with_sidecar_case(&path, case);
@@ -2752,6 +2754,8 @@ mod tests {
     /// descriptor can lock the file.
     #[test]
     fn a_panic_in_redbs_open_releases_the_store() {
+        // It damages the root pages of a file laid out one way.
+        crate::capture::equivalence::not_in_this_test();
         let _gate = lock_sensitive();
         let (_dir, path) = a_store();
         damage_page_order_validly(&path, 1);

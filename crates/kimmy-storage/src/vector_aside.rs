@@ -999,7 +999,7 @@ pub(crate) fn holds_rows_of(txn: &redb::ReadTransaction, id: u64) -> Result<bool
 }
 
 /// Whether either side table holds a row under the collection `id` (write transaction).
-pub(crate) fn holds_rows_of_in_write(txn: &redb::WriteTransaction, id: u64) -> Result<bool> {
+pub(crate) fn holds_rows_of_in_write(txn: &crate::capture::Txn, id: u64) -> Result<bool> {
     let side = txn.open_table(tables::VECTOR_ASIDE)?;
     let first = side.range((id, [].as_slice())..)?.next().transpose()?;
     if first.is_some_and(|(key, _)| key.value().0 == id) {

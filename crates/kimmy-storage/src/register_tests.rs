@@ -44,7 +44,7 @@ fn bind() -> RegisterEvent {
 }
 
 /// Run `f` in a write transaction of the engine and commit it.
-fn in_txn<T>(e: &Engine, f: impl FnOnce(&redb::WriteTransaction) -> T) -> T {
+fn in_txn<T>(e: &Engine, f: impl FnOnce(&crate::capture::Txn) -> T) -> T {
     let txn = e.begin_write(WriterHolder::Ddl).unwrap();
     let out = f(&txn);
     txn.commit().unwrap();
@@ -250,7 +250,7 @@ fn only_this_module_opens_the_register_tables() {
         // around the door that this guard's table-name scan, skipped for it, would not see.
         if name == "register_carry.rs" {
             carry_scanned = true;
-            for write in ["WriteTransaction", "begin_write", "WriteTxn"] {
+            for write in ["WriteTransaction", "capture::", "begin_write", "WriteTxn"] {
                 if text.contains(write) {
                     offenders.push(format!("{name}: {write}"));
                 }

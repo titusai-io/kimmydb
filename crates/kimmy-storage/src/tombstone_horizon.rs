@@ -89,11 +89,7 @@ pub(crate) fn adopt_in_txn(txn: &WriteTxn<'_>, sender: Hlc) -> Result<bool> {
 /// prior sidecar was another build's or none) or an absent key stores
 /// `max(stored, start)`; otherwise the stored value stands. Never lowers a stored value, and
 /// never reads an absent key as zero.
-pub(crate) fn reset_at_open(
-    txn: &redb::WriteTransaction,
-    untrusted: bool,
-    start: Hlc,
-) -> Result<()> {
+pub(crate) fn reset_at_open(txn: &crate::capture::Txn, untrusted: bool, start: Hlc) -> Result<()> {
     let mut meta = txn.open_table(tables::META)?;
     let stored = meta.get(tables::META_TOMBSTONE_HORIZON)?.and_then(|raw| decode(raw.value()));
     let new = match stored {

@@ -812,7 +812,7 @@ impl Engine {
     /// Collect matches inside the transaction and pick the first after sorting.
     fn choose(
         &self,
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
@@ -873,7 +873,7 @@ impl Engine {
     /// many, and says so in [`Found::gave_up`].
     fn collect_matches(
         &self,
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
@@ -1008,7 +1008,7 @@ impl Engine {
 
     fn index_usable_in_write(
         &self,
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         coll: &CollectionMeta,
         index_id: u32,
         both_bounds: bool,

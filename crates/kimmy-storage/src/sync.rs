@@ -3480,7 +3480,7 @@ impl Engine {
     /// row has changed is stopped and judged on a later delivery; one whose row is unchanged is appended, and the drop's
     /// burial of that collection then keeps or ends the life by its own rule.
     fn creation_may_still_be_appended(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         entry: &OplogEntry,
         judged: &JudgedStanding,
     ) -> Result<bool> {

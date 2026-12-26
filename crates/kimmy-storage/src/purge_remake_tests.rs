@@ -154,7 +154,8 @@ fn a_purge_that_completes_for_a_name_the_register_held_makes_nothing() {
     let (m, _dm) = engine();
     let orders = m.create_collection(DB, "orders").unwrap();
     m.insert(&orders, doc! { "_id": 1, "v": "old" }).unwrap();
-    m.set_purge_deferral(std::time::Duration::from_millis(200));
+    // Far longer than the test takes on any machine: the member's own clock is moved past it below.
+    m.set_purge_deferral(std::time::Duration::from_secs(600));
     window(&m, std::slice::from_ref(&creation));
     window(&m, std::slice::from_ref(&bind));
     assert_eq!(
@@ -189,7 +190,8 @@ fn a_purge_that_completes_for_a_name_the_register_held_makes_nothing() {
         meta: None,
     };
     window(&m, std::slice::from_ref(&later));
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(m.purge_dropped_collection(id()).unwrap(), 0, "and still is after the creation");
+    m.set_clock_offset_for_tests(601_000);
     m.purge_dropped_collection(id()).unwrap();
     assert_eq!(m.rows_under(id()).unwrap(), 0, "the purge completed once the hold passed");
     assert!(m.get_collection(DB, "orders").is_err(), "and made nothing: the name is the stage's");

@@ -49,7 +49,7 @@ fn register_drops(e: &Engine, logical: CollectionId) -> Vec<(Stamp, u8)> {
     ended_marks::register_drops_of(&e.db().begin_read().unwrap(), logical).unwrap()
 }
 
-fn in_txn<T>(e: &Engine, f: impl FnOnce(&redb::WriteTransaction) -> T) -> T {
+fn in_txn<T>(e: &Engine, f: impl FnOnce(&crate::capture::Txn) -> T) -> T {
     let txn = e.begin_write(WriterHolder::Ddl).unwrap();
     let out = f(&txn);
     txn.commit().unwrap();
@@ -556,7 +556,7 @@ fn a_backup_carries_the_three_tables_as_stored_and_the_restore_checks_them() {
     }
 }
 
-fn refused_by_the_check(e: &Engine, tamper: impl FnOnce(&redb::WriteTransaction)) -> String {
+fn refused_by_the_check(e: &Engine, tamper: impl FnOnce(&crate::capture::Txn)) -> String {
     let txn = e.begin_write(WriterHolder::Ddl).unwrap();
     tamper(&txn);
     let verdict = ended_marks::check_restored(&txn);
@@ -1847,7 +1847,7 @@ fn the_register_module_holds_the_count_of_functions_that_take_a_raw_transaction_
     let raw = production
         .lines()
         .filter(|line| {
-            line.contains("txn: &redb::WriteTransaction")
+            line.contains("txn: &crate::capture::Txn")
                 || line.contains("txn: &redb::ReadTransaction")
         })
         .count();

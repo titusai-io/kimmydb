@@ -66,7 +66,7 @@ pub(crate) fn present_pass_in(txn: &redb::ReadTransaction) -> Result<u64> {
 
 /// Record, in `txn`, a pass that removed `highest` as its highest position a reader could have been handed. Answers
 /// the pass's number. The caller holds no `META` table open.
-pub(crate) fn record(txn: &redb::WriteTransaction, highest: u64) -> Result<u64> {
+pub(crate) fn record(txn: &crate::capture::Txn, highest: u64) -> Result<u64> {
     let mut meta = txn.open_table(tables::META)?;
     let pass = present_pass(&meta)? + 1;
     // The rows this one equals or exceeds: the latest ones, as the positions fall as the numbers rise.

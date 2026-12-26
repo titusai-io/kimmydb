@@ -27,7 +27,7 @@ fn epoch_of(bytes: &[u8]) -> Result<Epoch> {
 
 /// Raise `node`'s row to `epoch` inside `txn`, if `epoch` is above what the row holds. Returns
 /// whether it rose.
-pub(crate) fn raise_row(txn: &redb::WriteTransaction, node: NodeId, epoch: Epoch) -> Result<bool> {
+pub(crate) fn raise_row(txn: &crate::capture::Txn, node: NodeId, epoch: Epoch) -> Result<bool> {
     let mut table = txn.open_table(tables::EPOCH_NEWEST)?;
     let key = node.to_bytes();
     let held = match table.get(key.as_slice())? {
@@ -48,7 +48,7 @@ pub(crate) fn raise_row(txn: &redb::WriteTransaction, node: NodeId, epoch: Epoch
 /// order could clear a flag that a concurrent note had just set. If a row cannot be written it is
 /// put back; if the commit itself fails after this returns, the rows are not (memory still holds
 /// them, and a restart relearns them from a handshake).
-pub(crate) fn flush_pending_epochs(engine: &Engine, txn: &redb::WriteTransaction) -> Result<()> {
+pub(crate) fn flush_pending_epochs(engine: &Engine, txn: &crate::capture::Txn) -> Result<()> {
     if !engine.epochs_pending_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }

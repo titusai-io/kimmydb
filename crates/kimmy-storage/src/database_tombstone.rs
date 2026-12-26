@@ -202,7 +202,7 @@ impl Engine {
 
     /// [`Self::record_database_tombstone`] in the caller's transaction.
     pub(crate) fn record_database_tombstone_in(
-        txn: &redb::WriteTransaction,
+        txn: &crate::capture::Txn,
         id: CollectionId,
         db: Option<&str>,
         stamp: Stamp,

@@ -3,7 +3,7 @@
 //! Under adaptive `DurabilityClass::Coalesced` (`!force_full_window`), concurrent local inserts
 //! (`insert*` and `insert_many*`) prepare BSON/IDs in parallel off-lock on each caller's thread,
 //! enqueue into per-engine single/bulk queues, and elect a single leader thread that opens ONE
-//! `redb::WriteTransaction` via `Engine::begin_write_for_combiner`, executes every drained
+//! write transaction via `Engine::begin_write_for_combiner`, executes every drained
 //! operation with 2-phase zero-mutation per-request error isolation over a single
 //! `BulkWriteTables<'txn>`, commits inline with `Durability::Immediate` (1 transaction, 1 fsync),
 //! publishes all oplog entries in HLC order, and wakes every follower with its exact result.

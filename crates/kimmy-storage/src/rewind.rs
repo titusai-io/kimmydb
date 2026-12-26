@@ -652,6 +652,7 @@ impl Engine {
         let mut unkeyed = Vec::new();
         let schema = Engine::schema_for_record(self.db())?;
         let txn = self.begin_write(WriterHolder::Rewind)?;
+        txn.hold_as_barrier(crate::capture::Barrier::Rewind);
         {
             // The loss records parked from the entries this rewind discards are discarded with them.
             crate::loss_pending::remove_above(&txn, until)?;
@@ -1294,11 +1295,7 @@ impl Rewound {
 /// `until ‖ origin count (u16) ‖ (node ‖ epoch ‖ hlc)*`, one after another per rewind.
 const REWIND_ORIGIN_LEN: usize = kimmy_core::Origin::LEN + kimmy_core::HLC_ENCODED_LEN;
 
-fn record_rewind(
-    txn: &redb::WriteTransaction,
-    until: Hlc,
-    discarded: &VersionVector,
-) -> Result<()> {
+fn record_rewind(txn: &crate::capture::Txn, until: Hlc, discarded: &VersionVector) -> Result<()> {
     let mut meta = txn.open_table(tables::META)?;
     let mut record = match meta.get(tables::META_REWOUND)? {
         Some(raw) => raw.value().to_vec(),

@@ -1340,7 +1340,7 @@ fn carry_stage_end(prefix: &[u8]) -> Vec<u8> {
 
 /// Whether a write transaction holds the table: opening it there would create it, and a table is created by its first row.
 fn holds_table(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     definition: redb::TableDefinition<'static, &'static [u8], &'static [u8]>,
 ) -> Result<bool> {
     use redb::TableHandle as _;
@@ -1352,7 +1352,7 @@ fn holds_table(
 /// stands (a names row held, an options row that does not rise) is nothing to stage or to merge, so a page this member already holds costs
 /// it no write. A damaged row fails the page, before anything of it is held. Returned as (wire tag, key, value).
 fn carried_news(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     rows: &[Judged<'_>],
 ) -> Result<Vec<crate::register::WireRow>> {
     let mut news = Vec::new();
@@ -1369,7 +1369,7 @@ fn carried_news(
 /// Add the news among the rows a page carries to the staging of the pull (`tables::SNAPSHOT_CARRY_STAGE`). A row already staged as it
 /// arrives is not written again. Returns whether the staging changed.
 fn stage_carried_rows(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
     rows: &[Judged<'_>],
@@ -1395,7 +1395,7 @@ fn stage_carried_rows(
 /// The first page of a pull: its staging becomes the news among the rows the page carries, whatever an earlier pull left. Returns whether
 /// the staging changed, so that a page this member already holds, which leaves it as it was, writes nothing.
 fn restage_carry(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
     rows: &[Judged<'_>],
@@ -1420,7 +1420,7 @@ fn restage_carry(
 /// Whether the staging under `prefix` is exactly `rows`. It reads a stored body only of a row that `rows` names, so what an earlier
 /// pull left is never held, whatever its size.
 fn carry_stage_is(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     prefix: &[u8],
     rows: &std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>,
 ) -> Result<bool> {
@@ -1453,7 +1453,7 @@ fn carry_stage_is(
 /// stay staged until the grant; if `stage_register_rows` is true (`!complete`), register rows on
 /// this page are also staged.
 fn merge_carry(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
     discard_staged: bool,
@@ -1511,7 +1511,7 @@ fn merge_carry(
 /// Take and remove only `CARRY_NAMES` and `CARRY_OPTIONS` rows staged for one pull, leaving
 /// register/facts rows (`1..=5`) staged until the grant.
 fn take_names_options_stage(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
 ) -> Result<Vec<crate::register::WireRow>> {
@@ -1572,7 +1572,7 @@ fn read_register_stage(
 /// The versions the pull's earlier pages staged, read `chunk` rows at a time from strictly after `after` (the staged key of the last
 /// row of the chunk before): the rows themselves, as (staged key, value), at most `chunk` of them.
 fn staged_version_chunk(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     prefix: &[u8],
     tag: u8,
     after: Option<&[u8]>,
@@ -1598,7 +1598,7 @@ fn staged_version_chunk(
 /// tests read the staging back whole; the grant clears it by key ([`clear_carry_stage`]).
 #[cfg(test)]
 fn take_carry_stage(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
 ) -> Result<Vec<crate::register::WireRow>> {
@@ -1642,7 +1642,7 @@ thread_local! {
 /// **By key, never by body:** the staging of a pull can hold every version of a large late load, and the grant clears it in its
 /// transaction, so a key is held at a time and a body not at all.
 pub(crate) fn clear_carry_stage(
-    txn: &redb::WriteTransaction,
+    txn: &crate::capture::Txn,
     peer: NodeId,
     scope: Option<CollectionId>,
 ) -> Result<bool> {
@@ -7586,6 +7586,7 @@ mod tests {
         let rows = 2 * CLEAR_CARRY_STAGE_KEYS + 5;
         let db = e.db();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         {
             let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
             let body = vec![7u8; 64];
@@ -7638,6 +7639,7 @@ mod tests {
             };
         let db = e.db();
         let txn = db.begin_write().unwrap();
+        let txn = crate::capture::Unlogged::new(txn);
         {
             let mut table = txn.open_table(tables::SNAPSHOT_CARRY_STAGE).unwrap();
             for (tag, key, body) in [
