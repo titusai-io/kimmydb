@@ -673,7 +673,7 @@ impl TelemetryGuard {
             f64_observable_counter,
             "kimmy.commit_log.wait_seconds.barrier",
             "s",
-            "Seconds drops, retention and index builds waited for a checkpoint.",
+            "Seconds index builds and drops had the disk take what was committed so far, before they took the writer.",
             |s| s.commit_log.waited_us[kimmy_storage::LogWait::Barrier.slot()] as f64 / 1e6
         );
         observe!(

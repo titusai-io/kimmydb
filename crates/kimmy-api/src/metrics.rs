@@ -3229,7 +3229,7 @@ fn render_commit_log(out: &mut String, log: &kimmy_storage::CommitLogReading) {
 
     let _ = write!(
         out,
-        "# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three quarters of kimmy_commit_log_size_bytes on, writes are held back; one that finds no room is made durable in the database file instead.\n\
+        "# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three eighths of kimmy_commit_log_size_bytes on, writes are held back, and from three quarters on they wait for room.\n\
          # TYPE kimmy_commit_log_uncovered_bytes gauge\n\
          kimmy_commit_log_uncovered_bytes {}\n\
          # HELP kimmy_commit_log_size_bytes Size of the commit log's ring of files, kimmy.wal beside the database file, allocated at the first start and never larger.\n\
@@ -5577,7 +5577,7 @@ kimmy_aggregate_memory_pool_refusals_total 1612
 # HELP kimmy_aggregate_memory_pool_used_bytes The BSON bytes of the pool of aggregation memory reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits.
 # TYPE kimmy_aggregate_memory_pool_used_bytes gauge
 kimmy_aggregate_memory_pool_used_bytes 1613
-# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three quarters of kimmy_commit_log_size_bytes on, writes are held back; one that finds no room is made durable in the database file instead.
+# HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three eighths of kimmy_commit_log_size_bytes on, writes are held back, and from three quarters on they wait for room.
 # TYPE kimmy_commit_log_uncovered_bytes gauge
 kimmy_commit_log_uncovered_bytes 1701
 # HELP kimmy_commit_log_size_bytes Size of the commit log's ring of files, kimmy.wal beside the database file, allocated at the first start and never larger.
