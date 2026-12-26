@@ -10,6 +10,32 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+**Read before upgrading**
+
+- **0.74.0 upgrades a 0.73.x, 0.72.x, 0.71.x, 0.70.x, or 0.69.x store in place: stop every member, copy each data directory aside, start every member on 0.74.0. No wipe, no reseed.** Storage schema goes from **17 to 18**, in a step that changes no row; cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. See [Upgrades](docs/operations.md#upgrades).
+- **Do not upgrade one member after the other.** Members of 0.73.x and 0.74.0 refuse each other's connections, although the protocol number is the same, because their storage schemas differ. In a rolling restart the two halves neither replicate nor confirm schema changes with each other until the last member is upgraded.
+- **A store or backup of 0.68.x or 0.67.x (schema 16) is no longer upgraded directly.** It is refused with nothing written. Start every member on 0.73.x first, until each logs `upgraded the store`, then on 0.74.0.
+- **There is no downgrade.** 0.73.x refuses a store or a backup of 0.74.0 and writes nothing to it. To go back, stop every member, put back the `kimmy.redb` and `kimmy.format` copied before the upgrade, **move `kimmy.wal/` away**, and start 0.73.x. What was written after the upgrade is lost.
+- **A data directory is now `kimmy.redb` and `kimmy.wal/`, and whatever copies, moves, restores or wipes one has to take both.** The database file alone can lack acknowledged writes. A store that was not stopped cleanly is refused without its log, and one beside another store's log is refused too. Look for scripts and jobs that name `kimmy.redb`. `kimmyd backup` and `kimmyd restore` are used as before; a restore refuses a directory that still has an old `kimmy.wal/`. See [Copying, moving or wiping a data directory](docs/operations.md#copying-moving-or-wiping-a-data-directory).
+- **Every member needs more disk and more memory.** The log takes 256 MiB in every data directory, also in a small one. The database file now takes the disk space of its whole length as soon as it grows, and an older store does so at its first start; where the disk has no room for that, the node warns and commits are as slow as without the log. Up to 256 MiB of memory can be held for the database file beside `storage.cache_bytes`. Check the free space and the memory limit before the upgrade.
+- **There are new reasons for a start to be refused, and no way to force one.** A damaged, missing or foreign log means that acknowledged writes may be lost, so the node says which it is and stops. Put the log back; or, for a member of a cluster, wipe the data directory and let it join again; or, for a single node, restore a backup. Each refusal is listed with what to do in [When a start refuses the commit log](docs/operations.md#when-a-start-refuses-the-commit-log).
+- **Some existing metrics count something else now.** `kimmy_fsyncs` counts one durable write for each commit and one for each checkpoint, so it no longer equals `kimmy_commits` under `durable`. The write lock's `sync` figures are no longer what a client's commit waits for: that is `kimmy_commit_log_append_seconds`. No metric was removed or renamed. Check alerts that rest on them.
+
+### Added
+
+- **What the commit log does is on `/metrics` and the OTLP bridge.** How much of the log no checkpoint covers yet and how large the ring is, the time of appends and of checkpoints, checkpoints that failed, how long writers waited and for what, the commits a start applied, whether appends are direct writes, the memory held for the database file, and whether that file lacks disk blocks. The [metrics reference](docs/operations.md#metrics) says for each what to do about it. The two histograms are on `/metrics` only.
+- **`kimmyd check-store` counts the commits that only the log has**, as `log_only_commits` in its JSON line, without applying them and without writing anything. It is `null` for a store that needs no log: one that was closed cleanly, or that no release with a log has opened. A log that a start would refuse is reported with that refusal.
+
+### Changed
+
+- **A commit is durable in a log before it is in the database file ([ADR-305](docs/decisions.md#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file), [ADR-306](docs/decisions.md#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)).** A write used to wait until every page it changed was written and flushed. It now waits for one append to a file that is already there, and the pages are written in the background, once for many commits. Small writes gain the most. On one NVMe workstation, measured at the storage engine without HTTP, one writer of single documents went from 253 to 1,055 docs/s against 0.73.1, and 32 writers from 3,566 to 9,374 docs/s. The guarantee is the same: a write is on the disk before it is answered, and a start after a crash applies what the database file lacks.
+- **The slowest small writes were slower in the same measurement**: the worst case went from 8 to 10 ms to 14 to 45 ms. <!-- RELEASE: under investigation. Replace this bullet with the final figures and their cause, or remove it, before the release is cut. -->
+- **Nothing is shown before it is durable, on any member.** Since 0.73.0 a read on a peer could go backwards after that peer crashed, because a replicated document could be read just before it was flushed. A member now has it on its disk first.
+- **`storage.durability` decides only which writes share a commit.** Under both `coalesced` and `durable` a commit is one durable write to the log. There is no new setting, and none to run without the log.
+- **`last_database_write_secs_ago`, logged at a start after an unclean stop, counts the log as well.** Without that it would name the last checkpoint and not the last write.
+
 ## 0.73.1 - 2026-12-25
 
 A no-wipe patch: the storage schema stays **17**, the cluster protocol stays **8**, the storage engine stays **redb 5.0.1**, and `I_EPOCH` stays **1**. Upgrades in place from 0.73.0, 0.72.x, 0.71.x, 0.70.x, 0.69.x, or 0.68.x (0.68.x performs the schema 16 -> 17 upgrade on startup). Stop every member and start them all on the new build; a cluster still runs one release. See [Upgrades](docs/operations.md#upgrades).
