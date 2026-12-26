@@ -45,6 +45,11 @@ impl CommitLog {
         applied: usize,
     ) -> Self {
         let load = Load::new(log.state().capacity);
+        tracing::info!(
+            appends = %log.mode(),
+            size_bytes = load.capacity(),
+            "the commit log is ready"
+        );
         let meters = Meters::after_a_start_that_applied(applied as u64);
         Self { log, health, load, checkpoints: Checkpoints::new(file), meters }
     }

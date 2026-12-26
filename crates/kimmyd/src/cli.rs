@@ -77,8 +77,9 @@ pub enum Command {
     ///
     /// Reads the store in the configured data directory, writing nothing to
     /// it or beside it, and prints one JSON line on stdout: `verdict`,
-    /// `detail`, `unclean_close`, `rolled_back`, `elapsed_ms` and
-    /// `bytes_read`. Logs go to stderr. Exits 0 when the store verifies, 65
+    /// `detail`, `unclean_close`, `rolled_back`, `log_only_commits` (how many
+    /// commits only the commit log holds, which a start would apply; null
+    /// where none is needed), `elapsed_ms` and `bytes_read`. Logs go to stderr. Exits 0 when the store verifies, 65
     /// when it is damaged, and 1 when it could not be checked: a node holds
     /// it, there is no store, a newer build wrote it, its `kimmy.format` is
     /// unreadable, it changed during the check, it is in an older redb file

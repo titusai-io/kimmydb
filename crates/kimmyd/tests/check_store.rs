@@ -565,7 +565,11 @@ async fn a_node_killed_mid_write_is_checked_untouched_and_the_next_start_repairs
         metrics.contains(&format!("kimmy_commit_log_applied_at_start {log_only}\n")),
         "the start applied what the check had counted, {log_only}: {metrics}"
     );
-    let (kept, rolled) = if rolled_back { (0, 1) } else { (1, 0) };
+    // The metric counts what is gone and not what redb rolled back: a checkpoint that the kill interrupted is still in the
+    // log, whole or up to a frame that the kill interrupted, and only that frame is left out.
+    let detail = checked.json["detail"].as_str().unwrap();
+    let torn = !detail.contains("its commit log is whole");
+    let (kept, rolled) = if torn { (0, 1) } else { (1, 0) };
     assert!(
         metrics.contains(&format!("kimmy_store_repairs_total{{rolled_back=\"false\"}} {kept}\n")),
         "{metrics}"

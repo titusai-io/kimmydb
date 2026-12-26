@@ -398,6 +398,12 @@ impl OrderedFile {
         Duration::from_micros(self.waited_us.load(SeqCst))
     }
 
+    /// As if a write had waited this long for room in memory.
+    #[cfg(test)]
+    pub(crate) fn pretend_a_wait_for_memory(&self, time: Duration) {
+        self.waited_us.fetch_add(time.as_micros() as u64, SeqCst);
+    }
+
     /// Whether the filesystem has a call to allocate blocks. Where it has none, nobody can say
     /// whether there will be room.
     pub(crate) fn can_allocate(&self) -> bool {

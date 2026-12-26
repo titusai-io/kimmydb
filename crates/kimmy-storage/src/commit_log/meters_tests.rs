@@ -13,6 +13,7 @@ use super::meters::{CommitLogReading, LogWait};
 use crate::Engine;
 use crate::engine::WriterHolder;
 use crate::faults::copy_a_live_store;
+use crate::log_capture::logged;
 use crate::meta::CollectionMeta;
 use crate::wal::tests::disk::{Call, Disk};
 
@@ -187,6 +188,20 @@ fn a_write_held_back_says_for_what() {
     });
 }
 
+/// What makes a write wait for memory, and that its time is counted, is tested where the memory is (`held_tests`).
+#[test]
+fn the_time_that_writes_waited_for_memory_is_read_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = open(dir.path());
+    let before = e.commit_log_reading();
+    e.log.checkpoints().file().pretend_a_wait_for_memory(Duration::from_millis(1_500));
+    let after = e.commit_log_reading();
+    for why in LogWait::ALL {
+        let more = if why == LogWait::Memory { 1_500_000 } else { 0 };
+        assert_eq!(waited(&after, why), waited(&before, why) + more, "{why:?}");
+    }
+}
+
 #[test]
 fn a_start_says_how_many_commits_it_applied() {
     let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -254,7 +269,10 @@ fn whether_appends_are_direct_is_what_the_disk_took() {
             disk.fail(Call::DirectOpen, 0, libc::EINVAL);
         }
         let hooks = Hooks { disk: Some(disk), ..Default::default() };
-        let (e, _) = with(hooks, || open(dir.path()));
+        let ((e, _), logs) = logged(|| with(hooks, || open(dir.path())));
         assert_eq!(e.commit_log_reading().direct, !refuses);
+        let how = if refuses { "a write and a data sync" } else { "direct synchronous writes" };
+        let line = logs.lines().find(|l| l.contains("the commit log is ready"));
+        assert!(line.is_some_and(|l| l.contains(how)), "the start says how: {logs}");
     }
 }
