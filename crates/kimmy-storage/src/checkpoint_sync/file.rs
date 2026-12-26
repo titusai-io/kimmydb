@@ -57,12 +57,24 @@ fn io_error(error: BackendError) -> io::Error {
 /// Whether the system said that there is no such call here, which is an answer and not a failure of
 /// the storage: the filesystem has none (`EINVAL` from some), or a filter forbids it (`EPERM`).
 /// What is asked is well formed, so `EINVAL` can mean nothing else.
+///
+/// Only for calls that write no data. One that waits for a write hands on whatever error the disk
+/// gave, these among them: see [`write_out_answer`].
 #[cfg(target_os = "linux")]
 pub(super) fn refused(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EPERM)
     )
+}
+
+/// What an error of `sync_file_range` comes to, given what the same call answered afterwards with no
+/// flags, with which it does nothing. If the call is there, the error was the disk's. It is
+/// reported once, and the sync that follows would say that all is well, so it counts as that
+/// sync's failure, whatever its number.
+#[cfg(target_os = "linux")]
+pub(super) fn write_out_answer(error: io::Error, with_no_flags: io::Result<()>) -> io::Result<()> {
+    if with_no_flags.is_ok() { Err(error) } else { Ok(()) }
 }
 
 impl RealFile {
@@ -206,17 +218,18 @@ impl Disk for RealFile {
             let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
                 | libc::SYNC_FILE_RANGE_WRITE
                 | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-            // SAFETY: a plain system call on a descriptor this owns.
-            let done = unsafe {
-                libc::sync_file_range(self.file.as_raw_fd(), offset as i64, len as i64, flags)
-            };
-            if done != 0 {
-                let error = io::Error::last_os_error();
-                // An error of the disk is reported once, and it is reported here: the sync that
-                // follows would say that all is well. So it counts as that sync's failure.
-                if !refused(&error) && error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
+            let call = |flags| {
+                let file = self.file.as_raw_fd();
+                // SAFETY: a plain system call on a descriptor this owns.
+                match unsafe { libc::sync_file_range(file, offset as i64, len as i64, flags) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
                 }
+            };
+            if let Err(error) = call(flags)
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                return write_out_answer(error, call(0));
             }
         }
         #[cfg(not(target_os = "linux"))]

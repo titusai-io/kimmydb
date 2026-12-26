@@ -101,6 +101,23 @@ fn a_refusal_is_told_from_a_full_disk_where_no_space_is_free() {
     assert_eq!(real.allocate(0, MIB).unwrap(), Blocks::CannotAllocate);
 }
 
+/// An error of a write is reported once, whatever its number, and is not passed over because a
+/// missing call answers with the same one.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_error_of_a_write_that_is_waited_for_is_kept_where_the_call_is_there() {
+    use super::super::file::write_out_answer;
+    let error = std::io::Error::from_raw_os_error;
+    for errno in [libc::EIO, libc::EINVAL, libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS] {
+        let kept = write_out_answer(error(errno), Ok(())).unwrap_err();
+        assert_eq!(kept.raw_os_error(), Some(errno));
+    }
+    // Without the call the pieces are not waited for, and the sync does it all.
+    for errno in [libc::ENOSYS, libc::EPERM, libc::EINVAL, libc::EOPNOTSUPP] {
+        write_out_answer(error(errno), Err(error(errno))).unwrap();
+    }
+}
+
 /// An error of the disk is never taken for a call that is not there.
 #[cfg(target_os = "linux")]
 #[test]
