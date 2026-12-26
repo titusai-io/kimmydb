@@ -73,6 +73,8 @@ struct Inner {
     journal: Vec<Op>,
     fail: Option<(Call, usize, i32)>,
     calls: Vec<Call>,
+    /// A block of a file that cannot be read.
+    bad: Option<(usize, usize)>,
     /// A disk that says a sync of the log's files or directory is done and does nothing.
     lies: bool,
 }
@@ -154,6 +156,12 @@ impl Disk {
 
     pub(super) fn heal(&self) {
         self.0.lock().fail = None;
+    }
+
+    /// Every read of this block of a file fails.
+    pub(super) fn wear_out(&self, name: &str, block: usize) {
+        let mut inner = self.0.lock();
+        inner.bad = Some((inner.found(name).unwrap(), block));
     }
 
     pub(super) fn lie(&self, lies: bool) {
@@ -419,6 +427,12 @@ impl WalFile for DiskFile {
     fn read(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
         let inner = self.disk.0.lock();
         let offset = offset as usize;
+        if let Some((file, block)) = inner.bad
+            && file == self.file
+            && (offset..offset + out.len()).any(|at| at / BLOCK == block)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let bytes = inner.now.files[self.file]
             .get(offset..offset + out.len())
             .ok_or(io::ErrorKind::UnexpectedEof)?;

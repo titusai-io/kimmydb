@@ -403,30 +403,54 @@ fn a_log_can_be_read_again() {
 fn a_segment_whose_header_was_not_written_is_refused_in_every_lap() {
     let disk = Disk::default();
     let mut run = new_log(&disk, SMALL).1;
-    for ring_of_run in 1..=2 {
-        let base = NoLogNeeded::marked(0);
+    for (ring_of_run, last) in [(1, 0), (2, 26)] {
+        let base = NoLogNeeded::marked(last);
         let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).unwrap();
         assert_ne!(run, *prepared.run());
         run = *prepared.run();
         let log = prepared.committed();
         let mut before = disk.now();
-        for lsn in 1..=26 {
-            log.push(1, &payload(lsn, 50)).unwrap();
+        for commit in 1..=26 {
+            let lsn = last + commit;
+            log.append(lsn, 1, &payload(lsn, 50)).unwrap();
             log.release(lsn - 1);
             let now = disk.now();
-            if lsn > 1 && lsn % 4 == 1 {
+            if commit > 1 && commit % 4 == 1 {
                 let name = now.keys().find(|n| now[*n][..BLOCK] != before[*n][..BLOCK]).unwrap();
                 let mut lost = now.clone();
                 lost.get_mut(name).unwrap()[..BLOCK].copy_from_slice(&before[name][..BLOCK]);
                 let refused = read(&Disk::holding(&lost), &run, lsn - 1);
                 assert!(refused.is_err(), "ring {ring_of_run}: commit {lsn} is dropped");
-                if lsn < 12 {
+                if commit < 12 {
                     let stale =
                         matches!(&refused, Err(WalError::SegmentStale { file }) if file == name);
                     assert!(stale, "{refused:?}");
                 }
             }
             before = now;
+        }
+    }
+}
+
+/// A segment that the run has not used still begins with a frame of the run before. Damage to that
+/// costs nothing.
+#[test]
+fn a_flipped_bit_in_a_frame_of_an_earlier_run_is_no_damage() {
+    let disk = Disk::default();
+    let log = new_log(&disk, SMALL).0;
+    (1..=11).for_each(|lsn| log.append(lsn, 1, &payload(lsn, 50)).unwrap());
+    let base = NoLogNeeded::marked(11);
+    let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).unwrap();
+    let run = *prepared.run();
+    prepared.committed().append(12, 1, b"x").unwrap();
+    let whole = disk.now();
+    for name in ["001.wal", "002.wal"] {
+        assert!(whole[name][BLOCK..].starts_with(b"KWLF"), "premise");
+        for bit in 0..(HEADER + 50 + 8) * 8 {
+            let disk = Disk::holding(&whole);
+            disk.edit(name, |f| f[BLOCK + bit / 8] ^= 1 << (bit % 8));
+            let found = read(&disk, &run, 11).unwrap_or_else(|e| panic!("{name}, bit {bit}: {e}"));
+            assert_eq!(found, (vec![(12, b"x".to_vec())], None));
         }
     }
 }

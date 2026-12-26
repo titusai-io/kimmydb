@@ -283,13 +283,16 @@ fn ring_of(
 
 /// Whether something of this run stands where the first frame of a segment goes. The header that
 /// takes a segment into use is on the disk before that, so where the header says that the segment
-/// was not used, the disk has lost a write that it had confirmed. (In a segment used before by an
-/// earlier run, a whole header of that run stands there.)
+/// was not used, the disk has lost a write that it had confirmed.
+///
+/// In a segment used by an earlier run, a frame of that run stands there. It is no part of this
+/// log, so damage to it is none to the log: what does not name this run is not counted.
 fn holds_a_frame(health: &StorageHealth, segment: &Segment) -> Result<bool> {
     let mut start = [0; HEADER];
     let read = segment.file.read(&mut start, BLOCK as u64);
     checked(health, "wal_read", &segment.name, read)?;
-    Ok(frame::read_header(&start, &segment.header.run) != Header::Nothing)
+    let found = frame::read_header(&start, &segment.header.run);
+    Ok(!matches!(found, Header::Nothing | Header::Broken { of_run: false, .. }))
 }
 
 /// The number the segment in `slot` has when `newest` is the newest in a ring of `segments`: the

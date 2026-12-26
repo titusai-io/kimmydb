@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::super::frame::{HEADER, encode, padded};
 use super::*;
 
 /// Many laps with frames of every size, and after each append the log is read as a crash would
@@ -193,10 +194,20 @@ fn a_ring_is_used_again_by_the_next_run() {
         log.push(1, &payload(lsn, 50)).unwrap();
     }
     let made = disk.calls().iter().filter(|c| **c == Call::Allocate).count();
-    // Each run starts where a crash cut the one before it to a few commits.
-    for last in [2, 1, 3] {
+    for last in [11, 17, 23] {
         let (log, run) = next_run(&disk, SMALL, last);
         assert_ne!(run, old);
+        // The start leaves no frame whose number follows. These would, so that nothing but the
+        // run tells them from the new log's.
+        for (slot, name) in ["000.wal", "001.wal", "002.wal"].into_iter().enumerate() {
+            disk.edit(name, |f| {
+                for block in 1..5 {
+                    let lsn = last + (slot * 4 + block) as u64;
+                    let out = &mut f[block * BLOCK..][..padded(50) as usize];
+                    encode(&old, lsn, lsn - 1, 1, &payload(lsn, 50), out);
+                }
+            });
+        }
         assert!(matches!(read(&disk, &old, 0), Err(WalError::OtherRun)));
         assert_eq!(read(&disk, &run, last).unwrap(), (vec![], None));
         for lsn in last + 1..=last + 6 {
@@ -209,6 +220,91 @@ fn a_ring_is_used_again_by_the_next_run() {
         old = run;
     }
     assert_eq!(disk.calls().iter().filter(|c| **c == Call::Allocate).count(), made);
+}
+
+/// The commit that named the run is lost, so the database file is back at the mark that no log is
+/// needed, and the log holds commits that were acknowledged. It is not touched, whichever block of
+/// it is damaged besides, and also where another shape would replace it.
+#[test]
+fn a_log_with_commits_after_the_mark_is_not_overwritten() {
+    let other = Shape { segments: 2, ..SMALL };
+    let names = ["000.wal", "001.wal", "002.wal"];
+    for used_before in [false, true] {
+        // A barrier as the first commit leaves the first frame under a later number.
+        for barrier in [false, true] {
+            let disk = Disk::default();
+            let mut last = 0;
+            if used_before {
+                let (log, _) = new_log(&disk, SMALL);
+                last = 11;
+                (1..=last).for_each(|lsn| log.append(lsn, 1, &payload(lsn, 50)).unwrap());
+            }
+            let (log, _) = next_run(&disk, SMALL, last);
+            if barrier {
+                log.barrier(last + 1).unwrap();
+            }
+            for commits in 1..=14 {
+                log.push(1, &payload(commits, 50)).unwrap();
+                log.release(log.state().durable - 1);
+                let whole = disk.now();
+                let refuses = |disk: &Disk, shape: Shape, what: &str| {
+                    let what = format!("{what}, used {used_before}, {commits} commits");
+                    let before = disk.now();
+                    let base = NoLogNeeded::marked(last);
+                    match prepare(Arc::new(disk.clone()), health(), shape, STORE, base).err() {
+                        Some(WalError::MissingCommit { lsn }) => assert_eq!(lsn, last + 1),
+                        e => panic!("{what}: {e:?}"),
+                    }
+                    assert_eq!(disk.now(), before, "{what}");
+                };
+                refuses(&disk, SMALL, "whole");
+                refuses(&disk, other, "another shape");
+                for name in names {
+                    let disk = Disk::holding(&whole);
+                    disk.wear_out(name, 0);
+                    refuses(&disk, SMALL, "a header that cannot be read");
+                    for damage in [0, 30, 50] {
+                        let disk = Disk::holding(&whole);
+                        disk.edit(name, |f| f[damage] ^= 1);
+                        refuses(&disk, SMALL, "a damaged header");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a crash leaves of the first commit is no reason to refuse, and neither is a header that
+/// cannot be read on a ring without a later commit. Where the disk cannot say whether there is
+/// one, the start ends and nothing is overwritten.
+#[test]
+fn a_log_without_a_whole_commit_after_the_mark_is_used_or_replaced() {
+    let first = "000.wal";
+    let prepared = |disk: &Disk| {
+        prepare(Arc::new(disk.clone()), health(), SMALL, STORE, NoLogNeeded::marked(1)).map(drop)
+    };
+    let disk = Disk::default();
+    new_log(&disk, SMALL).0.push(1, &payload(1, 50)).unwrap();
+    let ended = disk.now();
+    next_run(&disk, SMALL, 1).0.push(1, &payload(2, 5000)).unwrap();
+    let whole = disk.now();
+    for cut in 0..=HEADER + 5000 + 8 {
+        let disk = Disk::holding(&whole);
+        disk.edit(first, |f| f[BLOCK + cut..].fill(0));
+        // The last bytes of the checksum can be zeros.
+        let is_whole = disk.now() == whole;
+        assert_eq!(prepared(&disk).is_err(), is_whole, "cut at {cut}");
+    }
+    for name in ["000.wal", "001.wal", "002.wal"] {
+        let disk = Disk::holding(&ended);
+        disk.wear_out(name, 0);
+        prepared(&disk).unwrap();
+        assert!(disk.calls().contains(&Call::Allocate), "{name}: the ring is replaced");
+    }
+    let disk = Disk::holding(&whole);
+    disk.wear_out(first, 1);
+    assert!(matches!(prepared(&disk), Err(WalError::Io { .. })));
+    assert_eq!(disk.now(), whole);
 }
 
 /// A ring that is not whole, or not of this shape, is removed before another is made.

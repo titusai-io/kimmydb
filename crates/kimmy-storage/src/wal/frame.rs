@@ -112,6 +112,14 @@ pub(super) fn encode(
     out[end + CHECKSUM..].fill(0);
 }
 
+/// The run and the number that a frame's header claims, for a reader who does not know the run.
+/// [`read_header`] with that run says whether it checks out.
+pub(super) fn claims(header: &[u8; HEADER]) -> (RunId, u64) {
+    let mut run = [0; 16];
+    run.copy_from_slice(&header[8..24]);
+    (RunId(run), u64_at(header, 24))
+}
+
 /// What the header at the start of `bytes` says. Nothing in it is believed, its length above
 /// all, before its checksum and its run are right.
 pub(super) fn read_header(bytes: &[u8], run: &RunId) -> Header {

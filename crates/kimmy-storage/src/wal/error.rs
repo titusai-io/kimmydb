@@ -107,10 +107,11 @@ pub(crate) enum WalError {
     )]
     Damaged { lsn: u64, file: String, offset: u64 },
 
-    /// No frame and no damaged one: a barrier's number, or a frame damaged past recognition.
+    /// No frame and no damaged one: a barrier's number, or a frame damaged past recognition. Or the
+    /// database file names no run, and the log holds commits after the ones in it.
     #[error(
-        "commit {lsn} was on the disk and is neither in the commit log nor in the database file. \
-         Either the database file has lost its last commits, or is an older copy, or the log is \
+        "commit {lsn} was on the disk and is neither in the commit log nor in the database file, \
+         or only in a log that the database file does not name. Either the database file has lost its last commits, or is an older copy, or the log is \
          damaged. {}", remedy!()
     )]
     MissingCommit { lsn: u64 },

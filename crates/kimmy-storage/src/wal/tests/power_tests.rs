@@ -270,3 +270,37 @@ fn a_store_that_is_not_synced_before_its_log_is_overwritten_is_found() {
         assert!(wrong.starts_with("refused"), "{wrong}");
     }
 }
+
+/// Control: the commit that names the new run is not durable when frames are appended, so a power
+/// cut takes the database file back to the mark. The commits behind it are refused and never
+/// passed over, in a new ring and in one used again.
+#[test]
+fn a_log_used_before_its_run_is_durable_is_found_and_loses_nothing_unsaid() {
+    for mode in MODES {
+        let mut store = create(mode).0;
+        workload(&mut store, 6);
+        store.stop();
+        let used = store.disk.now();
+        let mut new = used.clone();
+        new.retain(|name, _| name == disk::DB);
+        for image in [new, used] {
+            let disk = Disk::holding(&image);
+            takes(&disk, mode);
+            let mut store = Store::open_broken(&disk, TINY, Broken::RunNotSynced).unwrap();
+            for i in 0..5 {
+                store.commit(&payload(i, 40));
+            }
+            let mut refused = 0;
+            for cut in 0..disk.cuts() {
+                for image in every_choice(&disk, cut) {
+                    let Err(e) = judge(&image, TINY, disk.acknowledged(cut), &store.history) else {
+                        continue;
+                    };
+                    assert!(e.starts_with("refused: commit 7 was on the disk"), "{cut}: {e}");
+                    refused += 1;
+                }
+            }
+            assert!(refused > 0, "the layer finds it");
+        }
+    }
+}

@@ -1,9 +1,13 @@
 //! The ring of a new run.
 //!
-//! It is only made once the database file says that it needs no log, so whatever ring is there
-//! is not needed either: it is used again if it can be, and is otherwise removed before another
-//! is made. Two rings are never on the disk, and a crash anywhere in here leaves a store that
-//! still needs no log.
+//! It is only made once the database file says that it needs no log, so a ring that is there is
+//! not needed either: it is used again if it can be, and is otherwise removed before another is
+//! made. Two rings are never on the disk, and a crash anywhere in here leaves a store that still
+//! needs no log.
+//!
+//! The database file can say so and be wrong: if the commit that named a run is lost, the file is
+//! back at what it said before, and that run's log has commits that were acknowledged. So the ring
+//! is looked at before anything in it is changed ([`holds_no_later_commit`]).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -11,6 +15,7 @@ use std::sync::Arc;
 
 use super::error::{Result, WalError, checked};
 use super::file::{AlignedBuffer, WalDir, WalFile, refuses_direct};
+use super::frame::{HEADER, Header};
 use super::log::{Log, slot};
 use super::recover::Recovered;
 use super::segment::{First, RunId, SegmentHeader, StoreId, file_name, read_first, slot_of};
@@ -29,6 +34,9 @@ impl NoLogNeeded {
     /// **It has to be synced since it was opened.** What a process that was killed wrote to it
     /// can be read before it is on the disk, and a power cut would bring back a database file
     /// that needs the log which is about to be overwritten.
+    ///
+    /// Not after a failure of the log: a frame whose append failed can be whole, and only a start
+    /// that reads the log finds out.
     pub(crate) fn marked(last_lsn: u64) -> Self {
         Self { last_lsn }
     }
@@ -68,6 +76,7 @@ pub(crate) fn prepare(
     checked(&health, "wal_sync_dir", "", dir.sync_parent())?;
     let files = checked(&health, "wal_list", "", dir.list())?;
     let slots: BTreeSet<u32> = files.iter().filter_map(|f| slot_of(f)).collect();
+    holds_no_later_commit(&*dir, &health, &slots, store_is.last_lsn)?;
     if !reusable(&*dir, &shape, &slots) {
         for slot in slots {
             let name = file_name(slot);
@@ -83,6 +92,79 @@ pub(crate) fn prepare(
     // Of a ring used again too: who made it may not have got to this.
     checked(&health, "wal_sync_dir", "", dir.sync())?;
     Ok(Prepared { run, log: Log::new(shape, mode, health, first, slots) })
+}
+
+/// Refuse a ring that holds a commit after `last_lsn`, the last one of the database file.
+///
+/// A start that is right to need no log finds none: it has applied every whole frame, or the last
+/// checkpoint of a clean stop has covered them, and every segment was taken into use by a commit
+/// up to the next one. A run that was named and used after that has the next commit, or if that
+/// was a barrier a later one, as the first frame of its first segment, and a later commit yet in
+/// the header of every other segment it has used. Of that next commit, a crash can leave a part.
+///
+/// **A header that cannot be read does not hide this**, be it damaged, of another build or a
+/// sector that the disk has lost: the first frame of that segment is looked at instead. It does
+/// not need the header, because the block after the header is always the start of a frame, which
+/// names its run and has its checksum. If the disk cannot read that block, the start ends with
+/// its error. What is not seen is damage to the first frame itself while the run is still in its
+/// first segment: it looks like the part of a commit that a crash leaves.
+fn holds_no_later_commit(
+    dir: &dyn WalDir,
+    health: &StorageHealth,
+    slots: &BTreeSet<u32>,
+    last_lsn: u64,
+) -> Result<()> {
+    let next = last_lsn + 1;
+    for slot in slots {
+        let name = file_name(*slot);
+        let first_lsn = match read_first(dir, &name) {
+            Ok((First::Header(h), ..)) => Some(h.first_lsn),
+            _ => None,
+        };
+        let later = match first_lsn {
+            Some(first) if first != next => first > next,
+            _ => first_frame_is_after(dir, health, &name, last_lsn)?,
+        };
+        if later {
+            return Err(WalError::MissingCommit { lsn: next });
+        }
+    }
+    Ok(())
+}
+
+/// Whether a segment's first frame is whole, whatever its run, and of a commit after `last_lsn`.
+fn first_frame_is_after(
+    dir: &dyn WalDir,
+    health: &StorageHealth,
+    name: &str,
+    last_lsn: u64,
+) -> Result<bool> {
+    let file = checked(health, "wal_open", name, dir.open(name, WriteMode::Synced))?;
+    let length = checked(health, "wal_read", name, file.len())?;
+    // A file as short as this is one that a crash kept from being made.
+    let Some(room) = length.checked_sub((BLOCK + HEADER) as u64) else { return Ok(false) };
+    let mut start = [0; HEADER];
+    checked(health, "wal_read", name, file.read(&mut start, BLOCK as u64))?;
+    let (run, lsn) = frame::claims(&start);
+    match frame::read_header(&start, &run) {
+        _ if lsn <= last_lsn => Ok(false),
+        Header::Frame(h) => {
+            let bytes = frame::encoded(u64::from(h.length));
+            if bytes - HEADER as u64 > room {
+                return Ok(false);
+            }
+            let mut whole = vec![0; bytes as usize];
+            checked(health, "wal_read", name, file.read(&mut whole, BLOCK as u64))?;
+            Ok(frame::read_payload(&h, &whole).is_some())
+        }
+        Header::UnknownFormat(found) => {
+            Err(WalError::UnknownFormat { file: name.to_string(), found })
+        }
+        Header::UnknownFlags(found) => {
+            Err(WalError::UnknownFlags { file: name.to_string(), found })
+        }
+        Header::Broken { .. } | Header::Nothing => Ok(false),
+    }
 }
 
 /// Whether the files are one whole ring of this shape, with every header readable. Of which run

@@ -34,6 +34,8 @@ pub(super) enum Broken {
     SegmentsNotSynced,
     /// The database file is believed as it is found, though a killed process may have written it.
     StoreNotSynced,
+    /// The commit that names the new run is not durable when the log is used.
+    RunNotSynced,
 }
 
 /// In place of a run: every commit is in the database file.
@@ -60,8 +62,12 @@ fn read_db(image: &Image) -> Option<Db> {
     })
 }
 
+fn db_bytes(run: &RunId, applied: u64, state: u64) -> Vec<u8> {
+    [&run.0[..], &applied.to_le_bytes(), &state.to_le_bytes()].concat()
+}
+
 fn write_db(db: &dyn file::WalFile, run: &RunId, applied: u64, state: u64) {
-    db.write(&[&run.0[..], &applied.to_le_bytes(), &state.to_le_bytes()].concat(), 0).unwrap();
+    db.write(&db_bytes(run, applied, state), 0).unwrap();
     db.sync().unwrap();
 }
 
@@ -109,7 +115,11 @@ impl Store {
         disk.lie(broken == Broken::SegmentsNotSynced);
         let prepared = prepare(Arc::new(disk.clone()), super::health(), shape, STORE, base)?;
         let run = *prepared.run();
-        write_db(&*db, &run, applied, state);
+        if broken == Broken::RunNotSynced {
+            db.write(&db_bytes(&run, applied, state), 0).unwrap();
+        } else {
+            write_db(&*db, &run, applied, state);
+        }
         let log = prepared.committed();
         disk.lie(false);
         // From here on its readers see what was recovered.
