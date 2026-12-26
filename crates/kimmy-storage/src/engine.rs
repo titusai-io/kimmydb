@@ -842,6 +842,8 @@ mod gate_cell {
         acquired: std::sync::atomic::AtomicU64,
         #[cfg(test)]
         offered: std::sync::atomic::AtomicU64,
+        #[cfg(test)]
+        waiting: std::sync::atomic::AtomicU64,
     }
 
     /// What the gate's mutex guards.
@@ -862,11 +864,18 @@ mod gate_cell {
                 acquired: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 offered: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                waiting: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
         pub(super) fn lock(&self) -> GateGuard<'_> {
-            self.took(self.gate.lock())
+            #[cfg(test)]
+            self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let held = self.gate.lock();
+            #[cfg(test)]
+            self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.took(held)
         }
 
         pub(super) fn try_lock_for(&self, cap: Duration) -> Option<GateGuard<'_>> {
@@ -876,6 +885,12 @@ mod gate_cell {
         #[cfg(test)]
         pub(super) fn try_lock(&self) -> Option<GateGuard<'_>> {
             Some(self.took(self.gate.try_lock()?))
+        }
+
+        /// How many threads are in [`Self::lock`] and do not have the gate.
+        #[cfg(test)]
+        pub(super) fn waiting(&self) -> u64 {
+            self.waiting.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// How many times the gate has been taken.
@@ -3037,6 +3052,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn writer_gate_acquisitions(&self) -> u64 {
         self.writer_gate.acquired()
+    }
+
+    /// How many writes without a budget wait for the writer gate now.
+    #[cfg(test)]
+    pub(crate) fn writer_gate_waiters(&self) -> u64 {
+        self.writer_gate.waiting()
     }
 
     /// How many releases of the writer gate offered it to the head of its
@@ -12672,6 +12693,7 @@ mod tests {
             ("allocated_pages_for_test", "exempt: a test's count of pages"),
             ("writer_gate_acquisitions", "exempt: the test counter"),
             ("writer_gate_offers", "exempt: the test counter of offers"),
+            ("writer_gate_waiters", "exempt: the test counter of the queue"),
         ];
         let mut gate = mentions("writer_gate");
         // The field and its constructor, which name it and take nothing.

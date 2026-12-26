@@ -9,6 +9,9 @@
 //!
 //! The fixture is the swap of `out_counter_tests`: `orders`, two long-lived stages and a stage that can never be visible.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bson::doc;
@@ -519,4 +522,70 @@ async fn a_lagged_collection_stream_on_a_bound_out_physical_still_ends_with_coll
     let (passed, ended) = until_a_burial(&mut on_identity, &m, Duration::from_secs(3)).await;
     assert_eq!(ended, Some(InvalidateReason::CollectionReplaced));
     assert!(passed.is_empty(), "{passed:?}");
+}
+
+/// A stream that is read by another thread at each append, until it has nothing more to say.
+#[derive(Default)]
+struct ReadsAtEachAppend {
+    engine: RefCell<Option<Arc<Engine>>>,
+    stream: RefCell<Option<crate::ChangeStream>>,
+    reads: Cell<usize>,
+}
+
+impl crate::commit_log::in_a_test::Watch for ReadsAtEachAppend {
+    fn appending(&self) {
+        let Some(engine) = self.engine.borrow().clone() else { return };
+        let mut stream = self.stream.borrow_mut().take().expect("one append at a time");
+        let read = std::thread::spawn(move || {
+            told_of(&engine, &mut stream);
+            stream
+        });
+        *self.stream.borrow_mut() = Some(read.join().expect("a stream that ends well"));
+        self.reads.set(self.reads.get() + 1);
+    }
+}
+
+/// How many writes of documents `stream` tells of before it is quiet.
+fn told_of(engine: &Engine, stream: &mut crate::ChangeStream) -> usize {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async {
+        let mut told = 0;
+        let quiet = Duration::from_millis(300);
+        while let Ok(Some(event)) = tokio::time::timeout(quiet, stream.next(engine)).await {
+            if let ChangeEvent::Change { entry, .. } = event {
+                told += usize::from(entry.kind.is_document());
+            }
+        }
+        told
+    })
+}
+
+/// What a stream reads of the register while a swap is appended is the state before it. It must not take that for the state
+/// after it, or it passes over every write to the collection that the name has from then on.
+#[test]
+fn a_stream_that_reads_while_a_swap_is_appended_tells_of_the_writes_after_it() {
+    let watch = Rc::new(ReadsAtEachAppend::default());
+    let hooks = crate::commit_log::in_a_test::Hooks {
+        watch: Some(Rc::clone(&watch) as _),
+        ..Default::default()
+    };
+    crate::commit_log::in_a_test::with(hooks, || {
+        let w = world();
+        let (m, _dir) = engine();
+        window(&m, std::slice::from_ref(&w.first));
+        let m = Arc::new(m);
+        let stream = m.watch(WatchScope::Cluster, WatchOptions::default()).unwrap();
+        let stage = m.get_collection(DB, FIRST).unwrap();
+        m.insert(&stage, doc! { "_id": 1, "text": "staged" }).unwrap();
+        *watch.stream.borrow_mut() = Some(stream);
+        *watch.engine.borrow_mut() = Some(Arc::clone(&m));
+        window(&m, std::slice::from_ref(&w.bind_first));
+        *watch.engine.borrow_mut() = None;
+        assert!(watch.reads.get() > 0, "premise: the stream was read during the swap");
+        let orders = m.resolve(DB, "orders").unwrap().meta;
+        assert_eq!(orders.id, stage.id, "premise: the name was swapped");
+        m.insert(&orders, doc! { "_id": 2, "text": "after the swap" }).unwrap();
+        let mut stream = watch.stream.borrow_mut().take().unwrap();
+        assert_eq!(told_of(&m, &mut stream), 1, "CLAIM: the write after the swap is told");
+    });
 }
