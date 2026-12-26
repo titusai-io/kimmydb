@@ -27,9 +27,14 @@ fn health() -> Arc<StorageHealth> {
     Arc::new(StorageHealth::default())
 }
 
+/// A database file of the test's store that holds every commit up to `last` and was used with `run`.
+fn marked(last: u64, run: &RunId) -> NoLogNeeded {
+    NoLogNeeded::marked(last, Some((STORE, *run)))
+}
+
 /// A log on an empty disk, and its run.
 fn new_log(disk: &Disk, shape: Shape) -> (Log, RunId) {
-    let base = NoLogNeeded::marked(0);
+    let base = NoLogNeeded::never_had_one();
     let prepared = prepare(Arc::new(disk.clone()), health(), shape, STORE, base).unwrap();
     let run = *prepared.run();
     (prepared.committed(), run)

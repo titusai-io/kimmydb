@@ -274,7 +274,7 @@ fn refuse_without_room(path: &std::path::Path, stored: u64, available: Option<u6
 }
 
 /// Bytes available to an unprivileged writer on the volume that holds `path`, `None` where they cannot be read.
-fn available_bytes(path: &std::path::Path) -> Option<u64> {
+pub(crate) fn available_bytes(path: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

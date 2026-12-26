@@ -296,7 +296,8 @@ fn a_log_used_before_its_run_is_durable_is_found_and_loses_nothing_unsaid() {
                     let Err(e) = judge(&image, TINY, disk.acknowledged(cut), &store.history) else {
                         continue;
                     };
-                    assert!(e.starts_with("refused: commit 7 was on the disk"), "{cut}: {e}");
+                    let says = "holds commits that the database file does not have, from commit 7";
+                    assert!(e.starts_with("refused: ") && e.contains(says), "{cut}: {e}");
                     refused += 1;
                 }
             }

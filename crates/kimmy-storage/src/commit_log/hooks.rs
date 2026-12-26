@@ -89,14 +89,18 @@ pub(crate) mod in_a_test {
         pub(crate) room: Option<Arc<AtomicU64>>,
         /// While it is set, a sync of the database file does not return.
         pub(crate) stuck: Option<Arc<AtomicBool>>,
+        /// While it is set, a sync of the database file does nothing and says that it was done.
+        pub(crate) lying: Option<Arc<AtomicBool>>,
+        /// A commit whose append was made is refused by the database file.
+        pub(crate) refused: bool,
         pub(crate) broken: Option<Broken>,
         pub(crate) watch: Option<Rc<dyn Watch>>,
     }
 
     /// What a test is told.
     pub(crate) trait Watch {
-        /// The database file is synced, first of all, at an open. Not told where that is left out.
-        fn synced_at_open(&self) {}
+        /// redb has opened the database file, and nothing of the log was looked at.
+        fn opened(&self) {}
         /// Every row of the log is written, and the commit that holds them is not made. An error is the disk's.
         fn before_the_mark(&self) -> std::io::Result<()> {
             Ok(())
@@ -119,12 +123,13 @@ pub(crate) mod in_a_test {
         journal: Option<Disk>,
         room: Option<Arc<AtomicU64>>,
         stuck: Option<Arc<AtomicBool>>,
+        lying: Option<Arc<AtomicBool>>,
     }
 
     impl OnDisk {
         pub(crate) fn new(real: RealFile) -> Self {
-            let Hooks { disk, room, stuck, .. } = now();
-            Self { real, journal: disk, room, stuck }
+            let Hooks { disk, room, stuck, lying, .. } = now();
+            Self { real, journal: disk, room, stuck, lying }
         }
 
         fn short_of(&self, to: u64) -> u64 {
@@ -171,6 +176,9 @@ pub(crate) mod in_a_test {
             while self.stuck.as_ref().is_some_and(|stuck| stuck.load(SeqCst)) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            if self.lying.as_ref().is_some_and(|lying| lying.load(SeqCst)) {
+                return Ok(());
+            }
             self.real.sync()?;
             self.tell(Disk::sync_the_store);
             Ok(())
@@ -203,6 +211,15 @@ pub(crate) mod in_a_test {
         }
         let _before = Before(NOW.replace(hooks));
         f()
+    }
+
+    /// The commit to the database file of what the log has.
+    pub(crate) fn land(txn: crate::capture::Txn) -> Result<(), redb::CommitError> {
+        if now().refused {
+            let refused = redb::StorageError::Io(io::Error::other("refused by a test"));
+            return Err(redb::CommitError::Storage(refused));
+        }
+        txn.commit()
     }
 
     pub(crate) fn watch(tell: impl FnOnce(&dyn Watch)) {

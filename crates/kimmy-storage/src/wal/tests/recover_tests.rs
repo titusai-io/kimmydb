@@ -333,6 +333,10 @@ fn every_refusal_says_what_happened_and_what_to_do() {
         (WalError::SegmentStale { file: file() }, "another point in time"),
         (WalError::Damaged { lsn: 7, file: file(), offset: 4096 }, "commit 7 cannot be read"),
         (WalError::MissingCommit { lsn: 7 }, "neither in the commit log nor in the database"),
+        (
+            WalError::NotItsLog { dir: "/data/kimmy.wal".into(), lsn: 7 },
+            "move /data/kimmy.wal aside",
+        ),
     ];
     for (error, says) in all {
         let text = error.to_string();
@@ -346,6 +350,11 @@ fn every_refusal_says_what_happened_and_what_to_do() {
         WalError::UnknownFlags { file: file(), found: 2 },
     ] {
         assert!(newer.to_string().contains("newer build"), "{newer}");
+    }
+    // Whose log it is, and not which commits: those numbers are of two stores.
+    let theirs = WalError::NotThisCopysLog { dir: "/data/kimmy.wal".into() };
+    for says in ["another store", "another copy", "move /data/kimmy.wal aside", "hnsw"] {
+        assert!(theirs.to_string().contains(says), "{theirs}");
     }
     let unknown = crate::StorageError::from(WalError::AppendFailed("wal_sync".into()));
     assert!(matches!(unknown, crate::StorageError::OutcomeUnknown(_)));
@@ -404,7 +413,7 @@ fn a_segment_whose_header_was_not_written_is_refused_in_every_lap() {
     let disk = Disk::default();
     let mut run = new_log(&disk, SMALL).1;
     for (ring_of_run, last) in [(1, 0), (2, 26)] {
-        let base = NoLogNeeded::marked(last);
+        let base = marked(last, &run);
         let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).unwrap();
         assert_ne!(run, *prepared.run());
         run = *prepared.run();
@@ -437,9 +446,9 @@ fn a_segment_whose_header_was_not_written_is_refused_in_every_lap() {
 #[test]
 fn a_flipped_bit_in_a_frame_of_an_earlier_run_is_no_damage() {
     let disk = Disk::default();
-    let log = new_log(&disk, SMALL).0;
+    let (log, run) = new_log(&disk, SMALL);
     (1..=11).for_each(|lsn| log.append(lsn, 1, &payload(lsn, 50)).unwrap());
-    let base = NoLogNeeded::marked(11);
+    let base = marked(11, &run);
     let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).unwrap();
     let run = *prepared.run();
     prepared.committed().append(12, 1, b"x").unwrap();

@@ -2189,6 +2189,7 @@ impl Engine {
         // say how much of it was the disk (ADR-176). Opened exactly as
         // `Builder::create` opens it.
         crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
+        crate::commit_log::refuse_beside(path)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2208,7 +2209,6 @@ impl Engine {
         // check read is read again under it, and only then is anything
         // written: the sidecar first, then whatever redb's open writes.
         let locked = file.try_clone()?;
-        let for_sync = file.try_clone()?;
         let already_open = |e: redb::DatabaseError| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
@@ -2324,8 +2324,7 @@ impl Engine {
 
         // The commits that only the log of the last run has are applied before anything else reads or writes the store, and
         // the log for this run is made. Every commit from here to `name` below is a durable one of its own (ADR-305).
-        let log = crate::commit_log::take_over(&db, &for_sync, path, &health)?;
-        drop(for_sync);
+        let log = crate::commit_log::take_over(&db, &ordered, path, &health)?;
         // What redb rolled back is a commit the stop interrupted, and if the store needed its log, that has every commit after
         // the last durable one: then only a frame that is not whole can be a commit that is gone.
         let lost = match log.recovery.needed {

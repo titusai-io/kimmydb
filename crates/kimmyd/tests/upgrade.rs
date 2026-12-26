@@ -1328,6 +1328,55 @@ async fn a_store_the_previous_release_was_killed_on_upgrades_with_every_write_ke
     assert_eq!(home.sidecar().0, kimmy_storage::migrate::SCHEMA_VERSION);
 }
 
+/// The way back: the files the previous release left are put back over an upgraded store that was used, and that release
+/// runs on them, whatever lies beside them. The next upgrade refuses them for as long as the log of the first one is there,
+/// says what to move, and changes nothing; with the log moved away it goes through.
+#[tokio::test]
+#[ignore = "needs the previous release's binary: see the module docs"]
+async fn a_store_put_back_to_the_previous_release_upgrades_again_once_the_log_is_moved_away() {
+    let write = async |node: &Node, id: i64| {
+        let docs = "/v1/db/shop/coll/orders/docs";
+        node.api().await.ok("POST", docs, json!({ "_id": id })).await;
+    };
+    let (home, node) = Home::new().start(&previous(), "previous").await;
+    let orders = json!({ "name": "orders", "mergePolicy": "document" });
+    node.api().await.ok("POST", "/v1/db/shop/collections", orders).await;
+    write(&node, 1).await;
+    node.stop(&home);
+    let (database, format) = home.store_files();
+    let (home, node) = home.start(&this_build(), "upgraded").await;
+    write(&node, 2).await;
+    node.stop(&home);
+
+    let put_back = |home: &Home| {
+        std::fs::write(home.data().join("kimmy.redb"), &database).unwrap();
+        std::fs::write(home.data().join("kimmy.format"), &format).unwrap();
+    };
+    put_back(&home);
+    let (home, node) = home.start(&previous(), "back").await;
+    write(&node, 3).await;
+    node.stop(&home);
+
+    let files = home.store_files();
+    let refused = run_to_end(home.command(&this_build(), "again"), "the second upgrade");
+    let (log, said) = (home.data().join("kimmy.wal"), home.log("again"));
+    assert!(!refused.success(), "it started beside the log of another run:\n{said}");
+    let step = format!("move {} aside, do not delete it, and start again", log.display());
+    assert!(said.contains(&step), "the refusal names the step:\n{said}");
+    assert!(home.store_files() == files, "the refused start wrote to the store");
+
+    std::fs::rename(&log, home.dir.path().join("aside")).unwrap();
+    let (home, node) = home.start(&this_build(), "moved").await;
+    let found = node
+        .api()
+        .await
+        .ok("POST", "/v1/db/shop/coll/orders/find", json!({ "sort": { "_id": 1 } }))
+        .await;
+    let ids: Vec<_> = found["documents"].as_array().unwrap().iter().map(|d| &d["_id"]).collect();
+    assert_eq!(ids, [&json!(1), &json!(3)], "the files put back, and what was written to them");
+    node.stop(&home);
+}
+
 /// What every member of a converged cluster answers alike: [`probes`], and the writes the cluster test makes on each
 /// member.
 async fn member_answers(api: &Api) -> Vec<(String, u16, Value)> {

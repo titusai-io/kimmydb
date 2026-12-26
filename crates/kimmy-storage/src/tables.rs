@@ -465,11 +465,15 @@ pub const META_WAL_APPLIED: &str = "wal_applied_lsn";
 /// The random id of the run whose commit log the database file needs, 16 bytes. No row: it needs none. Never shown or logged
 /// ([`crate::wal`]).
 pub const META_WAL_RUN: &str = "wal_run";
+/// The last run that was in [`META_WAL_RUN`], kept when that row goes: by it the database file knows the commit log it was used
+/// with from the one of another copy of the store. Never shown or logged either.
+pub const META_WAL_LAST_RUN: &str = "wal_last_run";
 /// The id a store has for its commit log, 16 bytes, made with its first run: it tells its log from another store's.
 pub const META_WAL_STORE: &str = "wal_store";
 /// What `META` says of the commit log beside the database file. A backup holds no log, and a restored store makes one of its own,
 /// so neither carries these rows.
-pub(crate) const META_WAL: [&str; 3] = [META_WAL_APPLIED, META_WAL_RUN, META_WAL_STORE];
+pub(crate) const META_WAL: [&str; 4] =
+    [META_WAL_APPLIED, META_WAL_RUN, META_WAL_LAST_RUN, META_WAL_STORE];
 /// Left over from counter-allocated collection ids. Ids are derived from the
 /// collection name now, so nothing reads this; it is kept so that a database
 /// written by an older build still round-trips rather than losing a key.

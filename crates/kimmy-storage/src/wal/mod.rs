@@ -16,8 +16,9 @@
 //!    holding what a power cut would still take back, and what is decided here rests on it.
 //! 2. If it names a run, [`recover`] reads that log after the last commit it holds. The frames
 //!    are applied, and one durable commit holds them all and says that no log is needed:
-//!    [`Recovered::applied`]. The last checkpoint of a clean stop says the same, and a store
-//!    that never had a log does by naming no run: [`NoLogNeeded::marked`].
+//!    [`Recovered::applied`]. The last checkpoint of a clean stop says the same:
+//!    [`NoLogNeeded::marked`]. A store that never had a log names no run either. It also keeps
+//!    the last run that was named, to know the log it was used with from another's.
 //! 3. Only with that, [`prepare`] makes the ring of a new run, out of the one that is there if it
 //!    can be used. It is on the disk when this returns.
 //! 4. The caller commits [`Prepared::run`] durably to the database file, which from then on needs

@@ -112,7 +112,7 @@ fn a_commit_under_another_number_is_refused_before_it_is_written() {
     for given in [1, 3] {
         let disk = Disk::default();
         let health = health();
-        let base = NoLogNeeded::marked(0);
+        let base = NoLogNeeded::never_had_one();
         let dir = Arc::new(disk.clone());
         let log = prepare(dir, Arc::clone(&health), SMALL, STORE, base).unwrap().committed();
         log.append(1, 1, b"x").unwrap();
@@ -131,7 +131,7 @@ fn a_commit_under_another_number_is_refused_before_it_is_written() {
 #[test]
 fn a_barrier_of_another_number_stops_the_process() {
     let health = health();
-    let base = NoLogNeeded::marked(0);
+    let base = NoLogNeeded::never_had_one();
     let dir = Arc::new(Disk::default());
     let log = prepare(dir, Arc::clone(&health), SMALL, STORE, base).unwrap().committed();
     log.append(1, 1, b"x").unwrap();
@@ -176,9 +176,12 @@ fn a_payload_over_the_limit_is_refused_and_the_longest_one_fits_an_empty_segment
     assert_eq!(read(&disk, &run, 0).unwrap().0, vec![(1, longest), (2, vec![])]);
 }
 
-/// The next run on this disk, which starts after commit `last`.
-fn next_run(disk: &Disk, shape: Shape, last: u64) -> (Log, RunId) {
-    let base = NoLogNeeded::marked(last);
+/// A run that no ring in here is of.
+const OTHER: RunId = RunId([9; 16]);
+
+/// The next run on this disk, which starts after commit `last` of `run`.
+fn next_run(disk: &Disk, shape: Shape, last: u64, run: &RunId) -> (Log, RunId) {
+    let base = marked(last, run);
     let prepared = prepare(Arc::new(disk.clone()), health(), shape, STORE, base).unwrap();
     let run = *prepared.run();
     (prepared.committed(), run)
@@ -195,7 +198,7 @@ fn a_ring_is_used_again_by_the_next_run() {
     }
     let made = disk.calls().iter().filter(|c| **c == Call::Allocate).count();
     for last in [11, 17, 23] {
-        let (log, run) = next_run(&disk, SMALL, last);
+        let (log, run) = next_run(&disk, SMALL, last, &old);
         assert_ne!(run, old);
         // The start leaves no frame whose number follows. These would, so that nothing but the
         // run tells them from the new log's.
@@ -233,13 +236,13 @@ fn a_log_with_commits_after_the_mark_is_not_overwritten() {
         // A barrier as the first commit leaves the first frame under a later number.
         for barrier in [false, true] {
             let disk = Disk::default();
-            let mut last = 0;
+            let (mut last, mut named) = (0, OTHER);
             if used_before {
-                let (log, _) = new_log(&disk, SMALL);
-                last = 11;
+                let (log, run) = new_log(&disk, SMALL);
+                (last, named) = (11, run);
                 (1..=last).for_each(|lsn| log.append(lsn, 1, &payload(lsn, 50)).unwrap());
             }
-            let (log, _) = next_run(&disk, SMALL, last);
+            let (log, _) = next_run(&disk, SMALL, last, &named);
             if barrier {
                 log.barrier(last + 1).unwrap();
             }
@@ -250,9 +253,9 @@ fn a_log_with_commits_after_the_mark_is_not_overwritten() {
                 let refuses = |disk: &Disk, shape: Shape, what: &str| {
                     let what = format!("{what}, used {used_before}, {commits} commits");
                     let before = disk.now();
-                    let base = NoLogNeeded::marked(last);
+                    let base = marked(last, &named);
                     match prepare(Arc::new(disk.clone()), health(), shape, STORE, base).err() {
-                        Some(WalError::MissingCommit { lsn }) => assert_eq!(lsn, last + 1),
+                        Some(WalError::NotItsLog { lsn, .. }) => assert_eq!(lsn, last + 1),
                         e => panic!("{what}: {e:?}"),
                     }
                     assert_eq!(disk.now(), before, "{what}");
@@ -280,13 +283,14 @@ fn a_log_with_commits_after_the_mark_is_not_overwritten() {
 #[test]
 fn a_log_without_a_whole_commit_after_the_mark_is_used_or_replaced() {
     let first = "000.wal";
-    let prepared = |disk: &Disk| {
-        prepare(Arc::new(disk.clone()), health(), SMALL, STORE, NoLogNeeded::marked(1)).map(drop)
-    };
     let disk = Disk::default();
-    new_log(&disk, SMALL).0.push(1, &payload(1, 50)).unwrap();
+    let (log, named) = new_log(&disk, SMALL);
+    let prepared = |disk: &Disk| {
+        prepare(Arc::new(disk.clone()), health(), SMALL, STORE, marked(1, &named)).map(drop)
+    };
+    log.push(1, &payload(1, 50)).unwrap();
     let ended = disk.now();
-    next_run(&disk, SMALL, 1).0.push(1, &payload(2, 5000)).unwrap();
+    next_run(&disk, SMALL, 1, &named).0.push(1, &payload(2, 5000)).unwrap();
     let whole = disk.now();
     for cut in 0..=HEADER + 5000 + 8 {
         let disk = Disk::holding(&whole);
@@ -307,6 +311,91 @@ fn a_log_without_a_whole_commit_after_the_mark_is_used_or_replaced() {
     assert_eq!(disk.now(), whole);
 }
 
+/// A database file that never had a log, and a ring with anything in it that is not zeros: a copy
+/// from before an upgrade was put back. It is refused also where a file that had a log would take
+/// the ring, as after a frame that is not whole. A start that got no further than its ring leaves
+/// headers and zeros, or less, and is no reason to refuse.
+#[test]
+fn a_store_that_never_had_a_log_takes_only_a_ring_that_was_never_used() {
+    let start = |disk: &Disk| {
+        prepare(Arc::new(disk.clone()), health(), SMALL, STORE, NoLogNeeded::never_had_one())
+    };
+    let disk = Disk::default();
+    let unused = start(&disk).unwrap();
+    for cut in 0..disk.cuts() {
+        for image in disk.images(cut, 6, 1) {
+            drop(start(&Disk::holding(&image)).unwrap());
+        }
+    }
+    let never_used = disk.now();
+    unused.committed().push(1, &payload(1, 5000)).unwrap();
+    let used = disk.now();
+    for name in ["000.wal", "001.wal", "002.wal"] {
+        // Each sector, as what is left of a frame.
+        for at in (BLOCK..5 * BLOCK).step_by(512) {
+            let disk = Disk::holding(&never_used);
+            disk.edit(name, |f| f[at] = 1);
+            let before = disk.now();
+            let refused = start(&disk).err().expect("something is there");
+            assert!(matches!(refused, WalError::NotItsLog { lsn: 1, .. }), "{refused}");
+            assert_eq!(disk.now(), before);
+        }
+    }
+    let disk = Disk::holding(&used);
+    disk.edit("000.wal", |f| f[BLOCK + 70] ^= 1);
+    assert!(matches!(start(&disk), Err(WalError::NotItsLog { .. })), "its frame is not whole");
+    disk.wear_out("000.wal", 3);
+    disk.edit("000.wal", |f| f[BLOCK..3 * BLOCK].fill(0));
+    assert!(matches!(start(&disk), Err(WalError::Io { .. })), "the disk cannot say");
+}
+
+/// Two stores, or two copies of one that were both used: the numbers of the one say nothing of the
+/// other's, so a ring that this database file was not used with is refused however few commits it
+/// holds, whatever is damaged in it, and it is not touched. One that was never used is taken.
+#[test]
+fn a_ring_that_another_file_was_used_with_is_refused_by_whose_it_is_and_not_by_its_numbers() {
+    let theirs = StoreId(*b"another's store.");
+    for (what, store) in [("another store", theirs), ("another copy", STORE)] {
+        let disk = Disk::default();
+        let start = |disk: &Disk, last: u64, store: StoreId, base: NoLogNeeded| {
+            let prepared = prepare(Arc::new(disk.clone()), health(), SMALL, store, base)?;
+            assert_eq!(prepared.committed().state().next_lsn, last + 1);
+            Ok::<_, WalError>(())
+        };
+        let prepared =
+            prepare(Arc::new(disk.clone()), health(), SMALL, store, NoLogNeeded::never_had_one());
+        let log = prepared.unwrap().committed();
+        let never_used = disk.now();
+        for lsn in 1..=11 {
+            log.push(1, &payload(lsn, 50)).unwrap();
+            log.release(lsn - 1);
+            let used = disk.now();
+            // More than the log holds, as many, and fewer.
+            for last in [1, lsn, lsn + 1, 1000] {
+                let refuses = |disk: &Disk, damage: &str| {
+                    let what = format!("{what}, {lsn} commits beside {last}, {damage}");
+                    let before = disk.now();
+                    let refused = start(disk, last, STORE, marked(last, &OTHER)).err();
+                    match refused.unwrap_or_else(|| panic!("{what}: it started")) {
+                        WalError::NotThisCopysLog { .. } => {}
+                        // By its numbers, of a segment that begins with this file's next commit.
+                        WalError::NotItsLog { .. } if last < lsn && store == STORE => {}
+                        e => panic!("{what}: {e}"),
+                    }
+                    assert_eq!(disk.now(), before, "{what}");
+                };
+                refuses(&disk, "whole");
+                let spoilt = Disk::holding(&used);
+                for name in ["000.wal", "001.wal", "002.wal"] {
+                    spoilt.edit(name, |f| f[30] ^= 1);
+                }
+                refuses(&spoilt, "no header can be read");
+            }
+        }
+        start(&Disk::holding(&never_used), 1000, STORE, marked(1000, &OTHER)).unwrap();
+    }
+}
+
 /// A ring that is not whole, or not of this shape, is removed before another is made.
 #[test]
 fn a_ring_that_cannot_be_used_again_is_replaced() {
@@ -322,17 +411,17 @@ fn a_ring_that_cannot_be_used_again_is_replaced() {
     ];
     for (what, spoil) in spoilt {
         let disk = Disk::default();
-        let (log, _) = new_log(&disk, SMALL);
+        let (log, named) = new_log(&disk, SMALL);
         log.push(1, &payload(1, 50)).unwrap();
         spoil(&disk);
         // The old one is gone before the first byte of the new one is written.
         disk.fail(Call::Allocate, 0, libc::ENOSPC);
-        let base = NoLogNeeded::marked(1);
+        let base = marked(1, &named);
         let failed = prepare(Arc::new(disk.clone()), health(), SMALL, STORE, base).err();
         assert!(matches!(failed, Some(WalError::NoSpace { .. })), "{what}");
         assert!(disk.now().values().all(Vec::is_empty), "{what}");
         disk.heal();
-        let (log, run) = next_run(&disk, SMALL, 1);
+        let (log, run) = next_run(&disk, SMALL, 1, &named);
         let now = disk.now();
         assert_eq!(now.len(), 3, "{what}");
         assert!(now[one][BLOCK..].iter().chain(&now[two][BLOCK..]).all(|b| *b == 0), "{what}");
@@ -343,8 +432,8 @@ fn a_ring_that_cannot_be_used_again_is_replaced() {
         [Shape { segments: 2, ..SMALL }, Shape { segment_bytes: 6 * BLOCK as u64, ..SMALL }]
     {
         let disk = Disk::default();
-        let _ = new_log(&disk, SMALL);
-        let (log, run) = next_run(&disk, shape, 0);
+        let (_, named) = new_log(&disk, SMALL);
+        let (log, run) = next_run(&disk, shape, 0, &named);
         assert_eq!(disk.now().len(), shape.segments as usize);
         assert!(disk.now().values().all(|f| f.len() as u64 == shape.segment_bytes));
         log.push(1, b"x").unwrap();

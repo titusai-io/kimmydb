@@ -43,6 +43,8 @@ const NO_LOG: RunId = RunId([0; 16]);
 
 struct Db {
     run: Option<RunId>,
+    /// The last one that was named.
+    last_run: RunId,
     applied: u64,
     state: u64,
 }
@@ -55,19 +57,26 @@ pub(super) fn applied(image: &Image) -> u64 {
 fn read_db(image: &Image) -> Option<Db> {
     let bytes = image.get(DB)?;
     let at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-    (bytes.len() == 32).then(|| Db {
+    (bytes.len() == 48).then(|| Db {
         run: Some(RunId(bytes[..16].try_into().unwrap())).filter(|run| *run != NO_LOG),
         applied: at(16),
         state: at(24),
+        last_run: RunId(bytes[32..].try_into().unwrap()),
     })
 }
 
-fn db_bytes(run: &RunId, applied: u64, state: u64) -> Vec<u8> {
-    [&run.0[..], &applied.to_le_bytes(), &state.to_le_bytes()].concat()
+/// The file that needs the log of `run`.
+fn needs(run: &RunId, applied: u64, state: u64) -> Vec<u8> {
+    [&run.0[..], &applied.to_le_bytes(), &state.to_le_bytes(), &run.0].concat()
 }
 
-fn write_db(db: &dyn file::WalFile, run: &RunId, applied: u64, state: u64) {
-    db.write(&db_bytes(run, applied, state), 0).unwrap();
+/// The file that needs no log, and was used with that of `last_run`.
+fn needs_none(last_run: &RunId, applied: u64, state: u64) -> Vec<u8> {
+    [&NO_LOG.0[..], &applied.to_le_bytes(), &state.to_le_bytes(), &last_run.0].concat()
+}
+
+fn write_db(db: &dyn file::WalFile, bytes: &[u8]) {
+    db.write(bytes, 0).unwrap();
     db.sync().unwrap();
 }
 
@@ -75,7 +84,7 @@ fn write_db(db: &dyn file::WalFile, run: &RunId, applied: u64, state: u64) {
 pub(super) fn mark(disk: &Disk) {
     let found = read_db(&disk.now()).unwrap();
     let db = disk.open(DB, WriteMode::Synced).unwrap();
-    write_db(&*db, &NO_LOG, found.applied, found.state);
+    write_db(&*db, &needs_none(&found.last_run, found.applied, found.state));
 }
 
 impl Store {
@@ -91,15 +100,16 @@ impl Store {
         }
         let mut history = vec![0];
         let (mut applied, mut state) = (0, 0);
-        let mut run = None;
+        let (mut run, mut last_run) = (None, None);
         if let Some(found) = read_db(&disk.now()) {
             (run, applied, state) = (found.run, found.applied, found.state);
+            last_run = Some(found.last_run);
             history = vec![0; applied as usize + 1];
             history[applied as usize] = state;
         }
         let health = health();
         let base = match run {
-            None => NoLogNeeded::marked(applied),
+            None => NoLogNeeded::marked(applied, last_run.map(|run| (STORE, run))),
             Some(run) => {
                 let recovered = recover(disk, &health, &STORE, &run, applied)?;
                 for frame in recovered.frames() {
@@ -108,7 +118,7 @@ impl Store {
                     (applied, state) = (frame.lsn, after(state, &frame.payload));
                     history.push(state);
                 }
-                write_db(&*db, &NO_LOG, applied, state);
+                write_db(&*db, &needs_none(&run, applied, state));
                 recovered.applied()
             }
         };
@@ -116,9 +126,9 @@ impl Store {
         let prepared = prepare(Arc::new(disk.clone()), super::health(), shape, STORE, base)?;
         let run = *prepared.run();
         if broken == Broken::RunNotSynced {
-            db.write(&db_bytes(&run, applied, state), 0).unwrap();
+            db.write(&needs(&run, applied, state), 0).unwrap();
         } else {
-            write_db(&*db, &run, applied, state);
+            write_db(&*db, &needs(&run, applied, state));
         }
         let log = prepared.committed();
         disk.lie(false);
@@ -148,21 +158,21 @@ impl Store {
     pub(super) fn barrier(&mut self, payload: &[u8]) {
         let lsn = self.next();
         self.history.push(after(*self.history.last().unwrap(), payload));
-        write_db(&*self.db, &self.run, lsn, self.history[lsn as usize]);
+        write_db(&*self.db, &needs(&self.run, lsn, self.history[lsn as usize]));
         self.log.barrier(lsn).unwrap();
         self.disk.acknowledge(lsn);
     }
 
     pub(super) fn checkpoint(&mut self) {
         let last = self.history.len() as u64 - 1;
-        write_db(&*self.db, &self.run, last, self.history[last as usize]);
+        write_db(&*self.db, &needs(&self.run, last, self.history[last as usize]));
         self.log.release(last);
     }
 
     /// The last checkpoint of a clean stop.
     pub(super) fn stop(&mut self) {
         let last = self.next() - 1;
-        write_db(&*self.db, &NO_LOG, last, self.history[last as usize]);
+        write_db(&*self.db, &needs_none(&self.run, last, self.history[last as usize]));
     }
 }
 

@@ -5,10 +5,12 @@
 //!
 //! The last tests break a rule each and hold the first one's method to finding it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use bson::doc;
 use kimmy_core::{
@@ -22,7 +24,7 @@ use super::in_a_test::{Hooks, Watch, with};
 use super::open::applied_in;
 use crate::capture::numbers::{self, Stored, Visit};
 use crate::error::Result;
-use crate::tables::{META, META_WAL_RUN, META_WAL_STORE};
+use crate::tables::{META, META_WAL_LAST_RUN, META_WAL_RUN, META_WAL_STORE};
 use crate::wal::Shape;
 use crate::wal::tests::disk::{DB, Disk, Image};
 use crate::{Arrival, Engine, PeerWindow, RetentionPolicy, SyncOutcome, WalkScope};
@@ -51,7 +53,8 @@ fn rows(db: &Database) -> Rows {
             for row in table.iter()? {
                 let (key, value) = row?;
                 let key = K::as_bytes(&key.value()).as_ref().to_vec();
-                if ![META_WAL_RUN, META_WAL_STORE].iter().any(|name| name.as_bytes() == key) {
+                let of_the_log = [META_WAL_RUN, META_WAL_LAST_RUN, META_WAL_STORE];
+                if !of_the_log.iter().any(|name| name.as_bytes() == key) {
                     self.1.insert((number, key), V::as_bytes(&value.value()).as_ref().to_vec());
                 }
             }
@@ -90,11 +93,16 @@ struct Witness {
     history: RefCell<History>,
     /// What the last open made of the log: the last commit, and the store.
     recovered: RefCell<Option<(u64, Rc<Rows>)>>,
+    /// While it is set, the syncs of the database file do nothing: up to the moment redb has opened it.
+    lying: Arc<AtomicBool>,
+    /// The calls before that moment.
+    opened: Cell<usize>,
 }
 
 impl Watch for Witness {
-    fn synced_at_open(&self) {
-        self.disk.sync_the_store();
+    fn opened(&self) {
+        self.lying.store(false, SeqCst);
+        self.opened.set(self.disk.cuts() - 1);
     }
 
     fn recovered(&self, db: &Database) {
@@ -114,13 +122,27 @@ impl Watch for Witness {
 
 impl Witness {
     fn of(disk: Disk, history: History) -> Rc<Self> {
-        Rc::new(Self { disk, history: RefCell::new(history), recovered: RefCell::new(None) })
+        Rc::new(Self {
+            disk,
+            history: RefCell::new(history),
+            recovered: RefCell::new(None),
+            lying: Arc::default(),
+            opened: Cell::new(0),
+        })
+    }
+
+    /// The history goes on from the commit that an open found. What the open itself wrote belongs to that commit.
+    fn goes_on(&self, engine: &Engine) {
+        let last = self.recovered.borrow().as_ref().expect("an open recovers").0;
+        self.history.borrow_mut().split_off(&(last + 1));
+        self.landed(engine.db());
     }
 
     fn hooks(self: &Rc<Self>, broken: Option<Broken>) -> Hooks {
         Hooks {
             shape: Some(TINY),
             disk: Some(self.disk.clone()),
+            lying: Some(Arc::clone(&self.lying)),
             broken,
             watch: Some(Rc::clone(self) as Rc<dyn Watch>),
             ..Default::default()
@@ -314,9 +336,7 @@ fn judge(
         if let Some(difference) = difference(&rows, was) {
             return Err(format!("after commit {last}: {difference}"));
         }
-        // It goes on from there. What the open itself wrote belongs to the commit it found.
-        witness.history.borrow_mut().split_off(&(last + 1));
-        witness.landed(engine.db());
+        witness.goes_on(&engine);
         engine.create_database("after").map_err(|e| format!("a write is refused: {e}"))?;
         Ok(())
     })?;
@@ -393,6 +413,45 @@ fn a_power_cut_anywhere_leaves_a_store_as_it_was_after_a_commit_that_no_reader_w
     println!("{} calls, {found:?}", run.witness.disk.cuts() - run.from);
     assert_eq!(found.wrong, None);
     assert!(found.images > 150 && found.replayed > 30, "{found:?}");
+}
+
+/// A process is killed at any call of its last commits and of its close, so that the next one reads what is not on the disk
+/// yet, and the power goes during that start. redb syncs the file as it opens it, and the engine does not rest on that: here
+/// that sync does nothing.
+#[test]
+fn a_power_cut_after_a_kill_finds_the_store_that_the_start_went_by() {
+    let run = run(None, |engine| {
+        let coll = engine.create_collection("shop", "orders").unwrap();
+        for id in 0..3i64 {
+            engine.insert(&coll, doc! { "_id": id }).unwrap();
+        }
+    });
+    let (disk, history) = (&run.witness.disk, run.witness.history.borrow());
+    let mut images = 0;
+    for cut in run.from..disk.cuts() {
+        let killed = disk.killed(cut);
+        let start = Witness::of(killed.clone(), history.clone());
+        start.lying.store(true, SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(file(dir.path()), &killed.now()[DB]).unwrap();
+        std::fs::write(crate::format::sidecar_path(&file(dir.path())), &run.format).unwrap();
+        with(start.hooks(None), || start.goes_on(&Engine::open(&file(dir.path())).unwrap()));
+        let history = start.history.borrow();
+        // From the engine's first call on, which is its sync.
+        let from = start.opened.get() + 1;
+        assert!(!start.lying.load(SeqCst), "premise: the start came to the log");
+        // Every fifth, and another fifth after the next kill.
+        for second in (from + cut % 5..killed.cuts()).step_by(5) {
+            for image in killed.shredded(second, 2, (cut * 1000 + second) as u64) {
+                images += 1;
+                let seen = disk.acknowledged(cut).max(killed.acknowledged(second));
+                if let Err(e) = judge(&image, &run.format, seen, &history, None) {
+                    panic!("killed at {cut}, cut at {second}: {e}");
+                }
+            }
+        }
+    }
+    assert!(images > 100, "{images}");
 }
 
 /// Commits that take the ring around more than once, with checkpoints.
