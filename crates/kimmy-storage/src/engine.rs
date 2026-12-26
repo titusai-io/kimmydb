@@ -1287,6 +1287,8 @@ pub(crate) struct WriteTxn<'a> {
     /// transaction that was neither, which redb aborts.
     txn: Option<crate::capture::Txn>,
     engine: &'a Engine,
+    /// The bytes written to the database file before it, for an abort ([`crate::commit_log::CommitLog::aborted`]).
+    written_before: u64,
     /// When `Some(ops)`, this transaction is a combined multi-writer batch of `ops` logical
     /// commits (`WriteCombiner`, ADR-295), and is counted as that many, of which `ops - 1` shared
     /// its one write to the disk.
@@ -2008,6 +2010,7 @@ impl WriteTxn<'_> {
     pub(crate) fn abort(mut self) -> std::result::Result<(), redb::StorageError> {
         let txn = self.txn.take().expect("a transaction is taken once");
         let result = txn.abort();
+        self.engine.log.aborted(self.written_before);
         self.release();
         result
     }
@@ -2030,7 +2033,10 @@ impl Drop for WriteTxn<'_> {
     fn drop(&mut self) {
         // A transaction dropped on an error path: redb aborts it, and the
         // writer is let go after that, never before.
-        drop(self.txn.take());
+        if let Some(txn) = self.txn.take() {
+            drop(txn);
+            self.engine.log.aborted(self.written_before);
+        }
         self.release();
     }
 }
@@ -6582,6 +6588,13 @@ impl Engine {
         self.begin_write_as(holder, Continuing::No)
     }
 
+    /// [`Self::begin_write`] of a transaction that is known to be a barrier: the disk takes what was committed before it first,
+    /// without the writer ([`crate::commit_log`]). At most half of the time that the request may wait goes into that.
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+    pub(crate) fn begin_write_of_a_barrier(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
+        self.begin_write_with(holder, Continuing::No, true)
+    }
+
     /// Begin a later transaction of a request that has already committed one
     /// (ADR-192).
     ///
@@ -6603,6 +6616,16 @@ impl Engine {
         holder: WriterHolder,
         continuing: Continuing,
     ) -> Result<WriteTxn<'_>> {
+        self.begin_write_with(holder, continuing, false)
+    }
+
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+    fn begin_write_with(
+        &self,
+        holder: WriterHolder,
+        continuing: Continuing,
+        a_barrier: bool,
+    ) -> Result<WriteTxn<'_>> {
         #[cfg(any(test, feature = "test-hooks"))]
         if continuing == Continuing::Yes {
             let hook = self.continuing_hook.lock().take();
@@ -6618,14 +6641,21 @@ impl Engine {
         writer_seam::reached();
         let waited_from = std::time::Instant::now();
         let deadline = budget.map(|budget| waited_from + budget);
-        let room = self.log.make_way(deadline, &|| self.walks_stopping());
+        let ends = || self.walks_stopping() || self.storage_failed().is_some();
+        let mut room = true;
         // Waiting for the writer is the other blocking step. The queue is
         // this engine's gate (ADR-151), which a caller can wait at for a
         // bounded time; redb's own lock behind it is then uncontended.
         // The class's phase is `WriterGate` for the wait, and its age is
         // re-stamped after (ADR-213): a legitimate long hold elsewhere is not a
-        // stall of the class waiting behind it.
+        // stall of the class waiting behind it. The wait for the disk before it is
+        // no step of the class's either.
         let gate = crate::class_step::around_gate(|| {
+            if a_barrier {
+                let half = budget.map(|budget| waited_from + budget / 2);
+                self.log.make_way_for_a_barrier(half, &ends);
+            }
+            room = self.log.make_way(deadline, &ends);
             blocking(|| match deadline {
                 // Without room it would wait with the writer, and so would everybody else.
                 Some(_) if !room && !self.walks_stopping() => None,
@@ -6667,6 +6697,7 @@ impl Engine {
             drop(gate);
             return Err(StorageError::Stopping(reason));
         }
+        let written_before = self.log.written();
         let txn = Self::recorded(blocking(|| self.db.begin_write())?);
         // Counted here rather than at any one caller, so the guard that a
         // window of documents already held opens no write transaction is an
@@ -6683,6 +6714,7 @@ impl Engine {
         Ok(WriteTxn {
             txn: Some(txn),
             engine: self,
+            written_before,
             combined_ops: None,
             gate: Some(gate),
             held_from: std::time::Instant::now(),
@@ -12614,7 +12646,7 @@ mod tests {
     ///   writes nothing and measures no hold of its own (a last flush it runs
     ///   goes through the measured one);
     /// - the branches that take the gate and let it go before any hold is built:
-    ///   `begin_write_as` once writes are closed, once a stop is asked of a
+    ///   `begin_write_with` once writes are closed, once a stop is asked of a
     ///   continuing request, or when opening the transaction fails. The first
     ///   is driven below, by a write after `close_writes`.
     #[test]
@@ -12689,7 +12721,7 @@ mod tests {
 
         // function -> what makes its acquisition measured
         const GATE: &[(&str, &str)] = &[
-            ("begin_write_as", "record_writer_wait("),
+            ("begin_write_with", "record_writer_wait("),
             ("hold_for_durability", "meter_writer_wait("),
             ("hold_writer", "record_writer_wait("),
             (
@@ -12747,7 +12779,7 @@ mod tests {
             "rebuild_version_vector_if_stale",
             "verify_version_vector_at_open",
             "seed_collected_if_untracked",
-            "begin_write_as",
+            "begin_write_with",
             "commit_a_row",
             // a test's count of pages: it takes the gate itself, and aborts
             "allocated_pages_for_test",
@@ -12874,7 +12906,10 @@ mod tests {
                     continue;
                 }
                 let Some(mint) = text.find("next_stamp()") else { continue };
-                let Some(writer) = text.find("begin_write(") else { continue };
+                let doors = ["begin_write(", "begin_write_of_a_barrier("];
+                let Some(writer) = doors.iter().filter_map(|door| text.find(door)).min() else {
+                    continue;
+                };
                 if mint < writer {
                     offenders.push(format!("{name}:{line}: {}", signature.trim()));
                 }

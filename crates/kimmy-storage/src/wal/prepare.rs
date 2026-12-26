@@ -144,11 +144,16 @@ pub(crate) fn prepare(
     store_is.holds_beside(&*dir, &health)?;
     let slots = slots_in(&*dir, &health)?;
     if !reusable(&*dir, &shape, &slots) {
-        for slot in slots {
-            let name = file_name(slot);
-            checked(&health, "wal_remove", &name, dir.remove(&name))?;
+        // Those first that do not say whose they are. The others say it for them, and without one of these a start after a
+        // crash in here would take them for another store's.
+        let (says, silent): (Vec<_>, Vec<_>) = (slots.iter().map(|slot| file_name(*slot)))
+            .partition(|name| matches!(read_first(&*dir, name), Ok((First::Header(_), ..))));
+        for names in [silent, says] {
+            for name in names {
+                checked(&health, "wal_remove", &name, dir.remove(&name))?;
+            }
+            checked(&health, "wal_sync_dir", "", dir.sync())?;
         }
-        checked(&health, "wal_sync_dir", "", dir.sync())?;
         allocate(&*dir, &health, &shape)?;
     }
 

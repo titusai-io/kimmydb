@@ -534,7 +534,9 @@ impl OrderedFile {
     pub(crate) fn sync(&self) -> io::Result<Synced> {
         let mut state = self.state.lock();
         let of_a_growth = state.growing.take() == Some(std::thread::current().id());
-        if !self.holds(&state) {
+        // The flusher can be done with the length before this comes. The sync is still its own.
+        let left_to_it = of_a_growth && state.unsynced && state.flusher.is_some() && !state.closing;
+        if !self.holds(&state) && !left_to_it {
             state.unsynced = false;
             return self.directly(state, |disk| disk.sync()).map(|()| Synced::Durable);
         }

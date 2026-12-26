@@ -452,3 +452,29 @@ fn a_log_of_another_shape_is_read() {
     }
     assert_eq!(read(&disk, &run, 0).unwrap().0.len(), 9);
 }
+
+/// A ring of this store's is replaced though the header of a segment cannot be read, and so it is by the start after one that
+/// was cut off while it removed the segments.
+#[test]
+fn a_ring_with_an_unreadable_header_stays_this_stores_while_it_is_removed() {
+    for unreadable in ["000.wal", "001.wal", "002.wal"] {
+        let disk = Disk::default();
+        let (log, named) = new_log(&disk, SMALL);
+        for lsn in 1..=11 {
+            log.push(1, &payload(lsn, 5000)).unwrap();
+            log.release(lsn);
+        }
+        disk.edit(unreadable, |f| f[30] ^= 1);
+        let before = disk.now();
+        let disk = Disk::holding(&before);
+        next_run(&disk, SMALL, 11, &named);
+        for cut in 0..disk.cuts() {
+            for image in disk.images(cut, 6, 1) {
+                let again = Disk::holding(&image);
+                let started =
+                    prepare(Arc::new(again), health(), SMALL, STORE, marked(11, &named)).map(drop);
+                assert!(started.is_ok(), "{unreadable}, cut {cut}: {:?}", started.err());
+            }
+        }
+    }
+}

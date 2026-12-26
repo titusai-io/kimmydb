@@ -11,8 +11,7 @@ const PAGE: u64 = 4096;
 
 const MIB: u64 = 1 << 20;
 
-/// What a checkpoint has to have by the estimate for the estimate to be measured by it: the pages that every one writes are few
-/// beside that.
+/// What a checkpoint has to have by the estimate to raise it: the pages that every one writes are few beside that.
 const MEASURED: u64 = 8 * MIB;
 
 /// Sums since the engine was opened, of the frames appended.
@@ -117,13 +116,16 @@ impl Load {
     }
 
     /// The storage engine wrote `written` bytes for commits whose estimate is `dirty`. More than was thought counts at once,
-    /// and less a little at a time: a purge changes a page for hundreds of rows, and the load after it one for each.
+    /// and less a little at a time, but at every checkpoint: a purge changes a page for hundreds of rows, and the load after it
+    /// one for each.
     pub(super) fn measured(&self, dirty: u64, written: u64) {
-        if dirty < MEASURED {
-            return;
+        let now = written.saturating_mul(1000) / dirty.max(1);
+        let before = self.changed.load(Relaxed);
+        if now < before {
+            self.changed.store((3 * before + now) / 4, Relaxed);
+        } else if dirty >= MEASURED {
+            self.changed.store(now, Relaxed);
         }
-        let (now, before) = (written.saturating_mul(1000) / dirty, self.changed.load(Relaxed));
-        self.changed.store(if now > before { now } else { (3 * before + now) / 4 }, Relaxed);
     }
 
     /// The bytes of the pages changed, for an estimate of them.
@@ -140,6 +142,11 @@ impl Load {
     /// The bytes of the ring.
     pub(super) fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    /// What the last checkpoint that is durable covers.
+    pub(super) fn durable(&self) -> Sums {
+        self.covered.get()
     }
 
     /// What no checkpoint has begun to cover.

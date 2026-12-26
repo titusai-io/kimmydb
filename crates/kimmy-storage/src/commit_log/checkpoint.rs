@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use super::hooks::{Broken, breaks};
-use super::load::{Load, Sums};
+use super::load::Load;
 use crate::capture::Unlogged;
 use crate::checkpoint_sync::OrderedFile;
 use crate::engine::{Engine, blocking};
@@ -44,7 +44,7 @@ const HELD_SHARE: u64 = 4;
 pub(super) const IDLE: Duration = Duration::from_secs(5);
 
 /// From this use of the ring, or of what may be held for the database file, writers let time pass, in thousandths.
-const CROWDED: u64 = 500;
+pub(super) const CROWDED: u64 = 500;
 
 /// How often a transaction is charged what the disk takes for the pages it changed, where either is full, and in proportion from
 /// [`CROWDED`] on. Charged once, commits come no faster than the disk takes their pages, and that is well before the limit.
@@ -56,9 +56,8 @@ const STEP: Duration = Duration::from_millis(50);
 /// The most that the writers can be behind with what they were charged, and so what one waits for that.
 const OWED: Duration = Duration::from_secs(5);
 
-/// What a writer waits at most for room where there is none. It would find none with the writer either, and everybody would
-/// wait with it.
-const ROOM: Duration = Duration::from_secs(30);
+/// What a transaction that is known to be a barrier waits at most for the disk to take what was committed before it.
+const BARRIER: Duration = Duration::from_secs(30);
 
 /// What a barrier may find to write besides its own rows, by the estimate.
 const LITTLE: u64 = 1 << 20;
@@ -71,9 +70,12 @@ pub(crate) struct Checkpoints {
     turn: Mutex<()>,
     /// There is reason for a checkpoint, or to stop.
     due: Condvar,
+    /// A barrier waits for one, before it takes the writer.
+    asked: AtomicBool,
     /// When the disk will have taken what the transactions so far were charged for.
     paid: Mutex<Instant>,
-    /// What had been written to the database file when the last checkpoint had.
+    /// What had been written to the database file when the last checkpoint had, and since then by transactions that were
+    /// aborted.
     written: AtomicU64,
 }
 
@@ -84,6 +86,7 @@ impl Checkpoints {
             scheduled: AtomicBool::new(false),
             turn: Mutex::new(()),
             due: Condvar::new(),
+            asked: AtomicBool::new(false),
             paid: Mutex::new(Instant::now()),
             written: AtomicU64::new(0),
         }
@@ -98,10 +101,16 @@ impl Checkpoints {
         &self.file
     }
 
-    /// Whether what no checkpoint covers is reason for one.
-    fn over(&self, load: &Load, uncovered: Sums) -> bool {
-        uncovered.log >= LOG_BYTES.min(load.capacity() / LOG_SHARE)
-            || uncovered.dirty >= DIRTY_BYTES.min(self.file.backlog().limit as u64 / HELD_SHARE)
+    /// Whether there is reason for a checkpoint. **From where writers let time pass there always is one**, or they would wait
+    /// for what nobody has the disk do.
+    pub(super) fn is_due(&self, load: &Load) -> bool {
+        let uncovered = load.uncovered();
+        uncovered.commits > 0
+            && (uncovered.log >= LOG_BYTES.min(load.capacity() / LOG_SHARE)
+                || uncovered.dirty
+                    >= DIRTY_BYTES.min(self.file.backlog().limit as u64 / HELD_SHARE)
+                || self.used(load) >= CROWDED
+                || self.asked.load(SeqCst))
     }
 
     /// Tell the scheduler, if there is reason, and charge the commit, which by the estimate changed `dirty` bytes.
@@ -109,7 +118,7 @@ impl Checkpoints {
         if !self.scheduled.load(SeqCst) {
             return;
         }
-        if self.over(load, load.uncovered()) {
+        if self.is_due(load) {
             let _turn = self.turn.lock();
             self.due.notify_all();
         }
@@ -130,14 +139,23 @@ impl Checkpoints {
         now.saturating_sub(self.written.swap(now, SeqCst))
     }
 
+    /// A transaction was aborted that began when `before` bytes were written. What the storage engine wrote meanwhile to make
+    /// room for its pages is no commit's.
+    pub(super) fn aborted(&self, before: u64) {
+        self.written.fetch_add(self.file.written().saturating_sub(before), SeqCst);
+    }
+
     pub(super) fn wake(&self) {
         let _turn = self.turn.lock();
         self.due.notify_all();
     }
 
-    /// Let time pass before a transaction takes the writer, where there is reason (see the module's note), at most until
-    /// `deadline`. `stopping` ends the wait. Whether there is room for what the transaction will write; without any it would wait
-    /// for the disk with the writer. For a caller **without** the writer.
+    /// Let time pass before a transaction takes the writer, where there is reason (see the module's note), until `deadline` if
+    /// there is one. `stopping` ends the wait. Whether there is room for what the transaction will write; without any it would
+    /// wait for the disk with the writer. For a caller **without** the writer.
+    ///
+    /// Without a deadline it waits for as long as there is no room. That ends: a checkpoint is due then, or on its way
+    /// ([`Self::is_due`]).
     pub(super) fn make_way(
         &self,
         load: &Load,
@@ -147,34 +165,63 @@ impl Checkpoints {
         if !self.scheduled.load(SeqCst) {
             return true;
         }
-        let begun = Instant::now();
         // What is charged from here on is for others to wait for, or this one could wait for ever.
-        let turn = (*self.paid.lock()).max(begun + pause(self.used(load)));
-        let end = deadline.map_or(begun + ROOM, |deadline| deadline.min(begun + ROOM));
+        let turn = (*self.paid.lock()).max(Instant::now() + pause(self.used(load)));
         loop {
             let now = Instant::now();
             let full = self.used(load) >= 1000;
-            if now >= end || !self.scheduled.load(SeqCst) || stopping() {
+            let over = deadline.is_some_and(|deadline| now >= deadline);
+            if over || !self.scheduled.load(SeqCst) || stopping() {
                 return !full;
             }
             let left = if full { STEP } else { turn.saturating_duration_since(now) };
             if left.is_zero() {
                 return true;
             }
-            blocking(|| std::thread::sleep(left.min(STEP).min(end - now)));
+            let left = deadline.map_or(left, |deadline| left.min(deadline - now));
+            blocking(|| std::thread::sleep(left.min(STEP)));
+        }
+    }
+
+    /// Have the disk take what was committed so far, before a transaction that is known to be a barrier takes the writer: it has
+    /// to wait for all of that, and with the writer everybody would. What is committed meanwhile is little beside it. At most
+    /// until `end`. For a caller **without** the writer.
+    pub(super) fn make_way_for_a_barrier(
+        &self,
+        load: &Load,
+        end: Option<Instant>,
+        stopping: &dyn Fn() -> bool,
+    ) {
+        let end = end.unwrap_or_else(|| Instant::now() + BARRIER);
+        let wait_while = |what: &dyn Fn() -> bool| {
+            while what() && self.scheduled.load(SeqCst) && !stopping() && Instant::now() < end {
+                blocking(|| std::thread::sleep(STEP));
+            }
+        };
+        // The second one covers what was committed while the first was on its way, and is short.
+        for _ in 0..2 {
+            wait_while(&|| self.file.backlog().flushing);
+            if load.uncovered().dirty < LITTLE {
+                return;
+            }
+            let commits = load.now().commits;
+            self.asked.store(true, SeqCst);
+            self.wake();
+            wait_while(&|| load.durable().commits < commits);
         }
     }
 
     /// How near a commit is to waiting for the disk with the writer held, in thousandths of the way there: because the ring has
     /// no room for its frame, or the storage engine none for its pages.
-    fn used(&self, load: &Load) -> u64 {
+    pub(super) fn used(&self, load: &Load) -> u64 {
         // A segment can be used again only as a whole, so there may be no room once all but one are in use.
         let ring = load.log_use() * SEGMENTS as u64 / (SEGMENTS as u64 - 1);
         ring.max(self.held_use(load.changed(load.uncovered().dirty)))
     }
 
     /// How much is held in memory for the database file, or will be by the next checkpoint, which has `dirty` bytes to write
-    /// by now, in thousandths of what may be. At the limit whatever makes the storage engine write waits, a read that finds
+    /// by now, in thousandths of what may be. The larger of the two and not their sum: the next one begins once the one on its
+    /// way has nothing held any more, and what is held besides is a part of `dirty` that came early. At the limit whatever makes the storage engine write waits, a read that finds
     /// no room in its cache too.
     pub(super) fn held_use(&self, dirty: u64) -> u64 {
         let backlog = self.file.backlog();
@@ -209,12 +256,12 @@ impl Engine {
         let (mut commits, mut quiet_since) = (load.now().commits, Instant::now());
         loop {
             let stopping = self.walks_stopping();
-            let uncovered = load.uncovered();
             if load.now().commits != commits {
                 (commits, quiet_since) = (load.now().commits, Instant::now());
             }
             let idle = quiet_since.elapsed() >= IDLE;
-            if uncovered.commits > 0 && (stopping || idle || checkpoints.over(load, uncovered)) {
+            let due = checkpoints.is_due(load);
+            if due || (load.uncovered().commits > 0 && (stopping || idle)) {
                 self.checkpoint()?;
                 quiet_since = Instant::now();
             }
@@ -223,29 +270,10 @@ impl Engine {
             }
             let mut turn = checkpoints.turn.lock();
             // Looked at again with the lock, under which every reason is told.
-            if !self.walks_stopping() && !checkpoints.over(load, load.uncovered()) {
+            if !self.walks_stopping() && !checkpoints.is_due(load) {
                 checkpoints.due.wait_for(&mut turn, IDLE);
             }
         }
-    }
-
-    /// Have the disk take what was committed so far, before a transaction that is known to be a barrier takes the writer: it has
-    /// to wait for all of that, and with the writer everybody would. What is committed meanwhile is little beside it. For a
-    /// caller **without** the writer.
-    pub(crate) fn make_way_for_a_barrier(&self) -> Result<()> {
-        let file = self.log.checkpoints().file();
-        let end = Instant::now() + ROOM;
-        // The second one covers what was committed while the first was on its way, and is short.
-        for _ in 0..2 {
-            let ends = || self.walks_stopping() || self.storage_failed().is_some();
-            while file.backlog().flushing && !ends() && Instant::now() < end {
-                blocking(|| std::thread::sleep(STEP));
-            }
-            if self.log.load().uncovered().dirty >= LITTLE {
-                self.checkpoint()?;
-            }
-        }
-        Ok(())
     }
 
     /// Make a checkpoint, and let the log go up to it once it is durable. Whether one was made: not while there is one that is
@@ -265,6 +293,7 @@ impl Engine {
         let covers = self.log.load().now();
         let dirty = self.log.load().uncovered().dirty;
         self.log.load().started(covers);
+        self.log.checkpoints().asked.store(false, SeqCst);
         let begun = Instant::now();
         hold.commits();
         if breaks(Broken::ReleasedFirst) {

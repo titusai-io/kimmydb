@@ -313,7 +313,6 @@ fn a_transaction_that_grows_the_file_does_not_wait_for_a_checkpoint() {
     assert_eq!(certain(&disk), store.states.len() as u64 - 1);
 }
 
-/// Only the sync right after the growth is the growth's.
 /// The pages that the storage engine wrote before its file grew can be many, and whoever makes it grow holds the writer.
 #[test]
 fn a_growth_leaves_the_sync_of_the_pages_before_it_to_the_flusher() {
@@ -381,6 +380,34 @@ fn what_is_held_with_no_checkpoint_to_come_of_it_is_given_back_in_parts() {
     assert_eq!(disk.now()[4096..13 * 4096], [2; 12 * 4096]);
 }
 
+/// So it is where the flusher is done with the length before the storage engine asks for the sync.
+#[test]
+fn the_sync_of_a_growth_is_the_flushers_though_it_has_the_length_already() {
+    let disk = SimDisk::default();
+    let mut store = Store::new(disk.clone(), 3, None).unwrap();
+    store.transaction(End::Checkpoint).unwrap();
+    store.wait_for_one().unwrap();
+    let file = Arc::clone(&store.file);
+    let len = file.len().unwrap();
+    // Pages that no sync has covered.
+    file.write(len - 4096, &[7; 4096]).unwrap();
+    let synced = aside({
+        let (file, disk) = (Arc::clone(&file), disk.clone());
+        move || {
+            file.set_len(len + 4096).unwrap();
+            while file.state.lock().holds() {
+                std::thread::yield_now();
+            }
+            disk.stick(true);
+            file.sync().unwrap()
+        }
+    });
+    let synced = synced.recv_timeout(Duration::from_secs(20));
+    disk.stick(false);
+    assert_eq!(synced, Ok(Synced::Ordered), "it waits for no disk");
+}
+
+/// Only the sync right after the growth is the growth's.
 #[test]
 fn a_sync_after_a_header_waits_though_the_file_has_just_grown() {
     let disk = SimDisk::default();

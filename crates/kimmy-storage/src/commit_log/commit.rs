@@ -161,6 +161,21 @@ impl CommitLog {
         self.checkpoints.make_way(&self.load, deadline, stopping)
     }
 
+    /// See [`Checkpoints::make_way_for_a_barrier`].
+    pub(crate) fn make_way_for_a_barrier(&self, end: Option<Instant>, stopping: &dyn Fn() -> bool) {
+        self.checkpoints.make_way_for_a_barrier(&self.load, end, stopping);
+    }
+
+    /// The bytes written to the database file so far, for [`Self::aborted`].
+    pub(crate) fn written(&self) -> u64 {
+        self.checkpoints.file().written()
+    }
+
+    /// See [`Checkpoints::aborted`].
+    pub(crate) fn aborted(&self, before: u64) {
+        self.checkpoints.aborted(before);
+    }
+
     /// The node has been told to stop.
     pub(crate) fn wake(&self) {
         self.checkpoints.wake();
