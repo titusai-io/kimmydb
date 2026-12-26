@@ -99,6 +99,17 @@ fn the_document_of_an_entry_is_the_record_that_is_stored() {
                     assert!(!document.is(&other), "byte {at} of {id:?} is compared");
                 }
                 assert!(!document.is(&stored[..stored.len() - 1]));
+                if meta.is_some() {
+                    // The state's length in a form one byte longer: the same number, and another record.
+                    let last = (46..).find(|at| stored[*at] & 0x80 == 0).unwrap();
+                    let mut longer = stored.clone();
+                    longer[last] |= 0x80;
+                    longer.insert(last + 1, 0);
+                    assert!(
+                        !document.is(&longer),
+                        "the length of {id:?} is compared as it is stored"
+                    );
+                }
                 assert!(!document.is(&[stored.as_slice(), &[0]].concat()));
             }
         }
@@ -192,20 +203,84 @@ fn every_table_of_the_store_has_a_number() {
     }
 }
 
-/// A number is written in payloads: one that is given is never changed and never given again. A new table is added at
-/// the end, here too.
+/// A table's number, its name in the store and its key and value types are what a payload's bytes mean: none of a table
+/// that is given here ever changes, and no number is given again. A new table is added at the end, here too.
 #[test]
-fn a_table_keeps_its_number() {
-    const GIVEN: &str = "META DATABASES COLLECTIONS DOCS MISSING_THROUGH LOSS_PENDING LIVE_COUNTS LIVE_COUNTS_THROUGH \
-        LIVE_DIGESTS LIVE_DIGESTS_THROUGH INDEX_ENTRIES OPLOG OPLOG_ARRIVAL OPLOG_ARRIVAL_SEQ DROP_FACTS ENDED_MARKS \
-        REGISTER_DROPS INDEXES_DROPPED OPLOG_VERSIONS OPLOG_WITNESSED OPLOG_FIGURE VECTOR_REMOVALS OPLOG_HELD \
-        OPLOG_UNAPPLIED UNIQUE_VIOLATIONS VECTOR_VERIFIED SNAPSHOT_PROGRESS SNAPSHOT_CARRY_STAGE EPOCH_NEWEST \
-        OPLOG_COLLECTED REGISTER REGISTER_INFO REGISTER_STAGES REGISTER_POST REGISTER_NAMES COLLECTION_BASE_OPTIONS \
-        REGISTER_VISIBLE OUT_LOSS_RECORDS OUT_LOSS_PENDING OUT_LATE_FROM OUT_RETAINED_VERSIONS PURGE_NOT_BEFORE \
-        VECTOR_CLEANUP_DUE VECTOR_ASIDE VECTOR_ASIDE_DOCS REGISTER_REPAIR_RECORDS";
-    let given: Vec<(u8, &str)> =
-        GIVEN.split_whitespace().enumerate().map(|(at, name)| (at as u8 + 1, name)).collect();
-    assert_eq!(numbers::TABLES, given);
+fn a_table_keeps_its_number_its_name_and_its_types() {
+    #[rustfmt::skip]
+    const GIVEN: &[(u8, &str, &str, &str, &str)] = &[
+        (1, "META", "meta", "&str", "&[u8]"),
+        (2, "DATABASES", "databases", "&str", "&[u8]"),
+        (3, "COLLECTIONS", "collections", "(&str,&str)", "&[u8]"),
+        (4, "DOCS", "docs", "(u64,&[u8])", "&[u8]"),
+        (5, "MISSING_THROUGH", "missing_through", "(u64,&[u8])", "&[u8]"),
+        (6, "LOSS_PENDING", "loss_pending", "(u64,&[u8],&[u8])", "&[u8]"),
+        (7, "LIVE_COUNTS", "live_counts", "u64", "u64"),
+        (8, "LIVE_COUNTS_THROUGH", "live_counts_through", "&str", "&[u8]"),
+        (9, "LIVE_DIGESTS", "live_digests", "u64", "&[u8]"),
+        (10, "LIVE_DIGESTS_THROUGH", "live_digests_through", "&str", "&[u8]"),
+        (11, "INDEX_ENTRIES", "index_entries", "(u64,u32,&[u8],&[u8])", "()"),
+        (12, "OPLOG", "oplog", "&[u8]", "&[u8]"),
+        (13, "OPLOG_ARRIVAL", "oplog_arrival", "u64", "&[u8]"),
+        (14, "OPLOG_ARRIVAL_SEQ", "oplog_arrival_seq", "&[u8]", "u64"),
+        (15, "DROP_FACTS", "drop_facts", "&[u8]", "&[u8]"),
+        (16, "ENDED_MARKS", "ended_marks", "u64", "&[u8]"),
+        (17, "REGISTER_DROPS", "register_drops", "&[u8]", "&[u8]"),
+        (18, "INDEXES_DROPPED", "indexes_dropped", "(u64,u32)", "&[u8]"),
+        (19, "OPLOG_VERSIONS", "oplog_versions", "&[u8]", "&[u8]"),
+        (20, "OPLOG_WITNESSED", "oplog_witnessed", "&[u8]", "&[u8]"),
+        (21, "OPLOG_FIGURE", "oplog_figure", "&[u8]", "&[u8]"),
+        (22, "VECTOR_REMOVALS", "vector_removals", "&[u8]", "&[u8]"),
+        (23, "OPLOG_HELD", "oplog_held", "&[u8]", "()"),
+        (24, "OPLOG_UNAPPLIED", "oplog_unapplied", "&[u8]", "()"),
+        (25, "UNIQUE_VIOLATIONS", "unique_violations", "&[u8]", "&[u8]"),
+        (26, "VECTOR_VERIFIED", "vector_verified", "&str", "&[u8]"),
+        (27, "SNAPSHOT_PROGRESS", "snapshot_progress", "&[u8]", "&[u8]"),
+        (28, "SNAPSHOT_CARRY_STAGE", "snapshot_carry_stage", "&[u8]", "&[u8]"),
+        (29, "EPOCH_NEWEST", "epoch_newest", "&[u8]", "&[u8]"),
+        (30, "OPLOG_COLLECTED", "oplog_collected", "&[u8]", "&[u8]"),
+        (31, "REGISTER", "register", "&[u8]", "&[u8]"),
+        (32, "REGISTER_INFO", "register_info", "&[u8]", "&[u8]"),
+        (33, "REGISTER_STAGES", "register_stages", "&[u8]", "&[u8]"),
+        (34, "REGISTER_POST", "register_post", "&[u8]", "&[u8]"),
+        (35, "REGISTER_NAMES", "register_names", "&[u8]", "&[u8]"),
+        (36, "COLLECTION_BASE_OPTIONS", "collection_base_options", "&[u8]", "&[u8]"),
+        (37, "REGISTER_VISIBLE", "register_visible", "&[u8]", "&[u8]"),
+        (38, "OUT_LOSS_RECORDS", "out_loss_records", "&[u8]", "&[u8]"),
+        (39, "OUT_LOSS_PENDING", "out_loss_pending", "&[u8]", "&[u8]"),
+        (40, "OUT_LATE_FROM", "out_late_from", "u64", "&[u8]"),
+        (41, "OUT_RETAINED_VERSIONS", "out_retained_versions", "&[u8]", "&[u8]"),
+        (42, "PURGE_NOT_BEFORE", "purge_not_before", "u64", "u64"),
+        (43, "VECTOR_CLEANUP_DUE", "vector_cleanup_due", "(u64,&[u8])", "&[u8]"),
+        (44, "VECTOR_ASIDE", "vector_aside", "(u64,&[u8])", "&[u8]"),
+        (45, "VECTOR_ASIDE_DOCS", "vector_aside_docs", "(u64,&[u8])", "&[u8]"),
+        (46, "REGISTER_REPAIR_RECORDS", "register_repair_records", "u64", "&[u8]"),
+    ];
+    struct Defined(Vec<(u8, String, String, String)>);
+    impl numbers::Visit for Defined {
+        fn table<K: Stored + redb::Key + 'static, V: Stored + 'static>(
+            &mut self,
+            number: u8,
+            table: redb::TableDefinition<K, V>,
+        ) -> crate::error::Result<()> {
+            let types = [K::type_name(), V::type_name()].map(|t| t.name().to_string());
+            let [key, value] = types;
+            self.0.push((number, table.name().to_string(), key, value));
+            Ok(())
+        }
+    }
+    let mut defined = Defined(Vec::new());
+    numbers::for_each(&mut defined).unwrap();
+    let given: Vec<_> = GIVEN
+        .iter()
+        .map(|(number, _, name, key, value)| {
+            (*number, name.to_string(), key.to_string(), value.to_string())
+        })
+        .collect();
+    assert_eq!(defined.0, given);
+    let constants: Vec<_> =
+        GIVEN.iter().map(|(number, constant, ..)| (*number, *constant)).collect();
+    assert_eq!(numbers::TABLES, constants);
     for (number, constant) in [
         (numbers::DOCS, "DOCS"),
         (numbers::OPLOG, "OPLOG"),

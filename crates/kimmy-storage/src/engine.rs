@@ -636,6 +636,18 @@ pub struct Engine {
     pub(crate) purges: crate::purge::Purges,
 }
 
+/// The commits that the check of a test build has not read whole yet ([`crate::capture::equivalence`]).
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(check) = &self.capture_check
+            && !std::thread::panicking()
+        {
+            check.last(&self.db);
+        }
+    }
+}
+
 /// Upper bounds of the writer-wait histogram, in microseconds.
 ///
 /// One millisecond is what a wait costs when the writer is free and another

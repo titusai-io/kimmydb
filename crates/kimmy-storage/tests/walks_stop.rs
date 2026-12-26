@@ -1571,7 +1571,9 @@ fn walk_problems(key: &str, f: &Function, iterating: &[usize]) -> Vec<String> {
             ));
         }
         let plain = (code.contains("ReadableTable") && !takes_walk_table)
-            || (["ReadOnlyTable<", "redb::Table<"].iter().any(|t| code.contains(t))
+            || (["ReadOnlyTable<", "redb::Table<", "capture::Table<"]
+                .iter()
+                .any(|t| code.contains(t))
                 && !code.contains("WalkTable<"));
         if plain {
             problems
@@ -1935,6 +1937,8 @@ fn the_guard_refuses_every_way_of_reading_the_stop_as_the_end() {
         "fn p(t: &T) -> Result<bool> {\n    Ok(t.range(..)?.last().is_none())\n}\n",
         "fn q(t: &T) -> Result<()> {\n    for (k, v) in t.range(..)?.flat_map(|r| r) {}\n    \
          Ok(())\n}\n",
+        "fn r(t: &crate::capture::Table<'_, u64, u64>) -> Result<()> {\n    \
+         for row in t.iter()? {\n        let _ = row?;\n    }\n    Ok(())\n}\n",
     ];
     for mutant in refused {
         let f = functions(mutant).remove(0);

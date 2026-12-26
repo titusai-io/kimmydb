@@ -288,10 +288,13 @@ impl<'a> Document<'a> {
         {
             return false;
         }
-        if let Some(state) = self.state
-            && take_bytes(&mut rest) != Ok(state)
-        {
-            return false;
+        if let Some(state) = self.state {
+            // The bytes of the length and not what they say: a longer form of the same number is another record.
+            let mut len = Vec::with_capacity(5);
+            put_varint(state.len() as u32, &mut len);
+            if next(len.len()) != Some(&len) || next(state.len()) != Some(state) {
+                return false;
+            }
         }
         rest == body
     }

@@ -304,7 +304,9 @@ jobs:
       - name: Test
         env:
           KIMMY_TEST_NODE_LOGS: ${{ runner.temp }}/node-logs
-          # The storage crate's own tests replay what each commit recorded into a second store and compare every table.
+          # Every engine that has the storage crate's `test-hooks` replays what each commit recorded into a second
+          # store and compares every table: those of the storage crate's own tests, of every crate whose tests enable
+          # the feature, and of the `kimmyd` nodes a test spawns, which inherit this and are built with the same feature.
           KIMMY_TEST_CAPTURE_CHECK: 1
         run: cargo nextest run --workspace --partition slice:${{ matrix.part }}/${{ strategy.job-total }}
 

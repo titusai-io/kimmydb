@@ -153,6 +153,33 @@ fn a_difference_in_a_large_store_is_found() {
     assert!(reports[1].contains("one of the last 3 commits"), "{}", reports[1]);
 }
 
+/// The last commits of a large store, which no later one reads it whole for, are read when the engine goes.
+#[test]
+fn a_difference_in_the_last_commits_of_a_large_store_is_found() {
+    let (engine, _dir) = engine();
+    let put = |keys: std::ops::Range<u32>, value: u8| {
+        let txn = engine.begin_write(WriterHolder::Ddl).unwrap();
+        {
+            let mut meta = txn.open_table(tables::META).unwrap();
+            for key in keys {
+                meta.insert(format!("row {key:05}").as_str(), [value].as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    };
+    put(0..1, 0);
+    put(0..6_400, 1);
+    faults::without_table(1, || put(7..8, 2));
+    put(100..101, 1);
+    let found = engine.capture_check().found_to_the_end();
+    assert_eq!(*found.lock(), Vec::<String>::new(), "premise: the store is not read whole yet");
+    drop(engine);
+    let found = found.lock();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("key: \"row 00007\""), "{}", found[0]);
+    assert!(found[0].contains("one of the last 2 commits"), "{}", found[0]);
+}
+
 /// A barrier leaves nothing to compare. What follows it is compared from the store as the barrier left it.
 #[test]
 fn a_commit_after_a_barrier_is_checked() {
@@ -203,9 +230,7 @@ fn a_frame_may_become_a_barrier_after_it_is_built() {
 /// Without the check, an engine records nothing, and its transactions have no recorder.
 #[test]
 fn an_engine_records_nothing_unless_it_is_asked_to() {
-    if std::env::var_os(super::equivalence::VARIABLE).is_some() {
-        return;
-    }
+    super::equivalence::not_in_this_test();
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
     assert!(!engine.records_commits());

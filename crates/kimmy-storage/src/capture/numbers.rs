@@ -1,6 +1,9 @@
 //! The number of every table in a payload, and the raw bytes of its rows.
 //!
-//! A number is part of the payload format: it is never given to another table and never changed. A table of the store
+//! A table's number, its name in the store, and its key and value types are part of the payload format, for as long as
+//! payloads written before can be read: a payload has the number and the bytes of a row, and replay reads them as the
+//! types of the table that has the name. None of the three changes for a number that is given, and a number is never
+//! given to another table: a table of another shape is a new table with a new number. A table of the store
 //! that has none is found by `every_table_of_the_store_has_a_number`; a transaction that writes to one is a barrier.
 
 #[cfg(any(test, feature = "test-hooks"))]

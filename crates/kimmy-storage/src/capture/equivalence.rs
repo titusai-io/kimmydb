@@ -13,7 +13,7 @@
 //! A store that is quickly read ([`READ_AGAIN`]) is read whole after every commit. For a larger one, which would make a
 //! long test quadratic, a commit is held to the number of rows in each table, and every row is read once the commits
 //! since the last such reading have written a [`SHARE`]th as much: the report then says how many commits it covers. The
-//! last few commits of a large store are held to the numbers alone.
+//! commits after the last reading are read when the engine is dropped.
 //!
 //! A table with no row and a table that does not exist are the same here: opening a table makes it, and a payload
 //! holds rows.
@@ -63,6 +63,8 @@ struct SecondStore {
     read: usize,
     commits: u64,
     written: usize,
+    /// The call that began the last of those commits.
+    begun_at: &'static Location<'static>,
 }
 
 /// The second store of an engine.
@@ -70,7 +72,7 @@ pub(crate) struct Check {
     copy: parking_lot::Mutex<Option<SecondStore>>,
     /// Whether a difference ends the process, or is kept for a test to read.
     ends: bool,
-    found: parking_lot::Mutex<Vec<String>>,
+    found: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     /// What every commit captured, in order, for a check that does not end the process.
     #[cfg(test)]
     captured: parking_lot::Mutex<Vec<Captured>>,
@@ -79,6 +81,7 @@ pub(crate) struct Check {
 /// A commit about to land: what it recorded, and the store before it.
 pub(crate) struct Landing<'e> {
     check: &'e Check,
+    copy: Option<SecondStore>,
     captured: Captured,
     before: ReadTransaction,
     begun_at: &'static Location<'static>,
@@ -110,6 +113,12 @@ impl Check {
         self.found.lock().clone()
     }
 
+    /// The same, to be read once the engine is gone.
+    #[cfg(test)]
+    pub(crate) fn found_to_the_end(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<String>>> {
+        std::sync::Arc::clone(&self.found)
+    }
+
     /// What the commits captured since this was last asked.
     #[cfg(test)]
     pub(crate) fn take_captured(&self) -> Vec<Captured> {
@@ -128,72 +137,89 @@ impl Check {
             self.captured.lock().push(captured.clone());
         }
         let before = db.begin_read().expect("the store reads before a commit");
-        Landing { check: self, captured, before, begun_at }
+        // Out of the check until the commit has landed: after one that fails, nothing says what the store holds.
+        let copy = self.copy.lock().take();
+        Landing { check: self, copy, captured, before, begun_at }
+    }
+
+    /// Called as the engine goes: compare what the commits since the last reading left. A store that cannot be read any
+    /// more has nothing to compare.
+    pub(crate) fn last(&self, db: &redb::Database) {
+        let Some(copy) = self.copy.lock().take().filter(|copy| copy.commits > 0) else { return };
+        let Ok(after) = db.begin_read() else { return };
+        if let Ok((Some(mut difference), _)) = first_difference(&after, &copy.db) {
+            difference.commits = copy.commits;
+            self.report(copy.begun_at, &difference.to_string());
+        }
+    }
+
+    fn report(&self, begun_at: &Location<'_>, what: &str) {
+        let report = format!(
+            "\nthe capture of a commit is not what the commit did ({VARIABLE})\n  begun at: {begun_at}\n  {what}\n\n"
+        );
+        if self.ends {
+            use std::io::Write as _;
+            // Straight to the process's error stream: a test's own output is kept back until the test ends.
+            let _ = std::io::stderr().write_all(report.as_bytes());
+            std::process::abort();
+        }
+        self.found.lock().push(report);
     }
 }
 
 impl Landing<'_> {
     /// Called with the writer still held, once the commit has landed.
-    pub(crate) fn landed(self, db: &redb::Database) {
+    pub(crate) fn landed(mut self, db: &redb::Database) {
         let after = db.begin_read().expect("the store reads after a commit");
         let report = match self.compare(&after) {
             Ok(None) => return,
             Ok(Some(difference)) => difference.to_string(),
             Err(e) => format!("the payload does not replay: {e}"),
         };
-        let report = format!(
-            "\nthe capture of a commit is not what the commit did ({VARIABLE})\n  begun at: {}\n  {report}\n\n",
-            self.begun_at
-        );
-        if self.check.ends {
-            use std::io::Write as _;
-            // Straight to the process's error stream: a test's own output is kept back until the test ends.
-            let _ = std::io::stderr().write_all(report.as_bytes());
-            std::process::abort();
-        }
-        self.check.found.lock().push(report);
-        *self.check.copy.lock() = None;
+        self.check.report(self.begun_at, &report);
     }
 
-    fn compare(&self, after: &ReadTransaction) -> Result<Option<Difference>> {
-        let mut copy = self.check.copy.lock();
-        let payload = match &self.captured {
-            Captured::Frame(payload) => payload,
-            Captured::Barrier(_) => {
-                *copy = None;
-                return Ok(None);
-            }
-        };
-        if let Some(copy) = copy.as_mut() {
+    /// Leaves the second store in the check if the two agree.
+    fn compare(&mut self, after: &ReadTransaction) -> Result<Option<Difference>> {
+        let Captured::Frame(payload) = &self.captured else { return Ok(None) };
+        let mut before = None;
+        if let Some(mut copy) = self.copy.take() {
             write(&copy.db, &payload.bytes)?;
             copy.commits += 1;
+            copy.begun_at = self.begun_at;
             copy.written += work(payload.items as usize, payload.bytes.len());
             let every_row = copy.read <= READ_AGAIN || copy.written >= copy.read / SHARE;
-            if rows_of(after)? == rows_of(&copy.db.begin_read()?)? {
-                if !every_row {
-                    return Ok(None);
-                }
+            let mut agree = rows_of(after)? == rows_of(&copy.db.begin_read()?)?;
+            if agree && every_row {
                 let (difference, read) = first_difference(after, &copy.db)?;
-                if difference.is_none() {
-                    (copy.read, copy.commits, copy.written) = (read, 0, 0);
-                    return Ok(None);
-                }
+                agree = difference.is_none();
+                (copy.read, copy.commits, copy.written) = match agree {
+                    true => (read, 0, 0),
+                    false => (copy.read, copy.commits, copy.written),
+                };
             }
+            if agree {
+                *self.check.copy.lock() = Some(copy);
+                return Ok(None);
+            }
+            before = Some(copy);
         }
         let fresh = copy_of(&self.before)?;
         write(&fresh, &payload.bytes)?;
-        let (mut difference, read) = first_difference(after, &fresh)?;
-        // This commit is right and the second store was not: it went wrong before, in a commit that was not read whole.
-        if let (None, Some(copy)) = (&difference, copy.as_ref())
-            && copy.commits > 1
-        {
-            difference = first_difference(after, &copy.db)?.0;
-            if let Some(difference) = &mut difference {
-                difference.commits = copy.commits;
-            }
+        let (difference, read) = first_difference(after, &fresh)?;
+        if difference.is_some() {
+            return Ok(difference);
         }
-        *copy = Some(SecondStore { db: fresh, read, commits: 0, written: 0 });
-        Ok(difference)
+        // This commit is right and the second store was not: it went wrong before, in a commit that was not read whole.
+        if let Some(copy) = before.filter(|copy| copy.commits > 1)
+            && let (Some(mut difference), _) = first_difference(after, &copy.db)?
+        {
+            difference.commits = copy.commits;
+            return Ok(Some(difference));
+        }
+        *self.check.copy.lock() =
+            Some(SecondStore { db: fresh, read, commits: 0, written: 0, begun_at: self.begun_at });
+        Ok(None)
     }
 }
 
