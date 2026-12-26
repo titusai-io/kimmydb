@@ -729,16 +729,15 @@ pub struct StorageConfig {
     /// flight. Must be between 1 and 10,000 — the same ceiling
     /// `find_and_modify` holds the writer for.
     pub multi_chunk_docs: usize,
-    /// How a commit becomes durable (ADR-088, ADR-291): `coalesced` (the
-    /// default; commits skip their own fsync and share a barrier flush that
-    /// runs immediately when uncontended and groups concurrent writers up to
-    /// `commit_coalesce_ms`) or `durable` (every commit fsyncs on its own
-    /// before it returns). Both are durable when the response returns; there
-    /// is deliberately no class that is not.
+    /// Which writes share a commit (ADR-088, ADR-291): `coalesced` (the
+    /// default; writes that wait for the writer together are one commit) or
+    /// `durable` (every write is a commit of its own). In both a commit is one
+    /// durable write to the commit log (ADR-305), made before the response
+    /// returns; there is deliberately no class that is not durable.
     pub durability: String,
-    /// Maximum coalescing wait cap, in milliseconds, for
-    /// `durability = "coalesced"` under sustained contention (ADR-291).
-    /// Uncontended writers flush immediately without sleeping. Ignored under
+    /// How long, at most, the first of the writes that share a commit under
+    /// `durability = "coalesced"` waits for the others, in milliseconds
+    /// (ADR-291). A write that is alone commits at once. Ignored under
     /// `durable`. 1 to 1000.
     pub commit_coalesce_ms: u64,
 }

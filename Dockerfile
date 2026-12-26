@@ -16,6 +16,8 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# A dependency that `Cargo.toml` patches to a copy in this repository.
+COPY vendor ./vendor
 
 # The build context has no .git, so the commit the binary reports would be
 # "unknown". The release workflow passes the real one; a local `docker build`

@@ -20,6 +20,7 @@ use parking_lot::{Condvar, Mutex};
 
 use super::hooks::{Broken, breaks};
 use super::load::Load;
+use super::meters::{CHECKPOINT_BUCKETS_US, LogWait, Meters};
 use crate::capture::Unlogged;
 use crate::checkpoint_sync::OrderedFile;
 use crate::engine::{Engine, blocking};
@@ -159,6 +160,7 @@ impl Checkpoints {
     pub(super) fn make_way(
         &self,
         load: &Load,
+        meters: &Meters,
         deadline: Option<Instant>,
         stopping: &dyn Fn() -> bool,
     ) -> bool {
@@ -179,7 +181,7 @@ impl Checkpoints {
                 return true;
             }
             let left = deadline.map_or(left, |deadline| left.min(deadline - now));
-            blocking(|| std::thread::sleep(left.min(STEP)));
+            sleep(left.min(STEP), meters, LogWait::Crowded);
         }
     }
 
@@ -189,13 +191,14 @@ impl Checkpoints {
     pub(super) fn make_way_for_a_barrier(
         &self,
         load: &Load,
+        meters: &Meters,
         end: Option<Instant>,
         stopping: &dyn Fn() -> bool,
     ) {
         let end = end.unwrap_or_else(|| Instant::now() + BARRIER);
         let wait_while = |what: &dyn Fn() -> bool| {
             while what() && self.scheduled.load(SeqCst) && !stopping() && Instant::now() < end {
-                blocking(|| std::thread::sleep(STEP));
+                sleep(STEP, meters, LogWait::Barrier);
             }
         };
         // The second one covers what was committed while the first was on its way, and is short.
@@ -233,6 +236,13 @@ impl Checkpoints {
 pub(super) fn pause(thousandths: u64) -> Duration {
     let over = thousandths.saturating_sub(CROWDED).min(1000 - CROWDED);
     STEP * over as u32 / (1000 - CROWDED) as u32
+}
+
+/// Wait without the writer. It is counted as it goes on, because it can take long.
+fn sleep(time: Duration, meters: &Meters, why: LogWait) {
+    let begun = Instant::now();
+    blocking(|| std::thread::sleep(time));
+    meters.waited(why, begun.elapsed());
 }
 
 /// Says that the scheduler has ended, on an unwind too: nobody waits for a disk that is given nothing.
@@ -279,6 +289,10 @@ impl Engine {
     /// Make a checkpoint, and let the log go up to it once it is durable. Whether one was made: not while there is one that is
     /// not durable yet.
     pub(crate) fn checkpoint(&self) -> Result<bool> {
+        self.make_a_checkpoint().inspect_err(|_| self.log.meters().checkpoint_failed())
+    }
+
+    fn make_a_checkpoint(&self) -> Result<bool> {
         let Some(slot) = self.log.checkpoints().file().next_checkpoint() else { return Ok(false) };
         let mut hold = self.hold_for_durability();
         // Not a commit of the store's: it changes no row and takes no number, so one that a crash takes back leaves no gap
@@ -306,7 +320,9 @@ impl Engine {
         drop(hold);
         let (lsn, covers) = blocking(|| made.wait())
             .map_err(|_| StorageError::Stopping(crate::StopReason::StorageFailed))?;
-        self.log.load().paced(dirty, begun.elapsed());
+        let took = begun.elapsed();
+        self.log.load().paced(dirty, took);
+        self.log.meters().checkpoints.add(&CHECKPOINT_BUCKETS_US, took);
         self.log.covered(lsn, covers);
         self.count_fsync();
         Ok(true)

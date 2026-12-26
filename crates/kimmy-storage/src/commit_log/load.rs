@@ -154,9 +154,14 @@ impl Load {
         self.now().since(self.started.get())
     }
 
+    /// The bytes of the log that no durable checkpoint covers.
+    pub(super) fn not_durable(&self) -> u64 {
+        self.now().since(self.covered.get()).log
+    }
+
     /// How much of the log cannot be used again yet, in thousandths of the ring.
     pub(crate) fn log_use(&self) -> u64 {
-        self.now().since(self.covered.get()).log * 1000 / self.capacity.max(1)
+        self.not_durable() * 1000 / self.capacity.max(1)
     }
 }
 

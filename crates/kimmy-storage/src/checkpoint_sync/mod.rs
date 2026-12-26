@@ -165,6 +165,10 @@ pub(crate) struct OrderedFile {
     state: Mutex<State>,
     /// Anything in `state` that somebody may wait for has changed.
     changed: Condvar,
+    /// Whether [`Self::blocks`] says that some are missing, for who must not wait for that lock.
+    blocks_missing: AtomicBool,
+    /// How long writes have waited because as much was held as may be, in microseconds.
+    waited_us: AtomicU64,
     /// Whether there are steps, for a read that would find nothing in them.
     holding: AtomicBool,
     /// The bytes of all writes so far, whether they are in the file yet or not.
@@ -372,6 +376,8 @@ impl OrderedFile {
             blocks: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
+            blocks_missing: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
             holding: AtomicBool::new(false),
             written: AtomicU64::new(0),
             pace: Mutex::default(),
@@ -420,6 +426,22 @@ impl OrderedFile {
         *self.blocks.lock() == Some(Blocks::All)
     }
 
+    /// Whether the disk had no room for all of the file when that was last tried. It waits for nothing.
+    pub(crate) fn blocks_are_missing(&self) -> bool {
+        self.blocks_missing.load(SeqCst)
+    }
+
+    /// How long writes to the file have waited, all together, at the limit of what is held.
+    pub(crate) fn waited_for_memory(&self) -> Duration {
+        Duration::from_micros(self.waited_us.load(SeqCst))
+    }
+
+    /// As if a write had waited this long for room in memory.
+    #[cfg(test)]
+    pub(crate) fn pretend_a_wait_for_memory(&self, time: Duration) {
+        self.waited_us.fetch_add(time.as_micros() as u64, SeqCst);
+    }
+
     /// Whether the filesystem has a call to allocate blocks. Where it has none, nobody can say
     /// whether there will be room.
     pub(crate) fn can_allocate(&self) -> bool {
@@ -447,6 +469,7 @@ impl OrderedFile {
                  space being reserved, and a write fails when the disk is full"
             );
         }
+        self.blocks_missing.store(matches!(found, Blocks::Missing { .. }), SeqCst);
         *blocks = Some(found);
         Ok(())
     }
@@ -842,7 +865,9 @@ impl redb::StorageBackend for OrderedFile {
         // Nothing the flusher needs is held by whoever waits here, and it gets to every step.
         while state.bytes >= self.limits.held && self.holds(&state) {
             self.check()?;
+            let begun = Instant::now();
             self.wait_for_the_flusher(&mut state);
+            self.waited_us.fetch_add(begun.elapsed().as_micros() as u64, SeqCst);
         }
         if !self.holds(&state) {
             state.unsynced = true;

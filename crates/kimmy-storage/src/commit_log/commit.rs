@@ -8,13 +8,14 @@ use std::time::Instant;
 use super::checkpoint::Checkpoints;
 use super::hooks::{Broken, breaks};
 use super::load::{Load, Sums};
+use super::meters::{LOG_APPEND_BUCKETS_US, LogWait, Meters};
 use super::open::applied_in;
 use crate::capture::{Barrier, Captured, Payload, Txn};
 use crate::checkpoint_sync::OrderedFile;
 use crate::error::{Result, StorageError};
 use crate::health::StorageHealth;
 use crate::tables::{META, META_WAL_APPLIED};
-use crate::wal::{Log, WalError};
+use crate::wal::{Log, WalError, WriteMode};
 
 /// The commit log of an engine. [`Self::commit`] is for whoever holds the writer.
 pub(crate) struct CommitLog {
@@ -22,6 +23,7 @@ pub(crate) struct CommitLog {
     health: Arc<StorageHealth>,
     load: Load,
     checkpoints: Checkpoints,
+    meters: Meters,
 }
 
 /// The number of the commit that `txn` is about to be, written in it: every transaction of a store that is served counts
@@ -34,10 +36,21 @@ pub(crate) fn number(txn: &Txn) -> Result<u64> {
 }
 
 impl CommitLog {
-    /// The log of the store whose database file is `file`.
-    pub(crate) fn new(log: Log, file: Arc<OrderedFile>, health: Arc<StorageHealth>) -> Self {
+    /// The log of the store whose database file is `file`. The start applied `applied` commits that only the log had.
+    pub(crate) fn new(
+        log: Log,
+        file: Arc<OrderedFile>,
+        health: Arc<StorageHealth>,
+        applied: usize,
+    ) -> Self {
         let load = Load::new(log.state().capacity);
-        Self { log, health, load, checkpoints: Checkpoints::new(file) }
+        tracing::info!(
+            appends = %log.mode(),
+            size_bytes = load.capacity(),
+            "the commit log is ready"
+        );
+        let meters = Meters::after_a_start_that_applied(applied as u64);
+        Self { log, health, load, checkpoints: Checkpoints::new(file), meters }
     }
 
     /// Commit `txn`, whose number is `lsn` and whose rows are `captured`. It is durable when this returns, and no reader has
@@ -49,9 +62,10 @@ impl CommitLog {
     pub(crate) fn commit(&self, mut txn: Txn, lsn: u64, captured: Option<Captured>) -> Result<()> {
         // Where the disk had no room for all of the database file's blocks, a commit is durable in that file before it is
         // acknowledged, or fails there.
-        if let Some(Captured::Frame(payload)) = captured
-            && self.room_is_kept()
-        {
+        let Some(Captured::Frame(payload)) = captured else {
+            return self.commit_durably(txn, lsn);
+        };
+        if self.room_is_kept() {
             // Before the append: there is nothing to go wrong between it and the commit.
             txn.set_durability(redb::Durability::None).map_err(|e| {
                 StorageError::Transaction(format!("a commit without a flush is refused: {e}"))
@@ -63,13 +77,19 @@ impl CommitLog {
             match self.append(lsn, &payload) {
                 Ok(()) => return self.land(txn, lsn, &payload),
                 // Nothing was written, and the writer that a checkpoint needs is held here: this commit is one.
-                Err(WalError::Full | WalError::TooLarge { .. }) => {
+                Err(e @ (WalError::Full | WalError::TooLarge { .. })) => {
                     tracing::debug!(lsn, cause = ?Barrier::NoRoom, "a commit has no frame");
+                    if !matches!(e, WalError::Full) {
+                        return self.commit_durably(txn, lsn);
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        self.commit_durably(txn, lsn)
+        let begun = Instant::now();
+        let committed = self.commit_durably(txn, lsn);
+        self.meters.waited(LogWait::NoRoom, begun.elapsed());
+        committed
     }
 
     /// Whether a commit without a flush has its room in the database file. A filesystem that has no way to say so is taken at
@@ -85,9 +105,15 @@ impl CommitLog {
             crate::hold_meter::test_hooks::backend_call(crate::hold_meter::Io::Sync);
             super::in_a_test::watch(|watch| watch.appending());
         }
-        crate::hold_meter::io(crate::hold_meter::Io::Sync, payload.bytes.len(), || {
-            self.log.append(lsn, payload.items, &payload.bytes)
-        })
+        let begun = Instant::now();
+        let appended =
+            crate::hold_meter::io(crate::hold_meter::Io::Sync, payload.bytes.len(), || {
+                self.log.append(lsn, payload.items, &payload.bytes)
+            });
+        if appended.is_ok() {
+            self.meters.appends.add(&LOG_APPEND_BUCKETS_US, begun.elapsed());
+        }
+        appended
     }
 
     /// Commit to the database file what the log has.
@@ -152,18 +178,27 @@ impl CommitLog {
         &self.load
     }
 
+    pub(super) fn meters(&self) -> &Meters {
+        &self.meters
+    }
+
+    /// Whether appends go past the page cache.
+    pub(super) fn appends_directly(&self) -> bool {
+        self.log.mode() == WriteMode::Direct
+    }
+
     pub(crate) fn checkpoints(&self) -> &Checkpoints {
         &self.checkpoints
     }
 
     /// See [`Checkpoints::make_way`].
     pub(crate) fn make_way(&self, deadline: Option<Instant>, stopping: &dyn Fn() -> bool) -> bool {
-        self.checkpoints.make_way(&self.load, deadline, stopping)
+        self.checkpoints.make_way(&self.load, &self.meters, deadline, stopping)
     }
 
     /// See [`Checkpoints::make_way_for_a_barrier`].
     pub(crate) fn make_way_for_a_barrier(&self, end: Option<Instant>, stopping: &dyn Fn() -> bool) {
-        self.checkpoints.make_way_for_a_barrier(&self.load, end, stopping);
+        self.checkpoints.make_way_for_a_barrier(&self.load, &self.meters, end, stopping);
     }
 
     /// The bytes written to the database file so far, for [`Self::aborted`].

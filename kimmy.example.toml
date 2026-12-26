@@ -222,20 +222,20 @@ gc_interval_secs = 600
 # The single writer is released between chunks, so this bounds how long one
 # request can hold it, and a crash or a refusal loses at most the chunk in
 # flight — the oplog reflects exactly what landed. Larger amortises the
-# per-commit fsync over more documents; smaller lets other writers in sooner.
+# cost of a commit over more documents; smaller lets other writers in sooner.
 # Must be between 1 and 10,000.
 multi_chunk_docs = 1000
 
-# How a commit becomes durable (ADR-088, ADR-291).
+# Which writes share a commit (ADR-088, ADR-291).
 #
-#   "coalesced" — the default. A commit is written without its own fsync and
-#                 joins a shared barrier flush. When uncontended (a single
-#                 writer), the barrier flushes immediately with zero idle wait.
-#                 Under concurrency, queued writers commit rapidly and share
-#                 one fsync as soon as the queue drains or commit_coalesce_ms
-#                 elapses (acting as a max latency cap). Still durable when
-#                 the response returns.
-#   "durable"   — every commit fsyncs on its own before it returns.
+#   "coalesced" — the default. Writes that wait for the writer together share a
+#                 commit. A write that is alone commits at once; the first of
+#                 several waits commit_coalesce_ms for the others at most.
+#   "durable"   — every write is a commit of its own.
+#
+# In both, a commit is one durable write to the commit log (kimmy.wal in the
+# data directory, 256 MiB), made before the response returns and before anyone
+# can read the write (ADR-305). There is no way to run without the log.
 #
 # There is deliberately no class under which an acknowledged write can be lost.
 durability = "coalesced"

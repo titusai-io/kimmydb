@@ -275,14 +275,15 @@ impl AppState {
             // Surfaced here, not only on a change stream, so the condition is
             // visible without anyone having been subscribed when it happened.
             unique_violations: self.engine.unique_violations(),
-            // redb has a single writer and every commit is an fsync, so this
-            // over the request count is what a write actually costs.
+            // redb has a single writer and every commit is a durable write to
+            // the log, so this over the request count is what a write costs.
             commits: self.engine.commits(),
-            // Under `coalesced` the two diverge, and the gap is the win:
-            // commits that reached the disk without their own fsync (ADR-088).
+            // The appends to the log and the checkpoints. Under `coalesced` the
+            // writes that shared an append are the win (ADR-295).
             fsyncs: self.engine.fsyncs(),
             commits_grouped: self.engine.grouped_commits(),
             storage_bytes: self.engine.storage_bytes(),
+            commit_log: self.engine.commit_log_reading(),
             // What an open that walks would read, and what the last walk that
             // verified the vector did read (ADR-173's addendum of 2026-09-26).
             // A count from the table's root and one `get`.

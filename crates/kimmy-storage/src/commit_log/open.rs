@@ -130,6 +130,31 @@ pub(crate) fn take_over(
     Ok(TakenOver { prepared, store, applied, recovery })
 }
 
+/// What a start would find in the log of a store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Awaiting {
+    /// How many commits only the log holds, or `None` where the database file says that it needs no log.
+    pub(crate) commits: Option<u64>,
+    /// The end of the log, if that is no whole frame.
+    pub(crate) torn: Option<String>,
+}
+
+/// What a start would find in the log of the store at `path`, whose database file is `db`; an error is that start's refusal.
+/// The log is read as a start reads it, and nothing is changed.
+pub(crate) fn awaiting(db: &Database, path: &Path) -> Result<Awaiting> {
+    let stored = Stored::read(db)?;
+    let (dir, health) = (super::hooks::directory(path), StorageHealth::default());
+    let Some(run) = stored.run else {
+        stored.needs_none().holds_beside(&*dir, &health)?;
+        return Ok(Awaiting::default());
+    };
+    let recovered = wal::recover(&*dir, &health, &stored.id(), &run, stored.applied)?;
+    Ok(Awaiting {
+        commits: Some(recovered.len() as u64),
+        torn: recovered.torn().map(ToString::to_string),
+    })
+}
+
 /// Refuse the store at `path`, not open yet, for the log beside it as [`take_over`] would, while every byte of it is as it was:
 /// opening it for writing changes its files, though none of its rows. Only of a store that was closed cleanly or is not there
 /// yet, and only a refusal is an answer: whatever else is wrong is for the open to say.
@@ -152,18 +177,6 @@ pub(crate) fn refuse_beside(path: &Path) -> Result<()> {
         }
         _ => Ok(()),
     }
-}
-
-/// How many commits only the log of the store at `path` holds, or `None` where the database file says that it needs no log.
-/// The log is read as a start reads it, what a start refuses is an error here, and nothing is changed.
-pub(crate) fn awaiting(db: &Database, path: &Path) -> Result<Option<usize>> {
-    let stored = Stored::read(db)?;
-    let (dir, health) = (super::hooks::directory(path), StorageHealth::default());
-    let Some(run) = stored.run else {
-        stored.needs_none().holds_beside(&*dir, &health)?;
-        return Ok(None);
-    };
-    Ok(Some(wal::recover(&*dir, &health, &stored.id(), &run, stored.applied)?.len()))
 }
 
 /// Write the rows of every frame, and say that no log is needed, in one durable commit.

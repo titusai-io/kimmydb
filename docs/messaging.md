@@ -129,18 +129,18 @@ Every member embeds a single-writer redb store. Three operational facts follow
 directly:
 
 1. **Ack means durable on one member.** When `POST .../docs` or `POST .../bulk`
-   returns `201`, the write and its oplog entry are fsynced on the accepting
+   returns `201`, the write and its oplog entry are durable on the accepting
    member (under both `durable` and `coalesced`). Peers receive it
    asynchronously — typically in tens of milliseconds with
    `cluster.push_notify_enabled = true`, or within `cluster.sync_interval_secs`
    under timer pull. If the accepting member loses its disk before peers pull,
    unreplicated writes are lost.
 2. **Batching and adaptive group commit.** Under `storage.durability = "coalesced"`
-   (the default, [ADR-291](decisions.md)), lone writers flush immediately with
-   no idle wait while concurrent single-message writers share one fsync per
-   wave (capped at `storage.commit_coalesce_ms`). Under `durable`, concurrent
-   single-message writers serialize at one fsync each with flat aggregate
-   throughput. For maximum ingest throughput, batch with `POST .../bulk` (up to
+   (the default, [ADR-291](decisions.md)), a lone writer commits at once with
+   no idle wait, while concurrent single-message writers share a commit, and
+   with it one durable write to the commit log (waiting for each other
+   `storage.commit_coalesce_ms` at most). Under `durable`, every message is a
+   commit of its own, one after another. For maximum ingest throughput, batch with `POST .../bulk` (up to
    1,000 documents per commit).
 3. **Isolate noisy publishers from latency-sensitive collections.** Because all
    collections on a member share one redb write transaction queue, an

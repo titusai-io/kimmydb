@@ -465,21 +465,21 @@ impl TelemetryGuard {
             u64_observable_counter,
             "kimmy.commits",
             "{commit}",
-            "Durable write transactions committed by the storage engine.",
+            "Writes committed by the storage engine, each durable before it was acknowledged.",
             commits
         );
         observe!(
             u64_observable_counter,
             "kimmy.fsyncs",
             "{fsync}",
-            "Times the disk was asked to make something durable: one per commit under durable, one per shared flush under coalesced.",
+            "Times the disk was asked to make something durable: one per commit, which writes share under coalesced, and one per checkpoint.",
             fsyncs
         );
         observe!(
             u64_observable_counter,
             "kimmy.commits.grouped",
             "{commit}",
-            "Commits made durable by a shared flush rather than their own fsync.",
+            "Writes made durable by the one append of a commit they shared rather than one of their own.",
             commits_grouped
         );
         // The wait for the single writer (ADR-151): the histogram itself is a
@@ -616,8 +616,114 @@ impl TelemetryGuard {
             u64_observable_gauge,
             "kimmy.storage.bytes",
             "By",
-            "Size of the database file on disk.",
+            "Size of the database file on disk, without the commit log.",
             storage_bytes
+        );
+        // The commit log and its checkpoints (ADR-305, ADR-306). The buckets of the two histograms stay on /metrics.
+        observe!(
+            u64_observable_gauge,
+            "kimmy.commit_log.uncovered_bytes",
+            "By",
+            "Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply.",
+            |s| s.commit_log.uncovered_bytes
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.commit_log.size_bytes",
+            "By",
+            "Size of the commit log's ring of files.",
+            |s| s.commit_log.size_bytes
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.commit_log.applied_at_start",
+            "{commit}",
+            "Commits that only the commit log held when this process opened the store.",
+            |s| s.commit_log.applied_at_open
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.commit_log.direct_writes",
+            "1",
+            "1 when appends go to the disk past the page cache, 0 when each is written and then synced.",
+            |s| u64::from(s.commit_log.direct)
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.commit_log.appends",
+            "{append}",
+            "Appends to the commit log that succeeded: the count of kimmy_commit_log_append_seconds.",
+            |s| s.commit_log.appends.count
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.commit_log.append_seconds",
+            "s",
+            "Seconds appends to the commit log took: the sum of kimmy_commit_log_append_seconds.",
+            |s| s.commit_log.appends.sum_us as f64 / 1e6
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.commit_log.wait_seconds.crowded",
+            "s",
+            "Seconds writes were held back because the commit log, or the memory for the database file, was filling up.",
+            |s| s.commit_log.waited_us[kimmy_storage::LogWait::Crowded.slot()] as f64 / 1e6
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.commit_log.wait_seconds.barrier",
+            "s",
+            "Seconds index builds and drops had the disk take what was committed so far, before they took the writer.",
+            |s| s.commit_log.waited_us[kimmy_storage::LogWait::Barrier.slot()] as f64 / 1e6
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.commit_log.wait_seconds.no_room",
+            "s",
+            "Seconds of commits made durable in the database file because the commit log was full or the disk had no room for all of that file.",
+            |s| s.commit_log.waited_us[kimmy_storage::LogWait::NoRoom.slot()] as f64 / 1e6
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.commit_log.wait_seconds.memory",
+            "s",
+            "Seconds writes to the database file waited because the most that may be held in memory was held.",
+            |s| s.commit_log.waited_us[kimmy_storage::LogWait::Memory.slot()] as f64 / 1e6
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.checkpoints",
+            "{checkpoint}",
+            "Checkpoints made: the count of kimmy_checkpoint_seconds.",
+            |s| s.commit_log.checkpoints.count
+        );
+        observe!(
+            f64_observable_counter,
+            "kimmy.checkpoint_seconds",
+            "s",
+            "Seconds checkpoints took until they were durable: the sum of kimmy_checkpoint_seconds.",
+            |s| s.commit_log.checkpoints.sum_us as f64 / 1e6
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.checkpoint.failures",
+            "{checkpoint}",
+            "Checkpoints that failed. A storage error stops the process.",
+            |s| s.commit_log.checkpoint_failures
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.checkpoint.held_bytes",
+            "By",
+            "Bytes of the database file held in memory until a checkpoint is durable.",
+            |s| s.commit_log.held_bytes
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.storage.blocks_missing",
+            "1",
+            "1 while the disk had no room to allocate all of the database file, and every commit is made durable in that file.",
+            |s| u64::from(s.commit_log.blocks_missing)
         );
         // What an open that walks the oplog reads, and what the walk that last
         // verified the version vector did read (ADR-173's addendum of
@@ -641,14 +747,14 @@ impl TelemetryGuard {
             u64_observable_counter,
             "kimmy.store.repairs.kept",
             "{repair}",
-            "Repairs redb made when this process opened the store, after an unclean stop, that kept every commit. At most one per process.",
+            "Repairs made when this process opened a store that was not closed, that kept every commit. At most one per process.",
             |s| s.store_repairs.kept
         );
         observe!(
             u64_observable_counter,
             "kimmy.store.repairs.rolled_back",
             "{repair}",
-            "Repairs redb made when this process opened the store, after an unclean stop, that discarded the latest commit, which failed verification. After a clean shutdown, a damaged store.",
+            "Repairs made when this process opened a store that was not closed, that discarded a last commit that was not whole. After a clean shutdown, a damaged store.",
             |s| s.store_repairs.rolled_back
         );
         observe!(
@@ -1066,7 +1172,7 @@ impl TelemetryGuard {
             f64_observable_counter,
             "kimmy.sync.pull_seconds.apply",
             "s",
-            "Seconds sync pulls spent applying their window, less the wait for the writer: the entries' work, the commits and their fsync.",
+            "Seconds sync pulls spent applying their window, less the wait for the writer: the entries' work, the commits and their appends to the commit log.",
             |s| s.sync_pulls.apply.sum_us as f64 / 1e6
         );
         observe!(
@@ -3465,6 +3571,18 @@ const NOT_BRIDGED: &[(&str, &str, &[&str])] = &[
          (ADR-170).",
         &["kimmy.backup.duration_seconds", "kimmy.backups"],
     ),
+    (
+        "kimmy_commit_log_append_seconds",
+        "A histogram, for the same reason. Its sum is bridged as kimmy.commit_log.append_seconds \
+         and its count as kimmy.commit_log.appends (ADR-305).",
+        &["kimmy.commit_log.append_seconds", "kimmy.commit_log.appends"],
+    ),
+    (
+        "kimmy_checkpoint_seconds",
+        "A histogram, for the same reason. Its sum is bridged as kimmy.checkpoint_seconds and \
+         its count as kimmy.checkpoints (ADR-305).",
+        &["kimmy.checkpoint_seconds", "kimmy.checkpoints"],
+    ),
 ];
 
 /// Register every instrument of the hold decomposition (ADR-176), and say how
@@ -4035,6 +4153,28 @@ mod tests {
             call.ends_with("vector_aside_unreadable"),
             "kimmy.vector.aside_unreadable reads the count of rows skipped: {call}"
         );
+    }
+
+    #[test]
+    fn each_instrument_of_the_commit_log_reads_what_its_name_says() {
+        for why in kimmy_storage::LogWait::ALL {
+            let name = format!("kimmy.commit_log.wait_seconds.{}", why.label());
+            let want =
+                format!("s.commit_log.waited_us[kimmy_storage::LogWait::{why:?}.slot()]asf64/1e6");
+            let call = instrument_call(&name);
+            assert!(call.ends_with(&want), "{name}: {call}");
+        }
+        for (name, field) in [
+            ("kimmy.commit_log.appends", "appends.count"),
+            ("kimmy.commit_log.append_seconds", "appends.sum_usasf64/1e6"),
+            ("kimmy.checkpoints", "checkpoints.count"),
+            ("kimmy.checkpoint_seconds", "checkpoints.sum_usasf64/1e6"),
+            ("kimmy.commit_log.direct_writes", "direct)"),
+            ("kimmy.storage.blocks_missing", "blocks_missing)"),
+        ] {
+            let call = instrument_call(name);
+            assert!(call.ends_with(&format!("s.commit_log.{field}")), "{name}: {call}");
+        }
     }
 
     #[test]

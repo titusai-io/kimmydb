@@ -214,9 +214,9 @@ curl -XPOST localhost:7878/v1/db/shop/coll/orders/bulk -H "$A" \
 The body is a bare array, and `insertedIds` comes back in submission order.
 
 **All of the batch is written, or none of it.** The whole batch is one durable
-commit, which is the point — a document inside a batch of 1000 costs about
-1/175th of a document inserted on its own, because the commit dominates
-([ADR-048](decisions.md)). Atomicity falls out of that single transaction, and
+commit, which is the point: a document inside a batch of 1000 costs a small
+fraction of a document inserted on its own, because each commit is a durable
+write of its own ([ADR-048](decisions.md)). Atomicity falls out of that single transaction, and
 it is stronger than what `update` and `delete` promise: those still apply
 document by document and can stop partway.
 
@@ -432,7 +432,7 @@ writes in one transaction, on the image that transaction holds, so two
 concurrent `$inc`s on one document both land — the same guarantee
 `find_and_modify` makes, through the same engine path (ADR-083). A
 `multi: true` request commits in **chunks** of `storage.multi_chunk_docs`
-documents (default 1,000): each chunk is one transaction and one fsync, the
+documents (default 1,000): each chunk is one durable commit, the
 writer is released between chunks, and the response's `commits` field says
 how many chunks landed ([ADR-086](decisions.md)). A chunk in which nothing
 changed is not committed and not counted.
@@ -1601,12 +1601,14 @@ server's enum, that table and this list to one set.
 `commit` and `durability` are fields, not capabilities. `commit` is the short
 git commit the binary was built from — `unknown` for a build made without git,
 which is a supported build — and is for the operator who needs the exact build
-a node runs when two nodes claim the same `version`. `durability` is how this node makes a commit durable, `coalesced` (the default
-in `kimmyd`, adaptive group commit) or `durable`; both are durable when a write
-returns, and the value is a fact about the node's configuration rather than its
+a node runs when two nodes claim the same `version`. `durability` says whether writes that wait together share a commit: `coalesced`
+(the default in `kimmyd`, adaptive group commit) or `durable`, where every write
+is a commit of its own. Under both, a commit is one durable write to the node's
+[commit log](storage.md#the-commit-log), made before the write returns and before
+anyone can read it, and the value is a fact about the node's configuration rather than its
 build, which is why it is not in the capability list
 ([Storage](storage.md#durability-classes), [ADR-088](decisions.md),
-[ADR-291](decisions.md)).
+[ADR-291](decisions.md), [ADR-305](decisions.md)).
 
 **Branch on `capabilities`, not on `version`.** A version number only answers
 "can I use this" if the client also carries a table mapping versions to
@@ -1671,7 +1673,7 @@ and `verify` today, and a client treats a class it does not know as `no`.
 | 429 | `rate_limited` | wait | Too many failed logins from this caller, or an authenticated principal over its request budget (`server.rate_limit.per_principal`). Carries `Retry-After` in seconds |
 | 502 | `provider_error` | wait | An upstream embedding provider failed. Every node calls the same provider, so waiting helps and moving does not |
 | 503 | `timeout` | wait | The request was still waiting — for the rest of its body, or for an embedding provider — at `server.request_timeout_secs` (30 s by default) and this node abandoned it. An aggregation, a `find` or `count` scan and an update, delete or find-and-modify that has not yet written anything stop themselves at the deadline and are answered the same way ([ADR-266](decisions.md)); an index build, a bulk insert, a backup, a restore and a database drop already running complete and are answered however late ([ADR-099](decisions.md)). A request that commits more than once (a `$merge` or `$out`, a multi-document update or delete) is cut only before its first commit (ADR-192); after it, it completes and answers with what landed. **An index create or drop is never answered this way once it has committed**, even when building the index took the whole deadline: members that have not confirmed it by then are reported as pending instead ([ADR-140](decisions.md), and ADR-099's addendum) Also answered, with `Retry-After: 1`, when the node's aggregation memory pool is in use (`aggregate.memory_pool_bytes`) and cannot cover an aggregation, the index-range keys a `find` holds past its window, the keys and documents an `update`, `delete` or `find_and_modify` holds (which never waits for the pool, as it holds the writer: it is refused at once, and nothing was written), or the ids a filtered vector search holds ([ADR-269](decisions.md#adr-269--one-memory-budget-for-an-aggregation-and-a-pool-for-the-node), [ADR-270](decisions.md#adr-270--an-aggregations-stages-run-as-a-chain-of-sinks-and-the-stages-that-do-not-block-stream)): the request is within its own limit and nothing was done. A durable cursor's write is answered so where its collection kept being changed for two seconds while it was written: nothing was written |
-| 500 | `outcome_unknown` | verify | A write reached the storage engine's durability step and then failed, so it **may or may not have been applied** — and if it was, it replicates. **Read the target back before sending it again**, unless the write is idempotent: see [retrying after an unknown outcome](clients.md#retrying-after-an-unknown-outcome). A node whose own fsync fails usually stops (ADR-188) before it can answer, so a client more often meets this as a dropped connection after its request was sent, which it must treat the same way |
+| 500 | `outcome_unknown` | verify | A write reached the storage engine's durability step and then failed, so it **may or may not have been applied** — and if it was, it replicates. **Read the target back before sending it again**, unless the write is idempotent: see [retrying after an unknown outcome](clients.md#retrying-after-an-unknown-outcome). A node whose own durable write fails usually stops (ADR-188) before it can answer, so a client more often meets this as a dropped connection after its request was sent, which it must treat the same way |
 | 500 | `partially_applied` | verify | A request that commits in more than one transaction — a `multi: true` update or delete, a database drop — failed after its first commit. **What landed stands and replicates**, and `applied` says how much; `cause` says why the rest did not. Read back, or resend a request built to skip what is done: see [a request that was partly applied](#a-request-that-was-partly-applied). Never resend it blindly |
 | 500 | `internal` | elsewhere | Storage failure on this node — details logged, never returned |
 | 503 | `starting` | elsewhere | This node has bound its port and is still starting, and answers only `/healthz` and `/readyz` until it is up: nothing was read or written. Send it to another member ([ADR-198](decisions.md)) |
