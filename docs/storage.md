@@ -85,7 +85,7 @@ erDiagram
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `&str` | Node id, schema version; and what the database file says of the commit log: the number of the last commit it holds, the run of the log it needs, and the store's id that the log's files name. A backup leaves these three out |
+| `meta` | `&str` | Node id, schema version; and what the database file says of the commit log: the number of the last commit it holds, the run of the log it needs, the last run it was used with, and the store's id that the log's files name. A backup leaves these four out |
 | `databases` | `&str` | `DatabaseMeta` as JSON |
 | `collections` | `(&str, &str)` — (db, name) | `CollectionMeta` as JSON |
 | `docs` | `(u64, &[u8])` — (collection id, encoded `_id`) | `DocRecord` |
