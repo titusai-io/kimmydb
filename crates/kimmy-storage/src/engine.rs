@@ -13402,7 +13402,10 @@ mod tests {
         }
         for path in paths {
             let name = path.strip_prefix(&src).unwrap().to_string_lossy().to_string();
-            if path.extension().is_none_or(|e| e != "rs") || NO_ENGINE_YET.contains(&name.as_str())
+            if path.extension().is_none_or(|e| e != "rs")
+                || NO_ENGINE_YET.contains(&name.as_str())
+                // A module's directory of tests: those write to stores that have no engine.
+                || name.contains("/tests/")
             {
                 continue;
             }
