@@ -33862,7 +33862,7 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 *Checkpoints*
 
 15. Every transaction of the database file, flushed or not, writes its LSN to `META` as `wal_applied_lsn`. A barrier takes an LSN too.
-16. A checkpoint is a durable commit of the database file. It holds the writer while it writes the pages changed since the last one. One is made when the changed pages or the log pass a threshold, when a time has passed, and when the node is told to stop. The thresholds are constants, in one place.
+16. A checkpoint is a durable commit of the database file. It holds the writer while the pages changed since the last one are copied in memory, and not while they are written and synced ([ADR-306](#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)). One is made when the changed pages or the log pass a threshold, when a time has passed, and when the node is told to stop. The thresholds are constants, in one place.
 17. **The drop purger, retention and index builds wait for the writer while the changed pages are over the threshold. Client writes do not.** The flush of each chunk was what held them back before.
 
 *Recovery*
@@ -33880,7 +33880,7 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 *Around it*
 
 22. `durable` is one durable write per commit. `coalesced` lets waiting commits share one.
-23. The database file's blocks are allocated when it grows, not when they are first written, so that a full disk still fails a write before it is acknowledged. If there is no room to replay all the same, the node refuses to start and says how much space it needs.
+23. The database file's blocks are allocated when it grows, not when they are first written, so that a commit acknowledged from the log finds room in the file. Where the disk has no room for them, every commit is made durable in the database file before it is acknowledged, so that a full disk still fails it first ([ADR-306](#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)). If there is no room to replay all the same, the node refuses to start and says how much space it needs.
 24. The stop budget covers the drain. The last checkpoint is started at the stop signal. If it is not done by the deadline, the process exits without it, and the next start replays.
 25. A backup takes no checkpoint. A restore leaves out what `META` says of the log, and refuses a directory that holds a log.
 26. The storage schema becomes 18. The cluster protocol does not change: a peer sees the same entries.
@@ -33908,7 +33908,7 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 
 **Costs.**
 - **Everything is written twice**, once to the log and once at the checkpoint. The checkpoint writes a page once however often it changed.
-- A checkpoint holds the writer for as long as its pages take.
+- A checkpoint holds the writer for as long as the copy of its pages takes (ADR-306).
 - **Damage to the very last acknowledged frame cannot be told from a torn tail.** The node starts without that write and refuses nothing. The database file on its own did the same: if the pages of its last commit were damaged, an unclean start went back to the commit before and reported `rolled_back`, and a start that leaves out a torn frame reports it too. If the last two commits were damaged it refused to start, and so does the log, unless the headers of all the damaged frames but the first are damaged as well: then those commits are lost together.
 - The start after a crash repairs the database file, as before, and then replays up to a full log.
 - If the disk is full when a node has crashed, replay may have no room, and the node does not start. Before, it started and served reads. Point 23 makes this rare.
@@ -33919,3 +33919,55 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 - A copy of the data directory of a node that was not stopped cleanly has to include the log.
 - One copy in memory of what a transaction writes, up to 16 MiB.
 - Metrics that count flushes of the database file now count checkpoints.
+
+## ADR-306 — A checkpoint's sync does not hold the writer, and the file's blocks are there before they are needed
+
+**Status:** accepted, for 0.74.0. Belongs to [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file), whose points 16 and 23 it carries out, and uses [ADR-188](#adr-188--a-storage-engine-that-hits-an-io-error-stops-the-process).
+
+With the log of ADR-305 a durable commit of the database file is a checkpoint. No client waits for it, but the storage engine makes it with the writer held, and its sync takes as long as the disk needs for everything that changed. This decision takes that sync out of the hold. The code is `crates/kimmy-storage/src/checkpoint_sync/`. Until the engine starts checkpoints, only the points about blocks have an effect.
+
+**Decision.**
+
+*Checkpoints*
+
+1. **A checkpoint hands its pages to a thread, the flusher, and returns.** The flusher writes and syncs them while the next transactions run.
+2. **The file on the disk goes through the states that a sync that waits would have given it, in the same order, only later.** Whatever is written, resized or synced after a checkpoint's sync stays in memory until that sync has returned, and a read sees it. A crash therefore leaves a file that the storage engine could have left by itself at an earlier moment. What the file lacks then is in the log.
+3. **Only a commit made as a checkpoint returns before it is durable.** Every other durable commit returns when it is durable, with everything before it: barriers, the open, the close, migrations and a restore.
+4. **A transaction that makes the file longer does not wait for a checkpoint that is on its way.** The new length and the sync that the storage engine makes with it keep their place in the order. If that transaction then commits durably, the sync of its commit waits as in point 3, and the growth is durable with it.
+5. **What a checkpoint covers can only be had from the wait for its sync.** The commit takes the position in the log that it covers and gives back a `Checkpoint`. `Checkpoint::wait` answers that position once the sync has returned, or the error that ended the storage. A segment of the log is let go with that answer (point 14 of ADR-305).
+6. **There is one checkpoint at a time.** While one is on its way to the disk another is refused, at once and without waiting for anything. The log grows meanwhile, and the next checkpoint covers more.
+7. At most 256 MiB are held in memory. How much is held can be read, so that writers can be slowed down before it. Past it the next write waits for the flusher, which needs nothing that a writer holds. A checkpoint that takes half of it begins to be written before its commit has ended.
+8. The flusher writes the pages in the order they have in the file, neighbours in one piece, 1 MiB at a time. It waits for the disk to have each piece before it writes the next, so that an append to the log waits for one such piece and not for a whole checkpoint.
+9. **The first error of the flusher stops the process** (ADR-188) and is the answer to everyone who waits and to every later call. No write and no sync is tried again: the system reports a failed write once, and may answer the next sync with success. A panic of the flusher counts as such an error.
+
+*Blocks*
+
+10. **The file's blocks are allocated when it grows**, and at once, also where the new length has to wait for its turn. If a shorter length is still to come before the longer one, it gives the blocks back, and the flusher allocates them again right after it.
+11. **At the open, the holes of an existing file are allocated.** Earlier releases and a restore let the file grow without blocks. No data changes.
+12. **Where the disk has no room for the whole step, the file grows without blocks, as it did in 0.73.1**, so that no space that is left is given up. It is asked for its free space first, so that a step which does not fit takes nothing. One warning says how much is missing. From then on the file says that it is not fully allocated, and the engine makes every commit durable in the database file before it acknowledges it. That commit fails if the disk is full, before anyone was told of it. The whole file is tried again when it next grows, and at the next open.
+13. **A filesystem that cannot allocate is an answer of its own.** Nothing is guaranteed there and nothing will change that, so the engine warns and goes on with the log.
+
+**Why.**
+
+*A sync that only waits its turn.* On an NVMe drive a checkpoint that waits for its sync stopped every writer for 70 to 800 ms. The storage engine needs the sync for one thing: after it, it gives out the pages of the commit before last again and overwrites that commit's slot in the header. If the new commit were not on the disk by then, a crash could leave neither. It does not need the sync to have happened when the next transaction begins, only before the next transaction's bytes are in the file. That is an order, and an order can be kept without anybody waiting.
+
+*The same for a growth.* The storage engine syncs a longer file at once so that no header on the disk ever names a length that the file does not have. The headers come later in the same order. That sync is told from a commit's by what comes before it: it follows the change of the length on the same thread with nothing in between, and a commit writes its header first.
+
+*One at a time.* On a spinning disk one checkpoint of 4 MiB of log was 24 to 144 MiB of scattered pages and took 6 to 11 s to reach the disk. A checkpoint that waited for the one before it stopped the writers for 5.9 s.
+
+**Alternatives rejected.**
+- *A sync that returns at once, and nothing held back.* A simulated power cut then leaves a file that cannot be opened, or one without a checkpoint that was reported durable. It is one of the controls of the tests.
+- *Writing the pages in the commit and only syncing later.* It needs no copy of them. But the system then has the whole checkpoint to write at once, and the appends beside it wait for that.
+- *A callback when a checkpoint is durable.* The position would be in the caller's hands before it may be used, and nothing would stop it from being used too early.
+- *Failing the transaction when a whole step does not fit.* The storage engine doubles a file of up to 4 GiB and then adds 4 GiB at a time. A node would stop with gigabytes free, where 0.73.1 went on until the last block was used.
+- *Leaving out a shorter length that a longer one follows.* It would keep the blocks without a gap. But the file would then go through states that the storage engine never gives it.
+
+**Costs.**
+- A copy of what a checkpoint and the transactions after it write, up to 256 MiB, outside `storage.cache_bytes`.
+- The file takes the space on the disk that its length says as soon as it grows, and an older store does so at its first open.
+- **On a disk that has no room for the next step, commits are as slow as without the log**, until there is room and the file grows again or the node is started again.
+- The file can grow inside the commit of a transaction that is in the log already. If there is no room for its blocks, that one commit is acknowledged before the file has room for it. It is in the log. If the disk is then full, the node stops and needs space to start.
+- Between a shorter length and the blocks being allocated again (point 10) another process can take the last space of the disk. The file then says that it is not fully allocated. What was acknowledged meanwhile is in the log, as above.
+- On a filesystem that writes a block to a new place each time, allocated blocks do not promise that a later write finds room.
+- A barrier waits for a checkpoint that is on its way, with the writer held: seconds on a spinning disk.
+- The order rests on what the storage engine asks of its file. That was read in the source of redb 5.0.1. Tests compare the calls of its commits, of a file that grows and shrinks, and of an open and a close with what was read, and fail if an upgrade changes them.
