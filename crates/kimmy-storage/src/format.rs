@@ -1121,7 +1121,7 @@ pub(crate) fn reconcile_after_open(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Engine;
 
@@ -2314,7 +2314,9 @@ mod tests {
     /// `command.spawn()` with no [`lock_sensitive`] test running. `spawn`
     /// returns once the child has exec'd, which closes the descriptors it
     /// inherited, so the gate is released when nothing is left to inherit.
-    fn spawn_gated(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    pub(crate) fn spawn_gated(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
         let _gate = SPAWN_GATE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         command.spawn()
     }
