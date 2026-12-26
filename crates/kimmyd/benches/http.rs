@@ -64,6 +64,11 @@ const WARMUP: usize = 200;
 const LARGE: usize = 100_000;
 /// Collections on the node the `collections` part loads.
 const COLLECTIONS: usize = 200;
+/// How long the first start of a store may take: it writes the whole commit log,
+/// 256 MiB, and the members of a cluster do so at once on one disk.
+const FIRST_START: Duration = Duration::from_secs(180);
+/// How long a node may take to open a store it had before.
+const RESTART: Duration = Duration::from_secs(30);
 /// Documents written while a member is away, for it to catch up on.
 const MISSED: usize = 100_000;
 
@@ -160,6 +165,10 @@ jwt_secret = "{JWT_SECRET}"
             .arg("--config")
             .arg(dir.path().join("kimmy.toml"))
             .env("KIMMY_ROOT_PASSWORD", ROOT_PASSWORD)
+            // `cargo bench` builds the daemon with the test features of its
+            // development dependencies, which give a store the tests' small
+            // commit log. Measured is the log of a build that ships.
+            .env("KIMMY_TEST_FULL_SIZE_LOG", "1")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -174,6 +183,36 @@ jwt_secret = "{JWT_SECRET}"
     /// The same node again, on the store it left.
     fn restart(&mut self) {
         self.child = Self::start(&self.dir);
+    }
+
+    /// Wait until what `/readyz` answers is `enough`.
+    async fn answers(
+        &self,
+        client: &reqwest::Client,
+        within: Duration,
+        enough: impl Fn(reqwest::StatusCode, &Value) -> bool,
+    ) {
+        let deadline = Instant::now() + within;
+        loop {
+            let answer = match client.get(self.url("/readyz")).send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    let body: Value = res.json().await.unwrap_or_default();
+                    if enough(status, &body) {
+                        return;
+                    }
+                    format!("{status} {body}")
+                }
+                Err(e) => e.to_string(),
+            };
+            // The node's directory goes with the panic, so what it logged is said here.
+            assert!(
+                Instant::now() < deadline,
+                "the node was not up within {within:?}; /readyz: {answer}\nits log:\n{}",
+                std::fs::read_to_string(self.dir.path().join("node.log")).unwrap_or_default(),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The CPU time the node has used so far, where `/proc` says.
@@ -359,17 +398,14 @@ fn document(id: i64) -> Value {
     })
 }
 
+/// A node on an empty store serves.
 async fn wait_ready(client: &reqwest::Client, node: &Node) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(res) = client.get(node.url("/readyz")).send().await
-            && res.status().is_success()
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the node never became healthy");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    node.answers(client, FIRST_START, |status, _| status.is_success()).await;
+}
+
+/// A node that was started again has opened its store. It can still have to catch up.
+async fn wait_open(client: &reqwest::Client, node: &Node) {
+    node.answers(client, RESTART, |_, body| body["error"] != "starting").await;
 }
 
 async fn login(client: &reqwest::Client, node: &Node) -> String {
@@ -795,11 +831,15 @@ async fn larger_than_the_cache(concurrencies: &[usize], duration: Duration) {
 async fn cluster() {
     const WRITES: usize = 300;
 
+    let started = Instant::now();
     let mut nodes = Node::spawn_cluster();
     let client = client();
-    let mut tokens = Vec::new();
     for node in &nodes {
         wait_ready(&client, node).await;
+    }
+    let first_start = started.elapsed().as_secs_f64();
+    let mut tokens = Vec::new();
+    for node in &nodes {
         tokens.push(login(&client, node).await);
     }
     create(&client, &nodes[0], &tokens[0], "docs").await;
@@ -850,6 +890,7 @@ async fn cluster() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     println!("\n### Three members\n");
+    println!("started together on empty stores, all were ready after {first_start:.1} s\n");
     println!("| A write readable on both peers | p50 ms | p95 ms | p99 ms |");
     println!("|---|---:|---:|---:|");
     for (from, mut all) in
@@ -866,6 +907,7 @@ async fn cluster() {
     until_it_holds(&client, &nodes[1], &tokens[1], 100 + WRITES + MISSED).await;
     nodes[2].restart();
     let at = Instant::now();
+    wait_open(&client, &nodes[2]).await;
     until_it_holds(&client, &nodes[2], &tokens[2], 100 + WRITES + MISSED).await;
     let took = at.elapsed().as_secs_f64();
     println!(

@@ -1574,6 +1574,236 @@ graph code is that of `0.72.0`; each is within 25% of its earlier entry.
 
 ---
 
+## 0.74.0 performance baseline
+
+Before-and-after measurements comparing `0.73.1` against `0.74.0` on the same
+machine with identical fixtures. What changed between them is how a commit
+reaches the disk: into a log first
+([ADR-305](decisions.md#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file)),
+and into the database file with a later checkpoint
+([ADR-306](decisions.md#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)).
+Small writes are 1.2 to 3.4 times as fast over HTTP. The slowest ones among them
+take longer than before, and so does the first start of a store.
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption without discard, `schedutil` CPU governor |
+| Date | 2026-12-26 |
+| Comparison | `0.73.1` (`1ebd52a2`) vs `0.74.0` (`8ff8dcf9`, whose engine is that of the release), nothing else running, in alternating runs except for the full Criterion suites, which ran once each. Both were driven by the `0.74.0` harnesses |
+| Suites | The storage engine alone (15 s/cell after 1 s, 240-byte documents with scattered ids, 1 GiB cache); `kimmyd` (`http`, 10,000 docs, 4 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable` |
+
+**The drive is part of these figures, and both versions ran on it in turns.** It
+takes a burst quickly and a long load slowly. Rested, it wrote and synced 1 GiB
+at 1.0 GB/s. After hours of these benchmarks it wrote the zeros of a new log at
+27 to 75 MB/s, 41 in the median, and every write figure of both versions fell,
+those of bulk loads the most. So the HTTP tables are of a drive that had rested
+for 12 minutes and then for one minute before each node, and what the tired one
+gave is said beside them. The engine and Criterion runs had only seconds of
+rest, for both versions alike. Compare the columns with each other, and not with
+another section.
+
+**`cargo bench` gave `kimmyd` the small commit log of a test build**, 4 MiB
+instead of 256 MiB, because it builds the daemon with the test features of its
+development dependencies. The `http` harness now asks for the full size. No
+figure here is from the small one.
+
+### The engine alone
+
+Inserts by 1 and by 32 writers, each of 1, 32 or 1,000 documents in a call,
+without HTTP. Median of three rounds; the last column is the CPU time of the
+whole process for each document.
+
+| Writers × documents | Docs/s | Ratio | p50 | p99 | Longest | CPU per document |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 1 | 239 → **776** | **3.2×** | 4.0 → 1.0 ms | 8.1 → 5.6 ms | 21 → **61 ms** | 1,030 → 450 µs |
+| 1 × 32 | 3,696 → **10,388** | **2.8×** | 7.7 → 2.1 ms | 25.9 → 27.6 ms | 37 → **113 ms** | 109 → 58 µs |
+| 1 × 1,000 | 11,303 → **24,715** | **2.2×** | 41 → 24 ms | 308 → 177 ms | 544 → 296 ms | 35 → 34 µs |
+| 32 × 1 | 2,988 → **7,601** | **2.5×** | 8.4 → 2.9 ms | 25.3 → **29.7 ms** | 67 → **102 ms** | 174 → 125 µs |
+| 32 × 32 | 10,044 → **21,862** | **2.2×** | 62 → 38 ms | 507 → 163 ms | 820 → 413 ms | 55 → 50 µs |
+| 32 × 1,000 | 11,668 → **20,177** | **1.7×** | 2.9 → 1.4 s | 4.0 → 2.8 s | 4.0 → 2.9 s | 49 → 46 µs |
+
+**What got slower is the longest single small write.** It took 33 to 68 ms with
+one writer of single documents, 20 to 32 ms before, and up to 186 ms with
+batches of 32, 38 ms before. Two things cause it. A checkpoint holds the writer
+while the pages that changed are copied in memory, about 1 ms for each MiB. And
+the drive pauses while it takes the pages of a checkpoint, which an append then
+waits for. The p99 of these writes is about what it was. No case takes more CPU
+for a document.
+
+### HTTP writes
+
+At 32 clients each figure is the median of three runs; at 1 and 8 clients it is
+one run.
+
+| Scenario | Transport | Clients | `0.73.1` req/s | `0.74.0` req/s | Ratio |
+|---|---|---:|---:|---:|---:|
+| `replace one` | Plaintext | 1 / 8 / 32 | 170 / 816 / 1,655 | **400** / **1,374** / **2,020** | **2.35×** / **1.68×** / **1.22×** |
+| `replace one` | TLS | 1 / 8 / 32 | 177 / 656 / 1,637 | **340** / **1,175** / **2,013** | **1.92×** / **1.79×** / **1.23×** |
+| `replace one`, always the same document | Plaintext | 1 / 8 / 32 | 179 / 834 / 1,722 | **409** / **1,411** / **2,104** | **2.28×** / **1.69×** / **1.22×** |
+| `replace one`, always the same document | TLS | 1 / 8 / 32 | 181 / 846 / 1,700 | **317** / **1,300** / **2,078** | **1.75×** / **1.54×** / **1.22×** |
+| `delete one` | Plaintext | 1 / 8 / 32 | 216 / 1,058 / 2,825 | **497** / **2,223** / **4,160** | **2.30×** / **2.10×** / **1.47×** |
+| `delete one` | TLS | 1 / 8 / 32 | 151 / 1,193 / 1,796 | **431** / **2,167** / **4,148** | **2.85×** / **1.82×** / **2.31×** |
+| three point reads to one replace | Plaintext | 1 / 8 / 32 | 427 / 2,223 / 5,867 | **996** / **3,375** / **7,217** | **2.33×** / **1.52×** / **1.23×** |
+| three point reads to one replace | TLS | 1 / 8 / 32 | 587 / 2,053 / 4,518 | **1,011** / **4,737** / **7,147** | **1.72×** / **2.31×** / **1.58×** |
+| `insert one` | Plaintext | 1 / 8 / 32 | 195 / 712 / 2,659 | **542** / **2,423** / **7,892** | **2.78×** / **3.40×** / **2.97×** |
+| `insert one` | TLS | 1 / 8 / 32 | 195 / 719 / 2,633 | **538** / **2,371** / **5,492** | **2.76×** / **3.30×** / **2.09×** |
+| `bulk insert 100` | Plaintext | 1 / 8 / 32 | 98 / 289 / 362 | **162** / **411** / **454** | **1.65×** / **1.42×** / **1.25×** |
+| `bulk insert 100` | TLS | 1 / 8 / 32 | 98 / 289 / 363 | **161** / **346** / **190** | **1.64×** / **1.20×** / **0.52×** |
+
+At 32 clients, plaintext, the p99 of `insert one` falls from 14 to 15 ms to 7 to
+8 ms. That of `replace one` was 27 ms and is 27 to 35 ms. Over TLS two of the
+three runs of `insert one` had a p99 of 47 and 49 ms, 14 ms before.
+
+**`bulk insert 100` at 32 clients depends on what the drive can still take.**
+Rested, `0.74.0` is ahead by a quarter: 439, 456 and 454 req/s over plaintext,
+where `0.73.1` had 358, 366 and 362. In the same runs the load over TLS comes
+minutes later. There `0.73.1` kept its 344 to 364 req/s, and `0.74.0` fell to
+160 and 190 in two of three runs and had 394 in the third. TLS is not the cause:
+over plaintext it falls in the same way once enough was written before it, as
+the next section shows. The likely cause is how much each version writes. For a
+document of a bulk insert `0.74.0` writes about 3.6 KB to the disk, log and
+checkpoints together, and `0.73.1` wrote 2.3 KB. So a bulk load without pause,
+on a drive that is the limit, can be slower than it was. For a document of
+`insert one` it is the other way: 3.5 KB, and 8.3 KB before. On the tired drive
+both versions gave between 86 and 306 req/s over plaintext, the median of three
+88 for `0.73.1` and 167 for `0.74.0`.
+
+On the tired drive the other writes were faster than on `0.73.1` too, by 1.2 to
+3.0 times at 32 clients, with a higher p99 in most: 54 to 56 ms for `replace
+one` over plaintext, 27 to 42 ms before.
+
+Reads (`point read`, `find` and `count`) at 8 and 32 clients are within 3% of
+`0.73.1`.
+
+With 100,000 documents of 4 KiB, more than the page cache holds, reads are level
+at 8 and 32 clients too, and replacing any one of them is faster: 86 → 277 req/s
+with 1 client, 297 → 619 with 8 and 558 → 700 with 32, one run each on the tired
+drive. Storing the documents took 73.6 s with `0.73.1` and **85.1 s** with
+`0.74.0`: a load that keeps the drive busy pays for the log's copy of each
+document.
+
+### A node that holds many collections
+
+32 clients, one collection written to, median of three runs, in the order of the
+loads:
+
+| Collections | Scenario | `0.73.1` req/s | `0.74.0` req/s | `0.73.1` cores | `0.74.0` cores |
+|---:|---|---:|---:|---:|---:|
+| 2 | `insert one` | 2,640 | **8,788** | 1.28 | 3.31 |
+| 2 | `bulk insert 100` | 363 | **459** | 2.23 | 2.83 |
+| 200 | `insert one` | 2,669 | **8,602** | 1.30 | 3.30 |
+| 200 | `bulk insert 100` | 365 | **234** | 2.24 | 1.48 |
+
+The number of collections makes no difference to `insert one`. The last row is
+the drive again: by then `0.74.0` has written about half as many documents again
+as `0.73.1` in the same time, and its three runs gave 234, 340 and 191 req/s.
+The cores rise less than the requests do: `insert one` takes 0.38 ms of CPU for
+a request and took 0.49. At rest, 2 s after a load, both versions use next to
+none.
+
+### Three members
+
+Three nodes on one host, their peer traffic over TLS as always; 300 spaced
+writes in each run, the median of three on the rested drive:
+
+| A write readable on both peers | `0.73.1` p50 / p95 / p99 | `0.74.0` p50 / p95 / p99 |
+|---|---:|---:|
+| after its answer | 2.68 / 3.10 / 6.06 ms | **3.75 / 4.29 / 7.52 ms** |
+| after the request was sent | 7.62 / 8.82 / 11.64 ms | **5.91 / 6.68 / 9.86 ms** |
+
+**A write reaches the peers later after its answer, by about 1 ms, and sooner
+after its request.** The answer comes earlier now, and a peer no longer shows a
+document that is not on its own disk yet
+([ADR-305](decisions.md#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file),
+point 2).
+
+On the tired drive the slow ones are slower still. The p95 after the answer was
+7.2 and 11.8 ms in the two runs of `0.74.0` there, and 3.1 ms in each of the
+three of `0.73.1`. The p95 after the request was 9.8 and 14.1 ms, against 12.6
+to 16.2 ms. A third run of `0.74.0` ended before it measured anything, because a
+node was not ready within the 30 s that the harness gave it. Its log was not
+kept; the next section has the likely reason. The harness now gives a first
+start 180 s.
+
+A member that was killed, and started again 100,000 documents behind, held them
+all after a median of 10.9 s with `0.73.1` and of 10.2 s with `0.74.0`, its
+start included, on the rested drive; on the tired one after 15.7 to 19.5 s and
+after 13.9 and 15.3 s.
+
+### The first start of a store takes as long as writing 256 MiB
+
+A node that finds no commit log writes it in full, 256 MiB, before it serves.
+Three members started together on empty stores on this one drive, 40 times with
+each version, when the drive was tired:
+
+| | `0.73.1` | `0.74.0` |
+|---|---:|---:|
+| Opening the store | 0.0 to 0.3 s | 10.7 to 29.4 s, median 19.7 s |
+| All three members ready | 5.4 to 10.7 s, median 10.4 s | 20.9 to 39.6 s, median 30.3 s |
+
+Every member became ready in all 80 starts. Up to 10 s of the time until then is
+the members' waiting for each other, as before. While the log is written
+`/readyz` answers 503 `opening`. A restart uses the log that is there. On the
+rested drive all three members were ready after 11.1 s in each of three runs,
+and after 5.3 to 10.3 s with `0.73.1`.
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+These run without the thread that makes a node's checkpoints. A commit goes to the
+log, and the database file is flushed only when the log or the memory held for it is
+full. So they show what a commit costs, and not the checkpoints beside it, which the
+two sections on the engine and on HTTP do. The median of the runs of each benchmark:
+one, two, or for `bulk` four, in turns:
+
+| Benchmark | `0.73.1` | `0.74.0` | Ratio |
+|---|---:|---:|---:|
+| `insert/document/5` | 3.94 ms | **1.16 ms** | 3.4× |
+| `insert/field/100` | 7.27 ms | **2.17 ms** | 3.3× |
+| `insert/secondary_indexes/0` | 3.62 ms | **1.80 ms** | 2.0× |
+| `insert/secondary_indexes/2` | 3.77 ms | **1.21 ms** | 3.1× |
+| `insert_with_consumer/consumers/1` | 10.51 ms | **2.12 ms** | 5.0× |
+| `mutation/delete_then_insert` | 6.67 ms | **2.31 ms** | 2.9× |
+| `mutation/replace` | 4.49 ms | **1.26 ms** | 3.6× |
+| `bulk/batch_size/1` | 6.18 ms | **1.63 ms** | 3.8× |
+| `bulk/batch_size/100` | 7.01 ms | **3.12 ms** | 2.2× |
+| `bulk/batch_size/1000` | 17.36 ms | **13.18 ms** | 1.3× |
+| `replace_one_field/document/5` | 3.79 ms | **1.53 ms** | 2.5× |
+| `replace_one_field/field/100` | 10.75 ms | **4.88 ms** | 2.2× |
+| `delete_then_insert/document/20` | 9.06 ms | **2.18 ms** | 4.2× |
+| `writers/1` | 46.23 ms | **16.73 ms** | 2.8× |
+| `writers/16` | 824.35 ms | **204.93 ms** | 4.0× |
+| `writers_coalesced/1` | 52.83 ms | **17.58 ms** | 3.0× |
+| `writers_coalesced/16` | 58.69 ms | **31.93 ms** | 1.8× |
+| `put_vectors/chunks/1` | 7.34 ms | **2.40 ms** | 3.1× |
+| `put_vectors/chunks/32` | 16.34 ms | **10.82 ms** | 1.5× |
+
+- **A batch from a peer is as fast or faster.** `batch_new` took 14.6 ms (five trials,
+  14.1 to 22.1) and takes 16.3 ms (13.4 to 17.7), which is level. `batch_update` took
+  37.1 ms (16.8 to 39.5) and takes 16.5 ms (13.5 to 18.2); the drive explains part of
+  that, since the same benchmark gave 16.7 ms for `0.73.0`.
+- **`bulk_new` is not slower.** The one full run had it at 13.8 ms, 11.3 ms before.
+  Three more rounds in turns gave a median of 12.4 ms (8.0 to 25.1) and of 30.7 ms (11.1
+  to 42.3) before.
+- **`delete_then_insert/field` looks slower and is not.** A round of it costs more the
+  more rounds there were before it on the same document, and the faster version makes
+  more of them in the time that Criterion gives. For the same 400 rounds, by hundreds,
+  `0.74.0` took 10, 22, 45 and 131 ms for each at 100 fields and `0.73.1` 21, 71, 107
+  and 185 ms (medians of three).
+- **Reads are level**: `find_10k`, `count_10k` and `point_read` are within 5%,
+  `find_10k_concurrent` 13% slower in one run.
+
+`scripts/bench-baseline.json` was refreshed from this run for the 87 benchmarks
+of `kimmy-storage`, with the median of the rounds where there were more. The 20
+of `kimmy-vector` stay as they were: nothing in that crate changed.
+
+### What was not measured
+
+A disk with rotating heads, a drive with power-loss protection, members on
+separate machines, `durable` durability over HTTP, and the first start after an
+upgrade, which writes the log too.
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to
