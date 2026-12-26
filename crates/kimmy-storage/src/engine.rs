@@ -10966,37 +10966,40 @@ impl Engine {
     /// can only be a rewind by a build that does not know the table, and the
     /// table is untrusted: `through` is cleared, so the backfill starts from
     /// zero. O(1) in the oplog: two edge reads.
+    ///
+    /// Read first, and written only to clear it: a start of an unchanged store
+    /// commits nothing. Nobody else writes while the store opens.
     pub(crate) fn decide_violations_ready(&self) -> Result<bool> {
-        let txn = self.begin_write(WriterHolder::Ddl)?;
-        let ready = {
-            let oplog = txn.open_table(tables::OPLOG)?;
-            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
-            let tail = oplog.last()?.map(|(k, _)| k.value().to_vec());
-            match (tail, crate::violations_table::through_of(&table)?) {
-                (None, _) => true,
-                (Some(tail), Some(through)) if through.as_slice() == tail.as_slice() => true,
-                (Some(tail), Some(through)) if through.as_slice() > tail.as_slice() => {
-                    warn!(
-                        "the unique-violations table claims to be complete past the oplog's \
-                         tail, which only a rewind by a build that does not maintain it leaves; \
-                         it is rebuilt from the oplog in the background"
-                    );
-                    // Every row goes with it: the table is untrusted, and a ready
-                    // table is then structurally the oplog's violations.
-                    let keys: Vec<Vec<u8>> = table
-                        .iter()?
-                        .map(|row| Ok(row?.0.value().to_vec()))
-                        .collect::<Result<_>>()?;
-                    for key in keys {
-                        table.remove(key.as_slice())?;
-                    }
-                    false
-                }
-                _ => false,
-            }
+        let (tail, through) = {
+            let txn = self.db.begin_read()?;
+            let tail = txn.open_table(tables::OPLOG)?.last()?.map(|(k, _)| k.value().to_vec());
+            (
+                tail,
+                crate::violations_table::through_of(&txn.open_table(tables::UNIQUE_VIOLATIONS)?)?,
+            )
         };
+        let Some(tail) = tail else { return Ok(true) };
+        if through.as_ref().is_none_or(|through| *through <= tail) {
+            return Ok(through == Some(tail));
+        }
+        warn!(
+            "the unique-violations table claims to be complete past the oplog's tail, which only a \
+             rewind by a build that does not maintain it leaves; it is rebuilt from the oplog in \
+             the background"
+        );
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        {
+            // Every row goes with it: the table is untrusted, and a ready
+            // table is then structurally the oplog's violations.
+            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
+            let keys: Vec<Vec<u8>> =
+                table.iter()?.map(|row| Ok(row?.0.value().to_vec())).collect::<Result<_>>()?;
+            for key in keys {
+                table.remove(key.as_slice())?;
+            }
+        }
         txn.commit()?;
-        Ok(ready)
+        Ok(false)
     }
 }
 

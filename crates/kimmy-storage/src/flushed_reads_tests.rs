@@ -12,6 +12,7 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
     // one to the disk; or at open, where nothing is unflushed.
     const FOR_A_COMMIT: &[(&str, &str)] = &[
         ("database_tombstone.rs", "sweep_collection"),
+        ("engine.rs", "decide_violations_ready"),
         ("engine.rs", "open_cleared_forced"),
         ("engine.rs", "rebuild_arrival_index_if_stale"),
         ("engine.rs", "rebuild_version_vector_if_stale"),
