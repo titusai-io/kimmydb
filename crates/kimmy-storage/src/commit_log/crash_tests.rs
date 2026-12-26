@@ -38,7 +38,7 @@ const TINY: Shape = Shape { segment_bytes: 64 << 10, segments: 4, max_payload: 3
 const HOW_MANY_CUTS: &str = "KIMMY_TEST_POWER_CUTS";
 
 /// Whatever has more than one leaf is purged in the order of the file, a few leaves to a plan.
-const IN_PARTS: (usize, Most) = (1, Most { leaves: 12, ..MOST });
+const IN_PARTS: (u64, Most) = (1, Most { leaves: 12, ..MOST });
 
 /// Every row of every table, but for what the database file says of its log.
 type Rows = BTreeMap<(u8, Vec<u8>), Vec<u8>>;

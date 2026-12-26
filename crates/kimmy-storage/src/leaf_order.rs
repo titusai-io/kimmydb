@@ -60,12 +60,18 @@ pub(crate) struct Most {
 /// of small documents.
 pub(crate) const MOST: Most = Most { leaves: 64 * 1024, keys: 8 << 20 };
 
-/// How many leaves are read ahead of the purger at a time.
-const AHEAD: usize = 2048;
+/// How many bytes are read ahead of the purger at a time, and the most that one chunk's leaves have,
+/// but for a single longer one. They have to be in the file cache until the purger reads them.
+pub(crate) const AHEAD: u64 = 8 << 20;
 
-/// How many reads are asked for before one is waited for: enough for the disk to put them in order,
-/// and few enough that somebody else's read does not wait for all of them.
+/// How many reads, and how many bytes, are asked for before one is waited for: enough for the disk to
+/// put them in order, and few enough that neither a stop nor somebody else's read waits for long.
 const IN_FLIGHT: usize = 32;
+const BYTES_IN_FLIGHT: u64 = 1 << 20;
+
+/// What one read asks for at most. Of a longer one the system may leave out the end: Linux brings in
+/// what the disk's readahead is, 128 KiB as it comes.
+const ONE_READ: u64 = 128 << 10;
 
 /// A longer page above the leaves is not read. One has the keys of a few children at least, and a key
 /// that long is no reason to hold more memory than a plan does.
@@ -152,19 +158,27 @@ impl Plan {
         (last != &self.to).then(|| after(last))
     }
 
-    /// The next leaves with at most `rows` rows between them, but one leaf at least; none is the end
-    /// of the plan, or `go_on` said no. Their pages are in the file cache, or were a moment ago.
+    /// How long its leaves are together.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.leaves.iter().map(|leaf| leaf.len).sum()
+    }
+
+    /// The next leaves with at most `rows` rows and [`AHEAD`] bytes between them, but one leaf at
+    /// least; none is the end of the plan, or `go_on` said no. Their pages are in the file cache, or were a moment ago.
     pub(crate) fn next(
         &mut self,
         file: &impl Pages,
         rows: usize,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Vec<Span> {
-        let (mut spans, mut taken) = (Vec::new(), 0);
+        let (mut spans, mut taken, mut bytes) = (Vec::new(), 0, 0);
         while let Some(&leaf) = self.leaves.get(self.next) {
+            if taken > 0 && bytes + leaf.len > AHEAD {
+                break;
+            }
             if self.next == self.brought_in {
                 let from = self.brought_in;
-                self.brought_in = (from + AHEAD).min(self.leaves.len());
+                self.brought_in = from + ahead(&self.leaves[from..]);
                 bring_in(file, &self.leaves[from..self.brought_in], go_on);
             }
             if !go_on() {
@@ -181,7 +195,7 @@ impl Plan {
             }
             self.next += 1;
             let Some(last) = self.keys.get(leaf.nth).filter(|_| holds > 0) else { continue };
-            taken += holds;
+            (taken, bytes) = (taken + holds, bytes + leaf.len);
             spans.push(Span {
                 lower: match leaf.nth.checked_sub(1) {
                     Some(before) => after(&self.keys[before]),
@@ -307,26 +321,54 @@ pub(crate) fn plan<K: Planned, V: redb::Value + 'static>(
 /// Bring `leaves`, which are in the file's order, into the file cache.
 fn bring_in(file: &impl Pages, leaves: &[Leaf], go_on: &mut dyn FnMut() -> bool) {
     crate::hold_meter::not_in_a_hold();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut reads: Vec<(u64, u64)> = Vec::new();
     for leaf in leaves {
-        match runs.last_mut() {
-            Some(run) if run.0.checked_add(run.1) == Some(leaf.at) => run.1 += leaf.len,
-            _ => runs.push((leaf.at, leaf.len)),
+        // What is longer than all of it is read by whoever needs it.
+        let (mut at, mut left) = (leaf.at, leaf.len.min(AHEAD));
+        while left > 0 {
+            let (from, len) = match reads.pop() {
+                Some((from, len)) if from.checked_add(len) == Some(at) && len < ONE_READ => {
+                    (from, len)
+                }
+                before => {
+                    reads.extend(before);
+                    (at, 0)
+                }
+            };
+            let more = left.min(ONE_READ - len);
+            reads.push((from, len + more));
+            let Some(end) = at.checked_add(more) else { return };
+            (at, left) = (end, left - more);
         }
     }
-    for some in runs.chunks(IN_FLIGHT) {
+    let mut reads = reads.into_iter().peekable();
+    while reads.peek().is_some() {
         if !go_on() {
             return;
         }
-        for &(at, len) in some {
+        let (mut last, mut bytes) = (0, 0);
+        for _ in 0..IN_FLIGHT {
+            let Some((at, len)) = reads.next_if(|read| bytes + read.1 <= BYTES_IN_FLIGHT) else {
+                break;
+            };
             file.will_need(at, len);
+            (last, bytes) = (at, bytes + len);
         }
         // The last of them to be served, more or less, and with it the others.
-        let (at, _) = some[some.len() - 1];
-        if file.read(at, &mut [0; 512]).is_none() {
+        if file.read(last, &mut [0; 512]).is_none() {
             return;
         }
     }
+}
+
+/// How many of `leaves`, one at least, are [`AHEAD`] bytes long together.
+fn ahead(leaves: &[Leaf]) -> usize {
+    let mut bytes = 0;
+    let fits = leaves.iter().take_while(|leaf| {
+        bytes += leaf.len.min(AHEAD);
+        bytes <= AHEAD
+    });
+    fits.count().max(1).min(leaves.len())
 }
 
 fn u16_at(page: &[u8], at: usize) -> Option<usize> {
@@ -513,7 +555,7 @@ impl<P: Pages> Walk<'_, P> {
                 pages.push(Leaf { at, len, nth });
             }
             pages.sort_unstable();
-            bring_in(self.file, &pages, &mut *self.go_on);
+            bring_in(self.file, &pages[..ahead(&pages)], &mut *self.go_on);
         }
         for (i, child) in (start..=end).zip(children) {
             if self.leaves.len() >= self.most.leaves || self.bytes >= self.most.keys {

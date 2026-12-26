@@ -182,7 +182,7 @@ pub(crate) struct Purges {
     /// What a test has instead of [`LARGE`](crate::purge_order::LARGE) and
     /// [`MOST`](crate::leaf_order::MOST).
     #[cfg(test)]
-    pub(crate) planned_as: parking_lot::Mutex<Option<(usize, crate::leaf_order::Most)>>,
+    pub(crate) planned_as: parking_lot::Mutex<Option<(u64, crate::leaf_order::Most)>>,
     /// Set when the retention pass asks for an owed check.
     pub(crate) owed_check_asked: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,

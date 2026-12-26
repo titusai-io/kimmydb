@@ -33990,14 +33990,14 @@ The code is `crates/kimmy-storage/src/leaf_order.rs`, which makes a plan, and `p
 
 **Decision.**
 
-1. **The purger reads and removes a large collection's rows in the order in which they lie in the database file, and not in the order of their keys.** The pages above the leaves of a table say where each leaf is and which keys it holds. The purger reads those, sorts the leaves by their place in the file, has the operating system read them ahead some megabytes at a time, and removes the rows of the next leaves with each chunk. First the documents go this way, then the index entries.
+1. **The purger reads and removes a large collection's rows in the order in which they lie in the database file, and not in the order of their keys.** The pages above the leaves of a table say where each leaf is and which keys it holds. The purger reads those, sorts the leaves by their place in the file, has the operating system read them ahead 8 MiB at a time, and removes the rows of the next leaves with each chunk. First the documents go this way, then the index entries.
 2. **A plan is an order and nothing else.** A chunk removes, under the writer and through the storage engine's own tables, the rows that are there then, in the key ranges that the plan named, cut to the range of the collection. It asks first whether a collection stands under the id, as before. **The purge ends only when a chunk from the front of the ranges, which no plan had a part in, finds nothing more.** So a plan that is out of date, cut short or wrong costs time. It cannot cost a row of another collection, and cannot leave one behind.
 3. **That is why a plan is made from the pages of the file, without a transaction and without the storage engine**, which has no call that says where a page is. It is read outside the writer, from the tree of the last checkpoint. What was committed since is not seen. A read sees what a checkpoint still holds in memory for the file ([ADR-306](#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)).
 4. **Every page above the leaves is held to the checksum that the page above it names, and every length and offset is checked before it is used.** A page that is damaged, written in part or given out again meanwhile ends the plan with the leaves that were found until then. An error of such a read does not stop the node. If the page is needed, the storage engine reads it too, and that read's error does.
-5. **A table with fewer than 1,024 leaves of the collection (4 MB) goes in the order of its keys.** Only its reads are ahead, in the order of the file.
+5. **A table in which the collection's leaves are shorter than 4 MiB together goes in the order of its keys** (1,024 leaves of small documents). Only its reads are ahead, in the order of the file.
 6. **A plan has at most 65,536 leaves and 8 MiB of keys.** A larger collection takes several plans, one after the other. A stop ends the planning and the reading ahead as it ends every walk.
 7. **If no plan can be made, a chunk goes in the order of the keys**, and the next one tries again, up to 16 times for each table.
-8. A chunk is still at most 1,000 rows and one hold of the writer, and still waits for a checkpoint that is due before it asks for the writer.
+8. A chunk is still at most 1,000 rows and one hold of the writer. By a plan it is also at most 8 MiB of leaves, or a single longer one, so that what was read ahead is still in the file cache when its turn comes. Before it asks for the writer it waits for the disk as every writer does, once half of what may be in use is in use (point 17 of [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file)).
 
 **Why.** The purge of a collection reads each of its leaves: its documents and its index entries, and nothing else. In the lab of ADR-304, those are 1,560,002 rows in about 118,000 pages, some 485 MB. The entries of one index value were written over the whole time the collection was filled, so the order of an index's keys goes across the file again for each value. Where the file cache is smaller than that, each time finds the pages gone. A member read 7 to 9 bytes for each byte it removed, most of them for the second or a later time. In the order of the file each page is needed once and can be forgotten at once, however small the cache is.
 
@@ -34013,6 +34013,8 @@ A larger window, more memory or several reads at once do not change that. They m
 | Mean hold of the writer for a chunk | 84 to 123 ms | 94 and 97 ms | 60 to 66 ms |
 | Client writes meanwhile, p99 | 431 and 668 ms | 373 ms | 331 ms |
 
+**These figures are of a prototype**, from before writers waited for the disk as in point 17 of ADR-305. A purge waits there too now, before each chunk that needs it. What it reads does not depend on that, and how long it takes does.
+
 How long a purge takes says little without the bytes it read: with the pages in the file cache it is short in any order. With `_id`s in random order and 420 MB of memory a purge read 318 MB, and 5,016 MB before.
 
 **Alternatives rejected.**
@@ -34025,5 +34027,6 @@ How long a purge takes says little without the bytes it read: with the pages in 
 - **This reads the storage engine's pages by itself, and so depends on their layout**, that of redb 5.0, to which the build is pinned. A test compares a plan with what the storage engine says of the same tables, and fails if an upgrade changes the layout. A build that went out all the same would find no checksum that holds, and would purge in the order of the keys.
 - A plan takes up to some 15 MB of memory while the purge runs.
 - A collection of more than 65,536 leaves is gone through once for each plan, and each goes across the file once.
-- A chunk is as many whole leaves as fit into 1,000 rows, so there are some more chunks than there were.
+- A chunk is as many whole leaves as fit into 1,000 rows and 8 MiB, so there are some more chunks than there were, and many more for documents of hundreds of kilobytes.
+- **What no plan covers is read a page at a time again.** Where no plan can be made, the rows go in the order of their keys, and nothing took the place of the megabyte that ADR-304 read around a slow page. The rows that a dropped collection has in the side tables (vectors held aside, missing entries and loss records) are in no plan either. They are read as they are removed, with the writer held, as before; ADR-304 helped them only where they lay beside documents or index entries. Neither was measured on a disk that seeks.
 - What part of the file cache the collection already has is not used first. A purge that finds everything cached gains nothing.

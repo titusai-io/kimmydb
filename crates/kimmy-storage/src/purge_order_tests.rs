@@ -15,7 +15,7 @@ use crate::error::StorageError;
 use crate::hold_meter::test_hooks::{BACKEND_CALLS, METERED_CALLS};
 use crate::leaf_order::{MOST, Most, Plan};
 use crate::leaf_order_tests::{Over, Seeded, a_store, fill, in_the_file, indexed};
-use crate::purge_order::{InFileOrder, documents_of, entries_of};
+use crate::purge_order::{InFileOrder, LARGE, documents_of, entries_of};
 use crate::tables::{DOCS, INDEX_ENTRIES, IndexKey};
 use crate::{CollectionMeta, Engine};
 
@@ -23,9 +23,9 @@ type DocKey = (u64, &'static [u8]);
 type EntryKey = IndexKey<'static>;
 
 /// Every collection of more than one leaf goes in the order of the file, a few leaves to a plan.
-const SMALL_PLANS: (usize, Most) = (1, Most { leaves: 40, ..MOST });
+const SMALL_PLANS: (u64, Most) = (1, Most { leaves: 40, ..MOST });
 
-fn planned_as(e: &Engine, how: (usize, Most)) {
+fn planned_as(e: &Engine, how: (u64, Most)) {
     *e.purges.planned_as.lock() = Some(how);
 }
 
@@ -442,7 +442,7 @@ fn the_purge_of_a_large_collection_reads_each_page_once() {
     loop {
         let chunk = e.purge_step(coll.id, &mut order).unwrap();
         removed += chunk.rows;
-        planned += usize::from(order.planned() >= crate::purge_order::LARGE);
+        planned += usize::from(order.planned() as u64 * 4096 >= LARGE);
         in_the_file(&e);
         if chunk.last {
             break;

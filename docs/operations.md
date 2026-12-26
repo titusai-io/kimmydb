@@ -1127,8 +1127,8 @@ is. The purger reads the pages of a large collection in the order in which they
 lie in the file, and each of them about once
 ([ADR-307](decisions.md#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)),
 so a file cache smaller than the collection does not make it read them again. A
-collection with fewer than 1,024 pages (4 MB) in a table is removed in the order
-of its keys, with its pages read ahead.
+collection with less than 4 MiB of pages in a table is removed in the order of its
+keys, with its pages read ahead.
 
 A purge that removes no rows logs no end line. The end line usually comes
 from the purge's last chunk. When an idle wait is the first to find that a

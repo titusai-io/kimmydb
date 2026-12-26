@@ -109,6 +109,9 @@ struct Copy {
     after: Cell<usize>,
     change: RefCell<Option<Change>>,
     reads: Cell<usize>,
+    /// What was read whole, and what was asked for ahead: which read it was, the offset and the length.
+    whole: RefCell<Vec<(usize, u64, u64)>>,
+    ahead: RefCell<Vec<(u64, u64)>>,
 }
 
 type Change = Box<dyn FnOnce(&mut Vec<u8>)>;
@@ -122,8 +125,14 @@ impl Copy {
     }
 
     fn holding(bytes: Vec<u8>) -> Self {
-        let (after, reads) = (Cell::new(0), Cell::new(0));
-        Self { bytes: RefCell::new(bytes), after, change: RefCell::new(None), reads }
+        Self {
+            bytes: RefCell::new(bytes),
+            after: Cell::default(),
+            change: RefCell::default(),
+            reads: Cell::default(),
+            whole: RefCell::default(),
+            ahead: RefCell::default(),
+        }
     }
 
     fn changed_after(bytes: Vec<u8>, reads: usize, change: Change) -> Self {
@@ -147,6 +156,10 @@ impl Pages for Copy {
             change(&mut self.bytes.borrow_mut());
         }
         assert!(out.len() <= 4 << 20, "a page of {} bytes", out.len());
+        if out.len() >= 4096 {
+            let read = (self.reads.get() - 1, offset, out.len() as u64);
+            self.whole.borrow_mut().push(read);
+        }
         let from = usize::try_from(offset).ok()?;
         out.copy_from_slice(self.bytes.borrow().get(from..from.checked_add(out.len())?)?);
         Some(())
@@ -154,6 +167,8 @@ impl Pages for Copy {
 
     fn will_need(&self, offset: u64, len: u64) {
         assert!(offset.checked_add(len).is_some(), "{len} bytes at {offset}");
+        assert!(len <= 128 << 10, "one read of {len} bytes");
+        self.ahead.borrow_mut().push((offset, len));
     }
 }
 
@@ -381,38 +396,183 @@ fn with_the_header_of(sound: &[u8], damage: Change) -> Change {
     })
 }
 
+/// Where a plan of a file that is damaged while it is made ends: it is always the first leaves of the sound one.
+struct Sound {
+    file: Vec<u8>,
+    ends: Ends,
+    keys: Vec<Vec<u8>>,
+    /// In the order of the keys.
+    lies: Vec<(u64, u64, usize)>,
+    /// Which reads of the plan were of whole pages, and of which.
+    pages: Vec<(usize, u64, u64)>,
+    reads: usize,
+    /// The first read of a page after some leaves were found.
+    found_from: usize,
+}
+
+impl Sound {
+    fn of(e: &Engine, coll: &CollectionMeta) -> Self {
+        let copy = Copy::of(e);
+        let ends = entries_of(coll.id).unwrap();
+        let plan = of_entries(&copy, &ends, MOST).unwrap();
+        let mut lies = plan.lies();
+        lies.sort_unstable_by_key(|&(.., nth)| nth);
+        let (pages, reads) = (copy.whole.take(), copy.reads.get());
+        // A read that is not of a page is one of the leaves', which are brought in once a page has named them.
+        let named = (pages[0].0..reads).find(|n| pages.iter().all(|page| page.0 != *n)).unwrap();
+        let (file, keys) = (copy.bytes.into_inner(), plan.keys().to_vec());
+        Self { file, ends, keys, lies, pages, reads, found_from: named }
+    }
+
+    /// How many leaves the plan has if the file is changed after so many of its reads.
+    fn changed_after(&self, reads: usize, change: Change, what: &str) -> Option<usize> {
+        let copy = Copy::changed_after(self.file.clone(), reads, change);
+        let mut plan = of_entries(&copy, &self.ends, MOST)?;
+        let n = plan.len();
+        assert_eq!(plan.keys(), &self.keys[..n], "{what}");
+        let mut lies = plan.lies();
+        lies.sort_unstable_by_key(|&(.., nth)| nth);
+        assert_eq!(lies, self.lies[..n], "{what}");
+        spans_of(&mut plan, &copy);
+        Some(n)
+    }
+}
+
+/// Every page that a plan reads is damaged in turn, in every way, just before it is read. Before the first leaf is found
+/// that leaves no plan, and after it the leaves that were found until then. A page that it does not read changes nothing.
 #[test]
 fn a_damaged_page_ends_the_plan_where_it_is() {
-    let (e, coll, ..) = a_store(3_000);
-    let sound = Copy::of(&e).bytes.into_inner();
-    let ends = entries_of(coll.id).unwrap();
-    let copy = Copy::holding(sound.clone());
-    let whole = of_entries(&copy, &ends, MOST).unwrap();
-    let (reads, mut lies) = (copy.reads.get(), whole.lies());
-    lies.sort_unstable_by_key(|&(.., nth)| nth);
-    let (mut none, mut shorter, mut all) = (0, 0, 0);
-    for seed in 0..600 {
-        let damage = with_the_header_of(&sound, a_damage(seed));
-        let after = Seeded(!seed).below(reads * 5 / 4);
-        let copy = Copy::changed_after(sound.clone(), after, damage);
-        let Some(mut plan) = of_entries(&copy, &ends, MOST) else {
-            none += 1;
+    let (e, coll, ..) = a_store(6_000);
+    let sound = Sound::of(&e, &coll);
+    let first_read = |page: &(usize, u64, u64)| {
+        let first = sound.pages.iter().find(|read| read.1 == page.1).unwrap();
+        first.0 == page.0
+    };
+    let later: Vec<_> = sound.pages.iter().filter(|page| page.0 > sound.found_from).collect();
+    assert!(later.len() >= 2, "premise: branches after the first: {later:?}");
+    assert!(sound.pages.iter().any(|page| page.0 < sound.found_from), "premise: and some before");
+    let mut found = 0;
+    for page in sound.pages.iter().filter(|page| first_read(page)) {
+        let (nth, at, len) = *page;
+        let (from, to) = (at as usize, (at + len) as usize);
+        let other = sound.lies.last().unwrap().0 as usize;
+        assert_ne!(other, from, "premise: a page of another place");
+        let damages: [(&str, Change); 5] = [
+            ("zeroes", Box::new(move |file| file[from..to].fill(0))),
+            ("ones", Box::new(move |file| file[from..to].fill(0xff))),
+            ("another kind", Box::new(move |file| file[from] ^= 1)),
+            ("another page", Box::new(move |file| file.copy_within(other..other + 4096, from))),
+            ("cut off", Box::new(move |file| file.truncate(from + 100))),
+        ];
+        let mut leaves = Vec::new();
+        for (what, damage) in damages {
+            leaves.push(sound.changed_after(nth, damage, &format!("read {nth}: {what}")));
+        }
+        assert!(leaves.iter().all(|n| *n == leaves[0]), "read {nth}: {leaves:?}");
+        if nth < sound.found_from {
+            assert_eq!(leaves[0], None, "read {nth}");
             continue;
-        };
-        // It is the first leaves of the sound one, and nothing else.
-        let n = plan.len();
-        if n < whole.len() {
-            shorter += 1
-        } else {
-            all += 1
-        };
-        assert_eq!(plan.keys(), &whole.keys()[..n], "seed {seed}");
-        let mut some = plan.lies();
-        some.sort_unstable_by_key(|&(.., nth)| nth);
-        assert_eq!(some, lies[..n], "seed {seed}");
-        spans_of(&mut plan, &copy);
+        }
+        // The pages over the leaves are read in the order of the keys: each later one finds more.
+        let n = leaves[0].unwrap_or_else(|| panic!("read {nth}: no plan"));
+        assert!(found <= n && 0 < n && n < sound.keys.len(), "read {nth}: {n} after {found}");
+        found = n;
     }
-    assert!(none > 50 && shorter > 50 && all > 50, "{none} none, {shorter} shorter, {all} whole");
+    let read: BTreeSet<u64> = sound.pages.iter().map(|page| page.1).collect();
+    let mut leaves = sound.lies.iter().filter(|leaf| !read.contains(&leaf.0));
+    let &(at, len, _) = leaves.next().unwrap();
+    let damage = Box::new(move |file: &mut Vec<u8>| {
+        file[at as usize..(at + len) as usize].fill(0);
+    });
+    assert_eq!(sound.changed_after(0, damage, "a leaf"), Some(sound.keys.len()));
+}
+
+/// The same for damage of any kind and size, at any time.
+#[test]
+fn a_damaged_file_gives_the_first_leaves_of_the_plan() {
+    let (e, coll, ..) = a_store(3_000);
+    let sound = Sound::of(&e, &coll);
+    for seed in 0..600 {
+        let damage = with_the_header_of(&sound.file, a_damage(seed));
+        let after = Seeded(!seed).below(sound.reads * 5 / 4);
+        sound.changed_after(after, damage, &format!("seed {seed}"));
+    }
+}
+
+/// Documents of some hundred kilobytes have a leaf each, of up to a megabyte. What is asked for ahead is counted in bytes, and
+/// so are the leaves of a chunk: neither has to be in the file cache for longer than the purger needs to come to it.
+#[test]
+fn large_leaves_are_read_ahead_by_their_bytes() {
+    crate::capture::equivalence::not_in_this_test();
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let coll = indexed(&e, "orders");
+    let rows = 120;
+    for i in 0..rows {
+        e.insert(&coll, doc! { "_id": i, "f": i, "pad": "x".repeat(300_000) }).unwrap();
+    }
+    in_the_file(&e);
+    let ends = documents_of(coll.id).unwrap();
+    let copy = Copy::of(&e);
+    let mut plan = of_documents(&copy, &ends, MOST).unwrap();
+    let all: u64 = plan.lies().iter().map(|leaf| leaf.1).sum();
+    assert_eq!(all, plan.bytes());
+    assert!(all > 30 * MIB && plan.len() < 1_024, "premise: {} leaves of {all} bytes", plan.len());
+    copy.ahead.take();
+    let asked = || copy.ahead.borrow().iter().map(|read| read.1).sum::<u64>();
+    let (mut spans, mut at_last_question, mut most) = (0, 0, 0);
+    let (mut before, mut purged) = (0, 0);
+    loop {
+        let some = plan.next(&copy, 1_000, &mut || {
+            most = most.max(asked() - at_last_question);
+            at_last_question = asked();
+            true
+        });
+        if some.is_empty() {
+            break;
+        }
+        // All leaves of this store are as long as the first one.
+        let bytes = some.len() as u64 * plan.lies()[0].1;
+        assert!(bytes <= 8 * MIB, "a chunk of {bytes} bytes");
+        assert!(asked() - before <= 8 * MIB, "{} bytes for one chunk", asked() - before);
+        (before, purged) = (asked(), purged + bytes);
+        assert!(before <= purged + 8 * MIB, "{before} bytes asked for, and {purged} purged");
+        spans += some.len();
+    }
+    assert!((1..=MIB).contains(&most), "{most} bytes between two questions");
+    assert_eq!((asked(), spans), (all, plan.len()), "each leaf is asked for once");
+
+    // One leaf that is longer than all of that, and a stop in the middle of it.
+    let one = (vec![0; 9], vec![0; 10]);
+    let lies = vec![(0, 100 * MIB, 0)];
+    let mut plan = Plan::of_anything(one.clone(), vec![one.1.clone()], lies.clone());
+    copy.ahead.take();
+    plan.next(&copy, 1_000, &mut || true);
+    assert_eq!(asked(), 8 * MIB);
+    let mut plan = Plan::of_anything(one.clone(), vec![one.1], lies);
+    copy.ahead.take();
+    let mut left = 4;
+    plan.next(&copy, 1_000, &mut || {
+        left -= 1;
+        left > 0
+    });
+    assert_eq!(asked(), 3 * MIB);
+
+    // The purge of it takes a plan, though it has few leaves, and all of its rows.
+    assert!(e.drop_collection("shop", "orders").unwrap());
+    let mut order = crate::purge_order::InFileOrder::default();
+    let (mut removed, mut planned) = (0, 0);
+    loop {
+        let chunk = e.purge_step(coll.id, &mut order).unwrap();
+        planned += usize::from(order.planned() > 0);
+        removed += chunk.rows;
+        if chunk.last {
+            break;
+        }
+    }
+    assert!(planned >= 4, "{planned} chunks of a plan");
+    assert_eq!((removed, e.rows_under(coll.id).unwrap()), (rows as usize * 2, 0));
 }
 
 /// The checksums keep nonsense away from the rest of the reader. Without them it has to read nonsense, and to come to an end

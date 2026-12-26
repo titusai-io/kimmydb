@@ -24,9 +24,9 @@ use crate::leaf_order::{MOST, Most, Pages, Plan, Planned, Span, plan};
 use crate::tables;
 use crate::walk::{WalkScope, open_walk_table};
 
-/// A collection with fewer leaves than this in a table is removed in the order of its keys. They are
-/// 4 MB, which the file cache can keep for as long as that takes, and it keeps the chunks full.
-pub(crate) const LARGE: usize = 1024;
+/// A collection whose leaves in a table are shorter than this together is removed in the order of its
+/// keys: the file cache can keep them for as long as that takes, and it keeps the chunks full.
+pub(crate) const LARGE: u64 = 4 << 20;
 
 /// How often a plan is tried that cannot be made, with a chunk in the order of the keys after each.
 /// The file is a checkpoint further by then.
@@ -249,7 +249,7 @@ impl Engine {
             return false;
         };
         let whole = order.from.is_none() && plan.goes_on_from().is_none();
-        if whole && plan.len() < large {
+        if whole && plan.bytes() < large {
             order.small.push(plan);
             order.next_stage();
         } else {
@@ -302,8 +302,9 @@ impl Engine {
         self.check_walk(WalkScope::Background)
     }
 
-    /// From how many leaves on a table's rows go in the order of the file, and how much one plan holds.
-    fn how_to_plan(&self) -> (usize, Most) {
+    /// From how many bytes of leaves on a table's rows go in the order of the file, and how much one plan
+    /// holds.
+    fn how_to_plan(&self) -> (u64, Most) {
         #[cfg(test)]
         if let Some(other) = *self.purges.planned_as.lock() {
             return other;
