@@ -625,7 +625,8 @@ database file does not have**, whatever the repair rolled back included, and log
 usually a few MiB, because a checkpoint is made about every 4 MiB, and never more
 than the log's 256 MiB. A start also makes the log ready for its own run, which
 at the very first start of a data directory means writing 256 MiB of zeros:
-allow a slow disk for it in the `startupProbe`. It logs `writing the
+on a slow disk that can take half a minute or more, in which `/healthz` answers
+and `/readyz` says `503`, so allow for it where a probe is on `/readyz`. It logs `writing the
 commit log's files in full` before that, and once the log can be used `the commit log is
 ready` with `appends`, how a commit reaches the disk: `direct synchronous writes`,
 or `a write and a data sync` where the filesystem takes no direct ones.

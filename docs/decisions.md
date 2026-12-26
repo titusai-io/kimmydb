@@ -34003,9 +34003,9 @@ The code is `crates/kimmy-storage/src/leaf_order.rs`, which makes a plan, and `p
 
 A larger window, more memory or several reads at once do not change that. They make the reads cheaper that need not happen.
 
-**Measured** on that lab: three members of 2 GiB each on one spinning disk, 400,000 documents with three indexes dropped under client writes. Two runs before, with ADR-304; after it one with a cold cache, and one where part of the pages were still cached:
+**Measured** on that lab: three members of 2 GiB each on one spinning disk, 400,000 documents with three indexes dropped under client writes. Two runs before, with ADR-304; after it one where few of the pages were still cached, and one where more of them were:
 
-| A member that applies the drop | Before | After, cold | After, partly cached |
+| A member that applies the drop | Before | After, few cached | After, more cached |
 |---|---|---|---|
 | The whole purge | 613 to 816 s | 304 and 316 s | 186 and 198 s |
 | of it reading ahead | 408 to 513 s | 25 to 46 s | |
