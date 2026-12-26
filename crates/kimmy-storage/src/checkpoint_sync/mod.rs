@@ -107,15 +107,15 @@ use crate::health::{StorageFailure, StorageHealth};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     /// How many bytes are held in memory before the next write waits for the flusher. One write
-    /// can pass it.
+    /// can pass it. A read can be what writes: redb makes room in its
+    /// cache that way.
     pub held: usize,
     /// How many bytes are sent to the disk at once.
     pub pace: usize,
 }
 
-/// Set from the prototype's measurements: a checkpoint held up to 144 MiB, there are the later
-/// transactions' pages beside it, and pieces of 256 KiB to 1 MiB kept the appends to the log at
-/// their pace.
+/// A checkpoint of 4 MiB of log was up to 144 MiB of pages (ADR-306), and the pages of later
+/// transactions are held beside it. An append to the log can have to wait for one piece.
 pub(crate) const LIMITS: Limits = Limits { held: 256 << 20, pace: 1 << 20 };
 
 /// What the file has not been given yet.
@@ -123,7 +123,8 @@ pub(crate) const LIMITS: Limits = Limits { held: 256 << 20, pace: 1 << 20 };
 pub(crate) struct Backlog {
     /// A checkpoint is not durable yet, and there can be no other.
     pub flushing: bool,
-    /// The bytes held in memory, those of the checkpoint included until it is written.
+    /// The bytes held in memory. Those of a checkpoint are included until it is durable, but for
+    /// what a large one has written before its commit ended.
     pub held: usize,
     /// Where the next write waits.
     pub limit: usize,

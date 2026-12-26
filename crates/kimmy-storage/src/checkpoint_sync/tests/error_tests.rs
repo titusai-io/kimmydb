@@ -133,6 +133,30 @@ fn an_error_of_the_flusher_reaches_who_waits_and_every_later_call() {
     ends("the close".into(), move || store.close());
 }
 
+/// An error that somebody else met stops the flusher too.
+#[test]
+fn nothing_is_written_after_an_error_of_another_call() {
+    let disk = SimDisk::default();
+    let health = Arc::new(crate::health::StorageHealth::default());
+    let file = super::OrderedFile::new(disk.clone(), Arc::clone(&health), SMALL);
+    file.set_len(1 << 20).unwrap();
+    disk.stick(true);
+    file.begin_checkpoint().unwrap();
+    file.write(0, &[1; 320]).unwrap();
+    file.sync().unwrap();
+    drop(super::super::EndsCheckpoint(&file));
+    file.write(4096, &[2; 4096]).unwrap();
+    file.set_len(2 << 20).unwrap();
+    disk.wait_for_sync_to_begin(1);
+    let from = disk.calls();
+    health.record("read", &std::io::Error::from_raw_os_error(libc::EIO));
+    disk.stick(false);
+    // Waits for the flusher to end.
+    file.close().unwrap();
+    let after = disk.journal().split_off(from);
+    assert!(matches!(after[..], [Op::Sync { .. }]), "{after:?}");
+}
+
 #[test]
 fn a_flusher_that_panics_is_an_error_of_the_storage() {
     let disk = SimDisk::default();

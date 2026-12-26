@@ -224,6 +224,12 @@ fn a_write_that_is_on_its_way_is_part_of_the_checkpoint_after_it() {
     assert_eq!(disk.journal()[from..], [], "synced without it");
     disk.stick_writes(false);
     writer.recv().unwrap();
+    // Before the close, which would wake the flusher too.
+    let synced = {
+        let file = Arc::clone(&file);
+        aside(move || file.wait_for_sync(file.state.lock(), 1).unwrap())
+    };
+    synced.recv_timeout(Duration::from_secs(20)).expect("nobody woke the flusher");
     file.close().unwrap();
     let journal = disk.journal().split_off(from);
     assert!(matches!(journal[..], [Op::Write { at: 4096, .. }, Op::Sync { .. }]), "{journal:?}");
