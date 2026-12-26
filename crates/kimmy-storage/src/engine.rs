@@ -2222,7 +2222,7 @@ impl Engine {
         let ordered = crate::checkpoint_sync::OrderedFile::new(
             on_disk,
             std::sync::Arc::clone(&health),
-            crate::checkpoint_sync::LIMITS,
+            crate::commit_log::limits(),
         );
         let backend = crate::hold_meter::MeteredBackend::new(
             std::sync::Arc::clone(&ordered),
@@ -6597,7 +6597,8 @@ impl Engine {
         #[cfg(test)]
         writer_seam::reached();
         let waited_from = std::time::Instant::now();
-        self.log.make_way(holder, &|| self.walks_stopping());
+        let deadline = budget.map(|budget| waited_from + budget);
+        let room = self.log.make_way(deadline, &|| self.walks_stopping());
         // Waiting for the writer is the other blocking step. The queue is
         // this engine's gate (ADR-151), which a caller can wait at for a
         // bounded time; redb's own lock behind it is then uncontended.
@@ -6605,8 +6606,13 @@ impl Engine {
         // re-stamped after (ADR-213): a legitimate long hold elsewhere is not a
         // stall of the class waiting behind it.
         let gate = crate::class_step::around_gate(|| {
-            blocking(|| match budget {
-                Some(budget) => self.writer_gate.try_lock_for(budget),
+            blocking(|| match deadline {
+                // Without room it would wait with the writer, and so would everybody else.
+                Some(_) if !room && !self.walks_stopping() => None,
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    self.writer_gate.try_lock_for(left)
+                }
                 None => Some(self.writer_gate.lock()),
             })
         });
@@ -6618,8 +6624,9 @@ impl Engine {
             warn!(
                 waited_ms = waited.as_millis() as u64,
                 caller = holder.label(),
+                room,
                 "a write gave up waiting for the single writer; another transaction held it \
-                 for the whole wait"
+                 for the whole wait, or the disk is behind with what was written (`room=false`)"
             );
             return Err(StorageError::WriterBusy { waited });
         };

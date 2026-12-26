@@ -2147,6 +2147,7 @@ impl crate::Engine {
                 )));
             }
 
+            self.make_way_for_a_barrier()?;
             let txn = self.begin_write(WriterHolder::IndexBuild)?;
             txn.hold_as_barrier(crate::capture::Barrier::IndexBuild);
             // The build reads every document of the collection, so it ends at
@@ -2476,6 +2477,7 @@ impl crate::Engine {
             // An index's own label, not the collection purge's: this removes
             // every entry of the index in one transaction, so the hold scales
             // with the index and is not judged a wedge (ADR-220).
+            self.make_way_for_a_barrier()?;
             let txn = self.begin_write(WriterHolder::IndexDrop)?;
             txn.hold_as_barrier(crate::capture::Barrier::IndexDrop);
             // The definition written back below was read before the writer

@@ -93,8 +93,9 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use redb::BackendError;
@@ -130,6 +131,24 @@ pub(crate) struct Backlog {
     pub limit: usize,
 }
 
+/// What the flusher wrote lately and how long the disk took for it. What was longer ago counts less.
+#[derive(Debug, Default)]
+struct Pace {
+    bytes: u64,
+    micros: u64,
+}
+
+impl Pace {
+    fn add(&mut self, bytes: usize, took: Duration) {
+        self.bytes = self.bytes * 7 / 8 + bytes as u64;
+        self.micros = self.micros * 7 / 8 + took.as_micros() as u64;
+    }
+}
+
+/// Into how many parts what may be held is divided when it is written with no checkpoint to come of
+/// it: enough to be written in the file's order, and few enough that a read looks through them all.
+const PARTS: usize = 8;
+
 /// The name of the flusher's thread.
 const FLUSHER: &str = "checkpoint-flush";
 
@@ -148,6 +167,9 @@ pub(crate) struct OrderedFile {
     changed: Condvar,
     /// Whether there are steps, for a read that would find nothing in them.
     holding: AtomicBool,
+    /// The bytes of all writes so far, whether they are in the file yet or not.
+    written: AtomicU64,
+    pace: Mutex<Pace>,
     #[cfg(test)]
     broken: Mutex<Option<tests::Broken>>,
 }
@@ -172,6 +194,8 @@ struct State {
     /// that one it writes the header.
     growing: Option<ThreadId>,
     flusher: Option<JoinHandle<()>>,
+    /// Whether the file was given anything that no sync has covered.
+    unsynced: bool,
     closing: bool,
 }
 
@@ -349,6 +373,8 @@ impl OrderedFile {
             state: Mutex::default(),
             changed: Condvar::new(),
             holding: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+            pace: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
         })
@@ -369,6 +395,19 @@ impl OrderedFile {
     pub(crate) fn backlog(&self) -> Backlog {
         let state = self.state.lock();
         Backlog { flushing: state.flushing(), held: state.bytes, limit: self.limits.held }
+    }
+
+    /// How many bytes were written since the file was opened, those included that are still held.
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Relaxed)
+    }
+
+    /// What the disk takes to be given `bytes` of changed pages, going by what the flusher saw lately.
+    /// Nothing before it has written any.
+    pub(crate) fn time_for(&self, bytes: u64) -> Duration {
+        let pace = self.pace.lock();
+        let micros = u128::from(bytes) * u128::from(pace.micros) / u128::from(pace.bytes.max(1));
+        Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
     }
 
     /// Whether the file has blocks for all of its length, so that a write to it cannot fail for
@@ -496,6 +535,7 @@ impl OrderedFile {
         let mut state = self.state.lock();
         let of_a_growth = state.growing.take() == Some(std::thread::current().id());
         if !self.holds(&state) {
+            state.unsynced = false;
             return self.directly(state, |disk| disk.sync()).map(|()| Synced::Durable);
         }
         self.check()?;
@@ -552,7 +592,7 @@ impl OrderedFile {
                 continue;
             };
             drop(state);
-            self.write_paced(&pages)?;
+            let unsent = self.write_paced(&pages)?;
             match end {
                 End::Resized(len) => self.resize(len).map_err(|e| ("set_len", e))?,
                 End::Synced(sync) => {
@@ -561,12 +601,16 @@ impl OrderedFile {
                         self.state.lock().durable = sync;
                         self.changed.notify_all();
                     }
+                    let begun = Instant::now();
                     self.disk.sync().map_err(|e| ("sync_data", e))?;
+                    self.pace.lock().add(unsent, begun.elapsed());
                     self.state.lock().durable = sync;
                 }
                 End::Written => {}
             }
             state = self.state.lock();
+            // While it holds anything nobody else writes to the file or syncs it.
+            state.unsynced = !matches!(end, End::Synced(_));
             // What it held is in the file now, where a read finds it.
             let step = state.steps.pop_front();
             state.bytes -= pages.bytes();
@@ -585,14 +629,16 @@ impl OrderedFile {
         if shrinks && later > len { self.allocate(&mut blocks, len, later) } else { Ok(()) }
     }
 
-    /// Write `pages`, and send them to the disk a piece at a time.
-    fn write_paced(&self, pages: &Pages) -> Result<(), (&'static str, io::Error)> {
+    /// Write `pages`, and send them to the disk a piece at a time. How many bytes were written last
+    /// and not sent.
+    fn write_paced(&self, pages: &Pages) -> Result<usize, (&'static str, io::Error)> {
         let pace = self.limits.pace.max(1);
         // Pages that lie side by side are written as one.
         let mut run: (u64, Vec<u8>) = (0, Vec::new());
         // What was written and not sent yet: the bytes, and where they lie.
         let mut unsent: (usize, Range<u64>) = (0, 0..0);
-        let write = |run: &mut (u64, Vec<u8>), unsent: &mut (usize, Range<u64>)| {
+        let mut begun = Instant::now();
+        let mut write = |run: &mut (u64, Vec<u8>), unsent: &mut (usize, Range<u64>)| {
             if run.1.is_empty() {
                 return Ok(());
             }
@@ -604,10 +650,12 @@ impl OrderedFile {
             unsent.1.end = run.0 + run.1.len() as u64;
             run.1.clear();
             if unsent.0 >= pace {
-                let range = std::mem::take(unsent).1;
+                let (bytes, range) = std::mem::take(unsent);
                 self.disk
                     .write_out(range.start, range.end - range.start)
                     .map_err(|e| ("sync_data", e))?;
+                self.pace.lock().add(bytes, begun.elapsed());
+                begun = Instant::now();
             }
             Ok(())
         };
@@ -621,7 +669,8 @@ impl OrderedFile {
                 run.1.extend_from_slice(piece);
             }
         }
-        write(&mut run, &mut unsent)
+        write(&mut run, &mut unsent)?;
+        Ok(unsent.0)
     }
 
     /// Give the file everything that is held and end the flusher. Every thread that uses the file
@@ -733,14 +782,17 @@ impl redb::StorageBackend for OrderedFile {
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
         let mut blocks = self.blocks.lock();
         let mut state = self.state.lock();
-        let holds = self.holds(&state);
-        if holds {
-            self.check()?;
-        }
         let now = match state.held_len() {
             Some(len) => len,
             None => self.disk.len()?,
         };
+        // The sync of a growth is the flusher's too where it has more to do than that: whoever makes
+        // the file longer holds redb's writer, and the pages written before it can be many.
+        let holds = self.holds(&state)
+            || (len > now && state.unsynced && state.flusher.is_some() && !state.closing);
+        if holds {
+            self.check()?;
+        }
         if holds {
             state.end_step(End::Resized(len));
             state.growing = (len > now).then(|| std::thread::current().id());
@@ -768,12 +820,14 @@ impl redb::StorageBackend for OrderedFile {
         if state.growing == Some(std::thread::current().id()) {
             state.growing = None;
         }
+        self.written.fetch_add(data.len() as u64, Relaxed);
         // Nothing the flusher needs is held by whoever waits here, and it gets to every step.
         while state.bytes >= self.limits.held && self.holds(&state) {
             self.check()?;
             self.wait_for_the_flusher(&mut state);
         }
         if !self.holds(&state) {
+            state.unsynced = true;
             return Ok(self.directly(state, |disk| disk.write(offset, data))?);
         }
         self.check()?;
@@ -782,8 +836,13 @@ impl redb::StorageBackend for OrderedFile {
             Arc::get_mut(&mut state.filling().pages).expect("a step that fills is not shared");
         let bytes = pages.bytes();
         pages.put(offset, data);
-        let more = pages.bytes() - bytes;
+        let pages_so_far = pages.bytes();
+        let more = pages_so_far - bytes;
         state.bytes += more;
+        // Pages that no checkpoint keeps together come back in parts, for whoever waits for room.
+        if state.checkpoint.is_none() && pages_so_far >= self.limits.held / PARTS {
+            state.end_step(End::Written);
+        }
         self.holding.store(true, SeqCst);
         // The flusher waits for this much of a checkpoint, and for nothing else that a write does.
         let enough = self.limits.held / 2;
