@@ -10,7 +10,9 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## Unreleased
+## 0.74.0 - 2026-12-26
+
+Writes are made durable in a commit log and no longer in the database file itself, which makes small writes several times as fast on an NVMe drive, with the same guarantee. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.
 
 **Read before upgrading**
 
