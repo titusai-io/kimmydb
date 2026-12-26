@@ -34013,14 +34013,27 @@ A larger window, more memory or several reads at once do not change that. They m
 | Mean hold of the writer for a chunk | 84 to 123 ms | 94 and 97 ms | 60 to 66 ms |
 | Client writes meanwhile, p99 | 431 and 668 ms | 373 ms | 331 ms |
 
-**These figures are of a prototype**, from before writers waited for the disk as in point 17 of ADR-305. A purge waits there too now, before each chunk that needs it. What it reads does not depend on that, and how long it takes does.
+**These figures are of a prototype**, from before writers waited for the disk as in point 17 of ADR-305. A purge waits there too now, before each chunk that needs it.
+
+**The release was measured once more, against 0.73.1 and with nothing cached:** the same lab, one run each, with the database file put out of the page cache at the moment a member dropped the collection. That is harder than the runs above, where the cache was too small but not empty. All members also read again what else they need, so the bytes are those of the whole step and not of the purge alone:
+
+| The two members that apply the drop | 0.73.1 | 0.74.0 |
+|---|---|---|
+| The whole purge | 1,080 and 1,087 s | 610 and 581 s |
+| of it reading ahead | 458 and 454 s | 386 and 350 s |
+| of it waiting for the writer | 240 and 244 s | 83 and 86 s |
+| Read from the disk, load and purge | 3.7 and 3.6 GB | 1.5 and 1.6 GB |
+| Mean hold of the writer for a chunk | 245 and 249 ms | 88 and 90 ms |
+| Client writes meanwhile, p99 | 948 ms | 486 ms |
+
+A part of this is the commit log's and not the purge's: every chunk commits faster with it.
 
 How long a purge takes says little without the bytes it read: with the pages in the file cache it is short in any order. With `_id`s in random order and 420 MB of memory a purge read 318 MB, and 5,016 MB before.
 
 **Alternatives rejected.**
 - *The megabyte around a slow page (ADR-304).* It halved the time and nearly doubled what was read, and with a cache of a few percent of the collection it did worse than nothing in a simulation. It is removed.
 - *Finding the leaves with the storage engine's own reads.* They return rows and not places, so that would be a reading of every leaf in the order of the keys, which is what is to be avoided.
-- *Reading across the gaps between leaves.* With gaps of up to 64 KB the disk spent more on what nobody needed than it saved on seeks.
+- *Reading across the gaps between leaves*, up to 64 KB, with 4 MiB on their way instead of 1. In a replay of the reads on that disk it made reading ahead 1.4 (index entries) to 2.3 times (documents) as fast. But a purge would read some 1.7 GB instead of 0.5 GB, and the p99 of an append to the log beside it rose by 20 to 60%. The clients' writes come first here, so it is left out for now.
 - *Chunks of 2,000 rows.* The purge took as long, and the mean hold rose to 112 to 139 ms.
 
 **Costs.**
