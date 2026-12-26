@@ -254,9 +254,10 @@ Points worth understanding:
   ones, so a path has at most seven components and one pathological document
   cannot produce a field list longer than the documents it describes.
 - **`nodeDurability` is about the node, not the collection**: `coalesced` (the
-  default in `kimmyd`, adaptive group commit) or `durable`, the class the node
-  that answered commits under, the same value `GET /v1/version` reports. Both
-  are durable when a write returns; it is here so a client that describes a
+  default in `kimmyd`, writes that wait together share a commit) or `durable`
+  (every write is a commit of its own), the class the node that answered
+  commits under, the same value `GET /v1/version` reports. Both are durable
+  when a write returns; it is here so a client that describes a
   collection before writing to it learns that in the same call.
 - **A staging copy of a replacing `$out` is not in MCP.** The REST answer lists this
   member's unbound stages (`unboundStages`) and names the physical the name is served

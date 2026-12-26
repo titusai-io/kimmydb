@@ -113,7 +113,7 @@ known whether it did**. The third comes two ways:
   a node that restarts and repairs its file keeps them. So the write may be
   there, and if it is, it replicates.
 - **A connection that closed after the request was fully sent, with no
-  answer.** This is the more common form. A node whose own fsync fails stops at
+  answer.** This is the more common form. A node whose own durable write fails stops at
   once (ADR-188), without answering. A crash, an OOM kill or a restart looks the
   same. A connection that failed **before** the request was sent (refused, a
   failed TLS handshake) is not this case: that request cannot have been applied.

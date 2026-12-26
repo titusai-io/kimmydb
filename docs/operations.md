@@ -41,10 +41,10 @@ fails fast on a bad volume mount.
 | `storage.loss_value_cut_bytes` | — | `64` | How many bytes of a lost value a loss record keeps (a string is cut at a character boundary, binary data and an array at a whole element; a number, date or id is never cut). `64` to `4096`. Applies to collections created **afterwards**, fixed at creation and replicated with the definition, like `storage.loss_records_per_document` |
 | `storage.oplog_retention_secs` | — | `86400` | Bounds resume and peer catch-up. **Keep it the same on every member, and above the webhook margin**: a quiet webhook subscription whose receiver keeps a token has its token moved by a delivery with no events while the token is within the margin of this retention, where the margin is the progress heartbeat (60 s), a dispatcher pass (2 s), one retry (16 s) and `storage.max_clock_skew_secs`, and one second over: 379 s at the defaults. A member whose margin is at least its retention still starts, but logs one `WARN` naming the four terms, the margin and the retention (`the webhook margin is at least storage.oplog_retention_secs`), and its own `/v1/topology` entry carries `webhookMarginWarning` with the same numbers; such a receiver can then be told to read again (`EventsNotRetained`). A member that takes over a subscription with a shorter retention than the member before it can have collected what the token still needs, with the same result |
 | `storage.gc_interval_secs` | — | `600` | How often retention is enforced. `0` disables it (with it off the collected-through horizon of the divergence repair never advances and every row newer than the last start is admissible, which is safe for that repair, as nothing is collected). **Disable it on one member only while it is needed:** a member that collects nothing keeps every drop tombstone, and once another member has collected a drop before every member heard it (a partition longer than retention), a member still holding the drop's tombstone stops for good at an index or vector configuration made after that drop by a member that never heard it, and nothing behind that entry in that peer's window, in any collection, reaches it by entries ([ADR-236](decisions.md) item 4); with collection on, its own pass collects the tombstone at the same age and the stop clears. The signal is `kimmy_sync_entries_skipped_total{reason="unknown_collection"}` climbing on that member. A pass holds the single writer only to remove what it found, a thousand records per commit, and for one short commit that moves the unique-violations table's `through` when something was written since the last pass ([ADR-200](decisions.md)), never for its scans, and visits at most 100,000 documents of the tombstone scan per pass; a pass that overruns the interval is logged at `WARN` and the next runs a full interval after it finished ([ADR-151](decisions.md)). The pass also removes the options rows nothing holds: a row goes only when no collection stands under it, neither its own tombstone nor its database's is held, no names row exists for it, and no snapshot pull is under way ([ADR-272](decisions.md) decision 16); names rows are never collected. The newest oplog entry is kept whatever its age, so it can outlive its tombstone and row; that matters only to a member absent for longer than tombstone retention, which is unsupported |
-| `storage.durability` | — | `coalesced` | `coalesced` (the default; adaptive group commit — concurrent local inserts, replaces, deletes and one-document updates combine into a single durable transaction with per-request error isolation ([ADR-295](decisions.md), [ADR-301](decisions.md)), while other uncontended and wave-tail commits upgrade inline to a single durable transaction and concurrent commits share a flush up to `commit_coalesce_ms`, [ADR-291](decisions.md)) or `durable` (every commit fsyncs on its own before it returns). Both are durable when the response returns; there is no class that is not ([ADR-088](decisions.md)). Set `durable` explicitly when testing with `KIMMY_TEST_FAIL_STORAGE=sync_data@write` |
-| `storage.commit_coalesce_ms` | — | `5` | Maximum coalescing wait cap for `coalesced` under sustained contention, 1–1000 ms ([ADR-291](decisions.md)). Uncontended writers flush immediately without sleeping. Ignored under `durable` |
+| `storage.durability` | — | `coalesced` | `coalesced` (the default; adaptive group commit — concurrent local inserts, replaces, deletes and one-document updates combine into a single durable transaction with per-request error isolation ([ADR-295](decisions.md), [ADR-301](decisions.md)), and every other write is a commit of its own) or `durable` (every write is a commit of its own). In both, **a commit is one durable write to the [commit log](storage.md#the-commit-log)**, made before the response returns and before anyone can read the write; there is no class that is not durable, and no way to run without the log ([ADR-088](decisions.md), [ADR-305](decisions.md)) |
+| `storage.commit_coalesce_ms` | — | `5` | How long, at most, the first of the writes that share a commit under `coalesced` waits for others to join it, 1–1000 ms ([ADR-291](decisions.md), [ADR-295](decisions.md)). A write that is alone commits at once. Ignored under `durable` |
 | `storage.ttl_interval_secs` | — | `60` | How often TTL indexes are checked for expired documents. Separate from `gc_interval_secs`: that reclaims *garbage*, this deletes *live documents* a policy says are due. `0` leaves any TTL index defined but inert |
-| `storage.multi_chunk_docs` | — | `1000` | Documents a `multi: true` update or delete commits per transaction, 1–10,000. The single writer is released between chunks, so this bounds how long one request can hold it and a failure loses at most the chunk in flight; larger amortises the per-commit fsync over more documents, smaller lets other writers in sooner ([ADR-086](decisions.md)). After its first chunk a request waits for the writer with no time limit, and a failure after it is answered `partially_applied` ([ADR-192](decisions.md)) |
+| `storage.multi_chunk_docs` | — | `1000` | Documents a `multi: true` update or delete commits per transaction, 1–10,000. The single writer is released between chunks, so this bounds how long one request can hold it and a failure loses at most the chunk in flight; larger spreads the cost of a commit over more documents, smaller lets other writers in sooner ([ADR-086](decisions.md)). After its first chunk a request waits for the writer with no time limit, and a failure after it is answered `partially_applied` ([ADR-192](decisions.md)) |
 | `cluster.sync_interval_secs` | — | `5` | How often to contact each peer for an anti-entropy round. A tick makes **several pulls** from a peer while it is behind: a pull that came back full at the 1,024-entry batch cap is followed by another, round-robin across the tick's peers, until every pull comes back short of the cap or the tick has spent this interval ([ADR-157](decisions.md)). So the interval is what bounds a tick's own length, not what bounds how fast a backlog drains: another pull is started only when the pull before it would have fitted in what is left of the interval, so a draining tick stops short of its own period rather than one pull past it. A tick that overruns anyway — one stuck behind the single writer, or a pull slower than every pull before it — is logged at `WARN` and the next follows a full interval after it. **A tick that spends its whole budget while still advancing on a peer does not wait out that interval**: it resumes at once instead, and keeps resuming, tick after tick, for as long as it stays advancing ([ADR-195](decisions.md)) — so a deep, actively draining backlog produces `merged from peer` lines for that peer back-to-back rather than one every `cluster.sync_interval_secs`, and `kimmy_sync_reset_ticks_total` counts how many of a node's ticks were one of these resumptions. A tick that instead hits the pull ceiling (`MAX_PULLS_PER_CONTACT`) is never resumed this way, whether or not it was advancing, and does wait out the interval. **The line names where the time went**: `serve_ms`, `wait_ms` and `apply_ms` are this tick's pulls summed by phase (the peer's walk and the wire; queued for this node's single writer; the commits and their fsync — the same three [`kimmy_sync_pull_seconds`](#metrics) phases, added up rather than read as a histogram), and `slowest_peer`/`slowest_peer_ms` name the contact whose pulls accounted for the most of the tick, which is not always the contact with the single slowest pull. Read together they answer "why" without a sampler: a tick logged with `wait_ms` far above `apply_ms` and `serve_ms` is queued behind the writer, not slow to walk or slow on the wire |
 | `cluster.discovery_interval_secs` | — | `30` | How often to re-resolve seeds. Must repeat, or a node never sees peers that joined later |
 | `cluster.fanout` | — | `3` | Peers contacted per round. A cap, not a quota — a smaller cluster contacts everyone. While this member holds a whole-database snapshot pull ([A stalled snapshot pull](#a-member-that-is-catching-up)), the peer of one such pull is asked last in the round: one of these contacts where the choice had taken it already, otherwise one more. Several held pulls take turns ([ADR-202](decisions.md)) |
@@ -616,10 +616,18 @@ open's own work: about 0.4 s per GiB of `kimmy.redb`, measured at 1.3 s for a
 4 GiB file and 5.2 s for 12 GiB on an NVMe disk ([ADR-188](decisions.md)). It
 logs `repairing the database after an unclean stop` at `WARN`, then `database
 repaired after an unclean stop` with how long it took and `rolled_back`: `true`
-when the latest commit failed verification and was discarded, which is the
+when the database file's latest commit failed verification and was discarded, which is the
 commit the stop interrupted or damage to it, and which after a clean shutdown
-means the store is damaged ([Checking a store](#checking-a-store)).
-`kimmy_store_repairs_total{rolled_back}` counts the same.
+means the store is damaged ([Checking a store](#checking-a-store)). **Then it
+applies from the [commit log](storage.md#the-commit-log) the commits that the
+database file does not have**, whatever the repair rolled back included, and logs
+`applied the commit log` with `commits`, `bytes` and `elapsed_ms`. That is
+usually a few MiB, because a checkpoint is made about every 4 MiB, and never more
+than the log's 256 MiB. A start also makes the log ready for its own run, which
+at the very first start of a data directory means writing 256 MiB of zeros:
+allow a slow disk for it in the `startupProbe`.
+`kimmy_store_repairs_total{rolled_back}` and `kimmy_commit_log_applied_at_start`
+say the same.
 
 ### Discovery formats
 
@@ -874,26 +882,32 @@ then on is refused, answered `503 node_stopping` with `retry: elsewhere` ("this
 node did not complete the request because it is shutting down"), logged at
 `WARN`, with nothing written, and a background loop that commits again and
 again, an expiry pass or a replication round, ends at its next commit. A write
-already in progress is waited for, up to 10 s more. Commits waiting on the
-coalescing barrier at that point are flushed then, before the marker. In what
+already in progress is waited for, up to 10 s more. In what
 is left of those 10 s the node waits for its tasks to end, the HTTP
 connections' and the background tasks', so that none is still running when
 the runtime shuts down; one still running at the end is aborted, with a
 `WARN`. Then it waits for its remaining work to end, up to **22 s from the
 signal** in all (at least 3 s however long the drain and the close to writes
-took), and **closes the store**: it logs `engine closed` with `elapsed_ms`, checks that redb recorded
+took), and **closes the store**: a last checkpoint brings the database file up
+to the commit log, the node logs `engine closed` with `elapsed_ms`, checks that redb recorded
 the close, and only then writes the clean-exit marker and logs `shutdown
-complete`. Exported spans and metrics get 2 s more, after the marker.
+complete`. The checkpoint is started at the signal, beside the drain, so that
+only what was written during the drain is left for the close. Exported spans and metrics get 2 s more, after the marker.
 
-**A stop that cannot close the store says so, and exits 75.** Three things
+**A stop that cannot close the store says so, and exits 75.** Four things
 prevent the close, and each is logged at `ERROR` as `exiting without closing
 the storage engine; the next start repairs the database`, with the reason in
-`error`:
+`error`. **No acknowledged write is lost by any of them**: the commit log has it,
+and the next start applies it:
 - a thread still holds the store 22 s after the signal (`still held by a
   thread …`), which no walk of the store does from 0.40.1: see below;
-- a write still in progress 10 s after the drain, or, under
-  `storage.durability = coalesced`, a last flush that failed (`a write was
-  still in progress …`);
+- a write still in progress 10 s after the drain (`a write was still in
+  progress …`);
+- a last checkpoint that the disk did not finish in time (`the last checkpoint
+  was not on the disk when the stop's time ran out; the next start applies the
+  commit log`). It has whatever is left of the 22 s, and 3 s at least. A slow or
+  busy disk does this, and the next start then takes the time instead: it logs
+  `applied the commit log` with the number of commits and `elapsed_ms`;
 - a close that redb did not record, such as after a task panicked inside a
   write transaction (`… needing recovery …`).
 
@@ -901,7 +915,7 @@ the storage engine; the next start repairs the database`, with the reason in
 cluster listener that cannot bind, or any other failure past the open, exits 1
 with the marker `error`, and the next start repairs nothing. The tasks the start
 had spawned are told to stop and waited for, the store is closed to writes, and
-it is closed once the runtime is down. It exits 75 for the same three reasons,
+it is closed once the runtime is down. It exits 75 for the same reasons,
 measured from the failure: a thread that still holds the store 22 s after it, or
 a write still open 10 s after, so a failed start whose store is held can take up
 to about 22 s to exit, and about 10 s when a write is still open at the cap: the
@@ -929,18 +943,15 @@ member stopped while its peers pull from it exits at once, where before
 0.40.1 it served until the walk ended or the supervisor killed it.
 
 **Give a stop 30 s or more, measured from the signal.** The phases above come
-to about 25.2 s at most: 22 s to the runtime's shutdown, 0.2 s more waiting
-for the store's last holder, and 2 s for telemetry. Two steps sit **outside**
-that budget, and the margin up to 30 s is for them: under `coalesced`, the
-last flush of commits waiting to be made durable, made when the node closes
-to writes, and redb's own close, which commits and fsyncs the allocator state
-(its time is the `elapsed_ms` on `engine closed`). Kubernetes' `terminationGracePeriodSeconds` (30 s by
+to about 27 s at most: 22 s to the runtime's shutdown, 3 s for the store's
+close where less than that is left of the 22 s, and 2 s for telemetry. (The
+close's time is the `elapsed_ms` on `engine closed`.) Kubernetes' `terminationGracePeriodSeconds` (30 s by
 default) includes any `preStop` hook, so a hook's time comes out of it: raise
 the grace by as much. Docker's and Compose's default is 10 s, which is too
 short: use `docker stop --time 30` or `--stop-timeout 30`, or
 `stop_grace_period: 30s`, as both compose files here do. A node killed before
 it closes its store leaves no marker, and its next start reports an unclean
-stop and repairs.
+stop, repairs the database file and applies the commit log.
 
 At the drain deadline, too, a request that commits in more than one
 transaction — a `multi` update or delete, a database drop — stops before its
@@ -987,7 +998,13 @@ leaves none, so that start too reads as unclean, which it was. Otherwise that
 line means the previous process was ended from outside by something that did
 not send it a signal it could log: the kernel's OOM killer, a runtime that
 lost the container, a host that went away. `last_database_write_secs_ago` is the
-database file's age at this start, the cheapest clue to when it stopped. Look
+age, at this start, of the last write to the store: to `kimmy.redb` or to a file
+of its commit log, whichever is newer. It is the cheapest clue to when the
+process stopped. (Until 0.73.1 it was the database file's age alone, which since
+the commit log lags by up to the time between two checkpoints.) It is
+when something was last **written**, so on a node that nobody wrote to it can be
+well before the stop, and after a power cut the filesystem can have kept an
+older time than that of the last write. Look
 at the runtime and the kernel log for that time, and at
 `kimmy_process_resident_peak_bytes` against the memory limit
 ([Capacity](#capacity)). **Alert on it** as you alert on `ERROR`: a member
@@ -1003,7 +1020,7 @@ naming the call and the error, writes the marker as `storage_failed`, and exits
 with status **70**, the status a stopped background task uses
 ([ADR-184](decisions.md), [ADR-188](decisions.md)). The next start logs `the
 previous run stopped itself because its storage engine hit an I/O error` at
-`WARN`, repairs the file, and serves. Until the exit, `/readyz` answers 503
+`WARN`, repairs the database file, applies the commit log, and serves. Until the exit, `/readyz` answers 503
 naming the error. **Alert on the exit** as on any restart. **When the disk is
 full, the marker usually cannot be written**, so the next start reports
 `previous run did not shut down cleanly` instead, and the `ERROR` line may be
@@ -1011,9 +1028,20 @@ cut off if the log is a file on the same disk. The exit status, 70, is the
 reliable sign, and it comes within five seconds even when the log cannot be
 written at all, as when whatever reads the node's stdout has stalled.
 
+**What fails when the disk fills is the database file, not the commit log**,
+whose files are allocated once and never grow. The database file allocates its
+blocks when it grows. Where the disk has no room for all of the next step, the
+node logs `the disk has no room for the whole database file` at `WARN`, sets
+`kimmy_storage_blocks_missing` to 1, and makes every commit durable in the
+database file before it is acknowledged, as releases before 0.74.0 did for every
+commit. **Alert on that gauge**: writes still succeed, slower, for as long as
+there is space, and it is the last warning before one fails.
+
 **On a disk that stays full, that is a restart loop, on purpose.** Each start
 repairs and serves reads, and the first write that needs space fails and stops
-it again. Your restart policy's backoff paces the loop (Docker's
+it again. A start that has commits to apply from the log and finds no room for
+them refuses instead, says about how much space it needs, and loses nothing
+([the refusals of a start](#when-a-start-refuses-the-commit-log)). Your restart policy's backoff paces the loop (Docker's
 `restart: unless-stopped` and Kubernetes' `CrashLoopBackOff` both back off),
 and the loop is the signal: a node that stayed up would answer every request
 with an error while its liveness probe read green. Free the space, and the
@@ -1021,21 +1049,18 @@ next start serves as normal.
 
 #### A write whose outcome is unknown
 
-**A write caught by the stop may have happened.** When a commit's fsync fails,
-its pages may still be on disk, and the repair on the next start keeps them: the
-write is present, and it replicates. Its client learns this in one of two ways.
+**A write caught by the stop may have happened.** When a commit's append to the
+commit log fails, the disk may have it all the same, and the next start applies
+it: the write is present, and it replicates. Its client learns this in one of two ways.
 
 - **Usually, from a dropped connection.** The node stops inside the failing
   call, so it never answers. The client sees its connection close after its
   request was sent.
 - **Sometimes, from `500 outcome_unknown`** with `retry: verify`. That is the
   answer when the first I/O error hit another thread, such as a reader, and the
-  write's own fsync failed while that thread was still reporting (up to five
-  seconds). The same holds for any other failure after a commit's fsync
-  began, such as the file shrink redb makes after its final fsync: that failure
-  is itself an I/O error, so if it is the first, the node stops inside it and
-  the client sees a dropped connection. It is answered `outcome_unknown` only
-  inside another thread's reporting window, as above.
+  write's own append failed while that thread was still reporting (up to five
+  seconds). The same holds for any other failure once a commit's append has
+  begun.
 
 Either way the write **may or may not have happened**. Clients must read it back
 before resending it, unless it is idempotent: see
@@ -1495,8 +1520,18 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_summary_majority_blocked` | Gauge (`0` or `1`): `1` while outbound summary LLM calls are paused by the majority-visibility spend guard (`visible_live * 2 <= cluster_size`), `0` otherwise. Deployments using DNS or Kubernetes discovery that want cold-boot-alone minority deferral should set `cluster.expected_members` |
 | `kimmy_summary_stale_groups` | Gauge: number of groups currently marked `status: "stale"` by this node's summary worker after repeated retryable failures |
 | `kimmy_databases`, `kimmy_collections` | Counts, not names |
-| `kimmy_storage_bytes` | Size of the database file |
-| `kimmy_store_repairs_total{rolled_back}` | Repairs redb made when this process opened the store, after an unclean stop: `rolled_back="false"` kept every commit, `rolled_back="true"` discarded the latest commit, which failed verification. At most one per process, so each reads 0 or 1; the start logs the same at `WARN` (`database repaired after an unclean stop`, with `rolled_back`). A rollback is the commit the stop interrupted, or damage to it; **after a clean shutdown it means the store is damaged**: stop the member and run [`kimmyd check-store`](#checking-a-store) ([ADR-204](decisions.md)) |
+| `kimmy_storage_bytes` | Size of the database file, `kimmy.redb`. The commit log beside it is `kimmy_commit_log_size_bytes` more |
+| `kimmy_storage_blocks_missing` | **1 while the disk had no room to allocate all of the database file.** Every commit is then made durable in that file before it is acknowledged, which is as slow as before 0.74.0, and a write that needs space the disk does not have fails and stops the node ([a full disk](#what-a-shutdown-logs-and-what-a-start-says-about-the-last-one)). It goes back to 0 when the file next grows, or at a restart, once there is room. **Alert on 1.** 0 also on a filesystem that cannot allocate ahead, where nobody can say whether there will be room. On the OTLP bridge, `kimmy.storage.blocks_missing` ([ADR-306](decisions.md)) |
+| `kimmy_commit_log_uncovered_bytes` | Bytes of the [commit log](storage.md#the-commit-log) that no durable checkpoint of the database file covers: what a start after a crash would apply. It rises to a few MiB, falls with each checkpoint, and reaches 0 about five seconds after the last write. **Alert on half of `kimmy_commit_log_size_bytes`, sustained**: the disk does not keep up with checkpoints, and [writes will wait for it](#how-writes-wait-for-checkpoints). On the OTLP bridge, `kimmy.commit_log.uncovered_bytes` ([ADR-305](decisions.md)) |
+| `kimmy_commit_log_size_bytes` | Size of the commit log's ring of files, `kimmy.wal/`: 268,435,456 (256 MiB), allocated at the first start and the same for every node. On the OTLP bridge, `kimmy.commit_log.size_bytes` |
+| `kimmy_commit_log_applied_at_start` | Commits that only the commit log had when this process opened the store, and that it applied. 0 after a clean stop. Above 0 the run before was killed, crashed or did not get to its last checkpoint, and nothing acknowledged was lost by it. On the OTLP bridge, `kimmy.commit_log.applied_at_start` |
+| `kimmy_commit_log_direct_writes` | 1 when appends go to the disk past the page cache, 0 when the filesystem refuses that and each append is a write followed by `fdatasync`. Either is as durable; decided once, at the start. Look here when one member's appends are slower than the others'. On the OTLP bridge, `kimmy.commit_log.direct_writes` |
+| `kimmy_commit_log_append_seconds` | Histogram of how long one append to the commit log took until the disk had it: **the disk's part of a write's latency**. Buckets run from 100 µs to 1 s. Its count is the appends that succeeded; a commit that is not in the log ([which ones](storage.md#the-commit-log)) is not in it. On the OTLP bridge its sum is `kimmy.commit_log.append_seconds` and its count `kimmy.commit_log.appends` |
+| `kimmy_commit_log_wait_seconds_total{cause}` | Seconds that writes took for the commit log or a checkpoint beyond their own append. **`crowded`**: a write was held back because the log or the memory for the database file was filling up. **`no_room`**: commits made durable in the database file instead, because the log was full or `kimmy_storage_blocks_missing` is 1. **`memory`**: a write to the database file waited because as much was held in memory for it as may be. **`background`**: a drop's purge, a retention pass or an index build waited for a checkpoint before its next step; no client waits there, and it rising is how a large purge is kept out of the writes' way. **Alert on the first three rising**: the disk does not keep up with what is written. When and how long each waits is in [Capacity](#how-writes-wait-for-checkpoints). On the OTLP bridge, `kimmy.commit_log.wait_seconds.<cause>` |
+| `kimmy_checkpoint_seconds` | Histogram of how long a checkpoint took, from its commit until the database file held it durably. Buckets run from 5 ms to 60 s. No client waits for one, so a long one alone is no problem; read it beside `kimmy_commit_log_uncovered_bytes`, which says whether they keep up. Its count is the checkpoints made; the last one of a stop, made while the store closes, is not in it. On the OTLP bridge its sum is `kimmy.checkpoint_seconds` and its count `kimmy.checkpoints` |
+| `kimmy_checkpoint_failures_total` | Checkpoints that failed. A storage error [stops the process](#what-a-shutdown-logs-and-what-a-start-says-about-the-last-one), so a node that serves reads 0, and a scrape that catches a 1 is the last one: **alert on the exit, status 70**, not on this. On the OTLP bridge, `kimmy.checkpoint.failures` |
+| `kimmy_checkpoint_held_bytes` | Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. It is part of `kimmy_process_resident_bytes` and is not in `storage.cache_bytes` ([Capacity](#capacity)). On the OTLP bridge, `kimmy.checkpoint.held_bytes` |
+| `kimmy_store_repairs_total{rolled_back}` | What this process had to repair when it opened a store that had not been closed: `rolled_back="false"` kept every commit, and applied from the commit log those that only the log had (`kimmy_commit_log_applied_at_start`); `rolled_back="true"` found a last commit that was not whole and left it out. That is the commit the stop interrupted, which nobody was told had succeeded, or damage to the newest one; the two look the same. At most one per process, so each reads 0 or 1, and **every start after a kill or a crash reads 1 on the first**, also when nothing had to be applied. The start logs the same at `WARN`. **After a clean shutdown either means the store is damaged**: stop the member and run [`kimmyd check-store`](#checking-a-store) ([ADR-204](decisions.md), [ADR-305](decisions.md)) |
 | `kimmy_oplog_entries` | Entries in the oplog now, read from the count the table keeps, so a scrape costs nothing however many. What a start that walks the oplog reads; see [Capacity](#capacity) for when one does and what it costs |
 | `kimmy_epoch_origins` | Gauge. Origins (node and epoch) in this member's own version vector, counted at the scrape. One per node and epoch that has written, so a restore adds one: the restored member writes under a new epoch. A count that keeps growing on a cluster that is not being restored is worth a look. See [ADR-273](decisions.md#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both). OTLP: `kimmy.epoch_origins`, unit `{origin}` |
 | `kimmy_oplog_verified_entries` | Oplog entries read by the walk that last verified the version vector, at a start or a rewind. It describes that walk, not the oplog now. **0 means no record: the next start walks** |
@@ -1521,16 +1556,16 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_unique_violations` | Constraints broken by merging replicated writes |
 | `kimmy_loss_records_refused_total{reason}` | Loss records this member did not keep, by `reason`: `cap` (refused on arrival: the document already held its `K` greater records), `evicted` (a held record a newer one displaced), `floor` and `horizon` (a single record older than the collection's floor or the state's horizon), `oversize` (a value over the collection's cut, never re-cut) and `invalid`. **Each count is an event on this member, not a count of distinct records**: a record refused again by another route counts again. Records that age out of a state with the retention window are not refusals and are not counted. A counter per member, in no state and not replicated; every reason has its sample, at zero, from the start. A rate of `cap` and `evicted` says a document's losses are being capped: raise `storage.loss_records_per_document` for collections created afterwards |
 | `kimmy_conflicts_resolved_total{kind}` | `conflictResolved` events this member has made, by `kind` (`clash`, `deleteWon`, `insertLost`, `typeClash`, `arrayClash`; `retiredWriter` is reserved and stays 0): one for each loss record that entered this member's state and that it reported, the same records its change streams send as [`conflictResolved`](change-streams.md#conflictresolved). **Each count is an event on this member**: two members count one lost write separately, a write that carries a second kind counts again, and a record that re-enters after a rewind counts again. A record older than the retention time by this member's clock is in the state but is not reported and not counted, a record refused by the cap on arrival is neither, and a rewind reports none. Counted when the transaction that stores the record's entry commits, so a write that rolled back adds nothing. A counter per member, in no state and not replicated; every kind has its sample, at zero, from the start |
-| `kimmy_fsyncs` | Times the disk was asked to make something durable: one per commit under `durable`, one per shared flush under `coalesced`. Equal to `kimmy_commits` under `durable`; under `coalesced` the gap between the two is what the class buys ([Storage](storage.md#durability-classes)) |
-| `kimmy_commits_grouped_total` | Commits made durable by a shared flush rather than an fsync of their own. Zero under `durable` |
-| `kimmy_commits` | Durable write transactions committed. redb has a single writer and every commit is an fsync, so this over `kimmy_requests_total` is what a write *costs* — a client-visible write that takes two commits costs twice one that takes one, and no latency figure tells you which is happening. This is the number that explained the daemon-versus-engine write gap; see [Benchmarks](benchmarks.md). On a replica a sync batch is one commit per run of document entries, not one per document (ADR-119), so a replica's commit rate is not its document rate — `applied` on the `cluster.sync` span is. End to end, a replicated batch costs a member one commit per run plus one embedding-worker position checkpoint per second while entries are arriving (ADR-125); before ADR-125 the worker checkpointed once per entry, on every member, and a replica's commit rate *was* its document rate — a 1,000-document bulk that converged in 3–5 s was followed by about 75 s of committing at ~18/s on every member |
-| `kimmy_write_lock_wait_seconds` | Histogram of how long each write transaction waited for the single writer before it could begin — the part of a write's latency that is *not* its own work, which `kimmy_request_duration_seconds` folds in. A bulk, a repair or a retention pass holding the writer shows here on every other write ([ADR-151](decisions.md)). **Alert on the `5`-second bucket falling behind `+Inf`**: writes are waiting longer than any single transaction should hold the writer, and the `WARN` logged when the holder lets go names it, as does `kimmy_write_lock_held_seconds` below |
+| `kimmy_fsyncs` | Times the disk was asked to make something durable, whether or not that took an `fsync` call: one append to the [commit log](storage.md#the-commit-log) for each commit, or one durable commit of the database file for a commit that is not in the log, and **one for each checkpoint**. Under `coalesced`, writes that waited together share a commit, and so count one between them. So it is `kimmy_commits` − `kimmy_commits_grouped_total` + the checkpoints. (Until 0.73.1 there were no checkpoints, and it equalled `kimmy_commits` under `durable`) |
+| `kimmy_commits_grouped_total` | Writes made durable by the one append of a commit they shared, rather than one of their own: a commit that ten writes shared adds nine. Zero under `durable` ([Storage](storage.md#durability-classes)) |
+| `kimmy_commits` | Writes committed, each durable before it was acknowledged; writes that shared a commit under `coalesced` count one each. redb has a single writer and every commit is a durable write to the commit log, so this over `kimmy_requests_total` is what a write *costs* — a client-visible write that takes two commits costs twice one that takes one, and no latency figure tells you which is happening. This is the number that explained the daemon-versus-engine write gap; see [Benchmarks](benchmarks.md). On a replica a sync batch is one commit per run of document entries, not one per document (ADR-119), so a replica's commit rate is not its document rate — `applied` on the `cluster.sync` span is. End to end, a replicated batch costs a member one commit per run plus one embedding-worker position checkpoint per second while entries are arriving (ADR-125); before ADR-125 the worker checkpointed once per entry, on every member, and a replica's commit rate *was* its document rate — a 1,000-document bulk that converged in 3–5 s was followed by about 75 s of committing at ~18/s on every member |
+| `kimmy_write_lock_wait_seconds` | Histogram of how long each write transaction waited for the single writer before it could begin — the part of a write's latency that is *not* its own work, which `kimmy_request_duration_seconds` folds in. A bulk, a repair or a retention pass holding the writer shows here on every other write ([ADR-151](decisions.md)), and so does the time a write is held back for a checkpoint (`kimmy_commit_log_wait_seconds_total{cause="crowded"}`). **Alert on the `5`-second bucket falling behind `+Inf`**: writes are waiting longer than any single transaction should hold the writer, and the `WARN` logged when the holder lets go names it, as does `kimmy_write_lock_held_seconds` below |
 | `kimmy_write_lock_wait_timeouts_total` | Writes refused with `503 timeout` because the writer stayed held for the whole of `server.request_timeout_secs`. Nothing was written and the client was told to retry. Any rise is a member whose writer is held for longer than a request is allowed to take, and the histogram above says by how much |
 | `kimmy_write_lock_held_seconds_max` | The longest any one transaction has held the writer since start. Every other write on the node waited behind it. A value above a few seconds on a member with no bulk traffic is a background pass that walked more than it should have. One number about one moment, and it names nothing: the histogram below is what says which path to go and look at |
-| `kimmy_write_lock_held_seconds{holder}` | Histogram of how long each transaction *held* the single writer, by what held it. The cause `kimmy_write_lock_wait_seconds` is the effect of: every other write on the node queues behind the hold, and until this existed nothing on the page could say which of the fourteen holders it was queueing behind. The holders are `write` (one document from a client), `bulk` (a bulk insert, a chunk of a multi-document update, a scoped batch), `ddl` (a schema change that writes metadata alone), `index_build` (an index creation, which files every document of the collection in the transaction that creates it), `index_drop` (an index drop, which removes every entry of the index in the one transaction that drops it, so it scales with the index), `drop` (the destructive half of a collection's drop: one chunk of its purge. The burial that precedes a collection's purge writes metadata alone and is `ddl`; the chunks a creation or a restart's sweep runs to finish an earlier drop are `drop`, because the label names the work and not who asked for it), `replication` (applying a peer's entries), `repair` (a page of a peer's snapshot), `retention` (the pass removing what its scans found, never the scans), `expiry` (a TTL index's delete), `embedding` (the worker writing vectors or checkpointing its position), `durability` (the shared fsync of the coalescing barrier), `rewind` (a point-in-time rewind, which runs only under `kimmyd restore --until` in a process that serves no metrics, so it reads 0 here), and `violations` (the short write that records what a scan of the oplog found, while the unique-violations table is being completed: [ADR-200](decisions.md); never the scan, which is a read). A holder is what the transaction *does*, not who asked for it, so a collection drop is `drop` whether a client issued it or a peer's entry carried it. **Alert on the `5`-second bucket falling behind `+Inf` for any holder**: that is the same threshold as the `WARN` logged when the holder lets go, so every hold counted there has a log line naming the same holder. Read `_sum` by holder for the other question — which holder is spending the writer's time when no single hold is long enough to warn ([ADR-159](decisions.md)) |
-| `kimmy_write_lock_held_component_seconds_total{holder,component}` | Seconds the holds above spent, split by **what the holding thread was doing** ([ADR-176](decisions.md)). The five components add up to `kimmy_write_lock_held_seconds_sum` for the same holder. **`read`**: inside the storage file's page reads — pages the engine's cache (`storage.cache_bytes`) did not hold — and its reads of the file's size, which the storage engine makes when it opens the database and, since redb 4.3, once before each time it grows the file, so a hold that grows the file shows a size read under `read` beside the growth under `write`. **`write`**: inside its page writes, and growing the file; a single-document insert with one secondary index makes about 31, and a bulk of 1,000 documents about 2,100, rising with the index entries each document carries. **`sync`**: inside its fsyncs (each of the three includes the meter's own clock reads around the call, a few hundred nanoseconds); under `storage.durability = coalesced` a client write's fsync is the barrier's, so it appears under `holder="durability"` and not under `write`. **`cpu`**: on the CPU outside those calls — B-tree work over cached pages, encoding, index keys, the live-count bookkeeping. **`off_cpu`**: the rest — off the CPU outside any file call, which is the scheduler not running the holder, or the holder waiting on a lock inside the storage engine that concurrent readers also take. **How to read it when throughput or the hold moves**: compare each component's `rate(...)` divided by `rate(kimmy_write_lock_held_seconds_count)` across the two periods, and the one whose per-hold share moved is the cause: `read` is store size against cache, `sync` or `write` is the disk, `cpu` is the work itself, `off_cpu` is contention. **A bigger store and a slower release both predict a longer hold**: only the byte counters per hold from `kimmy_write_lock_held_io_bytes_total`, compared across stores of different sizes, separate the two, so a comparison across a release that also grew the store cannot. Write bytes per hold are the less confounded, because read bytes also move with how warm the cache is. **`off_cpu` is a residual, and that matters**: anything inside the hold that no other component captures lands there, so a measurement failure and genuine contention look identical in it. Before reading a rise in `off_cpu` as contention, check it exceeds the growth of `kimmy_write_lock_held_write_estimated_seconds_total` for the same holder, which bounds how much of it the CPU sampling could have misattributed. That is the only error it bounds: a cost inside the hold that nothing measures still lands in `off_cpu` whole. **Read `off_cpu` only from a release build.** An unoptimised build spends real time off the CPU with nothing contending — measured at 430–580 ms of a 1.3–1.5 s uncontended bulk on macOS, against 0–6 ms from a release build of the same code — so a local debugging session shows contention that is not there. `cpu` and `off_cpu` leave out any hold counted in `kimmy_write_lock_held_cpu_unmeasured_total`. On the OTLP bridge, one instrument per holder and component: `kimmy.write_lock.held_component.<holder>.<component>` |
-| `kimmy_write_lock_held_phase_seconds_total{holder,phase}` | Seconds the holds spent, split by **where in the transaction** ([ADR-176](decisions.md)); the three add up to `kimmy_write_lock_held_seconds_sum`. **`work`**: from taking the writer to asking to commit — the path's own reads and writes; the whole of a hold that aborted. **`counts`**: writing the collections' live document counts and their mark, once per transaction ([ADR-174](decisions.md)). **`commit`**: the storage engine's commit, with its page writes and fsync, to letting go. Read beside the components above: a `sync` that grew inside a `commit` that did not says the fsync got slower, while `counts` growing says the bookkeeping did. On the OTLP bridge, `kimmy.write_lock.held_phase.<holder>.<phase>` |
-| `kimmy_write_lock_held_io_bytes_total{holder,io}` | Bytes the holds read from (`io="read"`) and wrote to (`io="write"`) the storage file ([ADR-176](decisions.md)). Beside the `read` and `write` components: more bytes in more seconds is more pages, and the same bytes in more seconds is each page slower — a busier disk rather than more work. Write seconds also include growing the file, which adds no bytes, so a hold that grows the file shows slightly more write seconds per byte for that reason (about 1% of a bulk's `write`). On the OTLP bridge, `kimmy.write_lock.held_io_bytes.<holder>.read` and `.write` |
+| `kimmy_write_lock_held_seconds{holder}` | Histogram of how long each transaction *held* the single writer, by what held it. The cause `kimmy_write_lock_wait_seconds` is the effect of: every other write on the node queues behind the hold, and until this existed nothing on the page could say which of the fourteen holders it was queueing behind. The holders are `write` (one document from a client), `bulk` (a bulk insert, a chunk of a multi-document update, a scoped batch), `ddl` (a schema change that writes metadata alone), `index_build` (an index creation, which files every document of the collection in the transaction that creates it), `index_drop` (an index drop, which removes every entry of the index in the one transaction that drops it, so it scales with the index), `drop` (the destructive half of a collection's drop: one chunk of its purge. The burial that precedes a collection's purge writes metadata alone and is `ddl`; the chunks a creation or a restart's sweep runs to finish an earlier drop are `drop`, because the label names the work and not who asked for it), `replication` (applying a peer's entries), `repair` (a page of a peer's snapshot), `retention` (the pass removing what its scans found, never the scans), `expiry` (a TTL index's delete), `embedding` (the worker writing vectors or checkpointing its position), `durability` (a checkpoint of the database file, while what has changed is copied in memory and not while it is written), `rewind` (a point-in-time rewind, which runs only under `kimmyd restore --until` in a process that serves no metrics, so it reads 0 here), and `violations` (the short write that records what a scan of the oplog found, while the unique-violations table is being completed: [ADR-200](decisions.md); never the scan, which is a read). A holder is what the transaction *does*, not who asked for it, so a collection drop is `drop` whether a client issued it or a peer's entry carried it. **Alert on the `5`-second bucket falling behind `+Inf` for any holder**: that is the same threshold as the `WARN` logged when the holder lets go, so every hold counted there has a log line naming the same holder. Read `_sum` by holder for the other question — which holder is spending the writer's time when no single hold is long enough to warn ([ADR-159](decisions.md)) |
+| `kimmy_write_lock_held_component_seconds_total{holder,component}` | Seconds the holds above spent, split by **what the holding thread was doing** ([ADR-176](decisions.md)). The five components add up to `kimmy_write_lock_held_seconds_sum` for the same holder. **`read`**: inside the database file's page reads — pages the engine's cache (`storage.cache_bytes`) did not hold — and its reads of the file's size, which the storage engine makes when it opens the database and, since redb 4.3, once before each time it grows the file, so a hold that grows the file shows a size read under `read` beside the growth under `write`. **`write`**: inside its page writes, and growing the file. A commit that is in the commit log writes no page of the database file: the pages it changed stay in memory, and the next checkpoint hands them over under `holder="durability"`, once for all the commits that changed them. **`sync`**: inside what makes a commit durable, its append to the commit log, or for a commit that is not in the log the sync of the database file (each of the three includes the meter's own clock reads around the call, a few hundred nanoseconds). The sync of a checkpoint is made after the writer is let go, so it is in no hold; `kimmy_checkpoint_seconds` has it. **`cpu`**: on the CPU outside those calls — B-tree work over cached pages, encoding, index keys, the live-count bookkeeping. **`off_cpu`**: the rest — off the CPU outside any file call, which is the scheduler not running the holder, or the holder waiting on a lock inside the storage engine that concurrent readers also take. **How to read it when throughput or the hold moves**: compare each component's `rate(...)` divided by `rate(kimmy_write_lock_held_seconds_count)` across the two periods, and the one whose per-hold share moved is the cause: `read` is store size against cache, `sync` or `write` is the disk, `cpu` is the work itself, `off_cpu` is contention. **A bigger store and a slower release both predict a longer hold**: only the byte counters per hold from `kimmy_write_lock_held_io_bytes_total`, compared across stores of different sizes, separate the two, so a comparison across a release that also grew the store cannot. Write bytes per hold are the less confounded, because read bytes also move with how warm the cache is. **`off_cpu` is a residual, and that matters**: anything inside the hold that no other component captures lands there, so a measurement failure and genuine contention look identical in it. Before reading a rise in `off_cpu` as contention, check it exceeds the growth of `kimmy_write_lock_held_write_estimated_seconds_total` for the same holder, which bounds how much of it the CPU sampling could have misattributed. That is the only error it bounds: a cost inside the hold that nothing measures still lands in `off_cpu` whole. **Read `off_cpu` only from a release build.** An unoptimised build spends real time off the CPU with nothing contending — measured at 430–580 ms of a 1.3–1.5 s uncontended bulk on macOS, against 0–6 ms from a release build of the same code — so a local debugging session shows contention that is not there. `cpu` and `off_cpu` leave out any hold counted in `kimmy_write_lock_held_cpu_unmeasured_total`. On the OTLP bridge, one instrument per holder and component: `kimmy.write_lock.held_component.<holder>.<component>` |
+| `kimmy_write_lock_held_phase_seconds_total{holder,phase}` | Seconds the holds spent, split by **where in the transaction** ([ADR-176](decisions.md)); the three add up to `kimmy_write_lock_held_seconds_sum`. **`work`**: from taking the writer to asking to commit — the path's own reads and writes; the whole of a hold that aborted. **`counts`**: writing the collections' live document counts and their mark, once per transaction ([ADR-174](decisions.md)). **`commit`**: the append to the commit log and the storage engine's commit, to letting go. Read beside the components above: a `sync` that grew with the `commit` says the disk got slower, while `counts` growing says the bookkeeping did. On the OTLP bridge, `kimmy.write_lock.held_phase.<holder>.<phase>` |
+| `kimmy_write_lock_held_io_bytes_total{holder,io}` | Bytes the holds read from (`io="read"`) and wrote to (`io="write"`) the database file ([ADR-176](decisions.md)); what is appended to the commit log is not in it. Beside the `read` and `write` components: more bytes in more seconds is more pages, and the same bytes in more seconds is each page slower — a busier disk rather than more work. Write seconds also include growing the file, which adds no bytes, so a hold that grows the file shows slightly more write seconds per byte for that reason (about 1% of a bulk's `write`). On the OTLP bridge, `kimmy.write_lock.held_io_bytes.<holder>.read` and `.write` |
 | `kimmy_write_lock_held_write_estimated_seconds_total{holder}` | Seconds of page writes whose CPU time was **estimated** rather than read ([ADR-176](decisions.md)). Reading a thread's CPU clock costs a system call on Linux, so the first 32 page writes of a hold are measured exactly and past that one in 32 is, and the rest are credited the sampled writes' ratio of CPU to wall time. If the unsampled writes blocked while the sampled ones did not, `cpu` reads low and `off_cpu` high; the other way round, the reverse. This series is the most the sampling can have moved between them. It bounds nothing else: a cost that no component measures is not in it. 0 for holds of 32 page writes or fewer, which includes a single-document insert. On the OTLP bridge, `kimmy.write_lock.held_write_estimated.<holder>` |
 | `kimmy_write_lock_held_overcounted_total{holder}` | Holds whose independently measured components came to more than the hold itself, past the clocks' tolerance of 1 ms plus 1% of the hold: something was counted twice ([ADR-176](decisions.md)). **Should read 0**, and a rise is a defect in the measurement, not in the database. It cannot see the opposite failure, a cost no component captured, which lands in `off_cpu` instead. On the OTLP bridge, `kimmy.write_lock.held_overcounted.<holder>` |
 | `kimmy_write_lock_held_cpu_unmeasured_total` | Holds, of any holder, whose thread CPU time could not be read, so they are in `read`, `write` and `sync` but not in `cpu` or `off_cpu` ([ADR-176](decisions.md)). 0 on Linux and macOS, which have a per-thread CPU clock; on any other platform it rises with every hold, and the two components are not recorded rather than recorded as zero. On the OTLP bridge, `kimmy.write_lock.held_cpu_unmeasured` |
@@ -1625,7 +1660,7 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_cluster_push_notify_sent_total` | Best-effort `Notify` wake-up hints sent to live peers after local commits (`cluster.push_notify_enabled`). Each hint carries only the origin node id and latest HLC, with at most one hint in flight per peer. On the OTLP bridge, `kimmy.cluster.push_notify.sent` |
 | `kimmy_cluster_push_notify_coalesced_total` | Local commits or in-flight push-notify hints coalesced into the trailing-edge `cluster.push_notify_debounce_ms` window (or drained together in a single batch, or suppressed while a hint to a peer was already in flight or cooling down after failure) rather than sent individually ([ADR-292](decisions.md)). On the OTLP bridge, `kimmy.cluster.push_notify.coalesced` |
 | `kimmy_cluster_push_notify_woke_pull_total` | Pull ticks woken early by an inbound authenticated `Notify` hint whose HLC was strictly ahead of this member's witnessed watermark for that origin, subject to existing backoff, catch-up, drain, and whole-pull gates. Periodic pull anti-entropy remains the sole correctness mechanism. On the OTLP bridge, `kimmy.cluster.push_notify.woke_pull` |
-| `kimmy_sync_pull_seconds{phase}` | Histogram of where each sync **pull** of a peer's oplog spent its time, split three ways so that a slow replica can be traced to the right cause ([ADR-175](decisions.md)). **`serve`**: from asking the peer for a window to holding it — the peer walking its oplog, and the wire. **`wait`**: applying the window, time spent queued for this member's single writer behind whatever else was writing on it — client writes, a bulk, a retention pass; `kimmy_write_lock_held_seconds{holder}` names what it queued behind. **`apply`**: applying the window, less that wait — each entry's work, the commits and their fsync, timed from inside the apply itself so a moment spent handing this node's async worker off to run it (`block_in_place`, on a busy multi-thread runtime) is not misread as the apply path being slow. That handoff, when it takes a measurable moment, reads in neither `apply` nor `wait` — real time, but neither this batch's own work nor a wait for the writer: if a pull's total time grows while none of the three phases accounts for it, look before the apply (the runtime handoff) rather than at the apply path. The three named phases add up to the pull's measured phases, not necessarily its whole wall time. One observation per pull, of each phase, including a pull whose round went on to fail after the window was applied; a snapshot page is not a pull and is not observed, and its apply time reads nowhere: a snapshot's progress is in the log: the `snapshot left to resume on the next round with this peer` line from a round that ends on its page budget with the snapshot unfinished, and the `caught up from a snapshot` line at the end. `kimmy_sync_held_marks` rises as its pages land, counting entries held rather than progress; `kimmy_sync_repair_rounds_total` moves when the snapshot is a repair's, including a replay repair whose floor is below the peer's retention horizon and so falls back to the peer's snapshot of that collection (0.50.0, [ADR-236](decisions.md); before it, a whole-database snapshot), and not for a member catching up from below that horizon with no repair planned. A pull whose apply fails is not observed either ([ADR-177](decisions.md)), and its rounds are bounded by their page budget in wall time ([ADR-152](decisions.md)). Buckets run from 1 ms to 15 minutes: a replicated batch waits for the writer without a time limit, so `wait` can run as long as whatever holds it. Under `storage.durability = coalesced`, the wait for the shared flush's window, and for a flush another committer leads, is in `apply`, so on such a member `apply` includes queueing behind other committers. **How to read it for a replica that is slow to land writes**: `kimmy_sync_contacts_total{ended="budget"}` rising says the drain ran out of tick; whichever phase's `_sum` grows fastest over the same window is where the tick went. `apply` growing with `kimmy_sync_pulled_entries_total`, and `rate(kimmy_sync_pull_seconds_sum{phase="apply"}) / rate(kimmy_sync_pulled_entries_total)` — the cost of one entry — higher than it was on an earlier release, is the apply path itself. `wait` growing is the writer being busy with something else. `serve` growing is the peer or the network. `budget` rising with every phase's `_sum` flat is time a contact spends outside its pulls — the version exchange before a pull and the divergence check after the last — and no phase measures that. On the OTLP bridge the sums are `kimmy.sync.pull_seconds.serve`, `.wait` and `.apply`, and the count they share is `kimmy.sync.pulls` |
+| `kimmy_sync_pull_seconds{phase}` | Histogram of where each sync **pull** of a peer's oplog spent its time, split three ways so that a slow replica can be traced to the right cause ([ADR-175](decisions.md)). **`serve`**: from asking the peer for a window to holding it — the peer walking its oplog, and the wire. **`wait`**: applying the window, time spent queued for this member's single writer behind whatever else was writing on it — client writes, a bulk, a retention pass; `kimmy_write_lock_held_seconds{holder}` names what it queued behind. **`apply`**: applying the window, less that wait — each entry's work, the commits and their appends to the commit log, timed from inside the apply itself so a moment spent handing this node's async worker off to run it (`block_in_place`, on a busy multi-thread runtime) is not misread as the apply path being slow. That handoff, when it takes a measurable moment, reads in neither `apply` nor `wait` — real time, but neither this batch's own work nor a wait for the writer: if a pull's total time grows while none of the three phases accounts for it, look before the apply (the runtime handoff) rather than at the apply path. The three named phases add up to the pull's measured phases, not necessarily its whole wall time. One observation per pull, of each phase, including a pull whose round went on to fail after the window was applied; a snapshot page is not a pull and is not observed, and its apply time reads nowhere: a snapshot's progress is in the log: the `snapshot left to resume on the next round with this peer` line from a round that ends on its page budget with the snapshot unfinished, and the `caught up from a snapshot` line at the end. `kimmy_sync_held_marks` rises as its pages land, counting entries held rather than progress; `kimmy_sync_repair_rounds_total` moves when the snapshot is a repair's, including a replay repair whose floor is below the peer's retention horizon and so falls back to the peer's snapshot of that collection (0.50.0, [ADR-236](decisions.md); before it, a whole-database snapshot), and not for a member catching up from below that horizon with no repair planned. A pull whose apply fails is not observed either ([ADR-177](decisions.md)), and its rounds are bounded by their page budget in wall time ([ADR-152](decisions.md)). Buckets run from 1 ms to 15 minutes: a replicated batch waits for the writer without a time limit, so `wait` can run as long as whatever holds it. **How to read it for a replica that is slow to land writes**: `kimmy_sync_contacts_total{ended="budget"}` rising says the drain ran out of tick; whichever phase's `_sum` grows fastest over the same window is where the tick went. `apply` growing with `kimmy_sync_pulled_entries_total`, and `rate(kimmy_sync_pull_seconds_sum{phase="apply"}) / rate(kimmy_sync_pulled_entries_total)` — the cost of one entry — higher than it was on an earlier release, is the apply path itself. `wait` growing is the writer being busy with something else. `serve` growing is the peer or the network. `budget` rising with every phase's `_sum` flat is time a contact spends outside its pulls — the version exchange before a pull and the divergence check after the last — and no phase measures that. On the OTLP bridge the sums are `kimmy.sync.pull_seconds.serve`, `.wait` and `.apply`, and the count they share is `kimmy.sync.pulls` |
 | `kimmy_sync_pulled_entries_total` | Entries sync pulls carried from peers, whatever became of each: applied, superseded, a schema change, or left for a later window ([ADR-175](decisions.md)). Its use is as the divisor above: apply time per entry does not depend on how the entries were batched, so it compares across releases and loads where a per-pull time does not |
 | `kimmy_sync_entry_wait_seconds` | Histogram, one observation per pull, of how long the **oldest entry the pull carried that this member did not already have** had been waiting when the pull arrived: its origin's timestamp against this member's clock ([ADR-175](decisions.md)). This is the time an entry spends before any pull picks it up: waiting for the next tick, which `kimmy_replication_lag_seconds` reads 0 through, or behind a backlog. On a keeping-up cluster it sits below `cluster.sync_interval_secs` plus a pull; above that, entries are queuing. Only entries this member lacked count, so a repair re-serving old history does not read as a long wait. Buckets run from 100 ms to an hour. It compares two members' clocks, so skew shifts it by the skew; a wait that would come out negative is not observed here but counted in `kimmy_sync_entry_wait_ahead_total`. On the OTLP bridge its sum is `kimmy.sync.entry_wait_seconds` and its count `kimmy.sync.entry_waits` |
 | `kimmy_sync_entry_wait_ahead_total` | Pulls whose oldest lacked entry had a timestamp *later* than this member's clock when it arrived, so its wait could not be measured ([ADR-175](decisions.md)). A peer's clock, or a clock its stamps picked up, runs ahead of this member's. Counted rather than recorded as a wait of zero, which would look like entries arriving instantly. **Rising steadily is clock skew between members**, and `kimmy_sync_entry_wait_seconds` is missing the pulls counted here |
@@ -1795,7 +1830,7 @@ rounds, with the p99 in µs:
 | Count over an indexed filter | 8 | −6.3% | 270 → 293 |
 | Count over an indexed filter | 64 | −17.0% | 7,613 → 10,191 |
 
-Writes are unaffected: they are bounded by the fsync. **Build it for a node you
+Writes are unaffected: they are bounded by the disk. **Build it for a node you
 are diagnosing**, where the question is how much of its resident memory is the
 cache, not for a node serving heavy range reads.
 
@@ -2524,7 +2559,7 @@ logs that it exited without the last spans and metrics.
 |---|---|
 | `/v1/db/{db}/coll/{coll}/docs` and the other route templates | One per request. Health probes and `/metrics` are excluded, for the same reason they are excluded from the latency histogram |
 | `find`, `insert`, `update`, `aggregate`, … | One per executor operation, so REST and MCP produce the same spans — they call the same functions |
-| `storage.commit` | The fsync. redb has a single writer and every commit is one, so this is what a write *cost* |
+| `storage.commit` | The append to the commit log, and the commit after it. redb has a single writer and every commit is one, so this is what a write *cost* |
 | `cluster.sync` | One per peer per anti-entropy tick, covering every pull the tick made from that peer, with `applied` and `ddl` summed over them and `lag_ms` from the last ([ADR-157](decisions.md)) |
 | `vector.process`, `vector.embed` | The embedding worker: one `vector.process` per oplog entry, one `vector.embed` per provider call with its `documents` and `chunks` — a remote provider is a round trip per batch, and this span is that round trip |
 | `webhook.deliver` | One per batch, and it **injects `traceparent`** so a receiver can continue the trace |
@@ -2588,7 +2623,8 @@ for those the two surfaces genuinely cannot disagree.
 
 **The engine's block is bridged too** — `kimmy.databases`, `kimmy.collections`,
 `kimmy.unique_violations`, `kimmy.commits`, `kimmy.fsyncs`,
-`kimmy.commits.grouped`, `kimmy.storage.bytes`, `kimmy.vector.index_cache.bytes`,
+`kimmy.commits.grouped`, `kimmy.storage.bytes`, `kimmy.storage.blocks_missing`, the
+`kimmy.commit_log.*` and `kimmy.checkpoint*` ones, `kimmy.vector.index_cache.bytes`,
 `kimmy.vector.graphs.stale`, `kimmy.vector.graph.builds_pending`,
 `kimmy.vector.graph.unreached_sample`,
 `kimmy.process.resident.bytes`, `kimmy.process.resident.peak.bytes` and
@@ -2596,7 +2632,7 @@ for those the two surfaces genuinely cannot disagree.
 each scrape ([ADR-142](decisions.md); the two process gauges since
 [ADR-147](decisions.md), unit `By`). Before ADR-142 the engine's series were
 on `/metrics` and not on the bridge, so a collector-only deployment could not
-see unique violations, commit and fsync cost, storage size or the vector
+see unique violations, what commits cost, storage size or the vector
 cache. The two count gauges cost a metadata scan per export, as they cost one
 per scrape; the two process gauges cost one read of `/proc/self/status`. An
 export whose engine reading fails reports nothing for that interval rather
@@ -2708,9 +2744,32 @@ the headers arrive. The response carries `Content-Length`, so once they do, a
 client can show progress and size the rest of its wait.
 `kimmy_backup_duration_seconds` records how long each backup took to produce.
 
-> **Still do not copy `kimmy.redb` from a running node.** redb is rewriting
-> pages underneath the copy, and the result is not a state the database was ever
-> in. The endpoint above exists so you do not have to.
+**A backup holds everything that was acknowledged before it began**, whether the
+database file had it durably yet or only the commit log. It is a logical copy, so
+there is nothing else to copy beside it: it does not carry the log, and a restore
+makes a new one at the first start.
+
+> **Still do not copy `kimmy.redb` from a running node**, with or without its
+> commit log. redb is rewriting pages underneath the copy, and the result is not
+> a state the database was ever in. The endpoint above exists so you do not have
+> to.
+
+#### Copying, moving or wiping a data directory
+
+**The store is `kimmy.redb`, `kimmy.format` and the directory `kimmy.wal/`,
+together.** The log can hold acknowledged writes that the database file does not
+have, after any stop that was not clean. So, on a **stopped** node:
+
+- **Copy or move the whole directory**, not the database file. A copy without the
+  log starts only if the store was closed cleanly, and is refused otherwise.
+- **Never put files of two copies together**: a database file from one day and a
+  log from another do not match, and the start says so.
+- **Wipe all of it.** An empty data directory that still has the old `kimmy.wal/`
+  is refused, because its commits belong to no store that is there.
+- A volume snapshot has to take the database file and the log at the same
+  instant. One volume for the data directory gives that.
+
+`hnsw/` is derived and can be left behind.
 
 ### Restoring
 
@@ -2718,7 +2777,7 @@ Offline, because redb allows one process to hold a database:
 
 ```bash
 # The node must not be running, and the data directory must not already
-# contain kimmy.redb.
+# contain kimmy.redb or kimmy.wal.
 kimmyd --data-dir /var/lib/kimmy restore --from kimmy.backup
 ```
 
@@ -2726,7 +2785,11 @@ kimmyd --data-dir /var/lib/kimmy restore --from kimmy.backup
 
 Restore **refuses to overwrite an existing database**. An in-place restore turns
 a mistyped path into data loss; remove the file yourself if that is what you
-mean.
+mean. **It refuses a directory that has only a `kimmy.wal/` for the same reason**
+(`… kimmy.wal already exists, the commit log of a store that was here`): that log
+may hold acknowledged writes that are nowhere else. Restore into an empty
+directory, or move the old store away whole, its log with it. Nothing is written
+by a refused restore.
 
 ### Point-in-time restore
 
@@ -2897,7 +2960,7 @@ A restore makes a second host of a node: `kimmyd restore` leaves the node id in 
 - The halt is durable. A restart starts halted and stays up: `kimmy.containment` in the data directory names the newest epoch it was told of, and the store's halt row names the epoch it halts. A halted start runs none of the ordinary start's writers (the user bootstrap, the registry's record, the reconciles, the collector, the purger) and does not record that it reached serving, so it writes nothing to the store.
 - Read the reason from `/readyz`, or from the start log.
 
-**Recovery.** Delete the store file, **keep `kimmy.containment`**, and run `kimmyd restore` from a backup. The restore reads the file's floor before its first open and mints strictly above the epoch it names (every open of `--until` included), so the recovered host is not halted by the marker. A marker whose named epoch is below the store's own is stale and ignored.
+**Recovery.** Delete the store file and its commit log (`kimmy.redb` and `kimmy.wal/`), **keep `kimmy.containment`**, and run `kimmyd restore` from a backup. The restore reads the file's floor before its first open and mints strictly above the epoch it names (every open of `--until` included), so the recovered host is not halted by the marker. A marker whose named epoch is below the store's own is stale and ignored.
 
 **A restore asks before it joins.** A restored or rewound node does not join the cluster until the answers to its guard let it in, or it was restored with `--replace` ([ADR-274](decisions.md#adr-274--a-host-that-is-told-a-newer-epoch-of-its-node-exists-halts-and-the-newest-epoch-of-a-node-wins)). If a running host of its own node answers a node restored without `--replace`, the restored node **halts itself**, with the reason `the mistaken-restore guard found its node live at another address`. It is let in once a member that **counts** has answered (one that has itself been let in, that has met another node or did not create its store, and that has been a member for about 10 s), no running host of its node has, and no member that answered still lists, for its node, an address that stays silent: where members still list an old address of it and nothing answers there, that takes until they have dropped it, however long that is. **Until then it waits, and no passage of time lets it in**: `/healthz` answers, `/readyz` is `503 catching_up` with `reason: restore_guard` and, once a round has decided nothing, `waiting_on` (how many addresses it `asked`, how many answers came from members that are themselves `undecided`, how many are `uncounted`, and the `silent_named` addresses listed for its node), every other client request is refused (`/metrics` and `/v1/topology` answer, and `kimmy_catching_up{reason="restore_guard"}` is 1), and it expires, embeds and delivers nothing. **No history is removed while it waits** (retention is paused), nor for one `storage.gc_interval_secs` after it joins. That covers the wait only: once it has joined and while it is still marked as catching up, retention runs, and a webhook subscription that falls behind it has its receiver told to read again (`EventsNotRetained`, [Webhooks](webhooks.md)), as on any node.
 
@@ -2913,7 +2976,7 @@ If the guard has let it in and the catching-up marker cannot be written, the nod
 
 **`kimmyd restore --replace`** means "this copy is the node". Use it to replace a node that is still running (the old one is told and halts), to restore a node when no other member exists or can be reached, and **on one node when restoring every member of a cluster**; the others then get their answer from it. It names the epoch the restore minted and applies to that store only, and a restore without it leaves no such entry. **A recovered host wins only with `--replace`** when the newer host is still running. It does not mark the copy current: unless the node is **alone** when it joins, it keeps the catching-up marker (and is given one if the restore left none) and clears it as any restored member does. Only a restore run with `--replace` can be alone, since without it another member's answer is what lets a node in. It is alone when no other node answered it, no answer listed another node anywhere but at an address where this node itself answered, and every seed resolved and answered as this node or as the one it replaces. So the marker is kept where a seed is silent, where a seed given by name resolves to nothing, and where a seed names a host that has **already halted** (a halted host answers nobody). With no other member to catch up from, such a node serves as `unknown` once the wait runs out, and stays marked until you delete `kimmy.catching-up`. A node that discarded its marker as alone is marked again at its first contact with another node, until it has caught up; if the marker cannot be written then, that contact goes on and the next one tries again.
 
-**To give `--replace` to a node that is already waiting:** it is a flag of the restore, and a restore refuses an existing store, so you stop the node, delete the store and restore again. **Stop the node first. If it may have served a client since the restore, keep a copy of its data directory before you delete anything.** It can have: one that was let in without `--replace`, completed no handshake with any member, served as `unknown` once its wait had run out, and was then restarted, is guarded again, and its store holds writes that the backup does not. A waiting node refuses `/v1/admin/backup` with every other request, and there is no offline backup command. **The new restore does not bring those writes back; the copy only keeps them.** Then delete the store file, **keep `kimmy.containment`**, and run `kimmyd restore --replace` from the backup again, **with the same `--until` if you used one**. **Deleting `kimmy.catching-up` does not end the wait**: the guard holds the node whatever the marker says, and a pass that is not alone writes the marker again.
+**To give `--replace` to a node that is already waiting:** it is a flag of the restore, and a restore refuses an existing store, so you stop the node, delete the store, its commit log included, and restore again. **Stop the node first. If it may have served a client since the restore, keep a copy of its data directory before you delete anything.** It can have: one that was let in without `--replace`, completed no handshake with any member, served as `unknown` once its wait had run out, and was then restarted, is guarded again, and its store holds writes that the backup does not. A waiting node refuses `/v1/admin/backup` with every other request, and there is no offline backup command. **The new restore does not bring those writes back; the copy only keeps them.** Then delete the store file and `kimmy.wal/`, **keep `kimmy.containment`**, and run `kimmyd restore --replace` from the backup again, **with the same `--until` if you used one**. **Deleting `kimmy.catching-up` does not end the wait**: the guard holds the node whatever the marker says, and a pass that is not alone writes the marker again.
 
 **After restoring every member**, every member stays marked until you delete `kimmy.catching-up` on one of them; the others then clear against it ([The operator's clear](#a-member-that-is-catching-up)). Marked members pull from each other, but the member you clear starts its owner work at once, webhooks included, from what it holds by then, and that is when every webhook receiver of a rewound database is told to read again: **bring every member up, let them catch up with each other, then delete the marker.** A write waits longer where two backups already disagreed on it from before `storage.oplog_retention_secs` and the member that lacks it counts it as held: only a divergence repair brings it, and repairs wait until the markers are gone (a member that is simply further behind than retention takes a whole-database pull, which the marker does not hold off).
 
@@ -2974,80 +3037,76 @@ partially read.
 | Oplog growth | Bounded by `oplog_retention_secs`, enforced every `gc_interval_secs` |
 | Start time | An open checks that the version vector covers the oplog by walking every retained oplog entry, keys and values. It records that it did, and later starts read the record and skip the walk; a rewind records it too. **A start walks when there is no record it can use:** the first start of this release, and of any later release that raises the schema or `I_EPOCH`; the first start after a restore, since no backup carries the record; and **every** start of a release before this one, which does not read the record, so a rollback to 0.39 or earlier walks at every start as those releases always did. Each start logs which: `checked the version vector against the oplog`, with `elapsed_ms`, `rows` and `logical_bytes`, or `skipped the oplog walk: the version vector is verified`, whose `rows`, `logical_bytes` and `walk_ms` are what the last walk read and took, which may be long ago (a store verified empty and loaded since says `rows=0`), and whose `oplog_entries` is what the oplog holds now. **The walk's time is the oplog's bytes over the disk's random-read rate.** With the store in the page cache it is about 46 s per 10 million entries. Cold, after a reboot or once other work has pushed the store out of the cache, it measured **about 30 s per GB of oplog read on the lab host (round 0420: 1.08 GB in 32.3–32.7 s)**; that is that host's disks, so measure yours from the first start's line. `kimmy_oplog_entries` is what the next walk would read; `kimmy_oplog_verified_entries`, `_logical_bytes` and `_walk_seconds` are what the last walk read and took. **`KIMMY_VERIFY_OPLOG_AT_OPEN=1`** makes a start walk anyway and rewrite the record. A skipping start no longer decodes every oplog key, so damage to one is found by the first read that reaches it rather than at the open ([ADR-173](decisions.md)'s addendum of 2026-09-26) |
 | Tombstone growth | Bounded by `tombstone_retention_secs`, same pass |
+| Commit log | **256 MiB of disk for each node**, in `kimmy.wal/` beside `kimmy.redb`: allocated and written once, at the first start, and never larger or smaller ([Storage](storage.md#the-commit-log)). A start that finds no room for it is refused and says so. It wants a disk of the same kind as the database file, and is on the same volume, because it is in the data directory |
+| Database file | Takes the disk space of its whole length as soon as it grows, since 0.74.0, so that what is acknowledged from the log finds room in it later. redb doubles a file of up to 4 GiB and then adds 4 GiB at a time, so that much more space is asked for at once. An older store's file is brought to its full length on the disk at its first start on 0.74.0: `du` then says what `ls -l` says. Where there is no room for a step the node goes on, slower, and says so (`kimmy_storage_blocks_missing`, [ADR-306](decisions.md)) |
 | Retention pass | Reads the expired oplog prefix by key range and up to 100,000 documents of the tombstone scan per pass, under read transactions; holds the single writer only to remove what it found, 1,000 records per commit, and for one short commit that moves the violations table's `through` when something was written since the last pass. On a member whose container leaves no page cache for the database file, a scan of that size reads from disk — size a container limit for the file's working set as well as for `kimmy_process_resident_bytes`, or the pass, and every read that misses, runs at the disk's speed ([ADR-151](decisions.md)) |
 | Backup | Reads the whole store under one read transaction and writes it to an unlinked file in the data directory, so it needs free space there equal to one backup for as long as the walk and the transfer take; the heap holds one read chunk. Its time follows the store and the page cache — the same dependence as the retention pass above — and three identical 4.29 GB stores took 92 s to 1,903 s. No request deadline applies. See [Taking a backup](#taking-a-backup) and `kimmy_backup_duration_seconds` ([ADR-170](decisions.md)) |
 | TTL expiry | At most 1,000 documents per collection per pass, so a backlog drains over several ticks rather than holding the single writer. **One node expires a given collection** (for about one sync interval after a TTL index is created, while a member's sync contacts fail and SWIM keeps it up, and for every collection past the 256 a member's block lists, more than one holder may; the deletes converge); if it is partitioned that collection stops expiring until ownership moves. Watch `kimmy_ttl_expired_total`, `kimmy_ttl_skipped_total` and `kimmy_ttl_skipped_filter_total` |
-| Collection drop | Two stages ([ADR-158](decisions.md)). One short transaction removes the definition, records the tombstone and mints the entry, and **the drop answers there**, locally or replicated, whatever the collection's size. Everything the collection held is then removed by the node's **drop purger**, 1,000 rows per commit, the vector shadow in the same chunks, with the single writer released between them ([ADR-189](decisions.md)). So no client and no replication round waits for the removal, which still takes as long as it takes: 62 s for 261,000 small documents, about 120 s for 400,000 documents under ten indexes, and **longer on a cold cache, where it is bound by reading pages from disk**. **A chunk reads its rows before it takes the writer, and holds it only for the deletes and the commit** (the guard that no collection stands under the id is in the hold, and under `storage.durability = coalesced` the commit's fsync is not): the read happens first, in a read transaction, so the hold is milliseconds and no queue forms behind it. The removal's total time is unchanged, since the same pages are read, one chunk at a time, by the purger alone. A chunk's pages are its thousand rows' size, so a cache that holds a chunk is the rule for small documents; documents of some kilobytes each can overflow the smallest `storage.cache_bytes` (8 MiB, shared with the write buffer), and the chunk then reads in its hold what the cache dropped. `kimmy_write_lock_held_seconds{holder="drop"}` and the `read` share of `kimmy_write_lock_held_component_seconds_total{holder="drop",component="read"}` say whether a chunk's hold is still reading. A stop ends the read ahead at once. **From the drop's first commit the collection is gone**: it is not listed, not served, not in a snapshot, not reported by the divergence check, and not recreatable by a repair. **Until the removal is done the name cannot be created again**: a client's creation, or a vectors enable over dropped vectors, answers `503 collection_purging` with `Retry-After`, and a member applying a peer's re-creation of the name takes nothing stamped after the creation, for every database, from a peer that holds the creation, until its own removal is done: a peer that does not hold it yet still serves other origins up to what it advertised, so the holdback reaches every peer the member pulls from as the creation does (`kimmy_sync_entries_skipped_total{reason="purge_pending"}`). A restart part-way through a removal does **not** finish it before the member binds: the start names each collection it owes, and the purger finishes them once the node serves. The purger runs whatever `storage.gc_interval_secs` says. Read `kimmy_task_progress_age_seconds{task="drop_purger"}` for it, and the database file does not shrink either way, since redb reuses freed pages rather than returning them **A database drop adds a first commit** that records the database's tombstone and mints the entry that carries it ([ADR-229](decisions.md)), a short transaction like the burial; the burials follow as above. On a member that learns of the drop by that entry, by a snapshot page or at a start, **a sweep drops every collection of the database created at or before the drop** as a collection's drop at the same stamp drops it ([ADR-236](decisions.md)): a collection whose documents and definitions all predate the drop, which is every ordinary drop, is buried with the same burial and the same purger; one that holds a write stamped after the drop (answered `200` by a member that had not yet received the drop) **keeps it**, re-dated just above the drop, removes what was written at or before it a thousand records per commit, and logs `a drop reached a collection holding writes stamped after it; kept them` with `kept=true` (or `kept=false`, when the walk found nothing left to keep and buried it). 0.49.x buried such a collection with the write and warned `written_after_the_drop`; that warning is gone. |
+| Collection drop | Two stages ([ADR-158](decisions.md)). One short transaction removes the definition, records the tombstone and mints the entry, and **the drop answers there**, locally or replicated, whatever the collection's size. Everything the collection held is then removed by the node's **drop purger**, 1,000 rows per commit, the vector shadow in the same chunks, with the single writer released between them ([ADR-189](decisions.md)). So no client and no replication round waits for the removal, which still takes as long as it takes: 62 s for 261,000 small documents, about 120 s for 400,000 documents under ten indexes, and **longer on a cold cache, where it is bound by reading pages from disk**. **A chunk reads its rows before it takes the writer, and holds it only for the deletes and the commit** (the guard that no collection stands under the id is in the hold): the read happens first, in a read transaction, so the hold is milliseconds and no queue forms behind it. The removal's total time is unchanged, since the same pages are read, one chunk at a time, by the purger alone. A chunk's pages are its thousand rows' size, so a cache that holds a chunk is the rule for small documents; documents of some kilobytes each can overflow the smallest `storage.cache_bytes` (8 MiB, shared with the write buffer), and the chunk then reads in its hold what the cache dropped. `kimmy_write_lock_held_seconds{holder="drop"}` and the `read` share of `kimmy_write_lock_held_component_seconds_total{holder="drop",component="read"}` say whether a chunk's hold is still reading. A stop ends the read ahead at once. **From the drop's first commit the collection is gone**: it is not listed, not served, not in a snapshot, not reported by the divergence check, and not recreatable by a repair. **Until the removal is done the name cannot be created again**: a client's creation, or a vectors enable over dropped vectors, answers `503 collection_purging` with `Retry-After`, and a member applying a peer's re-creation of the name takes nothing stamped after the creation, for every database, from a peer that holds the creation, until its own removal is done: a peer that does not hold it yet still serves other origins up to what it advertised, so the holdback reaches every peer the member pulls from as the creation does (`kimmy_sync_entries_skipped_total{reason="purge_pending"}`). A restart part-way through a removal does **not** finish it before the member binds: the start names each collection it owes, and the purger finishes them once the node serves. The purger runs whatever `storage.gc_interval_secs` says. Read `kimmy_task_progress_age_seconds{task="drop_purger"}` for it, and the database file does not shrink either way, since redb reuses freed pages rather than returning them **A database drop adds a first commit** that records the database's tombstone and mints the entry that carries it ([ADR-229](decisions.md)), a short transaction like the burial; the burials follow as above. On a member that learns of the drop by that entry, by a snapshot page or at a start, **a sweep drops every collection of the database created at or before the drop** as a collection's drop at the same stamp drops it ([ADR-236](decisions.md)): a collection whose documents and definitions all predate the drop, which is every ordinary drop, is buried with the same burial and the same purger; one that holds a write stamped after the drop (answered `200` by a member that had not yet received the drop) **keeps it**, re-dated just above the drop, removes what was written at or before it a thousand records per commit, and logs `a drop reached a collection holding writes stamped after it; kept them` with `kept=true` (or `kept=false`, when the walk found nothing left to keep and buried it). 0.49.x buried such a collection with the write and warned `written_after_the_drop`; that warning is gone. |
 | Embedding throughput | **One node embeds a given collection** — its rendezvous owner ([ADR-077](decisions.md)), the same assignment as TTL and webhooks. Adding members does not raise the rate at which *one* collection is embedded; it raises how many collections embed at once, because ownership spreads them across members. Size the provider for the busiest collection's arrival rate, and see [Vectors](vectors.md#throughput-and-why-more-nodes-do-not-embed-one-collection-faster). Within one owner, `[vector.batch]` decides how many documents share a provider call |
 | Change-stream buffer | 1024 events per subscriber; lag recovers from disk |
 | `find` result cap | 100 default, 10,000 maximum |
-| Resident memory | Roughly **~1.25× `storage.cache_bytes`** (each cached storage page is an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class, so the default `storage.cache_bytes = 256 MiB` occupies ~320 MiB resident when full), plus up to `vector.index_cache.max_bytes` of HNSW graphs (see below), plus the allocator's retained peak — mimalloc's ([ADR-117](decisions.md)), which under a burst of concurrent writes measured about twice what glibc's malloc retained and four times musl's; [Benchmarks](benchmarks.md#the-allocator-musl-glibc-and-mimalloc) has the figures. **`kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default at startup** ([ADR-288](decisions.md)) to prevent Linux's `khugepaged` from refilling purged allocator holes and inflating idle RSS; operators can opt back in with `MIMALLOC_ALLOW_THP=1`. **`kimmy_process_resident_bytes` is the whole of it**, as the kernel counts it; size a container limit from that gauge, not from the two byte gauges, which each bound one part. It does not come down promptly by itself: redb's cache evicts only for room, graphs go only when the budget needs the room, and the allocator hands freed heap back to the kernel in whole segments on its own schedule — a 0.24.0 member sat at its limit for eleven minutes after the load on it ended, came down to a third, and went back up with nothing running (see below). A restart is the certain reset; `kimmy_process_resident_peak_bytes` says what the last run climbed to. A backup adds no more than a full read does: it walks every page through redb's read cache, so on a store larger than `storage.cache_bytes` it fills the cache to its cap (256 MiB by default, ~320 MiB resident), which then stays under the allocator — a 531 MB backup on a partly warm cache measured +91 MiB on 0.29.0. The backup image itself is spilled to a file and is not resident ([ADR-170](decisions.md)) |
+| Resident memory | Roughly **~1.25× `storage.cache_bytes`** (each cached storage page is an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class, so the default `storage.cache_bytes = 256 MiB` occupies ~320 MiB resident when full), plus up to `vector.index_cache.max_bytes` of HNSW graphs (see below), plus the allocator's retained peak — mimalloc's ([ADR-117](decisions.md)), which under a burst of concurrent writes measured about twice what glibc's malloc retained and four times musl's; [Benchmarks](benchmarks.md#the-allocator-musl-glibc-and-mimalloc) has the figures, **plus up to 256 MiB of the database file held until a checkpoint is durable** (`kimmy_checkpoint_held_bytes`): a few MiB on a disk that keeps up, and the whole of it only on one that does not ([ADR-306](decisions.md)). **`kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default at startup** ([ADR-288](decisions.md)) to prevent Linux's `khugepaged` from refilling purged allocator holes and inflating idle RSS; operators can opt back in with `MIMALLOC_ALLOW_THP=1`. **`kimmy_process_resident_bytes` is the whole of it**, as the kernel counts it; size a container limit from that gauge, not from the two byte gauges, which each bound one part. It does not come down promptly by itself: redb's cache evicts only for room, graphs go only when the budget needs the room, and the allocator hands freed heap back to the kernel in whole segments on its own schedule — a 0.24.0 member sat at its limit for eleven minutes after the load on it ended, came down to a third, and went back up with nothing running (see below). A restart is the certain reset; `kimmy_process_resident_peak_bytes` says what the last run climbed to. A backup adds no more than a full read does: it walks every page through redb's read cache, so on a store larger than `storage.cache_bytes` it fills the cache to its cap (256 MiB by default, ~320 MiB resident), which then stays under the allocator — a 531 MB backup on a partly warm cache measured +91 MiB on 0.29.0. The backup image itself is spilled to a file and is not resident ([ADR-170](decisions.md)) |
 
 Oplog entries carry full post-images, so update-heavy workloads on large
 documents grow the log quickly: 10 KB documents updated once a second is roughly
 860 MB/day. Retention caps that at one window's worth, so provision for the data
 plus roughly `oplog_retention_secs` of log.
 
-**A single write behind a bulk load waits for the bulk's fsync, by design.**
-Under `storage.durability = durable` a commit fsyncs before it releases the
-single writer, so the fsync is inside the hold, and a bulk insert is one
-transaction: a bulk of 100 is one commit and one fsync carrying all hundred
-documents, their index entries and their hundred oplog entries. A single write
-that arrives behind it waits for all of that. Measured on a three-member
-cluster with a single-document write stream and back-to-back bulks of 100
-pinned to one member: single-write p50 went from 61 to 184 ms, the writer was
-busy 99.9% of the time, and a bulk's hold averaged 74 ms — against 7.66 ms in
-the in-process benchmark, which uses ~200-byte documents and no indexes, so
-that benchmark is the wrong baseline for this, and the daemon's own figures
-already show the tail: bulk of 100 at p99 114–325 ms from 32 to 64 clients
-([Benchmarks](benchmarks.md#the-allocator-musl-glibc-and-mimalloc)). Nothing is
-failing; `kimmy_write_lock_held_seconds{holder="bulk"}` and
-`kimmy_write_lock_wait_seconds` say it is this. There is no group commit under
-`durable` — redb's single writer cannot merge two open transactions
-([ADR-088](decisions.md)) — which is why `storage.durability = coalesced` is
-the default ([ADR-291](decisions.md)). The promise is the same (nothing
-acknowledged is lost): each commit releases the writer before waiting at the
-barrier, an uncontended lone writer flushes immediately with zero idle sleep,
-and concurrent commits drain into a single shared fsync as soon as the queue
-empties or `storage.commit_coalesce_ms` (5 ms) elapses as a max wait cap. The
-shared fsync still runs in a `durability` hold that **blocks the writer** while
-it flushes everything the wave collected, so it helps a member with many
-concurrent writers but does not make a bulk load free for the writes queued
-behind it.
+**A single write behind a bulk load waits for the bulk, by design.** A commit is
+appended to the commit log before it releases the single writer, and a bulk insert
+is one transaction: a bulk of 100 is one commit and one append carrying all hundred
+documents, their index entries and their hundred oplog entries. A single write that
+arrives behind it waits for all of that. Nothing is failing when it does;
+`kimmy_write_lock_held_seconds{holder="bulk"}` and `kimmy_write_lock_wait_seconds`
+say it is this. `storage.durability = coalesced` (the default,
+[ADR-291](decisions.md)) lets small writes that wait together go in one commit, so it
+helps a member with many concurrent writers, and does not make a bulk load free for
+the writes queued behind it. (Before 0.74.0 the bulk's hold also contained the
+flush of every page it had changed in the database file. That is a checkpoint's work
+now, and is done with the writer free.)
 
-**On a rotational disk, a single-document write's fsync gets slower as the
-store grows. Use SSD or NVMe for write-heavy single-document workloads.**
-Since 0.37.0, which moved to redb 4.3, each durable commit also rewrites a
-few of the storage engine's own pages (a change redb made in 4.2), and it puts
-them in the lowest free space in the file, which is usually near its start. A
-commit that also writes at the file's tail, as a growing store's inserts do,
-then spans the whole file, and on a spinning disk the fsync pays a full-stroke
-seek for it. The bytes written barely change: one more 4 KiB page per commit.
+#### How writes wait for checkpoints
 
-- **Measured on a rotational disk against 0.36.0** (redb 4.1), with one fsync
-  per insert in both: the same store of about 2.5 GB, opened by each release,
-  took **+26% on the single writer's hold and +33% on the fdatasync** per
-  single-document insert. On the lab cluster's 3.5 GB members, the hold and
-  the fsync doubled, and insert-one throughput halved.
-- **On SSD or NVMe there is no cost.** A reproduction with redb alone measured
-  redb 4.3 equal to or faster than 4.1 there.
-- **A bulk amortises it.** A bulk is one commit however many documents it
-  carries: bulks of 100 were about 5% slower than on 0.36.0 on the same members.
+<!-- The only place in the docs that says when and how long writes and background work wait for a checkpoint.
+     The metric kimmy_commit_log_wait_seconds_total and everything else link here. -->
 
-The hold meter shows it: per hold,
-`kimmy_write_lock_held_component_seconds_total{holder="write",component="sync"}`
-rises while `kimmy_write_lock_held_io_bytes_total{holder="write",io="write"}`
-stays flat. That's the same bytes, each fsync slower. No setting
-changes where the storage engine puts those pages. `storage.durability =
-coalesced` (the default) shares one fsync among concurrent commits, and so the
-seek, while flushing immediately without idle wait for a lone writer.
+**What the disk has to keep up with is the checkpoints.** A write waits for one
+append of what it wrote. The pages of the database file that it changed are written
+later, once for the many commits that changed them. While the disk keeps up no
+client waits for that. Where it does not, a write waits in one of these ways, each a
+`cause` of `kimmy_commit_log_wait_seconds_total`:
+
+- `crowded`: from three quarters of the log, or of the memory for the database file,
+  every write is held back up to 50 ms before it takes the writer.
+- `no_room`: a write that finds the log full is made durable in the database file, and
+  waits for all that a checkpoint waits for. So does every write while
+  `kimmy_storage_blocks_missing` is 1.
+- `memory`: a write to the database file finds as much held in memory as may be, and
+  waits until the disk has taken some of it.
+- `background`: a purge, a retention pass or an index build waits up to 10 s between
+  two of its steps while 64 MiB or more of changed pages have no checkpoint. No client
+  waits there.
+
+So a sustained write load is bounded by what the disk can write of changed pages, and
+the log absorbs a burst of up to 256 MiB. Rising `kimmy_commit_log_uncovered_bytes` is
+the first sign.
+
+**On a rotational disk that bound is far lower. Use SSD or NVMe for write-heavy
+single-document workloads.** The pages of a checkpoint lie all over the database
+file, and a disk that seeks can take seconds for one (6 to 11 s on the one it was measured on), during which appends to the
+log on the same disk wait for the head as well. Checkpoints send their pages in
+small pieces so that an append waits for one of them and not for all. No setting
+changes where the storage engine puts its pages. A bulk amortises all of it: it is
+one commit however many documents it carries.
 
 **Resident memory and the container limit.** `kimmy_process_resident_bytes`
 is the number a cgroup limit is enforced against and the only series that
 measures it. Budget at least `~1.25 × storage.cache_bytes` for a full page cache
 (each cached page is an `Arc<[u8]>` whose 16-byte header lands power-of-two
 pages in mimalloc's 1.25× size class: `256 MiB` of configured cache occupies
-~320 MiB resident when full), plus `vector.index_cache.max_bytes`, plus
+~320 MiB resident when full), plus `vector.index_cache.max_bytes`, plus 256 MiB
+for what is held for the database file while a checkpoint is written, plus
 headroom for concurrent requests and allocator retention. To stop Linux's
 `khugepaged` from refilling purged allocator holes and inflating idle RSS after
 traffic drops, `kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`)
@@ -3173,15 +3232,15 @@ and the CLI it installed is not currently distributed ([ADR-193](decisions.md)).
 KimmyDB runs one version in a cluster. **From 0.64.0 an upgrade keeps the data:** a
 release opens the store and the backups of the release before it and upgrades them, one
 release at a time ([ADR-286](decisions.md)). The on-disk **storage schema** is checked on
-open. 0.69.0 writes schema **17**, opens a store of schema 17, and upgrades a store of
-schema **16**, 0.68.x's and 0.67.x's (0.68.x and 0.67.x upgrade schema 15; 0.66.x and 0.65.x upgrade schema 14; 0.64.x upgrades schema 13; 0.63.x opens only 13; 0.62.x only 12;
+open. 0.74.0 writes schema **18**, opens a store of schema 18, and upgrades a store of
+schema **17**, which 0.69.x to 0.73.x write (those upgrade schema 16; 0.68.x and 0.67.x upgrade schema 15; 0.66.x and 0.65.x upgrade schema 14; 0.64.x upgrades schema 13; 0.63.x opens only 13; 0.62.x only 12;
 0.61.x only 11):
 
 | Stored version | Behaviour |
 |---|---|
-| The previous release's (schema 16, 0.68.x / 0.67.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
-| The release before's (schema 15, 0.66.x / 0.65.x) | **Refused to start**, by name, with nothing written, and **not wiped**: the message says `This one is 0.66.x's (storage schema 15), which 0.68.x upgrades: stop every member, start each on 0.68.x until it logs `upgraded the store` (restore a backup with 0.68.x and start it there), then start every member on this build. Nothing is wiped.` |
-| Older than that | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.68.x wrote (storage schema 16), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
+| The previous release's (schema 17, 0.69.x to 0.73.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
+| The one before that (schema 16, 0.68.x / 0.67.x) | **Refused to start**, by name, with nothing written, and **not wiped**: the message says `This one is 0.67.x's (storage schema 16), which 0.73.x upgrades: stop every member, start each on 0.73.x until it logs `upgraded the store` (restore a backup with 0.73.x and start it there), then start every member on this build. Nothing is wiped.` |
+| Older than that | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.73.x wrote (storage schema 17), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
 | Equal | Opens normally |
 | Newer | **Refuses to start** |
 
@@ -3250,6 +3309,40 @@ silently turned read-only, undroppable, and hidden (drop or copy those collectio
 upgrading). Because 0.68.x does not know oplog kind `ConfigureSummaries` (tag 20) or summary shadow
 enforcement, 0.68.x refuses an upgraded schema-17 store or backup as a newer build's and writes nothing to it.
 The handshake says `this member keeps storage schema 17 (KimmyDB 0.69.0)` to a peer that keeps 16.
+
+**Storage schema 18.** 0.74.0 writes schema 18 ([ADR-305](decisions.md)). Its step changes no row. It is there
+because a commit is now in the [commit log](storage.md#the-commit-log) before the database file has it: 0.73.x knows
+nothing of `kimmy.wal/`, would open the database file without what only the log has, and so must not open it at all. It
+refuses an upgraded store or backup as a newer build's and writes nothing to it. The handshake says
+`this member keeps storage schema 18 (KimmyDB 0.74.0)` to a peer that keeps 17.
+
+**Upgrading from 0.73.x to 0.74.0: stop all, start all. No wipe.** The cluster protocol stays 8 and the storage
+engine redb 5.0.1. A store that 0.69.x to 0.72.x wrote is upgraded the same way. **One that 0.67.x or 0.68.x wrote
+(schema 16) is refused**, with nothing written: start every member on 0.73.x first, until each logs `upgraded the
+store`, and go on from there.
+
+**Do not upgrade one member after the other.** The protocol number is the same, but the handshake names the storage
+schema too, and a member of schema 17 and one of schema 18 refuse each other's. Until the last member is upgraded the
+two halves do not replicate with each other and do not confirm each other's schema changes; each goes on taking writes,
+and they converge once all run 0.74.0.
+1. **Check the free space on every member's data volume.** 0.74.0 needs 256 MiB for `kimmy.wal/`, and it takes the
+   disk space of the database file's whole length: the difference between `du -k --apparent-size kimmy.redb` and
+   `du -k kimmy.redb` is what it does not have yet. Without the 256 MiB the start is refused;
+   without the rest it goes on, slower, and warns.
+2. Stop every member, each with a clean stop, and **copy each data directory aside**: the whole of it.
+3. Start every member on 0.74.0. Each logs `upgrading the store` and `upgraded the store`, and makes its log, which on
+   a slow disk takes as long as writing 256 MiB does.
+4. Check `/readyz` on each, and that `/v1/topology` lists every member.
+
+**There is no downgrade.** 0.73.x refuses the store from the moment its upgrade begins. **Rolling back:** stop every
+member, move `kimmy.redb`, `kimmy.format` **and `kimmy.wal/`** of 0.74.0 away together, put the `kimmy.redb` and
+`kimmy.format` of the copy from step 2 in their place, and start every member on 0.73.x. What was written after the
+upgrade is lost: a member that is still on 0.74.0 and holds it cannot replicate it to 0.73.x. A `kimmy.wal/` that is
+left there is not seen by 0.73.x, but a later start of 0.74.0 meets a log that is not the store's and is
+[refused](#when-a-start-refuses-the-commit-log).
+
+**From now on, whatever copies, moves or wipes a data directory has to include `kimmy.wal/`** ([Copying, moving or
+wiping a data directory](#copying-moving-or-wiping-a-data-directory)). Look for scripts and jobs that name `kimmy.redb`.
 
 **Upgrading from 0.52.x or older to 0.53.0: stop all, wipe, start all, reseed.**
 1. Stop every member.
@@ -3495,8 +3588,9 @@ the upgrade.
 data directory is refused as in use with nothing written, before the start
 reads anything it might act on.
 
-**`kimmy.format` travels with the store.** Copy it with `kimmy.redb` whenever
-you move or copy a data directory.
+**`kimmy.format` and `kimmy.wal/` travel with the store.** Copy them with `kimmy.redb` whenever
+you move or copy a data directory ([Copying, moving or wiping a data
+directory](#copying-moving-or-wiping-a-data-directory)).
 - **A copy that leaves it behind, taken from a store that was not shut down
   cleanly, is opened by whatever build you start on it.** Without the sidecar,
   and with redb unable to read a dirty file without repairing it, the build
@@ -3531,8 +3625,19 @@ The start after a refusal still reports the run before it. See
 
 Know what the engine does and does not find before relying on it:
 
-- **A torn write** after a crash or power loss is repaired at the next open,
-  from the commit slot that survived.
+- **A torn write** after a crash or power loss is repaired at the next open:
+  the database file from the commit slot that survived, and what came after that
+  from the commit log.
+- **A commit log that is damaged, incomplete or another store's** refuses the
+  start, whenever the store needs it ([When a start refuses the commit
+  log](#when-a-start-refuses-the-commit-log)).
+- **Damage to the newest commit in the log** is **not told from a crash**. The log
+  says of every commit but the last one that it was on the disk, so if the bytes
+  of the very last one do not check out, a start takes it for one that the crash
+  interrupted, leaves it out, and logs `the commit log ends after commit … in a
+  frame that is not whole` at `WARN`. If the disk is at fault, an acknowledged
+  write is gone. On a cluster its peers have it, unless it was made in the last
+  moment before the stop.
 - **A header, commit slot or root that cannot be right** refuses the start (see
   [A damaged store](#a-damaged-store)).
 - **A record that no longer decodes** fails the read that reaches it with a
@@ -3572,16 +3677,23 @@ kimmyd --config /etc/kimmydb/kimmy.toml check-store
 It prints one JSON line on stdout, and its log on stderr:
 
 ```json
-{"verdict":"clean","detail":"every page verified","unclean_close":false,"rolled_back":false,"elapsed_ms":1096,"bytes_read":285540681}
+{"verdict":"clean","detail":"every page verified","unclean_close":false,"rolled_back":false,"log_only_commits":null,"elapsed_ms":1096,"bytes_read":285540681}
 ```
+
+**`log_only_commits`** is how many commits only the commit log holds, which the
+next start will apply. They are counted and not applied: the check changes neither
+the database file nor the log. `0` means that the log was read and has nothing
+that the database file has not. `null` means that the store needs no log, because
+it was closed cleanly or is from before 0.74.0, or that the log could not be used,
+which `detail` then says with the words a start would refuse the store with.
 
 | Exit | `verdict` | What to do |
 |---|---|---|
 | 0 | `clean` | Nothing. |
-| 0 | `clean_after_repair` | Nothing. The store was not closed cleanly (`unclean_close`), and the node's next start repairs it the same way, keeping every commit. |
-| 0 | `rolled_back_after_unclean_stop` | The store was not closed cleanly, and its latest commit failed verification (`rolled_back`): the torn write a kill or a power loss leaves, which the next start rolls back the same way. The check cannot tell that from damage confined to that one commit. |
-| 65 | `damaged` | Restore or re-seed it: see [A damaged store](#a-damaged-store). `detail` says what redb found, or which read reached past the end of a file cut short. |
-| 1 | `not_checked` | Nothing is known about the store. `detail` says why: a node holds it; there is no store, or an empty file; a newer build wrote it; its `kimmy.format` is unreadable; it changed while it was checked; it is in an older redb file format that a start would upgrade; a read of the file failed (or the file shrank under the check); or the check was stopped. |
+| 0 | `clean_after_repair` | Nothing. The store was not closed cleanly (`unclean_close`), and the node's next start repairs it the same way, keeping every commit, and applies the `log_only_commits`. |
+| 0 | `rolled_back_after_unclean_stop` | The store was not closed cleanly, and the latest commit of the database file failed verification (`rolled_back`): the torn write a kill or a power loss leaves, which the next start rolls back the same way. Where `log_only_commits` is a number, what was rolled back is a checkpoint whose commits the log still has, and nothing is lost. The check cannot tell a torn write from damage confined to that one commit. |
+| 65 | `damaged` | Restore or re-seed it: see [A damaged store](#a-damaged-store). `detail` says what redb found, or which read reached past the end of a file cut short, or, after `the database file verified`, what is wrong with the commit log: see [When a start refuses the commit log](#when-a-start-refuses-the-commit-log). |
+| 1 | `not_checked` | No verdict on the store. `detail` says why: the database file verified and its commit log is missing, incomplete or another store's, which a copy that left it behind looks like; a node holds it; there is no store, or an empty file; a newer build wrote it; its `kimmy.format` is unreadable; it changed while it was checked; it is in an older redb file format that a start would upgrade; a read of the file failed (or the file shrank under the check); or the check was stopped. |
 
 **What a repair means depends on how the previous run ended**, which the check
 reads from `kimmy.last-exit`, under the store's lock and without moving it.
@@ -3600,6 +3712,8 @@ marker included, a rollback is the expected torn write (0).
 - **It holds up to 64 MiB of redb's own writes in memory** (header pages, and
   the repair of a store that was not closed cleanly), plus a page cache sized
   to the store, up to 1 GiB.
+- **To check a copy, copy `kimmy.wal/` with it.** A copy of a store that was
+  closed cleanly needs no log.
 - **It does not read `hnsw/`.** The vector indexes' snapshots carry no
   checksum; if you suspect them, delete them
   and they are rebuilt.
@@ -3649,6 +3763,53 @@ A damaged store is not repaired in place. Either:
 Keep a copy of the damaged file if you want to know what happened to it. A
 store whose other commit slot alone is damaged opens normally, because redb
 reads only the primary slot of a store that was shut down cleanly.
+
+### When a start refuses the commit log
+
+A store that was not closed cleanly needs its commit log, `kimmy.wal/`: writes
+that were acknowledged may be in the log and nowhere else on this node. So a start
+that cannot use the log, or finds that it is not all there, exits with status 1,
+logs why, and **changes nothing**: neither the database file nor the log. The same
+start fails the same way until something is done. **There is no option to start
+anyway**, because that would throw acknowledged writes away without saying which
+([ADR-305](decisions.md)).
+
+What to do, in this order:
+
+1. **Put the log back**, if it is somewhere: a copy or a move that left
+   `kimmy.wal/` behind, or a directory that was restored in part. It has to be the
+   log that was beside this very database file when the node stopped. Then nothing
+   is lost.
+2. **A member of a cluster: wipe it and let it join again.** Move the whole data
+   directory aside, start the member on an empty one, and it takes the data from
+   its peers ([A member that is catching up](#a-member-that-is-catching-up)). What
+   this member had acknowledged and no peer had pulled yet is in the directory you
+   moved aside and nowhere else; with every member up that is the last seconds
+   before the stop.
+3. **A single node: restore a backup** into an empty directory with `kimmyd
+   restore` ([Restoring](#restoring)). What was written after the backup is lost.
+
+Keep the old directory until you know that you do not need it.
+
+| The start says | What happened | What to do |
+|---|---|---|
+| `the store was not closed cleanly and its commit log is missing` | `kimmy.wal/` is not there, or is empty: the database file was copied or moved without it, or somebody deleted it | 1, or else 2 or 3 |
+| `the commit log … was written by another run of this store than the one the database file is from` | The database file and the log were copied at different times, or one of them was put back from an older copy | 1: put back the pair that belongs together; or else 2 or 3 |
+| `the commit log … belongs to another store` | The log of another node, or of the store that was here before a restore | 1, or else 2 or 3 |
+| `the commit log's file … is missing` | One of the four files `000.wal` to `003.wal` is gone, usually from a partial copy | 1, or else 2 or 3 |
+| `… its file … is N bytes long and was made M bytes long` | The file was cut short, by a copy that did not finish or by a damaged filesystem | 1, or else 2 or 3 |
+| `… the first block of its file … cannot be read` | Damage to the file | Check the disk; then 2 or 3 |
+| `the commit log's file … is from another point in time than the files beside it` | One file was put back from another copy, or the disk lost a write it had confirmed | 1: all four files of one copy; or else 2 or 3, on another disk if nobody copied anything |
+| `the commit log is damaged: commit N cannot be read` | A commit in the middle of the log does not check out, and later ones say that it was on the disk | Check the disk; then 2 or 3 |
+| `commit N was on the disk and is neither in the commit log nor in the database file, or only in a log that the database file does not name` | The database file is older than the log: an older copy was put back beside a newer log, or a data directory was wiped or restored without its `kimmy.wal/`, or the disk lost the database file's last commits | If you put a database file there on purpose, move `kimmy.wal/` away **with the store it belongs to**, and start again. Otherwise 1, or else 2 or 3 |
+| `the commit log holds commit N with other rows than it says`, or `the store's record … is not one this build writes` | The bytes are whole and wrong, which no crash leaves | 2 or 3, and report it |
+| `the commit log's file … is in format N, which this build does not read`, or `… uses a feature this build does not know` | A newer build wrote it | Start that build |
+| `there is no room for the commit log: it needs 256 MiB in the data directory` | The first start on this data directory found too little free space | Free the space and start again |
+| `there is no room to apply the commit log of …` | The disk filled, and the commits that are only in the log do not fit into the database file. **Nothing is lost** | Free about as much space as the message says, on the same volume, and start again. Do not wipe |
+| `the commit log's file …: … failed: …` | The operating system answered with an error: a permission, or a disk that cannot read a block | Read the error. For a permission, set the owner of the whole directory; for `Input/output error`, check the disk, then 2 or 3 |
+
+[`kimmyd check-store`](#checking-a-store) on the stopped member says the same
+without starting it, and whether the database file itself is whole.
 
 ## What a release contains
 
@@ -3701,6 +3862,8 @@ node. How to read and consume it, and what it does not prove, is in
 | `410 resume_token_expired` | Resume point passed out of the retained oplog; resubscribe |
 | Second `Engine::open` fails | redb allows one handle per file; share an `Arc<Engine>` |
 | Queries slow on a large collection | Check `find` with `"explain": true`; if `strategy` is `collectionScan`, add an index |
+| `the store was not closed cleanly and its commit log is missing`, or any other refusal that names the commit log | The database file and `kimmy.wal/` do not belong together, or the log is damaged or not all there: [When a start refuses the commit log](#when-a-start-refuses-the-commit-log) |
+| `kimmy.wal already exists` from `kimmyd restore` | The log of a store that was here is still in the data directory ([Restoring](#restoring)) |
 | `the previous start failed before it served` | A start failed before it could serve, with its error as `cause`: a store it refused, a port already bound, a duty that could not start. A second line, `and the run before it …` or `and before that …`, says what that failed start inherited ([ADR-147](decisions.md)) |
 | `previous run did not shut down cleanly` | The process before this one was ended without getting to log its exit — killed, or its container lost. Look at the runtime and kernel log around `last_database_write_secs_ago` before this start, and at `kimmy_process_resident_peak_bytes` ([Logs](#what-a-shutdown-logs-and-what-a-start-says-about-the-last-one)) |
 

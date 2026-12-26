@@ -123,6 +123,8 @@ that uses a field a node does not know is refused with `422` and `bad_request`,
 as every request body rejects unknown fields ([ADR-121](decisions.md)); a query
 string is held to the same rule at `400` ([ADR-124](decisions.md)).
 
+**Storage schema 18 since 0.74.0 ([ADR-305](decisions.md)), at the same cluster protocol 8: 0.74.0 upgrades a store or backup of schema 17, which 0.69.x to 0.73.x wrote, in place, and sends one that 0.67.x or 0.68.x wrote (schema 16) to 0.73.x first; there is no downgrade: 0.73.x refuses an upgraded store or backup.** The step changes no row; it is there because 0.73.x would open the database file without the commit log beside it. **A member of schema 17 and one of schema 18 refuse each other at the handshake although the protocol number is the same**, so every member must run one release: until all are upgraded, the two halves neither replicate nor confirm schema changes with each other. Nothing in the HTTP API changes ([Operations](operations.md#upgrades)).
+
 **Storage schema 16 and cluster protocol 8 since 0.67.0: 0.67.0 upgrades a store or backup that 0.66.x (or 0.65.x) wrote (storage schema 15), in place, and sends one that 0.64.x wrote (schema 14) to 0.66.x first; it refuses a peer that speaks protocol 7 at the handshake, so every member must run one release, and there is no downgrade: 0.66.x refuses an upgraded schema-16 store or backup.** The step to schema 16 changes no row: existing collections default to `appendOnly: false`. Collections created with `appendOnly: true` default `mergePolicy` to `document` when omitted, refuse local mutations (`update`, `replace`, `find_and_modify`, `$out`, `$merge`, and `delete` without `ddl`) with `400 append_only_collection`, permit `ddl`-authorized deletes and TTL expiry, and expose `kimmy_append_only_replicated_mutation_total` if a replicated mutation ever arrives from a concurrent creation race ([HTTP API](http-api.md), [Operations](operations.md)). Protocol 8 adds the best-effort `Notify` wake-up hint frame (`origin`, `hlc`) sent on local commit so live peers pull promptly instead of waiting out `cluster.sync_interval_secs`; periodic pull anti-entropy remains the sole correctness mechanism.
 
 **Storage schema 15 and cluster protocol 7 since 0.65.0 ([ADR-272](decisions.md#adr-272--an-out-that-replaces-a-populated-collection-is-atomic-on-each-member-and-a-write-that-races-it-is-lost-and-reported), decision 9): 0.65.0 upgrades a store or backup that 0.64.x wrote, in place, and sends one that 0.63.x wrote to 0.64.x first; it refuses, by name, an older store and a peer that speaks protocol 6, so every member must run one release, and there is no downgrade: 0.64.x refuses the upgraded store.** The step to schema 15 changes no row; it is there so that 0.64.x, which would read a stage's row that holds an abandon as a longer name, never opens a store or backup that can hold one. A writer abandons a stage of a replacing `$out` that it never bound (`AbandonStage`), and a stage's row in a snapshot page's register keeps the earliest abandon of the stage from its creator that the sending member met in position; a row that holds one does not decode on an earlier release. A client is unaffected by the format; what a client can see is `kimmy_out_buried_total{cause="orphan"}`, which moves when an abandon buries a stage ([Operations](operations.md)).
@@ -254,35 +256,35 @@ two requests.
 
 | Operation | Guarantee | Enforced by | Defended by |
 |---|---|---|---|
-| `POST .../docs`, `PUT .../docs/{id}`, `DELETE .../docs/{id}` | Atomic and durable at commit: the document, its index entries and its oplog entry land together or not at all; the commit is an fsync — its own under `durable`, a shared one it waited for under `coalesced` (ADR-088) | One write transaction in `docs.rs` (`insert`, `replace`, `delete_guarded`) | `one_insert_is_one_commit` |
+| `POST .../docs`, `PUT .../docs/{id}`, `DELETE .../docs/{id}` | Atomic and durable at commit: the document, its index entries and its oplog entry land together or not at all; the commit is one durable write to the commit log, its own under `durable`, shared with the writes that waited beside it under `coalesced` (ADR-088, ADR-305) | One write transaction in `docs.rs` (`insert`, `replace`, `delete_guarded`) | `one_insert_is_one_commit` |
 | `POST .../bulk` (`insert_many`) | **All or nothing.** A duplicate `_id` anywhere in the batch inserts nothing, mints no oplog entry, and does not move the clock | One transaction for the whole batch (`insert_in_txn`) | `a_batch_is_one_commit_however_many_documents_it_holds`, `a_bulk_insert_with_a_duplicate_id_inserts_nothing` |
-| A sync batch arriving from a peer | **One commit per run** of consecutive document entries: the run's documents, index entries, oplog entries and the batch's witnessed vector land together; a schema change in the batch ends one run and starts the next, so a DDL-free batch is one commit and one fsync (ADR-119). Last-writer-wins per document inside the run; a losing entry writes nothing and the run continues. The one other commit a batch causes on a member is the embedding worker's position checkpoint, at most one per second however many entries arrive (ADR-125) | `sync.rs` `apply_batch` → `apply_remote_in_txn` | `a_replicated_batch_is_one_commit_however_many_entries_it_holds`, `a_schema_change_mid_batch_splits_it_into_runs_that_commit_once_each`, `a_superseded_entry_mid_batch_does_not_stop_the_rest_of_the_run` |
+| A sync batch arriving from a peer | **One commit per run** of consecutive document entries: the run's documents, index entries, oplog entries and the batch's witnessed vector land together; a schema change in the batch ends one run and starts the next, so a DDL-free batch is one durable commit (ADR-119). Last-writer-wins per document inside the run; a losing entry writes nothing and the run continues. The one other commit a batch causes on a member is the embedding worker's position checkpoint, at most one per second however many entries arrive (ADR-125) | `sync.rs` `apply_batch` → `apply_remote_in_txn` | `a_replicated_batch_is_one_commit_however_many_entries_it_holds`, `a_schema_change_mid_batch_splits_it_into_runs_that_commit_once_each`, `a_superseded_entry_mid_batch_does_not_stop_the_rest_of_the_run` |
 | `find`, `count`, `GET .../docs/{id}`, aggregation | Snapshot-isolated per request: one read transaction, so a query never sees half a write | redb read transaction per query | Snapshot isolation is redb's; the executor opens exactly one read transaction per request |
 | `find_and_modify` | Atomic claim-and-return: filter, sort, operators and write inside one write transaction; two callers never claim the same document | `modify.rs` `find_and_modify` → `modify_in_txn` | `concurrent_claims_never_hand_out_the_same_job_twice` |
 | `update` / `delete` by filter, single document | Atomic read-modify-write on the accepting node: the operators run on the image the write transaction holds, so concurrent `$inc`s all land (ADR-083) | `modify.rs` `modify_where` — the same body as `find_and_modify` | `concurrent_increments_through_update_are_all_kept`, `concurrent_increments_are_all_kept` |
 | `aggregate` ending in `$merge` / `$out` | **Atomic per chunk** of `storage.multi_chunk_docs`, not atomic overall; a later failure is `500 partially_applied` (ADR-255) | `merge.rs` `write_documents` | `a_failure_in_a_later_chunk_leaves_the_earlier_chunks_written_and_says_so`, `chunks_commit_once_each_and_the_boundary_is_exact` |
-| `update` / `delete` with `multi: true` | **Atomic per chunk** of `storage.multi_chunk_docs` documents (default 1,000): each chunk one transaction and one fsync, the writer released between chunks, a later failure leaving earlier chunks committed; `commits` reports how many landed (ADR-086) | `modify_where`, resuming after the last key written | `a_multi_write_commits_in_chunks_of_the_configured_size`, `a_failure_in_a_later_chunk_leaves_the_earlier_chunks_committed`, `a_filtered_write_past_the_cap_commits_in_chunks_rather_than_refusing`, `a_multi_update_reports_its_commits` |
+| `update` / `delete` with `multi: true` | **Atomic per chunk** of `storage.multi_chunk_docs` documents (default 1,000): each chunk one durable commit, the writer released between chunks, a later failure leaving earlier chunks committed; `commits` reports how many landed (ADR-086) | `modify_where`, resuming after the last key written | `a_multi_write_commits_in_chunks_of_the_configured_size`, `a_failure_in_a_later_chunk_leaves_the_earlier_chunks_committed`, `a_filtered_write_past_the_cap_commits_in_chunks_rather_than_refusing`, `a_multi_update_reports_its_commits` |
 | Unique indexes | Enforced on the accepting node before the write is acknowledged; **across nodes, detected after the fact** — a collision that replicated in surfaces as a `UniqueViolation` oplog entry and a counter (ADR-029) | `index::maintain` locally; `sync.rs` on merge | `unique_violation_entries_are_never_sent` and the index tests |
 | Any single-document write with `if_stamp` | **Compare-and-set on the accepting node**: written only if the document is still at the named version, else `409 stale` and nothing written — no oplog entry, no event (ADR-084) | The stamp check inside `modify_in_txn` / `replace_if` / `delete_where` | `racing_conditional_writers_produce_exactly_one_winner`, `a_stale_write_leaves_the_document_the_oplog_and_the_commit_count_alone`, `racing_conditional_claims_have_exactly_one_winner` |
 | Anything across two requests | **No guarantee.** There are no multi-request transactions; two writes are two commits, and a reader may see the state between them | — | — |
 | The cluster | Basically available, soft state, eventually consistent: every node accepts writes, anti-entropy carries the oplog, whole-document last-writer-wins on a hybrid logical clock. Read-your-writes holds only on the node written to; convergence holds while a partition is shorter than tombstone retention | `kimmy-cluster` + `sync.rs` | `two_engines_converge_after_one_round`, `conflicting_writes_converge_to_the_same_document`, `three_nodes_converge_through_a_middle_peer` |
 
-**Durability mechanism, stated once.** Under the default `coalesced` class
-([ADR-088](decisions.md), [ADR-291](decisions.md)), a transaction opens with
-`Durability::None`: when no other writer is active or queued at commit time
-(an uncontended write or the tail of a concurrent wave), it upgrades inline to
-`Durability::Immediate` and fsyncs in one transaction (carrying any pending
-non-durable commits along with zero idle wait and zero extra barrier I/O);
-under concurrency, commits skip their own fsync and wait at the shared barrier
-until either the wave tail flushes inline or `storage.commit_coalesce_ms`
-elapses as a cap. Under `durable` every commit runs redb's
-`Durability::Immediate` and does not return until the data is fsynced. The only
-`set_durability` calls on redb transactions in the workspace are that switch,
-inline uncontended/wave-tail immediate upgrades, swap-mint immediate flushes,
-and the barrier's own flush. Either way a commit has reached the disk when the
-caller hears about it: that is why the per-commit write rate in
-[Benchmarks](benchmarks.md) is a physical floor rather than a tuning problem,
-and why a process killed mid-flight loses nothing it acknowledged.
+**Durability mechanism, stated once.** A commit is durable before it is
+visible, and visible before it is acknowledged ([ADR-305](decisions.md)). While
+it holds the writer, a transaction appends what it wrote to the
+[commit log](storage.md#the-commit-log) as one durable write, and only then
+commits to the database file, without a flush. From there readers, streams and
+peers see it, and the client gets its answer. Background checkpoints make the
+database file durable, and a start after a crash applies what only the log
+holds. A transaction that the log does not take (one over 16 MiB, an index
+build, one that finds the log full) is a durable commit of the database file
+instead, so the guarantee is the same. `storage.durability` decides only
+whether writes share a commit: under the default `coalesced`
+([ADR-088](decisions.md), [ADR-291](decisions.md), [ADR-295](decisions.md)),
+single-document writes that wait for the writer together are one commit, and a
+write that is alone commits at once; under `durable` every write is a commit of
+its own. Either way a process killed mid-flight, or a power cut, loses nothing
+that was acknowledged.
 
 **What this rules out.** Cross-node unique constraints, counters that are
 correct *across* nodes under a partition (each node's increments are correct;

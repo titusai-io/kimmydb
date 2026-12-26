@@ -205,7 +205,7 @@ accident.
 
 **On the node that accepts a write, it is ACID.** Every write is one redb
 transaction holding the document, its index entries and its oplog entry, and
-the transaction is fsynced before the response returns — so what a node
+the transaction is durable on disk before the response returns — so what a node
 acknowledges survives a crash, and a reader never sees half a write.
 
 | Scope | Guarantee |
@@ -248,13 +248,15 @@ durable when the response returns; there is deliberately no class that is not.
 
 | Class | Mechanism | Use it when |
 |---|---|---|
-| `coalesced` (default) | Adaptive group commit: flushes immediately with zero idle wait when uncontended; under concurrency, N queued writers share one fsync as soon as the queue drains or `commit_coalesce_ms` (default 5 ms) elapses as a max cap | Default for both single-writer and concurrent workloads |
-| `durable` | Every commit fsyncs on its own before it returns | When you explicitly want one transaction per fsync |
+| `coalesced` (default) | Adaptive group commit: a write that is alone commits at once; writes that wait together share one commit, and with it one durable write to the commit log, waiting for each other `commit_coalesce_ms` (default 5 ms) at most | Default for both single-writer and concurrent workloads |
+| `durable` | Every write is a commit of its own, one durable write to the commit log | When you explicitly want one transaction per write |
 
 ### Write speed, as measured
 
 Every number here is from [Benchmarks](docs/benchmarks.md), which records
-method and machine; they are useful as ratios rather than absolutes.
+method and machine; they are useful as ratios rather than absolutes. They were
+measured before 0.74.0 gave the engine its commit log, which makes a small
+write's commit cheaper.
 
 - **The commit is the cost.** A durable single-document write is **~3.4 ms at
   the engine** (~290/s), and document size and index count disappear
@@ -264,9 +266,8 @@ method and machine; they are useful as ratios rather than absolutes.
 - **Adaptive group commit scales concurrent writers without penalizing a lone
   writer.** One to eight concurrent writers under `durable` land 296 → 304
   docs/s — flat, because redb has one writer. Under `coalesced` (the default
-  from 0.70.0, [ADR-291](docs/decisions.md)), a lone writer flushes immediately
-  with zero idle wait, while concurrent writers share one fsync per wave (up to
-  the `commit_coalesce_ms` cap).
+  from 0.70.0, [ADR-291](docs/decisions.md)), a lone writer commits at once
+  with zero idle wait, while concurrent writers share one commit per wave.
 - **Batching does.** A bulk insert of 1,000 documents commits once and lands
   **51,320 docs/s** at the engine — the marginal document costs ~13 µs. Over a
   socket, one client gets **143 inserts/s** one at a time and **7,300 docs/s**
@@ -280,7 +281,7 @@ method and machine; they are useful as ratios rather than absolutes.
 
 The question to ask of a write workload is not "how many writes per second"
 but **"can these writes be batched, or are there enough concurrent writers to
-share an fsync?"** — and if either answer is yes, throughput is unlikely to be
+share a commit?"** — and if either answer is yes, throughput is unlikely to be
 the constraint.
 
 These are the normal consequences of choosing leaderless availability over

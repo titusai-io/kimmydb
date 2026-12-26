@@ -11,11 +11,16 @@ How KimmyDB lays out bytes on disk. Implemented in `kimmy-storage`.
 Everything lives in a single [redb](https://github.com/cberner/redb) file,
 `kimmy.redb`, inside the configured data directory. redb is a pure-Rust
 embedded ACID B-tree store with MVCC snapshots — one writer, many concurrent
-readers.
+readers. Beside it is the [commit log](#the-commit-log), `kimmy.wal/`, which has
+every commit first and which the file is brought up to in the background: **the two
+together are the store**, whenever the node is not stopped cleanly.
 
 ```
 /var/lib/kimmy/
 ├── kimmy.redb        documents, oplog, users, node identity — everything
+├── kimmy.wal/        the commit log: four files of 64 MiB, `000.wal` to
+│                     `003.wal`, made at the first start and used in turn.
+│                     Belongs to `kimmy.redb` as it is now, and to no other copy
 ├── kimmy.format      the schema, the redb version and file format, and the
 │                     version that wrote the store; read before each open
 │                     ([Operations](operations.md#rolling-back-and-kimmyformat))
@@ -30,8 +35,8 @@ readers.
                       takes one above it ([ADR-242](decisions.md))
 ```
 
-> Node identity lives **inside** the database file, not beside it. Copying or
-> restoring the file therefore carries identity with it. That matters because
+> Node identity lives **inside** the database file, not beside it. Copying the
+> store or restoring a backup therefore carries identity with it. That matters because
 > the node id is the tiebreak half of every write's stamp: a node that forgot
 > its id would become a stranger to its own prior writes and could lose
 > conflict resolutions it should have won.
@@ -80,7 +85,7 @@ erDiagram
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `&str` | Node id, schema version |
+| `meta` | `&str` | Node id, schema version; and what the database file says of the commit log: the number of the last commit it holds, the run of the log it needs, and the store's id that the log's files name. A backup leaves these three out |
 | `databases` | `&str` | `DatabaseMeta` as JSON |
 | `collections` | `(&str, &str)` — (db, name) | `CollectionMeta` as JSON |
 | `docs` | `(u64, &[u8])` — (collection id, encoded `_id`) | `DocRecord` |
@@ -270,11 +275,13 @@ store that was closed cleanly:
 
 | Damage | Detected? |
 |---|---|
-| A torn write after a crash or power loss | Yes: redb's repair at the next open, from the commit slot that survived |
+| A torn write after a crash or power loss | Yes: redb's repair at the next open, from the commit slot that survived, and then the commit log, which has every commit after that |
+| A commit log that is missing, incomplete, damaged or another store's, beside a store that was not closed cleanly | Yes, at the open: the start is refused ([When a start refuses the commit log](operations.md#when-a-start-refuses-the-commit-log)). Every frame and every file's header has a checksum |
+| Damage to the newest commit in the log | **Not told from a crash**: it is left out as a commit that was interrupted, with a `WARN` |
 | A record whose bytes no longer decode (truncated, out of bounds) | Yes, when it is read: the decoders return `StorageError::Corrupt` |
 | A damaged header, or a commit slot or root that cannot be right (a checksum that fails on a clean store, a page order redb never writes, a root past the end of the file) | Yes, at the open: the start is refused as damaged ([A damaged store](operations.md#a-damaged-store)) |
 | A flipped bit in a page that still decodes, on a store closed cleanly (bit rot) | **Not by a serving node**: the page is served as data. **Yes, by `kimmyd check-store`** on the stopped member, which verifies every page reachable from the commit slot (exit 65) |
-| Damage in the latest commit of a store that was not closed cleanly | Rolled back at the next open as a torn write, by the node and by the check alike. The check reports the rollback, and calls it damage only when the previous run ended cleanly |
+| Damage in the latest commit of the database file of a store that was not closed cleanly | Rolled back at the next open as a torn write, by the node and by the check alike; the commit log still has what it held. The check reports the rollback, and calls it damage only when the previous run ended cleanly |
 | Damage to `hnsw/`, the vector indexes' snapshots | **No.** They carry no checksum and the check does not read them. They are derived: delete them and they are rebuilt |
 | A file changed on purpose | **No**, by neither. A hash that is not cryptographic can be made to match, and nothing holds a key |
 
@@ -533,7 +540,7 @@ pub fn next_index_id(&self) -> u32 {
 | Crash mid-request | Every chunk that committed stays; the chunk in flight is lost whole; the oplog reflects exactly what landed, and the response's `commits` says how many chunks did |
 | A failure after the first chunk | The later chunks wait for the writer with no time limit, so a busy writer no longer splits a request; any failure after the first commit answers `500 partially_applied` with the committed chunks' counts (ADR-192) |
 | `insert_many` | One transaction; all or nothing |
-| A sync batch from a peer | One transaction per run of consecutive document entries, the witnessed vector in the last one; a schema change in the batch ends a run. A DDL-free batch is one commit and one fsync on the replica, as the bulk insert it carries was on the writer (ADR-119) |
+| A sync batch from a peer | One transaction per run of consecutive document entries, the witnessed vector in the last one; a schema change in the batch ends a run. A DDL-free batch is one commit on the replica, as the bulk insert it carries was on the writer (ADR-119) |
 
 > **Sharp edge.** A `multi: true` update or delete is atomic per *chunk*, not
 > per request: a failure in the third chunk leaves the first two committed,
@@ -547,33 +554,57 @@ pub fn next_index_id(&self) -> u32 {
 > all-or-nothing again, at the price of holding the writer for the whole
 > request. There are still no transactions *across* requests.
 
+### The commit log
+
+**A commit is appended to a log, and is on the disk there, before it is committed to
+the database file and before anyone can read it**
+([ADR-305](decisions.md#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file)).
+One append is one durable write of what the transaction wrote, to space that is
+already there. The database file is not flushed for it.
+
+- **What readers, change streams, webhooks and peers are shown is therefore always
+  durable.** No write is visible before it is.
+- **A checkpoint brings the database file up to the log**, in the background, about
+  every 4 MiB of log, five seconds after the last write, and at a stop. The log's
+  space is used again once the checkpoint is durable. A client does not wait for one
+  while the disk keeps up ([Capacity](operations.md#capacity)).
+- **After a crash, a start applies what only the log has**, and serves then. The
+  rows are the ones the transactions wrote, not the operations done again, so the
+  result is the store as it was. A store that was closed cleanly needs no log.
+- **Some commits are not in the log** and are made durable in the database file
+  instead, with everything before them: one that wrote more than 16 MiB, an index
+  build, an index drop and a rewind, and any commit while the log is full or the
+  disk has no room for all of the database file. They are as durable, and slower.
+- **The log is 256 MiB for every node**, allocated at its first start. There is no
+  setting for its size, and no way to run without it.
+- **A start that cannot trust the log refuses** and changes nothing, because it may
+  hold writes that were acknowledged and are nowhere else. Each refusal, and what to
+  do, is in [Operations](operations.md#when-a-start-refuses-the-commit-log).
+
+An append goes past the operating system's page cache where the filesystem takes
+that, and is otherwise a write followed by `fdatasync`; the start logs which, and
+`kimmy_commit_log_direct_writes` says it. Both wait until the disk has the bytes. **A
+disk that says so and has not**, a consumer drive with a volatile cache that ignores
+flushes for example, breaks this promise as it breaks that of any database.
+
 ### Durability classes
 
-How a commit reaches the disk is `storage.durability` ([ADR-088](decisions.md),
+How many writes a commit holds is `storage.durability` ([ADR-088](decisions.md),
 [ADR-291](decisions.md), [ADR-295](decisions.md)), and it is queryable: `GET /v1/version` reports it as
 `durability`, and a collection's `describe` repeats it as `nodeDurability` —
 per node, whichever collection is asked about.
 
 | Class | Mechanism | Durable when the response returns? | What a crash can lose | Cost |
 |---|---|---|---|---|
-| `coalesced` (default in `kimmyd`) | Concurrent local inserts, replaces, deletes and one-document updates combine into a single `Durability::Immediate` write transaction with per-request error isolation ([ADR-295](decisions.md), [ADR-301](decisions.md)); other write paths upgrade inline to `Durability::Immediate` when uncontended or at wave tail, and share a barrier flush up to `commit_coalesce_ms` (default 5) under contention ([ADR-291](decisions.md)) | Yes | Nothing acknowledged | Zero idle wait and single-transaction I/O for a lone writer; concurrent inserts share one transaction and one fsync; up to `commit_coalesce_ms` wait cap under sustained contention |
-| `durable` | Every commit fsyncs on its own before it returns | Yes | Nothing acknowledged | One fsync per commit — the ~3 ms floor in [Benchmarks](benchmarks.md) |
+| `coalesced` (default in `kimmyd`) | Local inserts, replaces, deletes and one-document updates that wait together go into one transaction, with per-request error isolation ([ADR-295](decisions.md), [ADR-301](decisions.md)); the first of them waits `commit_coalesce_ms` at most (default 5) for the others, and a write that is alone does not wait. Every other write is a commit of its own | Yes | Nothing acknowledged | One append to the log for each commit, which the writes in it share |
+| `durable` | Every write is a commit of its own | Yes | Nothing acknowledged | One append to the log for each write |
 
 There is deliberately no third class. A "fast" class — respond before the
-fsync — would make an acknowledged write losable.
+append is on the disk — would make an acknowledged write losable.
 
-Visible is not the same as durable under `coalesced`. A commit that shares a
-flush can be read before that flush, and a small window of documents
-replicated from a peer always can ([ADR-303](decisions.md)): if this node
-crashes first it comes back without them, and catch-up brings them again from
-the peer that wrote them. A write made here is still answered only once it is
-flushed. Change streams, webhooks and durable cursors never see an unflushed
-commit, and the version vector this node gives its peers holds only what it has
-flushed.
-
-`/metrics` shows the effect of `coalesced`
-as the gap between `kimmy_commits` and `kimmy_fsyncs`, and counts the shared
-ones as `kimmy_commits_grouped_total`.
+`/metrics` shows the effect of `coalesced` as `kimmy_commits_grouped_total`, the
+writes that shared the append of another. `kimmy_fsyncs` counts the appends and the
+checkpoints.
 
 The per-operation view — every route, what it promises, and the test that
 defends it — is the ["What each operation guarantees"](compatibility.md#what-each-operation-guarantees)
@@ -585,9 +616,9 @@ table in Compatibility. This table is the engine's side of the same facts.
 
 `FORMAT_VERSION` is `1`; a record or an entry that carries a merge state is version `2`, and nothing else is read. Two independent checks:
 
-1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`, currently `17`). A store of
-   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`, currently `16`) is upgraded in place first
-   ([ADR-286](decisions.md), [ADR-290](decisions.md) — step `16 -> 17` is zero-rewrite and refuses stores with pre-existing collections named `*.__summaries` or `*.__summaries.*`); any other is refused, by name, before anything is written.
+1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`, currently `18`). A store of
+   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`, currently `17`) is upgraded in place first
+   ([ADR-286](decisions.md), [ADR-305](decisions.md) — step `17 -> 18` changes no row: it is there so that a build that does not know the commit log refuses the store); any other is refused, by name, before anything is written.
 2. **Per record** — every `DocRecord` and `OplogEntry` leads with its version.
 
 Refusing to open is the right failure. Silently misinterpreting a data directory
