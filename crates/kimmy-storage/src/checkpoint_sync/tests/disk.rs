@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
-use super::super::Disk;
+use super::super::{Blocks, Disk};
 use super::Rng;
 
 const SECTOR: usize = 512;
@@ -21,7 +21,8 @@ pub(super) enum Op {
         data: Arc<[u8]>,
     },
     SetLen(u64),
-    Reserve(u64),
+    /// Blocks for the bytes between these two, and whether there was room.
+    Allocate(u64, u64, bool),
     WriteOut(u64, u64),
     /// A sync that returned, and how many entries the journal had when it began.
     Sync {
@@ -57,8 +58,12 @@ struct Inner {
     begun: usize,
     /// The next sync panics.
     panics: bool,
-    /// How long the file may become.
+    /// How many bytes from the first one on there are blocks for, and for how many there can be.
+    /// `None` is a disk that is never full.
+    blocks: u64,
     room: Option<u64>,
+    /// The filesystem has no call that allocates.
+    cannot_allocate: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,10 +88,11 @@ impl Inner {
         }
     }
 
-    fn has_room(&mut self, name: &'static str, len: u64) -> io::Result<()> {
+    /// A write needs a block where the file has none yet.
+    fn has_room(&mut self, end: u64) -> io::Result<()> {
         match self.room {
-            Some(room) if len > room => {
-                self.journal.push(Op::failed(name));
+            Some(room) if end > room && end > self.blocks => {
+                self.journal.push(Op::failed("write"));
                 Err(io::Error::from_raw_os_error(libc::ENOSPC))
             }
             _ => Ok(()),
@@ -126,8 +132,17 @@ impl SimDisk {
         self.with(|d| d.panics = true);
     }
 
-    pub(super) fn room(&self, len: u64) {
-        self.with(|d| d.room = Some(len));
+    pub(super) fn room(&self, room: Option<u64>) {
+        self.with(|d| d.room = room);
+    }
+
+    pub(super) fn cannot_allocate(&self) {
+        self.with(|d| d.cannot_allocate = true);
+    }
+
+    /// Whether there is a block for every byte of the file.
+    pub(super) fn has_its_blocks(&self) -> bool {
+        self.with(|d| d.blocks >= d.now.len() as u64)
     }
 
     /// Fail the call after `after` others from now, of any kind.
@@ -247,6 +262,7 @@ impl Disk for SimDisk {
         }
         drop(inner);
         self.with(|d| {
+            d.has_room(at + data.len() as u64)?;
             let called = d.call("write");
             // A write that fails can have written some of it.
             let data = if called.is_ok() { data } else { &data[..data.len() / 2] };
@@ -259,19 +275,32 @@ impl Disk for SimDisk {
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.with(|d| {
             d.call("set_len")?;
-            d.has_room("set_len", len)?;
+            // What is past the end of a shorter file is given back.
+            if len < d.now.len() as u64 {
+                d.blocks = d.blocks.min(len);
+            }
             d.now.resize(len as usize, 0);
             d.journal.push(Op::SetLen(len));
             Ok(())
         })
     }
 
-    fn reserve(&self, len: u64) -> io::Result<()> {
+    fn allocate(&self, from: u64, to: u64) -> io::Result<Blocks> {
         self.with(|d| {
-            d.call("reserve")?;
-            d.has_room("reserve", len)?;
-            d.journal.push(Op::Reserve(len));
-            Ok(())
+            d.call("allocate")?;
+            if d.cannot_allocate {
+                return Ok(Blocks::CannotAllocate);
+            }
+            let short = d.room.map_or(0, |room| to.saturating_sub(room.max(d.blocks)));
+            d.journal.push(Op::Allocate(from, to, short == 0));
+            if short > 0 {
+                return Ok(Blocks::Missing { short });
+            }
+            // Blocks that begin past those there are leave a hole, which counts as none.
+            if from <= d.blocks {
+                d.blocks = d.blocks.max(to);
+            }
+            Ok(Blocks::All)
         })
     }
 

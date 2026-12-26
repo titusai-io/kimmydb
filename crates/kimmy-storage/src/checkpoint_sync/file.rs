@@ -7,17 +7,29 @@ use std::io;
 
 use redb::{BackendError, StorageBackend as _};
 
+/// Whether a part of the file has blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blocks {
+    /// It has all of them.
+    All,
+    /// The disk has no room for them, by `short` bytes.
+    Missing { short: u64 },
+    /// The filesystem has no call that allocates any.
+    CannotAllocate,
+}
+
 /// The database file.
 pub(crate) trait Disk: Debug + Send + Sync + 'static {
     fn len(&self) -> io::Result<u64>;
     /// Fill `out` from `offset`; an error if the file ends before.
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()>;
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
-    /// Make the file `len` bytes long. Where that is longer, it has blocks for them afterwards
-    /// (where the filesystem can say so), and an error for want of space changes nothing.
+    /// Make the file `len` bytes long. A shorter one keeps no block past its end.
     fn set_len(&self, len: u64) -> io::Result<()>;
-    /// Have blocks for the file to be `len` bytes long, and leave its length as it is.
-    fn reserve(&self, len: u64) -> io::Result<()>;
+    /// Have blocks for the bytes from `from` to `to`, which may lie past the end, and leave the
+    /// file's length and content as they are. No room is an answer and not an error, and takes
+    /// nothing from the disk.
+    fn allocate(&self, from: u64, to: u64) -> io::Result<Blocks>;
     /// Make every write and length before this call durable.
     fn sync(&self) -> io::Result<()>;
     /// Send what was written of `len` bytes from `offset` to the disk and wait for that. It makes
@@ -55,28 +67,54 @@ impl RealFile {
         Self { backend, file }
     }
 
-    /// Allocate the blocks from `from` to `to`. `false` where the filesystem cannot.
+    /// How many bytes the disk is short of for the file to have a block for each of its first `to`,
+    /// or 0 if it has room for them.
+    ///
+    /// What the file has already is not known exactly. The system's count of its blocks is too low
+    /// where the filesystem compresses, and the holes it lists include blocks that were allocated
+    /// and never written. Either way too much seems to be missing, so the smaller answer is taken.
+    /// The list can be long, and is only read if the count says that there is no room.
     #[cfg(target_os = "linux")]
-    fn allocate(&self, mode: libc::c_int, from: u64, to: u64) -> io::Result<bool> {
+    fn short_of(&self, to: u64) -> io::Result<u64> {
         use std::os::fd::AsRawFd;
-        let offset = |at: u64| {
-            libc::off_t::try_from(at).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))
-        };
-        let (from, len) = (offset(from)?, offset(to - from)?);
-        loop {
-            // SAFETY: a plain system call on a descriptor this owns.
-            if unsafe { libc::fallocate(self.file.as_raw_fd(), mode, from, len) } == 0 {
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            if refused(&error) {
-                return Ok(false);
-            }
-            // A signal came in between: nothing was refused and nothing failed.
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `fstatvfs` writes only into the struct handed to it, on a descriptor this owns.
+        let mut disk: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatvfs(self.file.as_raw_fd(), &mut disk) } != 0 {
+            return Err(io::Error::last_os_error());
         }
+        // The widths differ by platform.
+        #[allow(clippy::useless_conversion)]
+        let free = u64::from(disk.f_bavail).saturating_mul(u64::from(disk.f_frsize));
+        let missing = to.saturating_sub(self.file.metadata()?.blocks().saturating_mul(512));
+        if missing <= free {
+            return Ok(0);
+        }
+        Ok(missing.min(self.holes(to)?).saturating_sub(free))
+    }
+
+    /// The bytes before `to` that no data was written to.
+    #[cfg(target_os = "linux")]
+    fn holes(&self, to: u64) -> io::Result<u64> {
+        use std::os::fd::AsRawFd;
+        let len = self.len()?;
+        let end = to.min(len);
+        // SAFETY: a plain system call on a descriptor this owns. It moves the file's position,
+        // which nothing here reads or writes by.
+        let seek = |at: u64, whence| unsafe {
+            libc::lseek(self.file.as_raw_fd(), at as libc::off_t, whence)
+        };
+        let (mut at, mut holes) = (0, to - end);
+        while at < end {
+            // An error says that there is no more data, or no such call: a hole up to the end.
+            let data = u64::try_from(seek(at, libc::SEEK_DATA)).map_or(end, |data| data.min(end));
+            holes += data - at;
+            if data == end {
+                break;
+            }
+            at = u64::try_from(seek(data, libc::SEEK_HOLE)).unwrap_or(end);
+        }
+        Ok(holes)
     }
 }
 
@@ -94,35 +132,48 @@ impl Disk for RealFile {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let old = self.len()?;
-            if len > old {
-                match self.allocate(0, old, len) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(error) => {
-                        // Some of the blocks may have been found, and the disk is now full of them.
-                        let _ = self.backend.set_len(old);
-                        return Err(error);
-                    }
-                }
-            }
-        }
         self.backend.set_len(len).map_err(io_error)
     }
 
-    fn reserve(&self, len: u64) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let old = self.len()?;
-            if len > old {
-                self.allocate(libc::FALLOC_FL_KEEP_SIZE, old, len)?;
+    #[cfg(target_os = "linux")]
+    fn allocate(&self, from: u64, to: u64) -> io::Result<Blocks> {
+        use std::os::fd::AsRawFd;
+        if from >= to {
+            return Ok(Blocks::All);
+        }
+        // Asked first, because a call that fails halfway keeps what it found, and the disk would be
+        // full of blocks that are of no use to anybody else.
+        let short = self.short_of(to)?;
+        if short > 0 {
+            return Ok(Blocks::Missing { short });
+        }
+        let offset = |at: u64| {
+            libc::off_t::try_from(at).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))
+        };
+        let (at, len) = (offset(from)?, offset(to - from)?);
+        loop {
+            let (file, mode) = (self.file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE);
+            // SAFETY: a plain system call on a descriptor this owns.
+            if unsafe { libc::fallocate(file, mode, at, len) } == 0 {
+                return Ok(Blocks::All);
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                _ if refused(&error) => return Ok(Blocks::CannotAllocate),
+                // The space went to somebody else meanwhile, or a quota ends before the disk does.
+                Some(libc::ENOSPC | libc::EDQUOT) => {
+                    return Ok(Blocks::Missing { short: to - from });
+                }
+                // A signal came in between: nothing was refused and nothing failed.
+                Some(libc::EINTR) => {}
+                _ => return Err(error),
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = len;
-        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn allocate(&self, _: u64, _: u64) -> io::Result<Blocks> {
+        Ok(Blocks::CannotAllocate)
     }
 
     fn sync(&self) -> io::Result<()> {

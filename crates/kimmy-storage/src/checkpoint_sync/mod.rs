@@ -1,4 +1,4 @@
-//! The database file, with a sync that does not hold the writer (ADR-305).
+//! The database file, with a sync that does not hold the writer (ADR-306).
 //!
 //! With a commit log in front of it, a durable commit of the database file is a checkpoint. No
 //! client waits for one, and the log keeps what it holds until it is durable. But redb makes it
@@ -33,10 +33,12 @@
 //!   (`PagedCachedFile::write`), and a reader does the same with pages that a commit without a
 //!   flush has left there (`PagedCachedFile::read`). They go to space that the last durable commit
 //!   does not use.
-//! - **Growth**, in a body or in a commit, is `set_len` and at once `sync_data`
-//!   (`TransactionalMemory::grow`). No header names the new length before that sync: one that did,
-//!   over a file that is shorter, could not be opened. An abort gives the space back with a
-//!   `set_len` and no sync (`rollback_growth`).
+//! - **Growth**, in a body or in a commit, is `set_len` and at once, on the same thread and with no
+//!   write between them, `sync_data` (`TransactionalMemory::grow`). It is there for the headers that
+//!   come later: one that names the new length, over a file that is shorter, could not be opened.
+//!   Nothing else rests on it, so its place in the order is all that it needs, and it is put there
+//!   like a write: see `State::growing`. An abort gives the space back with a `set_len` and no sync
+//!   (`rollback_growth`).
 //! - **A durable commit** (`WriteTransaction::durable_commit`, `TransactionalMemory::commit`) writes
 //!   every page in the buffer, and the header among them, once and at offset 0, in no order that
 //!   means anything. Then comes one `sync_data`. The header holds the new commit's slot and the one
@@ -49,6 +51,16 @@
 //! - **Opening and closing** sync what came before the header's mark of a clean stop and then the
 //!   mark. The close makes a last commit of its own first, in two phases. No checkpoint is made
 //!   there, so each of those syncs waits, and for what is held as well.
+//!
+//! # Blocks
+//!
+//! **A commit that was acknowledged from the log must find room in the file later.** So the blocks
+//! are allocated when the file grows, at once even where the new length has to wait for its turn,
+//! and those that an earlier build left out are allocated at the open. That changes no data. Where
+//! the disk has no room for a whole step the file grows all the same, without blocks, as redb alone
+//! would let it, so that the space which is left can be used. Until a later step or an open finds
+//! room for everything, [`OrderedFile::fully_allocated`] says no, and the engine makes every commit
+//! durable in the file before it acknowledges it: that one fails if the disk is full.
 //!
 //! # The flusher
 //!
@@ -87,7 +99,7 @@ use std::thread::{JoinHandle, ThreadId};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use redb::BackendError;
 
-pub(crate) use self::file::{Disk, RealFile};
+pub(crate) use self::file::{Blocks, Disk, RealFile};
 use self::pages::Pages;
 use crate::health::{StorageFailure, StorageHealth};
 
@@ -126,6 +138,10 @@ pub(crate) struct OrderedFile {
     disk: Box<dyn Disk>,
     health: Arc<StorageHealth>,
     limits: Limits,
+    /// What is known of the file's blocks; nothing before the first time it grows and before
+    /// [`Self::allocate_holes`]. Whoever allocates some or makes the file shorter holds this, so
+    /// that neither undoes what the other does. It is taken before `state`.
+    blocks: Mutex<Option<Blocks>>,
     state: Mutex<State>,
     /// Anything in `state` that somebody may wait for has changed.
     changed: Condvar,
@@ -150,6 +166,10 @@ struct State {
     /// The last sync of the last checkpoint.
     last_checkpoint: u64,
     slot_taken: bool,
+    /// The thread that made the file longer and has made no other call since. Its next sync is
+    /// that of the growth, which only has to keep its place, and not that of a commit: before
+    /// that one it writes the header.
+    growing: Option<ThreadId>,
     flusher: Option<JoinHandle<()>>,
     closing: bool,
 }
@@ -172,10 +192,7 @@ struct Step {
 
 #[derive(Clone, Copy, Debug)]
 enum End {
-    Resized {
-        len: u64,
-        shrinks: bool,
-    },
+    Resized(u64),
     Synced(u64),
     /// Nothing: there was only no need to hold the pages any longer.
     Written,
@@ -186,7 +203,8 @@ enum End {
 pub(crate) enum Synced {
     /// Everything before it is durable.
     Durable,
-    /// It is a checkpoint's, and has its place in the order. Nothing is durable yet.
+    /// It is a checkpoint's or that of a growth, and has its place in the order. Nothing is
+    /// durable yet.
     Ordered,
 }
 
@@ -281,13 +299,18 @@ impl State {
     /// The file's length after the steps, if one of them changes it.
     fn held_len(&self) -> Option<u64> {
         self.steps.iter().rev().find_map(|step| match step.end {
-            Some(End::Resized { len, .. }) => Some(len),
+            Some(End::Resized(len)) => Some(len),
             _ => None,
         })
     }
 
-    fn holds_a_shrink(&self) -> bool {
-        self.steps.iter().any(|step| matches!(step.end, Some(End::Resized { shrinks: true, .. })))
+    /// The longest the file becomes after the step that is on its way.
+    fn longest_later(&self) -> u64 {
+        let later = self.steps.iter().skip(1).filter_map(|step| match step.end {
+            Some(End::Resized(len)) => Some(len),
+            _ => None,
+        });
+        later.max().unwrap_or(0)
     }
 
     fn end_step(&mut self, end: End) {
@@ -323,6 +346,7 @@ impl OrderedFile {
             disk: Box::new(disk),
             health,
             limits,
+            blocks: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
             holding: AtomicBool::new(false),
@@ -348,6 +372,49 @@ impl OrderedFile {
     pub(crate) fn backlog(&self) -> Backlog {
         let state = self.state.lock();
         Backlog { flushing: state.flushing(), held: state.bytes, limit: self.limits.held }
+    }
+
+    /// Whether the file has blocks for all of its length, so that a write to it cannot fail for
+    /// want of space. While it has not, a commit must be durable in the file before it is
+    /// acknowledged. To be asked before each commit, after the last write: the file grows in the
+    /// transaction. It can grow in the commit itself too, and what that says counts for the next.
+    ///
+    /// Where [`Self::can_allocate`] says no, nothing will make this true.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
+    pub(crate) fn fully_allocated(&self) -> bool {
+        *self.blocks.lock() == Some(Blocks::All)
+    }
+
+    /// Whether the filesystem has a call to allocate blocks. Where it has none, nobody can say
+    /// whether there will be room.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
+    pub(crate) fn can_allocate(&self) -> bool {
+        *self.blocks.lock() != Some(Blocks::CannotAllocate)
+    }
+
+    /// Allocate what the file has no blocks for: an earlier build and a restore let it grow
+    /// without. For the open, when the store is known to be one this build may write to.
+    pub(crate) fn allocate_holes(&self) -> io::Result<()> {
+        let mut blocks = self.blocks.lock();
+        self.allocate(&mut blocks, 0, self.disk.len()?)
+    }
+
+    /// Allocate the blocks from `from` to `to`, and all before them too if some may be missing.
+    fn allocate(&self, blocks: &mut Option<Blocks>, from: u64, to: u64) -> io::Result<()> {
+        let from = if *blocks == Some(Blocks::All) { from } else { 0 };
+        let found = self.disk.allocate(from, to)?;
+        if let Blocks::Missing { short } = found
+            && !matches!(blocks, Some(Blocks::Missing { .. }))
+        {
+            tracing::warn!(
+                missing_bytes = short,
+                file_bytes = to,
+                "the disk has no room for the whole database file; the file grows without its \
+                 space being reserved, and a write fails when the disk is full"
+            );
+        }
+        *blocks = Some(found);
+        Ok(())
     }
 
     fn begin_checkpoint(self: &Arc<Self>) -> io::Result<()> {
@@ -423,6 +490,7 @@ impl OrderedFile {
     /// Sync, and say what that has done.
     pub(crate) fn sync(&self) -> io::Result<Synced> {
         let mut state = self.state.lock();
+        let of_a_growth = state.growing.take() == Some(std::thread::current().id());
         if !self.holds(&state) {
             return self.directly(state, |disk| disk.sync()).map(|()| Synced::Durable);
         }
@@ -435,6 +503,9 @@ impl OrderedFile {
             if checkpoint.header_written && checkpoint.durable_at.is_none() {
                 checkpoint.durable_at = Some(sync);
             }
+            return Ok(Synced::Ordered);
+        }
+        if of_a_growth {
             return Ok(Synced::Ordered);
         }
         self.wait_for_sync(state, sync).map_err(|failure| failed_before(&failure))?;
@@ -479,7 +550,7 @@ impl OrderedFile {
             drop(state);
             self.write_paced(&pages)?;
             match end {
-                End::Resized { len, .. } => self.disk.set_len(len).map_err(|e| ("set_len", e))?,
+                End::Resized(len) => self.resize(len).map_err(|e| ("set_len", e))?,
                 End::Synced(sync) => {
                     #[cfg(test)]
                     if self.is_broken(tests::Broken::SignalsEarly) {
@@ -498,6 +569,16 @@ impl OrderedFile {
             self.held(&state);
             MutexGuard::unlocked(&mut state, || drop((step, pages)));
         }
+    }
+
+    /// Give the file the length that is due. Making it shorter gives back every block past that,
+    /// those included that were allocated for a growth which is still to come.
+    fn resize(&self, len: u64) -> io::Result<()> {
+        let mut blocks = self.blocks.lock();
+        let shrinks = len < self.disk.len()?;
+        self.disk.set_len(len)?;
+        let later = self.state.lock().longest_later();
+        if shrinks && later > len { self.allocate(&mut blocks, len, later) } else { Ok(()) }
     }
 
     /// Write `pages`, and send them to the disk a piece at a time.
@@ -616,7 +697,7 @@ impl redb::StorageBackend for OrderedFile {
             }
             for step in state.steps.iter().rev() {
                 // Whatever an earlier step or the file has past this length is cut off by it.
-                if let Some(End::Resized { len, .. }) = step.end {
+                if let Some(End::Resized(len)) = step.end {
                     zero_past(len, &mut gaps, offset, out);
                 }
                 let mut missing = Vec::new();
@@ -640,29 +721,34 @@ impl redb::StorageBackend for OrderedFile {
         Ok(())
     }
 
-    /// On a disk that is full this fails where the file grows, held or not, and so before the
-    /// commit that needs the space is acknowledged.
+    /// The blocks are allocated here and now, and only the length waits for its turn.
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        let mut blocks = self.blocks.lock();
         let mut state = self.state.lock();
-        if !self.holds(&state) {
-            return Ok(self.directly(state, |disk| disk.set_len(len))?);
+        let holds = self.holds(&state);
+        if holds {
+            self.check()?;
         }
-        self.check()?;
         let now = match state.held_len() {
             Some(len) => len,
             None => self.disk.len()?,
         };
-        if len > now {
-            // Blocks reserved now would be given back when the file shrinks.
-            while state.holds_a_shrink() {
-                self.check()?;
-                self.changed.wait(&mut state);
+        if holds {
+            state.end_step(End::Resized(len));
+            state.growing = (len > now).then(|| std::thread::current().id());
+            self.held(&state);
+            drop(state);
+            if len > now {
+                self.allocate(&mut blocks, now, len)?;
             }
-            MutexGuard::unlocked(&mut state, || self.disk.reserve(len))?;
+            return Ok(());
         }
-        state.end_step(End::Resized { len, shrinks: len < now });
-        self.held(&state);
-        Ok(())
+        Ok(self.directly(state, |disk| {
+            if len > now {
+                self.allocate(&mut blocks, now, len)?;
+            }
+            disk.set_len(len)
+        })?)
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
@@ -671,6 +757,9 @@ impl redb::StorageBackend for OrderedFile {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut state = self.state.lock();
+        if state.growing == Some(std::thread::current().id()) {
+            state.growing = None;
+        }
         // Nothing the flusher needs is held by whoever waits here, and it gets to every step.
         while state.bytes >= self.limits.held && self.holds(&state) {
             self.check()?;

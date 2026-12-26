@@ -47,13 +47,16 @@ struct Met {
 impl Met {
     fn note(&self, journal: &[Op]) {
         let mut len = 0;
-        for op in journal {
+        for (i, op) in journal.iter().enumerate() {
             match op {
                 Op::SetLen(to) => {
                     if *to < len { &self.shrunk } else { &self.grown }.fetch_add(1, SeqCst);
                     len = *to;
                 }
-                Op::Reserve(_) => _ = self.grown_while_held.fetch_add(1, SeqCst),
+                // The length follows at once where nothing is held.
+                Op::Allocate(..) if !matches!(journal.get(i + 1), Some(Op::SetLen(_))) => {
+                    self.grown_while_held.fetch_add(1, SeqCst);
+                }
                 _ => {}
             }
         }
@@ -85,6 +88,10 @@ fn run(seed: u64, broken: Option<Broken>, cuts: usize, met: &Met) -> Result<(), 
 
     for store in [&mut store, &mut next] {
         store.close();
+        // The second one began with a file that this process had given no blocks.
+        if store.file.fully_allocated() && !store.disk.has_its_blocks() {
+            return Err("blocks are missing, and it says they are not".into());
+        }
         met.note(&store.disk.journal());
         met.checkpoints.fetch_add(store.checkpoints, SeqCst);
         met.refused.fetch_add(store.refused, SeqCst);

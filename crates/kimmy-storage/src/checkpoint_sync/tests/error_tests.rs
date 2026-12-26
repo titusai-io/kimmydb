@@ -9,7 +9,7 @@ use std::time::Duration;
 use redb::StorageBackend as _;
 
 use super::disk::{Op, SimDisk};
-use super::{End, Failed, ROWS, Rng, SMALL, Store, caught, contents, open};
+use super::{End, Failed, LARGE_CACHE, Rng, SMALL, Store, caught, contents, open};
 
 /// Run `f`, and fail if it does not end.
 fn ends<T: Send + 'static>(what: String, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -106,7 +106,7 @@ fn an_error_of_any_call_is_the_last_word() {
     for call in ["set_len", "sync", "write", "write_out"] {
         assert!(met.contains_key(&(call, true)), "no {call} of the flusher failed: {met:?}");
     }
-    for call in ["len", "read", "reserve"] {
+    for call in ["len", "read", "allocate"] {
         assert!(met.contains_key(&(call, false)), "no {call} failed: {met:?}");
     }
 }
@@ -146,29 +146,78 @@ fn a_flusher_that_panics_is_an_error_of_the_storage() {
     ends("the close".into(), move || store.close());
 }
 
-/// With a checkpoint on its way too, a file that cannot grow is an error of the transaction that
-/// needs the space, and what was committed before it is safe.
+/// A disk without room for a whole step: the file grows as redb alone would let it, what is left can
+/// be used, and it says that a commit has to be durable here before it is acknowledged. Such a
+/// commit fails when the disk is full. With a checkpoint on its way or without one.
 #[test]
-fn a_full_disk_fails_the_transaction_that_grows_the_file() {
+fn a_file_grows_without_blocks_on_a_disk_that_has_no_room_for_them() {
+    for checkpoint in [false, true] {
+        let disk = SimDisk::default();
+        let mut store = Store::new(disk.clone(), LARGE_CACHE, None).unwrap();
+        store.puts_and_removes(300, 0, End::Barrier).unwrap();
+        assert!(store.file.fully_allocated());
+        let len = store.file.len().unwrap();
+        // Some room, and not enough for the file to double.
+        disk.room(Some(len + len / 2));
+        if checkpoint {
+            disk.stick(true);
+            store.puts_and_removes(0, 1, End::Checkpoint).unwrap();
+        }
+        while store.file.len().unwrap() == len {
+            store.puts_and_removes(5, 0, End::NoFlush).unwrap();
+        }
+        assert!(!store.file.fully_allocated() && store.file.can_allocate());
+        disk.stick(false);
+
+        // Until the disk is full.
+        let full = (0..200).find_map(|_| store.puts_and_removes(8, 0, End::Barrier).err());
+        assert!(full.is_some(), "it fitted in");
+        assert_eq!(store.file.health.failed().unwrap().kind, std::io::ErrorKind::StorageFull);
+        let durable = disk.reported(disk.calls());
+        assert!(durable > 1, "nothing could be written to what was left");
+        store.close();
+
+        // With room again, the next process finds what was durable and allocates the rest.
+        let left = disk.after_a_kill(disk.calls());
+        let mut next = Store::after_a_kill(&store, left.clone(), 8).unwrap();
+        assert!(next.states.len() as u64 > durable, "commit {durable} is gone");
+        assert!(!next.file.fully_allocated(), "nobody has looked yet");
+        next.file.allocate_holes().unwrap();
+        assert!(next.file.fully_allocated() && left.has_its_blocks());
+        next.transaction(End::Barrier).unwrap();
+    }
+}
+
+/// The holes that a full disk left are looked at again when the file grows.
+#[test]
+fn a_file_that_grows_gets_the_blocks_that_were_missing() {
     let disk = SimDisk::default();
-    let mut store = Store::new(disk.clone(), 8, None).unwrap();
+    let mut store = Store::new(disk.clone(), LARGE_CACHE, None).unwrap();
     store.transaction(End::Barrier).unwrap();
-    disk.room(disk.now().len() as u64);
-    disk.stick(true);
-    store.transaction(End::Checkpoint).unwrap();
-    let txn = store.db.as_ref().unwrap().begin_write().unwrap();
-    let grown = (0..100).try_for_each(|key| {
-        txn.open_table(ROWS).unwrap().insert(key, vec![1; 60_000].as_slice()).map(|_| ())
-    });
-    let error = grown.expect_err("6 MB fitted in").to_string();
-    assert_eq!(store.file.health.failed().unwrap().kind, std::io::ErrorKind::StorageFull);
-    assert!(!error.is_empty());
-    drop(txn);
-    disk.stick(false);
-    let image = disk.now();
-    store.close();
-    let (db, _file) = open(&SimDisk::holding(image), SMALL, 8 << 20).unwrap();
-    assert!(contents(&db).unwrap().0 >= 1);
+    disk.room(Some(store.file.len().unwrap()));
+    // Without a flush, which would find the disk full.
+    let grow = |store: &mut Store| {
+        let len = store.file.len().unwrap();
+        while store.file.len().unwrap() == len {
+            store.puts_and_removes(20, 0, End::NoFlush).unwrap();
+        }
+    };
+    grow(&mut store);
+    assert!(!store.file.fully_allocated() && !disk.has_its_blocks());
+    disk.room(None);
+    grow(&mut store);
+    assert!(store.file.fully_allocated() && disk.has_its_blocks());
+}
+
+/// A filesystem without the call is told apart from a disk without room, and grows its file.
+#[test]
+fn a_filesystem_that_allocates_nothing_is_an_answer_of_its_own() {
+    let disk = SimDisk::default();
+    disk.cannot_allocate();
+    let mut store = Store::new(disk, 8, None).unwrap();
+    store.run(20).unwrap();
+    assert!(!store.file.fully_allocated() && !store.file.can_allocate());
+    store.check().unwrap();
 }
 
 #[test]

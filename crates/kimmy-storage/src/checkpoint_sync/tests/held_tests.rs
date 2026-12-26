@@ -8,7 +8,7 @@ use redb::{Durability, StorageBackend as _};
 
 use super::super::{Backlog, EndsCheckpoint, LIMITS, Limits, OrderedFile, Synced};
 use super::disk::{Op, SimDisk};
-use super::{End, ROWS, Rng, SMALL, Store, contents, metered, open};
+use super::{End, LARGE_CACHE, ROWS, Rng, SMALL, Store, contents, metered, open};
 use crate::health::StorageHealth;
 
 /// Long enough for anything that is not waiting to have happened.
@@ -49,12 +49,11 @@ fn a_checkpoint_returns_before_its_sync_and_is_reported_after_it() {
     }
     assert_eq!(reported.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout));
     let meanwhile = disk.journal().split_off(written);
-    assert!(meanwhile.iter().all(|op| matches!(op, Op::Reserve(_))), "{} calls", meanwhile.len());
+    assert_eq!(meanwhile, []);
 
     disk.stick(false);
     assert_eq!(reported.recv().unwrap().unwrap(), "covered");
-    assert!(matches!(disk.journal()[written..].iter().find(|op| !matches!(op, Op::Reserve(_))),
-        Some(Op::Sync { covers }) if *covers <= written));
+    assert!(matches!(disk.journal()[written], Op::Sync { covers } if covers <= written));
 }
 
 #[test]
@@ -102,13 +101,17 @@ fn any_other_commit_waits_for_everything_before_it() {
     assert!(matches!(barrier.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout)));
     disk.stick(false);
     let store = barrier.recv().unwrap();
-    // Durable is what the disk holds with nothing kept but what was synced.
+    assert_eq!(certain(&disk), store.states.len() as u64 - 1);
+}
+
+/// The last commit on the disk if it kept nothing but what was synced.
+fn certain(disk: &SimDisk) -> u64 {
     let journal = disk.journal();
     let last_sync = journal.iter().rposition(|op| matches!(op, Op::Sync { .. })).unwrap();
     let Op::Sync { covers } = journal[last_sync] else { unreachable!() };
     let certain = disk.after_a_kill(covers).now();
     let (db, _file) = open(&SimDisk::holding(certain), SMALL, 1 << 20).unwrap();
-    assert_eq!(contents(&db).unwrap().0, store.states.len() as u64 - 1);
+    contents(&db).unwrap().0
 }
 
 #[test]
@@ -226,10 +229,10 @@ fn a_write_that_is_on_its_way_is_part_of_the_checkpoint_after_it() {
     assert!(matches!(journal[..], [Op::Write { at: 4096, .. }, Op::Sync { .. }]), "{journal:?}");
 }
 
-/// The blocks of a file that is to shrink and then grow are reserved when it has shrunk, which
-/// would give them back.
+/// A growth waits for its turn and nobody waits for it, not even over a shrink that is still to
+/// come, which gives back the blocks that were allocated for it.
 #[test]
-fn blocks_are_reserved_after_a_shrink_that_is_held_back() {
+fn a_file_that_shrinks_and_grows_behind_a_checkpoint_keeps_nobody_and_has_its_blocks() {
     let disk = SimDisk::default();
     let file = ordered(&disk, LIMITS);
     file.set_len(4 << 20).unwrap();
@@ -239,20 +242,97 @@ fn blocks_are_reserved_after_a_shrink_that_is_held_back() {
     disk.stick(true);
     file.sync().unwrap();
     file.set_len(1 << 20).unwrap();
-    let grown = {
-        let file = Arc::clone(&file);
-        aside(move || file.set_len(2 << 20).unwrap())
-    };
-    assert_eq!(grown.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout));
-    disk.stick(false);
-    grown.recv().unwrap();
     drop(committing);
+    for len in [2 << 20, 6 << 20] {
+        file.set_len(len).unwrap();
+        assert_eq!(file.sync().unwrap(), Synced::Ordered);
+    }
+    // Allocated at once, and nothing else has happened yet.
+    let at_once = [(1 << 20, 2 << 20), (2 << 20, 6 << 20)].map(|(a, b)| Op::Allocate(a, b, true));
+    assert_eq!(disk.journal()[from..], at_once);
+    assert!(file.fully_allocated());
+    disk.stick(false);
     file.close().unwrap();
-    let journal = disk.journal().split_off(from + 1);
-    assert_eq!(journal, [Op::SetLen(1 << 20), Op::Reserve(2 << 20), Op::SetLen(2 << 20)]);
+    let journal = disk.journal().split_off(from + 2);
+    assert!(
+        matches!(
+            journal[..],
+            [
+                Op::Sync { .. },
+                Op::SetLen(0x10_0000),
+                Op::Allocate(0x10_0000, 0x60_0000, true),
+                Op::SetLen(0x20_0000),
+                Op::Sync { .. },
+                Op::SetLen(0x60_0000),
+                Op::Sync { .. },
+            ]
+        ),
+        "{journal:?}"
+    );
+    assert!(disk.has_its_blocks());
 }
 
-/// Without a checkpoint the file is asked for what redb's own backend asks, call for call.
+/// Transactions that grow the file go on while a checkpoint is on its way, and the next one that
+/// is no checkpoint is durable when it returns, and all of them with it.
+#[test]
+fn a_transaction_that_grows_the_file_does_not_wait_for_a_checkpoint() {
+    let disk = SimDisk::default();
+    let mut store = Store::new(disk.clone(), LARGE_CACHE, None).unwrap();
+    // With room for the checkpoint: a growth with nothing before it waits for the disk.
+    store.only_small_transactions().unwrap();
+    disk.stick(true);
+    store.transaction(End::Checkpoint).unwrap();
+    let (written, len) = (disk.calls(), store.file.len().unwrap());
+    let grown = aside(move || {
+        while store.file.len().unwrap() == len {
+            store.puts_and_removes(100, 0, End::NoFlush).unwrap();
+        }
+        store
+    });
+    let mut store = grown.recv_timeout(Duration::from_secs(20)).expect("it waits");
+    let meanwhile = disk.journal().split_off(written);
+    assert!(meanwhile.iter().all(|op| matches!(op, Op::Allocate(..))), "{meanwhile:?}");
+    store.check().unwrap();
+
+    let barrier = aside(move || {
+        store.puts_and_removes(45, 0, End::Barrier).unwrap();
+        store
+    });
+    assert!(matches!(barrier.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout)));
+    disk.stick(false);
+    let store = barrier.recv().unwrap();
+    assert_eq!(certain(&disk), store.states.len() as u64 - 1);
+}
+
+/// Only the sync right after the growth is the growth's.
+#[test]
+fn a_sync_after_a_header_waits_though_the_file_has_just_grown() {
+    let disk = SimDisk::default();
+    let file = ordered(&disk, LIMITS);
+    file.set_len(4096).unwrap();
+    disk.stick(true);
+    file.begin_checkpoint().unwrap();
+    file.write(0, &[1; 320]).unwrap();
+    file.sync().unwrap();
+    drop(EndsCheckpoint(&file));
+    let synced = {
+        let file = Arc::clone(&file);
+        aside(move || {
+            file.set_len(8192).unwrap();
+            assert_eq!(file.sync().unwrap(), Synced::Ordered);
+            file.set_len(16_384).unwrap();
+            file.write(0, &[2; 320]).unwrap();
+            file.sync().unwrap()
+        })
+    };
+    assert_eq!(synced.recv_timeout(A_WHILE), Err(RecvTimeoutError::Timeout));
+    disk.stick(false);
+    assert_eq!(synced.recv().unwrap(), Synced::Durable);
+    assert_eq!(disk.now()[..320], [2; 320]);
+}
+
+/// Without a checkpoint the file is asked for what redb's own backend asks, call for call, but for
+/// the blocks.
 #[test]
 fn without_a_checkpoint_nothing_is_changed() {
     /// The disk with nothing in front of it.
@@ -299,7 +379,20 @@ fn without_a_checkpoint_nothing_is_changed() {
         store.close();
         store.disk.journal()
     };
-    let (ours, plain) = (run(false), run(true));
+    let (with_blocks, plain) = (run(false), run(true));
+    let mut ours = Vec::new();
+    let mut left_out = Vec::new();
+    for (i, op) in with_blocks.into_iter().enumerate() {
+        match op {
+            Op::Allocate(..) => left_out.push(i),
+            Op::Sync { covers } => {
+                let before = left_out.iter().filter(|i| **i < covers).count();
+                ours.push(Op::Sync { covers: covers - before });
+            }
+            op => ours.push(op),
+        }
+    }
+    assert!(!left_out.is_empty(), "no blocks were asked for");
     assert!(plain.iter().filter(|op| matches!(op, Op::SetLen(_))).count() > 2, "it never grew");
     assert!(ours == plain, "{} calls, and {} without it", ours.len(), plain.len());
 }
@@ -314,7 +407,8 @@ fn a_read_sees_what_is_held_over_what_is_in_the_file() {
         disk.slow(Duration::from_micros(400), seed);
         let file = ordered(&disk, Limits { held: 8 << 10, pace: 1 << 10 });
         let mut model: Vec<u8> = Vec::new();
-        let mut checkpoint = false;
+        // Whether the last call that changed anything made the file longer.
+        let (mut checkpoint, mut grown) = (false, false);
         for step in 0..300u32 {
             match rng.below(20) {
                 0 => {
@@ -327,15 +421,19 @@ fn a_read_sees_what_is_held_over_what_is_in_the_file() {
                 }
                 1 | 2 => {
                     let done = file.sync().unwrap();
-                    let expected = if checkpoint { Synced::Ordered } else { Synced::Durable };
-                    assert_eq!(done, expected);
-                    if !checkpoint {
+                    // A growth's keeps its place only while there is something before it.
+                    let ordered = done == Synced::Ordered;
+                    assert!(ordered || !checkpoint, "seed {seed}, step {step}");
+                    assert!(!ordered || checkpoint || grown, "seed {seed}, step {step}");
+                    if !ordered {
                         assert_eq!(disk.now(), model, "seed {seed}, step {step}");
                     }
+                    grown = false;
                 }
                 3 => {
                     let len = rng.below(LONGEST);
                     file.set_len(len).unwrap();
+                    grown = len as usize > model.len();
                     model.resize(len as usize, 0);
                 }
                 4..=10 if model.len() > 1 => {
@@ -343,6 +441,7 @@ fn a_read_sees_what_is_held_over_what_is_in_the_file() {
                     let len = 1 + rng.below((model.len() as u64 - at).min(3_000));
                     let data = vec![step as u8 | 1; len as usize];
                     file.write(at, &data).unwrap();
+                    grown = false;
                     model[at as usize..][..data.len()].copy_from_slice(&data);
                 }
                 _ if model.len() > 1 => {
@@ -362,6 +461,7 @@ fn a_read_sees_what_is_held_over_what_is_in_the_file() {
         }
         file.close().unwrap();
         assert!(disk.now() == model, "seed {seed}: the file");
+        assert!(disk.has_its_blocks(), "seed {seed}: the blocks");
     }
 }
 

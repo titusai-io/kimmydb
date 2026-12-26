@@ -62,6 +62,9 @@ const LAST: TableDefinition<u64, u64> = TableDefinition::new("last");
 /// Small enough that a checkpoint passes it now and then.
 const SMALL: Limits = Limits { held: 256 << 10, pace: 16 << 10 };
 
+/// A seed whose store has the larger cache, and so writes no page before its commit.
+const LARGE_CACHE: u64 = 1;
+
 type Failed = Box<dyn std::error::Error>;
 
 /// redb on `disk`, and the file under it.
@@ -321,6 +324,15 @@ impl Store {
 
     fn close(&mut self) {
         drop(self.db.take());
+    }
+}
+
+/// A test that fails while its disk is stuck fails, and does not wait in the close for ever.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.disk.stick(false);
+        }
     }
 }
 

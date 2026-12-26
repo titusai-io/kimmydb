@@ -2637,7 +2637,7 @@ impl Engine {
             crate::checkpoint_sync::LIMITS,
         );
         let backend = crate::hold_meter::MeteredBackend::new(
-            ordered,
+            std::sync::Arc::clone(&ordered),
             lock,
             std::sync::Arc::clone(&health),
             std::sync::Arc::downgrade(&kept),
@@ -2765,6 +2765,9 @@ impl Engine {
                 crate::format::raise_schema(path, schema, &build)
             })?;
         }
+
+        // This build may write to the store, and the upgrade has had the space it asked for.
+        ordered.allocate_holes()?;
 
         // Ensure every table exists up front so that read transactions never
         // have to handle a missing table.

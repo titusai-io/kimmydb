@@ -43,6 +43,7 @@ fn letters(journal: &[Op], mut len: u64) -> String {
                 flush(&mut header, &mut pages, &mut all);
                 all.push('S');
             }
+            Op::Allocate(..) => {}
             other => panic!("no checkpoint is made here: {other:?}"),
         }
     }
@@ -153,6 +154,47 @@ fn a_file_that_grows_is_synced_before_a_header_can_name_its_length() {
     assert_eq!(text(&grown), ("+S", ""));
     let grown = store.transaction(put(1_600..4_000), |t| t.abort().unwrap());
     assert_eq!(text(&grown), ("+S", "-"));
+}
+
+/// While a checkpoint is on its way redb makes the same calls, and none of them waits but the sync
+/// of a commit. The disk gets them in the order in which it gets them without one.
+#[test]
+fn a_growth_behind_a_checkpoint_reaches_the_disk_as_without_one() {
+    let run = |behind: bool| {
+        let disk = SimDisk::default();
+        let (db, file) = open(&disk, LIMITS, CACHE).unwrap();
+        let mut store = Watched { disk: disk.clone(), db: Some(db) };
+        store.transaction(put(0..100), commit);
+        let (from, len) = (disk.calls(), disk.now().len() as u64);
+        let begin = |body: Box<dyn FnOnce(&redb::WriteTransaction)>| {
+            let txn = store.db.as_ref().unwrap().begin_write().unwrap();
+            body(&txn);
+            txn
+        };
+        let first = begin(Box::new(put(50..60)));
+        let checkpoint = behind.then(|| {
+            disk.stick(true);
+            file.next_checkpoint().unwrap().commit(first, ()).unwrap()
+        });
+        if !behind {
+            commit(begin(Box::new(put(50..60))));
+        }
+        // On this thread, which would never get further if one of these waited.
+        commit_without_a_flush(begin(Box::new(put(100..700))));
+        begin(Box::new(put(700..2_600))).abort().unwrap();
+        commit_without_a_flush(begin(Box::new(put(700..1_600))));
+        disk.stick(false);
+        commit(begin(Box::new(put(0..10))));
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.wait().unwrap();
+        }
+        let mut journal = disk.journal().split_off(from);
+        journal.retain(|op| !matches!(op, Op::WriteOut(..)));
+        letters(&journal, len)
+    };
+    let without = run(false);
+    assert_eq!(without, "HpS+S-+SHpS");
+    assert_eq!(run(true), without);
 }
 
 #[test]
