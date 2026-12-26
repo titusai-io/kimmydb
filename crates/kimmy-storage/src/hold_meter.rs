@@ -1493,14 +1493,20 @@ mod tests {
         // A test of which phase a sleep lands in, not of how fast a disk is:
         // the commit phase holds the sync of the log, and a slow runner's
         // 139 ms of one read as the work phase's sleep leaking into the
-        // commit. So the log is on a disk in memory here, and a phase holds
-        // only the sleep the test puts there and the engine's own work; the
-        // first assertion below pins that no sync that counts is in it.
+        // commit. So the log is on a disk in memory here, and the sync that
+        // redb makes when the insert has the database file grow, 5 to 20 ms
+        // of the work phase, does nothing. A phase holds only the sleep the
+        // test puts there and the engine's own work; the first assertion
+        // below pins that no sync that counts is in it.
         for phase in Phase::ALL {
             let row = eventually_attributed(|| {
                 let disk = crate::wal::tests::disk::Disk::default();
-                let hooks =
-                    crate::commit_log::in_a_test::Hooks { disk: Some(disk), ..Default::default() };
+                let lying = std::sync::atomic::AtomicBool::new(true);
+                let hooks = crate::commit_log::in_a_test::Hooks {
+                    disk: Some(disk),
+                    lying: Some(std::sync::Arc::new(lying)),
+                    ..Default::default()
+                };
                 let (engine, _dir) = crate::commit_log::in_a_test::with(hooks, fresh);
                 let coll = engine.create_collection("shop", "orders").unwrap();
                 let mut sleeps = [Duration::ZERO; Phase::COUNT];
