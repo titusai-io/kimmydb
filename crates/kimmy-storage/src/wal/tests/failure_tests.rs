@@ -6,7 +6,7 @@ use super::*;
 
 fn log_with(disk: &Disk) -> Result<(Log, Arc<StorageHealth>), WalError> {
     let health = health();
-    let base = NoLogNeeded::marked(0);
+    let base = NoLogNeeded::never_had_one();
     let prepared = prepare(Arc::new(disk.clone()), Arc::clone(&health), SMALL, STORE, base)?;
     Ok((prepared.committed(), health))
 }
@@ -116,10 +116,61 @@ fn a_full_disk_fails_the_start_and_says_what_is_needed() {
     disk.fail(Call::Allocate, 1, libc::ENOSPC);
     let health = health();
     let shape = Shape { segment_bytes: 1 << 20, ..SMALL };
-    let error = prepare(Arc::new(disk), Arc::clone(&health), shape, STORE, NoLogNeeded::marked(0))
-        .err()
-        .unwrap();
-    assert!(matches!(error, WalError::NoSpace { needed } if needed == 3 << 20), "{error}");
+    let error =
+        prepare(Arc::new(disk), Arc::clone(&health), shape, STORE, NoLogNeeded::never_had_one())
+            .err()
+            .unwrap();
+    assert!(matches!(error, WalError::NoSpace { needed, .. } if needed == 3 << 20), "{error}");
     assert!(error.to_string().contains("needs 3 MiB"), "{error}");
     assert_eq!(health.failed().unwrap().call, "wal_allocate");
+}
+
+/// The disk is asked first, and a start that finds too little room writes nothing at all. It is no
+/// failure of the storage, and the start succeeds once there is room.
+#[test]
+fn a_disk_without_room_for_the_ring_is_left_as_it_was() {
+    let disk = Disk::default();
+    disk.has_free(Some(SMALL.bytes() - 1));
+    for _ in 0..2 {
+        let health = health();
+        let base = NoLogNeeded::never_had_one();
+        let error = prepare(Arc::new(disk.clone()), Arc::clone(&health), SMALL, STORE, base).err();
+        let error = error.expect("there is no room");
+        assert!(
+            matches!(error, WalError::NoSpace { needed, free: Some(free) }
+                if needed == SMALL.bytes() && free == needed - 1),
+            "{error}"
+        );
+        assert!(disk.now().is_empty() && disk.calls().is_empty(), "nothing is written");
+        assert_eq!(health.failed(), None);
+    }
+    disk.has_free(Some(SMALL.bytes()));
+    log_with(&disk).unwrap();
+    // The ring that is there needs no more.
+    disk.has_free(Some(0));
+    log_with(&disk).unwrap();
+}
+
+/// The space went to somebody else on the way, or the disk fails: the files that were made go
+/// again, each time a start tries, and a later one succeeds.
+#[test]
+fn a_ring_that_cannot_be_made_whole_leaves_no_file() {
+    for errno in [libc::ENOSPC, libc::EDQUOT, libc::EIO] {
+        for (call, files) in [(Call::Allocate, 0..3), (Call::Sync, 0..3)] {
+            for whole in files {
+                let disk = Disk::default();
+                for _ in 0..2 {
+                    disk.fail(call, whole, errno);
+                    let error = log_with(&disk).err().expect("the start fails");
+                    let full = call == Call::Allocate && errno != libc::EIO;
+                    assert_eq!(matches!(error, WalError::NoSpace { .. }), full, "{error}");
+                    assert!(disk.now().is_empty(), "{call:?} {whole}: files are left");
+                    let kept = disk.images(disk.cuts() - 1, 8, 0);
+                    assert!(kept.iter().all(|i| i.is_empty()), "nor after a power cut");
+                }
+                disk.heal();
+                log_with(&disk).unwrap();
+            }
+        }
+    }
 }

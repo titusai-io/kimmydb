@@ -1121,7 +1121,7 @@ pub(crate) fn reconcile_after_open(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Engine;
 
@@ -2199,31 +2199,34 @@ mod tests {
         });
     }
 
-    /// The primary slot's system root raised to `order`; and for an order of 0 or 1, the page's index lowered until the page still ends
-    /// inside the file. Those are the orders the tests expect REDB to refuse (`reason_for`): a root that still fits, which this build's own
-    /// check (`check_roots`) lets through. Whether the page, twice the size at order one and so at twice the distance from the first page,
-    /// still fits at the store's own index depends on the layout (how many pages the tables a store holds took before its root, which
-    /// moved by two tables), so the fixture does not depend on it: the index is lowered to the last page of that size the file
-    /// holds, which is unused and so no valid node, and redb panics reading it (the case these tests are about). The file is NOT padded
-    /// instead: redb adjusts a file longer than its layout when it opens it, changing the store before it reads the root, and a
-    /// refusal can then no longer say that nothing in it was changed. Orders of two or more are the ones this build refuses for lying
+    /// The primary slot's system root raised to `order`; and for an order of 1, moved to a page that ends inside the file. That is the
+    /// order the tests expect REDB to refuse (`reason_for`): a root that still fits, which this build's own check (`check_roots`) lets
+    /// through. Whether the page, twice the size and so at twice the distance from the first page, fits at the store's own index, and
+    /// what is there, depends on the layout (which pages the store's commits took before its root), so the fixture does not depend on
+    /// it: it is the last page of that size the file holds that does not begin as a node does, and redb panics reading it (the case these
+    /// tests are about). A node would be read as a root without the tables redb looks for, which it answers with an error. The file is
+    /// NOT padded instead: redb adjusts a file longer than its layout when it opens it, changing the store before it reads the root, and
+    /// a refusal can then no longer say that nothing in it was changed. Orders of two or more are the ones this build refuses for lying
     /// past the end, and are left as they are. Returns the slot's offset.
-    fn set_root_order_inside_the_file(b: &mut Vec<u8>, order: u8, valid_checksum: bool) -> usize {
+    fn set_root_order_inside_the_file(b: &mut [u8], order: u8, valid_checksum: bool) -> usize {
         let primary = SLOT_OFFSETS[usize::from(b[GOD_BYTE] & PRIMARY_BIT)];
         let at = primary + SLOT_ROOTS[1].1;
         let page_number = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let len = b.len() as u64;
-        let mut change = damage::set_primary_page_order(b, order, valid_checksum).unwrap();
-        if order < 2 {
-            let mut index = page_number & 0x000F_FFFF;
-            while index > 0 && root_past_end(b.as_slice(), primary, len).is_some() {
-                index -= 1;
-                let moved = (page_number & !0x000F_FFFF) | index;
-                b[at..at + 8].copy_from_slice(&moved.to_le_bytes());
-                change = damage::set_primary_page_order(b, order, valid_checksum).unwrap();
+        if order != 1 {
+            return damage::set_primary_page_order(b, order, valid_checksum).unwrap().offset;
+        }
+        for index in (0..len / (2 * 4096)).rev() {
+            let moved = (page_number & !0x000F_FFFF) | index;
+            b[at..at + 8].copy_from_slice(&moved.to_le_bytes());
+            let change = damage::set_primary_page_order(b, order, valid_checksum).unwrap();
+            let ranges = root_ranges(b, primary).expect("format 3");
+            let page = &ranges.last().expect("a system root").0;
+            if page.end <= u128::from(len) && !matches!(b[page.start as usize], 1 | 2) {
+                return change.offset;
             }
         }
-        change.offset
+        panic!("every page of the file is a node's");
     }
 
     /// A clean store's close commits with two-phase commit, which is what makes
@@ -2314,7 +2317,9 @@ mod tests {
     /// `command.spawn()` with no [`lock_sensitive`] test running. `spawn`
     /// returns once the child has exec'd, which closes the descriptors it
     /// inherited, so the gate is released when nothing is left to inherit.
-    fn spawn_gated(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    pub(crate) fn spawn_gated(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
         let _gate = SPAWN_GATE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         command.spawn()
     }

@@ -671,10 +671,10 @@ impl TelemetryGuard {
         );
         observe!(
             f64_observable_counter,
-            "kimmy.commit_log.wait_seconds.background",
+            "kimmy.commit_log.wait_seconds.barrier",
             "s",
             "Seconds drops, retention and index builds waited for a checkpoint.",
-            |s| s.commit_log.waited_us[kimmy_storage::LogWait::Background.slot()] as f64 / 1e6
+            |s| s.commit_log.waited_us[kimmy_storage::LogWait::Barrier.slot()] as f64 / 1e6
         );
         observe!(
             f64_observable_counter,

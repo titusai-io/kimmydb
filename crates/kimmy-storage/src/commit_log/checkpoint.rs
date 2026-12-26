@@ -1,27 +1,32 @@
 //! Checkpoints (ADR-305): when one is made, who waits for one, and the last one.
 //!
 //! The database file gets what was committed since the last durable commit in one durable commit, and the log can then use
-//! that part again. No client waits for one. While one is being made the log grows and the next one covers more; only near
-//! the end of the ring, or of what is held in memory for the file, a writer lets a little time pass before it takes the
-//! writer ([`Checkpoints::make_way`]). What has no client behind it waits earlier: what it changes would only be written
-//! sooner than need be, in everybody's way.
+//! that part again. No client waits for one. While one is being made the log grows and the next one covers more.
+//!
+//! **Where the disk is slower than the writers, they wait for it before they take the writer, and all in the same way.** With
+//! the writer, everybody would wait. Each commit is charged what the disk takes for the pages it changed, by the pace the
+//! flusher sees, and whoever wants the writer next lets that time pass first ([`Checkpoints::make_way`]). Nothing is charged
+//! until half of the ring, or of what may be held in memory for the file, is in use. It makes no difference who writes: a
+//! client, a peer's entries, a purge, retention, an index build. What had to wait longer than the others would fall behind for
+//! as long as they write.
 //!
 //! A ring that is full all the same is no error: a commit that finds no room is a durable commit of the database file.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
 use super::hooks::{Broken, breaks};
-use super::load::{Load, Sums};
+use super::load::Load;
 use super::meters::{CHECKPOINT_BUCKETS_US, LogWait, Meters};
 use crate::capture::Unlogged;
 use crate::checkpoint_sync::OrderedFile;
-use crate::engine::{Engine, WriterHolder, blocking};
+use crate::engine::{Engine, blocking};
 use crate::error::{Result, StorageError};
 use crate::tables::{META, META_WAL_APPLIED, META_WAL_RUN};
+use crate::wal::SEGMENTS;
 
 /// A checkpoint is made once this much of the log was written since the last one began: what a start after a crash reads is
 /// then a small part of the ring.
@@ -33,17 +38,30 @@ const LOG_SHARE: u64 = 8;
 /// Or once it has about this much to write.
 pub(super) const DIRTY_BYTES: u64 = 64 << 20;
 
+/// Or this share of what may be held in memory for the database file, where that is less.
+const HELD_SHARE: u64 = 4;
+
 /// And in any case once nothing was committed for this long.
 pub(super) const IDLE: Duration = Duration::from_secs(5);
 
 /// From this use of the ring, or of what may be held for the database file, writers let time pass, in thousandths.
-const CROWDED: u64 = 750;
+pub(super) const CROWDED: u64 = 500;
 
-/// What a writer waits at most, where either is full.
+/// How often a transaction is charged what the disk takes for the pages it changed, where either is full, and in proportion from
+/// [`CROWDED`] on. Charged once, commits come no faster than the disk takes their pages, and that is well before the limit.
+const CHARGED: u64 = 4;
+
+/// What a writer waits at most besides, where either is full.
 const STEP: Duration = Duration::from_millis(50);
 
-/// What a transaction with no client behind it waits at most for a checkpoint. It is made then all the same.
-pub(super) const BACKGROUND: Duration = Duration::from_secs(10);
+/// The most that the writers can be behind with what they were charged, and so what one waits for that.
+const OWED: Duration = Duration::from_secs(5);
+
+/// What a transaction that is known to be a barrier waits at most for the disk to take what was committed before it.
+const BARRIER: Duration = Duration::from_secs(30);
+
+/// What a barrier may find to write besides its own rows, by the estimate.
+const LITTLE: u64 = 1 << 20;
 
 /// The checkpoints of an engine, beside its log.
 pub(crate) struct Checkpoints {
@@ -53,8 +71,13 @@ pub(crate) struct Checkpoints {
     turn: Mutex<()>,
     /// There is reason for a checkpoint, or to stop.
     due: Condvar,
-    /// One has become durable.
-    made: Condvar,
+    /// A barrier waits for one, before it takes the writer.
+    asked: AtomicBool,
+    /// When the disk will have taken what the transactions so far were charged for.
+    paid: Mutex<Instant>,
+    /// What had been written to the database file when the last checkpoint had, and since then by transactions that were
+    /// aborted.
+    written: AtomicU64,
 }
 
 impl Checkpoints {
@@ -64,7 +87,9 @@ impl Checkpoints {
             scheduled: AtomicBool::new(false),
             turn: Mutex::new(()),
             due: Condvar::new(),
-            made: Condvar::new(),
+            asked: AtomicBool::new(false),
+            paid: Mutex::new(Instant::now()),
+            written: AtomicU64::new(0),
         }
     }
 
@@ -77,74 +102,134 @@ impl Checkpoints {
         &self.file
     }
 
-    /// Tell the scheduler, if there is reason.
-    pub(super) fn after_a_commit(&self, load: &Load) {
-        if self.scheduled.load(SeqCst) && over(load, load.uncovered()) {
+    /// Whether there is reason for a checkpoint. **From where writers let time pass there always is one**, or they would wait
+    /// for what nobody has the disk do.
+    pub(super) fn is_due(&self, load: &Load) -> bool {
+        let uncovered = load.uncovered();
+        uncovered.commits > 0
+            && (uncovered.log >= LOG_BYTES.min(load.capacity() / LOG_SHARE)
+                || uncovered.dirty
+                    >= DIRTY_BYTES.min(self.file.backlog().limit as u64 / HELD_SHARE)
+                || self.used(load) >= CROWDED
+                || self.asked.load(SeqCst))
+    }
+
+    /// Tell the scheduler, if there is reason, and charge the commit, which by the estimate changed `dirty` bytes.
+    pub(super) fn after_a_commit(&self, load: &Load, dirty: u64) {
+        if !self.scheduled.load(SeqCst) {
+            return;
+        }
+        if self.is_due(load) {
             let _turn = self.turn.lock();
             self.due.notify_all();
         }
+        let over = self.used(load).saturating_sub(CROWDED).min(1000 - CROWDED);
+        if over > 0 {
+            let times = CHARGED * over * 1000 / (1000 - CROWDED);
+            let takes = self.file.time_for(load.changed(dirty).saturating_mul(times) / 1000);
+            let now = Instant::now();
+            let mut paid = self.paid.lock();
+            *paid = (*paid).max(now) + takes.min(OWED);
+            *paid = (*paid).min(now + OWED);
+        }
     }
 
-    pub(super) fn after_one_is_durable(&self) {
-        let _turn = self.turn.lock();
-        self.made.notify_all();
+    /// The bytes written to the database file since this was asked last: when a checkpoint has just written all there was.
+    pub(super) fn written_since(&self) -> u64 {
+        let now = self.file.written();
+        now.saturating_sub(self.written.swap(now, SeqCst))
+    }
+
+    /// A transaction was aborted that began when `before` bytes were written. What the storage engine wrote meanwhile to make
+    /// room for its pages is no commit's.
+    pub(super) fn aborted(&self, before: u64) {
+        self.written.fetch_add(self.file.written().saturating_sub(before), SeqCst);
     }
 
     pub(super) fn wake(&self) {
         let _turn = self.turn.lock();
         self.due.notify_all();
-        self.made.notify_all();
     }
 
-    /// Let time pass before a transaction of `holder` takes the writer, where there is reason (see the module's note).
-    /// `stopping` ends a wait. For a caller **without** the writer.
+    /// Let time pass before a transaction takes the writer, where there is reason (see the module's note), until `deadline` if
+    /// there is one. `stopping` ends the wait. Whether there is room for what the transaction will write; without any it would
+    /// wait for the disk with the writer. For a caller **without** the writer.
+    ///
+    /// Without a deadline it waits for as long as there is no room. That ends: a checkpoint is due then, or on its way
+    /// ([`Self::is_due`]).
     pub(super) fn make_way(
         &self,
         load: &Load,
         meters: &Meters,
-        holder: WriterHolder,
+        deadline: Option<Instant>,
         stopping: &dyn Fn() -> bool,
-    ) {
+    ) -> bool {
         if !self.scheduled.load(SeqCst) {
-            return;
+            return true;
         }
-        if matches!(holder, WriterHolder::Drop | WriterHolder::Retention | WriterHolder::IndexBuild)
-            && load.uncovered().dirty >= DIRTY_BYTES
-        {
-            let begun = Instant::now();
-            let until = begun + BACKGROUND;
-            blocking(|| {
-                let mut turn = self.turn.lock();
-                while load.uncovered().dirty >= DIRTY_BYTES
-                    && self.scheduled.load(SeqCst)
-                    && !stopping()
-                {
-                    if self.made.wait_until(&mut turn, until).timed_out() {
-                        break;
-                    }
-                }
-            });
-            meters.waited(LogWait::Background, begun.elapsed());
-        }
-        let pause = pause(load.log_use().max(self.held_use(load.uncovered().dirty)));
-        if !pause.is_zero() {
-            blocking(|| std::thread::sleep(pause));
-            meters.waited(LogWait::Crowded, pause);
+        // What is charged from here on is for others to wait for, or this one could wait for ever.
+        let turn = (*self.paid.lock()).max(Instant::now() + pause(self.used(load)));
+        loop {
+            let now = Instant::now();
+            let full = self.used(load) >= 1000;
+            let over = deadline.is_some_and(|deadline| now >= deadline);
+            if over || !self.scheduled.load(SeqCst) || stopping() {
+                return !full;
+            }
+            let left = if full { STEP } else { turn.saturating_duration_since(now) };
+            if left.is_zero() {
+                return true;
+            }
+            let left = deadline.map_or(left, |deadline| left.min(deadline - now));
+            sleep(left.min(STEP), meters, LogWait::Crowded);
         }
     }
 
+    /// Have the disk take what was committed so far, before a transaction that is known to be a barrier takes the writer: it has
+    /// to wait for all of that, and with the writer everybody would. What is committed meanwhile is little beside it. At most
+    /// until `end`. For a caller **without** the writer.
+    pub(super) fn make_way_for_a_barrier(
+        &self,
+        load: &Load,
+        meters: &Meters,
+        end: Option<Instant>,
+        stopping: &dyn Fn() -> bool,
+    ) {
+        let end = end.unwrap_or_else(|| Instant::now() + BARRIER);
+        let wait_while = |what: &dyn Fn() -> bool| {
+            while what() && self.scheduled.load(SeqCst) && !stopping() && Instant::now() < end {
+                sleep(STEP, meters, LogWait::Barrier);
+            }
+        };
+        // The second one covers what was committed while the first was on its way, and is short.
+        for _ in 0..2 {
+            wait_while(&|| self.file.backlog().flushing);
+            if load.uncovered().dirty < LITTLE {
+                return;
+            }
+            let commits = load.now().commits;
+            self.asked.store(true, SeqCst);
+            self.wake();
+            wait_while(&|| load.durable().commits < commits);
+        }
+    }
+
+    /// How near a commit is to waiting for the disk with the writer held, in thousandths of the way there: because the ring has
+    /// no room for its frame, or the storage engine none for its pages.
+    pub(super) fn used(&self, load: &Load) -> u64 {
+        // A segment can be used again only as a whole, so there may be no room once all but one are in use.
+        let ring = load.log_use() * SEGMENTS as u64 / (SEGMENTS as u64 - 1);
+        ring.max(self.held_use(load.changed(load.uncovered().dirty)))
+    }
+
     /// How much is held in memory for the database file, or will be by the next checkpoint, which has `dirty` bytes to write
-    /// by now, in thousandths of what may be. At the limit whatever makes the storage engine write waits, a read that finds
+    /// by now, in thousandths of what may be. The larger of the two and not their sum: the next one begins once the one on its
+    /// way has nothing held any more, and what is held besides is a part of `dirty` that came early. At the limit whatever makes the storage engine write waits, a read that finds
     /// no room in its cache too.
     pub(super) fn held_use(&self, dirty: u64) -> u64 {
         let backlog = self.file.backlog();
         dirty.max(backlog.held as u64) * 1000 / (backlog.limit as u64).max(1)
     }
-}
-
-/// Whether what no checkpoint covers is reason for one.
-fn over(load: &Load, uncovered: Sums) -> bool {
-    uncovered.log >= LOG_BYTES.min(load.capacity() / LOG_SHARE) || uncovered.dirty >= DIRTY_BYTES
 }
 
 /// What a writer waits when `thousandths` are in use: nothing until it is crowded, and then in proportion.
@@ -153,13 +238,19 @@ pub(super) fn pause(thousandths: u64) -> Duration {
     STEP * over as u32 / (1000 - CROWDED) as u32
 }
 
-/// Says that the scheduler has ended, on an unwind too, to whoever waits for it.
+/// Wait without the writer. It is counted as it goes on, because it can take long.
+fn sleep(time: Duration, meters: &Meters, why: LogWait) {
+    let begun = Instant::now();
+    blocking(|| std::thread::sleep(time));
+    meters.waited(why, begun.elapsed());
+}
+
+/// Says that the scheduler has ended, on an unwind too: nobody waits for a disk that is given nothing.
 struct Scheduled<'a>(&'a Checkpoints);
 
 impl Drop for Scheduled<'_> {
     fn drop(&mut self) {
         self.0.scheduled.store(false, SeqCst);
-        self.0.wake();
     }
 }
 
@@ -175,12 +266,12 @@ impl Engine {
         let (mut commits, mut quiet_since) = (load.now().commits, Instant::now());
         loop {
             let stopping = self.walks_stopping();
-            let uncovered = load.uncovered();
             if load.now().commits != commits {
                 (commits, quiet_since) = (load.now().commits, Instant::now());
             }
             let idle = quiet_since.elapsed() >= IDLE;
-            if uncovered.commits > 0 && (stopping || idle || over(load, uncovered)) {
+            let due = checkpoints.is_due(load);
+            if due || (load.uncovered().commits > 0 && (stopping || idle)) {
                 self.checkpoint()?;
                 quiet_since = Instant::now();
             }
@@ -189,7 +280,7 @@ impl Engine {
             }
             let mut turn = checkpoints.turn.lock();
             // Looked at again with the lock, under which every reason is told.
-            if !self.walks_stopping() && !over(load, load.uncovered()) {
+            if !self.walks_stopping() && !checkpoints.is_due(load) {
                 checkpoints.due.wait_for(&mut turn, IDLE);
             }
         }
@@ -216,6 +307,7 @@ impl Engine {
         let covers = self.log.load().now();
         let dirty = self.log.load().uncovered().dirty;
         self.log.load().started(covers);
+        self.log.checkpoints().asked.store(false, SeqCst);
         let begun = Instant::now();
         hold.commits();
         if breaks(Broken::ReleasedFirst) {
@@ -224,6 +316,7 @@ impl Engine {
             return Ok(true);
         }
         let made = blocking(|| slot.commit(txn.into_inner(), (lsn, covers)))?;
+        self.log.load().measured(dirty, self.log.checkpoints().written_since());
         drop(hold);
         let (lsn, covers) = blocking(|| made.wait())
             .map_err(|_| StorageError::Stopping(crate::StopReason::StorageFailed))?;

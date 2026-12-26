@@ -10,9 +10,10 @@
 //! - each mint is a durable write of its own for each of its commits, and shares none;
 //! - the store as a crash would leave it, copied the moment a mint returns, holds the mint and the insert that came before it.
 //!
-//! Public API only.
+//! Public API only. And read in the source of every crate: one function builds a binding, so there is one place that has to get its
+//! stamp and its commit right.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bson::doc;
@@ -266,5 +267,245 @@ fn a_crash_as_a_mint_returns_leaves_it_and_the_insert_before_it() {
                 assert!(image.resolve(DB, "orders").is_err(), "the swapped name is dropped there");
             }
         }
+    }
+}
+
+/// The name of the function a line of source begins, whatever its visibility and qualifiers: `pub`, `pub(crate)`, `pub(super)`,
+/// `pub(in path)`, then any of `const`, `async`, `unsafe` and `extern "ABI"`, then `fn`.
+fn function_named_by(code: &str) -> Option<&str> {
+    let mut rest = code;
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = match after.strip_prefix('(') {
+            Some(scope) => scope.split_once(')')?.1,
+            None => after,
+        };
+        rest = rest.strip_prefix(' ')?;
+    }
+    loop {
+        if let Some(after) =
+            ["const ", "async ", "unsafe "].iter().find_map(|q| rest.strip_prefix(q))
+        {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("extern \"") {
+            rest = after.split_once("\" ")?.1;
+        } else {
+            break;
+        }
+    }
+    let name = rest.strip_prefix("fn ")?.split(['(', '<']).next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+#[test]
+fn the_scan_reads_a_function_s_name_whatever_its_lead() {
+    for (line, name) in [
+        ("fn a(", Some("a")),
+        ("pub fn b<T>(", Some("b")),
+        ("pub(crate) fn c(", Some("c")),
+        ("pub(super) fn d(", Some("d")),
+        ("pub(in crate::engine) fn e(", Some("e")),
+        ("pub const fn f(", Some("f")),
+        ("pub(crate) async fn g(", Some("g")),
+        ("unsafe fn h(", Some("h")),
+        ("pub(crate) const unsafe fn i(", Some("i")),
+        ("pub extern \"C\" fn j(", Some("j")),
+        ("const FN: usize = 1;", None),
+        ("pub struct S {", None),
+        ("let fn_name = 1;", None),
+    ] {
+        assert_eq!(function_named_by(line), name, "{line}");
+    }
+}
+
+/// Modules the crate compiles for its own tests only, whose helpers build registers by hand.
+const TEST_ONLY_FILES: &[&str] = &["register_growth_bench.rs"];
+
+/// `(file, function, body)` for every function of `text`, a file's source as far as its first test module. A comment names the
+/// kinds too and mints nothing, so a line that begins one is left out of the body.
+fn functions_of(file: &str, text: &str) -> Vec<(String, String, String)> {
+    let end = ["#[cfg(test)]\nmod tests {", "#[cfg(test)]\npub(crate) mod tests {"]
+        .iter()
+        .filter_map(|module| text.find(module))
+        .min()
+        .unwrap_or(text.len());
+    let text = &text[..end];
+    let mut out = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        let code = line.trim_start();
+        if let Some(name) = function_named_by(code) {
+            if let Some((name, body)) = current.take() {
+                out.push((file.to_string(), name, body));
+            }
+            current = Some((name.to_string(), String::new()));
+        }
+        if let Some((_, body)) = current.as_mut()
+            && !code.starts_with("//")
+        {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some((name, body)) = current.take() {
+        out.push((file.to_string(), name, body));
+    }
+    out
+}
+
+/// Every `.rs` file under `dir` that is product source: not a file of tests or of a bench, and nothing under a `tests` directory.
+fn product_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        if path.is_dir() {
+            if file != "tests" {
+                product_files(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && !file.ends_with("_tests.rs")
+            && !file.ends_with("_bench.rs")
+            && !TEST_ONLY_FILES.contains(&file.as_str())
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// `(file, function, body)` for every function in the production source under `root`, the file named from `root`.
+fn production_functions_in(root: &Path) -> Vec<(String, String, String)> {
+    let mut files = Vec::new();
+    product_files(root, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let label = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
+        out.extend(functions_of(&label, &std::fs::read_to_string(&path).unwrap()));
+    }
+    out
+}
+
+/// What a function does that builds a binding of a name to a stage, read in its source: it makes the body of one, or it writes the
+/// entry of one, or it puts the register event of one. Whatever line it is on.
+fn builds_a_binding(body: &str) -> bool {
+    let makes_the_body =
+        body.match_indices("CollectionBind {").any(|(at, _)| !body[..at].ends_with("struct "));
+    let writes_an_entry = body.contains("ddl_entry(")
+        || body.contains("append_oplog(")
+        || body.contains("OplogEntry {");
+    makes_the_body
+        || (body.contains("OpKind::BindCollection") && writes_an_entry)
+        || (body.contains("RegisterEvent::Bind {") && body.contains("register::put("))
+}
+
+/// The one function that binds. A peer's binding is applied by others, which build none.
+const THE_BIND_FUNCTION: (&str, &str) = ("kimmy-storage/src/engine.rs", "bind_out_stage_inner");
+
+#[test]
+fn only_the_bind_function_builds_a_binding_in_any_crate() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = Vec::new();
+    for member in std::fs::read_dir(crates).unwrap() {
+        let member = member.unwrap().path();
+        let src = member.join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let name = member.file_name().unwrap().to_string_lossy().to_string();
+        for (file, function, body) in production_functions_in(&src) {
+            if builds_a_binding(&body) {
+                found.push((format!("{name}/src/{file}"), function));
+            }
+        }
+    }
+    let found: Vec<_> = found.iter().map(|(f, n)| (f.as_str(), n.as_str())).collect();
+    assert_eq!(
+        found,
+        vec![THE_BIND_FUNCTION],
+        "exactly the bind function builds a binding in the product source; a scan that finds nothing guards nothing"
+    );
+}
+
+#[test]
+fn the_scan_for_a_binding_sees_one_built_after_a_test_gated_item_and_on_any_line() {
+    let after_a_gated_item = "\
+#[cfg(test)]
+fn only_for_tests() {}
+
+fn sneaky(db: String) {
+    let bound = CollectionBind { db, name: n, physical: p };
+}
+";
+    let by_the_register = "\
+fn through_the_register(txn: &T) {
+    register::put(txn, DB, NAME, stamp, RegisterEvent::Bind { physical });
+}
+";
+    let by_an_entry = "\
+fn through_an_entry() {
+    let entry = OplogEntry { stamp, kind: OpKind::BindCollection, body };
+}
+";
+    let after_a_test_module_declared_in_its_own_file = "\
+#[cfg(test)]
+mod tests;
+
+fn sneaky(db: String) {
+    let bound = CollectionBind { db, name: n, physical: p };
+}
+";
+    for (case, text) in [
+        ("after an item gated for tests", after_a_gated_item),
+        ("through the register", by_the_register),
+        ("as an entry of its kind", by_an_entry),
+        (
+            "after a test module declared in its own file",
+            after_a_test_module_declared_in_its_own_file,
+        ),
+    ] {
+        let functions = functions_of("x.rs", text);
+        assert!(
+            functions.iter().any(|(_, _, body)| builds_a_binding(body)),
+            "{case}: the scan does not see it in {functions:?}"
+        );
+    }
+    let innocent = "\
+/// A `CollectionBind { db, name, physical }` is the body of a binding.
+pub struct CollectionBind {
+    pub db: String,
+}
+
+fn reads(entry: &OplogEntry) {
+    // OpKind::BindCollection is the kind, and `CollectionBind {` its body
+    let _ = entry.kind == OpKind::BindCollection;
+}
+
+#[cfg(test)]
+mod tests {
+    fn builds() {
+        let bound = CollectionBind { db, name, physical };
+    }
+}
+";
+    for (file, function, body) in functions_of("x.rs", innocent) {
+        assert!(
+            !builds_a_binding(&body),
+            "{file}::{function} reads or declares and builds nothing"
+        );
+    }
+    let in_a_crate_visible_test_module = "\
+fn reads(entry: &OplogEntry) {}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    fn builds() {
+        let bound = CollectionBind { db, name, physical };
+    }
+}
+";
+    for (file, function, body) in functions_of("x.rs", in_a_crate_visible_test_module) {
+        assert!(
+            !builds_a_binding(&body),
+            "{file}::{function}: a test module the crate sees is no product source"
+        );
     }
 }

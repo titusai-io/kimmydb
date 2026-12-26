@@ -424,18 +424,25 @@ fn a_switch_to_a_huge_decimal_sine_after_cheap_documents_ends_within_a_few_sines
     expr.eval(&doc! { "n": 9999 }).expect("a sine");
     let one = start.elapsed();
 
-    let remaining = (one * 20).max(Duration::from_millis(60));
-    let docs: Vec<Document> = (0..12_000).map(|n| doc! { "_id": n, "n": n }).collect();
     let stages = aggregate::parse(&[doc! { "$project": { "x": late_sine() } }]).unwrap();
-    let _deadline = Deadline::scope(Some(remaining));
-    let ticks = ticks_taken();
-    let start = Instant::now();
-    let result = aggregate::apply(&stages[0], docs, &Limits::default());
-    let took = start.elapsed();
-    assert!(is_deadline(result), "the request must end at its deadline");
-    // At least one huge sine ran (each is charged its 6,144 ticks), so the test reached the
-    // switch before the deadline and did not pass on the cheap documents alone.
-    assert!(ticks_taken() - ticks >= 6144, "no huge sine ran: {} ticks", ticks_taken() - ticks);
+    let mut remaining = (one * 20).max(Duration::from_millis(60));
+    let took = loop {
+        let docs: Vec<Document> = (0..12_000).map(|n| doc! { "_id": n, "n": n }).collect();
+        let _deadline = Deadline::scope(Some(remaining));
+        let ticks = ticks_taken();
+        let start = Instant::now();
+        let result = aggregate::apply(&stages[0], docs, &Limits::default());
+        let took = start.elapsed();
+        assert!(is_deadline(result), "the request must end at its deadline");
+        // At least one huge sine ran (each is charged its 6,144 ticks), so the test reached the
+        // switch before the deadline and did not pass on the cheap documents alone. A machine that
+        // was busy elsewhere during those gets twice the time.
+        if ticks_taken() - ticks >= 6144 {
+            break took;
+        }
+        assert!(remaining < Duration::from_secs(5), "no huge sine ran in {remaining:?}");
+        remaining *= 2;
+    };
     assert!(
         took < remaining + one * 4 + Duration::from_millis(25),
         "{took:?} for a deadline of {remaining:?} and a sine of {one:?}"

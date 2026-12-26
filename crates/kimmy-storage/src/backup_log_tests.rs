@@ -155,6 +155,8 @@ fn a_start_beside_the_log_of_another_store_is_refused() {
     let coll = e.create_collection("shop", "orders").unwrap();
     e.insert(&coll, doc! { "_id": 1i64 }).unwrap();
     restore(&file(fresh.path()), &mut backup(&e).as_slice()).unwrap();
+    // The restored store has not been opened, and has never named a run.
+    let says = "holds commits that the database file does not have, from commit";
     for wiped in [false, true] {
         let target = tempfile::tempdir().unwrap();
         crate::faults::copy_a_live_store(&file(dir.path()), &file(target.path()));
@@ -170,7 +172,7 @@ fn a_start_beside_the_log_of_another_store_is_refused() {
             let Err(StorageError::RefusedStore { why, .. }) = &opened else {
                 panic!("wiped: {wiped}, attempt {attempt}: {:?}", opened.map(drop))
             };
-            assert!(why.contains("only in a log that the database file does not name"), "{why}");
+            assert!(why.contains(says), "wiped: {wiped}: {why}");
         }
     }
 }

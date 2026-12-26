@@ -17,17 +17,29 @@ macro_rules! remedy {
     };
 }
 
+/// What else a log that is not this store's can have beside it. A graph is known by how many vectors
+/// it holds, and not by which.
+macro_rules! graphs {
+    () => {
+        "An hnsw directory that is left from the store of that log has to be moved with it, or \
+         vector searches can be wrong."
+    };
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum WalError {
     /// A call to the filesystem failed while the log was read or prepared.
     #[error("the commit log's file {file}: {call} failed: {source}")]
     Io { call: &'static str, file: String, source: io::Error },
 
+    /// Asked before anything is written where the system says how much is free, or met on the way.
     #[error(
-        "there is no room for the commit log: it needs {} MiB in the data directory",
-        needed.div_ceil(1 << 20)
+        "there is no room for the commit log: it needs {} MiB in the data directory{}. Nothing of \
+         it was left behind and no data was changed. Free the space and start again",
+        needed.div_ceil(1 << 20),
+        free.map(|free| format!(", and {} MiB are free", free >> 20)).unwrap_or_default()
     )]
-    NoSpace { needed: u64 },
+    NoSpace { needed: u64, free: Option<u64> },
 
     /// The frame may be on the disk or not, and the next start may apply it.
     #[error("the commit log failed, so it is not known whether this commit is kept: {0}")]
@@ -107,14 +119,41 @@ pub(crate) enum WalError {
     )]
     Damaged { lsn: u64, file: String, offset: u64 },
 
-    /// No frame and no damaged one: a barrier's number, or a frame damaged past recognition. Or the
-    /// database file names no run, and the log holds commits after the ones in it.
+    /// No frame and no damaged one: a barrier's number, or a frame damaged past recognition.
     #[error(
-        "commit {lsn} was on the disk and is neither in the commit log nor in the database file, \
-         or only in a log that the database file does not name. Either the database file has lost its last commits, or is an older copy, or the log is \
+        "commit {lsn} was on the disk and is neither in the commit log nor in the database file. \
+         Either the database file has lost its last commits, or is an older copy, or the log is \
          damaged. {}", remedy!()
     )]
     MissingCommit { lsn: u64 },
+
+    /// The database file names no run, and the log in `dir` holds more than such a file leaves.
+    /// Mostly somebody put an older copy of the file back, and then the log is in the way. But it
+    /// can be the only place of what was written after the copy was made, so whether to go on
+    /// without it is not decided here.
+    #[error(
+        "the database file says that it needs no commit log, and the one beside it, {dir}, holds \
+         commits that the database file does not have, from commit {lsn} on. Nothing was changed. \
+         If the database file is an older copy that was put back, this log belongs to the one that \
+         was here before, and can be the only place of writes that were acknowledged since the \
+         copy was made: move {dir} aside, do not delete it, and start again. {} The older \
+         copy needs its own kimmy.format beside it. If no copy was put back, the database file has lost \
+         its last commits: start this member on an empty data directory and let it take the data \
+         from its peers, or restore a backup", graphs!()
+    )]
+    NotItsLog { dir: String, lsn: u64 },
+
+    /// The database file names no run and was not used with the log in `dir`. Which commits that one
+    /// has cannot be compared: each store counts its own, and each copy of a store from where it
+    /// was copied.
+    #[error(
+        "the commit log beside the database file, {dir}, is not the one that this database file \
+         was used with. It is of another store, or of another copy of this one, and can be the \
+         only place of writes that were acknowledged there. Nothing was changed: move {dir} aside, \
+         do not delete it, and start again. It belongs beside the database file that it was \
+         written with. {}", graphs!()
+    )]
+    NotThisCopysLog { dir: String },
 }
 
 impl From<WalError> for StorageError {
@@ -138,6 +177,8 @@ impl From<WalError> for StorageError {
             | WalError::Missing
             | WalError::OtherRun
             | WalError::OtherStore
+            | WalError::NotItsLog { .. }
+            | WalError::NotThisCopysLog { .. }
             | WalError::SegmentMissing { .. }
             | WalError::SegmentStale { .. } => refused(RefusedKind::Other),
         }

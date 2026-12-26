@@ -31,6 +31,7 @@ use crate::health::StorageHealth;
 /// What a log holds after the last commit of the database file.
 pub(crate) struct Recovered<'a> {
     health: &'a StorageHealth,
+    owner: (StoreId, RunId),
     segments: Vec<Segment>,
     frames: Vec<Found>,
     last_lsn: u64,
@@ -167,13 +168,18 @@ pub(crate) fn recover<'a>(
         offset: b.offset,
     });
     frames.retain(|f| f.header.lsn > applied);
-    Ok(Recovered { health, segments, frames, last_lsn, torn })
+    Ok(Recovered { health, owner: (*store, *run), segments, frames, last_lsn, torn })
 }
 
 impl Recovered<'_> {
     /// The last commit of the store, once the frames are applied.
     pub(crate) fn last_lsn(&self) -> u64 {
         self.last_lsn
+    }
+
+    /// The store and the run of this log.
+    pub(super) fn owner(&self) -> (StoreId, RunId) {
+        self.owner
     }
 
     /// How many frames there are to apply.

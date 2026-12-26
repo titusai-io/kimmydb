@@ -18,11 +18,10 @@ pub const CHECKPOINT_BUCKETS_US: [u64; 10] =
 /// Why a write took time for the log or for a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogWait {
-    /// The ring, or what may be held in memory for the database file, was filling up, and the write was held back so that
-    /// the checkpoint could catch up.
+    /// The disk was behind with what was committed, and a transaction let time pass before it took the writer.
     Crowded,
-    /// A drop, a retention pass or an index build waited for a checkpoint before its next step.
-    Background,
+    /// An index build or drop had the disk take what was committed so far, before it took the writer.
+    Barrier,
     /// The commit found no room in the ring, or the database file has no space of its own on the disk, and the commit was made
     /// durable in the database file while the writer was held.
     NoRoom,
@@ -31,13 +30,13 @@ pub enum LogWait {
 }
 
 impl LogWait {
-    pub const ALL: [Self; 4] = [Self::Crowded, Self::Background, Self::NoRoom, Self::Memory];
+    pub const ALL: [Self; 4] = [Self::Crowded, Self::Barrier, Self::NoRoom, Self::Memory];
     pub const COUNT: usize = Self::ALL.len();
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Crowded => "crowded",
-            Self::Background => "background",
+            Self::Barrier => "barrier",
             Self::NoRoom => "no_room",
             Self::Memory => "memory",
         }

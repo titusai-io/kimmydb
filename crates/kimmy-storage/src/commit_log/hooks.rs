@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::checkpoint_sync::{LIMITS, Limits};
 use crate::wal::{RealDir, Shape, WalDir};
 
 /// The ring of a build for tests, small enough that a test goes round it. [`FULL_SIZE`] gives it the size of a build that
@@ -41,6 +42,15 @@ pub(super) fn directory(database: &Path) -> Arc<dyn WalDir> {
     Arc::new(RealDir::new(super::directory(database)))
 }
 
+/// The sizes of what is held for the database file.
+pub(crate) fn limits() -> Limits {
+    #[cfg(test)]
+    if let Some(held) = in_a_test::now().held {
+        return Limits { held, ..LIMITS };
+    }
+    LIMITS
+}
+
 /// A rule that a test breaks to see that it is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Broken {
@@ -71,7 +81,8 @@ pub(crate) mod in_a_test {
 
     use std::io;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+    use std::time::Duration;
 
     use redb::Database;
 
@@ -89,14 +100,22 @@ pub(crate) mod in_a_test {
         pub(crate) room: Option<Arc<AtomicU64>>,
         /// While it is set, a sync of the database file does not return.
         pub(crate) stuck: Option<Arc<AtomicBool>>,
+        /// The disk of the database file is one that seeks: every write to it takes this long, once it is sent to the disk.
+        pub(crate) seeks: Option<Duration>,
+        /// How much is held in memory for the database file, instead of what a build that ships holds.
+        pub(crate) held: Option<usize>,
+        /// While it is set, a sync of the database file does nothing and says that it was done.
+        pub(crate) lying: Option<Arc<AtomicBool>>,
+        /// A commit whose append was made is refused by the database file.
+        pub(crate) refused: bool,
         pub(crate) broken: Option<Broken>,
         pub(crate) watch: Option<Rc<dyn Watch>>,
     }
 
     /// What a test is told.
     pub(crate) trait Watch {
-        /// The database file is synced, first of all, at an open. Not told where that is left out.
-        fn synced_at_open(&self) {}
+        /// redb has opened the database file, and nothing of the log was looked at.
+        fn opened(&self) {}
         /// Every row of the log is written, and the commit that holds them is not made. An error is the disk's.
         fn before_the_mark(&self) -> std::io::Result<()> {
             Ok(())
@@ -119,12 +138,22 @@ pub(crate) mod in_a_test {
         journal: Option<Disk>,
         room: Option<Arc<AtomicU64>>,
         stuck: Option<Arc<AtomicBool>>,
+        seeks: Option<Duration>,
+        /// The writes that were not sent to the disk yet.
+        unsent: AtomicU32,
+        lying: Option<Arc<AtomicBool>>,
     }
 
     impl OnDisk {
         pub(crate) fn new(real: RealFile) -> Self {
-            let Hooks { disk, room, stuck, .. } = now();
-            Self { real, journal: disk, room, stuck }
+            let Hooks { disk, room, stuck, seeks, lying, .. } = now();
+            Self { real, journal: disk, room, stuck, seeks, unsent: AtomicU32::new(0), lying }
+        }
+
+        fn seek(&self) {
+            if let Some(seek) = self.seeks {
+                std::thread::sleep(seek * self.unsent.swap(0, SeqCst));
+            }
         }
 
         fn short_of(&self, to: u64) -> u64 {
@@ -151,6 +180,7 @@ pub(crate) mod in_a_test {
             if self.short_of(offset + data.len() as u64) > 0 {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
+            self.unsent.fetch_add(1, SeqCst);
             self.tell(|disk| disk.write_the_store(offset, data));
             self.real.write(offset, data)
         }
@@ -169,14 +199,19 @@ pub(crate) mod in_a_test {
 
         fn sync(&self) -> io::Result<()> {
             while self.stuck.as_ref().is_some_and(|stuck| stuck.load(SeqCst)) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
+            if self.lying.as_ref().is_some_and(|lying| lying.load(SeqCst)) {
+                return Ok(());
+            }
+            self.seek();
             self.real.sync()?;
             self.tell(Disk::sync_the_store);
             Ok(())
         }
 
         fn write_out(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.seek();
             self.real.write_out(offset, len)
         }
 
@@ -203,6 +238,15 @@ pub(crate) mod in_a_test {
         }
         let _before = Before(NOW.replace(hooks));
         f()
+    }
+
+    /// The commit to the database file of what the log has.
+    pub(crate) fn land(txn: crate::capture::Txn) -> Result<(), redb::CommitError> {
+        if now().refused {
+            let refused = redb::StorageError::Io(io::Error::other("refused by a test"));
+            return Err(redb::CommitError::Storage(refused));
+        }
+        txn.commit()
     }
 
     pub(crate) fn watch(tell: impl FnOnce(&dyn Watch)) {

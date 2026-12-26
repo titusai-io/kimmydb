@@ -12,7 +12,6 @@ use super::meters::{LOG_APPEND_BUCKETS_US, LogWait, Meters};
 use super::open::applied_in;
 use crate::capture::{Barrier, Captured, Payload, Txn};
 use crate::checkpoint_sync::OrderedFile;
-use crate::engine::WriterHolder;
 use crate::error::{Result, StorageError};
 use crate::health::StorageHealth;
 use crate::tables::{META, META_WAL_APPLIED};
@@ -120,6 +119,9 @@ impl CommitLog {
     /// Commit to the database file what the log has.
     fn land(&self, txn: Txn, lsn: u64, payload: &Payload) -> Result<()> {
         let appended = Appended(&self.health);
+        #[cfg(test)]
+        let landed = super::in_a_test::land(txn);
+        #[cfg(not(test))]
         let landed = txn.commit();
         if let Err(e) = landed {
             appended.failed(&e.to_string());
@@ -129,8 +131,8 @@ impl CommitLog {
         }
         appended.landed();
         visible(lsn);
-        self.load.add(payload);
-        self.checkpoints.after_a_commit(&self.load);
+        let dirty = self.load.add(payload);
+        self.checkpoints.after_a_commit(&self.load, dirty);
         Ok(())
     }
 
@@ -156,7 +158,7 @@ impl CommitLog {
         }
         visible(lsn);
         self.load.covered(self.load.now());
-        self.checkpoints.after_one_is_durable();
+        self.checkpoints.written_since();
         Ok(())
     }
 
@@ -164,7 +166,6 @@ impl CommitLog {
     pub(super) fn covered(&self, lsn: u64, sums: Sums) {
         self.log.release(lsn);
         self.load.covered(sums);
-        self.checkpoints.after_one_is_durable();
     }
 
     /// Append a frame that says of itself what it is told to.
@@ -191,8 +192,23 @@ impl CommitLog {
     }
 
     /// See [`Checkpoints::make_way`].
-    pub(crate) fn make_way(&self, holder: WriterHolder, stopping: &dyn Fn() -> bool) {
-        self.checkpoints.make_way(&self.load, &self.meters, holder, stopping);
+    pub(crate) fn make_way(&self, deadline: Option<Instant>, stopping: &dyn Fn() -> bool) -> bool {
+        self.checkpoints.make_way(&self.load, &self.meters, deadline, stopping)
+    }
+
+    /// See [`Checkpoints::make_way_for_a_barrier`].
+    pub(crate) fn make_way_for_a_barrier(&self, end: Option<Instant>, stopping: &dyn Fn() -> bool) {
+        self.checkpoints.make_way_for_a_barrier(&self.load, &self.meters, end, stopping);
+    }
+
+    /// The bytes written to the database file so far, for [`Self::aborted`].
+    pub(crate) fn written(&self) -> u64 {
+        self.checkpoints.file().written()
+    }
+
+    /// See [`Checkpoints::aborted`].
+    pub(crate) fn aborted(&self, before: u64) {
+        self.checkpoints.aborted(before);
     }
 
     /// The node has been told to stop.

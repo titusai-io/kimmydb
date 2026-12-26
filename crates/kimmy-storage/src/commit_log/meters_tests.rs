@@ -11,7 +11,6 @@ use kimmy_core::DocId;
 use super::in_a_test::{Hooks, with};
 use super::meters::{CommitLogReading, LogWait};
 use crate::Engine;
-use crate::engine::WriterHolder;
 use crate::faults::copy_a_live_store;
 use crate::log_capture::logged;
 use crate::meta::CollectionMeta;
@@ -154,34 +153,26 @@ fn a_write_held_back_says_for_what() {
         until("the thread starts", || e.log.checkpoints().scheduled());
         until("a quiet store", || e.commit_log_reading().uncovered_bytes == 0);
         let disk = Stuck::on(&stuck);
-        for id in 0..16 {
+        for id in 0..10 {
             insert(e, &coll, id, 200_000);
         }
         let begun = e.commit_log_reading();
-        assert!(begun.uncovered_bytes > 3 << 20, "premise: over three quarters of the ring");
-        assert_eq!(waited(&begun, LogWait::Background), 0, "a client's write");
+        assert!(
+            begun.uncovered_bytes > 3 << 19,
+            "premise: over half of what the ring has room for"
+        );
+        assert_eq!(waited(&begun, LogWait::Barrier), 0, "a client's write");
         assert_eq!(waited(&begun, LogWait::NoRoom), waited(&before, LogWait::NoRoom));
         let crowded = waited(&begun, LogWait::Crowded);
-        e.log.make_way(WriterHolder::Write, &|| false);
+        assert!(e.log.make_way(None, &|| false), "there is room");
         let read = e.commit_log_reading();
         assert!(waited(&read, LogWait::Crowded) > crowded);
 
-        // Rows enough for the next checkpoint: the retention pass waits for it, and until the node stops.
-        let mut id = 0;
-        while e.log.load().uncovered().dirty < super::checkpoint::DIRTY_BYTES {
-            e.log.load().add(&crate::capture::Payload { bytes: vec![0; 64], items: 1_000 });
-            id += 1;
-            assert!(id < 1_000);
-        }
+        // The checkpoint on its way cannot end, and an index build waits for it, for as long as it may.
         let begun = Instant::now();
-        // UNSUPERVISED: it ends by itself, and the scope waits for it.
-        s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(50));
-            e.log.wake();
-        });
-        e.log.make_way(WriterHolder::Retention, &|| begun.elapsed() > Duration::from_millis(40));
+        e.log.make_way_for_a_barrier(Some(begun + Duration::from_millis(60)), &|| false);
         let read = e.commit_log_reading();
-        assert!(waited(&read, LogWait::Background) >= 40_000, "{read:?}");
+        assert!(waited(&read, LogWait::Barrier) >= 60_000, "{read:?}");
         drop(disk);
         e.stop_walks();
         keeps.join().unwrap().unwrap();

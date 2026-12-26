@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 
 use bson::doc;
 
-use super::checkpoint::{BACKGROUND, DIRTY_BYTES, IDLE, pause};
+use super::checkpoint::{CROWDED, DIRTY_BYTES, IDLE, pause};
+use super::hooks::SMALL;
 use super::in_a_test::{Hooks, with};
 use crate::Engine;
 use crate::engine::WriterHolder;
+use crate::error::StorageError;
 use crate::faults::copy_a_live_store;
 use crate::meta::CollectionMeta;
+use crate::tables::META;
+use crate::wal::Shape;
 
 fn file(dir: &Path) -> PathBuf {
     dir.join("kimmy.redb")
@@ -45,6 +49,148 @@ fn scheduled(hooks: Hooks, f: impl FnOnce(&Arc<Engine>, &CollectionMeta)) {
     keeps.join().unwrap().unwrap();
     assert_eq!(e.log.load().uncovered().commits, 0, "the last one is made at the stop");
     assert_eq!(e.log.load().log_use(), 0, "and lets the log go");
+}
+
+/// A build that is refused writes many pages, which are no commit's. If they counted as the commits' own, every one after it
+/// would be charged a multiple of what it changes.
+#[test]
+fn what_an_aborted_transaction_wrote_is_not_charged_to_the_commits_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = Hooks { shape: Some(Shape::default()), ..Default::default() };
+    let e = with(hooks, || Engine::open_with_cache(&file(dir.path()), Some(4 << 20)).unwrap());
+    let coll = e.create_collection("shop", "orders").unwrap();
+    let load = |from: i64| {
+        for from in (from..from + 2_000).step_by(100) {
+            let docs = (from..from + 100).map(|n| {
+                doc! { "_id": n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64), "pad": "x".repeat(300) }
+            });
+            e.insert_many(&coll, docs.collect()).unwrap();
+        }
+        assert!(e.log.load().uncovered().dirty > 8 << 20, "premise: enough to measure");
+        e.checkpoint().unwrap();
+        e.log.load().changed(1000)
+    };
+    let before = load(0);
+    for by_a_drop in [true, false] {
+        let written = e.log.written();
+        let txn = e.begin_write(WriterHolder::IndexBuild).unwrap();
+        txn.hold_as_barrier(crate::capture::Barrier::IndexBuild);
+        {
+            let mut table = txn.open_table(META).unwrap();
+            for n in 0..4_000 {
+                table.insert(format!("test-{n}").as_str(), [7; 8 << 10].as_slice()).unwrap();
+            }
+        }
+        assert!(e.log.written() - written > 16 << 20, "premise: its pages did not fit in memory");
+        if by_a_drop {
+            drop(txn)
+        } else {
+            txn.abort().unwrap()
+        }
+        let after = load(if by_a_drop { 2_000 } else { 4_000 });
+        assert!(after <= 2 * before.max(1000), "{before} thousandths before, and {after} after it");
+    }
+}
+
+/// Writers wait for the disk only while somebody has it do something: from where they let time pass a checkpoint is due,
+/// whatever the estimate of the pages says.
+#[test]
+fn a_checkpoint_is_due_whenever_writers_let_time_pass() {
+    for (thousandths, holds) in [(100_000, true), (1_000, true), (10, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = Hooks { held: Some(16 << 20), ..Default::default() };
+        let hooks = Hooks { shape: Some(Shape::default()), ..hooks };
+        let e = with(hooks, || Engine::open(&file(dir.path())).unwrap());
+        let coll = e.create_collection("shop", "orders").unwrap();
+        e.checkpoint().unwrap();
+        let load = e.log.load();
+        for _ in 0..40 {
+            load.measured(8 << 20, (8 << 20) * thousandths / 1000);
+        }
+        let mut waits = false;
+        for from in 0..40 {
+            let docs = (0..100).map(|n| doc! { "_id": from * 100 + n, "v": 1 });
+            e.insert_many(&coll, docs.collect()).unwrap();
+            let used = e.log.checkpoints().used(load);
+            waits |= used > CROWDED;
+            assert!(used < CROWDED || e.log.checkpoints().is_due(load), "{thousandths}: {used}");
+        }
+        assert!(load.uncovered().dirty > 16 << 20, "premise: by the rows alone it is full");
+        // A purge changes few pages for many rows, and is charged for the pages.
+        assert_eq!(waits, holds, "{thousandths} thousandths");
+        assert!(e.checkpoint().unwrap());
+        assert!(!e.log.checkpoints().is_due(load), "nothing is left to write");
+    }
+}
+
+/// An estimate that is far too high slows nobody down for long: it is measured again by every checkpoint.
+#[test]
+fn an_estimate_that_is_far_too_high_does_not_last() {
+    let hooks = Hooks { held: Some(16 << 20), ..Default::default() };
+    scheduled(Hooks { shape: Some(Shape::default()), ..hooks }, |e, coll| {
+        until("a quiet store", 4 * IDLE, || e.log.load().uncovered().commits == 0);
+        let load = e.log.load();
+        load.measured(8 << 20, 800 << 20);
+        assert_eq!(load.changed(1000), 100_000);
+        let begun = Instant::now();
+        let mut id = 0;
+        while load.changed(1000) > 5_000 {
+            let before = Instant::now();
+            insert(e, coll, id, 300);
+            id += 1;
+            // The wait for a store to be quiet is what they would need if none were due.
+            assert!(before.elapsed() < IDLE / 2, "document {id} took {:?}", before.elapsed());
+            assert!(begun.elapsed() < 6 * IDLE, "after {id} documents: {}", load.changed(1000));
+        }
+    });
+}
+
+/// An index build waits for the disk for a part of the time that its request has, and then takes the writer all the same. What
+/// it waits is no step of the class that asks.
+#[test]
+fn a_barrier_leaves_its_request_time_for_the_writer() {
+    use crate::class_step::{ClassCell, Phase, StepClock, scope};
+    let stuck = Arc::new(AtomicBool::new(false));
+    scheduled(Hooks { stuck: Some(Arc::clone(&stuck)), ..Default::default() }, |e, coll| {
+        a_checkpoint_gets_stuck(e, coll, &stuck);
+        let cell = ClassCell::leak(
+            Arc::new(crate::class_step::MonotonicClock::new()) as Arc<dyn StepClock>
+        );
+        cell.set_phase(Phase::Local);
+        let budget = Duration::from_secs(6);
+        let begun = Instant::now();
+        std::thread::scope(|threads| {
+            let asks = threads.spawn(|| {
+                let asks = crate::engine::with_write_wait_budget(budget, async {
+                    e.begin_write_of_a_barrier(WriterHolder::IndexBuild).map(drop)
+                });
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(scope(cell, asks))
+            });
+            until("the class waits at the writer", budget / 2, || {
+                cell.phase() == Phase::WriterGate
+            });
+            asks.join().unwrap().unwrap();
+        });
+        let took = begun.elapsed();
+        assert!(took >= budget / 2, "premise: it waited for the disk: {took:?}");
+        assert!(took < budget * 7 / 8, "it left its request no time: {took:?} of {budget:?}");
+        assert_eq!(cell.phase(), Phase::Local);
+        stuck.store(false, SeqCst);
+    });
+}
+
+/// Have a checkpoint of one small write on its way to a disk that does not end it while `stuck` is set. The write comes before
+/// that: the first one after a checkpoint can make the file longer, and with no checkpoint on its way it syncs that itself.
+fn a_checkpoint_gets_stuck(e: &Engine, coll: &CollectionMeta, stuck: &AtomicBool) {
+    until("a quiet store", 4 * IDLE, || {
+        e.log.load().log_use() == 0 && !e.log.checkpoints().file().backlog().flushing
+    });
+    insert(e, coll, -1, 10);
+    stuck.store(true, SeqCst);
+    until("a checkpoint begins", 4 * IDLE, || e.log.checkpoints().file().backlog().flushing);
 }
 
 #[test]
@@ -80,13 +226,11 @@ fn a_quiet_store_gets_its_checkpoint_after_a_while_and_no_second_one() {
 fn no_client_waits_for_a_checkpoint_and_none_is_begun_beside_one() {
     let stuck = Arc::new(AtomicBool::new(false));
     scheduled(Hooks { stuck: Some(Arc::clone(&stuck)), ..Default::default() }, |e, coll| {
-        until("a quiet store", 4 * IDLE, || e.log.load().uncovered().commits == 0);
-        stuck.store(true, SeqCst);
+        a_checkpoint_gets_stuck(e, coll, &stuck);
         for id in 0..6 {
             insert(e, coll, id, 100_000);
         }
         let flushing = || e.log.checkpoints().file().backlog().flushing;
-        until("a checkpoint begins", IDLE, flushing);
         let used = e.log.load().log_use();
         let begun = Instant::now();
         for id in 10..60 {
@@ -105,13 +249,17 @@ fn no_client_waits_for_a_checkpoint_and_none_is_begun_beside_one() {
     });
 }
 
-/// What has no client behind it waits while there is much to write, until a checkpoint is made or the node stops.
+/// Much to write is no reason to wait as long as there is room for it, whoever wants the writer.
 #[test]
-fn retention_a_purge_and_an_index_build_wait_for_a_checkpoint_and_a_client_does_not() {
+fn nobody_waits_for_a_checkpoint_while_there_is_room() {
     let stuck = Arc::new(AtomicBool::new(false));
-    scheduled(Hooks { stuck: Some(Arc::clone(&stuck)), ..Default::default() }, |e, coll| {
-        until("a quiet store", 4 * IDLE, || e.log.load().uncovered().commits == 0);
-        stuck.store(true, SeqCst);
+    let hooks = Hooks {
+        stuck: Some(Arc::clone(&stuck)),
+        shape: Some(Shape::default()),
+        ..Default::default()
+    };
+    scheduled(hooks, |e, coll| {
+        a_checkpoint_gets_stuck(e, coll, &stuck);
         // The first of these are in the checkpoint that is stuck, and enough of them come after it.
         let mut id = 0;
         while !e.log.checkpoints().file().backlog().flushing
@@ -122,32 +270,117 @@ fn retention_a_purge_and_an_index_build_wait_for_a_checkpoint_and_a_client_does_
             id += 1;
             assert!(id < 1_000, "premise: there is much to write");
         }
-        for holder in [WriterHolder::Write, WriterHolder::Bulk, WriterHolder::Replication] {
+        for holder in [
+            WriterHolder::Write,
+            WriterHolder::Bulk,
+            WriterHolder::Replication,
+            WriterHolder::Drop,
+            WriterHolder::Retention,
+            WriterHolder::IndexBuild,
+        ] {
             let begun = Instant::now();
-            e.log.make_way(holder, &|| false);
+            drop(e.begin_write(holder).unwrap());
             assert!(begun.elapsed() < Duration::from_secs(1), "{holder:?} waits for nothing");
         }
-        let background = [WriterHolder::Drop, WriterHolder::Retention, WriterHolder::IndexBuild];
-        let went_on = AtomicUsize::new(0);
+        stuck.store(false, SeqCst);
+    });
+}
+
+/// Where there is no room, a request gives up when its time is over, and the writer is free all that while. A stop ends the wait.
+#[test]
+fn a_write_that_finds_no_room_waits_without_the_writer_and_gives_up_in_time() {
+    let stuck = Arc::new(AtomicBool::new(false));
+    scheduled(Hooks { stuck: Some(Arc::clone(&stuck)), ..Default::default() }, |e, coll| {
+        a_checkpoint_gets_stuck(e, coll, &stuck);
+        let mut id = 0;
+        while e.log.load().log_use() < 750 {
+            insert(e, coll, id, 100_000);
+            id += 1;
+            assert!(id < 100, "premise: the ring is full but for a segment");
+        }
+        let held = e.writer_gate_acquisitions();
+        let budget = Duration::from_millis(300);
+        let begun = Instant::now();
+        let refused = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+            crate::engine::with_write_wait_budget(budget, async {
+                e.begin_write(WriterHolder::Write).err()
+            }),
+        );
+        assert!(matches!(refused, Some(StorageError::WriterBusy { .. })), "{refused:?}");
+        assert!(begun.elapsed() >= budget && begun.elapsed() < 10 * budget);
+        assert_eq!(
+            e.writer_gate_acquisitions(),
+            held,
+            "it did not take the writer to wait with it"
+        );
+
+        let begun = Instant::now();
+        assert!(!e.log.make_way(None, &|| true));
+        assert!(begun.elapsed() < budget, "a stop ends the wait");
+        stuck.store(false, SeqCst);
+        assert!(e.log.make_way(None, &|| false), "there is room once the checkpoint is durable");
+        insert(e, coll, id, 100);
+    });
+}
+
+/// Writers that are faster than the disk wait for it, and not with the writer. If they did, one of them would hold it for as
+/// long as the disk takes for all that is held in memory, or for what the ring has.
+#[test]
+fn a_disk_that_is_slower_than_the_writers_does_not_make_anybody_hold_the_writer() {
+    // The 16 MiB that may be held take it 6 s.
+    let hooks = Hooks {
+        seeks: Some(Duration::from_micros(1500)),
+        held: Some(16 << 20),
+        shape: Some(Shape { segment_bytes: 4 << 20, ..SMALL }),
+        ..Default::default()
+    };
+    scheduled(hooks, |e, coll| {
+        let ends = Instant::now() + Duration::from_secs(12);
+        let written = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for holder in background {
-                let went_on = &went_on;
+            for writer in 0..4i64 {
+                let written = &written;
                 scope.spawn(move || {
-                    e.log.make_way(holder, &|| false);
-                    went_on.fetch_add(1, SeqCst);
+                    let mut n = writer;
+                    while Instant::now() < ends {
+                        let docs = (0..200).map(|_| {
+                            n += 4;
+                            // Every document is on a page of its own.
+                            doc! { "_id": n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64), "pad": "x".repeat(300) }
+                        });
+                        e.insert_many(coll, docs.collect()).unwrap();
+                        written.fetch_add(200, SeqCst);
+                    }
                 });
             }
-            // One that is told to stop goes on by itself.
-            let begun = Instant::now();
-            scope.spawn(move || {
-                e.log.make_way(WriterHolder::Drop, &|| true);
-                assert!(begun.elapsed() < BACKGROUND / 2, "a stop ends the wait");
-            });
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(went_on.load(SeqCst), 0, "each of {background:?} waits");
-            stuck.store(false, SeqCst);
-            until("they go on", BACKGROUND - Duration::from_secs(2), || went_on.load(SeqCst) == 3);
         });
+        let longest = e.writer_hold_max();
+        println!("{} documents, and the longest hold was {longest:?}", written.load(SeqCst));
+        assert!(e.log.checkpoints().file().written() > 16 << 20, "premise: more than may be held");
+        assert!(longest < Duration::from_secs(1), "the writer was held for {longest:?}");
+    });
+}
+
+/// An index build is a durable commit of the database file, which has to wait for everything before it.
+#[test]
+fn a_commit_that_waits_for_the_disk_waits_without_the_writer_first() {
+    let hooks = Hooks { seeks: Some(Duration::from_millis(5)), ..Default::default() };
+    scheduled(Hooks { shape: Some(Shape::default()), ..hooks }, |e, coll| {
+        e.create_collection("shop", "empty").unwrap();
+        let flushing = || e.log.checkpoints().file().backlog().flushing;
+        for from in (0i64..).step_by(200).take_while(|_| !flushing()) {
+            let docs = (from..from + 200)
+                .map(|n| doc! { "_id": n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64), "pad": "x".repeat(300) });
+            e.insert_many(coll, docs.collect()).unwrap();
+        }
+        let before = e.writer_hold_max();
+        let begun = Instant::now();
+        e.create_index("shop", "empty", vec![kimmy_core::IndexField::ascending("v")], false, None)
+            .unwrap();
+        let (took, longest) = (begun.elapsed(), e.writer_hold_max());
+        println!("the index took {took:?}, the longest hold {longest:?}, and {before:?} before it");
+        assert!(took > Duration::from_secs(1), "premise: it waited for the disk: {took:?}");
+        assert!(longest < took / 4, "the writer was held for {longest:?} of {took:?}");
     });
 }
 

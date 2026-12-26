@@ -842,6 +842,8 @@ mod gate_cell {
         acquired: std::sync::atomic::AtomicU64,
         #[cfg(test)]
         offered: std::sync::atomic::AtomicU64,
+        #[cfg(test)]
+        waiting: std::sync::atomic::AtomicU64,
     }
 
     /// What the gate's mutex guards.
@@ -862,11 +864,18 @@ mod gate_cell {
                 acquired: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 offered: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                waiting: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
         pub(super) fn lock(&self) -> GateGuard<'_> {
-            self.took(self.gate.lock())
+            #[cfg(test)]
+            self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let held = self.gate.lock();
+            #[cfg(test)]
+            self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.took(held)
         }
 
         pub(super) fn try_lock_for(&self, cap: Duration) -> Option<GateGuard<'_>> {
@@ -876,6 +885,12 @@ mod gate_cell {
         #[cfg(test)]
         pub(super) fn try_lock(&self) -> Option<GateGuard<'_>> {
             Some(self.took(self.gate.try_lock()?))
+        }
+
+        /// How many threads are in [`Self::lock`] and do not have the gate.
+        #[cfg(test)]
+        pub(super) fn waiting(&self) -> u64 {
+            self.waiting.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// How many times the gate has been taken.
@@ -1272,6 +1287,8 @@ pub(crate) struct WriteTxn<'a> {
     /// transaction that was neither, which redb aborts.
     txn: Option<crate::capture::Txn>,
     engine: &'a Engine,
+    /// The bytes written to the database file before it, for an abort ([`crate::commit_log::CommitLog::aborted`]).
+    written_before: u64,
     /// When `Some(ops)`, this transaction is a combined multi-writer batch of `ops` logical
     /// commits (`WriteCombiner`, ADR-295), and is counted as that many, of which `ops - 1` shared
     /// its one write to the disk.
@@ -1993,6 +2010,7 @@ impl WriteTxn<'_> {
     pub(crate) fn abort(mut self) -> std::result::Result<(), redb::StorageError> {
         let txn = self.txn.take().expect("a transaction is taken once");
         let result = txn.abort();
+        self.engine.log.aborted(self.written_before);
         self.release();
         result
     }
@@ -2015,7 +2033,10 @@ impl Drop for WriteTxn<'_> {
     fn drop(&mut self) {
         // A transaction dropped on an error path: redb aborts it, and the
         // writer is let go after that, never before.
-        drop(self.txn.take());
+        if let Some(txn) = self.txn.take() {
+            drop(txn);
+            self.engine.log.aborted(self.written_before);
+        }
         self.release();
     }
 }
@@ -2189,6 +2210,7 @@ impl Engine {
         // say how much of it was the disk (ADR-176). Opened exactly as
         // `Builder::create` opens it.
         crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
+        crate::commit_log::refuse_beside(path)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2208,7 +2230,6 @@ impl Engine {
         // check read is read again under it, and only then is anything
         // written: the sidecar first, then whatever redb's open writes.
         let locked = file.try_clone()?;
-        let for_sync = file.try_clone()?;
         let already_open = |e: redb::DatabaseError| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
@@ -2222,7 +2243,7 @@ impl Engine {
         let ordered = crate::checkpoint_sync::OrderedFile::new(
             on_disk,
             std::sync::Arc::clone(&health),
-            crate::checkpoint_sync::LIMITS,
+            crate::commit_log::limits(),
         );
         let backend = crate::hold_meter::MeteredBackend::new(
             std::sync::Arc::clone(&ordered),
@@ -2324,8 +2345,7 @@ impl Engine {
 
         // The commits that only the log of the last run has are applied before anything else reads or writes the store, and
         // the log for this run is made. Every commit from here to `name` below is a durable one of its own (ADR-305).
-        let log = crate::commit_log::take_over(&db, &for_sync, path, &health)?;
-        drop(for_sync);
+        let log = crate::commit_log::take_over(&db, &ordered, path, &health)?;
         // What redb rolled back is a commit the stop interrupted, and if the store needed its log, that has every commit after
         // the last durable one: then only a frame that is not whole can be a commit that is gone.
         let lost = match log.recovery.needed {
@@ -3040,6 +3060,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn writer_gate_acquisitions(&self) -> u64 {
         self.writer_gate.acquired()
+    }
+
+    /// How many writes without a budget wait for the writer gate now.
+    #[cfg(test)]
+    pub(crate) fn writer_gate_waiters(&self) -> u64 {
+        self.writer_gate.waiting()
     }
 
     /// How many releases of the writer gate offered it to the head of its
@@ -6564,6 +6590,13 @@ impl Engine {
         self.begin_write_as(holder, Continuing::No)
     }
 
+    /// [`Self::begin_write`] of a transaction that is known to be a barrier: the disk takes what was committed before it first,
+    /// without the writer ([`crate::commit_log`]). At most half of the time that the request may wait goes into that.
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+    pub(crate) fn begin_write_of_a_barrier(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
+        self.begin_write_with(holder, Continuing::No, true)
+    }
+
     /// Begin a later transaction of a request that has already committed one
     /// (ADR-192).
     ///
@@ -6585,6 +6618,16 @@ impl Engine {
         holder: WriterHolder,
         continuing: Continuing,
     ) -> Result<WriteTxn<'_>> {
+        self.begin_write_with(holder, continuing, false)
+    }
+
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+    fn begin_write_with(
+        &self,
+        holder: WriterHolder,
+        continuing: Continuing,
+        a_barrier: bool,
+    ) -> Result<WriteTxn<'_>> {
         #[cfg(any(test, feature = "test-hooks"))]
         if continuing == Continuing::Yes {
             let hook = self.continuing_hook.lock().take();
@@ -6599,16 +6642,29 @@ impl Engine {
         #[cfg(test)]
         writer_seam::reached();
         let waited_from = std::time::Instant::now();
-        self.log.make_way(holder, &|| self.walks_stopping());
+        let deadline = budget.map(|budget| waited_from + budget);
+        let ends = || self.walks_stopping() || self.storage_failed().is_some();
+        let mut room = true;
         // Waiting for the writer is the other blocking step. The queue is
         // this engine's gate (ADR-151), which a caller can wait at for a
         // bounded time; redb's own lock behind it is then uncontended.
         // The class's phase is `WriterGate` for the wait, and its age is
         // re-stamped after (ADR-213): a legitimate long hold elsewhere is not a
-        // stall of the class waiting behind it.
+        // stall of the class waiting behind it. The wait for the disk before it is
+        // no step of the class's either.
         let gate = crate::class_step::around_gate(|| {
-            blocking(|| match budget {
-                Some(budget) => self.writer_gate.try_lock_for(budget),
+            if a_barrier {
+                let half = budget.map(|budget| waited_from + budget / 2);
+                self.log.make_way_for_a_barrier(half, &ends);
+            }
+            room = self.log.make_way(deadline, &ends);
+            blocking(|| match deadline {
+                // Without room it would wait with the writer, and so would everybody else.
+                Some(_) if !room && !self.walks_stopping() => None,
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    self.writer_gate.try_lock_for(left)
+                }
                 None => Some(self.writer_gate.lock()),
             })
         });
@@ -6620,8 +6676,9 @@ impl Engine {
             warn!(
                 waited_ms = waited.as_millis() as u64,
                 caller = holder.label(),
+                room,
                 "a write gave up waiting for the single writer; another transaction held it \
-                 for the whole wait"
+                 for the whole wait, or the disk is behind with what was written (`room=false`)"
             );
             return Err(StorageError::WriterBusy { waited });
         };
@@ -6642,6 +6699,7 @@ impl Engine {
             drop(gate);
             return Err(StorageError::Stopping(reason));
         }
+        let written_before = self.log.written();
         let txn = Self::recorded(blocking(|| self.db.begin_write())?);
         // Counted here rather than at any one caller, so the guard that a
         // window of documents already held opens no write transaction is an
@@ -6658,6 +6716,7 @@ impl Engine {
         Ok(WriteTxn {
             txn: Some(txn),
             engine: self,
+            written_before,
             combined_ops: None,
             gate: Some(gate),
             held_from: std::time::Instant::now(),
@@ -10969,37 +11028,40 @@ impl Engine {
     /// can only be a rewind by a build that does not know the table, and the
     /// table is untrusted: `through` is cleared, so the backfill starts from
     /// zero. O(1) in the oplog: two edge reads.
+    ///
+    /// Read first, and written only to clear it: a start of an unchanged store
+    /// commits nothing. Nobody else writes while the store opens.
     pub(crate) fn decide_violations_ready(&self) -> Result<bool> {
-        let txn = self.begin_write(WriterHolder::Ddl)?;
-        let ready = {
-            let oplog = txn.open_table(tables::OPLOG)?;
-            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
-            let tail = oplog.last()?.map(|(k, _)| k.value().to_vec());
-            match (tail, crate::violations_table::through_of(&table)?) {
-                (None, _) => true,
-                (Some(tail), Some(through)) if through.as_slice() == tail.as_slice() => true,
-                (Some(tail), Some(through)) if through.as_slice() > tail.as_slice() => {
-                    warn!(
-                        "the unique-violations table claims to be complete past the oplog's \
-                         tail, which only a rewind by a build that does not maintain it leaves; \
-                         it is rebuilt from the oplog in the background"
-                    );
-                    // Every row goes with it: the table is untrusted, and a ready
-                    // table is then structurally the oplog's violations.
-                    let keys: Vec<Vec<u8>> = table
-                        .iter()?
-                        .map(|row| Ok(row?.0.value().to_vec()))
-                        .collect::<Result<_>>()?;
-                    for key in keys {
-                        table.remove(key.as_slice())?;
-                    }
-                    false
-                }
-                _ => false,
-            }
+        let (tail, through) = {
+            let txn = self.db.begin_read()?;
+            let tail = txn.open_table(tables::OPLOG)?.last()?.map(|(k, _)| k.value().to_vec());
+            (
+                tail,
+                crate::violations_table::through_of(&txn.open_table(tables::UNIQUE_VIOLATIONS)?)?,
+            )
         };
+        let Some(tail) = tail else { return Ok(true) };
+        if through.as_ref().is_none_or(|through| *through <= tail) {
+            return Ok(through == Some(tail));
+        }
+        warn!(
+            "the unique-violations table claims to be complete past the oplog's tail, which only a \
+             rewind by a build that does not maintain it leaves; it is rebuilt from the oplog in \
+             the background"
+        );
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        {
+            // Every row goes with it: the table is untrusted, and a ready
+            // table is then structurally the oplog's violations.
+            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
+            let keys: Vec<Vec<u8>> =
+                table.iter()?.map(|row| Ok(row?.0.value().to_vec())).collect::<Result<_>>()?;
+            for key in keys {
+                table.remove(key.as_slice())?;
+            }
+        }
         txn.commit()?;
-        Ok(ready)
+        Ok(false)
     }
 }
 
@@ -12586,7 +12648,7 @@ mod tests {
     ///   writes nothing and measures no hold of its own (a last flush it runs
     ///   goes through the measured one);
     /// - the branches that take the gate and let it go before any hold is built:
-    ///   `begin_write_as` once writes are closed, once a stop is asked of a
+    ///   `begin_write_with` once writes are closed, once a stop is asked of a
     ///   continuing request, or when opening the transaction fails. The first
     ///   is driven below, by a write after `close_writes`.
     #[test]
@@ -12661,7 +12723,7 @@ mod tests {
 
         // function -> what makes its acquisition measured
         const GATE: &[(&str, &str)] = &[
-            ("begin_write_as", "record_writer_wait("),
+            ("begin_write_with", "record_writer_wait("),
             ("hold_for_durability", "meter_writer_wait("),
             ("hold_writer", "record_writer_wait("),
             (
@@ -12672,6 +12734,7 @@ mod tests {
             ("allocated_pages_for_test", "exempt: a test's count of pages"),
             ("writer_gate_acquisitions", "exempt: the test counter"),
             ("writer_gate_offers", "exempt: the test counter of offers"),
+            ("writer_gate_waiters", "exempt: the test counter of the queue"),
         ];
         let mut gate = mentions("writer_gate");
         // The field and its constructor, which name it and take nothing.
@@ -12718,7 +12781,7 @@ mod tests {
             "rebuild_version_vector_if_stale",
             "verify_version_vector_at_open",
             "seed_collected_if_untracked",
-            "begin_write_as",
+            "begin_write_with",
             "commit_a_row",
             // a test's count of pages: it takes the gate itself, and aborts
             "allocated_pages_for_test",
@@ -12845,7 +12908,10 @@ mod tests {
                     continue;
                 }
                 let Some(mint) = text.find("next_stamp()") else { continue };
-                let Some(writer) = text.find("begin_write(") else { continue };
+                let doors = ["begin_write(", "begin_write_of_a_barrier("];
+                let Some(writer) = doors.iter().filter_map(|door| text.find(door)).min() else {
+                    continue;
+                };
                 if mint < writer {
                     offenders.push(format!("{name}:{line}: {}", signature.trim()));
                 }

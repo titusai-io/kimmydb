@@ -1,6 +1,7 @@
 //! What a power cut or a kill leaves of a store that makes checkpoints.
 
 use std::ops::Range;
+use std::os::unix::process::ExitStatusExt as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use super::disk::{Op, SimDisk};
@@ -168,12 +169,64 @@ fn many_power_cuts_leave_a_prefix_of_the_commits() {
     no_cut_loses_anything(1_000..1_600, 40);
 }
 
-/// Each rule, broken, is noticed by the test above.
+/// The rule that [`one_broken_rule`] breaks.
+const BROKEN: &str = "KIMMY_TEST_BROKEN_CHECKPOINT";
+
+/// Each rule, broken, is noticed by the test above. Each in a process of its own: redb can end the
+/// process over the damage. With [`Broken::Unordered`] a read can find an older page than the last
+/// written: redb panics on a list of freed pages that is cut short, and again in a destructor while
+/// that panic unwinds, which nothing can catch.
 #[test]
 fn a_broken_rule_is_noticed() {
     for broken in [Broken::Unordered, Broken::SignalsEarly, Broken::ReadsMissWhatIsHeld] {
-        let noticed = first_failure(0..60, Some(broken), 10, &Met::default());
-        println!("{broken:?}: {noticed:?}");
-        assert!(noticed.is_some(), "{broken:?} was not noticed");
+        let child = crate::format::tests::spawn_gated(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "checkpoint_sync::tests::power_tests::one_broken_rule"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(BROKEN, format!("{broken:?}"))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        );
+        let ended = child.unwrap().wait_with_output().unwrap();
+        let (out, err) =
+            (String::from_utf8_lossy(&ended.stdout), String::from_utf8_lossy(&ended.stderr));
+        let noticed = out.lines().find_map(|line| line.strip_prefix("NOTICED "));
+        let by_redb = ended.status.signal() == Some(libc::SIGABRT) && redb_panicked_twice(&err);
+        println!("{broken:?}: {noticed:?}, and redb ended the process: {by_redb}");
+        assert!(
+            (ended.status.success() && noticed.is_some()) || by_redb,
+            "{broken:?} was not noticed: {}\n{out}\n{err}",
+            ended.status
+        );
+    }
+}
+
+/// Whether what `said` ends with is that redb panicked, and once more in a destructor of its own.
+/// Any other end of the process is no answer to a broken rule.
+fn redb_panicked_twice(said: &str) -> bool {
+    // Other threads break the rule meanwhile, and may panic too.
+    let panics: Vec<_> = said.lines().filter_map(|line| line.split_once(" panicked at ")).collect();
+    let Some((ended_it, _)) = panics.last() else { return false };
+    let at: Vec<&str> =
+        panics.iter().filter(|(thread, _)| thread == ended_it).map(|(_, at)| *at).collect();
+    let [.., first, second, last] = at[..] else { return false };
+    let in_redb = |line: &str| line.contains("/redb-");
+    in_redb(first)
+        && in_redb(second)
+        && last.contains("core/src/panicking.rs")
+        && said.contains("panic in a destructor during cleanup")
+}
+
+/// The child's side of [`a_broken_rule_is_noticed`]. Does nothing by itself.
+#[test]
+fn one_broken_rule() {
+    let Ok(name) = std::env::var(BROKEN) else { return };
+    let broken = [Broken::Unordered, Broken::SignalsEarly, Broken::ReadsMissWhatIsHeld]
+        .into_iter()
+        .find(|broken| format!("{broken:?}") == name)
+        .expect("a rule");
+    if let Some(noticed) = first_failure(0..60, Some(broken), 10, &Met::default()) {
+        // On a line of its own: libtest has already printed the test's name.
+        println!("\nNOTICED {}", noticed.replace('\n', " "));
     }
 }

@@ -28,10 +28,11 @@ mod tool_tests;
 pub(crate) use commit::{CommitLog, number};
 #[cfg(test)]
 pub(crate) use hooks::in_a_test;
+pub(crate) use hooks::limits;
 pub use meters::{
     CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings,
 };
-pub(crate) use open::{Awaiting, awaiting, take_over};
+pub(crate) use open::{Awaiting, awaiting, refuse_beside, take_over};
 
 /// The directory of the commit log of the store at `database`, beside it like its format file.
 pub fn directory(database: &Path) -> PathBuf {

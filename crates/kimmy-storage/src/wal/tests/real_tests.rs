@@ -13,7 +13,7 @@ fn a_log_on_a_real_filesystem_is_read_back() {
     let shape = Shape { segment_bytes: 3 << 20, segments: 2, max_payload: 2 << 20 };
     assert!(real.list().unwrap().is_empty(), "a directory that is not there");
     let prepared =
-        prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, NoLogNeeded::marked(0))
+        prepare(Arc::clone(&real), Arc::clone(&health), shape, STORE, NoLogNeeded::never_had_one())
             .unwrap();
     let run = *prepared.run();
     let log = prepared.committed();
@@ -46,6 +46,18 @@ fn a_log_on_a_real_filesystem_is_read_back() {
     let log = next.committed();
     assert_eq!(log.push(1, b"x").unwrap(), 7);
     assert_eq!(health.failed(), None);
+}
+
+/// More than any disk has: the system is asked, and says so before a byte is written.
+#[test]
+fn a_real_filesystem_says_what_is_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    let shape = Shape { segment_bytes: 1 << 60, segments: 2, max_payload: 100 };
+    let real = Arc::new(RealDir::new(&path));
+    let error = prepare(real, health(), shape, STORE, NoLogNeeded::never_had_one()).err().unwrap();
+    assert!(matches!(error, WalError::NoSpace { free: Some(1..), .. }), "{error}");
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
 }
 
 #[test]

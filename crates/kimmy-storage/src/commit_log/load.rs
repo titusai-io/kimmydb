@@ -11,6 +11,9 @@ const PAGE: u64 = 4096;
 
 const MIB: u64 = 1 << 20;
 
+/// What a checkpoint has to have by the estimate to raise it: the pages that every one writes are few beside that.
+const MEASURED: u64 = 8 * MIB;
+
 /// Sums since the engine was opened, of the frames appended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sums {
@@ -29,6 +32,8 @@ pub(crate) struct Load {
     capacity: u64,
     /// What a MiB to write took the last checkpoints, in microseconds.
     pace: AtomicU64,
+    /// The bytes of pages that the storage engine wrote for each 1000 of the estimate.
+    changed: AtomicU64,
 }
 
 #[derive(Default)]
@@ -73,17 +78,19 @@ impl Load {
             covered: Default::default(),
             capacity,
             pace: AtomicU64::new(0),
+            changed: AtomicU64::new(1000),
         }
     }
 
-    /// A commit was appended and has landed.
-    pub(super) fn add(&self, payload: &Payload) {
+    /// A commit was appended and has landed. The estimate of what it changed.
+    pub(super) fn add(&self, payload: &Payload) -> u64 {
         let bytes = payload.bytes.len() as u64;
         self.appended.commits.fetch_add(1, Relaxed);
         self.appended.log.fetch_add(crate::wal::frame_bytes(bytes), Relaxed);
         // A row is stored twice at most, as an entry and as a document.
         let dirty = 2 * bytes + PAGE * u64::from(payload.items);
         self.appended.dirty.fetch_add(dirty, Relaxed);
+        dirty
     }
 
     pub(crate) fn now(&self) -> Sums {
@@ -108,6 +115,24 @@ impl Load {
         self.pace.store(if before == 0 { pace } else { (3 * before + pace) / 4 }, Relaxed);
     }
 
+    /// The storage engine wrote `written` bytes for commits whose estimate is `dirty`. More than was thought counts at once,
+    /// and less a little at a time, but at every checkpoint: a purge changes a page for hundreds of rows, and the load after it
+    /// one for each.
+    pub(super) fn measured(&self, dirty: u64, written: u64) {
+        let now = written.saturating_mul(1000) / dirty.max(1);
+        let before = self.changed.load(Relaxed);
+        if now < before {
+            self.changed.store((3 * before + now) / 4, Relaxed);
+        } else if dirty >= MEASURED {
+            self.changed.store(now, Relaxed);
+        }
+    }
+
+    /// The bytes of the pages changed, for an estimate of them.
+    pub(super) fn changed(&self, dirty: u64) -> u64 {
+        dirty.saturating_mul(self.changed.load(Relaxed)) / 1000
+    }
+
     /// What the commits after `before` cost in checkpoints, at the pace of the last ones.
     pub(crate) fn cost_since(&self, before: Sums) -> Duration {
         let dirty = self.now().since(before).dirty;
@@ -117,6 +142,11 @@ impl Load {
     /// The bytes of the ring.
     pub(super) fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    /// What the last checkpoint that is durable covers.
+    pub(super) fn durable(&self) -> Sums {
+        self.covered.get()
     }
 
     /// What no checkpoint has begun to cover.

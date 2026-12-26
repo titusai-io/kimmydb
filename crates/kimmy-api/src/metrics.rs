@@ -2269,7 +2269,7 @@ impl Metrics {
              # TYPE kimmy_commits_grouped_total counter\n\
              kimmy_commits_grouped_total {grouped}\n\
              {writer_wait}\
-             # HELP kimmy_write_lock_wait_timeouts_total Writes that gave up waiting for the storage writer inside server.request_timeout_secs; nothing was written and the client was told to retry.\n\
+             # HELP kimmy_write_lock_wait_timeouts_total Writes that did not get the storage writer inside server.request_timeout_secs, because another transaction held it or because the disk was too far behind with earlier writes; nothing was written and the client was told to retry.\n\
              # TYPE kimmy_write_lock_wait_timeouts_total counter\n\
              kimmy_write_lock_wait_timeouts_total {writer_wait_timeouts}\n\
              # HELP kimmy_write_lock_held_seconds_max The longest any one transaction has held the storage writer since start. Every other write on the node waited behind it.\n\
@@ -3254,7 +3254,7 @@ fn render_commit_log(out: &mut String, log: &kimmy_storage::CommitLogReading) {
         &log.appends,
     );
     out.push_str(
-        "# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: held back because the log, or the memory for the database file, was filling up. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. background: drops, retention and index builds that waited for a checkpoint, where no client waits.\n\
+        "# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index build or drop had the disk take what was committed so far, before it took the writer.\n\
          # TYPE kimmy_commit_log_wait_seconds_total counter\n",
     );
     for why in kimmy_storage::LogWait::ALL {
@@ -3317,7 +3317,7 @@ fn render_writer_wait(wait: &kimmy_storage::WriterWaitSnapshot) -> String {
     use std::fmt::Write;
 
     let mut out = String::from(
-        "# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time a write is held back for a checkpoint (kimmy_commit_log_wait_seconds_total).\n\
+        "# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time it waited for the disk before it asked for the writer (kimmy_commit_log_wait_seconds_total).\n\
          # TYPE kimmy_write_lock_wait_seconds histogram\n",
     );
     let mut cumulative = 0u64;
@@ -4477,7 +4477,7 @@ kimmy_fsyncs 45
 # HELP kimmy_commits_grouped_total Writes made durable by the one append of a commit they shared rather than one of their own. 0 under storage.durability = durable.
 # TYPE kimmy_commits_grouped_total counter
 kimmy_commits_grouped_total 46
-# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time a write is held back for a checkpoint (kimmy_commit_log_wait_seconds_total).
+# HELP kimmy_write_lock_wait_seconds How long a write transaction waited for the storage writer before it could begin. The part of a write's latency that is not its own work: a bulk, a repair or a retention pass holding the writer shows here on every other write, and so does the time it waited for the disk before it asked for the writer (kimmy_commit_log_wait_seconds_total).
 # TYPE kimmy_write_lock_wait_seconds histogram
 kimmy_write_lock_wait_seconds_bucket{le=\"0.001\"} 1
 kimmy_write_lock_wait_seconds_bucket{le=\"0.005\"} 3
@@ -4490,7 +4490,7 @@ kimmy_write_lock_wait_seconds_bucket{le=\"30\"} 7
 kimmy_write_lock_wait_seconds_bucket{le=\"+Inf\"} 8
 kimmy_write_lock_wait_seconds_sum 6.5
 kimmy_write_lock_wait_seconds_count 8
-# HELP kimmy_write_lock_wait_timeouts_total Writes that gave up waiting for the storage writer inside server.request_timeout_secs; nothing was written and the client was told to retry.
+# HELP kimmy_write_lock_wait_timeouts_total Writes that did not get the storage writer inside server.request_timeout_secs, because another transaction held it or because the disk was too far behind with earlier writes; nothing was written and the client was told to retry.
 # TYPE kimmy_write_lock_wait_timeouts_total counter
 kimmy_write_lock_wait_timeouts_total 51
 # HELP kimmy_write_lock_held_seconds_max The longest any one transaction has held the storage writer since start. Every other write on the node waited behind it.
@@ -5604,10 +5604,10 @@ kimmy_commit_log_append_seconds_bucket{le=\"1\"} 4
 kimmy_commit_log_append_seconds_bucket{le=\"+Inf\"} 5
 kimmy_commit_log_append_seconds_sum 4.25
 kimmy_commit_log_append_seconds_count 5
-# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: held back because the log, or the memory for the database file, was filling up. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. background: drops, retention and index builds that waited for a checkpoint, where no client waits.
+# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index build or drop had the disk take what was committed so far, before it took the writer.
 # TYPE kimmy_commit_log_wait_seconds_total counter
 kimmy_commit_log_wait_seconds_total{cause=\"crowded\"} 1.25
-kimmy_commit_log_wait_seconds_total{cause=\"background\"} 2.25
+kimmy_commit_log_wait_seconds_total{cause=\"barrier\"} 2.25
 kimmy_commit_log_wait_seconds_total{cause=\"no_room\"} 3.25
 kimmy_commit_log_wait_seconds_total{cause=\"memory\"} 5.25
 # HELP kimmy_checkpoint_seconds How long a checkpoint took, from its commit until the database file held it durably. No client waits for one. The count is the checkpoints made.

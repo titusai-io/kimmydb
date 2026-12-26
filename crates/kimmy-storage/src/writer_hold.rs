@@ -11,7 +11,7 @@
 //! and [`crate::engine::WriteTxn`]) and cleared in their release, **before** the
 //! gate is let go, so a reader sees "held" for a gate somebody else has taken
 //! only if the word still names the hold it was written for. The sites that
-//! take the raw gate and never build either type (`begin_write_as`'s early
+//! take the raw gate and never build either type (`begin_write_with`'s early
 //! returns, the `close_writes` path with nothing pending, `flush_now` once the
 //! writes are closed) never store, so never clear.
 //!

@@ -2041,8 +2041,17 @@ fn a_write_of_a_stale_copy_of_the_row_lowers_no_mark_time() {
     assert_eq!(stored_row(&e).mark, standing, "CLAIM: no time of the mark is lowered");
 }
 
+/// Whether a thread of this process sleeps. One that is in a lock and still spins does not, and is not in its queue yet.
+#[cfg(target_os = "linux")]
+fn sleeps(thread: libc::pid_t) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{thread}/stat")).unwrap();
+    // The state is the first thing after the name, which is in brackets and can have any in it.
+    stat.rsplit_once(") ").is_some_and(|(_, after)| after.starts_with('S'))
+}
+
 /// A sweep's marking commit holds the mark's lock with the writer. A writer that queues meanwhile and raises a mark of its
 /// own takes them in the same order, so neither waits for the other for good.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_marking_sweep_and_a_writer_that_marks_do_not_wait_for_each_other() {
     use std::sync::mpsc;
@@ -2054,15 +2063,20 @@ fn a_marking_sweep_and_a_writer_that_marks_do_not_wait_for_each_other() {
     b.set_durability(crate::DurabilityClass::Coalesced, Duration::from_millis(20));
 
     let (minted_tx, minted_rx) = mpsc::channel::<()>();
-    let (queues_tx, queues_rx) = mpsc::channel::<()>();
+    let (queues_tx, queues_rx) = mpsc::channel::<libc::pid_t>();
     let (done_tx, done_rx) = mpsc::channel::<&'static str>();
+    let gate = std::sync::Arc::clone(&b);
     let (sweeper, entry, done) = (std::sync::Arc::clone(&b), w.drop_entry.clone(), done_tx.clone());
     std::thread::spawn(move || {
         crate::collection_mark::seam::run_after_the_next_mint(move || {
             minted_tx.send(()).unwrap();
             // Until the other writer is at the gate, so that it is the next to have it.
-            queues_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the writer queued");
-            std::thread::sleep(Duration::from_millis(50));
+            let writer = queues_rx.recv_timeout(Duration::from_secs(10)).expect("a writer");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while gate.writer_gate_waiters() == 0 || !sleeps(writer) {
+                assert!(std::time::Instant::now() < deadline, "premise: the writer queued");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         });
         sweeper.apply_batch(std::slice::from_ref(&entry)).unwrap();
         done.send("the sweep").unwrap();
@@ -2070,7 +2084,8 @@ fn a_marking_sweep_and_a_writer_that_marks_do_not_wait_for_each_other() {
     minted_rx.recv().expect("premise: the sweep minted a mark");
     let writer = std::sync::Arc::clone(&b);
     std::thread::spawn(move || {
-        queues_tx.send(()).unwrap();
+        // SAFETY: it takes nothing and cannot fail.
+        queues_tx.send(unsafe { libc::gettid() }).unwrap();
         let txn = writer.begin_write(crate::WriterHolder::Write).unwrap();
         txn.note_state_applied("shop", "orders");
         txn.commit().unwrap();

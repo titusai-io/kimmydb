@@ -175,7 +175,33 @@ fn a_closed_database_file_beside_a_log_with_later_commits_is_no_clean_store() {
     drop(e);
     std::fs::copy(file(old.path()), file(dir.path())).unwrap();
     let report = check(dir.path());
-    assert_eq!((report.verdict, report.log_only_commits), (Verdict::Damaged, None), "{report:?}");
+    assert_eq!(
+        (report.verdict, report.log_only_commits),
+        (Verdict::NotChecked, None),
+        "{report:?}"
+    );
+    let Err(refused) = Engine::open(&file(dir.path())) else { panic!("it starts") };
+    assert!(report.detail.contains(&refused.to_string()), "{report:?}, and {refused}");
+    let why = "holds commits that the database file does not have, from commit";
+    assert!(report.detail.contains(why), "{report:?}");
+}
+
+/// The database file of one store beside the log of another, both closed cleanly: the numbers of their commits say nothing.
+#[test]
+fn a_closed_database_file_beside_the_log_of_another_store_is_no_clean_store() {
+    let (dir, other) = (killed(5), killed(1));
+    assert_eq!((count(dir.path()), count(other.path())), (6, 2));
+    let log = directory(&file(dir.path()));
+    std::fs::remove_dir_all(&log).unwrap();
+    std::fs::rename(directory(&file(other.path())), &log).unwrap();
+    let report = check(dir.path());
+    assert_eq!(
+        (report.verdict, report.log_only_commits),
+        (Verdict::NotChecked, None),
+        "{report:?}"
+    );
+    let why = "is not the one that this database file was used with";
+    assert!(report.detail.contains(why), "{report:?}");
     let Err(refused) = Engine::open(&file(dir.path())) else { panic!("it starts") };
     assert!(report.detail.contains(&refused.to_string()), "{report:?}, and {refused}");
 }
