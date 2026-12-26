@@ -232,6 +232,7 @@ impl Store {
         {
             let mut table = txn.open_table(ROWS)?;
             for _ in 0..puts {
+                self.disk.step();
                 let (key, seed) = (self.rng.below(600), self.rng.below(u64::MAX));
                 table.insert(key, value(seed).as_slice())?;
                 hash = hash.wrapping_add(row_hash(key, seed));
@@ -240,6 +241,7 @@ impl Store {
                 }
             }
             for _ in 0..removes {
+                self.disk.step();
                 let Some((&key, &seed)) = rows.range(self.rng.below(600)..).next() else {
                     continue;
                 };

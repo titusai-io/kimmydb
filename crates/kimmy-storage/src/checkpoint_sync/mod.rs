@@ -473,6 +473,15 @@ impl OrderedFile {
         self.changed.notify_all();
     }
 
+    /// Wait for anything to change. A test's disk is told, whose syncs can take until then.
+    fn wait_for_the_flusher(&self, state: &mut MutexGuard<'_, State>) {
+        #[cfg(test)]
+        self.disk.waited_for(true);
+        self.changed.wait(state);
+        #[cfg(test)]
+        self.disk.waited_for(false);
+    }
+
     fn wait_for_sync(
         &self,
         mut state: MutexGuard<'_, State>,
@@ -483,7 +492,7 @@ impl OrderedFile {
             if let Some(failure) = self.health.failed() {
                 return Err(failure.clone());
             }
-            self.changed.wait(&mut state);
+            self.wait_for_the_flusher(&mut state);
         }
         Ok(())
     }
@@ -630,6 +639,8 @@ impl OrderedFile {
         self.changed.notify_all();
         drop(state);
         if let Some(flusher) = flusher {
+            #[cfg(test)]
+            self.disk.waited_for(true);
             // It catches its own panics.
             let _ = flusher.join();
         }
@@ -722,7 +733,9 @@ impl redb::StorageBackend for OrderedFile {
         Ok(())
     }
 
-    /// The blocks are allocated here and now, and only the length waits for its turn.
+    /// The blocks are allocated here and now, and only the length waits for its turn. That can
+    /// still happen when the flusher has just met an error. It makes nothing durable and asks the
+    /// disk for no error, so it hides none, and the next call here is answered with it.
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
         let mut blocks = self.blocks.lock();
         let mut state = self.state.lock();
@@ -764,7 +777,7 @@ impl redb::StorageBackend for OrderedFile {
         // Nothing the flusher needs is held by whoever waits here, and it gets to every step.
         while state.bytes >= self.limits.held && self.holds(&state) {
             self.check()?;
-            self.changed.wait(&mut state);
+            self.wait_for_the_flusher(&mut state);
         }
         if !self.holds(&state) {
             return Ok(self.directly(state, |disk| disk.write(offset, data))?);

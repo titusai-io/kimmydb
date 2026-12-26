@@ -36,8 +36,12 @@ pub(super) enum Op {
 
 impl Op {
     fn failed(call: &'static str) -> Self {
-        Self::Failed(call, std::thread::current().name() == Some(super::super::FLUSHER))
+        Self::Failed(call, on_the_flusher())
     }
+}
+
+fn on_the_flusher() -> bool {
+    std::thread::current().name() == Some(super::super::FLUSHER)
 }
 
 #[derive(Debug, Default)]
@@ -45,15 +49,25 @@ struct Inner {
     before: Vec<u8>,
     now: Vec<u8>,
     journal: Vec<Op>,
+    /// Of each entry, whether the flusher made the call.
+    by_the_flusher: Vec<bool>,
     calls: usize,
     /// The number of the call to fail, and the error.
     fail: Option<(usize, i32)>,
     /// The longest a sync takes, and where its length comes from.
     slow: Option<(Duration, Rng)>,
+    /// The most steps of the store's that a sync of the flusher takes, and where the number comes
+    /// from. How many steps there were, and who waits for the flusher: a store that waits makes no
+    /// step, and the sync ends then.
+    paced: Option<(u64, Rng)>,
+    steps: u64,
+    waiting: usize,
     /// No sync returns while this is set.
     stuck: bool,
     /// No write returns, and none is seen, while this is set.
     writes_stuck: bool,
+    /// No call for blocks returns, and none is seen, while this is set.
+    allocations_stuck: bool,
     /// Syncs that have begun.
     begun: usize,
     /// The next sync panics.
@@ -77,11 +91,16 @@ fn put(file: &mut Vec<u8>, at: usize, data: &[u8]) {
 }
 
 impl Inner {
+    fn note(&mut self, op: Op) {
+        self.journal.push(op);
+        self.by_the_flusher.push(on_the_flusher());
+    }
+
     fn call(&mut self, name: &'static str) -> io::Result<()> {
         self.calls += 1;
         match self.fail {
             Some((call, errno)) if call == self.calls => {
-                self.journal.push(Op::failed(name));
+                self.note(Op::failed(name));
                 Err(io::Error::from_raw_os_error(errno))
             }
             _ => Ok(()),
@@ -92,7 +111,7 @@ impl Inner {
     fn has_room(&mut self, end: u64) -> io::Result<()> {
         match self.room {
             Some(room) if end > room && end > self.blocks => {
-                self.journal.push(Op::failed("write"));
+                self.note(Op::failed("write"));
                 Err(io::Error::from_raw_os_error(libc::ENOSPC))
             }
             _ => Ok(()),
@@ -120,12 +139,27 @@ impl SimDisk {
         self.with(|d| d.slow = Some((longest, Rng(seed))));
     }
 
+    /// Let each sync of the flusher take up to `longest` steps of the store's, by [`Self::step`].
+    /// What overlaps with a sync then does not depend on how fast the machine is.
+    pub(super) fn pace(&self, longest: u64, seed: u64) {
+        self.with(|d| d.paced = Some((longest, Rng(seed))));
+    }
+
+    /// The store has done something.
+    pub(super) fn step(&self) {
+        self.with(|d| d.steps += 1);
+    }
+
     pub(super) fn stick(&self, stuck: bool) {
         self.with(|d| d.stuck = stuck);
     }
 
     pub(super) fn stick_writes(&self, stuck: bool) {
         self.with(|d| d.writes_stuck = stuck);
+    }
+
+    pub(super) fn stick_allocations(&self, stuck: bool) {
+        self.with(|d| d.allocations_stuck = stuck);
     }
 
     pub(super) fn panic_at_the_next_sync(&self) {
@@ -170,8 +204,13 @@ impl SimDisk {
         self.with(|d| d.journal.clone())
     }
 
+    /// Of each entry of the journal, whether the flusher made the call.
+    pub(super) fn by_the_flusher(&self) -> Vec<bool> {
+        self.with(|d| d.by_the_flusher.clone())
+    }
+
     pub(super) fn reported_durable(&self, commit: u64) {
-        self.with(|d| d.journal.push(Op::Durable(commit)));
+        self.with(|d| d.note(Op::Durable(commit)));
     }
 
     /// How many entries the journal has: the last point to cut the power at.
@@ -231,7 +270,8 @@ impl SimDisk {
                 }
             }
             let journal = d.journal[..cut].to_vec();
-            Inner { before: d.before.clone(), now, journal, ..Inner::default() }
+            let by_the_flusher = d.by_the_flusher[..cut].to_vec();
+            Inner { before: d.before.clone(), now, journal, by_the_flusher, ..Inner::default() }
         });
         Self(Arc::new((Mutex::new(disk), Condvar::new())))
     }
@@ -267,7 +307,7 @@ impl Disk for SimDisk {
             // A write that fails can have written some of it.
             let data = if called.is_ok() { data } else { &data[..data.len() / 2] };
             put(&mut d.now, at as usize, data);
-            d.journal.push(Op::Write { at, data: data.into() });
+            d.note(Op::Write { at, data: data.into() });
             called
         })
     }
@@ -280,19 +320,24 @@ impl Disk for SimDisk {
                 d.blocks = d.blocks.min(len);
             }
             d.now.resize(len as usize, 0);
-            d.journal.push(Op::SetLen(len));
+            d.note(Op::SetLen(len));
             Ok(())
         })
     }
 
     fn allocate(&self, from: u64, to: u64) -> io::Result<Blocks> {
+        let mut inner = self.0.0.lock();
+        while inner.allocations_stuck {
+            self.0.1.wait(&mut inner);
+        }
+        drop(inner);
         self.with(|d| {
             d.call("allocate")?;
             if d.cannot_allocate {
                 return Ok(Blocks::CannotAllocate);
             }
             let short = d.room.map_or(0, |room| to.saturating_sub(room.max(d.blocks)));
-            d.journal.push(Op::Allocate(from, to, short == 0));
+            d.note(Op::Allocate(from, to, short == 0));
             if short > 0 {
                 return Ok(Blocks::Missing { short });
             }
@@ -305,35 +350,41 @@ impl Disk for SimDisk {
     }
 
     fn sync(&self) -> io::Result<()> {
-        let (covers, takes) = self.with(|d| {
+        let (covers, takes, until) = self.with(|d| {
             d.begun += 1;
             assert!(!std::mem::take(&mut d.panics), "a sync that panics, for the test");
             let takes = d.slow.as_mut().map(|(longest, rng)| {
                 Duration::from_micros(rng.below(longest.as_micros() as u64 + 1))
             });
-            (d.journal.len(), takes)
+            let steps = d.paced.as_mut().map(|(longest, rng)| rng.below(*longest + 1));
+            let until = steps.filter(|_| on_the_flusher()).map_or(0, |steps| d.steps + steps);
+            (d.journal.len(), takes, until)
         });
         if let Some(takes) = takes {
             std::thread::sleep(takes);
         }
         let mut inner = self.0.0.lock();
-        while inner.stuck {
+        while inner.stuck || (inner.steps < until && inner.waiting == 0) {
             self.0.1.wait(&mut inner);
         }
         inner.call("sync")?;
-        inner.journal.push(Op::Sync { covers });
+        inner.note(Op::Sync { covers });
         Ok(())
     }
 
     fn write_out(&self, offset: u64, len: u64) -> io::Result<()> {
         self.with(|d| {
             d.call("write_out")?;
-            d.journal.push(Op::WriteOut(offset, len));
+            d.note(Op::WriteOut(offset, len));
             Ok(())
         })
     }
 
     fn close(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    fn waited_for(&self, waits: bool) {
+        self.with(|d| if waits { d.waiting += 1 } else { d.waiting -= 1 });
     }
 }

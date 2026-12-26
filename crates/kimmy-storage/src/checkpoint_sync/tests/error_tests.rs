@@ -66,9 +66,18 @@ fn run_with_an_error(after: usize) -> Option<(&'static str, bool)> {
         // Nothing is tried again, and no later sync says that all is well. Of a write that failed
         // the part that was written comes after the failure.
         let later = &journal[at + 1 + usize::from(call == "write")..];
-        // Who waited for one that was durable before can be told so after it.
-        let calls = later.iter().filter(|op| !matches!(op, Op::Durable(_))).count();
-        assert_eq!(calls, 0, "{after}: after a {call}");
+        let by_the_flusher = disk.by_the_flusher().split_off(journal.len() - later.len());
+        for (op, by_the_flusher) in later.iter().zip(by_the_flusher) {
+            let harmless = match op {
+                // Who waited for one that was durable before can be told so after it.
+                Op::Durable(_) => true,
+                // The writer had begun to make the file longer when the call failed. This writes
+                // nothing and syncs nothing: see `a_growth_that_had_begun_makes_nothing_durable`.
+                Op::Allocate(..) => !by_the_flusher,
+                _ => false,
+            };
+            assert!(harmless, "{after}: after a {call}, by the flusher: {by_the_flusher}, {op:?}");
+        }
     }
     let reported = disk.reported(journal.len());
     let mut rng = Rng(after as u64);
@@ -131,6 +140,47 @@ fn an_error_of_the_flusher_reaches_who_waits_and_every_later_call() {
     assert!(file.sync_data().is_err());
     assert!(file.set_len(0).is_err());
     ends("the close".into(), move || store.close());
+}
+
+/// The writer can be allocating blocks when a call of the flusher fails. That is the only call of
+/// its that can still reach the disk, and all that follows it are answered with the error: no
+/// length, no write and no sync gets there, and nothing counts as durable.
+#[test]
+fn a_growth_that_had_begun_makes_nothing_durable() {
+    let disk = SimDisk::default();
+    let file = super::OrderedFile::new(disk.clone(), Default::default(), SMALL);
+    file.set_len(1 << 20).unwrap();
+    disk.stick(true);
+    file.begin_checkpoint().unwrap();
+    file.write(0, &[1; 320]).unwrap();
+    file.sync().unwrap();
+    drop(super::super::EndsCheckpoint(&file));
+    disk.wait_for_sync_to_begin(1);
+
+    disk.stick_allocations(true);
+    let (done, grown) = channel();
+    let writer = Arc::clone(&file);
+    let writer = std::thread::spawn(move || {
+        done.send(writer.set_len(2 << 20).is_ok()).unwrap();
+        // The growth's own sync, and what a commit would do.
+        let sync = || writer.sync_data().is_err();
+        sync() && writer.write(0, &[2; 320]).is_err() && sync() && writer.set_len(3 << 20).is_err()
+    });
+    while file.state.lock().growing.is_none() {
+        std::thread::yield_now();
+    }
+    disk.fail(0, libc::EIO);
+    disk.stick(false);
+    file.wait_for_sync(file.state.lock(), 1).unwrap_err();
+    disk.stick_allocations(false);
+    assert!(grown.recv().unwrap(), "it had passed the check before the error");
+    assert!(writer.join().unwrap(), "a call after the error was taken");
+    assert!(file.next_checkpoint().is_none());
+    assert_eq!(file.state.lock().durable, 0);
+    file.close().unwrap();
+    let mut journal = disk.journal();
+    let failed = journal.iter().position(|op| matches!(op, Op::Failed("sync", true))).unwrap();
+    assert_eq!(journal.split_off(failed + 1), [Op::Allocate(1 << 20, 2 << 20, true)]);
 }
 
 /// An error that somebody else met stops the flusher too.

@@ -287,7 +287,10 @@ fn a_transaction_that_grows_the_file_does_not_wait_for_a_checkpoint() {
     // With room for the checkpoint: a growth with nothing before it waits for the disk.
     store.only_small_transactions().unwrap();
     disk.stick(true);
+    let begun = disk.syncs_begun();
     store.transaction(End::Checkpoint).unwrap();
+    // The checkpoint's own pages are written then.
+    disk.wait_for_sync_to_begin(begun + 1);
     let (written, len) = (disk.calls(), store.file.len().unwrap());
     let grown = aside(move || {
         while store.file.len().unwrap() == len {

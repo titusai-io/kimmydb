@@ -36,6 +36,9 @@ pub(crate) trait Disk: Debug + Send + Sync + 'static {
     /// nothing durable: it bounds how much the next [`Self::sync`] sends at once.
     fn write_out(&self, offset: u64, len: u64) -> io::Result<()>;
     fn close(&self) -> io::Result<()>;
+    /// Somebody waits for the flusher from now on, or no longer.
+    #[cfg(test)]
+    fn waited_for(&self, _waits: bool) {}
 }
 
 /// The file as redb's own backend reads and writes it.

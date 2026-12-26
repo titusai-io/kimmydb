@@ -2,7 +2,6 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::time::Duration;
 
 use super::disk::{Op, SimDisk};
 use super::{Broken, Failed, Rng, SMALL, Store, caught, contents, open};
@@ -23,10 +22,18 @@ fn recovers(store: &Store, image: Vec<u8>, reported: u64) -> Result<(), Failed> 
     })
 }
 
-/// Cut the power `cuts` times, at random points after the first `from` calls.
+/// Cut the power `cuts` times after the first `from` calls: at random points, and as often right
+/// after somebody was told that a commit is durable, where it shows if that was too early.
 fn cut_power(store: &Store, from: usize, cuts: usize, rng: &mut Rng) -> Result<(), Failed> {
-    for _ in 0..cuts {
-        let cut = from + rng.below((store.disk.calls() - from) as u64 + 1) as usize;
+    let journal = store.disk.journal();
+    let told = |at: &usize| matches!(journal[at - 1], Op::Durable(_));
+    let told: Vec<usize> = (from + 1..=journal.len()).filter(told).collect();
+    for n in 0..cuts {
+        let cut = if n % 2 == 0 && !told.is_empty() {
+            told[rng.below(told.len() as u64) as usize]
+        } else {
+            from + rng.below((journal.len() - from) as u64 + 1) as usize
+        };
         let image = store.disk.image(cut, rng);
         recovers(store, image, store.disk.reported(cut)).map_err(|e| format!("cut {cut}: {e}"))?;
     }
@@ -45,19 +52,15 @@ struct Met {
 }
 
 impl Met {
-    fn note(&self, journal: &[Op]) {
+    fn note(&self, disk: &SimDisk) {
         let mut len = 0;
-        for (i, op) in journal.iter().enumerate() {
-            match op {
-                Op::SetLen(to) => {
-                    if *to < len { &self.shrunk } else { &self.grown }.fetch_add(1, SeqCst);
-                    len = *to;
-                }
-                // The length follows at once where nothing is held.
-                Op::Allocate(..) if !matches!(journal.get(i + 1), Some(Op::SetLen(_))) => {
+        for (op, by_the_flusher) in disk.journal().iter().zip(disk.by_the_flusher()) {
+            if let Op::SetLen(to) = op {
+                if *to < len { &self.shrunk } else { &self.grown }.fetch_add(1, SeqCst);
+                if *to > len && by_the_flusher {
                     self.grown_while_held.fetch_add(1, SeqCst);
                 }
-                _ => {}
+                len = *to;
             }
         }
     }
@@ -65,11 +68,11 @@ impl Met {
 
 /// A run of a store with `cuts` power cuts, then a kill, another run, and as many cuts of that.
 fn run(seed: u64, broken: Option<Broken>, cuts: usize, met: &Met) -> Result<(), Failed> {
-    // Longer than some transactions take, and shorter than others.
-    let longest_sync = Duration::from_millis(12);
+    // Longer than most transactions take, and shorter than the large ones.
+    let longest_sync = 120;
     let mut rng = Rng(seed ^ 0x5EED);
     let disk = SimDisk::default();
-    disk.slow(longest_sync, seed);
+    disk.pace(longest_sync, seed);
     let mut store = Store::new(disk, seed, broken)?;
     let made = store.disk.calls();
     caught(|| store.run(30))?;
@@ -77,7 +80,7 @@ fn run(seed: u64, broken: Option<Broken>, cuts: usize, met: &Met) -> Result<(), 
 
     let killed_at = made + rng.below((store.disk.calls() - made) as u64) as usize;
     let disk = store.disk.after_a_kill(killed_at);
-    disk.slow(longest_sync, seed);
+    disk.pace(longest_sync, seed);
     let mut next = caught(|| Store::after_a_kill(&store, disk, seed + 1))?;
     if next.states.len() as u64 <= store.disk.reported(killed_at) {
         return Err("a kill lost a durable commit".into());
@@ -92,7 +95,7 @@ fn run(seed: u64, broken: Option<Broken>, cuts: usize, met: &Met) -> Result<(), 
         if store.file.fully_allocated() && !store.disk.has_its_blocks() {
             return Err("blocks are missing, and it says they are not".into());
         }
-        met.note(&store.disk.journal());
+        met.note(&store.disk);
         met.checkpoints.fetch_add(store.checkpoints, SeqCst);
         met.refused.fetch_add(store.refused, SeqCst);
         recovers(store, store.disk.now(), store.states.len() as u64 - 1)
@@ -119,7 +122,8 @@ fn first_failure(
                     if seed >= seeds.end {
                         return;
                     }
-                    if let Err(e) = run(seed, broken, cuts, met) {
+                    // A damaged store can make redb panic once more when it is dropped.
+                    if let Err(e) = caught(|| run(seed, broken, cuts, met)) {
                         *failure.lock() = Some(format!("seed {seed}: {e}"));
                     }
                 }
