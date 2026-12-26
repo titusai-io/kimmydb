@@ -97,7 +97,7 @@ impl Checkpoints {
         self.scheduled.load(SeqCst)
     }
 
-    pub(super) fn file(&self) -> &Arc<OrderedFile> {
+    pub(crate) fn file(&self) -> &Arc<OrderedFile> {
         &self.file
     }
 

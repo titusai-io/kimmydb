@@ -185,6 +185,31 @@ impl<K: Key + 'static, V: Value + 'static> Table<'_, K, V> {
         Ok(before)
     }
 
+    /// Remove the first `rows` rows of `range`, and show each to `gone`. A leaf whose rows all go is taken out of the tree
+    /// whole, without the merge with the one beside it that removing them one at a time comes to.
+    pub(crate) fn remove_first(
+        &mut self,
+        range: impl KeyRange<K>,
+        rows: usize,
+        mut gone: impl FnMut(K::SelfType<'_>, V::SelfType<'_>) -> crate::Result<()>,
+    ) -> crate::Result<usize> {
+        let mut removed = 0;
+        let mut going = self.table.extract_if(range, |_, _| true)?;
+        // Not asked for one more than that: it would read the next leaf to find it.
+        while removed < rows
+            && let Some(row) = going.next()
+        {
+            let (key, value) = row?;
+            if let Some(log) = &self.log {
+                log.delete::<K>(&key.value());
+            }
+            gone(key.value(), value.value())?;
+            removed += 1;
+        }
+        going.close()?;
+        Ok(removed)
+    }
+
     pub(crate) fn lower_bound_mut<'k>(
         &mut self,
         bound: Bound<impl Borrow<K::SelfType<'k>>>,

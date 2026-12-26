@@ -33,8 +33,9 @@ use kimmy_core::CollectionId;
 use redb::{ReadableDatabase, ReadableTable};
 use tracing::{debug, info};
 
-use crate::engine::{DROP_PURGE_CHUNK, Engine};
+use crate::engine::Engine;
 use crate::error::Result;
+use crate::purge_order::InFileOrder;
 use crate::tables;
 
 /// How often the purger wakes with nothing handed to it: the idle turn that
@@ -178,6 +179,10 @@ pub(crate) struct Purges {
     /// Optional test override for mid-turn held-back report cadence (defaults to [`PURGE_REPORT`]).
     #[cfg(test)]
     mid_turn_report_interval: parking_lot::Mutex<Option<Duration>>,
+    /// What a test has instead of [`LARGE`](crate::purge_order::LARGE) and
+    /// [`MOST`](crate::leaf_order::MOST).
+    #[cfg(test)]
+    pub(crate) planned_as: parking_lot::Mutex<Option<(usize, crate::leaf_order::Most)>>,
     /// Set when the retention pass asks for an owed check.
     pub(crate) owed_check_asked: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
@@ -188,7 +193,7 @@ pub(crate) struct Purges {
     last_owed_check: parking_lot::Mutex<Option<Instant>>,
     /// Where the chunks of the segment in progress spent their time, for the
     /// purger's DEBUG lines: the read ahead, the wait for the writer, and the
-    /// hold. Microseconds, moved by `purge_chunk` and taken by `purge_one`.
+    /// hold. Microseconds, moved by `purge_step` and taken by `purge_one`.
     pub(crate) phases: ChunkPhases,
     /// Per id the purger has begun and not finished: what it did, for its INFO lines.
     tallies: parking_lot::Mutex<std::collections::HashMap<CollectionId, Tally>>,
@@ -407,7 +412,7 @@ impl Engine {
     async fn scan_one(&self, id: CollectionId) -> Result<()> {
         let _purge_active = PurgeActiveGuard::enter(self);
         loop {
-            self.mark_progress();
+            self.mark_purge_progress();
             let rows = match self.purges.scan_rows.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => crate::out_loss::LATE_SCAN_CHUNK,
                 rows => rows,
@@ -497,7 +502,7 @@ impl Engine {
                 }
                 drop(queue);
                 *self.purges.last_owed_check.lock() = Some(Instant::now());
-                self.mark_progress();
+                self.mark_purge_progress();
             }
 
             let mut purged_any = false;
@@ -549,7 +554,7 @@ impl Engine {
 
             // An idle turn is progress only when there is truly nothing to do; ids held back for their instant are not work.
             if !purged_any && !owed_found && self.purges.queue.lock().ids.len() == held_back.len() {
-                self.mark_progress();
+                self.mark_purge_progress();
             }
             let wait = match due {
                 Some(until) => {
@@ -588,7 +593,7 @@ impl Engine {
 
     /// Progress, unless the last chunk failed: nothing the purger does while
     /// it is failing counts until a chunk commits again.
-    fn mark_progress(&self) {
+    pub(crate) fn mark_purge_progress(&self) {
         if !self.purges.counters.failing.load(std::sync::atomic::Ordering::Relaxed) {
             self.purges.counters.progressed();
         }
@@ -654,10 +659,11 @@ impl Engine {
             queued = self.purges.queue.lock().ids.len(),
             "the drop purger takes an id"
         );
+        let mut order = InFileOrder::default();
         loop {
             // On entering the chunk, so a purger queued at the writer starts
             // from a fresh mark (the wait itself is held by `at_writer`).
-            self.mark_progress();
+            self.mark_purge_progress();
             let chunk_started = Instant::now();
             let watchdog_every = self.watchdog_interval();
             let counters = Arc::clone(&self.purges.counters);
@@ -701,7 +707,7 @@ impl Engine {
                     );
                 }
             }));
-            let chunk = crate::blocking(|| self.purge_chunk(id));
+            let chunk = crate::blocking(|| self.purge_step(id, &mut order));
             drop(_watchdog);
             #[cfg(test)]
             self.purges.watchdog_fires.fetch_add(
@@ -724,14 +730,14 @@ impl Engine {
             };
             self.purges.counters.failing.store(false, std::sync::atomic::Ordering::Relaxed);
             self.purges.counters.progressed();
-            removed += chunk;
+            removed += chunk.rows;
             chunks += 1;
             let (warm, wait, held) = self.purges.phases.take_us();
             segment_us = (segment_us.0 + warm, segment_us.1 + wait, segment_us.2 + held);
-            self.tally_chunk(id, chunk, (warm, wait, held));
-            // Short of a full chunk: the ranges are exhausted, or a collection
-            // stands under the id again and the chunk's guard removed nothing.
-            if chunk < DROP_PURGE_CHUNK {
+            self.tally_chunk(id, chunk.rows, (warm, wait, held));
+            // The ranges are exhausted, or a collection stands under the id
+            // again and the chunk's guard removed nothing.
+            if chunk.last {
                 break;
             }
             // Between chunks: where a stop lands, and where a creation that
@@ -1779,7 +1785,7 @@ mod tests {
         });
     }
 
-    /// A chunk blocked inside `purge_chunk` past the watchdog interval logs an INFO watchdog line
+    /// A chunk blocked inside `purge_step` past the watchdog interval logs an INFO watchdog line
     /// naming the collection, chunk elapsed time, and writer-wait flag.
     #[test]
     fn blocked_chunk_watchdog_logs_while_a_single_chunk_is_held() {

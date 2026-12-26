@@ -922,7 +922,7 @@ impl crate::Engine {
 /// A document by its parent collection's id and its own id.
 type ParentDocument = (u64, DocId);
 
-/// The drop purge's chunk of the side (`Engine::purge_chunk`): up to `limit` rows of the collection `id` in either side
+/// The drop purge's chunk of the side (`Engine::purge_step`): up to `limit` rows of the collection `id` in either side
 /// table, which holds it as a vector collection ([`tables::VECTOR_ASIDE`]) or as a parent
 /// ([`tables::VECTOR_ASIDE_DOCS`]). A vector collection dropped while its parent stands takes the parent's rows of
 /// [`tables::VECTOR_ASIDE_DOCS`] for its documents with it, once nothing of them is left aside. Counted as collected.

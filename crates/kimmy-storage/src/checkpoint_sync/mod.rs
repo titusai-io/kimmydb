@@ -723,6 +723,22 @@ fn zero_past(len: u64, gaps: &mut Vec<Range<u64>>, base: u64, out: &mut [u8]) {
     });
 }
 
+/// What is read this way is advice ([`crate::leaf_order`]), so an error of the disk is dropped, and
+/// nothing is asked of the file cache for what is still held.
+impl crate::leaf_order::Pages for OrderedFile {
+    fn len(&self) -> Option<u64> {
+        redb::StorageBackend::len(self).ok()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Option<()> {
+        redb::StorageBackend::read(self, offset, out).ok()
+    }
+
+    fn will_need(&self, offset: u64, len: u64) {
+        self.disk.will_need(offset, len);
+    }
+}
+
 impl redb::StorageBackend for OrderedFile {
     fn len(&self) -> Result<u64, BackendError> {
         let state = self.state.lock();

@@ -35,6 +35,9 @@ pub(crate) trait Disk: Debug + Send + Sync + 'static {
     /// Send what was written of `len` bytes from `offset` to the disk and wait for that. It makes
     /// nothing durable: it bounds how much the next [`Self::sync`] sends at once.
     fn write_out(&self, offset: u64, len: u64) -> io::Result<()>;
+    /// Ask for `len` bytes from `offset` to be brought into the file cache, without waiting. It is
+    /// advice, and nothing says whether it was taken.
+    fn will_need(&self, _offset: u64, _len: u64) {}
     fn close(&self) -> io::Result<()>;
     /// Somebody waits for the flusher from now on, or no longer.
     #[cfg(test)]
@@ -236,6 +239,16 @@ impl Disk for RealFile {
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, len);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn will_need(&self, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+        let (Ok(offset), Ok(len)) = (offset.try_into(), len.try_into()) else { return };
+        // SAFETY: a plain system call on a descriptor this owns, and it changes no data.
+        unsafe {
+            libc::posix_fadvise(self.file.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED);
+        }
     }
 
     fn close(&self) -> io::Result<()> {

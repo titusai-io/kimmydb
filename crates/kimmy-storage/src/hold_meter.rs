@@ -25,8 +25,7 @@
 //!
 //! The meter is a thread-local, installed for the length of a hold (or of a
 //! served window's walk) and absent otherwise, so a backend call on a thread
-//! with nothing installed costs one thread-local read and no clock. A page read
-//! costs a second one ([`crate::read_around`]).
+//! with nothing installed costs one thread-local read and no clock.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -236,6 +235,14 @@ impl Meter {
 
 thread_local! {
     static METER: RefCell<Option<Meter>> = const { RefCell::new(None) };
+}
+
+/// For work that must not be done with the writer held: a debug build panics if this thread holds it.
+pub(crate) fn not_in_a_hold() {
+    debug_assert!(
+        METER.with(|m| m.borrow().as_ref().is_none_or(|meter| !meter.cpu)),
+        "the writer is held"
+    );
 }
 
 /// Run one backend call, metering it if this thread has a meter installed.
@@ -802,15 +809,12 @@ impl redb::StorageBackend for MeteredBackend {
         let bytes = out.len();
         #[cfg(test)]
         test_hooks::backend_call(Io::Read);
-        let started = crate::read_around::started();
         self.checked("read", || {
             io(Io::Read, bytes, || {
                 self.health.delay_page_read();
                 self.inner.read(offset, out)
             })
-        })?;
-        crate::read_around::after(&*self.inner, offset, started);
-        Ok(())
+        })
     }
 
     fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {

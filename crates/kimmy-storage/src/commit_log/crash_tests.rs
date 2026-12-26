@@ -24,6 +24,8 @@ use super::in_a_test::{Hooks, Watch, with};
 use super::open::applied_in;
 use crate::capture::numbers::{self, Stored, Visit};
 use crate::error::Result;
+use crate::leaf_order::{MOST, Most};
+use crate::purge_order::InFileOrder;
 use crate::tables::{META, META_WAL_LAST_RUN, META_WAL_RUN, META_WAL_STORE};
 use crate::wal::Shape;
 use crate::wal::tests::disk::{DB, Disk, Image};
@@ -34,6 +36,9 @@ const TINY: Shape = Shape { segment_bytes: 64 << 10, segments: 4, max_payload: 3
 
 /// How many cuts to make along the run, or `all` for one after every call and with more images of each.
 const HOW_MANY_CUTS: &str = "KIMMY_TEST_POWER_CUTS";
+
+/// Whatever has more than one leaf is purged in the order of the file, a few leaves to a plan.
+const IN_PARTS: (usize, Most) = (1, Most { leaves: 12, ..MOST });
 
 /// Every row of every table, but for what the database file says of its log.
 type Rows = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
@@ -338,6 +343,12 @@ fn judge(
         }
         witness.goes_on(&engine);
         engine.create_database("after").map_err(|e| format!("a write is refused: {e}"))?;
+        *engine.purges.planned_as.lock() = Some(IN_PARTS);
+        engine.finish_purges_now().map_err(|e| format!("no purge: {e}"))?;
+        let owed = engine.owed_purges().unwrap();
+        if !owed.is_empty() {
+            return Err(format!("after its purge the store still owes {owed:?}"));
+        }
         Ok(())
     })?;
     Ok(witness)
@@ -452,6 +463,51 @@ fn a_power_cut_after_a_kill_finds_the_store_that_the_start_went_by() {
         }
     }
     assert!(images > 100, "{images}");
+}
+
+/// A collection goes in the order of the file, beside writes to others and with checkpoints among its chunks: some of its
+/// commits are in the log only, and some plans are of a file that the purge has changed since.
+#[test]
+fn a_power_cut_anywhere_in_a_planned_purge_leaves_a_store_that_goes_on_with_it() {
+    let by_plan = Cell::new(0);
+    let run = run(None, |e| {
+        *e.purges.planned_as.lock() = Some(IN_PARTS);
+        let by_v = || vec![IndexField::ascending("v")];
+        for name in ["before", "orders", "after"] {
+            e.create_collection("shop", name).unwrap();
+            e.create_index("shop", name, by_v(), false, Some("by_v".into())).unwrap();
+        }
+        let orders = e.get_collection("shop", "orders").unwrap();
+        let after = e.get_collection("shop", "after").unwrap();
+        for from in (0..1_200i64).step_by(100) {
+            let docs = (from..from + 100).map(|id| doc! { "_id": id, "v": id * 7919 % 1_200 });
+            e.insert_many(&orders, docs.collect()).unwrap();
+            e.insert(&after, doc! { "_id": from, "v": from }).unwrap();
+        }
+        e.checkpoint().unwrap();
+        assert!(e.drop_collection("shop", "orders").unwrap());
+        let (mut order, mut chunks) = (InFileOrder::default(), 0i64);
+        loop {
+            let chunk = e.purge_step(orders.id, &mut order).unwrap();
+            chunks += 1;
+            by_plan.set(by_plan.get() + usize::from(order.planned() > 0));
+            e.replace(&after, &DocId::Int64(0), doc! { "_id": 0i64, "v": chunks }, false).unwrap();
+            if chunks % 3 == 0 {
+                e.checkpoint().unwrap();
+            }
+            if chunk.last {
+                break;
+            }
+        }
+    });
+    let found = cut(&run, 60, None);
+    println!(
+        "{} calls, {} planned chunks, {found:?}",
+        run.witness.disk.cuts() - run.from,
+        by_plan.get()
+    );
+    assert_eq!(found.wrong, None);
+    assert!(by_plan.get() >= 4 && found.images > 150 && found.replayed > 30, "{found:?}");
 }
 
 /// Commits that take the ring around more than once, with checkpoints.

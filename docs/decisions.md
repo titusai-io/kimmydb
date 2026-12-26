@@ -20601,7 +20601,7 @@ The last row belongs to the spawn lint (ADR-184). That walk ends a `#[cfg(test)]
 
 **Decision.** The first I/O error the storage backend returns, of any kind, marks the engine failed, and the daemon stops the process with status 70 so that it is restarted. On restart redb repairs the file before the node serves. This applies the ruling that a poisoned engine exits rather than failing liveness: exiting is the restart that works in every deployment, and compose consumes no health signal. It uses ADR-184's exit path.
 
-- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). One read is left out: the one the drop purger makes around a page it has already read ([ADR-304](#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek)), whose bytes nothing uses.
+- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). One kind of read is left out: those that plan the drop purger's way through the file ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)). They are advice, and nothing rests on what they return.
 - **What reads it:** `Engine::storage_failed`. `/readyz` answers 503 on it before it touches the engine.
 - **What acts on it:** the one reaction `Engine::on_storage_failure` installs. In `kimmyd` that is a structured `ERROR`, a line on stderr, the exit marker `storage_failed` with the call and error as its cause, a flush of both streams, and `exit(70)`. The next start announces the marker at `WARN`.
 - **A repair is logged:** a start that repairs an existing file logs `repairing the database after an unclean stop` and how long the repair took. redb repairs silently otherwise. Since ADR-204 the line also says whether the repair rolled back the latest commit, and `kimmy_store_repairs_total{rolled_back}` counts it.
@@ -20816,8 +20816,8 @@ re-read are exactly as they were, and a write that runs between the read and
 the chunk changes nothing under a dead id. The hold is then the deletes and the
 commit. The purge's total time is unchanged: the same pages are read, one chunk
 at a time, by the purger alone, which is what a purge on a cold cache is bound
-by ([ADR-304](#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek)
-later cut the seeks); what changed is who waits. A cache that has dropped some of them leaves the
+by ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)
+later cut the reads and the seeks); what changed is who waits. A cache that has dropped some of them leaves the
 chunk to read the rest in its hold, as it did, at the price of a second pass
 over the rows. The daemon's cache is at least 8 MiB and a chunk's pages are its
 thousand rows' size, and redb's cache is shared between what is read and what
@@ -33767,7 +33767,9 @@ On a disk the flush of the commit is added, one for a run whatever its length, a
 
 ## ADR-304 — The drop purger reads the megabyte around a page that took a seek
 
-**Status:** accepted. Amends the 2026-10-01 addendum of [ADR-189](#adr-189--a-collection-drop-is-its-burial-and-one-supervised-task-removes-what-it-held).
+> **Superseded by [ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file).**
+
+**Status:** superseded. Amended the 2026-10-01 addendum of [ADR-189](#adr-189--a-collection-drop-is-its-burial-and-one-supervised-task-removes-what-it-held).
 
 **Decision.**
 
@@ -33977,3 +33979,51 @@ With the log of ADR-305 a durable commit of the database file is a checkpoint. N
 - The copy of a checkpoint's pages holds the writer for about 1 ms a MiB: 20 to 50 ms under a steady load on an NVMe drive.
 - **Pages that a transaction has to read and that are not in the cache are read with the writer held.** Nothing bounds that. On the spinning disk of the measurement above a checkpoint's commit read 4.4 MiB that way beside a purge, in 6.2 s. Durable commits did the same before there was a log (3.2 MiB in 7.7 s).
 - The order rests on what the storage engine asks of its file. That was read in the source of redb 5.0.1. Tests compare the calls of its commits, of a file that grows and shrinks, and of an open and a close with what was read, and fail if an upgrade changes them.
+
+---
+
+## ADR-307 — The purge of a large collection goes in the order of the file
+
+**Status:** accepted, for 0.74.0. Supersedes [ADR-304](#adr-304--the-drop-purger-reads-the-megabyte-around-a-page-that-took-a-seek). Amends the 2026-10-01 addendum of [ADR-189](#adr-189--a-collection-drop-is-its-burial-and-one-supervised-task-removes-what-it-held).
+
+The code is `crates/kimmy-storage/src/leaf_order.rs`, which makes a plan, and `purge_order.rs`, which removes by it.
+
+**Decision.**
+
+1. **The purger reads and removes a large collection's rows in the order in which they lie in the database file, and not in the order of their keys.** The pages above the leaves of a table say where each leaf is and which keys it holds. The purger reads those, sorts the leaves by their place in the file, has the operating system read them ahead some megabytes at a time, and removes the rows of the next leaves with each chunk. First the documents go this way, then the index entries.
+2. **A plan is an order and nothing else.** A chunk removes, under the writer and through the storage engine's own tables, the rows that are there then, in the key ranges that the plan named, cut to the range of the collection. It asks first whether a collection stands under the id, as before. **The purge ends only when a chunk from the front of the ranges, which no plan had a part in, finds nothing more.** So a plan that is out of date, cut short or wrong costs time. It cannot cost a row of another collection, and cannot leave one behind.
+3. **That is why a plan is made from the pages of the file, without a transaction and without the storage engine**, which has no call that says where a page is. It is read outside the writer, from the tree of the last checkpoint. What was committed since is not seen. A read sees what a checkpoint still holds in memory for the file ([ADR-306](#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed)).
+4. **Every page above the leaves is held to the checksum that the page above it names, and every length and offset is checked before it is used.** A page that is damaged, written in part or given out again meanwhile ends the plan with the leaves that were found until then. An error of such a read does not stop the node. If the page is needed, the storage engine reads it too, and that read's error does.
+5. **A table with fewer than 1,024 leaves of the collection (4 MB) goes in the order of its keys.** Only its reads are ahead, in the order of the file.
+6. **A plan has at most 65,536 leaves and 8 MiB of keys.** A larger collection takes several plans, one after the other. A stop ends the planning and the reading ahead as it ends every walk.
+7. **If no plan can be made, a chunk goes in the order of the keys**, and the next one tries again, up to 16 times for each table.
+8. A chunk is still at most 1,000 rows and one hold of the writer, and still waits for a checkpoint that is due before it asks for the writer.
+
+**Why.** The purge of a collection reads each of its leaves: its documents and its index entries, and nothing else. In the lab of ADR-304, those are 1,560,002 rows in about 118,000 pages, some 485 MB. The entries of one index value were written over the whole time the collection was filled, so the order of an index's keys goes across the file again for each value. Where the file cache is smaller than that, each time finds the pages gone. A member read 7 to 9 bytes for each byte it removed, most of them for the second or a later time. In the order of the file each page is needed once and can be forgotten at once, however small the cache is.
+
+A larger window, more memory or several reads at once do not change that. They make the reads cheaper that need not happen.
+
+**Measured** on that lab: three members of 2 GiB each on one spinning disk, 400,000 documents with three indexes dropped under client writes. Two runs before, with ADR-304; after it one with a cold cache, and one where part of the pages were still cached:
+
+| A member that applies the drop | Before | After, cold | After, partly cached |
+|---|---|---|---|
+| The whole purge | 613 to 816 s | 304 and 316 s | 186 and 198 s |
+| of it reading ahead | 408 to 513 s | 25 to 46 s | |
+| Bytes read from the disk for each byte removed | 6.9 to 9.5 | 1.5 and 1.6 | 0.7 to 0.9 |
+| Mean hold of the writer for a chunk | 84 to 123 ms | 94 and 97 ms | 60 to 66 ms |
+| Client writes meanwhile, p99 | 431 and 668 ms | 373 ms | 331 ms |
+
+How long a purge takes says little without the bytes it read: with the pages in the file cache it is short in any order. With `_id`s in random order and 420 MB of memory a purge read 318 MB, and 5,016 MB before.
+
+**Alternatives rejected.**
+- *The megabyte around a slow page (ADR-304).* It halved the time and nearly doubled what was read, and with a cache of a few percent of the collection it did worse than nothing in a simulation. It is removed.
+- *Finding the leaves with the storage engine's own reads.* They return rows and not places, so that would be a reading of every leaf in the order of the keys, which is what is to be avoided.
+- *Reading across the gaps between leaves.* With gaps of up to 64 KB the disk spent more on what nobody needed than it saved on seeks.
+- *Chunks of 2,000 rows.* The purge took as long, and the mean hold rose to 112 to 139 ms.
+
+**Costs.**
+- **This reads the storage engine's pages by itself, and so depends on their layout**, that of redb 5.0, to which the build is pinned. A test compares a plan with what the storage engine says of the same tables, and fails if an upgrade changes the layout. A build that went out all the same would find no checksum that holds, and would purge in the order of the keys.
+- A plan takes up to some 15 MB of memory while the purge runs.
+- A collection of more than 65,536 leaves is gone through once for each plan, and each goes across the file once.
+- A chunk is as many whole leaves as fit into 1,000 rows, so there are some more chunks than there were.
+- What part of the file cache the collection already has is not used first. A purge that finds everything cached gains nothing.

@@ -69,6 +69,9 @@ mod join;
 #[cfg(feature = "lab-hooks")]
 pub mod lab_hooks;
 mod late_drop;
+mod leaf_order;
+#[cfg(test)]
+mod leaf_order_tests;
 mod live_count;
 pub mod live_digest;
 mod live_walk;
@@ -102,7 +105,9 @@ mod out_retained;
 #[cfg(test)]
 mod out_retained_tests;
 pub mod purge;
-mod read_around;
+mod purge_order;
+#[cfg(test)]
+mod purge_order_tests;
 pub mod refusal_hint;
 mod register;
 mod register_carry;

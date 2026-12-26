@@ -215,6 +215,10 @@ pub(crate) mod in_a_test {
             self.real.write_out(offset, len)
         }
 
+        fn will_need(&self, offset: u64, len: u64) {
+            self.real.will_need(offset, len);
+        }
+
         fn close(&self) -> io::Result<()> {
             self.real.close()
         }

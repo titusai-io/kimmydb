@@ -19,6 +19,7 @@ use crate::codec;
 use crate::error::{Result, StorageError};
 use crate::expiry::ExpiryCursor;
 use crate::meta::{CollectionMeta, DatabaseMeta};
+use crate::purge_order::InFileOrder;
 use crate::replicated_tables::ReplicatedTables;
 use crate::tables;
 
@@ -9907,7 +9908,7 @@ impl Engine {
         // (ADR-159): the holder names what the transaction writes, and this
         // one writes metadata — a definition removed, a tombstone, an entry —
         // in time that does not grow with the collection. The destructive
-        // half is `purge_chunk`, and it is `drop`. Labelling the burial as a
+        // half is `purge_step`, and it is `drop`. Labelling the burial as a
         // drop would put an O(1) transaction in the row an operator reads to
         // find out what is churning through the writer.
         let txn = self.begin_write_as(WriterHolder::Ddl, continuing)?;
@@ -10104,15 +10105,14 @@ impl Engine {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn purge_dropped_collection(&self, id: CollectionId) -> Result<usize> {
         let mut removed = 0usize;
+        let mut order = InFileOrder::default();
         loop {
             if self.collection_range_is_empty(id)? {
                 break;
             }
-            let chunk = self.purge_chunk(id)?;
-            removed += chunk;
-            // Short of a full chunk means the ranges are exhausted, or that
-            // the guard below turned the chunk away; both are the end of it.
-            if chunk < DROP_PURGE_CHUNK {
+            let chunk = self.purge_step(id, &mut order)?;
+            removed += chunk.rows;
+            if chunk.last {
                 break;
             }
         }
@@ -10127,7 +10127,7 @@ impl Engine {
         self.health.set_page_read_delay(delay);
     }
 
-    /// Read the rows the next purge chunk will remove, in a read transaction
+    /// Read the rows of the next purge chunk from the front of the ranges, in a read transaction
     /// of its own, so that the pages the removal touches are in redb's cache
     /// when the chunk takes the writer.
     ///
@@ -10139,7 +10139,7 @@ impl Engine {
     ///
     /// **Nothing is decided from it.** The chunk reads its keys again under
     /// the writer, and asks there whether a collection stands under the id
-    /// again (the guard in [`Self::purge_chunk`]); this read only moves pages
+    /// again (the guard in [`Self::purge_step`]); this read only moves pages
     /// into the cache, and an answer it got is never used. Another write may
     /// run between this read and the chunk. It changes nothing under a dead id.
     ///
@@ -10155,7 +10155,7 @@ impl Engine {
     /// the pages in the milliseconds between this read and the chunk, meet it.
     /// When the pages are already cached this is a walk of cached pages.
     ///
-    /// **A stop ends it with the stop's error**, which `purge_chunk` returns
+    /// **A stop ends it with the stop's error**, which `purge_step` returns
     /// before it asks for the writer. Returning `Ok` at the stop instead would
     /// leave the chunk to take the writer, which nothing refuses until the
     /// writes close, after the HTTP drain: with a request in flight the drain
@@ -10168,10 +10168,6 @@ impl Engine {
         // writer yet: the chunk read its cold pages in the hold, and the stop
         // exited 75 with the store unclosed. A cold pass is up to a thousand
         // page reads, which a stop must not wait out.
-        //
-        // On a disk that seeks, a page the file cache no longer holds brings the
-        // megabyte around it (`read_around`).
-        let _around = crate::read_around::ReadAround::here();
         let txn = self.db.begin_read()?;
         let docs = crate::walk::open_walk_table(
             &txn,
@@ -10231,7 +10227,15 @@ impl Engine {
     /// Keys are read from the front of the range and then removed, both inside
     /// the transaction — the read is bounded by the chunk, not by the size of
     /// the collection, so it is not the walk under the writer ADR-151 forbids.
-    pub(crate) fn purge_chunk(&self, id: CollectionId) -> Result<usize> {
+    ///
+    /// Of a large collection a chunk is the rows of the leaves that lie next in the
+    /// file (ADR-307): `order` says which, and the chunk that finds nothing
+    /// more is always one from the front of the ranges.
+    pub(crate) fn purge_step(
+        &self,
+        id: CollectionId,
+        order: &mut InFileOrder,
+    ) -> Result<PurgedChunk> {
         // The whole of a drop's destructive work is here, so this is the
         // transaction `drop` counts (ADR-159) — once per chunk now rather
         // than once per drop, which is what the count of that row is for:
@@ -10240,13 +10244,16 @@ impl Engine {
         // serves (ADR-189); the holder names the work, not who asked.
         // A physical the register buried is left alone until its instant (decision 5): nothing is removed and nothing is read
         if self.purge_deferred_until(id)?.is_some() {
-            return Ok(0);
+            return Ok(PurgedChunk { rows: 0, last: true });
         }
         #[cfg(any(test, feature = "test-hooks"))]
         self.purges.gate.pass()?;
         // Before the writer: see `warm_purge_chunk`.
         let warm_from = std::time::Instant::now();
-        self.warm_purge_chunk(id)?;
+        let planned = self.warm_planned_chunk(id, order)?;
+        if planned.is_none() {
+            self.warm_purge_chunk(id)?;
+        }
         let warm = warm_from.elapsed();
         // The wait for the writer, and only the wait, is what the drop
         // purger's age holds through (ADR-189).
@@ -10264,9 +10271,10 @@ impl Engine {
         // deferral stands for, asked under the writer so that an event that arrived while the chunk waited for it counts
         if crate::out_loss::scan_owed_in(&txn, id)? {
             txn.abort()?;
-            return Ok(0);
+            return Ok(PurgedChunk { rows: 0, last: true });
         }
         let mut row_to_forget = false;
+        let mut stands = false;
         let removed = {
             // A collection standing under this id means the name was created
             // again since the drop — the id is derived from the name, so a
@@ -10284,7 +10292,11 @@ impl Engine {
             // pins it.
             let collections = txn.open_table(tables::COLLECTIONS)?;
             if collection_stands_under(&collections, id)? {
+                stands = true;
                 0
+            } else if let Some(planned) = &planned {
+                drop(collections);
+                planned.remove(&txn, id)?
             } else {
                 drop(collections);
                 let mut removed = 0usize;
@@ -10368,6 +10380,9 @@ impl Engine {
         // Nothing removed, nothing to commit: the collection came back, or a
         // concurrent purge of the same id got there first.
         let committed = removed > 0 || row_to_forget;
+        // From the front of the ranges, a chunk that is not full has exhausted them. A planned one has the rows its leaves had, and
+        // says nothing of what is left.
+        let last = stands || (planned.is_none() && removed < DROP_PURGE_CHUNK);
         if committed {
             txn.commit()?;
         } else {
@@ -10383,7 +10398,7 @@ impl Engine {
             // below the floor, makes nothing), and a failure of it does not fail the purge: the next entry or page asks again.
             // A read-only look first (no writer): a purge that has nothing to make, which is nearly every purge, takes no writer transaction
             // beyond its chunks (the writer is released between chunks, and a burial is one DDL transaction: tests pin both).
-            if removed < DROP_PURGE_CHUNK
+            if last
                 && self.remake_is_wanted(id, None, None).unwrap_or(false)
                 && let Err(error) = self.remake_from_the_row(id, None)
             {
@@ -10392,7 +10407,13 @@ impl Engine {
         }
         // For the purger's DEBUG and INFO lines (`purge::ChunkPhases`).
         self.purges.phases.note(warm, wait, held);
-        Ok(removed)
+        Ok(PurgedChunk { rows: removed, last })
+    }
+
+    /// The rows of one chunk of a purge that is taken up anew.
+    #[cfg(test)]
+    pub(crate) fn purge_chunk(&self, id: CollectionId) -> Result<usize> {
+        self.purge_step(id, &mut InFileOrder::default()).map(|chunk| chunk.rows)
     }
 
     /// Persist a modified collection definition (used when adding an index).
@@ -12079,6 +12100,14 @@ pub(crate) fn doc_range(id: CollectionId) -> DocKeyRange<'static> {
     (start, end)
 }
 
+/// What one chunk of a purge did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PurgedChunk {
+    pub rows: usize,
+    /// Nothing is left, or nothing may be removed.
+    pub last: bool,
+}
+
 /// Key range covering every index entry in a collection.
 pub(crate) fn index_range(id: CollectionId) -> IndexKeyRange {
     use std::ops::Bound;
@@ -13363,64 +13392,6 @@ mod tests {
             "the holds read {bytes} bytes of a cold collection: the chunks' pages are read \
              inside the writer"
         );
-    }
-
-    /// **On a disk that seeks, the read ahead reads the pages around each page.**
-    /// With every page the cache does not hold made to cost a seek, a chunk reads
-    /// windows of the file ahead of its hold (ADR-304). A read of the same cold
-    /// rows by anyone else reads none, at the same cost a page.
-    #[test]
-    fn a_purge_chunk_reads_around_a_page_that_took_a_seek_and_other_reads_do_not() {
-        let windows = || crate::read_around::WINDOWS.get();
-        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
-        assert_eq!(windows(), 0);
-        engine.set_test_page_read_delay(crate::read_around::SEEK);
-        assert_eq!(rows_under(&engine, id).0, DROP_PURGE_CHUNK);
-        assert_eq!(windows(), 0, "a scan read around its pages");
-
-        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
-        engine.set_test_page_read_delay(crate::read_around::SEEK);
-        let reads = || crate::hold_meter::test_hooks::BACKEND_CALLS.get()[0];
-        let before = reads();
-        engine.warm_purge_chunk(id).unwrap();
-        let pages = reads() - before;
-        assert!(pages > 0, "the chunk's pages were not cold");
-        assert_eq!(windows(), pages, "a window for each page that took a seek");
-    }
-
-    /// **The hold reads no window.** With a cache too small for the chunk, the hold
-    /// reads again what the cache dropped, at the cost of a seek a page. It holds
-    /// the writer, so it reads those pages and nothing around them (ADR-304).
-    #[test]
-    fn a_purge_chunk_reads_nothing_around_the_pages_it_reads_in_its_hold() {
-        use crate::hold_meter::test_hooks::{BACKEND_CALLS, METERED_CALLS};
-        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(32 * 1024));
-        engine.set_test_page_read_delay(crate::read_around::SEEK);
-        let before = (BACKEND_CALLS.get()[0], METERED_CALLS.get()[0]);
-        assert_eq!(engine.purge_chunk(id).unwrap(), DROP_PURGE_CHUNK);
-        let all = BACKEND_CALLS.get()[0] - before.0;
-        let held = METERED_CALLS.get()[0] - before.1;
-        let windows = crate::read_around::WINDOWS.get();
-        assert!(held > 0, "the hold read nothing, so this shows nothing");
-        assert!(windows > 0, "the read ahead read no window");
-        assert!(
-            windows <= all - held,
-            "{windows} windows for {all} page reads, {held} in the hold"
-        );
-    }
-
-    /// **A window that cannot be read fails nothing** (ADR-304): the page the
-    /// purger asked for was read. The purge goes on, and the store is not taken
-    /// for failed.
-    #[test]
-    fn a_window_that_cannot_be_read_fails_neither_the_purge_nor_the_store() {
-        let (engine, id, _dir) = a_dropped_collection_on_a_cold_cache(1, Some(512 * 1024));
-        engine.set_test_page_read_delay(crate::read_around::SEEK);
-        crate::read_around::FAIL.set(true);
-        assert_eq!(engine.purge_chunk(id).unwrap(), DROP_PURGE_CHUNK);
-        assert_eq!(crate::read_around::WINDOWS.get(), 1, "one error ends it for the chunk");
-        assert!(engine.storage_failed().is_none());
-        assert_eq!(rows_under(&engine, id), (0, 0));
     }
 
     /// **The index entries are read ahead too.** After a collection's documents

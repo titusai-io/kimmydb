@@ -152,7 +152,7 @@ impl CommitLog {
         &self.load
     }
 
-    pub(super) fn checkpoints(&self) -> &Checkpoints {
+    pub(crate) fn checkpoints(&self) -> &Checkpoints {
         &self.checkpoints
     }
 

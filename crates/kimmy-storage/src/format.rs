@@ -61,7 +61,7 @@ pub const REDB_FILE_FORMAT: u8 = 3;
 /// with no sidecar.
 pub(crate) const META_REDB_VERSION: &str = "redb_version";
 
-const HEADER_LEN: usize = 320;
+pub(crate) const HEADER_LEN: usize = 320;
 const MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
 const SLOT_OFFSETS: [usize; 2] = [64, 192];
 /// The god byte, whose bit 0 names the primary slot, and the region geometry
@@ -81,6 +81,8 @@ const REGION_MAX_DATA_PAGES_OFFSET: usize = 20;
 /// The slot's other page number, formerly the freed tree's root, is unused and
 /// never read.
 const SLOT_ROOTS: [(usize, usize); 2] = [(1, 8), (2, 40)];
+/// A commit slot ends with the checksum of what comes before it in the slot.
+const SLOT_CHECKSUM: usize = 112;
 /// How the way out of a damaged store is put, in every refusal of one.
 const DAMAGED_WAY_OUT: &str = "Restore it from a backup, or on a cluster member wipe the data \
      directory and let it catch up from its peers (see operations.md, \"A damaged store\")";
@@ -318,6 +320,59 @@ fn root_ranges(header: &[u8], slot: usize) -> Option<Vec<(std::ops::Range<u128>,
         ranges.push((start..start + page_bytes, order));
     }
     Some(ranges)
+}
+
+/// Where the pages of a file lie, as [`root_ranges`] has it, and its length.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileLayout {
+    page_size: u64,
+    region_header: u64,
+    region_len: u64,
+    len: u64,
+}
+
+impl FileLayout {
+    /// The offset and the length of the page numbered `raw`, if it is one of the file's.
+    pub(crate) fn page(self, raw: u64) -> Option<(u64, u64)> {
+        let order = u32::try_from(raw >> 59).ok().filter(|order| *order <= 20)?;
+        let index = raw & (0x000F_FFFF >> order);
+        let region = (raw >> 20) & 0x000F_FFFF;
+        let len = self.page_size.checked_mul(1 << order)?;
+        let at = region
+            .checked_mul(self.region_len)?
+            .checked_add(index.checked_mul(len)?)?
+            .checked_add(self.page_size.checked_add(self.region_header)?)?;
+        (at.checked_add(len)? <= self.len).then_some((at, len))
+    }
+}
+
+/// The layout of a file of `len` bytes that begins with `header`, and the root of its tree of tables:
+/// the page number and the checksum in the slot that the last durable commit wrote. `None` where the
+/// header does not add up, as one that is just being written may not.
+pub(crate) fn data_root(header: &[u8; HEADER_LEN], len: u64) -> Option<(FileLayout, (u64, u128))> {
+    let slot = SLOT_OFFSETS[usize::from(header[GOD_BYTE] & PRIMARY_BIT)];
+    let (non_null, root) = SLOT_ROOTS[0];
+    let u128_at = |o: usize| u128::from_le_bytes(header[o..o + 16].try_into().expect("16 bytes"));
+    let holds = xxhash_rust::xxh3::xxh3_128(&header[slot..slot + SLOT_CHECKSUM]);
+    if !header.starts_with(&MAGIC)
+        || header[slot] != REDB_FILE_FORMAT
+        || header[slot + non_null] == 0
+        || holds != u128_at(slot + SLOT_CHECKSUM)
+    {
+        return None;
+    }
+    let u32_at =
+        |o: usize| u64::from(u32::from_le_bytes(header[o..o + 4].try_into().expect("4 bytes")));
+    let page_size = u32_at(PAGE_SIZE_OFFSET);
+    if !page_size.is_power_of_two() || !(512..=1 << 16).contains(&page_size) {
+        return None;
+    }
+    let region_header = u32_at(REGION_HEADER_PAGES_OFFSET) * page_size;
+    let region_len = region_header + u32_at(REGION_MAX_DATA_PAGES_OFFSET) * page_size;
+    let at = slot + root;
+    let raw = u64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
+    let layout = FileLayout { page_size, region_header, region_len, len };
+    Some((layout, (raw, u128_at(at + 8))))
 }
 
 /// The first root in the slot at `slot` that ends past `len`.

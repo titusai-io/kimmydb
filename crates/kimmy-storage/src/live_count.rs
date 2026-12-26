@@ -601,6 +601,25 @@ pub(crate) fn remove_record(
     Ok(true)
 }
 
+/// [`remove_record`] for the first `rows` records of `range`, all of them `collection`'s, which was dropped: its records
+/// name no removal record. How many there were.
+pub(crate) fn remove_dropped(
+    txn: &WriteTxn<'_>,
+    docs: &mut Docs<'_>,
+    collection: u64,
+    range: impl redb::KeyRange<(u64, &'static [u8])>,
+    rows: usize,
+) -> Result<usize> {
+    let mut pending = txn.live_counts().lock();
+    pending.touch(collection);
+    docs.remove_first(range, rows, |(_, key), record| {
+        let before = codec::doc_record_view(record)?;
+        pending.moved(collection, before.live, false);
+        pending.wrote(collection, key, Some(&before), None);
+        Ok(())
+    })
+}
+
 /// Write what `pending` gathered, in the transaction that gathered it and
 /// before that transaction commits.
 ///

@@ -1709,7 +1709,8 @@ const WRITERS: &[(&str, Told)] = &[
     ("late_drop.rs::walk_the_shadows_sources", Told::Mark),
     ("snapshot.rs::record_bare_tombstone", Told::NoRead),
     ("gc.rs::remove_tombstones", Told::NoRead),
-    ("engine.rs::purge_chunk", Told::Burial),
+    ("engine.rs::purge_step", Told::Burial),
+    ("purge_order.rs::remove", Told::Burial),
     ("rewind.rs::rewind_to_with", Told::Stopped),
     ("vector_rewind.rs::apply_vector_plan", Told::Stopped),
     // A row removed by the rules of one set of a document's vectors: no entry stands for it. The stream on a vector
@@ -1764,6 +1765,7 @@ fn every_writer_of_the_documents_table_says_how_a_stream_is_told() {
                 "put_records_sorted(",
                 "put_bare_tombstone(",
                 "remove_record(",
+                "remove_dropped(",
             ]
             .iter()
             .any(|call| line.contains(&format!("live_count::{call}")));
