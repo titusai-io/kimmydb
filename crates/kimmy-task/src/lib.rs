@@ -99,8 +99,7 @@ pub fn on_death(reporter: Box<dyn OnDeath>) -> bool {
 pub const EXIT_RESTART_WORTHY: i32 = 70;
 
 /// The exit status for a shutdown that could not close its storage cleanly:
-/// a write still in progress, or a last flush that failed, at the end of the
-/// drain (ADR-192). `EX_TEMPFAIL`: distinct from 1, a configuration error,
+/// a write still in progress at the end of the drain (ADR-192). `EX_TEMPFAIL`: distinct from 1, a configuration error,
 /// and from 70, a failure found while serving. The run recorded no
 /// clean-exit marker.
 pub const EXIT_UNCLEAN_SHUTDOWN: i32 = 75;
