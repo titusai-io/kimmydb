@@ -273,6 +273,10 @@ fn allocate(dir: &dyn WalDir, health: &StorageHealth, shape: &Shape) -> Result<(
     if free.is_some_and(|free| free < needed) {
         return Err(WalError::NoSpace { needed, free });
     }
+    tracing::info!(
+        size_bytes = needed,
+        "writing the commit log's files in full, which a slow disk takes a while for"
+    );
     let made = (0..shape.segments).try_for_each(|slot| allocate_one(dir, health, shape, slot));
     if made.is_err() {
         // The error is what is told, and what cannot be removed is removed by the next start.

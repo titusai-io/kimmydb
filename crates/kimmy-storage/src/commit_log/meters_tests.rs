@@ -265,5 +265,8 @@ fn whether_appends_are_direct_is_what_the_disk_took() {
         let how = if refuses { "a write and a data sync" } else { "direct synchronous writes" };
         let line = logs.lines().find(|l| l.contains("the commit log is ready"));
         assert!(line.is_some_and(|l| l.contains(how)), "the start says how: {logs}");
+        let writing = logs.find("writing the commit log's files in full");
+        assert!(writing.is_some(), "the first start says what it waits for: {logs}");
+        assert!(writing < logs.find("the commit log is ready"), "before it waits: {logs}");
     }
 }
