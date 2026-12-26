@@ -7,13 +7,15 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use bson::doc;
-use kimmy_core::{DocId, Hlc, MergePolicy, Stamp};
+use kimmy_core::{
+    CollectionBind, CollectionId, DocId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
+};
 use tokio::sync::broadcast::Receiver;
 
 use super::hooks::Broken;
 use super::in_a_test::{Hooks, Watch, with};
 use crate::watch::{WatchOptions, WatchScope};
-use crate::{DurabilityClass, Engine, WalkScope};
+use crate::{Arrival, DurabilityClass, Engine, PeerWindow, SyncOutcome, WalkScope};
 
 /// All that can be asked about a store, by whom.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +49,11 @@ fn shown(e: &Arc<Engine>) -> Shown {
     let stamps = |entries: Vec<kimmy_core::OplogEntry>| entries.iter().map(|e| e.stamp).collect();
     let scope = WalkScope::Background;
     Shown {
-        reads: format!("{reads:?} {:?}", e.list_collections("shop").unwrap()),
+        reads: format!(
+            "{reads:?} {:?} {:?}",
+            e.list_collections("shop").unwrap(),
+            e.resolve("shop", "orders").map(|served| served.meta).ok()
+        ),
         streamed,
         delivered: stamps(e.entries_for_delivery(Hlc::ZERO, 1000, scope).unwrap().entries),
         served: stamps(e.entries_for_peer(Hlc::ZERO, 1000, scope).unwrap().entries),
@@ -61,14 +67,16 @@ fn shown(e: &Arc<Engine>) -> Shown {
     }
 }
 
-/// Asks what is shown at each append, once there is an engine to ask.
+/// Asks what is shown at the first append of a write, once there is an engine to ask.
 #[derive(Default)]
 struct Asker {
     engine: RefCell<Option<Arc<Engine>>>,
     told: RefCell<Option<Receiver<Arc<kimmy_core::OplogEntry>>>>,
+    /// What tells the cache of vectors and a collection's streams of what was buried.
+    buried: RefCell<Option<Receiver<Arc<crate::Buried>>>>,
     before: RefCell<Option<Shown>>,
     appends: Cell<usize>,
-    /// An append at which the commit, or a notice of it, was seen.
+    /// Whether the first commit of the write, or a notice of it, was seen at its append.
     early: Cell<bool>,
 }
 
@@ -80,8 +88,13 @@ impl Watch for Asker {
         let now =
             answered.recv_timeout(Duration::from_secs(20)).expect("a reader waits for no writer");
         self.appends.set(self.appends.get() + 1);
-        let before = self.before.replace(Some(now.clone()));
-        let told = self.told.borrow().as_ref().is_some_and(|told| !told.is_empty());
+        // What a later one finds is what the first commit left.
+        if self.appends.get() > 1 {
+            return;
+        }
+        let before = self.before.take();
+        let told = self.told.borrow().as_ref().is_some_and(|told| !told.is_empty())
+            || self.buried.borrow().as_ref().is_some_and(|buried| !buried.is_empty());
         if told || before.is_some_and(|before| before != now) {
             self.early.set(true);
         }
@@ -104,9 +117,12 @@ fn ask(
         let orders = engine.create_collection("shop", "orders").unwrap();
         engine.insert(&orders, doc! { "_id": 1i64 }).unwrap();
         engine.insert(&orders, doc! { "_id": 2i64 }).unwrap();
+        let deadline = Hlc::new(crate::physical_now_ms() + 60_000, 0);
+        engine.create_stage("shop", STAGE, MergePolicy::Document, deadline).unwrap();
         let before = shown(&engine);
         *asker.before.borrow_mut() = Some(before.clone());
         *asker.told.borrow_mut() = Some(engine.subscribe());
+        *asker.buried.borrow_mut() = Some(engine.subscribe_buried());
         *asker.engine.borrow_mut() = Some(Arc::clone(&engine));
         write(&engine);
         *asker.engine.borrow_mut() = None;
@@ -130,25 +146,57 @@ fn of_a_peer(e: &Engine) {
     e.apply_batch(&entries).unwrap();
 }
 
-type Write = (&'static str, fn(&Engine));
+/// The stage of `shop.orders` that [`a_swap`] binds the name to.
+const STAGE: &str = "orders.__stg.a1";
 
-/// Each is one commit, so that what an append finds shown is what was shown before the write.
+/// The binding of `shop.orders` to its stage, in a window from a peer. It buries the collection that the name had.
+fn a_swap(e: &Engine) {
+    let entries = e.entries_for_peer(Hlc::ZERO, 1000, WalkScope::Background).unwrap().entries;
+    let last = entries.last().unwrap().stamp.hlc;
+    let bind = CollectionBind { db: "shop".into(), name: "orders".into(), physical: STAGE.into() };
+    let bound = OplogEntry {
+        stamp: Stamp::new(Hlc::new(last.wall_ms + 1, 0), e.node_id(), e.epoch()),
+        kind: OpKind::BindCollection,
+        collection: CollectionId::derive("shop", "orders"),
+        doc_id: None,
+        body: Some(bson::serialize_to_vec(&bind).unwrap()),
+        meta: None,
+    };
+    let (mut theirs, held) = (VersionVector::default(), e.witnessed_vector().unwrap());
+    theirs.observe(bound.stamp);
+    let window = PeerWindow {
+        scanned_to: bound.stamp.hlc,
+        exhausted: true,
+        passed_through: None,
+        asked_partial: false,
+    };
+    let arrival = Arrival::Pull { held: Some(&held), vouched: &|_| false };
+    let mut outcome = SyncOutcome::default();
+    e.apply_peer_window_arrived_into(&theirs, Some(&held), &[bound], window, arrival, &mut outcome)
+        .unwrap();
+}
+
+type Write = (&'static str, usize, fn(&Engine));
+
+/// Each with how many commits it is. The first is the one that shows what the name says.
 const WRITES: &[Write] = &[
-    ("an insert", |e| {
+    ("an insert", 1, |e| {
         let orders = e.get_collection("shop", "orders").unwrap();
         e.insert(&orders, doc! { "_id": 3i64 }).unwrap();
     }),
-    ("a delete", |e| {
+    ("a delete", 1, |e| {
         let orders = e.get_collection("shop", "orders").unwrap();
         e.delete(&orders, &DocId::Int64(1)).unwrap();
     }),
-    ("a bulk", |e| {
+    ("a bulk", 1, |e| {
         let orders = e.get_collection("shop", "orders").unwrap();
         e.insert_many(&orders, (3..9i64).map(|id| doc! { "_id": id }).collect()).unwrap();
     }),
-    ("a peer's window", of_a_peer),
-    ("a drop", |e| assert!(e.drop_collection("shop", "orders").unwrap())),
-    ("a collection", |e| {
+    ("a peer's window", 1, of_a_peer),
+    ("a drop", 1, |e| assert!(e.drop_collection("shop", "orders").unwrap())),
+    // The binding, and then how far the peer's window came.
+    ("a swap", 2, a_swap),
+    ("a collection", 1, |e| {
         e.create_collection("shop", "more").unwrap();
     }),
 ];
@@ -156,9 +204,9 @@ const WRITES: &[Write] = &[
 #[test]
 fn nothing_is_shown_of_a_commit_whose_append_is_waited_for() {
     for class in [DurabilityClass::Durable, DurabilityClass::Coalesced] {
-        for (what, write) in WRITES {
+        for (what, commits, write) in WRITES {
             let (appends, early, after) = ask(class, None, write);
-            assert_eq!(appends, 1, "premise: {what} is one commit, through the log");
+            assert_eq!(appends, *commits, "premise: {what} goes through the log");
             assert!(!early, "{class:?}: {what} was shown before its append");
             assert!(after, "{class:?}: {what} is shown once it returns");
         }
@@ -167,7 +215,7 @@ fn nothing_is_shown_of_a_commit_whose_append_is_waited_for() {
 
 #[test]
 fn a_commit_shown_before_its_append_is_found() {
-    for (what, write) in WRITES {
+    for (what, _, write) in WRITES {
         let (_, early, _) = ask(DurabilityClass::Durable, Some(Broken::ShownFirst), write);
         assert!(early, "CLAIM: {what}");
     }

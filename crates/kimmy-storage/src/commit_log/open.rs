@@ -15,9 +15,10 @@ use tracing::{info, warn};
 
 use super::hooks::{Broken, breaks};
 use crate::capture::{Unlogged, replay::replay};
+use crate::checkpoint_sync::OrderedFile;
 use crate::error::{RefusedKind, Result, StorageError};
 use crate::health::StorageHealth;
-use crate::tables::{META, META_WAL_APPLIED, META_WAL_RUN, META_WAL_STORE};
+use crate::tables::{META, META_WAL_APPLIED, META_WAL_LAST_RUN, META_WAL_RUN, META_WAL_STORE};
 use crate::wal::{self, Log, NoLogNeeded, Prepared, Recovered, RunId, StoreId};
 
 /// The database file holds every commit there is, and the ring of a new run is on the disk.
@@ -43,17 +44,19 @@ pub(crate) struct Recovery {
 struct Stored {
     applied: u64,
     run: Option<RunId>,
+    /// The last run that was named, whether its log is needed or not.
+    last_run: Option<RunId>,
     store: Option<StoreId>,
 }
 
 impl Stored {
-    fn read(db: &Database) -> Result<Self> {
+    fn read(db: &impl ReadableDatabase) -> Result<Self> {
         let txn = db.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(meta) => meta,
             // A fresh store.
             Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Ok(Self { applied: 0, run: None, store: None });
+                return Ok(Self { applied: 0, run: None, last_run: None, store: None });
             }
             Err(e) => return Err(e.into()),
         };
@@ -64,8 +67,19 @@ impl Stored {
         Ok(Self {
             applied: applied_in(&meta)?,
             run: id(META_WAL_RUN)?.map(RunId),
+            last_run: id(META_WAL_LAST_RUN)?.map(RunId),
             store: id(META_WAL_STORE)?.map(StoreId),
         })
+    }
+
+    /// The id that the log has to name. The store has one once it has named a run.
+    fn id(&self) -> StoreId {
+        self.store.unwrap_or_else(StoreId::random)
+    }
+
+    /// What a database file that names no run says of the log.
+    fn needs_none(&self) -> NoLogNeeded {
+        NoLogNeeded::marked(self.applied, self.store.zip(self.last_run))
     }
 }
 
@@ -87,27 +101,27 @@ fn unreadable(key: &str) -> StorageError {
 }
 
 /// Bring the database file up to the last commit of its log, and make the ring of a new run. `file` is the database file,
-/// open; it is synced first, because what a killed process wrote to it can be read before it is on the disk.
+/// open; it is synced first, because what a killed process wrote to it can be read before it is on the disk. redb syncs it
+/// as it opens it, for a reason of its own (it marks the header), and what is overwritten here does not rest on that.
 pub(crate) fn take_over(
     db: &Database,
-    file: &std::fs::File,
+    file: &OrderedFile,
     path: &Path,
     health: &Arc<StorageHealth>,
 ) -> Result<TakenOver> {
-    file.sync_all().inspect_err(|e| health.record("sync_data", e))?;
     #[cfg(test)]
-    super::in_a_test::watch(|watch| watch.synced_at_open());
+    super::in_a_test::watch(|watch| watch.opened());
+    file.sync().inspect_err(|e| health.record("sync_data", e))?;
     let dir = super::hooks::directory(path);
     let stored = Stored::read(db)?;
-    // The store has an id once it has named a run.
-    let store = stored.store.unwrap_or_else(StoreId::random);
+    let store = stored.id();
     let (applied, recovery, no_log_needed) = match stored.run {
         Some(run) => {
             let recovered = wal::recover(&*dir, health, &store, &run, stored.applied)?;
             let recovery = apply(db, path, &recovered, stored.applied, health)?;
             (recovered.last_lsn(), recovery, recovered.applied())
         }
-        None => (stored.applied, Recovery::default(), NoLogNeeded::marked(stored.applied)),
+        None => (stored.applied, Recovery::default(), stored.needs_none()),
     };
     #[cfg(test)]
     super::in_a_test::watch(|watch| watch.recovered(db));
@@ -116,13 +130,40 @@ pub(crate) fn take_over(
     Ok(TakenOver { prepared, store, applied, recovery })
 }
 
+/// Refuse the store at `path`, not open yet, for the log beside it as [`take_over`] would, while every byte of it is as it was:
+/// opening it for writing changes its files, though none of its rows. Only of a store that was closed cleanly or is not there
+/// yet, and only a refusal is an answer: whatever else is wrong is for the open to say.
+pub(crate) fn refuse_beside(path: &Path) -> Result<()> {
+    let (dir, health) = (super::hooks::directory(path), StorageHealth::default());
+    if !dir.list().is_ok_and(|files| !files.is_empty()) {
+        return Ok(());
+    }
+    // redb can panic on a damaged file (`format::read_only_fallback_unless_it_panics`).
+    let stored = std::panic::catch_unwind(|| {
+        if std::fs::metadata(path).map_or(true, |file| file.len() == 0) {
+            return Some(Stored { applied: 0, run: None, last_run: None, store: None });
+        }
+        crate::format::closed_cleanly(path).ok().filter(|clean| *clean)?;
+        Stored::read(&redb::Builder::new().open_read_only(path).ok()?).ok()
+    });
+    match stored {
+        Ok(Some(stored)) if stored.run.is_none() => {
+            Ok(stored.needs_none().holds_beside(&*dir, &health)?)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// How many commits only the log of the store at `path` holds, or `None` where the database file says that it needs no log.
-/// The log is read as a start reads it, and nothing is changed.
+/// The log is read as a start reads it, what a start refuses is an error here, and nothing is changed.
 pub(crate) fn awaiting(db: &Database, path: &Path) -> Result<Option<usize>> {
     let stored = Stored::read(db)?;
-    let (Some(run), Some(store)) = (stored.run, stored.store) else { return Ok(None) };
     let (dir, health) = (super::hooks::directory(path), StorageHealth::default());
-    Ok(Some(wal::recover(&*dir, &health, &store, &run, stored.applied)?.len()))
+    let Some(run) = stored.run else {
+        stored.needs_none().holds_beside(&*dir, &health)?;
+        return Ok(None);
+    };
+    Ok(Some(wal::recover(&*dir, &health, &stored.id(), &run, stored.applied)?.len()))
 }
 
 /// Write the rows of every frame, and say that no log is needed, in one durable commit.
@@ -211,6 +252,7 @@ impl TakenOver {
             let mut meta = txn.open_table(META)?;
             meta.insert(META_WAL_STORE, self.store.0.as_slice())?;
             meta.insert(META_WAL_RUN, self.prepared.run().0.as_slice())?;
+            meta.insert(META_WAL_LAST_RUN, self.prepared.run().0.as_slice())?;
             meta.insert(META_WAL_APPLIED, self.applied.to_be_bytes().as_slice())?;
         }
         txn.commit()?;

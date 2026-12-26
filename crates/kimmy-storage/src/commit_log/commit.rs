@@ -93,6 +93,9 @@ impl CommitLog {
     /// Commit to the database file what the log has.
     fn land(&self, txn: Txn, lsn: u64, payload: &Payload) -> Result<()> {
         let appended = Appended(&self.health);
+        #[cfg(test)]
+        let landed = super::in_a_test::land(txn);
+        #[cfg(not(test))]
         let landed = txn.commit();
         if let Err(e) = landed {
             appended.failed(&e.to_string());

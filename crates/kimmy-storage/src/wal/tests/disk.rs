@@ -81,6 +81,8 @@ struct Inner {
     bad: Option<(usize, usize)>,
     /// A disk that says a sync of the log's files or directory is done and does nothing.
     lies: bool,
+    /// What the system says is free, if it says it.
+    free: Option<u64>,
 }
 
 impl Inner {
@@ -172,6 +174,10 @@ impl Disk {
     pub(crate) fn wear_out(&self, name: &str, block: usize) {
         let mut inner = self.0.lock();
         inner.bad = Some((inner.found(name).unwrap(), block));
+    }
+
+    pub(crate) fn has_free(&self, bytes: Option<u64>) {
+        self.0.lock().free = bytes;
     }
 
     pub(crate) fn lie(&self, lies: bool) {
@@ -452,6 +458,14 @@ impl WalDir for Disk {
             inner.journal.push(Op::SyncDir);
         }
         Ok(())
+    }
+
+    fn free(&self) -> Option<u64> {
+        self.0.lock().free
+    }
+
+    fn place(&self) -> String {
+        "/data/kimmy.wal".into()
     }
 }
 

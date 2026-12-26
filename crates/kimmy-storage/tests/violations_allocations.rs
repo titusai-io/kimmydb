@@ -5,23 +5,26 @@
 //!
 //! **Cold, because warm proves nothing**: with the pages in redb's cache a walk
 //! of the oplog allocates nothing either. Each measurement is the first call
-//! after the store is reopened with the smallest page cache, so every page the
-//! route touches is read, and a read allocates. **The oplog walk is the
-//! control**, forced by a test switch on the same store: it must grow with the
-//! oplog, or the measurement could not tell the two routes apart.
+//! after the store is reopened with **no page cache**, so every page the route
+//! touches is read, and a read allocates. **The oplog walk is the control**,
+//! forced by a test switch on the same store: it must grow with the oplog, or
+//! the measurement could not tell the two routes apart.
 //!
-//! **Stamped from a pinned clock**, because what a cold call reads depends on
-//! where the store's pages are, and with stamps from the wall clock that
-//! depended on the time. redb shortens each branch key to the bytes that tell
-//! its two children apart, so a branch page's fill, and with it where the page
-//! splits and which pages the store has and where, moved with when the fixture
-//! was built; the reopen then leaves in the small cache whatever its own reads
-//! left there. The table's first call read a different handful of pages from
-//! run to run, and under host load up to 100 KiB more than usual, which failed
-//! the flat bound though nothing in the route had changed. A witnessed stamp
-//! far past the wall clock makes each local stamp the successor of the one
-//! before, and the remote entries come from fixed origins, so every run builds
-//! the same store and measures the same bytes.
+//! **No cache rather than a small one**, because what the open's own reads leave
+//! in a small one depends on where the store's pages are, and that moves with
+//! every change of how a store is written. The fifty violations read 504 pages,
+//! however long the oplog is. With 8 MiB of cache the open had left all but 9
+//! to 115 of them there, by the store's size and in no order, and one build was
+//! over the flat bound where the one before it was not, though both read the
+//! same pages.
+//!
+//! **Stamped from a pinned clock**, for the same reason: redb shortens each
+//! branch key to the bytes that tell its two children apart, so with stamps
+//! from the wall clock a branch page's fill, and with it which pages the store
+//! has, moved with when the fixture was built. A witnessed stamp far past the
+//! wall clock makes each local stamp the successor of the one before, and the
+//! remote entries come from fixed origins, so every run builds the same store
+//! and measures the same bytes.
 //!
 //! Its own binary, with a counting `#[global_allocator]`, for the reason
 //! `count_allocations.rs` gives.
@@ -59,8 +62,8 @@ static ALLOCATOR: Counting = Counting;
 static MEASURING: Mutex<()> = Mutex::new(());
 
 const DOC_BYTES: usize = 32 * 1024;
-/// The smallest page cache the store allows.
-const CACHE: usize = 8 * 1024 * 1024;
+/// The page cache of the opens: none.
+const CACHE: usize = 0;
 
 fn allocated_by<T>(f: impl FnOnce() -> T) -> (usize, T) {
     let before = ALLOCATED.load(Ordering::Relaxed);
@@ -163,7 +166,7 @@ fn cold_first_call(documents: usize, violations: usize, from_oplog: bool) -> usi
 #[test]
 fn the_first_call_after_a_reopen_follows_the_violations_and_not_the_oplog() {
     let _measuring = MEASURING.lock().unwrap();
-    for (small, large, violations) in [(64, 256, 0), (100, 400, 50)] {
+    for (small, large, violations) in [(64, 256, 0), (200, 800, 50)] {
         let table =
             (cold_first_call(small, violations, false), cold_first_call(large, violations, false));
         let oplog =

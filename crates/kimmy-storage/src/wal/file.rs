@@ -22,6 +22,10 @@ pub(crate) trait WalDir: Send + Sync {
     fn open(&self, name: &str, mode: WriteMode) -> io::Result<Box<dyn WalFile>>;
     fn remove(&self, name: &str) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
+    /// The bytes that can be written on its disk, or `None` where the system does not say.
+    fn free(&self) -> Option<u64>;
+    /// Where it is, for whoever has to move it.
+    fn place(&self) -> String;
 }
 
 /// One file of it.
@@ -112,6 +116,15 @@ impl WalDir for RealDir {
 
     fn sync(&self) -> io::Result<()> {
         File::open(&self.path)?.sync_all()
+    }
+
+    fn free(&self) -> Option<u64> {
+        // Of a file in it: the directory can be on another disk than the one it is in.
+        crate::migrate::available_bytes(&self.path.join("free"))
+    }
+
+    fn place(&self) -> String {
+        self.path.display().to_string()
     }
 }
 

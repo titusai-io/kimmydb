@@ -752,6 +752,44 @@ fn holds(engine: &Engine) -> (u64, u64) {
     (count.iter().sum(), count[crate::engine::WriterHolder::Violations.slot()])
 }
 
+/// **A start of an unchanged store commits nothing** (ADR-200), whether its violations table is ready, behind, or was never
+/// used: no commit is counted, nobody took the writer, and no number was given out. That the database file needs no log, and
+/// the name of the run, are written at every start (ADR-305), under no number, and are counted nowhere.
+#[test]
+fn a_start_of_an_unchanged_store_commits_nothing() {
+    let last = |engine: &Engine| {
+        let txn = engine.db().begin_read().unwrap();
+        let meta = txn.open_table(crate::tables::META).unwrap();
+        meta.get(crate::tables::META_WAL_APPLIED).unwrap().unwrap().value().to_vec()
+    };
+    for (what, ready) in [("empty", true), ("behind", false), ("ready", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kimmy.redb");
+        let engine = Engine::open(&path).unwrap();
+        if what != "empty" {
+            let coll = engine.create_collection("db", "c").unwrap();
+            engine.insert(&coll, doc! { "_id": 1i64 }).unwrap();
+        }
+        if what == "ready" {
+            assert!(engine.violations_backfill_step(ExamineBudget::serve()).unwrap().done);
+            engine.advance_violations_through().unwrap();
+        }
+        let before = last(&engine);
+        engine.close().unwrap();
+        for _ in 0..2 {
+            let engine = Engine::open(&path).unwrap();
+            assert_eq!(engine.violations_table_ready(), ready, "premise: {what}");
+            assert_eq!(
+                (engine.commits(), engine.fsyncs(), holds(&engine)),
+                (0, 0, (0, 0)),
+                "{what}"
+            );
+            assert_eq!(last(&engine), before, "{what}");
+            engine.close().unwrap();
+        }
+    }
+}
+
 /// **A start whose tail holds no violation makes no commit** (ADR-200). Every
 /// restart of a store with writes since the last retention pass finds `through`
 /// behind the tail and scans the stretch between; the scan used to commit

@@ -254,8 +254,7 @@ pub fn conclude(end: RunEnd, runtime: tokio::runtime::Runtime) -> Result<()> {
 
     let closed = match engine {
         _ if writes_open => Err(format!(
-            "a write was still in progress {} s after the drain, or the last flush of commits \
-             waiting to be made durable failed",
+            "a write was still in progress {} s after the drain",
             WRITES_CLOSE_CAP.as_secs()
         )),
         // The store was opened and no engine was kept (nothing is known to
@@ -2162,9 +2161,8 @@ impl std::fmt::Display for WritesStillOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "a write was still in progress {} s after the shutdown drain ended, or the last \
-             flush of commits waiting to be made durable failed; exiting without closing the \
-             storage engine",
+            "a write was still in progress {} s after the shutdown drain ended; exiting without \
+             closing the storage engine",
             WRITES_CLOSE_CAP.as_secs()
         )
     }

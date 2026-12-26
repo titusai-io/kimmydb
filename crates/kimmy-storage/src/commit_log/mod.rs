@@ -24,7 +24,7 @@ pub(crate) use commit::{CommitLog, number};
 #[cfg(test)]
 pub(crate) use hooks::in_a_test;
 pub(crate) use hooks::limits;
-pub(crate) use open::{awaiting, take_over};
+pub(crate) use open::{awaiting, refuse_beside, take_over};
 
 /// The directory of the commit log of the store at `database`, beside it like its format file.
 pub(crate) fn directory(database: &Path) -> PathBuf {

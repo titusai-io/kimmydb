@@ -842,6 +842,8 @@ mod gate_cell {
         acquired: std::sync::atomic::AtomicU64,
         #[cfg(test)]
         offered: std::sync::atomic::AtomicU64,
+        #[cfg(test)]
+        waiting: std::sync::atomic::AtomicU64,
     }
 
     /// What the gate's mutex guards.
@@ -862,11 +864,18 @@ mod gate_cell {
                 acquired: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 offered: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                waiting: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
         pub(super) fn lock(&self) -> GateGuard<'_> {
-            self.took(self.gate.lock())
+            #[cfg(test)]
+            self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let held = self.gate.lock();
+            #[cfg(test)]
+            self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.took(held)
         }
 
         pub(super) fn try_lock_for(&self, cap: Duration) -> Option<GateGuard<'_>> {
@@ -876,6 +885,12 @@ mod gate_cell {
         #[cfg(test)]
         pub(super) fn try_lock(&self) -> Option<GateGuard<'_>> {
             Some(self.took(self.gate.try_lock()?))
+        }
+
+        /// How many threads are in [`Self::lock`] and do not have the gate.
+        #[cfg(test)]
+        pub(super) fn waiting(&self) -> u64 {
+            self.waiting.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// How many times the gate has been taken.
@@ -2189,6 +2204,7 @@ impl Engine {
         // say how much of it was the disk (ADR-176). Opened exactly as
         // `Builder::create` opens it.
         crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
+        crate::commit_log::refuse_beside(path)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2208,7 +2224,6 @@ impl Engine {
         // check read is read again under it, and only then is anything
         // written: the sidecar first, then whatever redb's open writes.
         let locked = file.try_clone()?;
-        let for_sync = file.try_clone()?;
         let already_open = |e: redb::DatabaseError| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
@@ -2324,8 +2339,7 @@ impl Engine {
 
         // The commits that only the log of the last run has are applied before anything else reads or writes the store, and
         // the log for this run is made. Every commit from here to `name` below is a durable one of its own (ADR-305).
-        let log = crate::commit_log::take_over(&db, &for_sync, path, &health)?;
-        drop(for_sync);
+        let log = crate::commit_log::take_over(&db, &ordered, path, &health)?;
         // What redb rolled back is a commit the stop interrupted, and if the store needed its log, that has every commit after
         // the last durable one: then only a frame that is not whole can be a commit that is gone.
         let lost = match log.recovery.needed {
@@ -3038,6 +3052,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn writer_gate_acquisitions(&self) -> u64 {
         self.writer_gate.acquired()
+    }
+
+    /// How many writes without a budget wait for the writer gate now.
+    #[cfg(test)]
+    pub(crate) fn writer_gate_waiters(&self) -> u64 {
+        self.writer_gate.waiting()
     }
 
     /// How many releases of the writer gate offered it to the head of its
@@ -10974,37 +10994,40 @@ impl Engine {
     /// can only be a rewind by a build that does not know the table, and the
     /// table is untrusted: `through` is cleared, so the backfill starts from
     /// zero. O(1) in the oplog: two edge reads.
+    ///
+    /// Read first, and written only to clear it: a start of an unchanged store
+    /// commits nothing. Nobody else writes while the store opens.
     pub(crate) fn decide_violations_ready(&self) -> Result<bool> {
-        let txn = self.begin_write(WriterHolder::Ddl)?;
-        let ready = {
-            let oplog = txn.open_table(tables::OPLOG)?;
-            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
-            let tail = oplog.last()?.map(|(k, _)| k.value().to_vec());
-            match (tail, crate::violations_table::through_of(&table)?) {
-                (None, _) => true,
-                (Some(tail), Some(through)) if through.as_slice() == tail.as_slice() => true,
-                (Some(tail), Some(through)) if through.as_slice() > tail.as_slice() => {
-                    warn!(
-                        "the unique-violations table claims to be complete past the oplog's \
-                         tail, which only a rewind by a build that does not maintain it leaves; \
-                         it is rebuilt from the oplog in the background"
-                    );
-                    // Every row goes with it: the table is untrusted, and a ready
-                    // table is then structurally the oplog's violations.
-                    let keys: Vec<Vec<u8>> = table
-                        .iter()?
-                        .map(|row| Ok(row?.0.value().to_vec()))
-                        .collect::<Result<_>>()?;
-                    for key in keys {
-                        table.remove(key.as_slice())?;
-                    }
-                    false
-                }
-                _ => false,
-            }
+        let (tail, through) = {
+            let txn = self.db.begin_read()?;
+            let tail = txn.open_table(tables::OPLOG)?.last()?.map(|(k, _)| k.value().to_vec());
+            (
+                tail,
+                crate::violations_table::through_of(&txn.open_table(tables::UNIQUE_VIOLATIONS)?)?,
+            )
         };
+        let Some(tail) = tail else { return Ok(true) };
+        if through.as_ref().is_none_or(|through| *through <= tail) {
+            return Ok(through == Some(tail));
+        }
+        warn!(
+            "the unique-violations table claims to be complete past the oplog's tail, which only a \
+             rewind by a build that does not maintain it leaves; it is rebuilt from the oplog in \
+             the background"
+        );
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        {
+            // Every row goes with it: the table is untrusted, and a ready
+            // table is then structurally the oplog's violations.
+            let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
+            let keys: Vec<Vec<u8>> =
+                table.iter()?.map(|row| Ok(row?.0.value().to_vec())).collect::<Result<_>>()?;
+            for key in keys {
+                table.remove(key.as_slice())?;
+            }
+        }
         txn.commit()?;
-        Ok(ready)
+        Ok(false)
     }
 }
 
@@ -12677,6 +12700,7 @@ mod tests {
             ("allocated_pages_for_test", "exempt: a test's count of pages"),
             ("writer_gate_acquisitions", "exempt: the test counter"),
             ("writer_gate_offers", "exempt: the test counter of offers"),
+            ("writer_gate_waiters", "exempt: the test counter of the queue"),
         ];
         let mut gate = mentions("writer_gate");
         // The field and its constructor, which name it and take nothing.

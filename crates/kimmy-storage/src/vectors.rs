@@ -4294,6 +4294,46 @@ mod tests {
         assert_eq!(engine.vector_generation(shadow.id), generation + 1, "an abort bumps nothing");
     }
 
+    /// Who builds from the vectors reads their generation first and then the rows, and keeps what it built for as long as the
+    /// generation stands. While a write of vectors is appended the rows are those before it, so the generation has to be too.
+    #[test]
+    fn a_generation_read_while_vectors_are_appended_is_over_once_they_are_there() {
+        use crate::commit_log::in_a_test::{Hooks, Watch, with};
+        struct Reader(Engine, CollectionMeta, std::cell::RefCell<Vec<(u64, usize)>>);
+        impl Reader {
+            fn read(&self) -> (u64, usize) {
+                let Self(engine, shadow, _) = self;
+                let generation = engine.vector_generation(shadow.id);
+                (generation, engine.get_vectors(shadow, &DocId::Int64(1)).unwrap().len())
+            }
+        }
+        impl Watch for Reader {
+            fn appending(&self) {
+                let read = self.read();
+                self.2.borrow_mut().push(read);
+            }
+        }
+        let (engine, shadow, _dir) = with_vectors();
+        let reader = std::rc::Rc::new(Reader(engine, shadow, Default::default()));
+        let Reader(engine, shadow, during) = &*reader;
+        let source = DocId::Int64(1);
+        let hooks = Hooks { watch: Some(std::rc::Rc::clone(&reader) as _), ..Default::default() };
+        with(hooks, || {
+            for (chunks, at) in [(3, 10), (1, 20)] {
+                let before = reader.read();
+                let records: Vec<VectorRecord> =
+                    (0..chunks).map(|n| record(n, at, "text")).collect();
+                engine.put_vectors(shadow, &source, &records).unwrap();
+                let during = std::mem::take(&mut *during.borrow_mut());
+                assert!(!during.is_empty(), "premise: the write was appended");
+                assert!(during.iter().all(|read| *read == before), "{before:?}: {during:?}");
+                let after = reader.read();
+                assert_eq!(after.1, chunks as usize, "premise: the rows are there");
+                assert!(after.0 > before.0, "CLAIM: what was read before them is over");
+            }
+        });
+    }
+
     #[test]
     fn vectors_round_trip_in_chunk_order() {
         let (engine, shadow, _dir) = with_vectors();
