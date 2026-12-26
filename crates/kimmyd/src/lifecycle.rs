@@ -628,8 +628,9 @@ pub enum PreviousRun {
     /// The marker was there, and said this.
     Ended(LastExit),
     /// A database with no marker beside it: the previous run did not reach
-    /// the end of `node::run`. `last_write_secs_ago` is the database file's
-    /// modification time, the cheapest available clue to when it stopped.
+    /// the end of `node::run`. `last_write_secs_ago` is the age of the last
+    /// write to the database file or its commit log, the cheapest available
+    /// clue to when it stopped.
     /// `before` is the verdict a start that never reached serving held when
     /// it was ended: what came before this unclean end, not a substitute for
     /// it (H1).
@@ -711,12 +712,7 @@ fn read_previous(data_dir: &Path, database: &Path) -> PreviousRun {
             if !database.exists() && before.is_none() {
                 return PreviousRun::FirstStart;
             }
-            let last_write_secs_ago = std::fs::metadata(database)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_secs());
-            PreviousRun::Unclean { last_write_secs_ago, before }
+            PreviousRun::Unclean { last_write_secs_ago: last_write_secs_ago(database), before }
         }
         // Present but unreadable — a permission problem, most likely. Removed
         // all the same where that is possible, or the same warning would
@@ -726,6 +722,18 @@ fn read_previous(data_dir: &Path, database: &Path) -> PreviousRun {
             removed: std::fs::remove_file(&path).is_ok(),
         },
     }
+}
+
+/// How long ago the store was last written to: the age of the newest of the database file and the files of its commit log.
+/// A commit is written to the log at once, and to the database file only at the next checkpoint (ADR-305).
+fn last_write_secs_ago(database: &Path) -> Option<u64> {
+    let log = std::fs::read_dir(kimmy_storage::commit_log_directory(database));
+    let segments = log.into_iter().flatten().flatten().map(|segment| segment.path());
+    std::iter::once(database.to_path_buf())
+        .chain(segments)
+        .filter_map(|file| std::fs::metadata(file).and_then(|m| m.modified()).ok()?.elapsed().ok())
+        .map(|age| age.as_secs())
+        .min()
 }
 
 /// Say what the previous run left, at the level it deserves.
@@ -1072,6 +1080,32 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Between two checkpoints only the commit log is written to.
+    #[test]
+    fn the_last_write_of_an_unclean_run_is_the_newest_of_the_database_file_and_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kimmy.redb");
+        let aged = |file: &Path, secs: u64| {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            let file = std::fs::File::create(file).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let ago = || match previous_run(dir.path(), &db) {
+            PreviousRun::Unclean { last_write_secs_ago: Some(secs), .. } => secs,
+            other => panic!("{other:?}"),
+        };
+        aged(&db, 9_000);
+        assert!((9_000..9_060).contains(&ago()), "a store without a log");
+        let log = kimmy_storage::commit_log_directory(&db);
+        std::fs::create_dir(&log).unwrap();
+        for (segment, secs) in [("000.wal", 7_000), ("001.wal", 3_000), ("002.wal", 8_000)] {
+            aged(&log.join(segment), secs);
+        }
+        assert!((3_000..3_060).contains(&ago()), "the newest segment");
+        aged(&db, 1_000);
+        assert!((1_000..1_060).contains(&ago()), "a checkpoint after it");
     }
 
     #[test]
