@@ -1706,7 +1706,8 @@ async fn a_cold_node_three_seconds_into_a_purge(dir: &Path, client: &reqwest::Cl
         dir,
         "cold",
         0,
-        &[("KIMMY_TEST_PAGE_READ_MS", "200")],
+        // The check of every commit's capture reads the whole store as the engine goes: minutes, at this price a page.
+        &[("KIMMY_TEST_PAGE_READ_MS", "200"), ("KIMMY_TEST_CAPTURE_CHECK", "0")],
         storage,
         None,
         false,
