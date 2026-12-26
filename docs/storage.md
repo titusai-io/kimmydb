@@ -565,7 +565,7 @@ already there. The database file is not flushed for it.
 - **What readers, change streams, webhooks and peers are shown is therefore always
   durable.** No write is visible before it is.
 - **A checkpoint brings the database file up to the log**, in the background, about
-  every 4 MiB of log, five seconds after the last write, and at a stop. The log's
+  every 4 MiB of log, within about ten seconds after the last write, and at a stop. The log's
   space is used again once the checkpoint is durable. A client does not wait for one
   while the disk keeps up ([Capacity](operations.md#capacity)).
 - **After a crash, a start applies what only the log has**, and serves then. The
@@ -582,8 +582,8 @@ already there. The database file is not flushed for it.
   do, is in [Operations](operations.md#when-a-start-refuses-the-commit-log).
 
 An append goes past the operating system's page cache where the filesystem takes
-that, and is otherwise a write followed by `fdatasync`; the start logs which, and
-`kimmy_commit_log_direct_writes` says it. Both wait until the disk has the bytes. **A
+that, and is otherwise a write followed by `fdatasync`; the start logs which
+(`the commit log is ready`, `appends`), and `kimmy_commit_log_direct_writes` says it. Both wait until the disk has the bytes. **A
 disk that says so and has not**, a consumer drive with a volatile cache that ignores
 flushes for example, breaks this promise as it breaks that of any database.
 
