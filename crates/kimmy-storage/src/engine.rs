@@ -2631,8 +2631,13 @@ impl Engine {
         let lock = crate::store_lock::StoreLock::take(&locked, &inner).map_err(already_open)?;
         let grant = lock.grant();
         let kept = std::sync::Arc::new(crate::flushed_reads::Kept::default());
+        let ordered = crate::checkpoint_sync::OrderedFile::new(
+            crate::checkpoint_sync::RealFile::new(inner, locked.try_clone()?),
+            std::sync::Arc::clone(&health),
+            crate::checkpoint_sync::LIMITS,
+        );
         let backend = crate::hold_meter::MeteredBackend::new(
-            inner,
+            ordered,
             lock,
             std::sync::Arc::clone(&health),
             std::sync::Arc::downgrade(&kept),

@@ -931,6 +931,26 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "the newest epochs: one row per node id this member has verified in a handshake, read once, in the read transaction at the end of an open, before the member serves (ADR-274)",
     ),
     (
+        "checkpoint_sync/pages::Pages::cut_out",
+        "no table: the pieces of the file held in memory, those that one write of redb's covers",
+    ),
+    (
+        "checkpoint_sync/pages::Pages::copy_to",
+        "no table: the pieces of the file held in memory, those that one read of redb's covers",
+    ),
+    (
+        "checkpoint_sync/tests/mod::contents",
+        "test code reading a store of at most 600 rows it wrote itself",
+    ),
+    (
+        "checkpoint_sync/tests/mod::Store::after_a_kill",
+        "test code reading a store of at most 600 rows it wrote itself",
+    ),
+    (
+        "checkpoint_sync/tests/mod::Store::puts_and_removes",
+        "no table: one entry of the test's own map of the rows it wrote",
+    ),
+    (
         "combined_mutation_tests::stored",
         "test code reading a store of a few dozen rows it wrote itself",
     ),

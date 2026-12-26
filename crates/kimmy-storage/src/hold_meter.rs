@@ -16,6 +16,9 @@
 //! that opened it — it holds the writer gate's guard, which is not `Send` — so
 //! what the backend does on that thread between the gate being taken and let go
 //! is what the hold contained, and nothing another thread does can land in it.
+//! What the thread behind a checkpoint does ([`crate::checkpoint_sync`]) is in no
+//! hold for that reason: a hold has the copy in memory as `write`, and the wait for
+//! that thread, where there is one, as part of the call that waited.
 //!
 //! **By where in the transaction** ([`Phase`]): the path's own work, the
 //! live-count flush every commit makes (ADR-174's addendum), and redb's commit.
@@ -750,7 +753,7 @@ pub struct ServeSnapshot {
 /// [`crate::store_lock`]).
 #[derive(Debug)]
 pub(crate) struct MeteredBackend {
-    inner: redb::backends::FileBackend,
+    inner: std::sync::Arc<crate::checkpoint_sync::OrderedFile>,
     lock: crate::store_lock::StoreLock,
     /// Where the first I/O error is recorded (ADR-188). Here because every
     /// byte the engine reads or writes passes through this backend, and it
@@ -762,7 +765,7 @@ pub(crate) struct MeteredBackend {
 
 impl MeteredBackend {
     pub(crate) fn new(
-        inner: redb::backends::FileBackend,
+        inner: std::sync::Arc<crate::checkpoint_sync::OrderedFile>,
         lock: crate::store_lock::StoreLock,
         health: std::sync::Arc<crate::health::StorageHealth>,
         kept: std::sync::Weak<crate::flushed_reads::Kept>,
@@ -809,7 +812,7 @@ impl redb::StorageBackend for MeteredBackend {
                 self.inner.read(offset, out)
             })
         })?;
-        crate::read_around::after(&self.inner, offset, started);
+        crate::read_around::after(&*self.inner, offset, started);
         Ok(())
     }
 
@@ -841,8 +844,9 @@ impl redb::StorageBackend for MeteredBackend {
         // Before the call: a commit that attempted a sync and then failed,
         // here or later, may have reached the disk.
         self.health.sync_attempted();
-        let synced = self.checked("sync_data", || io(Io::Sync, 0, || self.inner.sync_data()));
-        if synced.is_ok()
+        let synced = self.checked("sync_data", || io(Io::Sync, 0, || Ok(self.inner.sync()?)));
+        // Not after a checkpoint's sync, which the disk has not answered yet.
+        if matches!(synced, Ok(crate::checkpoint_sync::Synced::Durable))
             && let Some(kept) = self.kept.upgrade()
         {
             #[cfg(test)]
@@ -858,7 +862,7 @@ impl redb::StorageBackend for MeteredBackend {
         if last {
             crate::engine::barrier_hooks::reach(crate::engine::barrier_hooks::Point::Synced);
         }
-        synced
+        synced.map(|_| ())
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
@@ -1995,7 +1999,13 @@ mod tests {
         let shared = file.try_clone().unwrap();
         let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&shared, &inner).unwrap();
-        let backend = MeteredBackend::new(inner, lock, Default::default(), Default::default());
+        let real = crate::checkpoint_sync::RealFile::new(inner, shared.try_clone().unwrap());
+        let ordered = crate::checkpoint_sync::OrderedFile::new(
+            real,
+            Default::default(),
+            crate::checkpoint_sync::LIMITS,
+        );
+        let backend = MeteredBackend::new(ordered, lock, Default::default(), Default::default());
         let other = std::fs::File::open(&path).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "held");
         backend.close().unwrap();

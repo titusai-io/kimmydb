@@ -14,6 +14,7 @@
 mod arrival_high_water;
 pub mod backup;
 pub mod check;
+mod checkpoint_sync;
 pub mod class_step;
 pub mod clock_bound;
 pub mod codec;
