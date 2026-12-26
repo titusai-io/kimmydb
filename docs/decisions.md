@@ -33831,7 +33831,7 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 
 *The frame*
 
-8. A frame starts on a block boundary (4 KiB) and is padded to one with zeros. All integers are little endian.
+8. A frame starts on a block boundary (4 KiB) and is padded to one with zeros. All integers are little endian. The write of a sector of 512 bytes is taken to be atomic: after a power cut it is there or it is not. The header of a frame or of a segment is within one.
 
 | Field | Bytes | Meaning |
 |---|---|---|
@@ -33854,8 +33854,8 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 
 *Segments*
 
-11. Segments are 64 MiB and are written with zeros and synced, with their directory, before they are used, so that an append changes no metadata. A segment's first block names the store, the run, the segment's number and its first LSN, and the size of a segment and of the ring, so that a log is read in the shape it was written in. The first LSN is written when the segment is taken into use, after every commit before it is durable, and so says that they were.
-12. The log is a ring of 4 segments, 256 MiB. **A transaction that finds it full commits as a barrier.** It cannot wait for a checkpoint, because it holds the writer that a checkpoint needs, and a barrier is a checkpoint. Whoever does not hold the writer yet can wait for room first.
+11. Segments are 64 MiB and are written with zeros and synced, with their directory and the one it is in, before they are used, so that an append changes no metadata. A segment's first block names the store, the run, the segment's number and its first LSN, and the size of a segment and of the ring, so that a log is read in the shape it was written in. The first LSN is written when the segment is taken into use, after every commit before it is durable, and so says that they were.
+12. The log is a ring of 4 segments, 256 MiB. **A transaction that finds it full commits as a barrier.** It cannot wait for a checkpoint, because it holds the writer that a checkpoint needs, and a barrier is a checkpoint. Every commit, a frame or a barrier, comes with its LSN from the database file's count, and the log takes no other than its own next one: a barrier it was not told of would leave two commits with one number, and replay would leave out the second. A wrong number is a failure of the storage like one of the disk (point 3). Whoever does not hold the writer yet can wait for room first.
 13. **Appends use direct, synchronous writes where the filesystem takes them, and otherwise a write followed by a data sync.** The choice is made once, when the log is opened, and is logged. A filesystem that refuses direct writes has not failed: its answer makes the choice.
 14. **A segment is used again only after the sync of the checkpoint that covers its last frame has returned.** The log holds nothing that only the log has: `OPLOG` keeps the body of its entries.
 
@@ -33869,13 +33869,13 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 
 18. In this order:
     1. The format file and the header are checked (ADR-190).
-    2. The database file is opened, and repaired if it was not closed.
-    3. The frames of the run named in `META` that come after `wal_applied_lsn` are applied in order, and committed durably.
-    4. Segments of a new run are made and synced. Then the new run is committed durably to `META`. Then the old segments go. Until then both rings are on the disk. The id of the store, which the segments name, is kept in `META` beside the run and made with the first one, because the node's identity is only read after this.
+    2. The database file is opened, repaired if it was not closed, and synced. What a killed process wrote to it can be read before it is on the disk, and the next steps rest on it.
+    3. If `META` names a run, the frames of it that come after `wal_applied_lsn` are applied in order. The same durable commit that holds them **marks in `META` that no log is needed**, by naming no run. The last checkpoint of a clean stop does the same.
+    4. Only with that mark, the ring that is there is taken for a new run: every segment gets a new header with a new run id, and they are synced. Then the new run is committed durably to `META`, and only then a frame is appended. A crash in between leaves the mark, and the next start ignores whatever ring it finds. A ring that is not whole, has a header that cannot be read or is not of this build's shape is removed first, and another is made, so that there are never two. The id of the store, which the segments name, is kept in `META` beside the run and made with the first one, because the node's identity is only read after this.
     5. Only then migrations, the clock, the node's identity and everything else that reads the store.
-19. **Torn tail or damage.** The log is read whole, block by block, and what follows `wal_applied_lsn` without a gap is what it holds. If a frame of the run anywhere in it whose header checks out, or the first LSN of a segment, says that a commit past that end was durable, the log is damaged and the node refuses to start. If nothing says so, a crash interrupted what follows, nobody was told of it, and it is left out. A start that leaves out a frame it can still recognise says so in the log. Damage to a frame that the database file holds already is no reason to refuse.
+19. **Torn tail or damage.** The log is read whole, block by block, and what follows `wal_applied_lsn` without a gap is what it holds. If a frame of the run anywhere in it whose header checks out, or the first LSN of a segment, says that a commit past that end was durable, the log is damaged and the node refuses to start. So it does if a segment that says it was not used holds a frame of the run: the disk has lost a header it had confirmed. If nothing says so, a crash interrupted what follows, nobody was told of it, and it is left out. A start that leaves out what can still be known for the next frame says so in the log. A frame that the database file holds already and that does not check out is no reason to refuse. A part of the log that the disk cannot read is, wherever it is: the start ends with that I/O error.
 20. **A missing LSN is refused.** It was a barrier, and the database file no longer has it; or it was a frame, and is damaged past recognition.
-21. **A database file that was not closed and whose log is missing, or is of another run, is refused.** Acknowledged writes may be in that log. So is a ring of which a file is missing, of another length, or from another time than the others: every segment was on the disk before the run was named, so no crash leaves that. A start forced past a refusal takes a new epoch ([ADR-273](#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both)). A file that was closed cleanly needs no log.
+21. **A database file that was not closed and whose log is missing, or is of another run, is refused.** Acknowledged writes may be in that log. So is a ring of which a file is missing, of another length, of another run, or older than the others: every segment was on the disk before the run was named, so no crash leaves that. One case is not seen: the newest segment put back whole as it was before it was used (see Costs). A start forced past a refusal takes a new epoch ([ADR-273](#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both)). A database file that names no run needs no log.
 
 *Around it*
 
@@ -33892,6 +33892,8 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 *Compared and not assumed.* Usually a document's row is its entry in another order, and writing both would double the log. But a merge can store more than the entry brought. A member keeps entries it does not apply, and applies some that change nothing. The report of a write lost in a swap names a document and carries a body, and storing that would bring the lost write back. A list of such cases would have to stay complete. Comparing bytes does not.
 
 *A run id.* After a torn frame is cut off, the next run writes a frame with the same number in its place, and the frame that stood behind it is valid and next in order. A sequence number cannot tell them apart.
+
+*One ring, used again.* A second ring beside the first would take twice the space at every start and write it all with zeros. Taking the old one is safe only because nothing in it is needed any more, which is why that is said durably in the database file first. Frames of the run before stay in the segments, whole and with numbers that may follow; the run id tells them apart.
 
 *Durable through.* If two frames are on their way at once, a power cut can keep the second and lose the first. That is no damage, and a node must start after it. Appends are made one at a time now, so every frame says it of the one before it, and the reader does not depend on that.
 
@@ -33910,7 +33912,9 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 - **Damage to the very last acknowledged frame cannot be told from a torn tail.** The node starts without that write and refuses nothing. The database file on its own did the same: if the pages of its last commit were damaged, an unclean start went back to the commit before and reported `rolled_back`, and a start that leaves out a torn frame reports it too. If the last two commits were damaged it refused to start, and so does the log, unless the headers of all the damaged frames but the first are damaged as well: then those commits are lost together.
 - The start after a crash repairs the database file, as before, and then replays up to a full log.
 - If the disk is full when a node has crashed, replay may have no room, and the node does not start. Before, it started and served reads. Point 23 makes this rare.
-- 256 MiB of disk in every data directory, also in small ones, and twice that while a node starts. Every start writes the new ring once with zeros.
+- **If the file of the newest segment alone is replaced by an older copy of itself, the commits in it are lost without an error.** The log then looks as it did before the segment was used. No crash does this; a copy or a restore of single files can.
+- A part of the log that the disk cannot read stops the start, also where it held only what the database file has.
+- 256 MiB of disk in every data directory, also in small ones. The first start writes them with zeros, and later ones use them again.
 - On a filesystem that writes a block to a new place each time, the blocks of a segment are not the ones an append gets, so a full disk can fail an append.
 - A copy of the data directory of a node that was not stopped cleanly has to include the log.
 - One copy in memory of what a transaction writes, up to 16 MiB.
