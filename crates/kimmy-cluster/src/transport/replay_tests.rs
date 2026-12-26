@@ -2663,6 +2663,8 @@ fn rolled_back_under_its_epoch() -> (Fixture, OplogEntry) {
     c.apply_batch(&window.entries).unwrap();
     drop(a);
     std::fs::copy(&saved, &path).unwrap();
+    // As with a whole directory put back: a start refuses a log with commits that the database file lacks.
+    std::fs::remove_dir_all(path.with_extension("wal")).unwrap();
 
     let a = Engine::open(&path).unwrap();
     assert_eq!(a.epoch(), epoch, "premise: the rollback kept the epoch");
@@ -3001,10 +3003,12 @@ fn put(by: &Engine, collection: &str, id: i64) {
 }
 
 /// The engine closed, `with` done to its file while nothing holds it, and opened on it again. No restore: whatever epoch the
-/// file holds is the one it opens with.
+/// file holds is the one it opens with. The commit log goes, as with a whole directory put back from a copy made while the
+/// node was stopped: a start refuses a log that has commits the database file lacks, and a closed store needs none.
 fn with_its_file(engine: Engine, path: &std::path::Path, with: impl FnOnce()) -> Engine {
     engine.close().unwrap();
     with();
+    std::fs::remove_dir_all(path.with_extension("wal")).unwrap();
     Engine::open(path).unwrap()
 }
 
@@ -3563,12 +3567,11 @@ async fn a_later_pass_that_fails_after_its_vectors_keeps_its_own_reads() {
     assert_eq!(r.stalls.take_echoes_read().len(), 2, "and its echo");
 }
 
-/// C holds a lost write of A in a window that is visible and not flushed (ADR-303). A replay answered without it would
-/// lose it: "that is all" ends the replay, A's next write is stamped above it, and no pull asks for it again. So whichever
-/// member dials, and whether or not C holds others beside it, A has it once the replay is answered, and C answers before
-/// its flush: one that waited would keep A for as long as another writer holds the store.
+/// C's last commit is a lost write of A. A replay answered without it would lose it: "that is all" ends the replay, A's
+/// next write is stamped above it, and no pull asks for it again. So whichever member dials, and whether or not C holds
+/// others beside it, A has it once the replay is answered.
 #[test]
-fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
+fn a_replay_is_answered_with_the_last_commit() {
     // (A dials, C has heard from this run of A before, the others)
     for (a_dials, heard, others) in [
         (false, false, 5),
@@ -3585,26 +3588,15 @@ fn a_replay_is_answered_with_what_was_landed_and_not_flushed() {
             f.c.version_vector().unwrap().iter().max_by_key(|(_, at)| *at).unwrap();
         let mut late = own_entry(&f, Hlc::new(last.wall_ms + 1, 0), "late");
         late.stamp.epoch = origin.epoch;
-        // Longer than the replay takes, so what follows is answered with the write unflushed and the flush waiting.
-        f.c.set_durability_fixed_window(Duration::from_millis(3_000));
         let id = kimmy_core::DocId::String("late".into());
-        let at_c = f.c.get_collection("shop", "orders").unwrap();
+        f.c.apply_batch(std::slice::from_ref(&late)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        std::thread::scope(|scope| {
-            let lands = scope.spawn(|| f.c.apply_batch(std::slice::from_ref(&late)).unwrap());
-            while f.c.get(&at_c, &id).unwrap().is_none() {
-                std::thread::sleep(Duration::from_millis(1));
+        runtime.block_on(async {
+            if a_dials {
+                a_dials_c(&f, heard).await.unwrap();
+            } else {
+                f.round().await.unwrap();
             }
-            assert!(!lands.is_finished(), "premise, {what}: not flushed");
-            runtime.block_on(async {
-                if a_dials {
-                    a_dials_c(&f, heard).await.unwrap();
-                } else {
-                    f.round().await.unwrap();
-                }
-            });
-            // On its own round C then applies what it pulls of A, and that waits for its flush.
-            assert!(!a_dials || !lands.is_finished(), "{what}: the answer waits for no flush");
         });
         assert!(f.catch_up.replay_answered(f.c.node_id()), "premise, {what}: answered");
         let at_a = f.a.get_collection("shop", "orders").unwrap();

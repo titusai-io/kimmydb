@@ -1557,8 +1557,7 @@ where
                 // a pull takes a partial window, and the repair of a count names nothing held.
                 let replay = if partial { None } else { held.as_ref() };
                 if let Some(held) = replay {
-                    // Answered of the newest state, flushed or not: nothing asks again once this is all (ADR-303).
-                    let ours = kimmy_storage::blocking(|| engine.newest_figure_vector())
+                    let ours = kimmy_storage::blocking(|| engine.figure_vector())
                         .map_err(|e| from_storage(e, ProtocolError::Local))?;
                     if !ours.iter().any(|(at, hlc)| at.node == peer && hlc > held.get(at)) {
                         write_frame(
@@ -1628,7 +1627,9 @@ where
                     // which connections are open.
                     let _walk = ServeWalk::begin(peer);
                     match replay {
-                        Some(held) => engine.serve_replay_to_peer(from, limit, held, budget),
+                        Some(held) => {
+                            engine.serve_entries_to_peer(from, limit, Some(held), &[], Some(budget))
+                        }
                         None => engine.serve_entries_to_peer(
                             from,
                             limit,
@@ -3150,8 +3151,8 @@ where
 {
     let me = engine.node_id();
     let mut from = catch_up.replay_from(their_node, me);
-    // Asked whatever `theirs` says: it names what the peer has flushed, and the peer may hold more of this member's writes
-    // than that (ADR-303). One that holds nothing more says so without a walk.
+    // Asked whatever `theirs` says: the peer may have been given more of this member's writes since it said that. One that
+    // holds nothing more says so without a walk.
     let mut limit = MAX_BATCH;
     loop {
         // Everything of every other origin is "held", so the peer's walk passes
@@ -3881,8 +3882,8 @@ pub(crate) enum ReplayServed {
 /// pages, each answered by an ack, until the peer has all of them, a page cap, the
 /// time box, a stall (which the ordinary pull must first clear) or a stop.
 ///
-/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`. It reads the newest state, flushed or not
-/// (ADR-303): the peer keeps what it is sent, and its next write, stamped above, would cover for good what was left out.
+/// **A read only.** It takes no writer and runs under `kimmy_storage::blocking`. The peer
+/// keeps what it is sent, and its next write, stamped above, would cover for good what was left out.
 /// The cursor is this member's own last-sent stamp; the ack is a check on it, and
 /// the replay ends for this contact when the ack does not advance it.
 async fn serve_replay<S>(
@@ -3911,8 +3912,7 @@ where
         // the rest unread and uncounted, and the horizon is judged for that origin
         // alone (a peer that lacks another origin's collected entries must not be
         // told the replay is out of reach).
-        let ours =
-            engine.newest_figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
+        let ours = engine.figure_vector().map_err(|e| from_storage(e, ProtocolError::Local))?;
         let mut held = theirs.clone();
         for (origin, _) in ours.iter() {
             // by node across epochs: the peer's lost writes sit in its earlier epochs,
@@ -3953,7 +3953,13 @@ where
                     };
                     let window = match kimmy_storage::blocking(|| {
                         let _walk = ServeWalk::begin(their_node);
-                        engine.serve_replay_to_peer(from.hlc, MAX_BATCH, &held, budget)
+                        engine.serve_entries_to_peer(
+                            from.hlc,
+                            MAX_BATCH,
+                            Some(&held),
+                            &[],
+                            Some(budget),
+                        )
                     }) {
                         Ok(window) => window,
                         // This node's own stop is neither the peer's failure nor the
@@ -15680,7 +15686,7 @@ mod tests {
                 reason.starts_with(&format!(
                     "this member keeps storage schema {} (KimmyDB {})",
                     crate::protocol::SCHEMA,
-                    kimmy_core::build::SCHEMA_17_RELEASE
+                    kimmy_core::build::SCHEMA_18_RELEASE
                 )),
                 "{reason}"
             );

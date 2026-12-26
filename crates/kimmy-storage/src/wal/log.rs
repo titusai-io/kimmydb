@@ -156,7 +156,10 @@ impl Log {
         let (at, offset, durable) = (ring.at(), ring.offset, ring.durable);
         let out = ring.buffer.get(bytes as usize);
         frame::encode(&run, lsn, durable, items, payload, out);
-        let written = ring.slots[at].file.write(out, offset);
+        let written = match self.health.injected("wal_write") {
+            Some(error) => Err(error),
+            None => ring.slots[at].file.write(out, offset),
+        };
         self.appended(ring, "wal_write", at, written)?;
         ring.buffer.trim();
         ring.slots[at].last_lsn = lsn;
@@ -176,7 +179,10 @@ impl Log {
             return Ok(());
         }
         let at = ring.at();
-        let synced = ring.slots[at].file.sync();
+        let synced = match self.health.injected("wal_sync") {
+            Some(error) => Err(error),
+            None => ring.slots[at].file.sync(),
+        };
         self.appended(ring, "wal_sync", at, synced)?;
         ring.durable = ring.next_lsn - 1;
         Ok(())

@@ -16089,19 +16089,19 @@ async fn an_index_create_that_has_committed_is_never_answered_as_abandoned() {
     );
 }
 
-/// A user or role write whose commit fails after its fsync began is answered
+/// A user or role write whose commit fails after its append to the log began is answered
 /// as the storage error it is, `outcome_unknown`, like a document write: the
 /// user may exist. The stores once turned every storage error into an
 /// authentication failure, answered `500 internal`, `retry: elsewhere`.
 #[tokio::test]
-async fn a_user_or_role_write_whose_fsync_fails_is_answered_outcome_unknown() {
+async fn a_user_or_role_write_whose_append_fails_is_answered_outcome_unknown() {
     for (path, body) in [
         ("/v1/users", json!({ "user": "alice", "password": "alice-password" })),
         ("/v1/roles", json!({ "name": "clerk", "grants": [] })),
     ] {
         let server = Server::start().await;
         let token = server.root().await;
-        assert!(server.state.engine.arm_test_storage_failure("sync_data"));
+        assert!(server.state.engine.arm_test_storage_failure("wal_write"));
         let res = server.post(path, Some(&token), body).await;
         assert_eq!(res.status, 500, "{path}: {:?}", res.body);
         assert_eq!(res.body["error"], "outcome_unknown", "{path}: {:?}", res.body);
@@ -18184,7 +18184,7 @@ async fn a_webhook_and_its_starting_point_are_one_commit_and_a_failed_commit_sto
 
     // A registration whose commit fails leaves no subscription behind to
     // replay history from the start of the oplog.
-    assert!(server.state.engine.arm_test_storage_failure("write"));
+    assert!(server.state.engine.arm_test_storage_failure("wal_write"));
     let res = register().await;
     assert_eq!(res.status, 500, "{:?}", res.body);
     let registry = server.state.engine.get_collection("__kimmy", "__webhooks").unwrap();

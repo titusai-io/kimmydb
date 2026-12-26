@@ -1437,27 +1437,17 @@ mod tests {
         );
     }
 
-    /// A database or cluster stream names an event's collection of flushed state (ADR-303): one dropped by a commit that is
-    /// not flushed is still named, or its flushed events would be passed over, and a crash would leave them never sent.
+    /// A database or cluster stream names an event's collection as long as it stands.
     #[test]
-    fn a_collection_dropped_and_not_flushed_is_still_named() {
+    fn a_collection_is_named_until_it_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let orders = engine.create_collection("shop", "orders").unwrap();
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(1_000));
-        let drop_of_it = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || engine.drop_collection("shop", "orders").unwrap())
-        };
-        while engine.get_collection("shop", "orders").is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
         let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
-        assert!(!drop_of_it.is_finished(), "premise: the drop has landed and is not flushed");
         assert!(matches!(&named, Named::As(db, name) if db == "shop" && name == "orders"));
-        drop_of_it.join().unwrap();
+        engine.drop_collection("shop", "orders").unwrap();
         let named = name_for_stream(&engine, &mut HashMap::new(), orders.id);
-        assert!(matches!(named, Named::Unknown), "flushed, nothing stands under it");
+        assert!(matches!(named, Named::Unknown), "nothing stands under it");
     }
 
     /// **Whatever follows the log asks the engine for flushed state, or is named here with why it need not** (ADR-303): a
@@ -1483,7 +1473,6 @@ mod tests {
             "present_retention_pass",
             "resume_verdict",
             "shown_for_delivery",
-            "wait_until_what_is_visible_is_flushed",
             "watch",
             "webhook_collection_view",
             "webhook_standing_stages",

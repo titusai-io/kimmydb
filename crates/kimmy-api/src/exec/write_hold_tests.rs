@@ -723,10 +723,10 @@ fn a_write_gives_its_lease_back_on_every_way_out() {
     assert_eq!(quiet(&state), (0, 0));
 
     // A commit that fails, in the second chunk: the storage failure is armed between the two.
-    state.engine.set_multi_chunk_docs(4_000);
+    state.engine.set_multi_chunk_docs(1_000);
     let armer = Arc::clone(&state.engine);
     state.engine.before_next_continuing_write(move || {
-        assert!(armer.arm_test_storage_failure("sync_data"));
+        assert!(armer.arm_test_storage_failure("wal_write"));
     });
     let bump = json!({ "$inc": { "u": 1 } });
     let err = update(&state, &root(), "app", "orders", &bump, write(matching(0), true));

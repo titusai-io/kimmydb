@@ -1,7 +1,7 @@
 //! Tests of the commit log. `disk` is a disk that can lose its power, and `store` the smallest
 //! store that uses the log as the engine has to.
 
-mod disk;
+pub(crate) mod disk;
 mod failure_tests;
 mod frame_tests;
 mod power_tests;
@@ -12,6 +12,8 @@ mod store;
 
 use std::sync::Arc;
 
+use super::log::LogState;
+use super::recover::Torn;
 use super::*;
 use crate::health::StorageHealth;
 use disk::{Call, Disk};

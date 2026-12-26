@@ -99,7 +99,7 @@ pub fn schema_fault(theirs: Option<u8>) -> Option<String> {
     Some(format!(
         "this member keeps storage schema {SCHEMA} (KimmyDB {}); the peer {peer}; every member \
          must run one release on one schema, upgraded together",
-        kimmy_core::build::SCHEMA_17_RELEASE
+        kimmy_core::build::SCHEMA_18_RELEASE
     ))
 }
 
@@ -1258,7 +1258,7 @@ mod tests {
         assert!(
             older.contains(&format!(
                 "keeps storage schema {SCHEMA} (KimmyDB {})",
-                kimmy_core::build::SCHEMA_17_RELEASE
+                kimmy_core::build::SCHEMA_18_RELEASE
             )),
             "{older}"
         );
@@ -2991,7 +2991,7 @@ mod tests {
     #[tokio::test]
     async fn notify_round_trips_and_protocol_8_refuses_protocol_7() {
         assert_eq!(PROTOCOL, 8);
-        assert_eq!(SCHEMA, 17, "0.69.0 pairs protocol 8 with storage schema 17");
+        assert_eq!(SCHEMA, 18, "0.74.0 pairs protocol 8 with storage schema 18");
 
         let fault = release_fault(Some(7));
         assert!(

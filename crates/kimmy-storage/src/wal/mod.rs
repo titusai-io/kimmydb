@@ -33,21 +33,16 @@ mod prepare;
 mod recover;
 mod segment;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-// Nothing outside of this module uses the log yet.
-#[allow(unused_imports)]
 pub(crate) use self::{
     error::WalError,
     file::{RealDir, WalDir},
-    log::{Log, LogState},
+    log::Log,
     prepare::{NoLogNeeded, Prepared, prepare},
-    recover::{Recovered, Replayed, Torn, recover},
+    recover::{Recovered, recover},
     segment::{RunId, StoreId},
 };
-
-/// The directory of the log, inside the data directory.
-pub(crate) const DIRECTORY: &str = "wal";
 
 /// Every frame and every segment's header starts on a multiple of this, and every write is a
 /// multiple of it long: the alignment a direct write needs.
@@ -90,6 +85,11 @@ const _: () = assert!(
         && SEGMENTS >= 2
         && BLOCK as u64 + frame::padded(MAX_PAYLOAD as u64) <= SEGMENT_BYTES
 );
+
+/// What a frame of `payload` bytes takes in the log.
+pub(crate) const fn frame_bytes(payload: u64) -> u64 {
+    frame::padded(payload)
+}
 
 /// How an append reaches the disk. Chosen once, by whether the filesystem takes direct writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

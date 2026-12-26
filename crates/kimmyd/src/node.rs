@@ -235,10 +235,11 @@ const WRITES_OPEN_SHUTDOWN: Duration = Duration::from_millis(100);
 /// engine on this thread, and only then record how the run ended.
 ///
 /// `exit = "shutdown"` is written only when redb closed cleanly: the engine
-/// was dropped here by its last owner, which runs redb's close on this
-/// thread, and the file's header then says so ([`Engine::close`]). A thread
-/// still holding the engine at the deadline, such as a walk serving a peer,
-/// a close that failed, or a write still open at the cap means the next start
+/// was taken here from its last owner and closed ([`Engine::close`]), and the
+/// file's header then says so. A thread
+/// still holding the engine at the deadline, such as a walk serving a peer or
+/// the last checkpoint, a close that failed or did not end in time, or a write
+/// still open at the cap means the next start
 /// repairs the store; the marker then says `storage_not_closed` and why, and
 /// the error returned is a [`StorageNotClosed`], which `main` exits 75 on.
 pub fn conclude(end: RunEnd, runtime: tokio::runtime::Runtime) -> Result<()> {
@@ -306,7 +307,7 @@ fn apply_purge_deferral(engine: &Engine, server: &crate::config::ServerConfig) {
     engine.set_purge_deferral(Duration::from_secs(server.request_timeout_secs));
 }
 
-/// Take the engine from its last owner and close it on this thread
+/// Take the engine from its last owner and close it, until `deadline`
 /// ([`Engine::close`]); `Err` with the reason it could not be.
 ///
 /// The runtime is down, so no task holds the engine, but a thread the
@@ -343,13 +344,33 @@ fn close_engine(
             }
         }
     };
-    if let Some(TestStop::SlowClose(delay)) = test_stop {
-        std::thread::sleep(delay);
+    // On a thread of its own, because it writes what no checkpoint holds yet, for as long as the disk takes, and a stop has a
+    // deadline. A process that ends in the middle of it loses nothing: the next start applies the commit log (ADR-305).
+    let (closed, is_closed) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("close".into())
+        // UNSUPERVISED: waited for here, and ends with the process where that is given up.
+        .spawn(move || {
+            if let Some(TestStop::SlowClose(delay)) = test_stop {
+                std::thread::sleep(delay);
+            }
+            let started = std::time::Instant::now();
+            let result = engine.close();
+            info!(elapsed_ms = started.elapsed().as_millis() as u64, "engine closed");
+            let _ = closed.send(result.map_err(|e| e.to_string()));
+        })
+        .map_err(|e| format!("no thread to close the storage engine on: {e}"))?;
+    let floor = std::time::Instant::now() + RUNTIME_SHUTDOWN_FLOOR;
+    match is_closed.recv_timeout(until.max(floor) - std::time::Instant::now()) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(
+            "the last checkpoint was not on the disk when the stop's time ran out; the next start applies the commit log"
+                .into(),
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the thread that closed the storage engine panicked".into())
+        }
     }
-    let started = std::time::Instant::now();
-    let closed = engine.close();
-    info!(elapsed_ms = started.elapsed().as_millis() as u64, "engine closed");
-    closed.map_err(|e| e.to_string())
 }
 
 /// How long the close waits for the engine's other holders when the stop's
@@ -660,7 +681,7 @@ fn arm_storage_switch_when_serving(
         warn!(
             KIMMY_TEST_FAIL_STORAGE = %call,
             "the storage test switch names no backend call, so nothing will happen; the names \
-             are read, write, sync_data, set_len and len"
+             are read, write, sync_data, set_len, len, wal_write and wal_sync"
         );
         return false;
     }
@@ -993,6 +1014,7 @@ async fn start_and_serve(
         let stop = stop.clone();
         move || stop.begin()
     });
+    spawn_checkpointer(Arc::clone(&engine), shutdown.clone())?;
     if early.signalled() {
         // A stop asked for while the store opened: the open finished (or was
         // stopped at a safe point), and the node stops without serving, with a
@@ -3694,6 +3716,24 @@ fn summary_owner_check(
     Some(Arc::new(move |key| owners.owns_summary(key)))
 }
 
+/// Start the thread that makes the store's checkpoints (ADR-305), so that the commit log can use its files again. At the stop's
+/// signal it makes the last one, while the requests in progress drain, and ends.
+///
+/// A thread and not a task: it waits for the disk, and a stalled runtime must not keep the log from being let go.
+fn spawn_checkpointer(engine: Arc<Engine>, shutdown: kimmy_task::Shutdown) -> Result<()> {
+    let thread = kimmy_task::supervise_thread("checkpointer", shutdown, move || {
+        if let Err(error) = engine.keep_checkpoints() {
+            // The storage's failure stops the process by itself (ADR-188).
+            assert!(engine.storage_failed().is_some(), "no checkpoint can be made: {error}");
+            warn!(%error, "no checkpoint is made any more: the storage has failed");
+        }
+    })
+    .context("starting the thread that makes checkpoints")?;
+    // Not joined: it holds the engine, which the close waits for.
+    drop(thread);
+    Ok(())
+}
+
 /// Start the drop purger (ADR-189): what a collection drop held is removed
 /// here, after the drop has answered, a chunk per commit. Always, whatever
 /// `storage.gc_interval_secs` says: it looks for owed rows on its own, and a
@@ -5340,6 +5380,23 @@ mod tests {
         assert!(last.cause.unwrap().contains("still held by a thread"));
     }
 
+    /// A close that is still writing at the deadline is given up, and says that nothing is lost.
+    #[test]
+    fn a_close_past_the_deadline_is_storage_not_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join(DATABASE_FILE)).unwrap());
+        let mut end = ended(dir.path(), engine, Duration::from_secs(1));
+        end.test_stop = Some(TestStop::SlowClose(Duration::from_secs(60)));
+        let started = std::time::Instant::now();
+        let outcome = conclude_now(end);
+        let took = started.elapsed();
+        assert!(took < 2 * RUNTIME_SHUTDOWN_FLOOR + Duration::from_secs(3), "{took:?}");
+        assert!(not_closed(&outcome), "{outcome:?}");
+        let last = marker(dir.path());
+        assert_eq!(last.exit, lifecycle::Exit::StorageNotClosed);
+        assert!(last.cause.unwrap().contains("the next start applies the commit log"));
+    }
+
     /// redb latches a need for repair when a write transaction is dropped
     /// while its thread panics, and a clean close then leaves the header
     /// dirty with no I/O error anywhere: the header is what is read, so the
@@ -6206,7 +6263,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let front = crate::front::Front::new();
-        assert!(arm_storage_switch_when_serving(&front, &engine, "sync_data".into()));
+        assert!(arm_storage_switch_when_serving(&front, &engine, "wal_write".into()));
         let app = axum::Router::new().route("/ok", axum::routing::get(|| async { "up" }));
         front.install(app);
         let get = |path: &str| {
@@ -6235,7 +6292,7 @@ mod tests {
         let engine = Arc::new(kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let front = crate::front::Front::new();
         assert!(!arm_storage_switch_when_serving(&front, &engine, "fsync".into()));
-        assert!(!arm_storage_switch_when_serving(&front, &engine, "sync_data@nowhere".into()));
-        assert!(arm_storage_switch_when_serving(&front, &engine, "sync_data@write".into()));
+        assert!(!arm_storage_switch_when_serving(&front, &engine, "wal_write@nowhere".into()));
+        assert!(arm_storage_switch_when_serving(&front, &engine, "wal_write@write".into()));
     }
 }

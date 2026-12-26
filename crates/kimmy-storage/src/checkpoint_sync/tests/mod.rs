@@ -75,21 +75,17 @@ fn open(
 ) -> Result<(Database, Arc<OrderedFile>), redb::DatabaseError> {
     let health = Arc::new(StorageHealth::default());
     let file = OrderedFile::new(disk.clone(), Arc::clone(&health), limits);
-    let backend = metered(Arc::clone(&file), health, Default::default());
+    let backend = metered(Arc::clone(&file), health);
     let db = Database::builder().set_cache_size(cache).create_with_backend(backend)?;
     Ok((db, file))
 }
 
-fn metered(
-    file: Arc<OrderedFile>,
-    health: Arc<StorageHealth>,
-    kept: std::sync::Weak<crate::flushed_reads::Kept>,
-) -> MeteredBackend {
+fn metered(file: Arc<OrderedFile>, health: Arc<StorageHealth>) -> MeteredBackend {
     // The store's lock needs a real file, and nothing here is about the lock.
     let lock = tempfile::tempfile().unwrap();
     let locked = redb::backends::FileBackend::new(lock.try_clone().unwrap());
     let lock = crate::store_lock::StoreLock::take(&lock, &locked).unwrap();
-    MeteredBackend::new(file, lock, health, kept)
+    MeteredBackend::new(file, lock, health)
 }
 
 /// A row's value: its length and content follow from `seed`.

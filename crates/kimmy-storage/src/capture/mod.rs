@@ -8,16 +8,10 @@
 //! The work of `Engine::open` before the store is served (a migration, the repair of a table) and a restore into a
 //! new file write through [`Unlogged`]: the same helpers take it, and it alone gives out redb's transaction.
 //!
-//! **What a transaction wrote is recorded** where [`Engine::records_commits`] says so: every row, as the bytes that redb
-//! stores, by the table that wrote it ([`recorder`]). The commit takes the record as one [`Payload`] ([`payload`] has
-//! its format), and [`replay::replay`] writes the rows of a payload into a store. Nothing reads a payload yet, so no engine of
-//! a build that ships records one. A test build can check that every payload is all of its transaction:
-//! `equivalence`.
-//!
-//! [`Engine::records_commits`]: crate::Engine::records_commits
-
-// Used by the tests alone until commits are written to a log.
-#![cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+//! **What a transaction wrote is recorded**: every row, as the bytes that redb stores, by the table that wrote it
+//! ([`recorder`]). The commit takes the record as one [`Payload`] ([`payload`] has its format) and appends it to the commit
+//! log (`crate::commit_log`), and [`replay::replay`] writes the rows of a payload into a store. A test build can check that
+//! every payload is all of its transaction: `equivalence`.
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod equivalence;

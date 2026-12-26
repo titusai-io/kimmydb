@@ -1683,8 +1683,8 @@ async fn p12_a_start_after_a_storage_failure_is_probation_and_yields_from_its_fi
     let mut nodes = cluster(&client, &[&[], &[], &[]]).await;
     let _ = ttl_collection(&client, &nodes).await;
 
-    nodes[0].restart(false, &[SCALE, ("KIMMY_TEST_FAIL_STORAGE", "sync_data")]);
-    // The node fails its first fsync; trigger one.
+    nodes[0].restart(false, &[SCALE, ("KIMMY_TEST_FAIL_STORAGE", "wal_write")]);
+    // The node fails its first append to the commit log; trigger one.
     if nodes[0].wait_ready_quietly(&client).await {
         let token = nodes[0].login(&client).await;
         let _ = client

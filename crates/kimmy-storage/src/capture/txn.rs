@@ -107,6 +107,11 @@ impl Unlogged {
     pub(crate) fn abort(self) -> Result<(), StorageError> {
         self.0.abort()
     }
+
+    /// redb's transaction, for a checkpoint to commit.
+    pub(crate) fn into_inner(self) -> redb::WriteTransaction {
+        self.0.txn
+    }
 }
 
 impl Deref for Unlogged {

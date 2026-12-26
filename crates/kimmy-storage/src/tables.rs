@@ -459,6 +459,17 @@ pub const EPOCH_NEWEST: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ep
 /// restored store has none and its first open builds the table again; a new store builds an empty one.
 pub const META_LOSS_PENDING_BUILT: &str = "loss_pending_built";
 pub const META_FORMAT_VERSION: &str = "format_version";
+/// The number of the last commit the database file holds (ADR-305), as a big-endian `u64`: every transaction of a store that is
+/// served writes one more. The frames of the commit log after it are what a start applies.
+pub const META_WAL_APPLIED: &str = "wal_applied_lsn";
+/// The random id of the run whose commit log the database file needs, 16 bytes. No row: it needs none. Never shown or logged
+/// ([`crate::wal`]).
+pub const META_WAL_RUN: &str = "wal_run";
+/// The id a store has for its commit log, 16 bytes, made with its first run: it tells its log from another store's.
+pub const META_WAL_STORE: &str = "wal_store";
+/// What `META` says of the commit log beside the database file. A backup holds no log, and a restored store makes one of its own,
+/// so neither carries these rows.
+pub(crate) const META_WAL: [&str; 3] = [META_WAL_APPLIED, META_WAL_RUN, META_WAL_STORE];
 /// Left over from counter-allocated collection ids. Ids are derived from the
 /// collection name now, so nothing reads this; it is kept so that a database
 /// written by an older build still round-trips rather than losing a key.

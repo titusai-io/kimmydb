@@ -239,7 +239,6 @@ impl<T> Checkpoint<T> {
     /// Wait until the checkpoint is durable, and be given what it covers. An error means that it
     /// may never be, and that the process is about to stop. Whoever waits may hold the writer, but
     /// has no reason to.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn wait(self) -> Result<T, StorageFailure> {
         self.file.wait_for_sync(self.file.state.lock(), self.sync)?;
         Ok(self.covers)
@@ -253,7 +252,6 @@ impl CheckpointSlot {
     /// `txn` is a transaction of the database that has this file. If it is not, or if redb no
     /// longer writes its header and syncs it, that is an error of the storage: there is then no
     /// sync that says when the checkpoint is durable.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn commit<T>(
         self,
         mut txn: redb::WriteTransaction,
@@ -358,7 +356,6 @@ impl OrderedFile {
 
     /// The right to make a checkpoint, or `None` while the one before is not durable or somebody
     /// else has it. It waits for nothing, and needs no writer to be held.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn next_checkpoint(self: &Arc<Self>) -> Option<CheckpointSlot> {
         let mut state = self.state.lock();
         if state.flushing() || state.slot_taken {
@@ -369,7 +366,6 @@ impl OrderedFile {
     }
 
     /// How far the file is behind. Cheap enough to ask for every transaction.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn backlog(&self) -> Backlog {
         let state = self.state.lock();
         Backlog { flushing: state.flushing(), held: state.bytes, limit: self.limits.held }
@@ -381,14 +377,12 @@ impl OrderedFile {
     /// transaction. It can grow in the commit itself too, and what that says counts for the next.
     ///
     /// Where [`Self::can_allocate`] says no, nothing will make this true.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn fully_allocated(&self) -> bool {
         *self.blocks.lock() == Some(Blocks::All)
     }
 
     /// Whether the filesystem has a call to allocate blocks. Where it has none, nobody can say
     /// whether there will be room.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine is not joined to the log yet"))]
     pub(crate) fn can_allocate(&self) -> bool {
         *self.blocks.lock() != Some(Blocks::CannotAllocate)
     }

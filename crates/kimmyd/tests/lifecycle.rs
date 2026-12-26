@@ -1019,12 +1019,13 @@ async fn a_failed_start_with_the_engine_held_past_the_runtime_floor_still_closes
 /// start says so, repairs the database, and serves what was written before
 /// (ADR-188).
 ///
-/// `KIMMY_TEST_FAIL_STORAGE=sync_data` fails the first fsync once the node is
-/// serving, once, with EIO: the disk is healthy again at the next call, which is
-/// the case that proves the point, because redb answers every later read and
-/// write with `PreviousIo` all the same. Something commits soon after the node
-/// serves, whether the writes below or a background task, so readiness is tried
-/// and not required, as for the task deaths above.
+/// The call that fails is the first append to the commit log once the node is
+/// serving, or the first sync of the database file, which is a checkpoint's
+/// (ADR-305). It fails once, with EIO: the disk is healthy again at the next
+/// call, which is the case that proves the point. Something commits soon after
+/// the node serves, whether the writes below or a background task, so readiness
+/// is tried and not required, as for the task deaths above. A write that was
+/// acknowledged before the failure is there after it.
 ///
 /// **The failing run's stderr is a pipe nobody reads.** Every step of the report
 /// before the exit can fail, and a write to stderr that panicked instead of
@@ -1033,6 +1034,15 @@ async fn a_failed_start_with_the_engine_held_past_the_runtime_floor_still_closes
 /// with nothing to restart it. So the exit is asserted with stderr unwritable.
 #[tokio::test]
 async fn a_storage_io_error_exits_the_process_and_the_next_start_repairs_it() {
+    a_storage_io_error_in("wal_write").await;
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_exits_the_process_and_the_next_start_repairs_it() {
+    a_storage_io_error_in("sync_data").await;
+}
+
+async fn a_storage_io_error_in(call: &str) {
     let dir = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
     let url = |run: &Run, path: &str| {
@@ -1063,8 +1073,9 @@ async fn a_storage_io_error_exits_the_process_and_the_next_start_repairs_it() {
     let mut first = Run::spawn_with_stderr_closed(
         dir.path(),
         "storage-fails",
-        &[("KIMMY_TEST_FAIL_STORAGE", "sync_data")],
+        &[("KIMMY_TEST_FAIL_STORAGE", call)],
     );
+    let mut acknowledged = false;
     if first.try_ready(&client, ports::BOUND_HTTP_LINE).await.is_ok() {
         // Any of these commits, and whichever does first fails. Their answers
         // are not the point.
@@ -1072,12 +1083,13 @@ async fn a_storage_io_error_exits_the_process_and_the_next_start_repairs_it() {
             && let Ok(body) = res.json::<serde_json::Value>().await
             && let Some(token) = body["token"].as_str()
         {
-            let _ = client
+            let answer = client
                 .post(url(&first, "/v1/db/shop/coll/orders/docs"))
                 .bearer_auth(token)
                 .json(&serde_json::json!({ "_id": 2 }))
                 .send()
                 .await;
+            acknowledged = answer.is_ok_and(|answer| answer.status().is_success());
         }
     }
 
@@ -1086,10 +1098,10 @@ async fn a_storage_io_error_exits_the_process_and_the_next_start_repairs_it() {
     let log = first.log();
     assert!(log.contains("a test switch is set that fails a storage call"), "{log}");
     assert!(log.contains("the storage engine hit an I/O error"), "{log}");
-    assert!(log.contains("sync_data"), "the log names the call: {log}");
+    assert!(log.contains(call), "the log names the call: {log}");
     let marker = marker(dir.path()).expect("a storage failure leaves the marker");
     assert!(marker.contains("exit = \"storage_failed\""), "{marker}");
-    assert!(marker.contains("sync_data"), "the marker names the call: {marker}");
+    assert!(marker.contains(call), "the marker names the call: {marker}");
 
     let mut second = Run::spawn(dir.path(), "storage-fails-second");
     second.wait_ready(&client).await;
@@ -1110,37 +1122,29 @@ async fn a_storage_io_error_exits_the_process_and_the_next_start_repairs_it() {
         .await
         .unwrap();
     assert_eq!(kept["item"], "kept", "what was written before the failure is there: {kept}");
+    if acknowledged {
+        let second_write = client
+            .get(url(&second, "/v1/db/shop/coll/orders/docs/2"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_write.status(), 200, "what was acknowledged is there");
+    }
 
     second.signal("TERM");
     assert!(second.wait_exit().success());
 }
 
-/// A client write whose own fsync fails is never told it failed (ADR-188's
-/// addendum). `sync_data@write` fails the fsync of the first client write's
-/// commit, and the node stops inside that call: the client's request was sent,
+/// A client write whose append to the commit log fails is never told it failed
+/// (ADR-188's addendum). `wal_write@write` fails the append of the first client
+/// write, and the node stops inside that call: the client's request was sent,
 /// and the connection closes with no answer, which is an unknown outcome and
-/// not a refusal. After the restart the write is there, because its pages
-/// were written before the failed fsync.
-///
-/// The injection answers EIO in place of the fsync, and the kernel still
-/// holds the pages, so this shows what the client sees and what the repair
-/// keeps; it is not evidence of what a real failed fsync does to the platter.
-///
-/// **A growth is not a failure before any fsync** (the addendum): redb extends
-/// the file and syncs it at once, from inside page allocation, before the
-/// commit's pages are written. If the commit the injection watches has to grow
-/// the file, the armed failure lands in that sync and the commit is absent
-/// after the repair, and is reported as unknown: conservative, and allowed.
-/// Whether it grows depends on how much room the store has left, which moves
-/// with every table and row a store holds and with the work a start does, so
-/// the test does not demand a particular side. It reads the length of the
-/// store before and after the failing run: if the file did NOT grow, the
-/// write MUST be there after the repair; if it did, the write MAY be absent,
-/// and the test says which it was. The filler writes and the cycles of a
-/// start, a write and a stop beforehand only make the strict case likelier;
-/// the growth cases themselves are pinned in kimmy-storage's engine tests.
+/// not a refusal: a real disk could have kept the frame. The injection answers
+/// EIO in place of the write, so here nothing of it is in the log, and after
+/// the restart it is absent and what came before it is there.
 #[tokio::test]
-async fn a_write_whose_own_fsync_fails_is_not_answered_as_failed_and_is_there_after() {
+async fn a_write_whose_append_fails_is_not_answered_as_failed() {
     let dir = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
     let url = |run: &Run, path: &str| {
@@ -1153,7 +1157,7 @@ async fn a_write_whose_own_fsync_fails_is_not_answered_as_failed_and_is_there_af
             .send()
     };
 
-    let mut before = Run::spawn(dir.path(), "write-fsync-before");
+    let mut before = Run::spawn(dir.path(), "write-append-before");
     before.wait_ready(&client).await;
     let body: serde_json::Value = login(&before).await.unwrap().json().await.unwrap();
     let token = body["token"].as_str().expect("a token").to_string();
@@ -1164,80 +1168,22 @@ async fn a_write_whose_own_fsync_fails_is_not_answered_as_failed_and_is_there_af
         .send()
         .await;
     assert!(res.unwrap().status().is_success());
-    // Headroom, so that the write the injection watches does not have to GROW the file. A commit that must grow it syncs the file BEFORE it
-    // writes its pages (redb's `grow`), and the armed `sync_data@write` then fails that sync: the node stops with the commit unwritten, the
-    // client is told the outcome is unknown, which is true, and the write is NOT there after the repair. That is not what this test is
-    // about, and where the file's size boundaries fall moves with every table and row a store holds (the tables of the names and the base
-    // options moved it). So: write filler documents until the file has grown, then until three more writes leave its length unchanged: the
-    // file is just past a doubling, with about half of it free.
-    let store = dir.path().join("data").join("kimmy.redb");
-    let length = || std::fs::metadata(&store).expect("the store exists").len();
-    let (mut grown, mut steady, mut last) = (false, 0u32, length());
-    for id in 100..700 {
-        let res = client
-            .post(url(&before, "/v1/db/shop/coll/orders/docs"))
-            .bearer_auth(&token)
-            .json(&serde_json::json!({ "_id": id, "item": "filler" }))
-            .send()
-            .await;
-        assert!(res.unwrap().status().is_success());
-        let now = length();
-        if now != last {
-            (grown, steady, last) = (true, 0, now);
-        } else if grown {
-            steady += 1;
-            if steady == 3 {
-                break;
-            }
-        }
-    }
-    assert!(grown && steady == 3, "premise: the file grew, and then held still for three writes");
+    let res = client
+        .post(url(&before, "/v1/db/shop/coll/orders/docs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "_id": 6, "item": "before" }))
+        .send()
+        .await;
+    assert!(res.unwrap().status().is_success());
     before.signal("TERM");
     assert!(before.wait_exit().success());
-    // The failing run starts before it takes the watched write, and a start writes too (lifecycle and probation records, topology, the
-    // unique-violations rows): a store that held three plain writes can still be grown by a start and a write. So the headroom is
-    // measured in the unit the failing run spends it in: a whole cycle of a start, one write and a stop, repeated until three in a row
-    // leave the store's length as it was.
-    let (mut cycles_steady, mut cycle_length, mut cycles_run) = (0u32, length(), 0u32);
-    for cycle in 0..12 {
-        cycles_run += 1;
-        let mut warm = Run::spawn(dir.path(), &format!("write-fsync-headroom-{cycle}"));
-        warm.wait_ready(&client).await;
-        let body: serde_json::Value = login(&warm).await.unwrap().json().await.unwrap();
-        let warm_token = body["token"].as_str().expect("a token").to_string();
-        let res = client
-            .post(url(&warm, "/v1/db/shop/coll/orders/docs"))
-            .bearer_auth(&warm_token)
-            .json(&serde_json::json!({ "_id": 1000 + cycle, "item": "filler" }))
-            .send()
-            .await;
-        assert!(res.unwrap().status().is_success());
-        warm.signal("TERM");
-        assert!(warm.wait_exit().success());
-        let now = length();
-        if now == cycle_length {
-            cycles_steady += 1;
-            if cycles_steady == 3 {
-                break;
-            }
-        } else {
-            (cycles_steady, cycle_length) = (0, now);
-        }
-    }
-    // How many cycles ran is recorded and not demanded: under load a start's work varies, and the test does not fail for it (see the doc).
-    eprintln!("write-fsync headroom: {cycles_run} cycle(s) run, {cycles_steady} steady in a row");
-    // For a red to be readable: the store's length before and after the failing run says whether the watched commit had to grow the file.
-    let length_before = length();
 
-    // `sync_data@write` fires only inside a client write's own fsync, which
-    // requires `durable` (under the default `coalesced`, commits fsync on the
-    // shared barrier outside the write's commit).
     let mut failing = Run::spawn_full(
         dir.path(),
-        "write-fsync-fails",
+        "write-append-fails",
         0,
-        &[("KIMMY_TEST_FAIL_STORAGE", "sync_data@write")],
-        "durability = \"durable\"",
+        &[("KIMMY_TEST_FAIL_STORAGE", "wal_write@write")],
+        "",
         None,
         false,
         "",
@@ -1262,45 +1208,22 @@ async fn a_write_whose_own_fsync_fails_is_not_answered_as_failed_and_is_there_af
         }
     }
     let status = failing.wait_exit();
-    assert_eq!(status.code(), Some(70), "the fsync failure stops the node: {status:?}");
+    assert_eq!(status.code(), Some(70), "the failure stops the node: {status:?}");
     let log = failing.log();
-    assert!(log.contains("sync_data"), "the log names the call: {log}");
-    let length_after = length();
+    assert!(log.contains("wal_write"), "the log names the call: {log}");
 
-    let mut after = Run::spawn(dir.path(), "write-fsync-after");
+    let mut after = Run::spawn(dir.path(), "write-append-after");
     after.wait_ready(&client).await;
     let body: serde_json::Value = login(&after).await.unwrap().json().await.unwrap();
     let token = body["token"].as_str().expect("a token");
-    let kept = client
-        .get(url(&after, "/v1/db/shop/coll/orders/docs/7"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap();
-    let grew = length_after > length_before;
-    let present = kept.status() == 200;
-    eprintln!(
-        "write-fsync: the store {} during the failing run (length before {length_before}, after {length_after}); the write is {} after the repair (status {})",
-        if grew { "GREW" } else { "did not grow" },
-        if present { "there" } else { "absent" },
-        kept.status()
-    );
-    if grew {
-        // The watched commit had to grow the file: the injected failure landed in redb's sync of the growth, before the commit's pages, so the
-        // write may be absent after the repair (ADR-188's addendum: it was reported unknown, which is the conservative answer). Present or absent
-        // are both allowed; anything else is a failure.
-        assert!(
-            kept.status() == 200 || kept.status() == 404,
-            "after a growth the write is there or absent, never another answer: {} (the failing run's log: {log})",
-            kept.status()
-        );
-    } else {
-        assert_eq!(
-            kept.status(),
-            200,
-            "the write whose fsync failed is there after the repair (store length before the failing run {length_before}, after it \
-             {length_after}: it did not grow; the failing run's log: {log})"
-        );
+    for (id, status) in [(6, 200), (7, 404)] {
+        let answer = client
+            .get(url(&after, &format!("/v1/db/shop/coll/orders/docs/{id}")))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "document {id} (the failing run's log: {log})");
     }
     after.signal("TERM");
     assert!(after.wait_exit().success());

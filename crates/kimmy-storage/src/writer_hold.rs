@@ -211,32 +211,36 @@ mod tests {
         assert_eq!(word.reading(), None);
     }
 
-    /// A flush under the coalescing barrier is a hold of its own: the durability
-    /// holder, published while it lasts and cleared after.
+    /// A checkpoint is a hold of its own: the durability holder, published
+    /// while it lasts and cleared after.
     #[test]
-    fn a_durability_flush_is_a_published_hold() {
+    fn a_checkpoint_is_a_published_hold() {
         let (engine, _dir) = engine();
-        engine.set_durability_fixed_window(Duration::from_millis(1));
         let word = engine.writer_hold_word();
         let coll = engine.create_collection("app", "flushed").unwrap();
-        let seen = std::sync::atomic::AtomicBool::new(false);
+        let (done, seen) =
+            (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let until = std::time::Instant::now() + Duration::from_millis(800);
-                while std::time::Instant::now() < until {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
                     if word.reading().is_some_and(|r| r.holder == WriterHolder::Durability) {
                         seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             });
-            for i in 0..200i64 {
-                engine.insert(&coll, bson::doc! {"_id": i}).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            let mut id = 0i64;
+            while !seen.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < until
+            {
+                engine.insert(&coll, bson::doc! {"_id": id}).unwrap();
+                assert!(engine.checkpoint().unwrap());
+                id += 1;
             }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        assert_eq!(word.reading(), None, "nothing stuck after the flushes");
-        // Whether a flush was caught by the sampler is timing; what must hold is
-        // that none left the word set, which the line above asserts.
-        let _ = seen;
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "a checkpoint's hold was read");
+        assert_eq!(word.reading(), None, "nothing stuck after the checkpoints");
     }
 
     /// The word is cleared **before** the gate is let go: whoever takes the gate

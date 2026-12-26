@@ -369,6 +369,11 @@ fn check(
                 Err(panic) => Found::damaged(redb_panicked(&*panic)),
                 Ok(checked) => judge(checked, repairs, previous_run),
             };
+            // A start reads it next, and refuses the store without it.
+            let found = match found.verdict {
+                Verdict::Damaged | Verdict::NotChecked => found,
+                _ => with_the_commit_log(found, crate::commit_log::awaiting(&db, database)),
+            };
             // Decided: a stop, the cap or a read past the end during redb's
             // close, which commits the allocator state into the view, changes
             // nothing now.
@@ -389,6 +394,21 @@ fn check(
         bytes_read: 0,
         file_writes: 0,
     })
+}
+
+/// The verdict once the commit log of a store that was not closed was read too. Nothing of it is applied.
+fn with_the_commit_log(found: Found, awaiting: crate::error::Result<Option<usize>>) -> Found {
+    match awaiting {
+        Ok(None) => found,
+        Ok(Some(commits)) => Found {
+            detail: format!(
+                "{}; its commit log is whole, and a start applies the {commits} commits that only the log holds",
+                found.detail
+            ),
+            ..found
+        },
+        Err(error) => refusal(error),
+    }
 }
 
 /// What redb's open repaired, from its repair callback.
@@ -865,9 +885,8 @@ mod tests {
                 .collect();
             engine.insert_many(&c, docs).unwrap();
         }
-        std::fs::copy(&live, &path).unwrap();
-        std::fs::copy(crate::format::sidecar_path(&live), crate::format::sidecar_path(&path))
-            .unwrap();
+        assert!(engine.checkpoint().unwrap(), "premise: the file holds everything");
+        crate::faults::copy_a_live_store(&live, &path);
         drop(engine);
         assert!(!crate::format::closed_cleanly(&path).unwrap());
         (dir, path)
@@ -901,9 +920,7 @@ mod tests {
             txn.delete_table(SCRATCH).unwrap();
             txn.commit().unwrap();
         }
-        std::fs::copy(&live, &path).unwrap();
-        std::fs::copy(crate::format::sidecar_path(&live), crate::format::sidecar_path(&path))
-            .unwrap();
+        crate::faults::copy_a_live_store(&live, &path);
         drop(engine);
         assert!(!crate::format::closed_cleanly(&path).unwrap());
         (dir, path)

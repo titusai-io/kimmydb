@@ -709,12 +709,7 @@ pub fn put(
     request: &PutCursorRequest,
 ) -> Result<Value, ApiError> {
     until_the_collection_stands(COLLECTION_KEEPS_CHANGING, || {
-        let answer = put_unless_the_collection_changed(state, auth, db, coll, name, request)?;
-        if answer.is_none() {
-            // What changed it may not be flushed yet, and the collection is looked up in flushed state.
-            state.engine.wait_until_what_is_visible_is_flushed()?;
-        }
-        Ok(answer)
+        put_unless_the_collection_changed(state, auth, db, coll, name, request)
     })
 }
 

@@ -10,7 +10,7 @@ use kimmy_core::vector_meta;
 use kimmy_core::{
     CollectionId, DocId, Error as CoreError, Hlc, HlcClock, NodeId, OpKind, OplogEntry, Stamp,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -44,14 +44,14 @@ pub(crate) enum PairedShadows {
     Included,
 }
 
-/// The repairs redb made when an engine opened its store, after an unclean
-/// stop, by outcome: at most one in all, since a process opens its store once
+/// The repair an engine made of its store when it opened it after an unclean stop, redb's of the database file and the
+/// commit log's (ADR-305) together, by outcome: at most one in all, since a process opens its store once
 /// (ADR-204). `kimmy_store_repairs_total{rolled_back}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepairsAtOpen {
     /// Repairs that kept every commit.
     pub kept: u64,
-    /// Repairs that rolled back the latest commit, which failed verification.
+    /// Repairs that left out the latest commit, which failed verification.
     pub rolled_back: u64,
 }
 
@@ -132,13 +132,12 @@ pub enum FailPoint {
 pub const ARMED_FAULT: &str = "a fault a test armed";
 
 pub struct Engine {
-    /// Which commits are flushed, and the last flushed state for the consumers of the oplog (ADR-303). Before `db`,
-    /// so that a snapshot it keeps is let go first.
-    pub(crate) flushed_reads: crate::flushed_reads::FlushedReads,
     db: Database,
+    /// The commit log of this run (ADR-305).
+    pub(crate) log: crate::commit_log::CommitLog,
     /// Whether the storage has hit an I/O error, shared with the backend that
     /// records it (ADR-188).
-    health: std::sync::Arc<crate::health::StorageHealth>,
+    pub(crate) health: std::sync::Arc<crate::health::StorageHealth>,
     node_id: NodeId,
     /// This member's epoch, minted at the open that found none (`tables::META_EPOCH`). With
     /// the node it is the origin of every local write.
@@ -385,46 +384,15 @@ pub struct Engine {
     /// Armed by a test, for one use: the next validator a replicated creation carries for a collection already held is refused.
     #[cfg(test)]
     pub(crate) refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool,
-    /// How a commit becomes durable (ADR-088, ADR-291). `None` is `durable`:
-    /// every commit fsyncs before it returns (`Engine::open` starts here;
-    /// `kimmyd` defaults to `coalesced`). `Some` is `coalesced`: uncontended
-    /// and wave-tail commits upgrade inline to `Durability::Immediate` (carrying
-    /// any pending non-durable commits in the same transaction), while contended
-    /// commits skip their own fsync and wait at the shared barrier up to the
-    /// window cap.
-    coalescer: Mutex<Option<Coalescer>>,
-    /// Wakes committers waiting at the barrier; beside the mutex rather than
-    /// inside it so a wait can re-acquire the lock it released.
-    coalesce_woken: Condvar,
-    /// Writers currently queued on or holding `writer_gate` for a `WriteTxn`
-    /// (ADR-291). Incremented before locking `writer_gate` in `begin_write_as`
-    /// and decremented after releasing `writer_gate` via `ActiveWriterGuard`.
-    /// `flush_now` does not touch this counter so the barrier leader can tell
-    /// whether any other writer is still active or queued.
-    active_writers: std::sync::atomic::AtomicUsize,
-    /// Whether multi-writer single-transaction group commit (`WriteCombiner`, ADR-295) is active:
-    /// `true` only under adaptive `DurabilityClass::Coalesced` (`!force_full_window`), `false`
-    /// under `DurabilityClass::Durable` or `set_durability_fixed_window`.
+    /// Whether writes that wait together share one commit (`WriteCombiner`, ADR-295): what [`DurabilityClass::Coalesced`]
+    /// is.
     combiner_enabled: std::sync::atomic::AtomicBool,
     /// Multi-writer single-transaction group commit queue and leader state (ADR-295).
     combiner: crate::combiner::WriteCombiner,
-    /// Test builds only: flushes started, numbered as each takes the writer,
-    /// and the highest such number among flushes that succeeded. A coalesced
-    /// commit notes the first at its commit, under the writer; if it is
-    /// acknowledged while the second is not above that, no flush that
-    /// started after it had landed, and `durability_violations` counts it.
-    #[cfg(test)]
-    flush_starts: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    flushed_start: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    durability_violations: std::sync::atomic::AtomicU64,
-    /// Commits that reached the disk with their own fsync, or the shared
-    /// fsync of a barrier flush — the number of times the disk was asked to
-    /// make something durable.
+    /// Times the disk was asked to make something durable: one append to the commit log for a commit, or one durable commit
+    /// of the database file for a barrier or a checkpoint.
     fsyncs: std::sync::atomic::AtomicU64,
-    /// Commits that skipped their own fsync and were made durable by a
-    /// barrier flush shared with others (ADR-088).
+    /// Operations that were made durable by another's commit (ADR-295).
     grouped_commits: std::sync::atomic::AtomicU64,
     /// Loss records not kept, by reason (`kimmy_loss_records_refused_total{reason}`, `LossRefusal`): per member, since
     /// start, in no state and no digest.
@@ -443,8 +411,6 @@ pub struct Engine {
     /// (`kimmy_append_only_replicated_mutation_total`): e.g. from a concurrent creation race before options converged.
     /// Per member, since start, in no state and no digest.
     append_only_replicated_mutations: std::sync::atomic::AtomicU64,
-    /// [`Self::records_commits`].
-    records_commits: std::sync::atomic::AtomicBool,
     /// The second store that every commit of this engine is replayed into and compared with, in a test that asks for it.
     #[cfg(any(test, feature = "test-hooks"))]
     capture_check: Option<crate::capture::equivalence::Check>,
@@ -636,18 +602,6 @@ pub struct Engine {
     pub(crate) purges: crate::purge::Purges,
 }
 
-/// The commits that the check of a test build has not read whole yet ([`crate::capture::equivalence`]).
-#[cfg(any(test, feature = "test-hooks"))]
-impl Drop for Engine {
-    fn drop(&mut self) {
-        if let Some(check) = &self.capture_check
-            && !std::thread::panicking()
-        {
-            check.last(&self.db);
-        }
-    }
-}
-
 /// Upper bounds of the writer-wait histogram, in microseconds.
 ///
 /// One millisecond is what a wait costs when the writer is free and another
@@ -778,10 +732,8 @@ pub enum WriterHolder {
     Expiry,
     /// The embedding worker: vectors written, its position checkpointed.
     Embedding,
-    /// The shared fsync of the coalescing barrier (ADR-088) — the one hold
-    /// that is an fsync and nothing else, and the one that was invisible
-    /// before this histogram, because it takes the gate without opening a
-    /// counted transaction.
+    /// A checkpoint of the database file (ADR-305): it commits nothing of its
+    /// own and is not counted among the transactions.
     Durability,
     /// Rewinding the database to a point in time. Reads zero on any node
     /// that serves: it runs only under `kimmyd restore --until`, which
@@ -1046,10 +998,6 @@ pub(crate) struct Burial {
 pub(crate) enum Continuing {
     No,
     Yes,
-    /// Called by [`crate::combiner::WriteCombiner`]'s leader: honors `write_wait_budget()`
-    /// like `No`, but skips incrementing `active_writers` because every enqueued combiner
-    /// caller already holds its own [`ActiveWriterGuard`].
-    Combiner,
 }
 
 tokio::task_local! {
@@ -1150,6 +1098,11 @@ impl WriterHold<'_> {
             commit_from: None,
         }
     }
+
+    /// What the hold does from here on is its commit.
+    pub(crate) fn commits(&mut self) {
+        self.commit_from = Some(std::time::Instant::now());
+    }
 }
 
 impl Drop for WriterHold<'_> {
@@ -1187,17 +1140,15 @@ pub struct WriterWaitSnapshot {
     pub sum_us: u64,
 }
 
-/// How a commit becomes durable (ADR-088).
+/// How many writes a commit holds (ADR-088). Every commit is durable before anyone sees it (ADR-305).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurabilityClass {
-    /// Every commit fsyncs before it returns. The default, and what every
-    /// release before 0.12 did.
+    /// Every write is a commit of its own.
     Durable,
-    /// A commit is written without its own fsync and then **waits** for the
-    /// next shared fsync, which runs once per `commit_coalesce_ms` window and
-    /// covers every commit that arrived during it. Durable when the call
-    /// returns, exactly as `Durable`; what changes is that N concurrent
-    /// writers pay one fsync rather than N.
+    /// Writes that are waiting together share a commit, for which the first of
+    /// them waits `commit_coalesce_ms` at most ([`crate::combiner`]). Durable
+    /// when the call returns, exactly as `Durable`; what changes is that N
+    /// concurrent writers pay for one durable write rather than N.
     Coalesced,
 }
 
@@ -1258,8 +1209,8 @@ thread_local! {
 /// queued behind a client's bulk and a client's bulk that queued behind the
 /// batch are the same observation. A thread-local rather than a field on the
 /// transaction, because a batch takes the writer from more places than one —
-/// each run, each schema change it records, and the shared flush a coalesced
-/// commit waits on — and every one of them waits at the same gate. The storage
+/// each run, and each schema change it records — and every one of them waits at
+/// the same gate. The storage
 /// work under `f` is synchronous, and [`blocking`] runs its closure on the
 /// thread it was called from, so every wait `f` makes happens on this thread.
 ///
@@ -1307,136 +1258,8 @@ pub struct CacheReading {
     pub read_misses: u64,
 }
 
-/// The shared-fsync barrier behind [`DurabilityClass::Coalesced`].
-///
-/// No background thread and no handle to the engine: the committers
-/// themselves run it. The first committer to arrive after a flush becomes
-/// the *leader*, waits adaptively until either no other writers are active or
-/// queued (`active_writers == 0`) or `window` elapses as a latency cap
-/// (ADR-291), then performs one durable commit and wakes everyone whose commit
-/// it covered. Later arrivals during the wait are *followers* and only wait.
-/// A committer always waits for a flush that started after its own commit,
-/// which is what makes "durable when the call returns" hold.
-///
-/// **Coverage is decided under the writer gate, on both sides.** A committer
-/// takes its ticket while it still holds the gate, after its commit has
-/// landed; a flush reads the highest ticket issued once it holds the gate,
-/// before its own commit. So a flush covers exactly the commits that landed
-/// before it, and a commit that lands after it takes a higher ticket. The
-/// barrier once read the count at the end instead, after the flush had let
-/// go of the gate, and a commit landing in that gap was marked covered by a
-/// flush that finished before it: acknowledged durable with nothing making it
-/// so. That was present from 0.12.0 through 0.38.0.
-struct Coalescer {
-    window: std::time::Duration,
-    /// When `true` (test helper only), the leader waits out the full `window`
-    /// even when `active_writers == 0`. Always `false` in production.
-    force_full_window: bool,
-    /// Tells a ticket from a barrier replaced by [`Engine::set_durability`]
-    /// apart from one of this barrier.
-    generation: u64,
-    /// Tickets issued: commits that landed and wait on a flush. Issued under
-    /// the writer gate.
-    issued: u64,
-    /// Every ticket at or below this is covered by a flush that succeeded.
-    flushed: u64,
-    /// The last failed flush: the highest ticket it covered, and its error.
-    /// Final for those tickets, unless a later flush succeeded over them
-    /// (`flushed` is checked first): see [`Engine::wait_for_flush`]. Only
-    /// the last is kept; an earlier one's tickets are below it, and answered
-    /// by the same rule.
-    failed: Option<(u64, String)>,
-    leader_running: bool,
-}
-
-impl Coalescer {
-    fn new(window: std::time::Duration) -> Self {
-        Self::with_mode(window, false)
-    }
-
-    fn new_fixed_window(window: std::time::Duration) -> Self {
-        Self::with_mode(window, true)
-    }
-
-    fn with_mode(window: std::time::Duration, force_full_window: bool) -> Self {
-        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self {
-            window,
-            force_full_window,
-            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            issued: 0,
-            flushed: 0,
-            failed: None,
-            leader_running: false,
-        }
-    }
-}
-
-/// A committer's place at the barrier: which barrier, and which ticket.
-#[derive(Clone, Copy, Debug)]
-struct Ticket {
-    generation: u64,
-    number: u64,
-}
-
-/// What a flush covered: every ticket up to `covered` of the barrier
-/// `generation`, or nothing at all when there was no barrier.
-#[derive(Clone, Copy, Debug)]
-struct Coverage {
-    generation: Option<u64>,
-    covered: u64,
-}
-
-/// A committer leading its barrier's flush. If the leader unwinds before its
-/// bookkeeping, this hands the leadership back and wakes the waiters, one of
-/// whom leads next. Left set, `leader_running` would make every later commit
-/// on the barrier wait for a flush nobody runs.
-struct Leading<'a> {
-    engine: &'a Engine,
-    generation: u64,
-    done: bool,
-}
-
-impl Drop for Leading<'_> {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        let mut guard = self.engine.coalescer.lock();
-        if let Some(c) = guard.as_mut()
-            && c.generation == self.generation
-        {
-            c.leader_running = false;
-        }
-        drop(guard);
-        self.engine.coalesce_woken.notify_all();
-    }
-}
-
-/// RAII tracker for an active or queued `WriteTxn` (ADR-291).
-///
-/// Created before locking the writer gate in [`Engine::begin_write_as`] and
-/// dropped strictly after the writer gate is released so that when the last
-/// writer drains (`active_writers` transitions `1 -> 0`), a coalescer leader
-/// woken by `notify_all()` immediately finds the writer gate free.
-pub(crate) struct ActiveWriterGuard<'a> {
-    engine: &'a Engine,
-}
-
-impl Drop for ActiveWriterGuard<'_> {
-    fn drop(&mut self) {
-        if self.engine.active_writers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            // Lock and drop `coalescer` before notify_all to prevent lost wakeups
-            // with a leader checking `active_writers` under `coalescer.lock()`.
-            let _guard = self.engine.coalescer.lock();
-            drop(_guard);
-            self.engine.coalesce_woken.notify_all();
-        }
-    }
-}
-
-/// A write transaction that counts itself when it commits, and makes itself
-/// durable the way the engine's durability class says (ADR-088).
+/// A write transaction that counts itself when it commits, and is durable then
+/// (ADR-305).
 ///
 /// Aborts are not counted, deliberately: an abort does not fsync, and the
 /// question this exists to answer is how many times a write path reaches the
@@ -1449,21 +1272,13 @@ pub(crate) struct WriteTxn<'a> {
     /// transaction that was neither, which redb aborts.
     txn: Option<crate::capture::Txn>,
     engine: &'a Engine,
-    /// Whether this transaction was opened without its own fsync and must
-    /// wait at the barrier after committing.
-    coalesced: bool,
     /// When `Some(ops)`, this transaction is a combined multi-writer batch of `ops` logical
-    /// commits (`WriteCombiner`, ADR-295): commits inline with `Durability::Immediate`,
-    /// carries any prior non-durable barrier tickets, and records `ops` commits, `1` fsync,
-    /// and `ops - 1` grouped commits.
+    /// commits (`WriteCombiner`, ADR-295), and is counted as that many, of which `ops - 1` shared
+    /// its one write to the disk.
     combined_ops: Option<u64>,
     /// The place in the writer queue (ADR-151). `None` once released, which
-    /// `commit` does before waiting at the coalescing barrier — the flush
-    /// leader takes the gate for its own transaction.
+    /// `commit` does before it tells what it committed.
     gate: Option<GateGuard<'a>>,
-    /// Declared after `gate` so that even on drop/unwind, `gate` releases
-    /// before `active_writers` decrements (ADR-291).
-    active_writer: Option<ActiveWriterGuard<'a>>,
     /// When the writer was taken, for the hold measurement.
     held_from: std::time::Instant,
     /// What the hold is made of (ADR-176), metered from `held_from` to the
@@ -1488,8 +1303,7 @@ pub(crate) struct WriteTxn<'a> {
     replicated_vector_chunks:
         parking_lot::Mutex<std::collections::BTreeSet<(String, String, DocId)>>,
     /// Shadow collections whose vector generation must advance as soon as this
-    /// transaction's `redb` commit lands (before releasing `writer_gate` and
-    /// before any coalesced `wait_for_flush`), covering `write_batch`,
+    /// transaction's `redb` commit lands (before releasing `writer_gate`), covering `write_batch`,
     /// replicated shadow writes, sweeps, and door removals.
     vector_generation_bumps: parking_lot::Mutex<std::collections::BTreeSet<CollectionId>>,
     /// The documents, as (collection id, key), whose stored record this transaction wrote while the side held a record
@@ -1538,9 +1352,6 @@ pub(crate) struct WriteTxn<'a> {
     /// The swap loss records of `field` cells this transaction refused or evicted, by reason ([`OUT_LOSS_DROP_REASONS`]): added to
     /// `kimmy_out_loss_records_dropped_total` by [`Self::commit`] once the inner commit has succeeded, and by nothing else.
     out_loss_dropped: [std::sync::atomic::AtomicU64; 2],
-    /// Whether this transaction minted a swap entry where it could not ask for its own flush: a mint inside the commit's settle pass
-    /// holds the transaction by a shared reference. [`Self::commit`] flushes it on its own then ([`Self::commits_flushed`]).
-    flush_owed: std::sync::atomic::AtomicBool,
     /// The entries of a swap's loss records this transaction wrote, its records minted and its observations of records that entered
     /// this member's state: published by [`Self::commit`] once the inner commit has succeeded, and by nothing else.
     out_loss_written: parking_lot::Mutex<Vec<OplogEntry>>,
@@ -1594,11 +1405,6 @@ pub(crate) struct WriteTxn<'a> {
     /// the oplog just before their first change, so a combined wave can tell a request that was
     /// refused with nothing written from one that failed part way (ADR-301).
     mutated: std::sync::atomic::AtomicBool,
-    /// Asked for by a small window of a peer's documents: visible before it is flushed ([`Self::show_early`]).
-    show_early: bool,
-    /// An entry appended here is not a document change another member made: a schema change, an observation or
-    /// a write of this member's own (of any of its epochs), a snapshot's row.
-    not_only_documents: std::sync::atomic::AtomicBool,
     /// The call that began this transaction, for the report of [`crate::capture::equivalence`].
     #[cfg(any(test, feature = "test-hooks"))]
     begun_at: &'static std::panic::Location<'static>,
@@ -1628,56 +1434,6 @@ impl WriteTxn<'_> {
             self.holder = holder;
             self.engine.writer_hold.publish(holder);
         }
-    }
-
-    /// Make this transaction's commit flush to the disk on its own, whatever the durability class (ADR-272, ADR-088): it does not
-    /// wait at the coalescing barrier, and it is visible to a reader, and so to a peer, only once it is durable. Every local commit
-    /// that mints one of a swap's kinds (a stage's creation, a binding, an abandon, the drop or the recreation of a swapped name,
-    /// a database's drop, a loss record) asks for it: a peer could otherwise hold a swap entry that this member then loses in a crash, and a member
-    /// that lost its own entry goes on writing under the same epoch above it. An immediate commit also carries every earlier
-    /// coalesced commit to the disk.
-    pub(crate) fn commits_flushed(&mut self) {
-        if self.coalesced {
-            self.txn
-                .as_mut()
-                .expect("a transaction is flushed before it is committed")
-                .set_durability(redb::Durability::Immediate)
-                .expect("an immediate commit is always allowed");
-            self.coalesced = false;
-        }
-    }
-
-    /// Ask for this transaction to be visible to document reads as soon as it lands, with the flush after (ADR-303).
-    /// For a small window of document writes made by other members, which hold them: a crash before the flush takes
-    /// them back here and catch-up brings them again. [`Self::commit`] grants it only where the transaction did
-    /// nothing else ([`Self::wrote_only_documents`]), and the call still returns after the flush.
-    pub(crate) fn show_early(&mut self) {
-        self.show_early = true;
-    }
-
-    /// Whether all this transaction did was store document changes of other members: no schema change, burial or
-    /// swap, no observation or loss record of this member's own, no mark raised, no record taken from the side, no
-    /// vector row.
-    fn wrote_only_documents(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        !self.not_only_documents.load(Relaxed)
-            && !self.settled_changed.load(Relaxed)
-            && !self.settled_a_name.load(Relaxed)
-            && !self.flush_owed.load(Relaxed)
-            && !self.hold_purge.load(Relaxed)
-            && !self.aside_touched.load(Relaxed)
-            && self.aside_docs_rows.load(Relaxed) == 0
-            && self.out_loss_minted.load(Relaxed) == 0
-            && self.out_loss_dropped.iter().all(|dropped| dropped.load(Relaxed) == 0)
-            && self.loss_minted.lock().iter().all(|minted| *minted == 0)
-            && self.burials.lock().is_empty()
-            && *self.swaps.lock() == 0
-            && self.out_loss_written.lock().is_empty()
-            && self.collection_replaced_written.lock().is_empty()
-            && self.collections_written.lock().is_empty()
-            && self.collections_removed.lock().is_empty()
-            && self.unbound_stages_touched.lock().is_empty()
-            && self.vector_generation_bumps.lock().is_empty()
     }
 
     /// Record that the row `meta` was written to `tables::COLLECTIONS` in this transaction.
@@ -1801,7 +1557,7 @@ impl WriteTxn<'_> {
 
     /// Note that this transaction mutated vectors of `shadow`, so its
     /// `vector_generation` bumps immediately after redb's own commit
-    /// succeeds, before releasing `writer_gate` and before `wait_for_flush`.
+    /// succeeds, before releasing `writer_gate`.
     pub(crate) fn note_vector_generation(&self, shadow: CollectionId) {
         self.vector_generation_bumps.lock().insert(shadow);
     }
@@ -1863,11 +1619,7 @@ impl WriteTxn<'_> {
         if self.gate.is_some() {
             // Cleared while the gate is still held (ADR-220).
             self.engine.writer_hold.clear();
-            self.engine.flushed_reads.held_by_this_thread(false);
             drop(self.gate.take());
-            // Decrement `active_writers` after `gate` is free so a woken
-            // coalescer leader acquires the writer gate immediately (ADR-291).
-            drop(self.active_writer.take());
             let released = std::time::Instant::now();
             let from = self.held_from;
             let commit_from = self.commit_from.unwrap_or(released);
@@ -1878,8 +1630,6 @@ impl WriteTxn<'_> {
                 self.meter.take(),
                 [commit_from - from, counted_at - commit_from, released - counted_at],
             );
-        } else {
-            drop(self.active_writer.take());
         }
     }
 
@@ -1892,12 +1642,6 @@ impl WriteTxn<'_> {
     /// Note a loss entry of this member's own of `kind`, minted in this transaction.
     pub(crate) fn note_loss_minted(&self, kind: kimmy_core::merge_state::LossKind) {
         self.loss_minted.lock()[kind.index()] += 1;
-    }
-
-    /// [`Self::commits_flushed`], for a mint that holds the transaction by a shared reference: the commit flushes on its own, after
-    /// its settle pass, whose mints are owed the same.
-    pub(crate) fn owe_commits_flushed(&self) {
-        self.flush_owed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Note a swap's loss record this member minted in this transaction: the commit counts it once it has landed and publishes its
@@ -1930,17 +1674,15 @@ impl WriteTxn<'_> {
     }
 
     /// [`Self::commit`], for a caller that raised a mark in this transaction and holds the mark's lock. The commit lets the
-    /// lock go once it has landed, before it waits for a flush. A caller that
-    /// held it until this returned would wait for a flush that needs the writer, while the holder of the writer waits
-    /// for the lock.
+    /// lock go once it has landed, before it lets the writer go.
     pub(crate) fn commit_holding(
         mut self,
         marked: Option<crate::collection_mark::MarkGuard<'_>>,
     ) -> Result<()> {
         // The one span in this crate, at the one place a write reaches the
         // disk. `commits_are_counted_at_one_chokepoint` already proves this is
-        // the only such place, so the span inherits that proof: redb has a
-        // single writer and every commit is an fsync, which makes this the
+        // the only such place, so the span inherits that proof: there is a
+        // single writer and every commit is a durable write, which makes this the
         // segment of a trace that shows what a write *cost* rather than how
         // much of it was CPU.
         //
@@ -2012,10 +1754,6 @@ impl WriteTxn<'_> {
         // burials, post-drop row, definition floor, and visibility row commit with the facts they were computed from.
         let settled_changed = self.engine.settle_noted_names_in_txn(&self)?
             || self.settled_changed.load(std::sync::atomic::Ordering::Relaxed);
-        // A swap mint made where the transaction was held by a shared reference, the settle pass's included: flushed on its own
-        if self.flush_owed.load(std::sync::atomic::Ordering::Relaxed) {
-            self.commits_flushed();
-        }
         let mut txn = self.txn.take().expect("a transaction is taken once");
         // The live counts and their mark, once for the whole transaction and
         // inside it (ADR-174's addendum). Before the inner commit, so this is
@@ -2027,25 +1765,16 @@ impl WriteTxn<'_> {
             crate::live_count::flush(&txn, &pending)?;
             pending.touched_collections()
         };
-        // The last row is written. Nothing reads the record of them yet but the check of a test build.
+        // The last row is the commit's number; then what was written is known.
+        let lsn = crate::commit_log::number(&txn)?;
         let captured = txn.take_captured();
         #[cfg(any(test, feature = "test-hooks"))]
-        let landing = self.engine.landing(captured, self.begun_at);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        drop(captured);
+        let landing = self.engine.landing(&captured, self.begun_at);
         self.counted_at = Some(std::time::Instant::now());
         #[cfg(test)]
         crate::hold_meter::test_hooks::at_phase(crate::hold_meter::Phase::Commit);
         let engine = self.engine;
-        let coalesced = self.coalesced;
         let combined_ops = self.combined_ops;
-        // Landed without its own flush even when no other writer is there, so that it is visible for the length of
-        // the flush that follows. What reads the oplog does not see it until then (`crate::flushed_reads`).
-        let early = self.show_early
-            && marking.is_none()
-            && rows.is_empty()
-            && chunks.is_empty()
-            && self.wrote_only_documents();
         let is_write = self.holder == WriterHolder::Write;
         // The standing lives this transaction buried by a seed or a replicated drop: counted and reported once the inner commit has landed,
         // and by nothing else
@@ -2055,95 +1784,30 @@ impl WriteTxn<'_> {
             self.holder == WriterHolder::Ddl || !self.burials.lock().is_empty() || settled_changed;
         let changes_register =
             changes_collections || self.settled_a_name.load(std::sync::atomic::Ordering::Relaxed);
-        // The fsync (or the wait at the barrier) is the blocking part; see
+        // The write to the disk is the blocking part; see
         // [`blocking`] for why it must not happen on an async worker.
         blocking(move || {
-            enum InlineFlush {
-                Solo,
-                Carry { generation: u64, covered: u64 },
-            }
-            // Inline durable commit (ADR-291 addendum, ADR-295):
-            // - A `WriteCombiner` batch (`combined_ops.is_some()`) ALWAYS commits inline with
-            //   `Durability::Immediate` in one transaction, carrying any prior non-durable
-            //   coalescer tickets `<= c.issued` along.
-            // - Otherwise, under adaptive `coalesced` (`!force_full_window`) when no other writer
-            //   is active or queued (`active_writers == 1`), upgrade inline to
-            //   `Durability::Immediate` to avoid double-transaction CoW write amplification.
-            let inline_flush = if combined_ops.is_some() {
-                if coalesced {
-                    txn.set_durability(redb::Durability::Immediate)
-                        .expect("an immediate commit is always allowed");
-                }
-                let guard = engine.coalescer.lock();
-                match guard.as_ref() {
-                    Some(c) if c.issued > c.flushed => {
-                        Some(InlineFlush::Carry { generation: c.generation, covered: c.issued })
-                    }
-                    _ => Some(InlineFlush::Solo),
-                }
-            } else if coalesced
-                && !early
-                && engine.active_writers.load(std::sync::atomic::Ordering::Acquire) == 1
-            {
-                let guard = engine.coalescer.lock();
-                if let Some(c) = guard.as_ref()
-                    && !c.force_full_window
-                {
-                    txn.set_durability(redb::Durability::Immediate)
-                        .expect("an immediate commit is always allowed");
-                    if c.issued > c.flushed {
-                        Some(InlineFlush::Carry { generation: c.generation, covered: c.issued })
-                    } else {
-                        Some(InlineFlush::Solo)
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            #[cfg(test)]
-            let inline_flush_started = match inline_flush {
-                Some(InlineFlush::Carry { .. }) => {
-                    Some(engine.flush_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
-                }
-                _ => None,
-            };
             let aside_adding = aside_moved > 0 || aside_docs_moved > 0;
             let append_only_mutations =
                 self.append_only_replicated_mutations.load(std::sync::atomic::Ordering::Relaxed);
             if aside_adding {
                 engine.aside_inserting.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // Read while the writer is still held, so the flag is this
-            // commit's: commits are serialized by the writer.
-            engine.health.begin_commit();
             // Before any reader can see a row this commit writes, its name is there to find it by
             // (`crate::collection_names`, the invariant). What a failed commit announced stays: it finds nothing.
             engine.collection_names.announce(&self.collections_written.lock());
-            if coalesced && inline_flush.is_none() {
-                engine.flushed_reads.landing(&engine.db, &engine.collection_names);
-            }
-            let committed = crate::health::committing(is_write, || {
-                if coalesced && inline_flush.is_none() {
-                    txn.commit()
-                } else {
-                    engine.flushed_reads.flushing(|| txn.commit())
-                }
-            });
-            let synced = engine.health.synced();
-            // Cleared again once read, so the flag is only ever this commit's.
-            engine.health.begin_commit();
+            // Durable first, and only then visible (ADR-305).
+            let committed =
+                crate::health::committing(is_write, || engine.log.commit(txn, lsn, captured));
             if let Err(e) = committed {
                 if aside_adding {
                     engine.aside_inserting.store(false, std::sync::atomic::Ordering::Release);
                 }
-                return Err(if synced {
-                    StorageError::OutcomeUnknown(e.to_string())
-                } else {
-                    e.into()
-                });
+                return Err(e);
             }
+            engine.count_fsync();
+            #[cfg(test)]
+            crate::commit_log::in_a_test::watch(|watch| watch.landed(&engine.db));
             #[cfg(any(test, feature = "test-hooks"))]
             if let Some(landing) = landing {
                 landing.landed(&engine.db);
@@ -2165,10 +1829,7 @@ impl WriteTxn<'_> {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::register_detector::commit_hooks::after_commit();
             // Moved once the inner commit has landed, when what it held and took off the side is visible: the gauge and
-            // the counts say what a reader sees. A commit that fails before it lands moves neither. A coalesced commit
-            // that has landed moves both, and can still answer `OutcomeUnknown` below, when the flush that was to make
-            // it durable fails: the storage has failed then, and a reopen counts the side again from the table
-            // (ADR-188).
+            // the counts say what a reader sees. A commit that fails before it lands moves neither.
             if aside_moved != 0 {
                 engine.aside_rows.fetch_add(aside_moved, std::sync::atomic::Ordering::Release);
             }
@@ -2182,29 +1843,26 @@ impl WriteTxn<'_> {
             }
             engine.aside_counts.add(aside_outcomes);
             // Bump vector generations immediately after redb commits, before
-            // releasing `writer_gate` and before any coalesced `wait_for_flush`,
-            // so concurrent readers can never observe new shadow rows under an
-            // old generation or miss a bump on `OutcomeUnknown`.
+            // releasing `writer_gate`, so concurrent readers can never observe
+            // new shadow rows under an old generation.
             for shadow in std::mem::take(&mut *self.vector_generation_bumps.lock()) {
                 engine.bump_vector_generation(shadow);
             }
             if cleanup_marked {
                 engine.vector_cleanup_wake.notify_waiters();
             }
-            // The mark's commit has landed: its lock is let go. The open streams are told below, once it is flushed.
+            // The mark's commit has landed: its lock is let go. The open streams are told below, once the writer is.
             let marked = marking.is_some();
             drop(marking);
-            // What this commit tells of itself is told once it is flushed (ADR-303): the entries it publishes, in order,
-            // and the burials that have none. A stream reads nothing that is not flushed, so one woken before would find
-            // nothing and wait on, with nothing left to wake it; and one ended by a notice would have been told what a
-            // crash could still take back.
+            // What this commit tells of itself is told once the writer is let go: the entries it publishes, in order,
+            // and the burials that have none.
             let mut told = Vec::new();
             let mut buried_told = Vec::new();
             // The inner commit landed: the burials the register made are finished (published, handed to the purger)
             for (db, name, burial, cause, told_as, count_as_swap) in
                 std::mem::take(&mut *self.burials.lock())
             {
-                // The register's own burial: one with an entry would publish it here, before the flush.
+                // The register's own burial: one with an entry would publish it here, with the writer held.
                 debug_assert!(burial.logged.is_none(), "a burial of the register mints no entry");
                 let ids = engine.finish_burial(&db, &name, burial);
                 // ... and announced, under the name of the physical that was buried and with the ids that went with it: a replicated
@@ -2289,42 +1947,7 @@ impl WriteTxn<'_> {
             told.extend(out_loss_written);
             // A commit by a class task is a local success and a beat (ADR-213).
             crate::class_step::commit_ok();
-            // Record inline durable flush coverage (or take a barrier ticket)
-            // **before** the writer is let go: a waiting leader must observe
-            // `c.flushed >= ticket.number` before `active_writers` drops to 0,
-            // and a barrier flush reads `c.issued` under the writer so every
-            // non-durable commit that landed is either covered by the next
-            // flush or holds a ticket no earlier flush can claim.
-            let ticket = match inline_flush {
-                Some(InlineFlush::Solo) => {
-                    engine.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    None
-                }
-                Some(InlineFlush::Carry { generation, covered }) => {
-                    engine.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    #[cfg(test)]
-                    if let Some(started) = inline_flush_started {
-                        engine
-                            .flushed_start
-                            .fetch_max(started, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let mut guard = engine.coalescer.lock();
-                    if let Some(c) = guard.as_mut()
-                        && c.generation == generation
-                    {
-                        c.flushed = c.flushed.max(covered);
-                    }
-                    drop(guard);
-                    engine.coalesce_woken.notify_all();
-                    None
-                }
-                None if coalesced => engine.issue_ticket(),
-                None => None,
-            };
-            #[cfg(test)]
-            let landed_after = engine.flush_starts.load(std::sync::atomic::Ordering::SeqCst);
-            // The writer is free from here: what follows is the barrier,
-            // whose leader opens a transaction of its own (ADR-088).
+            // The writer is free from here.
             self.release();
             // The violations a join's build found are reported now: durable, and the writer free, because recording one is a transaction
             // of its own. The index is committed, so a failure is logged and never fails the flip, which is not delivered again.
@@ -2338,33 +1961,13 @@ impl WriteTxn<'_> {
                     );
                 }
             }
-            #[cfg(test)]
-            barrier_hooks::reach(barrier_hooks::Point::Released);
-            if inline_flush.is_some() {
-                // Already durably synced inline and accounted for above. For a combined
-                // multi-writer transaction of `ops` logical commits, `ops - 1` skipped
-                // their own fsync and shared this commit's single fsync (ADR-295).
-                if let Some(ops) = combined_ops
-                    && ops > 1
-                {
-                    engine.grouped_commits.fetch_add(ops - 1, std::sync::atomic::Ordering::Relaxed);
-                }
-            } else if coalesced {
-                engine.grouped_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // This commit is visible and not yet durable; a flush that
-                // was to make it durable failed. Whether its pages reached
-                // the disk is not known, whatever the flush got to.
-                engine
-                    .wait_for_flush(ticket)
-                    .map_err(|e| StorageError::OutcomeUnknown(e.to_string()))?;
-                #[cfg(test)]
-                if engine.flushed_start.load(std::sync::atomic::Ordering::SeqCst) <= landed_after {
-                    engine.durability_violations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            } else {
-                engine.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Of a combined transaction of `ops` logical commits, `ops - 1` shared one write to the disk (ADR-295).
+            if let Some(ops) = combined_ops
+                && ops > 1
+            {
+                engine.grouped_commits.fetch_add(ops - 1, std::sync::atomic::Ordering::Relaxed);
             }
-            // Flushed: the streams are woken to read the mark, and what was written of the commit's own.
+            // The streams are woken to read the mark, and what was written of the commit's own.
             if marked {
                 engine.wake_for_a_mark();
             }
@@ -2395,64 +1998,16 @@ impl WriteTxn<'_> {
     }
 }
 
-/// The error a waiter gets from a failed flush that covered its commit: the
-/// leader's own, as text, since a `CommitError` is not `Clone`.
-fn flush_failed(error: &str) -> redb::CommitError {
-    redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(format!(
-        "the shared flush covering this commit failed: {error}"
-    ))))
-}
-
-/// A test-only point in the barrier, for the test that a commit landing
-/// between a flush and its bookkeeping is not taken as covered by it.
-#[cfg(test)]
-pub(crate) mod barrier_hooks {
-    use std::cell::RefCell;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Point {
-        /// The leader's flush has committed and let go of the writer, and
-        /// the leader has not yet recorded what it covered.
-        FlushedBeforeBookkeeping,
-        /// A commit that was its own flush is visible, and not counted as flushed yet.
-        VisibleNotCounted,
-        /// A durable commit is about to make its last sync.
-        Syncing,
-        /// The disk has answered that sync, and the commit has not returned.
-        Synced,
-        /// A committer has let go of the writer and not yet reached the
-        /// barrier.
-        Released,
-        /// The leader has recorded its flush and woken the waiters, and has
-        /// not yet gone round again.
-        AfterBookkeeping,
-    }
-
-    type Hook = Box<dyn FnOnce()>;
-
-    thread_local! {
-        static HOOKS: RefCell<Vec<(Point, Hook)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// Run `f` the first time this thread reaches `point`. One hook per
-    /// point; several points may be armed at once.
-    pub(crate) fn at(point: Point, f: impl FnOnce() + 'static) {
-        HOOKS.with(|h| {
-            let mut h = h.borrow_mut();
-            h.retain(|(at, _)| *at != point);
-            h.push((point, Box::new(f)));
-        });
-    }
-
-    pub(crate) fn reach(point: Point) {
-        let hook = HOOKS.with(|h| {
-            let mut h = h.borrow_mut();
-            let i = h.iter().position(|(at, _)| *at == point)?;
-            Some(h.remove(i).1)
-        });
-        if let Some(f) = hook {
-            f();
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The commits that the check of a test build has not read whole yet ([`crate::capture::equivalence`]).
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(check) = &self.capture_check
+            && !std::thread::panicking()
+        {
+            check.last(&self.db);
         }
+        self.say_that_no_log_is_needed();
     }
 }
 
@@ -2653,6 +2208,7 @@ impl Engine {
         // check read is read again under it, and only then is anything
         // written: the sidecar first, then whatever redb's open writes.
         let locked = file.try_clone()?;
+        let for_sync = file.try_clone()?;
         let already_open = |e: redb::DatabaseError| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => crate::format::in_use(path),
             e => e.into(),
@@ -2660,9 +2216,11 @@ impl Engine {
         let inner = redb::backends::FileBackend::new(file);
         let lock = crate::store_lock::StoreLock::take(&locked, &inner).map_err(already_open)?;
         let grant = lock.grant();
-        let kept = std::sync::Arc::new(crate::flushed_reads::Kept::default());
+        let on_disk = crate::checkpoint_sync::RealFile::new(inner, locked.try_clone()?);
+        #[cfg(test)]
+        let on_disk = crate::commit_log::in_a_test::OnDisk::new(on_disk);
         let ordered = crate::checkpoint_sync::OrderedFile::new(
-            crate::checkpoint_sync::RealFile::new(inner, locked.try_clone()?),
+            on_disk,
             std::sync::Arc::clone(&health),
             crate::checkpoint_sync::LIMITS,
         );
@@ -2670,7 +2228,6 @@ impl Engine {
             std::sync::Arc::clone(&ordered),
             lock,
             std::sync::Arc::clone(&health),
-            std::sync::Arc::downgrade(&kept),
         );
         cleared.confirm_under_lock(path, &locked)?;
         drop(locked);
@@ -2749,33 +2306,13 @@ impl Engine {
                 path.display()
             )));
         }
-        let repairs_at_open = match (
-            repairing.load(std::sync::atomic::Ordering::Relaxed),
-            rolled_back.load(std::sync::atomic::Ordering::Relaxed),
-        ) {
-            (false, _) => RepairsAtOpen::default(),
-            (true, false) => {
-                warn!(
-                    elapsed_ms = opened.elapsed().as_millis() as u64,
-                    rolled_back = false,
-                    "database repaired after an unclean stop"
-                );
-                RepairsAtOpen { kept: 1, rolled_back: 0 }
-            }
-            (true, true) => {
-                warn!(
-                    elapsed_ms = opened.elapsed().as_millis() as u64,
-                    rolled_back = true,
-                    "database repaired after an unclean stop, rolling back its latest commit, \
-                     which failed verification: the commit the stop interrupted, or damage to \
-                     it. A commit a client was told had succeeded is not lost this way unless \
-                     the disk lost it; if the previous run ended cleanly, the store is damaged \
-                     (see operations.md, \"Checking a store\")"
-                );
-                RepairsAtOpen { kept: 0, rolled_back: 1 }
-            }
-        };
-        if repairs_at_open != RepairsAtOpen::default() {
+        let repaired = repairing.load(std::sync::atomic::Ordering::Relaxed);
+        let rolled_back = rolled_back.load(std::sync::atomic::Ordering::Relaxed);
+        if repaired {
+            warn!(
+                elapsed_ms = opened.elapsed().as_millis() as u64,
+                rolled_back, "database repaired after an unclean stop"
+            );
             crate::open_progress::set_open_phase(crate::open_progress::OpenPhase::Opening);
         }
 
@@ -2784,6 +2321,29 @@ impl Engine {
         // it could read; this makes the order structural, and it is what stops
         // a dirty store with no sidecar that a newer redb wrote.
         crate::migrate::refuse_other_schema(&db, path, &cleared.build)?;
+
+        // The commits that only the log of the last run has are applied before anything else reads or writes the store, and
+        // the log for this run is made. Every commit from here to `name` below is a durable one of its own (ADR-305).
+        let log = crate::commit_log::take_over(&db, &for_sync, path, &health)?;
+        drop(for_sync);
+        // What redb rolled back is a commit the stop interrupted, and if the store needed its log, that has every commit after
+        // the last durable one: then only a frame that is not whole can be a commit that is gone.
+        let lost = match log.recovery.needed {
+            true => log.recovery.torn,
+            false => rolled_back,
+        };
+        if lost && !log.recovery.needed {
+            warn!(
+                "the repair rolled back the latest commit of the database, which failed verification: the commit the stop \
+                 interrupted, or damage to it. A commit a client was told had succeeded is not lost this way unless \
+                 the disk lost it; if the previous run ended cleanly, the store is damaged \
+                 (see operations.md, \"Checking a store\")"
+            );
+        }
+        let repairs_at_open = match repaired || log.recovery.needed {
+            false => RepairsAtOpen::default(),
+            true => RepairsAtOpen { kept: u64::from(!lost), rolled_back: u64::from(lost) },
+        };
 
         // A store of the previous release's schema is upgraded here, before any
         // other commit of this open: the sidecar is raised to this build's schema
@@ -2978,7 +2538,15 @@ impl Engine {
         };
         #[cfg(any(test, feature = "test-hooks"))]
         let capture_check = crate::capture::equivalence::Check::asked_for();
+        // The last commit of the open that is durable on its own: from here on the database file needs the log, and every
+        // write goes through `begin_write`.
+        let log = crate::commit_log::CommitLog::new(
+            log.name(&db)?,
+            ordered,
+            std::sync::Arc::clone(&health),
+        );
         let engine = Self {
+            log,
             db,
             health,
             node_id,
@@ -3028,7 +2596,6 @@ impl Engine {
                 crate::field_write::DEFAULT_JOIN_RETENTION_MS,
             ),
             vector_cleanup_wake: tokio::sync::Notify::new(),
-            flushed_reads: crate::flushed_reads::FlushedReads::new(kept),
             aside_rows: std::sync::atomic::AtomicI64::new(aside_rows_at_open),
             aside_docs_rows: std::sync::atomic::AtomicI64::new(aside_docs_rows_at_open),
             aside_inserting: std::sync::atomic::AtomicBool::new(false),
@@ -3067,17 +2634,8 @@ impl Engine {
             overtake_next_page_restore: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             refuse_the_next_adopted_validator: std::sync::atomic::AtomicBool::new(false),
-            coalescer: Mutex::new(None),
-            coalesce_woken: Condvar::new(),
-            active_writers: std::sync::atomic::AtomicUsize::new(0),
             combiner_enabled: std::sync::atomic::AtomicBool::new(false),
             combiner: crate::combiner::WriteCombiner::new(),
-            #[cfg(test)]
-            flush_starts: Default::default(),
-            #[cfg(test)]
-            flushed_start: Default::default(),
-            #[cfg(test)]
-            durability_violations: Default::default(),
             fsyncs: std::sync::atomic::AtomicU64::new(0),
             grouped_commits: std::sync::atomic::AtomicU64::new(0),
             loss_refused: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -3085,10 +2643,6 @@ impl Engine {
             out_swaps: std::sync::atomic::AtomicU64::new(0),
             out_vector_config_discarded: std::sync::atomic::AtomicU64::new(0),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-hooks"))]
-            records_commits: std::sync::atomic::AtomicBool::new(capture_check.is_some()),
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            records_commits: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             capture_check,
             register_apply_fence: crate::register_detector::ApplyFence::default(),
@@ -3177,7 +2731,7 @@ impl Engine {
 
         // Whether the violations table is complete: after the reports above, so
         // the tail it is compared with includes them (ADR-200).
-        if Self::decide_violations_ready(engine.db())? {
+        if engine.decide_violations_ready()? {
             engine.violations.set_ready();
         }
 
@@ -3533,11 +3087,6 @@ impl Engine {
         self.writer_wait_timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn enter_active_writer(&self) -> ActiveWriterGuard<'_> {
-        self.active_writers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        ActiveWriterGuard { engine: self }
-    }
-
     pub(crate) fn combiner_enabled(&self) -> bool {
         self.combiner_enabled.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -3686,6 +3235,8 @@ impl Engine {
     /// it, before each row (`walk::open_walk_table`).
     pub fn stop_walks(&self) {
         self.walks_stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        // What waits for a checkpoint ends, and the last one is made (`Engine::keep_checkpoints`).
+        self.log.wake();
     }
 
     /// Lift both stops, and the stops armed to come after so many rows: for a
@@ -3765,6 +3316,9 @@ impl Engine {
     /// Take the engine out of its last `Arc` with `Arc::into_inner` to call
     /// this: a close that another thread's drop may be running is one
     /// nothing can wait for.
+    ///
+    /// Everything committed is then in the database file, which says that it needs no commit log (ADR-305). A process that
+    /// ends without this loses nothing: the next open applies the log.
     pub fn close(self) -> std::result::Result<(), NotClosed> {
         let health = std::sync::Arc::clone(&self.health);
         let path = self.path.clone();
@@ -3822,56 +3376,20 @@ impl Engine {
     /// Once this returns `true` no transaction is open and none can begin, so
     /// nothing the marker describes can change after it. `false` means one
     /// was still open at the cap: the caller must not record a clean exit.
-    ///
-    /// Under `coalesced` durability, commits that landed and wait on the
-    /// barrier are made durable here, by a last flush run while the writer
-    /// is held, and their committers are answered before this returns. A
-    /// leader woken after it finds the writes closed and flushes nothing: a
-    /// flush after the proof would be a commit after the marker. `false`
-    /// too when that last flush fails, since what it covered is then not
-    /// known to be on disk.
     pub fn close_writes(&self, cap: std::time::Duration) -> bool {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
         self.writes_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.combiner.notify_all();
         // Taking the writer proves no transaction holds it; the flag above,
-        // read under the writer by every `begin_write` and by a barrier's
-        // flush, keeps it that way.
-        let Some(gate) = blocking(|| self.writer_gate.try_lock_for(cap)) else {
-            return false;
-        };
-        let pending = self.coalescer.lock().as_ref().is_some_and(|c| c.flushed < c.issued);
-        if !pending {
-            return true;
-        }
-        let result = self.flush_holding(gate);
-        let mut guard = self.coalescer.lock();
-        let ok = result.is_ok();
-        if let Some(c) = guard.as_mut() {
-            let (coverage, failure) = match &result {
-                Ok(coverage) => (coverage, None),
-                Err((coverage, e)) => (coverage, Some(e)),
-            };
-            if coverage.generation == Some(c.generation) {
-                match failure {
-                    None => c.flushed = c.flushed.max(coverage.covered),
-                    Some(e) => c.failed = Some((coverage.covered, e.to_string())),
-                }
-            }
-        }
-        drop(guard);
-        self.coalesce_woken.notify_all();
-        ok
+        // read under the writer by every `begin_write`, keeps it that way.
+        blocking(|| self.writer_gate.try_lock_for(cap)).is_some()
     }
 
     /// Halt this host: it was told that `told`, a newer epoch of its own node, exists (D13
     /// containment, ADR-274). **The order is the order of [`Self::close_writes`]**: the mirror
     /// first, then the writer gate, then the halt row (naming this member's own epoch) in one
     /// durable transaction. A transaction that held the gate before the halt took it has finished;
-    /// one queued behind it reads the flag under the gate and is refused; the flush leader that was
-    /// asleep through the halt finds the flag in `flush_now` and commits nothing. The halt's own
-    /// transaction is also a flush: it carries every earlier coalesced commit to the disk and does
-    /// the barrier's bookkeeping.
+    /// one queued behind it reads the flag under the gate and is refused.
     ///
     /// A halt that is already in force for `told` or a newer epoch changes nothing. If the row's
     /// commit fails the mirror stays set and the failure is returned: the host refuses writes until
@@ -3903,29 +3421,8 @@ impl Engine {
         self.halted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         self.combiner.notify_all();
         self.halt_watch.send_replace(true);
-        let waited_from = std::time::Instant::now();
-        let gate = blocking(|| self.writer_gate.lock());
-        meter_writer_wait(waited_from.elapsed());
-        let row = halt.to_row();
-        let result = self.flush_holding_with(gate, Some((tables::META_HALT, row.as_slice())));
-        {
-            let mut guard = self.coalescer.lock();
-            if let Some(c) = guard.as_mut() {
-                let (coverage, failure) = match &result {
-                    Ok(coverage) => (coverage, None),
-                    Err((coverage, e)) => (coverage, Some(e)),
-                };
-                if coverage.generation == Some(c.generation) {
-                    match failure {
-                        None => c.flushed = c.flushed.max(coverage.covered),
-                        Some(e) => c.failed = Some((coverage.covered, e.to_string())),
-                    }
-                }
-            }
-        }
-        self.coalesce_woken.notify_all();
-        match result {
-            Ok(_) => {
+        match self.commit_a_row(tables::META_HALT, halt.to_row().as_slice()) {
+            Ok(()) => {
                 warn!(
                     epoch = %self.epoch.to_hex(),
                     told = ?halt.told.map(|t| t.to_hex()),
@@ -3933,7 +3430,7 @@ impl Engine {
                 );
                 Ok(())
             }
-            Err((_, e)) => {
+            Err(e) => {
                 tracing::error!(
                     error = %e,
                     "the halt's row could not be committed: this host refuses writes until restart"
@@ -5540,13 +5037,6 @@ impl Engine {
         Self::figure_vector_in(&txn)
     }
 
-    /// [`Self::figure_vector`] of the newest state, for what this member holds of a peer's own writes when it replays them to
-    /// that peer. Never told to a peer.
-    pub fn newest_figure_vector(&self) -> Result<kimmy_core::VersionVector> {
-        let txn = self.newest_read()?;
-        Self::figure_vector_in(&txn)
-    }
-
     /// **The witnessed figure** (ADR-282): the witnessed vector with each of this member's
     /// origins at the figure where [`tables::OPLOG_FIGURE`] holds one and nothing above
     /// [`tables::OPLOG_VERSIONS`] was witnessed, so that it stands on no local observation.
@@ -7026,23 +6516,10 @@ impl Engine {
         self.writer_hold.reading().is_some_and(|hold| hold.holder == WriterHolder::Expiry)
     }
 
-    /// Whether the rows of each commit are recorded ([`crate::capture`]). Nothing reads the record yet, so this is
-    /// `false` in every build that ships.
-    pub(crate) fn records_commits(&self) -> bool {
-        self.records_commits.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Record the rows of each commit from here on, or stop.
-    #[cfg(test)]
-    pub(crate) fn record_commits(&self, record: bool) {
-        self.records_commits.store(record, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Check what each commit records from here on, and keep the differences for [`Self::capture_check`].
     #[cfg(test)]
     pub(crate) fn check_captures(&mut self) {
         self.capture_check = Some(crate::capture::equivalence::Check::new(false));
-        self.record_commits(true);
     }
 
     #[cfg(test)]
@@ -7050,21 +6527,19 @@ impl Engine {
         self.capture_check.as_ref().expect("this test checks captures")
     }
 
-    pub(crate) fn recorded(&self, txn: redb::WriteTransaction) -> crate::capture::Txn {
-        match self.records_commits() {
-            true => crate::capture::Txn::recording(txn, crate::capture::recorder::Recorder::new()),
-            false => crate::capture::Txn::new(txn),
-        }
+    /// `txn`, whose rows are recorded for the commit log ([`crate::capture`]).
+    pub(crate) fn recorded(txn: redb::WriteTransaction) -> crate::capture::Txn {
+        crate::capture::Txn::recording(txn, crate::capture::recorder::Recorder::new())
     }
 
     /// The check of what a commit recorded, if this engine makes one ([`crate::capture::equivalence`]).
     #[cfg(any(test, feature = "test-hooks"))]
     fn landing(
         &self,
-        captured: Option<crate::capture::Captured>,
+        captured: &Option<crate::capture::Captured>,
         begun_at: &'static std::panic::Location<'static>,
     ) -> Option<crate::capture::equivalence::Landing<'_>> {
-        Some(self.capture_check.as_ref()?.landing(&self.db, captured?, begun_at))
+        Some(self.capture_check.as_ref()?.landing(&self.db, captured.clone()?, begun_at))
     }
 
     /// Begin a counted write transaction, held as `holder`.
@@ -7085,13 +6560,6 @@ impl Engine {
     #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub(crate) fn begin_write(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
         self.begin_write_as(holder, Continuing::No)
-    }
-
-    /// Begin a write transaction on behalf of [`crate::combiner::WriteCombiner`]'s leader.
-    /// Honors `write_wait_budget()` without double-counting `active_writers`.
-    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
-    pub(crate) fn begin_write_for_combiner(&self, holder: WriterHolder) -> Result<WriteTxn<'_>> {
-        self.begin_write_as(holder, Continuing::Combiner)
     }
 
     /// Begin a later transaction of a request that has already committed one
@@ -7123,27 +6591,19 @@ impl Engine {
             }
         }
         let budget = match continuing {
-            Continuing::No | Continuing::Combiner => write_wait_budget(),
+            Continuing::No => write_wait_budget(),
             Continuing::Yes => None,
         };
         #[cfg(test)]
         writer_seam::reached();
         let waited_from = std::time::Instant::now();
+        self.log.make_way(holder, &|| self.walks_stopping());
         // Waiting for the writer is the other blocking step. The queue is
         // this engine's gate (ADR-151), which a caller can wait at for a
         // bounded time; redb's own lock behind it is then uncontended.
         // The class's phase is `WriterGate` for the wait, and its age is
         // re-stamped after (ADR-213): a legitimate long hold elsewhere is not a
         // stall of the class waiting behind it.
-        // Track active/queued write transactions BEFORE locking the gate so a
-        // coalescer leader sees queued writers, and declare the guard before
-        // `gate` so any early return drops `gate` before decrementing (ADR-291).
-        // Combiner leaders already hold an `ActiveWriterGuard` from enqueue.
-        let active_writer = if continuing == Continuing::Combiner {
-            None
-        } else {
-            Some(self.enter_active_writer())
-        };
         let gate = crate::class_step::around_gate(|| {
             blocking(|| match budget {
                 Some(budget) => self.writer_gate.try_lock_for(budget),
@@ -7180,7 +6640,7 @@ impl Engine {
             drop(gate);
             return Err(StorageError::Stopping(reason));
         }
-        let mut txn = self.recorded(blocking(|| self.db.begin_write())?);
+        let txn = Self::recorded(blocking(|| self.db.begin_write())?);
         // Counted here rather than at any one caller, so the guard that a
         // window of documents already held opens no write transaction is an
         // allowlist: a new replication write path is counted by existing here,
@@ -7189,25 +6649,15 @@ impl Engine {
         if holder == WriterHolder::Replication {
             crate::sync::race_hooks::replication_write_opened();
         }
-        let coalesced = self.coalescer.lock().is_some();
-        if coalesced {
-            // No persistent savepoints exist in this engine, so the one
-            // reason redb refuses a reduced durability cannot apply.
-            txn.set_durability(redb::Durability::None)
-                .expect("no persistent savepoint was touched in a fresh transaction");
-        }
         self.writer_hold.publish(holder);
-        self.flushed_reads.held_by_this_thread(true);
         // a writer begins with no life burial noted: one a transaction that did not commit left is not this one's
         crate::register::forget_life_burials();
         crate::ended_marks::forget_noted();
         Ok(WriteTxn {
             txn: Some(txn),
             engine: self,
-            coalesced,
             combined_ops: None,
             gate: Some(gate),
-            active_writer,
             held_from: std::time::Instant::now(),
             meter: Some(crate::hold_meter::Scope::hold()),
             commit_from: None,
@@ -7229,7 +6679,6 @@ impl Engine {
             loss_minted: Default::default(),
             out_loss_minted: std::sync::atomic::AtomicU64::new(0),
             out_loss_dropped: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
-            flush_owed: std::sync::atomic::AtomicBool::new(false),
             out_loss_written: Default::default(),
             collection_replaced_written: Default::default(),
             burials: Default::default(),
@@ -7244,17 +6693,9 @@ impl Engine {
             unbound_stages_touched: Default::default(),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             mutated: std::sync::atomic::AtomicBool::new(false),
-            show_early: false,
-            not_only_documents: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             begun_at: std::panic::Location::caller(),
         })
-    }
-
-    /// Writers active or queued.
-    #[cfg(test)]
-    pub(crate) fn active_writers_for_test(&self) -> usize {
-        self.active_writers.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The records the side holds, as the last commit left them (`crate::vector_aside`).
@@ -7264,359 +6705,65 @@ impl Engine {
 
     /// The durability class this engine commits under (ADR-088).
     pub fn durability(&self) -> DurabilityClass {
-        if self.coalescer.lock().is_some() {
-            DurabilityClass::Coalesced
-        } else {
-            DurabilityClass::Durable
+        match self.combiner_enabled() {
+            true => DurabilityClass::Coalesced,
+            false => DurabilityClass::Durable,
         }
     }
 
-    /// Choose how commits become durable. `window` is the maximum coalescing
-    /// wait cap under contention and is ignored for `Durable` (ADR-088,
-    /// ADR-291). Set once at startup; switching while writes are in flight is
-    /// safe but pointless. Each transaction reads the class when it opens, and
-    /// a committer whose barrier has been replaced flushes for itself. A leader
-    /// of the old barrier records what its flush covered only on the barrier it
-    /// read that coverage from.
+    /// Choose whether writes that wait together share one commit (ADR-088, ADR-295). `window` is what the first of them
+    /// waits for others at most, and is ignored for `Durable`. Every commit is durable before it is acknowledged or read
+    /// in either class (ADR-305). Set once at startup; switching while writes are in flight is safe but pointless.
     pub fn set_durability(&self, class: DurabilityClass, window: std::time::Duration) {
-        let mut coalescer = self.coalescer.lock();
-        *coalescer = match class {
-            DurabilityClass::Durable => None,
-            DurabilityClass::Coalesced => Some(Coalescer::new(window)),
-        };
-        self.combiner_enabled
-            .store(class == DurabilityClass::Coalesced, std::sync::atomic::Ordering::Release);
-        drop(coalescer);
-        self.combiner.set_window(match class {
-            DurabilityClass::Durable => None,
-            DurabilityClass::Coalesced => Some(window),
-        });
-        self.coalesce_woken.notify_all();
+        let combined = class == DurabilityClass::Coalesced;
+        self.combiner_enabled.store(combined, std::sync::atomic::Ordering::Release);
+        self.combiner.set_window(combined.then_some(window));
     }
 
-    /// Test-only helper: install a `Coalesced` barrier whose leader always
-    /// waits out the full `window` even when `active_writers == 0` (pre-ADR-291
-    /// behavior), for deterministic barrier-race tests.
-    #[doc(hidden)]
-    pub fn set_durability_fixed_window(&self, window: std::time::Duration) {
-        let mut coalescer = self.coalescer.lock();
-        *coalescer = Some(Coalescer::new_fixed_window(window));
-        self.combiner_enabled.store(false, std::sync::atomic::Ordering::Release);
-        drop(coalescer);
-        self.combiner.set_window(None);
-        self.coalesce_woken.notify_all();
-    }
-
-    /// Times the disk was asked to make something durable: one per commit
-    /// under `durable`, one per barrier flush under `coalesced`.
+    /// Times the disk was asked to make something durable: one append to the commit log for a commit, or one durable commit
+    /// of the database file for one that has no frame there, and one for each checkpoint.
     pub fn fsyncs(&self) -> u64 {
         self.fsyncs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Commits made durable by a shared barrier flush rather than their own
-    /// fsync (ADR-088). Zero under `durable`.
+    /// Commits made durable by the one write of a commit they shared, rather
+    /// than one of their own (ADR-295). Zero under `durable`.
     pub fn grouped_commits(&self) -> u64 {
         self.grouped_commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A ticket for a commit that has just landed, taken while its
-    /// transaction still holds the writer; `None` if the class is no longer
-    /// `coalesced`.
-    fn issue_ticket(&self) -> Option<Ticket> {
-        let mut guard = self.coalescer.lock();
-        let c = guard.as_mut()?;
-        c.issued += 1;
-        Some(Ticket { generation: c.generation, number: c.issued })
+    pub(crate) fn count_fsync(&self) {
+        self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Wait until a barrier flush that started after this commit has landed,
-    /// running the flush if nobody else is.
-    ///
-    /// **A failed flush** is final for every ticket it covered, unless a
-    /// later flush succeeded over them, which is checked first: such a flush
-    /// did sync their pages, so success is then the true answer. Otherwise
-    /// those committers get its error and do not try again: their pages were
-    /// written before a flush that failed, so whether they reached the disk is
-    /// not known. A ticket it did not cover — a commit that landed after the
-    /// failed flush took the writer — is not failed by it: that commit's
-    /// durability is decided by a flush of its own, which this waiter runs or
-    /// joins. Under redb a failed flush is an I/O error, which latches every
-    /// later operation to `PreviousIo`, so no later flush can in fact succeed
-    /// in the same process; the rule does not depend on that, and a success
-    /// here is never a wrong answer.
-    fn wait_for_flush(&self, ticket: Option<Ticket>) -> std::result::Result<(), redb::CommitError> {
-        // Declared before `guard` so that on any unwind while `guard` is held,
-        // `guard` drops (releasing `coalescer`) BEFORE `Leading::drop` re-locks it.
-        let mut leading: Option<Leading<'_>> = None;
-        let mut guard = self.coalescer.lock();
-        loop {
-            let Some(c) = guard.as_mut() else {
-                // The class changed to `durable` between open and commit:
-                // nothing will flush for us, so flush ourselves.
-                drop(guard);
-                return self.flush_now(None).map(|_| ()).map_err(|(_, e)| e);
-            };
-            let Some(ticket) = ticket.filter(|t| t.generation == c.generation) else {
-                // Issued by a barrier since replaced, whose count this one
-                // does not share: a flush of our own is the one that covers
-                // it.
-                drop(guard);
-                return self.flush_now(None).map(|_| ()).map_err(|(_, e)| e);
-            };
-            if c.flushed >= ticket.number {
-                return Ok(());
-            }
-            if let Some((through, error)) = &c.failed
-                && *through >= ticket.number
-            {
-                return Err(flush_failed(error));
-            }
-            if c.leader_running {
-                self.coalesce_woken.wait(&mut guard);
-                continue;
-            }
-
-            // Leader: wait adaptively until no other writers are active/queued
-            // (`active_writers == 0`), the barrier is replaced/closed/halted,
-            // or `window` elapses as a latency cap (ADR-291), then flush.
-            // Every ticket issued before the flush holds the writer is covered
-            // by it, this one included.
-            c.leader_running = true;
-            let window = c.window;
-            let force_full = c.force_full_window;
-            let leading_gen = c.generation;
-            let _ = leading.insert(Leading { engine: self, generation: leading_gen, done: false });
-            let deadline = std::time::Instant::now().checked_add(window);
-            loop {
-                let still_active_barrier = guard
-                    .as_ref()
-                    .is_some_and(|c| c.generation == leading_gen && c.flushed < ticket.number);
-                if !still_active_barrier
-                    || self.writes_closed.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.halted_flag.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    break;
-                }
-                if !force_full
-                    && self.active_writers.load(std::sync::atomic::Ordering::Acquire) == 0
-                {
-                    break;
-                }
-                if let Some(d) = deadline {
-                    if self.coalesce_woken.wait_until(&mut guard, d).timed_out() {
-                        break;
-                    }
-                } else {
-                    self.coalesce_woken.wait(&mut guard);
-                }
-            }
-            // If `set_durability` replaced or cleared our barrier while we
-            // waited, disarm `leading` and let the outer loop run a single
-            // self-flush instead of flushing once here and again on the next
-            // iteration.
-            if guard.as_ref().is_none_or(|c| c.generation != leading_gen) {
-                if let Some(mut l) = leading.take() {
-                    l.done = true;
-                }
-                continue;
-            }
-            // If an inline wave-tail commit (or `close_writes` / `halt`)
-            // already flushed through our ticket while we waited, release
-            // leadership and wake any later waiters instead of opening a
-            // redundant barrier flush.
-            if let Some(c) = guard.as_mut()
-                && c.flushed >= ticket.number
-            {
-                c.leader_running = false;
-                if let Some(mut l) = leading.take() {
-                    l.done = true;
-                }
-                drop(guard);
-                self.coalesce_woken.notify_all();
-                return Ok(());
-            }
-            drop(guard);
-            let result = self.flush_now(Some(leading_gen));
-            #[cfg(test)]
-            barrier_hooks::reach(barrier_hooks::Point::FlushedBeforeBookkeeping);
-            guard = self.coalescer.lock();
-            if let Some(c) = guard.as_mut() {
-                // What the flush covered is a count of the barrier it was read
-                // from, and means nothing to another: a barrier installed
-                // since by `set_durability` numbers its tickets from 1 again.
-                let (coverage, failure) = match &result {
-                    Ok(coverage) => (coverage, None),
-                    Err((coverage, e)) => (coverage, Some(e)),
-                };
-                if coverage.generation == Some(c.generation) {
-                    match failure {
-                        None => c.flushed = c.flushed.max(coverage.covered),
-                        Some(e) => c.failed = Some((coverage.covered, e.to_string())),
-                    }
-                }
-                if c.generation == leading_gen {
-                    c.leader_running = false;
-                }
-            }
-            if let Some(mut l) = leading.take() {
-                l.done = true;
-            }
-            self.coalesce_woken.notify_all();
-            #[cfg(test)]
-            barrier_hooks::reach(barrier_hooks::Point::AfterBookkeeping);
-            if let Err((_, e)) = result {
-                return Err(e);
-            }
-        }
-    }
-
-    /// Wait until `flushed` answers yes, for a reader that found a commit visible and not durable
-    /// ([`Self::consumer_read`]): at the barrier with the committers, and by a flush of its own where the barrier has
-    /// nothing to wait for (the commit has landed and not taken its ticket, or the barrier was replaced).
-    pub(crate) fn flush_what_landed(&self, flushed: impl Fn() -> bool) -> Result<()> {
-        if flushed() {
-            return Ok(());
-        }
-        let newest = self
-            .coalescer
-            .lock()
-            .as_ref()
-            .map(|c| Ticket { generation: c.generation, number: c.issued });
-        self.wait_for_flush(newest)?;
-        if !flushed() {
-            self.flush_now(None).map_err(|(_, e)| e)?;
-        }
-        Ok(())
-    }
-
-    /// One durable commit that also carries every earlier non-durable one to
-    /// the disk. Writes a marker so the transaction is never empty — an
-    /// empty commit is one redb could reasonably skip, and the point here is
-    /// the fsync.
-    ///
-    /// -> the highest ticket it covered, and the barrier that ticket count
-    /// belongs to, read once it holds the writer: every commit with a ticket
-    /// at or below it landed before this flush's own commit, and every later
-    /// one takes a higher ticket. On failure, the same with the error.
-    fn flush_now(
-        &self,
-        skip_if_flushed_gen: Option<u64>,
-    ) -> std::result::Result<Coverage, (Coverage, redb::CommitError)> {
-        // The leader's own transaction queues like any other (ADR-151); the
-        // committer it flushes for released the gate before it began to wait.
-        // The gate is held for exactly as long as it always was — to the end
-        // of this function — and is now wrapped so that the hold is recorded
-        // (ADR-159). This is the one path that takes the writer without
-        // opening a counted transaction, which is why it was the one hold
-        // nothing measured at all: not mislabelled, absent.
+    /// The writer, to make a checkpoint with.
+    pub(crate) fn hold_for_durability(&self) -> WriterHold<'_> {
         let waited_from = std::time::Instant::now();
         let gate = blocking(|| self.writer_gate.lock());
         meter_writer_wait(waited_from.elapsed());
-        // Closed, or halted (ADR-274): the flush that finds either flag commits nothing, and a
-        // halt's own flush covered every ticket issued before it (`halt`), none can have been
-        // issued since.
-        if self.writes_closed.load(std::sync::atomic::Ordering::SeqCst)
-            || self.halted_flag.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            // Closed (ADR-192): `close_writes` ran the last flush under the
-            // writer, and no ticket can have been issued since. Commit
-            // nothing, and report what that flush made durable.
-            drop(gate);
-            let c = self.coalescer.lock();
-            // No barrier at all: the class changed under a waiting commit,
-            // which no last flush covered.
-            let (generation, flushed, issued) =
-                c.as_ref().map_or((None, 0, 1), |c| (Some(c.generation), c.flushed, c.issued));
-            let coverage = Coverage { generation, covered: flushed };
-            return if flushed >= issued {
-                Ok(coverage)
-            } else {
-                Err((
-                    coverage,
-                    redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(
-                        "the storage was closed to writes before this commit was flushed",
-                    ))),
-                ))
-            };
-        }
-        // If a writer acquired `writer_gate` ahead of this leader and flushed
-        // every ticket issued on `generation` inline, skip opening a redundant
-        // `META` transaction. Only applies when `skip_if_flushed_gen` matches
-        // the current barrier; self-flushes for cleared/replaced barriers pass
-        // `None` and always commit.
-        if let Some(generation) = skip_if_flushed_gen {
-            let already_flushed = {
-                let guard = self.coalescer.lock();
-                guard.as_ref().and_then(|c| {
-                    (c.generation == generation && c.issued <= c.flushed)
-                        .then_some(Coverage { generation: Some(c.generation), covered: c.flushed })
-                })
-            };
-            if let Some(coverage) = already_flushed {
-                drop(gate);
-                return Ok(coverage);
-            }
-        }
-        self.flush_holding(gate)
+        WriterHold::new(self, gate, WriterHolder::Durability)
     }
 
-    /// [`Self::flush_now`] once the writer is held.
-    fn flush_holding(
-        &self,
-        gate: GateGuard<'_>,
-    ) -> std::result::Result<Coverage, (Coverage, redb::CommitError)> {
-        self.flush_holding_with(gate, None)
-    }
-
-    /// A flush that also writes `row` into `META` in its own durable transaction: the halt's row
-    /// ([`Engine::halt`]).
-    fn flush_holding_with(
-        &self,
-        gate: GateGuard<'_>,
-        row: Option<(&str, &[u8])>,
-    ) -> std::result::Result<Coverage, (Coverage, redb::CommitError)> {
-        let mut gate = WriterHold::new(self, gate, WriterHolder::Durability);
-        // Read with the writer held, and before this flush's own commit:
-        // every ticket up to here belongs to a commit that has landed, and
-        // no commit can land until this flush lets go.
-        let covered =
-            self.coalescer.lock().as_ref().map_or(Coverage { generation: None, covered: 0 }, |c| {
-                Coverage { generation: Some(c.generation), covered: c.issued }
-            });
-        #[cfg(test)]
-        let started = self.flush_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let io = |e: String| {
-            redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(e)))
-        };
-        let txn = blocking(|| self.db.begin_write()).map_err(|e| (covered, io(e.to_string())))?;
-        let mut txn = self.recorded(txn);
-        txn.set_durability(redb::Durability::Immediate).expect("Immediate is always permitted");
-        {
-            let mut meta =
-                txn.open_table(tables::META).map_err(|e| (covered, io(e.to_string())))?;
-            let n = self.fsyncs.load(std::sync::atomic::Ordering::Relaxed);
-            meta.insert("durability_flush", n.to_be_bytes().as_slice())
-                .map_err(|e| (covered, io(e.to_string())))?;
-            if let Some((key, value)) = row {
-                meta.insert(key, value).map_err(|e| (covered, io(e.to_string())))?;
-            }
-        }
+    /// Commit one row of `META`, on an engine that begins no transaction any more: the halt's ([`Engine::halt`]).
+    #[track_caller]
+    fn commit_a_row(&self, key: &str, value: &[u8]) -> Result<()> {
+        let mut hold = self.hold_for_durability();
+        let mut txn = Self::recorded(blocking(|| self.db.begin_write())?);
+        txn.open_table(tables::META)?.insert(key, value)?;
+        let lsn = crate::commit_log::number(&txn)?;
         let captured = txn.take_captured();
         #[cfg(any(test, feature = "test-hooks"))]
-        let landing = self.landing(captured, std::panic::Location::caller());
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        drop(captured);
-        gate.commit_from = Some(std::time::Instant::now());
-        self.flushed_reads.flushing(|| txn.commit()).map_err(|e| (covered, e))?;
+        let landing = self.landing(&captured, std::panic::Location::caller());
+        hold.commits();
+        blocking(|| self.log.commit(txn, lsn, captured))?;
+        self.count_fsync();
+        #[cfg(test)]
+        crate::commit_log::in_a_test::watch(|watch| watch.landed(&self.db));
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(landing) = landing {
             landing.landed(&self.db);
         }
-        self.fsyncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
-        self.flushed_start.fetch_max(started, std::sync::atomic::Ordering::SeqCst);
-        drop(gate);
-        Ok(covered)
+        Ok(())
     }
 
     /// Publish committed events to live subscribers.
@@ -8258,11 +7405,10 @@ impl Engine {
         // A creation over a dropped life's rows is refused inside the
         // transaction, below: see `create_collection_in_txn` (ADR-189).
 
-        let mut txn = self.begin_write(WriterHolder::Ddl)?;
-        // A stage this member makes is a swap's mint: its commit is flushed on its own (`WriteTxn::commits_flushed`). A stage that
-        // arrived from another member (`created` is its entry's stamp) is applied, not minted
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        // A stage this member makes is a swap's mint. A stage that arrived from another member (`created` is its entry's stamp)
+        // is applied, not minted
         if stage.as_ref().is_some_and(|stage| stage.created.is_none()) {
-            txn.commits_flushed();
             // A stage's name is made once: one the register keeps a row for, its stage standing or buried, is refused, so that a
             // stage's creation is never minted twice and no binding or abandon of the first can be read as the second's.
             if crate::register::stage_row(&txn, CollectionId::derive(db, name))?.is_some() {
@@ -8839,7 +7985,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn recreate_swapped_name(
         &self,
-        mut txn: WriteTxn<'_>,
+        txn: WriteTxn<'_>,
         db: &str,
         name: &str,
         validator: Option<(&kimmy_core::ValidatorSpec, Option<Stamp>)>,
@@ -8849,8 +7995,6 @@ impl Engine {
         append_only: bool,
     ) -> Result<Option<CollectionMeta>> {
         use kimmy_core::register_state::Ready;
-        // a recreation is a swap's mint
-        txn.commits_flushed();
         let (timeline, ready) = Self::register_view_in_txn(&txn, db, name)?;
         let visible = timeline.visible(|p| ready.get(p).copied().unwrap_or(Ready::Buried));
         if visible.physical(name).is_some_and(|p| ready.get(p) == Some(&Ready::Alive)) {
@@ -8924,9 +8068,7 @@ impl Engine {
             }
         }
         use kimmy_core::register_state::{Ready, Visible};
-        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
-        // the drop of a swapped name is a swap's mint
-        txn.commits_flushed();
+        let txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
         if !crate::register::is_swapped_in(&txn, db, name)? {
             txn.abort()?;
             return Ok(None);
@@ -8994,9 +8136,7 @@ impl Engine {
             .into());
         };
         let id = CollectionId::derive(db, physical);
-        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
-        // an abandon is a swap's mint
-        txn.commits_flushed();
+        let txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
         self.abandon_rechecks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(row) = crate::register::stage_row_named(&txn, id)? else {
             txn.abort()?;
@@ -9018,7 +8158,7 @@ impl Engine {
             txn.abort()?;
             return Ok(false);
         }
-        let entry = self.abandon_stage_in_txn(&mut txn, db, logical, physical, row.meta.created)?;
+        let entry = self.abandon_stage_in_txn(&txn, db, logical, physical, row.meta.created)?;
         txn.commit()?;
         self.stage_book.settle(db, physical);
         self.publish(vec![entry]);
@@ -9030,17 +8170,16 @@ impl Engine {
         Ok(true)
     }
 
-    /// Mint an `AbandonStage` inside an already-open write transaction, ensuring the commit is
-    /// flushed. Returns the oplog entry for the caller to publish after committing.
+    /// Mint an `AbandonStage` inside an already-open write transaction. Returns the oplog entry for the caller to publish
+    /// after committing.
     fn abandon_stage_in_txn(
         &self,
-        txn: &mut WriteTxn<'_>,
+        txn: &WriteTxn<'_>,
         db: &str,
         logical: &str,
         physical: &str,
         stage_created: Stamp,
     ) -> Result<OplogEntry> {
-        txn.commits_flushed();
         #[cfg(any(test, feature = "test-hooks"))]
         self.fail_if_armed(FailPoint::OutStageAbandon)?;
         let stamp = self.next_stamp_above(Some(stage_created));
@@ -9185,8 +8324,7 @@ impl Engine {
         }
 
         let stage_id = CollectionId::derive(db, physical);
-        let mut txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
-        txn.commits_flushed();
+        let txn = self.begin_write_as(WriterHolder::Ddl, Continuing::No)?;
 
         // Re-check clock health under the writer before writing any register event.
         if let Err(e) = self.refuse_ddl_if_own_stamps_would_be_refused() {
@@ -9226,7 +8364,7 @@ impl Engine {
         {
             if stage_meta.is_some() {
                 let entry =
-                    self.abandon_stage_in_txn(&mut txn, db, logical, physical, row.meta.created)?;
+                    self.abandon_stage_in_txn(&txn, db, logical, physical, row.meta.created)?;
                 txn.commit()?;
                 self.publish(vec![entry]);
             } else {
@@ -9293,7 +8431,7 @@ impl Engine {
         // Vector re-check (ADR-272, decision 12): refuse and abandon if target gained vectors.
         if target_now.as_ref().is_some_and(|m| m.vector.is_some()) {
             let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+                self.abandon_stage_in_txn(&txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
             self.stage_book.settle(db, physical);
             *settled = true;
@@ -9307,7 +8445,7 @@ impl Engine {
         // Summary re-check (ADR-290): refuse and abandon if target gained summaries.
         if target_now.as_ref().is_some_and(|m| m.summary.is_some()) {
             let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+                self.abandon_stage_in_txn(&txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
             self.stage_book.settle(db, physical);
             *settled = true;
@@ -9321,7 +8459,7 @@ impl Engine {
         // Append-only re-check: refuse and abandon if target became append_only before bind.
         if target_now.as_ref().is_some_and(|m| m.append_only) {
             let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+                self.abandon_stage_in_txn(&txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
             self.stage_book.settle(db, physical);
             *settled = true;
@@ -9348,7 +8486,7 @@ impl Engine {
             .map(|(stamp, _)| *stamp);
         if let Some(event) = parked_change {
             let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+                self.abandon_stage_in_txn(&txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
             self.stage_book.settle(db, physical);
             *settled = true;
@@ -9391,7 +8529,7 @@ impl Engine {
 
         if let Some((what, detail)) = target_change {
             let entry =
-                self.abandon_stage_in_txn(&mut txn, db, logical, physical, stage_row.meta.created)?;
+                self.abandon_stage_in_txn(&txn, db, logical, physical, stage_row.meta.created)?;
             txn.commit()?;
             self.out_target_changed[what.index()]
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11829,8 +10967,8 @@ impl Engine {
     /// can only be a rewind by a build that does not know the table, and the
     /// table is untrusted: `through` is cleared, so the backfill starts from
     /// zero. O(1) in the oplog: two edge reads.
-    pub(crate) fn decide_violations_ready(db: &redb::Database) -> Result<bool> {
-        let txn = crate::capture::Unlogged::new(db.begin_write()?);
+    pub(crate) fn decide_violations_ready(&self) -> Result<bool> {
+        let txn = self.begin_write(WriterHolder::Ddl)?;
         let ready = {
             let oplog = txn.open_table(tables::OPLOG)?;
             let mut table = txn.open_table(tables::UNIQUE_VIOLATIONS)?;
@@ -12017,12 +11155,6 @@ pub(crate) fn append_row(
     position: Position,
     applied: bool,
 ) -> Result<Appended> {
-    if !entry.kind.is_document()
-        || entry.stamp.node == tables.txn().engine.node_id()
-        || matches!(position, Position::Hold)
-    {
-        tables.txn().not_only_documents.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     let key = codec::oplog_key(&entry.stamp);
     tables.txn().note_mutation();
     let oplog = tables.oplog()?;
@@ -13374,19 +12506,21 @@ mod tests {
     /// claim goes quietly false is somebody reaching for `self.db()` in a new
     /// write path — which compiles, works, and undercounts. So the invariant is
     /// checked against the source rather than trusted: every `begin_write` in
-    /// this crate is either `Engine::begin_write` or one of the three places
-    /// that legitimately has no engine to count against.
+    /// this crate is either `Engine::begin_write` or one of the places that
+    /// legitimately have no engine to count against, or no commit to count.
     #[test]
     fn commits_are_counted_at_one_chokepoint() {
         // Where a commit happens before or outside an open `Engine`, and so
         // cannot be counted by one. Each is a whole-file exemption because each
         // file's entire job is one of these.
-        const NO_ENGINE_YET: [&str; 5] = [
-            "capture/equivalence.rs", // a test build's second store, in memory
-            "migrate.rs",             // runs on the raw database during `Engine::open`
-            "live_walk.rs",           // the open's rebuild of the counts and digests, in chunks
-            "backup.rs",              // restores into a fresh file that no engine has opened
-            "engine.rs",              // `Engine::open` itself, plus the chokepoint
+        const NO_ENGINE_YET: [&str; 7] = [
+            "capture/equivalence.rs",   // a test build's second store, in memory
+            "commit_log/open.rs",       // applies the log and names the run during `Engine::open`
+            "commit_log/checkpoint.rs", // a checkpoint is no commit of the store's: it changes no row
+            "migrate.rs",               // runs on the raw database during `Engine::open`
+            "live_walk.rs",             // the open's rebuild of the counts and digests, in chunks
+            "backup.rs",                // restores into a fresh file that no engine has opened
+            "engine.rs",                // `Engine::open` itself, plus the chokepoint
         ];
 
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -13419,7 +12553,8 @@ mod tests {
                 // measured under (ADR-159), so a call with nothing in them
                 // is redb's.
                 let raw = line.contains(".begin_write()");
-                if raw && !line.trim_start().starts_with("let txn = db.begin_write().unwrap()") {
+                let line = line.trim_start().replacen("let mut txn", "let txn", 1);
+                if raw && !line.starts_with("let txn = db.begin_write().unwrap()") {
                     offenders.push(format!("{name}:{}: {}", n + 1, line.trim()));
                 }
             }
@@ -13450,10 +12585,8 @@ mod tests {
     ///   goes through the measured one);
     /// - the branches that take the gate and let it go before any hold is built:
     ///   `begin_write_as` once writes are closed, once a stop is asked of a
-    ///   continuing request, or when opening the transaction fails, and
-    ///   `flush_now` once writes are closed or when an inline commit already
-    ///   flushed the barrier generation while the leader waited on the gate.
-    ///   The first is driven below, by a write after `close_writes`.
+    ///   continuing request, or when opening the transaction fails. The first
+    ///   is driven below, by a write after `close_writes`.
     #[test]
     fn every_acquisition_of_the_writer_gate_is_a_measured_hold() {
         let holds = |engine: &Engine| -> u64 { engine.writer_hold().count.iter().sum() };
@@ -13463,13 +12596,12 @@ mod tests {
         let waits = engine.writer_wait().count;
         drop(engine.hold_writer(WriterHolder::Write));
         assert_eq!(engine.writer_wait().count, waits + 1, "hold_writer meters its wait");
-        // The coalescing barrier's leader takes the writer without opening a
-        // counted transaction: the one path that did, once, and was unmeasured.
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(2));
+        // A checkpoint takes the writer without opening a counted transaction.
         engine.insert(&coll, bson::doc! { "_id": 2 }).unwrap();
         engine.insert(&coll, bson::doc! { "_id": 3 }).unwrap();
-        let flushes = engine.flush_starts.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(flushes >= 1, "premise: the barrier's leader took the writer: {flushes}");
+        let before = engine.writer_gate_acquisitions();
+        assert!(engine.checkpoint().unwrap(), "premise: a checkpoint was made");
+        assert_eq!(engine.writer_gate_acquisitions(), before + 1, "premise: it took the writer");
 
         let taken = engine.writer_gate_acquisitions();
         assert!(taken >= 6, "premise: the paths above took the gate: {taken}");
@@ -13528,8 +12660,7 @@ mod tests {
         // function -> what makes its acquisition measured
         const GATE: &[(&str, &str)] = &[
             ("begin_write_as", "record_writer_wait("),
-            ("flush_now", "meter_writer_wait("),
-            ("halt_for", "meter_writer_wait("),
+            ("hold_for_durability", "meter_writer_wait("),
             ("hold_writer", "record_writer_wait("),
             (
                 "close_writes",
@@ -13585,9 +12716,8 @@ mod tests {
             "rebuild_version_vector_if_stale",
             "verify_version_vector_at_open",
             "seed_collected_if_untracked",
-            "decide_violations_ready",
             "begin_write_as",
-            "flush_holding_with",
+            "commit_a_row",
             // a test's count of pages: it takes the gate itself, and aborts
             "allocated_pages_for_test",
         ];
@@ -14151,6 +13281,8 @@ mod tests {
         loop {
             let chunk = engine.purge_chunk(id).unwrap();
             removed += chunk;
+            // What a commit changed stays in the cache until a checkpoint, and this cache holds no two chunks.
+            engine.checkpoint().unwrap();
             if chunk < DROP_PURGE_CHUNK {
                 break;
             }
@@ -14245,6 +13377,8 @@ mod tests {
         loop {
             let chunk = engine.purge_chunk(id).unwrap();
             removed += chunk;
+            // What a commit changed stays in the cache until a checkpoint, and this cache holds no two chunks.
+            engine.checkpoint().unwrap();
             if chunk < DROP_PURGE_CHUNK {
                 break;
             }
@@ -14689,52 +13823,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_writes_flushes_a_commit_waiting_on_the_barrier_and_nothing_commits_after() {
-        // A commit that landed under `coalesced` and waits on the barrier is
-        // not durable yet. Closing makes it durable, under the writer, and
-        // answers its committer; the leader that wakes after flushes nothing
-        // (ADR-192).
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        let meta = engine.create_collection("db", "c").unwrap();
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(600));
-
-        let writer = {
-            let engine = Arc::clone(&engine);
-            let meta = meta.clone();
-            std::thread::spawn(move || engine.insert(&meta, bson::doc! { "_id": 1 }))
-        };
-        // The commit has landed and its committer sleeps the window as leader. Waited for as that condition, not
-        // as a pause: on a machine under load the insert thread may not have got that far in any fixed time, and
-        // the close would then find nothing waiting on the barrier.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !engine
-            .coalescer
-            .lock()
-            .as_ref()
-            .is_some_and(|c| c.issued == 1 && c.flushed < c.issued && c.leader_running)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the commit never landed and led the barrier"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let fsyncs = engine.fsyncs();
-        let started = std::time::Instant::now();
-        assert!(engine.close_writes(std::time::Duration::from_secs(5)));
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
-            "the close waited out the window instead of flushing"
-        );
-        assert_eq!(engine.fsyncs(), fsyncs + 1, "the last flush made the waiting commit durable");
-
-        writer.join().unwrap().expect("its committer is answered: durable");
-        assert_eq!(engine.fsyncs(), fsyncs + 1, "the leader committed after the proof");
-        assert!(engine.get(&meta, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
-    }
-
-    #[test]
     fn coalesced_commits_share_fsyncs_and_are_readable_after_reopen() {
         // ADR-088: N concurrent writers, N commits, fewer than N fsyncs —
         // and every document is on disk when the engine is reopened.
@@ -14789,1118 +13877,38 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_landing_between_a_flush_and_its_bookkeeping_waits_for_a_flush_of_its_own() {
-        // The leader's flush has committed and let go of the writer, and has
-        // not yet recorded what it covered. A commit that lands now was not
-        // in that flush, and must not be acknowledged until one that started
-        // after it lands: it used to be marked covered and returned at once,
-        // durable only whenever some later commit happened to sync.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(1));
-        let coll = engine.create_collection("app", "c").unwrap();
-
-        let fsyncs_at_gap = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let competitor = Arc::new(parking_lot::Mutex::new(None));
-        {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            let (fsyncs_at_gap, competitor) = (Arc::clone(&fsyncs_at_gap), Arc::clone(&competitor));
-            barrier_hooks::at(barrier_hooks::Point::FlushedBeforeBookkeeping, move || {
-                let issued = engine.coalescer.lock().as_ref().unwrap().issued;
-                fsyncs_at_gap.store(engine.fsyncs(), std::sync::atomic::Ordering::SeqCst);
-                let landing = Arc::clone(&engine);
-                *competitor.lock() = Some(std::thread::spawn(move || {
-                    landing.insert(&coll, doc! {"_id": 2}).unwrap();
-                    landing.fsyncs()
-                }));
-                // Parked here until the competitor's commit has landed and
-                // holds its ticket, so it is waiting behind this leader.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while engine.coalescer.lock().as_ref().unwrap().issued == issued {
-                    assert!(std::time::Instant::now() < deadline, "the competitor never landed");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            });
-        }
-        engine.insert(&coll, doc! {"_id": 1}).unwrap();
-        let handle = competitor.lock().take().expect("the hook ran");
-        let fsyncs_when_acknowledged = handle.join().unwrap();
-        assert!(
-            fsyncs_when_acknowledged > fsyncs_at_gap.load(std::sync::atomic::Ordering::SeqCst),
-            "the commit that landed in the gap was acknowledged before any flush that followed \
-             it: {fsyncs_when_acknowledged} fsyncs"
-        );
-    }
-
-    #[test]
-    fn a_commit_that_let_go_of_the_writer_before_a_flush_took_it_is_covered_by_that_flush() {
-        // The other half of taking the ticket under the writer: a commit that
-        // landed before a flush took the writer is counted by that flush, even
-        // when it reaches the barrier only after the flush is done. Taken after
-        // the release, its ticket would miss the flush that synced its pages,
-        // and it would wait out, and pay for, a second one.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(1));
-        let coll = engine.create_collection("app", "c").unwrap();
-        let fsyncs_before = engine.fsyncs();
-
-        let other = Arc::new(parking_lot::Mutex::new(None));
-        {
-            let (engine, coll, other) = (Arc::clone(&engine), coll.clone(), Arc::clone(&other));
-            barrier_hooks::at(barrier_hooks::Point::Released, move || {
-                // Parked between letting go of the writer and the barrier,
-                // while another committer lands, leads and flushes.
-                let leading = Arc::clone(&engine);
-                *other.lock() = Some(std::thread::spawn(move || {
-                    leading.insert(&coll, doc! {"_id": 2}).unwrap();
-                }));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while engine.fsyncs() == fsyncs_before {
-                    assert!(std::time::Instant::now() < deadline, "the other commit never flushed");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            });
-        }
-        engine.insert(&coll, doc! {"_id": 1}).unwrap();
-        other.lock().take().expect("the hook ran").join().unwrap();
-        assert_eq!(
-            engine.fsyncs() - fsyncs_before,
-            1,
-            "one flush covered both commits, since both had landed before it took the writer"
-        );
-    }
-
-    #[test]
-    fn a_leader_of_a_replaced_barrier_does_not_mark_the_new_barriers_tickets_flushed() {
-        // The leader's flush read its coverage from barrier 1. Before it
-        // records it, the class is switched: barrier 2 numbers its tickets
-        // from 1 again. C leads barrier 2 and sleeps its window; D waits
-        // behind it. Recorded on barrier 2, the old count would acknowledge D
-        // with no flush since it landed.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(1));
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.insert(&coll, doc! {"_id": 0}).unwrap();
-
-        let d_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fsyncs_at_switch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let others = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let wait = |engine: &Engine, what: &str, done: &dyn Fn(&Coalescer) -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !done(engine.coalescer.lock().as_ref().unwrap()) {
-                assert!(std::time::Instant::now() < deadline, "{what}");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
-        {
-            let (engine, coll, others) = (Arc::clone(&engine), coll.clone(), Arc::clone(&others));
-            let (d_done, fsyncs_at_switch) = (Arc::clone(&d_done), Arc::clone(&fsyncs_at_switch));
-            barrier_hooks::at(barrier_hooks::Point::FlushedBeforeBookkeeping, move || {
-                assert!(
-                    engine.coalescer.lock().as_ref().unwrap().issued >= 2,
-                    "premise: barrier 1's count reaches D's ticket on barrier 2"
-                );
-                engine.set_durability_fixed_window(std::time::Duration::from_millis(500));
-                let c = {
-                    let (engine, coll) = (Arc::clone(&engine), coll.clone());
-                    std::thread::spawn(move || {
-                        engine.insert(&coll, doc! {"_id": 2}).unwrap();
-                    })
-                };
-                wait(&engine, "C to lead barrier 2", &|c| c.issued == 1 && c.leader_running);
-                let d = {
-                    let (engine, coll, d_done) = (Arc::clone(&engine), coll.clone(), d_done);
-                    std::thread::spawn(move || {
-                        engine.insert(&coll, doc! {"_id": 3}).unwrap();
-                        d_done.store(true, std::sync::atomic::Ordering::SeqCst);
-                    })
-                };
-                wait(&engine, "D to land on barrier 2", &|c| c.issued == 2);
-                fsyncs_at_switch.store(engine.fsyncs(), std::sync::atomic::Ordering::SeqCst);
-                others.lock().extend([c, d]);
-            });
-        }
-        let acknowledged_early = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let (engine, d_done, fsyncs_at_switch, early) = (
-                Arc::clone(&engine),
-                Arc::clone(&d_done),
-                Arc::clone(&fsyncs_at_switch),
-                Arc::clone(&acknowledged_early),
-            );
-            barrier_hooks::at(barrier_hooks::Point::AfterBookkeeping, move || {
-                // Long enough for a wrongly woken D to return, and well inside
-                // C's window, so a rightly waiting D cannot.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-                while std::time::Instant::now() < deadline {
-                    if d_done.load(std::sync::atomic::Ordering::SeqCst)
-                        && engine.fsyncs()
-                            == fsyncs_at_switch.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        early.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            });
-        }
-        engine.insert(&coll, doc! {"_id": 1}).unwrap();
-        for handle in std::mem::take(&mut *others.lock()) {
-            handle.join().unwrap();
-        }
-        assert!(
-            !acknowledged_early.load(std::sync::atomic::Ordering::SeqCst),
-            "D was acknowledged by the old barrier's bookkeeping, with no flush since it landed"
-        );
-        assert_eq!(engine.durability_violations.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn a_leader_that_panics_hands_the_barrier_on_and_a_later_commit_completes() {
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(200));
-        let coll = engine.create_collection("app", "c").unwrap();
-
-        let leader = {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            std::thread::spawn(move || {
-                barrier_hooks::at(barrier_hooks::Point::FlushedBeforeBookkeeping, || {
-                    panic!("a leader that dies before its bookkeeping")
-                });
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    engine.insert(&coll, doc! {"_id": 1})
-                }))
-                .is_err()
-            })
-        };
-        // Lands in the leader's window, then waits behind it.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let (tx, rx) = std::sync::mpsc::channel();
-        {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            std::thread::spawn(move || {
-                tx.send(engine.insert(&coll, doc! {"_id": 2}).map(|_| ())).unwrap();
-            });
-        }
-        assert!(leader.join().unwrap(), "premise: the leader panicked");
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a commit behind a leader that panicked was left waiting")
-            .expect("and it completes");
-        // And the barrier is usable afterwards.
-        engine.insert(&coll, doc! {"_id": 3}).unwrap();
-    }
-
-    #[test]
-    fn switching_the_class_under_load_never_acknowledges_a_coalesced_commit_without_a_flush() {
-        // Sixteen writers, and the class flipped between the two every
-        // fraction of a millisecond. Every coalesced commit that returns must
-        // have been followed by a flush that started after it landed.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(1));
-        let coll = engine.create_collection("app", "c").unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // The flipper's count, readable while it runs: the wait below needs
-        // it, since a flipper starved by a busy machine gets few turns.
-        let switched = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let flipper = {
-            let (engine, stop, switched) =
-                (Arc::clone(&engine), Arc::clone(&stop), Arc::clone(&switched));
-            std::thread::spawn(move || {
-                let mut n = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let class = if n % 3 == 2 {
-                        DurabilityClass::Durable
-                    } else {
-                        DurabilityClass::Coalesced
-                    };
-                    engine.set_durability(
-                        class,
-                        std::time::Duration::from_micros(300 + (n % 5) * 200),
-                    );
-                    n += 1;
-                    switched.store(n, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_micros(300 + (n % 7) * 120));
-                }
-                n
-            })
-        };
-        let writers: Vec<_> = (0..16i64)
-            .map(|w| {
-                let (engine, coll, stop) = (Arc::clone(&engine), coll.clone(), Arc::clone(&stop));
-                std::thread::spawn(move || {
-                    let mut i = 0i64;
-                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        engine.insert(&coll, doc! {"_id": w * 1_000_000 + i}).unwrap();
-                        i += 1;
-                    }
-                    i
-                })
-            })
-            .collect();
-        // Longer on request, for a soak: `KIMMY_TEST_SWITCH_MS`.
-        let run_ms = std::env::var("KIMMY_TEST_SWITCH_MS")
-            .ok()
-            .and_then(|ms| ms.parse().ok())
-            .unwrap_or(1500);
-        // At least that long, and until both things the premise below asks
-        // for have happened: enough coalesced commits judged to mean
-        // something, and enough class switches among them. On a machine busy
-        // with the rest of the suite, fsyncs are slow and the flipper is
-        // starved, so a fixed time can judge almost none of either.
-        let started = std::time::Instant::now();
-        let enough = || {
-            engine.grouped_commits() >= 200
-                && switched.load(std::sync::atomic::Ordering::SeqCst) > 100
-        };
-        while started.elapsed() < std::time::Duration::from_millis(run_ms)
-            || (!enough() && started.elapsed() < std::time::Duration::from_secs(60))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let written: i64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
-        let flips = flipper.join().unwrap();
-        let grouped = engine.grouped_commits();
-        let violations = engine.durability_violations.load(std::sync::atomic::Ordering::SeqCst);
-        println!(
-            "{written} writes, {grouped} coalesced, {flips} class switches, {violations} violations"
-        );
-        let counts = format!(
-            "{written} writes, {grouped} coalesced, {flips} class switches, {violations} \
-             violations, after {:?}",
-            started.elapsed()
-        );
-        assert!(grouped >= 200, "premise (too few coalesced commits judged, need 200): {counts}");
-        assert!(flips > 100, "premise (too few class switches, need more than 100): {counts}");
-        assert_eq!(
-            violations, 0,
-            "VIOLATION (coalesced commits acknowledged with no flush after them): {counts}"
-        );
-    }
-
-    /// Make the file as large as a few megabytes of rows need, so that the two one-row commits a test makes next do not grow it. redb
-    /// syncs the file when it grows it, in the commit that needed the room, durable or not (`sync_file` after `set_len`, the same in
-    /// redb 4.5 and 4.6); `MIN_DESIRED_USABLE_BYTES` in redb's page_manager.rs went from 1 MiB to 64 KiB in 4.6 (a 72 KiB file), so the
-    /// first commits of a test grew it where they did not, and a sync a test armed to fail, or a hold it measured for one, met that growth and not the flush it was
-    /// written about.
-    fn grow_the_file_beyond_what_two_commits_need(engine: &Engine, coll: &CollectionMeta) {
-        use bson::doc;
-        let docs: Vec<_> =
-            (0..1_000i64).map(|i| doc! {"_id": 1_000 + i, "pad": "x".repeat(4_000)}).collect();
-        engine.insert_many(coll, docs).unwrap();
-    }
-
-    #[test]
     fn a_failed_sync_while_the_file_grows_fails_the_commit_and_latches_the_storage_failure() {
-        // The twin of the test below, on a file that still has to grow: the sync that fails is the growth's own, inside the commit that
-        // needed the room, so the commit returns its error before it waits for any shared flush and no committer is left behind it. What
-        // is held is the product's own latch (`storage_failed`, which says what failed, as `a_commit_whose_fsync_fails_is_outcome_unknown`
-        // does), not redb's wording of the refusal that follows.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(300));
-        let coll = engine.create_collection("app", "c").unwrap();
-        assert!(engine.arm_test_storage_failure("sync_data"));
-        let docs: Vec<_> =
-            (0..1_000i64).map(|i| doc! {"_id": i, "pad": "x".repeat(4_000)}).collect();
-        let (tx, rx) = std::sync::mpsc::channel();
-        {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            std::thread::spawn(move || {
-                tx.send(engine.insert_many(&coll, docs).map(|_| ()).map_err(|e| e.to_string()))
-                    .unwrap();
-            });
-        }
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a commit whose sync failed was left waiting");
-        result.expect_err("a commit whose sync failed is not acknowledged");
-        assert_eq!(
-            engine.storage_failed().expect("the failure is latched").call,
-            "sync_data",
-            "and the product says what failed"
-        );
-    }
-
-    #[test]
-    fn a_failed_flush_fails_the_commits_it_covered_and_leaves_none_waiting() {
-        // A leader's flush fails with a waiter behind it. The waiter gets the
-        // flush's own error, promptly: it used to wait for ever, since the
-        // count it waited on never moved. And it does not try a flush of its
-        // own, since its pages were in the one that failed.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-        grow_the_file_beyond_what_two_commits_need(&engine, &coll);
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(300));
-        assert!(engine.arm_test_storage_failure("sync_data"));
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        for (id, delay) in [(1, 0), (2, 50)] {
-            let (engine, coll, tx) = (Arc::clone(&engine), coll.clone(), tx.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                let result = engine.insert(&coll, doc! {"_id": id});
-                tx.send((id, result.map(|_| ()).map_err(|e| e.to_string()))).unwrap();
-            });
-        }
-        let mut errors = std::collections::HashMap::new();
-        for _ in 0..2 {
-            let (id, result) = rx
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("a committer behind a failed flush was left waiting");
-            errors.insert(id, result.expect_err("covered by a failed flush"));
-        }
-        let (leader, waiter) = (&errors[&1], &errors[&2]);
-        assert!(
-            waiter.contains("the shared flush covering this commit failed"),
-            "the waiter is told the flush failed: {waiter}"
-        );
-        let (_, cause) =
-            waiter.split_once("the shared flush covering this commit failed: ").unwrap();
-        assert!(
-            leader.contains(cause) && cause.contains("os error 5"),
-            "and it is the leader's failure, not one of its own: {leader} / {waiter}"
-        );
-    }
-
-    #[test]
-    fn adaptive_coalescer_does_not_sleep_for_a_lone_writer() {
-        // ADR-291 (and addendum): with no other writer active or queued
-        // (`active_writers == 1`), a lone writer commits inline with
-        // `Durability::Immediate` — 0 ms idle wait, 1 fsync per commit, and
-        // 0 synthetic `META` barrier holds.
+        // redb syncs the file when it grows it, in the write that needed the room. Whether that was in the body of the transaction
+        // or in its commit is the business of the two tests below (`a_growth_…`). What is held here is the product's own latch, which
+        // says what failed.
         use bson::doc;
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
         let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
-
-        let grouped_before = engine.grouped_commits();
-        let fsyncs_before = engine.fsyncs();
-        let durability_slot = WriterHolder::Durability.slot();
-        let durability_holds_before = engine.writer_hold().count[durability_slot];
-        let started = std::time::Instant::now();
-        for i in 0..5i64 {
-            engine.insert(&coll, doc! {"_id": i}).unwrap();
+        assert!(engine.arm_test_storage_failure("sync_data"));
+        let mut failed = None;
+        for id in 0..2_000i64 {
+            if let Err(e) = engine.insert(&coll, doc! {"_id": id, "pad": "x".repeat(4_000)}) {
+                failed = Some(e);
+                break;
+            }
         }
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(250),
-            "lone writer slept the 500 ms window instead of committing inline: took {elapsed:?}"
-        );
-        assert_eq!(engine.grouped_commits() - grouped_before, 0);
-        assert_eq!(engine.fsyncs() - fsyncs_before, 5);
-        assert_eq!(
-            engine.writer_hold().count[durability_slot] - durability_holds_before,
-            0,
-            "lone writer should commit inline without opening a barrier META transaction"
-        );
-        assert_eq!(
-            engine.active_writers.load(std::sync::atomic::Ordering::Acquire),
-            0,
-            "active_writers counter leaked"
-        );
+        failed.expect("premise: the file grew, and a commit whose sync failed is not acknowledged");
+        assert_eq!(engine.storage_failed().expect("the failure is latched").call, "sync_data");
     }
 
     #[test]
-    fn adaptive_coalescer_groups_concurrent_writers_and_drains_promptly() {
-        // ADR-291: concurrent writers share fsyncs and flush immediately as
-        // each wave drains rather than sleeping out a 500 ms window per wave.
+    fn a_window_of_duration_max_neither_panics_nor_delays_a_lone_writer() {
+        // `Instant::now().checked_add(Duration::MAX)` overflows to `None`.
         use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("kimmy.redb");
-        let engine = Arc::new(Engine::open(&path).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
-
-        let fsyncs_before = engine.fsyncs();
-        let commits_before = engine.commits();
-        let grouped_before = engine.grouped_commits();
-
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let started = std::time::Instant::now();
-        let mut handles = Vec::new();
-        for w in 0..8i64 {
-            let (engine, coll, barrier) = (Arc::clone(&engine), coll.clone(), Arc::clone(&barrier));
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                for i in 0..5i64 {
-                    engine.insert(&coll, doc! {"_id": w * 100 + i, "w": w}).unwrap();
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let elapsed = started.elapsed();
-
-        let commits = engine.commits() - commits_before;
-        let fsyncs = engine.fsyncs() - fsyncs_before;
-        let grouped = engine.grouped_commits() - grouped_before;
-        assert_eq!(commits, 40);
-        assert!(
-            fsyncs < commits,
-            "expected concurrent writers to share fsyncs: {fsyncs} fsyncs for {commits} commits"
-        );
-        assert!(
-            grouped >= commits - fsyncs && grouped <= commits,
-            "every commit that skipped its own fsync is counted as grouped: {grouped} grouped, \
-             {fsyncs} fsyncs, {commits} commits"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(1_000),
-            "expected prompt drain well below 5 * 500 ms: took {elapsed:?} ({fsyncs} fsyncs)"
-        );
-        assert_eq!(
-            engine.active_writers.load(std::sync::atomic::Ordering::Acquire),
-            0,
-            "active_writers counter leaked"
-        );
-
-        drop(engine);
-        let reopened = Engine::open(&path).unwrap();
-        let coll = reopened.get_collection("app", "c").unwrap();
-        assert_eq!(reopened.count(&coll, crate::WalkScope::Request).unwrap(), 40);
-    }
-
-    #[test]
-    fn set_durability_wakes_waiting_leader_promptly() {
-        // Switching durability while a leader is parked in `wait_for_flush`
-        // wakes it immediately rather than waiting out the old barrier's window.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability_fixed_window(std::time::Duration::from_secs(5));
-
-        let writer = {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            std::thread::spawn(move || engine.insert(&coll, doc! {"_id": 1}).unwrap())
-        };
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !engine.coalescer.lock().as_ref().is_some_and(|c| c.issued == 1 && c.leader_running) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "premise: leader never parked on the barrier"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        let fsyncs_before = engine.fsyncs();
-        let switched_at = std::time::Instant::now();
-        engine.set_durability(DurabilityClass::Durable, std::time::Duration::from_millis(5));
-        writer.join().unwrap();
-        let wake_elapsed = switched_at.elapsed();
-        assert!(
-            wake_elapsed < std::time::Duration::from_millis(500),
-            "set_durability did not wake the parked leader promptly: took {wake_elapsed:?}"
-        );
-        assert_eq!(
-            engine.fsyncs() - fsyncs_before,
-            1,
-            "switching durability while a leader is parked runs one flush, not two"
-        );
-        assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
-    }
-
-    #[test]
-    fn adaptive_coalescer_handles_duration_max_without_panicking_or_deadlocking() {
-        // `Instant::now().checked_add(Duration::MAX)` overflows to `None` and
-        // must neither panic nor self-deadlock `Leading::drop` under `guard`.
-        use bson::doc;
-        use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let (engine, _dir) = engine();
         let coll = engine.create_collection("app", "c").unwrap();
         engine.set_durability(DurabilityClass::Coalesced, Duration::MAX);
-
-        // 1. Lone writer commits inline with zero idle wait.
         let started = Instant::now();
         engine.insert(&coll, doc! {"_id": 1}).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "lone writer with Duration::MAX window must commit immediately: {:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
         assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_some());
-
-        // 2. Contended writer enters `wait_for_flush` with `deadline = None`
-        // (`Instant::now().checked_add(Duration::MAX)`) and wakes promptly when
-        // the queued second writer aborts (`active_writers` `1 -> 0`).
-        let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-        let w2 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                std::thread::sleep(Duration::from_millis(20));
-                txn2.abort().unwrap();
-            })
-        };
-        let poll_deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < poll_deadline, "second writer never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let started = Instant::now();
-        txn1.commit().unwrap();
-        w2.join().unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(350),
-            "contended writer with Duration::MAX window stalled in wait_for_flush: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn active_writers_recovers_after_abort_drop_and_writer_busy_timeout() {
-        // An aborted txn, a dropped txn, and a WriterBusy timeout must all
-        // release `ActiveWriterGuard` cleanly so later lone writers flush
-        // immediately with zero idle wait.
-        use bson::doc;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, std::time::Duration::from_millis(500));
-
-        // 1. Aborted WriteTxn.
-        engine.begin_write(WriterHolder::Write).unwrap().abort().unwrap();
-        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
-
-        // 2. Dropped WriteTxn without commit/abort.
-        drop(engine.begin_write(WriterHolder::Write).unwrap());
-        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
-
-        // 3. WriterBusy timeout while another holder keeps writer_gate.
-        let hold = engine.hold_writer(WriterHolder::Bulk);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let timed_out = rt
-            .block_on(with_write_wait_budget(std::time::Duration::from_millis(20), async {
-                engine.begin_write(WriterHolder::Write)
-            }))
-            .map(|_| ());
-        assert!(
-            matches!(timed_out, Err(StorageError::WriterBusy { .. })),
-            "expected WriterBusy, got: {timed_out:?}"
-        );
-        drop(hold);
-        assert_eq!(engine.active_writers.load(std::sync::atomic::Ordering::Acquire), 0);
-
-        // Verify a subsequent lone insert still flushes with zero idle wait.
-        let started = std::time::Instant::now();
-        engine.insert(&coll, doc! {"_id": 1}).unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "leaked active_writers caused idle window wait: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn active_writers_tracks_blocked_writer_and_adaptive_wait_obeys_drain_and_deadline_cap() {
-        use bson::doc;
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-
-        // Part 1: `active_writers` increments BEFORE locking `writer_gate`, so
-        // a writer blocked on the gate is visible immediately.
-        let hold = engine.hold_writer(WriterHolder::Bulk);
-        let blocked = {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            std::thread::spawn(move || engine.insert(&coll, doc! {"_id": 1}).unwrap())
-        };
-        let poll_deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 1 {
-            assert!(
-                Instant::now() < poll_deadline,
-                "blocked writer never incremented active_writers"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        drop(hold);
-        blocked.join().unwrap();
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-
-        // Part 2: With `window = 500 ms`, a second `WriteTxn` queued on
-        // `writer_gate` while `txn1` commits forces `txn1` onto the barrier
-        // leader path (`active_writers == 2` at commit). While the second
-        // writer holds `writer_gate` for `120 ms` and aborts, the leader waits
-        // in `wait_until` (so its `flush_now` sees `writer_gate` already free:
-        // `waited < 50 ms`) and wakes immediately on `1 -> 0` (total elapsed
-        // well below 500 ms).
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
-        let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-        let holder = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                std::thread::sleep(Duration::from_millis(120));
-                txn2.abort().unwrap();
-            })
-        };
-        let poll_deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < poll_deadline, "second writer never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let started = Instant::now();
-        let (_, waited) = metered_writer_wait(|| {
-            txn1.commit().unwrap();
-        });
-        let elapsed = started.elapsed();
-        holder.join().unwrap();
-        assert!(
-            waited < Duration::from_millis(50),
-            "leader rushed into flush_now while active_writers == 1 instead of waiting on condvar: waited {waited:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(350),
-            "leader did not wake promptly when active_writers dropped to 0: elapsed {elapsed:?}"
-        );
-
-        // Part 3: With `window = 50 ms` and the queued second `WriteTxn` held
-        // for `250 ms` before aborting, the deadline cap fires at ~50 ms even
-        // though `active_writers == 1` stays held, so the leader enters
-        // `flush_now` and waits ~200 ms on `writer_gate`.
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(50));
-        let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-        let holder = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                std::thread::sleep(Duration::from_millis(250));
-                txn2.abort().unwrap();
-            })
-        };
-        let poll_deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < poll_deadline, "second writer never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let (_, waited_cap) = metered_writer_wait(|| {
-            txn1.commit().unwrap();
-        });
-        holder.join().unwrap();
-        assert!(
-            waited_cap >= Duration::from_millis(100),
-            "deadline cap did not fire while active_writers == 1 remained held: waited {waited_cap:?}"
-        );
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn adaptive_coalescer_solo_writes_commit_inline_without_barrier_flush() {
-        use bson::doc;
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("kimmy.redb");
-        let engine = Engine::open(&path).unwrap();
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
-
-        let durability = WriterHolder::Durability.slot();
-        let holds_before = engine.writer_hold().count[durability];
-        let fsyncs_before = engine.fsyncs();
-        let grouped_before = engine.grouped_commits();
-        let flush_starts_before = engine.flush_starts.load(Ordering::SeqCst);
-
-        let started = Instant::now();
-        for i in 0..10i64 {
-            engine.insert(&coll, doc! {"_id": i}).unwrap();
-        }
-        let elapsed = started.elapsed();
-
-        assert!(elapsed < Duration::from_millis(350), "solo writes slept: {elapsed:?}");
-        assert_eq!(engine.fsyncs() - fsyncs_before, 10, "one inline fsync per solo commit");
-        assert_eq!(engine.grouped_commits() - grouped_before, 0, "solo commits did not wait");
-        assert_eq!(
-            engine.writer_hold().count[durability] - holds_before,
-            0,
-            "zero synthetic META barrier holds for solo writes"
-        );
-        assert_eq!(
-            engine.flush_starts.load(Ordering::SeqCst) - flush_starts_before,
-            0,
-            "solo inline commits do not start barrier flushes"
-        );
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-
-        drop(engine);
-        let reopened = Engine::open(&path).unwrap();
-        let coll = reopened.get_collection("app", "c").unwrap();
-        assert_eq!(reopened.count(&coll, crate::WalkScope::Request).unwrap(), 10);
-    }
-
-    #[test]
-    fn adaptive_coalescer_wave_tail_flushes_inline_and_wakes_waiters() {
-        use bson::doc;
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("kimmy.redb");
-        let engine = Arc::new(Engine::open(&path).unwrap());
-        let coll = engine.create_collection("app", "c").unwrap();
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
-
-        // Hold `writer_gate` while 4 writers queue so the wave enters in lockstep:
-        // W1..W3 observe `active_writers > 1` (non-durable) and W4 observes
-        // `active_writers == 1`, flushing W1..W4 inline with zero META transactions.
-        let hold = engine.hold_writer(WriterHolder::Bulk);
-        let mut handles = Vec::new();
-        for i in 0..4i64 {
-            let (engine, coll) = (Arc::clone(&engine), coll.clone());
-            handles.push(std::thread::spawn(move || {
-                engine.insert(&coll, doc! {"_id": i}).unwrap();
-            }));
-        }
-        // Queued, and not only counted: a writer is counted before it queues, and one between the two would miss the wave.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.combiner().queued_ops() < 4 {
-            assert!(Instant::now() < deadline, "all 4 writers never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        let durability = WriterHolder::Durability.slot();
-        let holds_before = engine.writer_hold().count[durability];
-        let fsyncs_before = engine.fsyncs();
-        let commits_before = engine.commits();
-        let grouped_before = engine.grouped_commits();
-
-        let started = Instant::now();
-        drop(hold);
-        for h in handles {
-            h.join().unwrap();
-        }
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < Duration::from_millis(350),
-            "wave slept instead of draining: {elapsed:?}"
-        );
-        assert_eq!(engine.commits() - commits_before, 4);
-        assert_eq!(engine.fsyncs() - fsyncs_before, 1, "wave tail synced all 4 commits in 1 fsync");
-        assert_eq!(
-            engine.grouped_commits() - grouped_before,
-            3,
-            "W1..W3 skipped their own fsync and rode W4's inline flush"
-        );
-        assert_eq!(
-            engine.writer_hold().count[durability] - holds_before,
-            0,
-            "wave drained via inline commit with zero synthetic META holds"
-        );
-        assert_eq!(engine.durability_violations.load(Ordering::SeqCst), 0);
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-
-        // Verify a follow-up solo write after the wave also stays inline with zero META holds.
-        engine.insert(&coll, doc! {"_id": 99}).unwrap();
-        assert_eq!(engine.fsyncs() - fsyncs_before, 2);
-        assert_eq!(engine.grouped_commits() - grouped_before, 3);
-        assert_eq!(engine.writer_hold().count[durability] - holds_before, 0);
-
-        drop(engine);
-        let reopened = Engine::open(&path).unwrap();
-        let coll = reopened.get_collection("app", "c").unwrap();
-        assert_eq!(reopened.count(&coll, crate::WalkScope::Request).unwrap(), 5);
-    }
-
-    #[test]
-    fn adaptive_coalescer_leader_flush_now_skips_when_inline_writer_wins_gate() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(40));
-
-        let durability = WriterHolder::Durability.slot();
-        let holds_before = engine.writer_hold().count[durability];
-        let fsyncs_before = engine.fsyncs();
-
-        // W1 holds `writer_gate` while W2 queues (`active_writers == 2`).
-        let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-        let w2 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                // Hold the gate well past W1's 40 ms cap so W1 enters `flush_now`
-                // and blocks on `writer_gate`, then commit W2 inline carrying W1.
-                std::thread::sleep(Duration::from_millis(150));
-                txn2.commit().unwrap();
-            })
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < deadline, "W2 never queued on writer_gate");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        // W1 commits non-durably, becomes leader, hits its 40 ms deadline cap,
-        // blocks in `flush_now` waiting for `writer_gate`, and once W2 commits
-        // inline and releases `writer_gate`, W1 sees `c.issued <= c.flushed`
-        // and skips opening a redundant META transaction.
-        let (_, w1_waited) = metered_writer_wait(|| {
-            txn1.commit().unwrap();
-        });
-        w2.join().unwrap();
-
-        assert!(
-            w1_waited >= Duration::from_millis(60),
-            "premise: W1 did not block in flush_now behind W2: waited {w1_waited:?}"
-        );
-        assert_eq!(
-            engine.fsyncs() - fsyncs_before,
-            1,
-            "flush_now skipped the redundant META fsync after W2 flushed inline"
-        );
-        assert_eq!(
-            engine.writer_hold().count[durability] - holds_before,
-            0,
-            "zero WriterHolder::Durability holds when flush_now returns early"
-        );
-        assert_eq!(engine.durability_violations.load(Ordering::SeqCst), 0);
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn adaptive_coalescer_failed_inline_tail_does_not_mark_earlier_waiter_flushed() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        // Part A: Tail writer aborts without committing. W1 must not be marked
-        // flushed; it wakes when `active_writers` drops `1 -> 0` and flushes
-        // via `flush_now`, making W1's write durable.
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("kimmy.redb");
-            let engine = Arc::new(Engine::open(&path).unwrap());
-            engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
-
-            let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-            {
-                let mut meta = txn1.open_table(tables::META).unwrap();
-                meta.insert("test_inline_tail_abort", b"durable".as_slice()).unwrap();
-            }
-            let w2 = {
-                let engine = Arc::clone(&engine);
-                std::thread::spawn(move || {
-                    let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                    std::thread::sleep(Duration::from_millis(20));
-                    txn2.abort().unwrap();
-                })
-            };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while engine.active_writers.load(Ordering::Acquire) < 2 {
-                assert!(Instant::now() < deadline, "W2 never queued");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-
-            let durability = WriterHolder::Durability.slot();
-            let holds_before = engine.writer_hold().count[durability];
-            let fsyncs_before = engine.fsyncs();
-            let started = Instant::now();
-            txn1.commit().unwrap();
-            w2.join().unwrap();
-
-            assert!(
-                started.elapsed() < Duration::from_millis(350),
-                "W1 slept window after W2 abort"
-            );
-            assert_eq!(engine.fsyncs() - fsyncs_before, 1);
-            assert_eq!(engine.writer_hold().count[durability] - holds_before, 1);
-            assert_eq!(engine.durability_violations.load(Ordering::SeqCst), 0);
-            assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-
-            drop(engine);
-            let reopened = Engine::open(&path).unwrap();
-            let read_txn = reopened.db.begin_read().unwrap();
-            let meta = read_txn.open_table(tables::META).unwrap();
-            assert_eq!(
-                meta.get("test_inline_tail_abort").unwrap().map(|v| v.value().to_vec()),
-                Some(b"durable".to_vec())
-            );
-        }
-
-        // Part B: Tail writer's inline `Durability::Immediate` commit fails on
-        // `sync_data` while W1 waits on an earlier non-durable ticket. W1 must
-        // NOT be marked flushed; it wakes when W2 releases, observes the
-        // latched storage failure, and returns `OutcomeUnknown` promptly.
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-            let coll = engine.create_collection("app", "c").unwrap();
-            grow_the_file_beyond_what_two_commits_need(&engine, &coll);
-            engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
-
-            let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-            let (w2_tx, w2_rx) = std::sync::mpsc::channel();
-            let w2 = {
-                let engine = Arc::clone(&engine);
-                std::thread::spawn(move || {
-                    let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                    // Armed only after W1 has already committed non-durably and
-                    // released `writer_gate`, so the failure hits W2's inline sync.
-                    assert!(engine.arm_test_storage_failure("sync_data"));
-                    w2_tx.send(txn2.commit()).unwrap();
-                })
-            };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while engine.active_writers.load(Ordering::Acquire) < 2 {
-                assert!(Instant::now() < deadline, "W2 never queued");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-
-            let w1_res = txn1.commit();
-            let w2_res = w2_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("W2 never returned from failed inline commit");
-            w2.join().unwrap();
-
-            assert!(
-                matches!(w2_res, Err(StorageError::OutcomeUnknown(_))),
-                "W2 failed on inline sync_data: {w2_res:?}"
-            );
-            assert!(
-                matches!(w1_res, Err(StorageError::OutcomeUnknown(_))),
-                "W1 must fail with OutcomeUnknown instead of being falsely marked flushed: {w1_res:?}"
-            );
-            assert_eq!(engine.storage_failed().expect("failure latched").call, "sync_data");
-            assert_eq!(engine.coalescer.lock().as_ref().unwrap().flushed, 0);
-            assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
-        }
-    }
-
-    #[test]
-    fn adaptive_coalescer_sustained_concurrency_still_flushes_at_window_cap() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
-        engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(40));
-
-        let durability = WriterHolder::Durability.slot();
-        let holds_before = engine.writer_hold().count[durability];
-        let fsyncs_before = engine.fsyncs();
-        let grouped_before = engine.grouped_commits();
-
-        // Keep `active_writers > 1` throughout W1's 40 ms cap so W1's deadline
-        // fires and `flush_now` groups W1..W3 in one barrier META flush ahead
-        // of W4 (queued behind W1 in the fair `writer_gate` queue).
-        let (w1_open_tx, w1_open_rx) = std::sync::mpsc::channel();
-        let (w1_go_tx, w1_go_rx) = std::sync::mpsc::channel();
-        let (w2_got_gate_tx, w2_got_gate_rx) = std::sync::mpsc::channel();
-        let (w4_queued_tx, w4_queued_rx) = std::sync::mpsc::channel();
-
-        let w1 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn1 = engine.begin_write(WriterHolder::Write).unwrap();
-                w1_open_tx.send(()).unwrap();
-                w1_go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                txn1.commit().unwrap();
-            })
-        };
-        w1_open_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        // Spawn only W2 while W1 holds the gate so W2 is guaranteed to take
-        // `writer_gate` next (`active_writers == 2` when W1 commits).
-        let w2 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn2 = engine.begin_write(WriterHolder::Write).unwrap();
-                w2_got_gate_tx.send(()).unwrap();
-                // Wait past W1's 40 ms cap and until W4 is parked behind W1.
-                w4_queued_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                txn2.commit().unwrap();
-            })
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < deadline, "W2 never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        w1_go_tx.send(()).unwrap();
-        // Wait until W2 actually holds `writer_gate`, then spawn W3 so W3
-        // queues ahead of W1's `flush_now` (before W1's 40 ms cap expires).
-        w2_got_gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        let w3 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn3 = engine.begin_write(WriterHolder::Write).unwrap();
-                // Hold past GateGuard's 1 ms hand-over threshold so releasing
-                // `writer_gate` hands off fairly to W1's `flush_now` instead
-                // of letting W4 barge ahead.
-                std::thread::sleep(Duration::from_millis(5));
-                txn3.commit().unwrap();
-            })
-        };
-        while engine.active_writers.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < deadline, "W3 never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        // Sleep past W1's 40 ms cap so W1 enters `flush_now` and parks behind
-        // W3 on `writer_gate` before W4 is spawned.
-        std::thread::sleep(Duration::from_millis(80));
-
-        let w4 = {
-            let engine = Arc::clone(&engine);
-            std::thread::spawn(move || {
-                let txn4 = engine.begin_write(WriterHolder::Write).unwrap();
-                txn4.commit().unwrap();
-            })
-        };
-        while engine.active_writers.load(Ordering::Acquire) < 3 {
-            assert!(Instant::now() < deadline, "W4 never queued");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // Give W4 a moment to enter `writer_gate.lock()` behind W1 before W2 releases.
-        std::thread::sleep(Duration::from_millis(10));
-        w4_queued_tx.send(()).unwrap();
-
-        w1.join().unwrap();
-        w2.join().unwrap();
-        w3.join().unwrap();
-        w4.join().unwrap();
-
-        assert!(
-            engine.writer_hold().count[durability] - holds_before >= 1,
-            "deadline cap under sustained concurrency must run a barrier META flush"
-        );
-        assert_eq!(engine.grouped_commits() - grouped_before, 3, "W1..W3 waited on the barrier");
-        assert_eq!(
-            engine.fsyncs() - fsyncs_before,
-            2,
-            "1 barrier flush covering W1..W3 plus 1 inline flush for W4"
-        );
-        assert_eq!(engine.durability_violations.load(Ordering::SeqCst), 0);
-        assert_eq!(engine.active_writers.load(Ordering::Acquire), 0);
     }
 
     #[cfg(feature = "cache-metrics")]
@@ -15995,31 +14003,79 @@ mod tests {
         reopened.get(&coll, &kimmy_core::DocId::Int64(id)).unwrap().is_some()
     }
 
+    const SCRATCH: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("scratch");
+
+    /// A commit of one row that is a barrier, because the commit log has no number for its table: it is committed
+    /// durably to the database file.
+    fn a_barrier(engine: &Engine, row: u64) -> Result<()> {
+        let txn = engine.begin_write(WriterHolder::Write)?;
+        txn.open_table(SCRATCH)?.insert(row, b"a row".as_slice())?;
+        txn.commit()
+    }
+
+    /// Whether the row of [`a_barrier`] is there after the file is reopened (and repaired).
+    fn barrier_after_reopen(path: &std::path::Path, row: u64) -> bool {
+        let reopened = Engine::open(path).unwrap();
+        let txn = reopened.db.begin_read().unwrap();
+        txn.open_table(SCRATCH).is_ok_and(|table| table.get(row).unwrap().is_some())
+    }
+
+    /// redb syncs the file when a commit GROWS it, inside the commit and before the commit's first write, and a write that
+    /// fails after that sync is rightly unknown: the failing commit has itself synced. Where a store's file size runs out
+    /// depends on what the store holds (the tables a fresh store creates, the rows a creation writes), so a test of what
+    /// one commit does starts from a file that has grown: barriers, until one leaves the file's length as it was.
+    fn until_a_barrier_fits(engine: &Engine, path: &std::path::Path) {
+        let length = || std::fs::metadata(path).unwrap().len();
+        for row in 100..200 {
+            let before = length();
+            a_barrier(engine, row).unwrap();
+            if length() == before {
+                return;
+            }
+        }
+        panic!("premise: a barrier fits into the file");
+    }
+
     #[test]
-    fn a_commit_whose_fsync_fails_is_outcome_unknown_and_is_there_after_the_repair() {
+    fn a_commit_whose_append_fails_is_outcome_unknown_and_is_seen_by_nobody() {
         use bson::doc;
         let (engine, coll, _dir, path) = engine_with_collection();
-        assert!(engine.arm_test_storage_failure("sync_data"));
+        assert!(engine.arm_test_storage_failure("wal_write"));
         let failed = engine.insert(&coll, doc! {"_id": 1}).unwrap_err();
+        assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
+        assert_eq!(engine.storage_failed().unwrap().call, "wal_write");
+        assert!(engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().is_none());
+        assert!(engine.insert(&coll, doc! {"_id": 2}).is_err(), "and no commit follows it");
+        drop(engine);
+        // The injection answers EIO in place of the write.
+        assert!(!present_after_reopen(&path, 1));
+    }
+
+    #[test]
+    fn a_barrier_whose_fsync_fails_is_outcome_unknown_and_is_there_after_the_repair() {
+        let (engine, _coll, _dir, path) = engine_with_collection();
+        until_a_barrier_fits(&engine, &path);
+        assert!(engine.arm_test_storage_failure("sync_data"));
+        let failed = a_barrier(&engine, 1).unwrap_err();
         assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
         assert_eq!(engine.storage_failed().unwrap().call, "sync_data");
         drop(engine);
         // The injection answers EIO in place of the fsync, and the pages
         // are in the OS's cache, so this shows the classification and the
         // repair, not what a real failed fsync does to the platter.
-        assert!(present_after_reopen(&path, 1), "the \"failed\" write is there");
+        assert!(barrier_after_reopen(&path, 1), "the \"failed\" write is there");
     }
 
     #[test]
-    fn a_commit_whose_first_write_fails_is_a_plain_failure_and_is_absent() {
-        use bson::doc;
-        let (engine, coll, _dir, path) = engine_with_collection();
+    fn a_barrier_whose_first_write_fails_is_a_plain_failure_and_is_absent() {
+        let (engine, _coll, _dir, path) = engine_with_collection();
+        until_a_barrier_fits(&engine, &path);
         assert!(engine.arm_test_storage_failure("write"));
-        let failed = engine.insert(&coll, doc! {"_id": 1}).unwrap_err();
+        let failed = a_barrier(&engine, 1).unwrap_err();
         assert!(!matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
         assert_eq!(engine.storage_failed().unwrap().call, "write");
         drop(engine);
-        assert!(!present_after_reopen(&path, 1));
+        assert!(!barrier_after_reopen(&path, 1));
     }
 
     #[test]
@@ -16041,9 +14097,7 @@ mod tests {
         // though the commit is durable. Classified by phase, it is unknown.
         // Commit N frees the tail (a scratch table outside the oplog, which
         // would otherwise keep a document's bytes); commit N+1 shrinks.
-        use bson::doc;
-        const SCRATCH: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("scratch");
-        let (engine, coll, _dir, _path) = engine_with_collection();
+        let (engine, _coll, _dir, _path) = engine_with_collection();
         let txn = engine.begin_write(WriterHolder::Write).unwrap();
         {
             let mut table = txn.open_table(SCRATCH).unwrap();
@@ -16058,7 +14112,7 @@ mod tests {
         txn.commit().unwrap();
         let before = engine.storage_bytes();
         assert!(engine.arm_test_storage_failure("set_len"));
-        let failed = engine.insert(&coll, doc! {"_id": 1}).unwrap_err();
+        let failed = a_barrier(&engine, 1).unwrap_err();
         assert_eq!(engine.storage_failed().unwrap().call, "set_len", "premise: it shrank");
         assert!(before > 16 << 20, "premise: the tail was large and free");
         assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
@@ -16070,8 +14124,6 @@ mod tests {
         // released, reading the freed-pages table to do it, and that step's
         // error is the commit's too. With a cache too small to hold that
         // table, the read goes to the file.
-        use bson::doc;
-        const SCRATCH: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("scratch");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         {
@@ -16087,14 +14139,13 @@ mod tests {
             txn.commit().unwrap();
         }
         let engine = Engine::open_with_cache(&path, Some(16 * 1024)).unwrap();
-        let coll = engine.get_collection("app", "c").unwrap();
         let txn = engine.begin_write(WriterHolder::Write).unwrap();
         txn.delete_table(SCRATCH).unwrap();
         txn.commit().unwrap();
         assert!(engine.arm_test_storage_failure("read@after-sync"));
         let mut failed = None;
-        for id in 1..6i64 {
-            if let Err(e) = engine.insert(&coll, doc! {"_id": id}) {
+        for row in 1..6 {
+            if let Err(e) = a_barrier(&engine, row) {
                 failed = Some(e);
                 break;
             }
@@ -16105,38 +14156,16 @@ mod tests {
     }
 
     #[test]
-    fn a_coalesced_commit_whose_flush_fails_is_outcome_unknown() {
-        use bson::doc;
-        let (engine, coll, _dir, _path) = engine_with_collection();
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(1));
-        assert!(engine.arm_test_storage_failure("sync_data"));
-        let failed = engine.insert(&coll, doc! {"_id": 1}).unwrap_err();
-        assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
-    }
-
-    #[test]
     fn a_sync_in_one_commit_does_not_make_the_next_commits_failure_unknown() {
-        use bson::doc;
-        let (engine, coll, _dir, path) = engine_with_collection();
-        // redb syncs the file when a commit GROWS it, inside the commit and before the commit's first write, and a write that fails after
-        // that sync is rightly unknown: the failing commit has itself synced. Where a store's first file size runs out depends on what
-        // the store holds (the tables a fresh store creates, the rows a creation writes), so the test does not depend on it: it starts
-        // from a file that has grown, writing until a commit leaves the file's length as it was.
-        let length = || std::fs::metadata(&path).unwrap().len();
-        for id in 100..200i64 {
-            let before = length();
-            engine.insert(&coll, doc! {"_id": id}).unwrap();
-            if length() == before {
-                break;
-            }
-        }
+        let (engine, _coll, _dir, path) = engine_with_collection();
+        until_a_barrier_fits(&engine, &path);
         let fsyncs = engine.fsyncs();
-        engine.insert(&coll, doc! {"_id": 1}).unwrap();
+        a_barrier(&engine, 1).unwrap();
         assert_eq!(engine.fsyncs(), fsyncs + 1, "premise: that commit synced");
         assert!(engine.arm_test_storage_failure("write"));
         let syncs = || crate::hold_meter::test_hooks::BACKEND_CALLS.with(|c| c.get())[2];
         let before = syncs();
-        let failed = engine.insert(&coll, doc! {"_id": 2}).unwrap_err();
+        let failed = a_barrier(&engine, 2).unwrap_err();
         assert_eq!(
             syncs(),
             before,
@@ -16148,13 +14177,13 @@ mod tests {
 
     /// The growth's own sync, inside the commit: redb lengthens the file and syncs it from inside page allocation, with the commit's pages
     /// still buffered (`grow`, redb 4.6.0). A client write whose commit does that and whose sync fails is UNKNOWN, since a sync was attempted in
-    /// the commit, and nothing of the commit has been written: the write is ABSENT after the reopen, and the store opens clean.
+    /// the commit. The commit log has the write by then, so it is THERE after the reopen, and the store opens clean.
     ///
     /// Where a store's file runs out depends on what it holds, so the test does not name a document: a scratch store is filled in the same
     /// way until a write's commit grows the file by itself (a growth counted inside the commit), and a second store, filled the same way
     /// (pages are the same size whatever the stamps and ids the stores hold), is armed for that one write.
     #[test]
-    fn a_growth_inside_a_client_commit_whose_sync_fails_is_unknown_and_leaves_the_write_absent() {
+    fn a_growth_inside_a_client_commit_whose_sync_fails_is_unknown_and_the_write_is_there_after() {
         use bson::doc;
         let grows = || crate::hold_meter::test_hooks::GROWS_IN_COMMIT.with(|c| c.get());
         let fill = |id: i64| doc! {"_id": id, "pad": "x".repeat(200)};
@@ -16184,11 +14213,17 @@ mod tests {
         );
         drop(coll);
         drop(engine);
-        assert!(!present_after_reopen(&path, scratch), "the write whose growth failed is absent");
+        assert!(
+            present_after_reopen(&path, scratch),
+            "the write whose growth failed is in the log"
+        );
         // and the store opens clean, with every earlier write in it
         let reopened = Engine::open(&path).unwrap();
         let coll = reopened.get_collection("app", "c").unwrap();
-        assert_eq!(reopened.count(&coll, crate::walk::WalkScope::Request).unwrap(), scratch as u64);
+        assert_eq!(
+            reopened.count(&coll, crate::walk::WalkScope::Request).unwrap(),
+            scratch as u64 + 1
+        );
     }
 
     /// The same growth in the BODY of the transaction, before the commit begins: nothing of the transaction is written, so the failure is a
@@ -16246,10 +14281,10 @@ mod tests {
     }
 
     #[test]
-    fn a_write_whose_fsync_fails_while_another_threads_failure_is_reported_is_outcome_unknown() {
+    fn a_write_whose_append_fails_while_another_threads_failure_is_reported_is_outcome_unknown() {
         // The first I/O error hits a reader, whose thread runs the reaction
         // (ADR-188) and has not yet stopped the process. Until it does, redb
-        // has not seen that error, and a write goes on: if its own fsync then
+        // has not seen that error, and a write goes on: if its own append then
         // fails, it is answered, and it must be answered as unknown.
         use bson::doc;
         let dir = tempfile::tempdir().unwrap();
@@ -16264,11 +14299,6 @@ mod tests {
         // A cache far smaller than the collection, so a walk reads the file.
         let engine = Arc::new(Engine::open_with_cache(&path, Some(64 * 1024)).unwrap());
         let coll = engine.get_collection("app", "c").unwrap();
-        // A write first, so the file has the room the armed one needs: a write that has to grow
-        // the file syncs for the new length before it commits, and an injected failure there
-        // is a failure before the commit, which is answered as a failure and not as unknown.
-        // Whether the file has room depends on where the last page of the store landed.
-        engine.insert(&coll, doc! {"_id": 99_998}).unwrap();
         let (reporting, reported) = std::sync::mpsc::channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = parking_lot::Mutex::new(released);
@@ -16287,7 +14317,7 @@ mod tests {
         reported
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("premise: the reader's read failed first and the reaction is running");
-        assert!(engine.arm_test_storage_failure("sync_data"));
+        assert!(engine.arm_test_storage_failure("wal_write"));
         let failed = engine.insert(&coll, doc! {"_id": 99_999}).unwrap_err();
         release.send(()).unwrap();
         let _ = reader.join();
@@ -16298,15 +14328,15 @@ mod tests {
     fn the_write_target_fails_only_a_client_writes_commit() {
         use bson::doc;
         let (engine, coll, _dir, _path) = engine_with_collection();
-        assert!(engine.arm_test_storage_failure("sync_data@write"));
-        assert!(!engine.arm_test_storage_failure("sync_data@nowhere"), "an unknown target");
-        assert!(engine.arm_test_storage_failure("sync_data@write"));
+        assert!(engine.arm_test_storage_failure("wal_write@write"));
+        assert!(!engine.arm_test_storage_failure("wal_write@nowhere"), "an unknown target");
+        assert!(engine.arm_test_storage_failure("wal_write@write"));
         // A commit held as something else passes the armed switch by.
         engine.create_collection("app", "other").unwrap();
         assert!(engine.storage_failed().is_none(), "not a client write's commit");
         let failed = engine.insert(&coll, doc! {"_id": 1}).unwrap_err();
         assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
-        assert_eq!(engine.storage_failed().unwrap().call, "sync_data");
+        assert_eq!(engine.storage_failed().unwrap().call, "wal_write");
     }
 
     #[test]
@@ -16648,14 +14678,12 @@ mod tests {
         assert_eq!(rows_under(&restarted, coll.id), owed, "the rows wait for the purger");
     }
 
-    /// The barrier's own flush holds the writer without opening a counted
-    /// transaction, so it was the one hold nothing measured at all
-    /// (ADR-159). Under `coalesced` it is a holder like any other.
+    /// A checkpoint holds the writer without opening a counted transaction,
+    /// and is a holder like any other (ADR-159).
     #[test]
-    fn the_barrier_flush_is_a_holder_rather_than_an_unmeasured_hold() {
+    fn a_checkpoint_is_a_holder_rather_than_an_unmeasured_hold() {
         use bson::doc;
         let (engine, _dir) = engine();
-        engine.set_durability_fixed_window(std::time::Duration::from_millis(5));
         let coll = engine.create_collection("app", "c").unwrap();
 
         let durability = WriterHolder::Durability.slot();
@@ -16663,9 +14691,12 @@ mod tests {
         for i in 0..5i64 {
             engine.insert(&coll, doc! {"_id": i}).unwrap();
         }
-        assert!(
-            engine.writer_hold().count[durability] > before,
-            "a shared flush held the writer and said so"
+        assert_eq!(engine.writer_hold().count[durability], before, "premise: no write is one");
+        assert!(engine.checkpoint().unwrap(), "premise: a checkpoint was made");
+        assert_eq!(
+            engine.writer_hold().count[durability],
+            before + 1,
+            "a checkpoint held the writer and said so"
         );
     }
 
@@ -17096,12 +15127,10 @@ mod tests {
         engine.begin_write(WriterHolder::Write).unwrap().commit().unwrap();
         engine.begin_write(WriterHolder::Write).unwrap().abort().unwrap();
         drop(engine.begin_write(WriterHolder::Write).unwrap());
-        // The coalescing barrier's leader takes the writer for its own flush.
-        engine.set_durability_fixed_window(Duration::from_millis(2));
+        // A checkpoint takes the writer for itself.
         engine.insert(&coll, bson::doc! { "_id": 1 }).unwrap();
         engine.insert(&coll, bson::doc! { "_id": 2 }).unwrap();
-        let flushes = engine.flush_starts.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(flushes >= 1, "premise: the barrier's leader took the writer: {flushes}");
+        assert!(engine.checkpoint().unwrap(), "premise: a checkpoint took the writer");
         // These two let go of the writer with no hold built on it.
         assert!(engine.close_writes(Duration::from_secs(5)), "premise: the writes are closed");
         let refused = engine.insert(&coll, bson::doc! { "_id": 3 });
@@ -17462,9 +15491,7 @@ mod repairs_at_open {
         let path = dir.path().join("kimmy.redb");
         let engine = Engine::open(&live).unwrap();
         fill(&engine);
-        std::fs::copy(&live, &path).unwrap();
-        std::fs::copy(crate::format::sidecar_path(&live), crate::format::sidecar_path(&path))
-            .unwrap();
+        crate::faults::copy_a_live_store(&live, &path);
         drop(engine);
         (dir, path)
     }
@@ -17495,23 +15522,40 @@ mod repairs_at_open {
         assert!(b, "the latest commit was kept");
     }
 
-    /// The latest commit damaged, on a store that was not closed: redb's open
-    /// rolls it back, which used to be silent.
-    #[test]
-    fn a_repair_that_rolls_back_the_latest_commit_says_so() {
-        let (_dir, path) = an_unclean_store();
-        let mut bytes = std::fs::read(&path).unwrap();
+    /// Flip a bit in every copy of `marker` in the file.
+    fn damage(path: &Path, marker: &str) {
+        let mut bytes = std::fs::read(path).unwrap();
         let at: Vec<usize> = bytes
-            .windows(LATEST.len())
+            .windows(marker.len())
             .enumerate()
-            .filter(|(_, w)| *w == LATEST.as_bytes())
+            .filter(|(_, w)| *w == marker.as_bytes())
             .map(|(i, _)| i)
             .collect();
-        assert!(!at.is_empty());
+        assert!(!at.is_empty(), "premise: the file holds it");
         for i in at {
             bytes[i + 16] ^= 1;
         }
-        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    /// The latest commit damaged, on a store that was not closed and needs no commit log: redb's open
+    /// rolls it back, which used to be silent.
+    #[test]
+    fn a_repair_that_rolls_back_the_latest_commit_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, path) = (dir.path().join("live.redb"), dir.path().join("kimmy.redb"));
+        let engine = Engine::open(&live).unwrap();
+        fill(&engine);
+        drop(engine);
+        // A commit that no engine made, so that no log has it.
+        const ROUND: &str = "round-marker-0123456789-abcdefghijklmnopqrstuvwxyz-end";
+        #[allow(clippy::disallowed_methods)]
+        let db = redb::Database::open(&live).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(crate::tables::META).unwrap().insert("test", ROUND.as_bytes()).unwrap();
+        txn.commit().unwrap();
+        crate::faults::copy_a_live_store(&live, &path);
+        damage(&path, ROUND);
         let (logs, repairs, b) = open_logged(&path);
         assert_eq!(repairs, RepairsAtOpen { kept: 0, rolled_back: 1 });
         let line = logs
@@ -17519,7 +15563,25 @@ mod repairs_at_open {
             .find(|l| l.contains("database repaired after an unclean stop"))
             .unwrap_or_else(|| panic!("no repair line: {logs}"));
         assert!(line.contains("WARN") && line.contains("rolled_back=true"), "{line}");
-        assert!(line.contains("rolling back its latest commit"), "{line}");
-        assert!(!b, "the rolled-back commit's document is gone");
+        assert!(logs.contains("the repair rolled back the latest commit"), "{logs}");
+        assert!(b, "what was committed before it is there");
+    }
+
+    /// The same damage to a store whose commit log still holds what redb rolls back: nothing is lost, and the metric says
+    /// so.
+    #[test]
+    fn what_a_repair_rolls_back_is_applied_from_the_commit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, path) = (dir.path().join("live.redb"), dir.path().join("kimmy.redb"));
+        let engine = Engine::open(&live).unwrap();
+        fill(&engine);
+        assert!(engine.checkpoint().unwrap(), "premise: the file holds everything");
+        crate::faults::copy_a_live_store(&live, &path);
+        drop(engine);
+        damage(&path, LATEST);
+        let (logs, repairs, b) = open_logged(&path);
+        assert!(logs.contains("rolled_back=true"), "premise: redb rolled one back: {logs}");
+        assert!(b, "CLAIM: the document of the commit rolled back is there");
+        assert_eq!(repairs, RepairsAtOpen { kept: 1, rolled_back: 0 });
     }
 }

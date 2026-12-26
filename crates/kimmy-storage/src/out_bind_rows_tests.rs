@@ -620,13 +620,12 @@ fn a_restart_between_staging_and_the_bind_abandons_the_stage_of_a_target_that_di
 fn crash_image(e: &Engine, into: &std::path::Path) -> Engine {
     let live = e.path().to_path_buf();
     let copy = into.join("kimmy.redb");
-    std::fs::copy(&live, &copy).unwrap();
-    std::fs::copy(crate::format::sidecar_path(&live), crate::format::sidecar_path(&copy)).unwrap();
+    crate::faults::copy_a_live_store(&live, &copy);
     Engine::open(&copy).unwrap()
 }
 
-/// The abandon a refused bind mints is flushed before the answer: the store as a crash would leave it, copied the moment the bind
-/// returns, holds it, though the class is the coalescing one and a flush is waited for only by a commit that asks.
+/// The abandon a refused bind mints is durable before the answer: the store as a crash would leave it, copied the moment the bind
+/// returns, holds it, in the coalescing class too.
 #[test]
 fn the_abandon_a_refused_bind_makes_is_on_the_disk_when_it_answers() {
     let (e, _dir) = engine();

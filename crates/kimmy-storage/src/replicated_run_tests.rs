@@ -303,6 +303,8 @@ fn rows(engine: &Engine) -> BTreeMap<&'static str, Vec<String>> {
                 let (key, value) = row.unwrap();
                 format!("{:?} => {:?}", key.value(), value.value())
             });
+            // The number of the commit and the run of the log are of the store and not of what was applied.
+            let rows = rows.filter(|row| !row.starts_with("\"wal_"));
             held.insert(stringify!($table), rows.collect());
         )+};
     }

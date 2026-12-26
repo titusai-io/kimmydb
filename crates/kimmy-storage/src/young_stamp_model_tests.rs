@@ -1131,6 +1131,7 @@ impl Cluster {
         let path = self.members[m].path.clone();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(crate::format::sidecar_path(&path));
+        let _ = std::fs::remove_dir_all(crate::commit_log::directory(&path));
     }
 
     fn horizons(&self) -> String {

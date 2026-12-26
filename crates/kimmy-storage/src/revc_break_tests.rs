@@ -1354,6 +1354,7 @@ fn random_history(seed: u64, steps: usize) -> Seen {
                         let path = path_of(&members[m].dir);
                         std::fs::remove_file(&path).unwrap();
                         let _ = std::fs::remove_file(crate::format::sidecar_path(&path));
+                        std::fs::remove_dir_all(crate::commit_log::directory(&path)).unwrap();
                         crate::backup::restore(&path, &mut backup.as_slice()).unwrap();
                         members[m].engine = Some(Engine::open(&path).unwrap());
                         seen.restores += 1;

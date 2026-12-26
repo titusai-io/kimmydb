@@ -19,7 +19,7 @@ use kimmy_storage::{Engine, RefusedKind, StorageError, WalkScope};
 
 /// What a refusal of an older schema must tell the operator, by the release that refuses it.
 const REFUSAL: &str =
-    "This build upgrades a store or backup that 0.68.x wrote (storage schema 16), and none older";
+    "This build upgrades a store or backup that 0.73.x wrote (storage schema 17), and none older";
 
 /// The bytes of the store and of its sidecar.
 fn bytes_of(path: &Path) -> (Vec<u8>, Vec<u8>) {

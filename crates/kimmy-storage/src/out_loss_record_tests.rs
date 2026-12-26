@@ -159,24 +159,6 @@ fn a_late_write_found_here_mints_one_record_in_effect_told_once_and_counted_at_t
     assert_ne!(Record::of_entry(&other).unwrap().key, held[0].key);
 }
 
-/// Paired, under `coalesced` durability: the commit of a finding transaction that minted a record flushes on its own, as every swap
-/// mint's does; one whose mint was suppressed (the record is held) waits at the barrier as any commit does.
-#[test]
-fn a_finding_transaction_that_minted_a_record_commits_with_its_own_flush() {
-    let (a, _da) = engine();
-    a.set_durability_fixed_window(std::time::Duration::from_millis(20));
-    let (grouped, flushes) = (a.grouped_commits(), a.fsyncs());
-    assert!(mint(&a, loss(identity(), lost(50))).is_some());
-    assert_eq!(a.grouped_commits(), grouped, "the mint's commit did not wait at the barrier");
-    assert_eq!(a.fsyncs(), flushes + 1, "it flushed on its own");
-    assert!(mint(&a, loss(identity(), lost(50))).is_none(), "premise: held, so not minted again");
-    assert_eq!(
-        a.grouped_commits(),
-        grouped + 1,
-        "a commit that minted nothing waits at the barrier"
-    );
-}
-
 /// Two members that find the same late write each mint a record of it; once each holds the other's in a window, each holds one record
 /// of that key in effect, of the same body, told once, and each serves a record of that key.
 #[test]

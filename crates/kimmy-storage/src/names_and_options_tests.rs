@@ -1835,7 +1835,7 @@ fn a_stop_after_the_creation_commits_leaves_the_collection_its_options_row() {
     let b = std::sync::Arc::new(Engine::open(&path).unwrap());
     let stopped = std::sync::Arc::clone(&b);
     crate::sync::race_hooks::at(crate::sync::race_hooks::Race::RestoreCreated, move || {
-        assert!(stopped.arm_test_storage_failure("write"), "premise: the stop is armed");
+        assert!(stopped.arm_test_storage_failure("wal_write"), "premise: the stop is armed");
     });
     let result = b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page);
     assert!(result.is_err(), "premise: a write after the creation failed: {result:?}");

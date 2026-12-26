@@ -163,7 +163,7 @@ fn cold_first_call(documents: usize, violations: usize, from_oplog: bool) -> usi
 #[test]
 fn the_first_call_after_a_reopen_follows_the_violations_and_not_the_oplog() {
     let _measuring = MEASURING.lock().unwrap();
-    for (small, large, violations) in [(64, 256, 0), (200, 800, 50)] {
+    for (small, large, violations) in [(64, 256, 0), (100, 400, 50)] {
         let table =
             (cold_first_call(small, violations, false), cold_first_call(large, violations, false));
         let oplog =

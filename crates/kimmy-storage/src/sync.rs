@@ -321,8 +321,8 @@ pub struct SyncOutcome {
     /// peer for the catching-up marker. Set only by `kimmy-cluster`'s `sync_once`.
     pub horizon_deferred: bool,
     /// How long applying this batch waited for the single writer, over
-    /// every time it took it (ADR-175): each run's transaction, each schema
-    /// change it recorded, and the shared flush a coalesced commit waits on.
+    /// every time it took it (ADR-175): each run's transaction, and each schema
+    /// change it recorded.
     /// Set by [`Engine::apply_peer_batch`]; zero on every other path.
     pub writer_wait: std::time::Duration,
 }
@@ -344,8 +344,8 @@ pub struct PullTiming {
     /// Waiting for the single writer while applying the batch:
     /// [`SyncOutcome::writer_wait`].
     pub wait: std::time::Duration,
-    /// Applying the batch, less `wait`: every entry's work, the commits, and
-    /// the fsync or the shared flush they wait on.
+    /// Applying the batch, less `wait`: every entry's work, and the commits with
+    /// what the disk takes for them.
     pub apply: std::time::Duration,
     /// Entries the window carried, whatever became of each.
     pub entries: usize,
@@ -709,16 +709,6 @@ pub(crate) fn after_attempt(
     budget.map(|(b, floor)| (ExamineBudget { time: b.time.saturating_sub(spent), ..b }, floor))
 }
 
-/// The state a window for a peer is read of (ADR-303).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ServedState {
-    /// Every commit in it is flushed, as in the vector this member is known by: a pull keeps nothing above that vector, so an
-    /// entry served from ahead of it is sent for nothing and asked for again.
-    Flushed,
-    /// For a replay of the peer's own writes ([`Engine::serve_replay_to_peer`]).
-    Newest,
-}
-
 impl Engine {
     /// Merge a batch a peer served in answer to `AskEntries`, and record what
     /// the batch proved about coverage.
@@ -1054,17 +1044,7 @@ impl Engine {
         scope: WalkScope,
     ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0);
-        self.entries_for_peer_counting(
-            from,
-            limit,
-            held,
-            marked,
-            scope,
-            &passed,
-            None,
-            None,
-            ServedState::Flushed,
-        )
+        self.entries_for_peer_counting(from, limit, held, marked, scope, &passed, None, None)
     }
 
     /// [`Self::entries_for_peer_holding`], ended by `budget` (ADR-194): a
@@ -1088,7 +1068,6 @@ impl Engine {
             &passed,
             Some(budget),
             Some(ServeWalk::Push),
-            ServedState::Flushed,
         )
     }
 
@@ -1105,17 +1084,7 @@ impl Engine {
         budget: ExamineBudget,
     ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0);
-        self.entries_for_peer_counting(
-            from,
-            limit,
-            held,
-            &[],
-            scope,
-            &passed,
-            Some(budget),
-            None,
-            ServedState::Flushed,
-        )
+        self.entries_for_peer_counting(from, limit, held, &[], scope, &passed, Some(budget), None)
     }
 
     /// [`Self::entries_for_peer_marked`], for a window this node is serving a
@@ -1135,31 +1104,6 @@ impl Engine {
         marked: &[MarkedRange],
         budget: Option<ExamineBudget>,
     ) -> Result<OplogWindow> {
-        self.serve_to_peer(from, limit, held, marked, budget, ServedState::Flushed)
-    }
-
-    /// [`Self::serve_entries_to_peer`] for a replay of the peer's own writes: of the newest state (ADR-303). The peer keeps
-    /// what it is served of its own and asks no more once told that this is all, so what this member shows and has not
-    /// flushed is among it.
-    pub fn serve_replay_to_peer(
-        &self,
-        from: Hlc,
-        limit: usize,
-        held: &VersionVector,
-        budget: ExamineBudget,
-    ) -> Result<OplogWindow> {
-        self.serve_to_peer(from, limit, Some(held), &[], Some(budget), ServedState::Newest)
-    }
-
-    fn serve_to_peer(
-        &self,
-        from: Hlc,
-        limit: usize,
-        held: Option<&VersionVector>,
-        marked: &[MarkedRange],
-        budget: Option<ExamineBudget>,
-        state: ServedState,
-    ) -> Result<OplogWindow> {
         let passed = std::cell::Cell::new(0u64);
         let walk = crate::hold_meter::Scope::walk();
         let walked_from = std::time::Instant::now();
@@ -1173,7 +1117,6 @@ impl Engine {
             &passed,
             budget,
             Some(ServeWalk::Serve),
-            state,
         );
         let walked = walked_from.elapsed();
         let (read, _) = walk.finish();
@@ -1214,7 +1157,6 @@ impl Engine {
         passed: &std::cell::Cell<u64>,
         budget: Option<ExamineBudget>,
         served: Option<ServeWalk>,
-        state: ServedState,
     ) -> Result<OplogWindow> {
         let marked = if held.is_some() { marked } else { &[] };
         let start = marked.iter().map(|span| span.from).fold(from, Hlc::min);
@@ -1236,10 +1178,7 @@ impl Engine {
             }
         };
 
-        let txn = match state {
-            ServedState::Flushed => self.consumer_read()?,
-            ServedState::Newest => self.newest_read()?,
-        };
+        let txn = self.consumer_read()?;
         let mut path = WalkPath::Linear;
         let mut budget = budget;
         if held.is_some() && !crate::watch::serve_walk_forced_linear() {
@@ -2029,16 +1968,11 @@ impl Engine {
     /// close. So every pending entry is reported regardless, the run's
     /// publishes go out in full, and the first error is returned afterwards.
     fn commit_run(&self, run: &mut Run<'_>) -> Result<()> {
-        let Some(mut txn) = run.txn.take() else {
+        let Some(txn) = run.txn.take() else {
             debug_assert!(run.pending.is_empty(), "applied entries without a transaction");
             debug_assert_eq!(run.released, 0, "released marks without a transaction");
             return Ok(());
         };
-        if (1..=SHOWN_EARLY_ENTRIES).contains(&run.pending.len())
-            && run.pending.iter().all(|p| p.violations.is_empty() && p.unkeyed.is_empty())
-        {
-            txn.show_early();
-        }
         txn.commit()?;
         if run.last {
             run.last_committed = true;
@@ -2488,10 +2422,6 @@ impl Memo {
         self.collections.remove(&id);
     }
 }
-
-/// The most document changes a window may apply and still be visible before it is flushed (ADR-303). A larger one is a
-/// member catching up, where no reader waits for one write and a flush of its own costs least.
-const SHOWN_EARLY_ENTRIES: usize = 64;
 
 /// A run of consecutive document entries sharing one transaction.
 ///
@@ -6399,38 +6329,6 @@ mod tests {
             DOCS,
             "every document arrives on a later round"
         );
-    }
-
-    #[test]
-    fn a_wait_at_the_shared_flush_is_metered_as_a_wait_for_the_writer() {
-        // ADR-175: under `coalesced` a commit lets go of the writer and waits
-        // for the shared flush, whose leader takes the writer again. A batch
-        // whose flush queues behind another holder has waited for the writer,
-        // and the meter must say so, not leave it to be read as applying.
-        let (e, _d) = engine();
-        let coll = e.create_collection("shop", "orders").unwrap();
-        e.set_durability_fixed_window(std::time::Duration::from_millis(300));
-
-        std::thread::scope(|scope| {
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let e = &e;
-            scope.spawn(move || {
-                // Take the writer while the leader sleeps out its window, and
-                // hold it well past the window's end.
-                started_rx.recv().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                let _hold = e.hold_writer(crate::engine::WriterHolder::Bulk);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-            });
-            let (_, waited) = crate::engine::metered_writer_wait(|| {
-                started_tx.send(()).unwrap();
-                e.insert(&coll, doc! { "_id": "flushed" }).unwrap();
-            });
-            assert!(
-                waited >= std::time::Duration::from_millis(300),
-                "the flush's leader queued behind the holder: waited {waited:?}"
-            );
-        });
     }
 
     #[test]

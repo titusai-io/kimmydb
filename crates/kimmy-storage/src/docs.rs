@@ -334,7 +334,7 @@ impl WriteScope<'_> {
 
     /// Note that this scope changed a shadow collection's vectors, so
     /// [`WriteTxn::commit`] bumps its generation immediately after `redb`
-    /// commits (before releasing `writer_gate` and before `wait_for_flush`).
+    /// commits (before releasing `writer_gate`).
     pub(crate) fn touch_vector_generation(&mut self, shadow: CollectionId) {
         self.txn.note_vector_generation(shadow);
     }
@@ -3377,7 +3377,7 @@ impl Engine {
     ) -> Result<Vec<OplogEntry>> {
         // Note: `vector_generation` for shadow collections was already bumped
         // inside `WriteTxn::commit()` immediately after redb committed (before
-        // releasing `writer_gate` and before `wait_for_flush`).
+        // releasing `writer_gate`).
         let mut published = Vec::with_capacity(1 + violations.len());
         published.push(entry.clone());
         for violation in violations {

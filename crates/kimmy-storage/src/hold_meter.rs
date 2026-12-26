@@ -759,8 +759,6 @@ pub(crate) struct MeteredBackend {
     /// byte the engine reads or writes passes through this backend, and it
     /// sees each error at the call where redb latches it.
     health: std::sync::Arc<crate::health::StorageHealth>,
-    /// The flushed state kept for the oplog's consumers, let go when a flush is on the disk (ADR-303).
-    kept: std::sync::Weak<crate::flushed_reads::Kept>,
 }
 
 impl MeteredBackend {
@@ -768,9 +766,8 @@ impl MeteredBackend {
         inner: std::sync::Arc<crate::checkpoint_sync::OrderedFile>,
         lock: crate::store_lock::StoreLock,
         health: std::sync::Arc<crate::health::StorageHealth>,
-        kept: std::sync::Weak<crate::flushed_reads::Kept>,
     ) -> Self {
-        Self { inner, lock, health, kept }
+        Self { inner, lock, health }
     }
 
     /// `call`, with the test switch's injected error ahead of it and any error
@@ -834,34 +831,12 @@ impl redb::StorageBackend for MeteredBackend {
     fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         #[cfg(test)]
         test_hooks::backend_call(Io::Sync);
-        // The sync of a file that grew is made with redb's page state locked, so no hook runs in it.
-        #[cfg(test)]
-        let last = self.kept.upgrade().is_some_and(|kept| kept.lets_go_at_this_sync());
-        #[cfg(test)]
-        if last {
-            crate::engine::barrier_hooks::reach(crate::engine::barrier_hooks::Point::Syncing);
-        }
         // Before the call: a commit that attempted a sync and then failed,
         // here or later, may have reached the disk.
         self.health.sync_attempted();
         let synced = self.checked("sync_data", || io(Io::Sync, 0, || Ok(self.inner.sync()?)));
-        // Not after a checkpoint's sync, which the disk has not answered yet.
-        if matches!(synced, Ok(crate::checkpoint_sync::Synced::Durable))
-            && let Some(kept) = self.kept.upgrade()
-        {
-            #[cfg(test)]
-            assert!(
-                !(self.health.resized_last() && kept.lets_go_at_this_sync()),
-                "the sync of a file that grew is taken for a commit's last"
-            );
-            kept.synced();
-        }
         #[cfg(test)]
         self.health.note_resize(false);
-        #[cfg(test)]
-        if last {
-            crate::engine::barrier_hooks::reach(crate::engine::barrier_hooks::Point::Synced);
-        }
         synced.map(|_| ())
     }
 
@@ -870,11 +845,6 @@ impl redb::StorageBackend for MeteredBackend {
         test_hooks::backend_call(Io::Write);
         #[cfg(test)]
         self.health.note_resize(false);
-        if offset == 0
-            && let Some(kept) = self.kept.upgrade()
-        {
-            kept.header_written();
-        }
         self.checked("write", || io(Io::Write, data.len(), || self.inner.write(offset, data)))
     }
 
@@ -1324,6 +1294,8 @@ mod tests {
         }
         let docs = (0..2_000).map(|i| doc! { "n": i, "body": "x".repeat(4_000) }).collect();
         engine.insert_many(&coll, docs).unwrap();
+        // The page writes and the sync of the file.
+        assert!(engine.checkpoint().unwrap());
         engine
             .create_index(
                 "shop",
@@ -1347,31 +1319,23 @@ mod tests {
     }
 
     #[test]
-    fn a_durable_commits_fsync_is_its_own_and_a_coalesced_one_is_the_barriers() {
-        // The pair: under `durable` the fsync is inside the write's hold; under
-        // `coalesced` the write's hold has none and the barrier's has it. A
-        // `sync` that read the same under both would pass either half alone.
-        // Both halves write their padding before they measure (`grown`): redb syncs the file when it grows it, in the
-        // commit that needed the room, so a measured commit that grew it would show a sync that is not its own fsync
-        // (the durable half's `Sync > 0` could then pass on growth alone, the coalesced half's `Sync == 0` would fail).
-        let (engine, _dir) = fresh();
-        let coll = grown(&engine);
-        let durable = during(&engine, WriterHolder::Write, || inserts_into(&engine, &coll, 10));
-        assert!(durable.get(Component::Sync) > Duration::ZERO, "{durable:?}");
-        assert!(durable.get(Component::Write) > Duration::ZERO, "{durable:?}");
-        assert!(durable.write_bytes > 0, "{durable:?}");
-
-        let (engine, _dir) = fresh();
-        engine.set_durability_fixed_window(Duration::from_millis(2));
-        let coll = grown(&engine);
-        let before = engine.writer_hold_decomposition();
-        let write = during(&engine, WriterHolder::Write, || inserts_into(&engine, &coll, 10));
-        let after = engine.writer_hold_decomposition();
-        let barrier = WriterHolder::Durability.slot();
-        let barrier_sync = after.component_ns[barrier][Component::Sync.slot()]
-            - before.component_ns[barrier][Component::Sync.slot()];
-        assert_eq!(write.get(Component::Sync), Duration::ZERO, "{write:?}");
-        assert!(barrier_sync > 0, "the barrier's flush is where a coalesced fsync is");
+    fn the_sync_of_a_commit_is_in_its_own_hold_and_that_of_a_checkpoint_in_the_checkpoints() {
+        // In either class the commit's append to the log is synced with the
+        // writer held; the database file is synced by a checkpoint.
+        for class in [crate::DurabilityClass::Durable, crate::DurabilityClass::Coalesced] {
+            let (engine, _dir) = fresh();
+            engine.set_durability(class, Duration::from_millis(2));
+            let coll = grown(&engine);
+            let write = during(&engine, WriterHolder::Write, || inserts_into(&engine, &coll, 10));
+            assert!(write.get(Component::Sync) > Duration::ZERO, "{class:?}: {write:?}");
+            let checkpoint = during(&engine, WriterHolder::Durability, || {
+                assert!(engine.checkpoint().unwrap(), "premise: a checkpoint was made");
+            });
+            assert_eq!(checkpoint.holds, 1, "{class:?}");
+            assert!(checkpoint.get(Component::Sync) > Duration::ZERO, "{class:?}: {checkpoint:?}");
+            assert!(checkpoint.get(Component::Write) > Duration::ZERO, "{class:?}: {checkpoint:?}");
+            assert!(checkpoint.write_bytes > 0, "{class:?}: {checkpoint:?}");
+        }
     }
 
     #[test]
@@ -1526,17 +1490,18 @@ mod tests {
 
     #[test]
     fn each_phase_holds_what_happens_in_it() {
-        // A test of which phase a sleep lands in, not of how fast a disk is.
-        // Under `durable` the commit phase holds a real fsync, and a slow
-        // runner's 139 ms of it read as the work phase's sleep leaking into
-        // the commit. Under `coalesced` the hold writes without its own fsync
-        // and the shared one runs in the barrier's hold, outside this one, so
-        // a phase holds only the sleep the test puts there and the engine's
-        // own work; the first assertion below pins that no fsync is in it.
+        // A test of which phase a sleep lands in, not of how fast a disk is:
+        // the commit phase holds the sync of the log, and a slow runner's
+        // 139 ms of one read as the work phase's sleep leaking into the
+        // commit. So the log is on a disk in memory here, and a phase holds
+        // only the sleep the test puts there and the engine's own work; the
+        // first assertion below pins that no sync that counts is in it.
         for phase in Phase::ALL {
             let row = eventually_attributed(|| {
-                let (engine, _dir) = fresh();
-                engine.set_durability_fixed_window(Duration::from_millis(2));
+                let disk = crate::wal::tests::disk::Disk::default();
+                let hooks =
+                    crate::commit_log::in_a_test::Hooks { disk: Some(disk), ..Default::default() };
+                let (engine, _dir) = crate::commit_log::in_a_test::with(hooks, fresh);
                 let coll = engine.create_collection("shop", "orders").unwrap();
                 let mut sleeps = [Duration::ZERO; Phase::COUNT];
                 sleeps[phase.slot()] = Duration::from_millis(60);
@@ -1545,10 +1510,9 @@ mod tests {
                     engine.insert(&coll, doc! { "n": 1 }).unwrap();
                 });
                 test_hooks::reset();
-                assert_eq!(
-                    row.get(Component::Sync),
-                    Duration::ZERO,
-                    "no fsync in the hold: {row:?}"
+                assert!(
+                    row.get(Component::Sync) < Duration::from_millis(10),
+                    "no sync of a disk in the hold: {row:?}"
                 );
                 for other in Phase::ALL {
                     if other == phase && row.phase(other) < Duration::from_millis(60) {
@@ -1572,9 +1536,11 @@ mod tests {
         let (engine, _dir) = fresh();
         let coll = engine.create_collection("shop", "orders").unwrap();
         test_hooks::SPIN_IN_IO.with(|s| s.set(Duration::from_millis(2)));
-        let row = during(&engine, WriterHolder::Write, || {
+        // Checkpoints, which are the holds that write pages.
+        let row = during(&engine, WriterHolder::Durability, || {
             for i in 0..3 {
                 engine.insert(&coll, doc! { "n": i }).unwrap();
+                assert!(engine.checkpoint().unwrap());
             }
         });
         test_hooks::reset();
@@ -1611,7 +1577,8 @@ mod tests {
         let sleep = Duration::from_millis(1);
         test_hooks::SLEEP_IN_WRITES_FROM.with(|s| s.set(Some((WRITES_MEASURED, sleep))));
         let row = during(&engine, WriterHolder::Bulk, || {
-            let docs = (0..400).map(|i| doc! { "n": i, "body": "x".repeat(300) }).collect();
+            // More than a frame of the log holds, so that the bulk's own hold writes the pages.
+            let docs = (0..400).map(|i| doc! { "n": i, "body": "x".repeat(1_500) }).collect();
             engine.insert_many(&coll, docs).unwrap();
         });
         let slept = test_hooks::SLEPT_IN_WRITES.with(|s| s.get());
@@ -2007,7 +1974,7 @@ mod tests {
             Default::default(),
             crate::checkpoint_sync::LIMITS,
         );
-        let backend = MeteredBackend::new(ordered, lock, Default::default(), Default::default());
+        let backend = MeteredBackend::new(ordered, lock, Default::default());
         let other = std::fs::File::open(&path).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "held");
         backend.close().unwrap();
@@ -2231,6 +2198,8 @@ mod tests {
 
     #[test]
     fn a_served_walk_off_a_cold_cache_reads_the_disk() {
+        // It compares the pages that a walk reads from the file with those that a commit does.
+        crate::capture::equivalence::not_in_this_test();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         let filler = "x".repeat(1_000);

@@ -57,6 +57,9 @@ pub(crate) struct StorageHealth {
     /// the disk, and its outcome is unknown (`StorageError::OutcomeUnknown`).
     /// Set on the attempt, not the success: a failed fsync is the case.
     synced: AtomicBool,
+    /// What each append to the commit log takes longer, in milliseconds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) append_delay_ms: AtomicU64,
     /// Test builds only, `call@after-sync`: the armed call fails only once
     /// the commit in progress has attempted its fsync, to reach the steps
     /// redb takes after it.
@@ -105,6 +108,8 @@ impl Default for StorageHealth {
             armed_for_write: AtomicBool::new(false),
             page_read_delay_us: AtomicU64::new(0),
             synced: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            append_delay_ms: AtomicU64::new(0),
             #[cfg(test)]
             armed_after_sync: AtomicBool::new(false),
             #[cfg(test)]
@@ -123,8 +128,9 @@ impl std::fmt::Debug for StorageHealth {
     }
 }
 
-/// The backend calls, as the test switch names them.
-const CALLS: [&str; 5] = ["read", "write", "sync_data", "set_len", "len"];
+/// The calls of the database file's backend and of the commit log's appends, as the test switch names them. A log whose
+/// filesystem takes direct writes makes no `wal_sync`.
+const CALLS: [&str; 7] = ["read", "write", "sync_data", "set_len", "len", "wal_write", "wal_sync"];
 
 impl StorageHealth {
     /// Record `error` from `call`. Only the first is kept, and only the first
@@ -262,6 +268,11 @@ impl StorageHealth {
     /// On every backend call, so the unarmed case, which is every call outside
     /// a test, is one relaxed load.
     pub(crate) fn injected(&self, call: &'static str) -> Option<std::io::Error> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if call == "wal_write" {
+            let slower = self.append_delay_ms.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(slower));
+        }
         if self.armed.load(Ordering::Relaxed) == 0 {
             return None;
         }

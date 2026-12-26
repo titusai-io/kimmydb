@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn a_log_on_a_real_filesystem_is_read_back() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(DIRECTORY);
+    let path = dir.path().join("wal");
     let real: Arc<dyn WalDir> = Arc::new(RealDir::new(&path));
     let health = health();
     let shape = Shape { segment_bytes: 3 << 20, segments: 2, max_payload: 2 << 20 };

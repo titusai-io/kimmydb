@@ -97,15 +97,19 @@ fn count(e: &Engine, collection: &str) -> u64 {
     e.count(&coll, WalkScope::Request).unwrap()
 }
 
+/// Empty the directory of a store, the one of its commit log too.
+fn emptied(dir: &std::path::Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::create_dir(dir).unwrap();
+}
+
 /// `d` backed up, its directory emptied, and the backup restored in its place, as
 /// `kimmyd restore` does: restored only, not opened.
 fn restored_closed(d: Engine, d_path: &std::path::Path) {
     let mut bytes = Vec::new();
     d.backup_to(&mut bytes, WalkScope::Background).unwrap();
     d.close().map_err(|e| format!("{e:?}")).unwrap();
-    for entry in std::fs::read_dir(d_path.parent().unwrap()).unwrap() {
-        std::fs::remove_file(entry.unwrap().path()).unwrap();
-    }
+    emptied(d_path.parent().unwrap());
     kimmy_storage::backup::restore(d_path, &mut bytes.as_slice()).unwrap();
 }
 
@@ -310,9 +314,7 @@ fn a_restored_members_own_position_does_not_rise_over_its_own_rows_held_as_state
     d.insert(&orders, doc! { "_id": 7i64 }).unwrap();
     pull_all(&b, &d);
     d.close().map_err(|e| format!("{e:?}")).unwrap();
-    for entry in std::fs::read_dir(d_path.parent().unwrap()).unwrap() {
-        std::fs::remove_file(entry.unwrap().path()).unwrap();
-    }
+    emptied(d_path.parent().unwrap());
     kimmy_storage::backup::restore(&d_path, &mut older.as_slice()).unwrap();
     let d = Engine::open(&d_path).unwrap();
     assert_eq!(d.own_position_at_open(), position);

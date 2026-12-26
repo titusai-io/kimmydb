@@ -10,11 +10,27 @@
 //! does not decode is not a document, and moving the live count for it would
 //! be the drift that guard exists to stop.
 
+use std::path::Path;
+
 use redb::ReadableDatabase;
 
 use crate::engine::{Engine, WriterHolder};
 use crate::meta::CollectionMeta;
 use crate::tables;
+
+/// Copy the store at `live`, which an engine has open and nobody writes to, to `copy`: its database file, its format file
+/// and its commit log, as a process killed now would leave them.
+pub fn copy_a_live_store(live: &Path, copy: &Path) {
+    let log = |database| crate::commit_log::directory(database);
+    std::fs::copy(live, copy).expect("the database file");
+    std::fs::copy(crate::format::sidecar_path(live), crate::format::sidecar_path(copy))
+        .expect("the format file");
+    std::fs::create_dir_all(log(copy)).expect("a directory for the log");
+    for segment in std::fs::read_dir(log(live)).expect("the log") {
+        let name = segment.expect("a segment").file_name();
+        std::fs::copy(log(live).join(&name), log(copy).join(&name)).expect("a segment");
+    }
+}
 
 impl Engine {
     /// Store bytes that do not decode as a document under `key` in `coll`.
@@ -87,6 +103,12 @@ impl Engine {
                 .expect("the insert");
         }
         txn.commit().expect("the commit");
+    }
+
+    /// Every commit of this engine takes `longer` from now on, in the append that makes it durable.
+    pub fn slow_appends_for_test(&self, longer: std::time::Duration) {
+        let ms = longer.as_millis() as u64;
+        self.health.append_delay_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Overwrite every oplog entry with bytes that do not decode, so a read of

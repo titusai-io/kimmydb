@@ -815,7 +815,10 @@ mod row5_crash_half {
         crate::sync::race_hooks::at(
             crate::sync::race_hooks::Race::OptionsRowCommitted,
             move || {
-                assert!(stopped.arm_test_storage_failure("write"), "premise: the stop is armed");
+                assert!(
+                    stopped.arm_test_storage_failure("wal_write"),
+                    "premise: the stop is armed"
+                );
             },
         );
         assert!(
@@ -867,7 +870,10 @@ mod row5_crash_half {
         crate::sync::race_hooks::at(
             crate::sync::race_hooks::Race::OptionsRowCommitted,
             move || {
-                assert!(stopped.arm_test_storage_failure("write"), "premise: the stop is armed");
+                assert!(
+                    stopped.arm_test_storage_failure("wal_write"),
+                    "premise: the stop is armed"
+                );
             },
         );
         assert!(

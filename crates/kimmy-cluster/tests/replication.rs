@@ -6185,9 +6185,9 @@ async fn a_pull_that_waits_for_the_writer_says_so_apart_from_applying() {
 #[tokio::test]
 async fn a_pull_whose_commit_is_slow_says_so_in_apply() {
     let (a, b) = a_source_holding(50).await;
-    // Every commit on the puller waits `PHASE_SLOW` for the shared flush:
+    // Every commit on the puller waits `PHASE_SLOW` for its append to the log:
     // work the batch does after taking the writer, not a wait for it.
-    b.engine.set_durability_fixed_window(PHASE_SLOW);
+    b.engine.slow_appends_for_test(PHASE_SLOW);
 
     let (_, pull, took) = pull_measured(&b.engine, a.addr).await;
 

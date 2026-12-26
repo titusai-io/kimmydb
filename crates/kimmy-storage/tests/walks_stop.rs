@@ -152,6 +152,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code rewriting the documents aside of a store it wrote itself: one document",
     ),
     (
+        "commit_log/crash_tests::table",
+        "test code reading every row of a store it wrote itself, a few hundred, to compare it with another",
+    ),
+    (
         "vector_widen_tests::live_rows",
         "test code counting the stored rows of one vector collection of a store it wrote itself: a handful",
     ),
@@ -921,10 +925,6 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "rewind::Engine::plan_field_documents",
         "only `rewind_to` calls it, which is `kimmyd restore --until`: it opens the file the restore has just written, offline, before any node serves it, so there is no live engine to hold up and no stop to honour (the entry above)",
-    ),
-    (
-        "migrate::collect_reserved_summary_names",
-        "the collection registry (COLLECTIONS): one row per collection, read only during offline Schema 16 -> 17 startup migration before the server opens or can receive a stop",
     ),
     (
         "snapshot::Engine::collection_states",

@@ -1171,8 +1171,9 @@ mod tests {
         let engine = Engine::open(&live).unwrap();
         let c = engine.create_collection("shop", "orders").unwrap();
         engine.insert(&c, bson::doc! { "_id": 1 }).unwrap();
-        std::fs::copy(&live, &copy).unwrap();
-        std::fs::copy(sidecar_path(&live), sidecar_path(&copy)).unwrap();
+        // So that both of the file's commits are of this run, and the commit log goes on from either.
+        assert!(engine.checkpoint().unwrap());
+        crate::faults::copy_a_live_store(&live, &copy);
         drop(engine);
         (dir, copy)
     }

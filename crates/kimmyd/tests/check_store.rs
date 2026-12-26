@@ -89,18 +89,19 @@ impl Dir {
     }
 
     /// Every file in the data directory: name, contents and modification time.
+    /// Every file, those of the commit log too, with its bytes and its time.
     fn listing(&self) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
-        let mut files: Vec<_> = std::fs::read_dir(self.data())
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    std::fs::read(e.path()).unwrap_or_default(),
-                    e.metadata().unwrap().modified().unwrap(),
-                )
-            })
-            .collect();
+        let mut files = Vec::new();
+        let store = std::fs::read_dir(self.data()).unwrap();
+        let log = std::fs::read_dir(self.data().join("kimmy.wal")).into_iter().flatten();
+        for e in store.chain(log) {
+            let e = e.unwrap();
+            files.push((
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+                e.metadata().unwrap().modified().unwrap(),
+            ));
+        }
         files.sort();
         files
     }
@@ -257,8 +258,10 @@ fn an_unclean_store() -> Dir {
     let live = dir.tmp.path().join("live.redb");
     let engine = kimmy_storage::Engine::open(&live).unwrap();
     fill(&engine, 500);
-    std::fs::copy(&live, dir.store()).unwrap();
-    std::fs::copy(live.with_extension("format"), dir.data().join("kimmy.format")).unwrap();
+    // The last checkpoint, so that the database file itself has the latest commit.
+    engine.stop_walks();
+    engine.keep_checkpoints().unwrap();
+    kimmy_storage::faults::copy_a_live_store(&live, &dir.store());
     drop(engine);
     dir
 }

@@ -2386,12 +2386,12 @@ mod tests {
 
     #[test]
     fn a_later_chunk_whose_commit_outcome_is_unknown_is_counted_in_doubt() {
-        // Armed after the first commit, the next fsync fails: that chunk may
+        // Armed after the first commit, the next append fails: that chunk may
         // or may not be on disk, and the answer keeps it apart from what is.
         let (engine, coll, _dir) = three_chunks();
         let armer = std::sync::Arc::clone(&engine);
         crate::sync::race_hooks::at(crate::sync::race_hooks::Race::BetweenChunks, move || {
-            assert!(armer.arm_test_storage_failure("sync_data"));
+            assert!(armer.arm_test_storage_failure("wal_write"));
         });
         let failed = engine.modify_where(&coll, &Candidates::Scan, &claim_all(), None).unwrap_err();
         let StorageError::PartiallyApplied { applied, cause } = failed else {

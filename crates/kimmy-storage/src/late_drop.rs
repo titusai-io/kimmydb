@@ -428,9 +428,9 @@ impl Engine {
     /// logical name, all in one read transaction, of flushed commits only.
     ///
     /// A webhook's pass reads forward: this, then what is held at or below `T`, then its cap, then its window, each at least
-    /// as new as the one before. The later ones are of flushed state (ADR-303), so this is too. Of the newest state, it could
-    /// show a drop whose collection's last changes are not flushed: the cap and the window would lack them, and the drop would
-    /// be told past them, for good.
+    /// as new as the one before. All are read by the door of what follows the log (ADR-303). Were
+    /// this one to run ahead of the others, it could show a drop whose collection's last changes the cap and the window lack, and
+    /// the drop would be told past them, for good.
     pub fn webhook_collection_view(&self, db: &str, name: &str) -> Result<WebhookCollectionView> {
         use kimmy_core::register_state::{Ready, Visible};
         use kimmy_core::swap::RegisterEvent;

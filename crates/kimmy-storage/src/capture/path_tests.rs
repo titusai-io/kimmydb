@@ -328,7 +328,7 @@ fn a_commit_past_the_frame_limit_is_a_barrier() {
     };
     assert_eq!(write(17), Captured::Barrier(Barrier::OverTheLimit));
     let Captured::Frame(payload) = write(15) else { panic!("15 MiB is within the limit") };
-    assert_eq!(payload.items, 15);
+    assert_eq!(payload.items, 15 + 1, "the rows, and the number of the commit");
     assert_eq!(a.capture_check().found(), Vec::<String>::new());
 }
 

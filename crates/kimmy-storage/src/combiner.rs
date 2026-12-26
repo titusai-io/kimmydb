@@ -3,9 +3,9 @@
 //! Under adaptive `DurabilityClass::Coalesced` (`!force_full_window`), concurrent local inserts
 //! (`insert*` and `insert_many*`) prepare BSON/IDs in parallel off-lock on each caller's thread,
 //! enqueue into per-engine single/bulk queues, and elect a single leader thread that opens ONE
-//! write transaction via `Engine::begin_write_for_combiner`, executes every drained
+//! write transaction via `Engine::begin_write`, executes every drained
 //! operation with 2-phase zero-mutation per-request error isolation over a single
-//! `BulkWriteTables<'txn>`, commits inline with `Durability::Immediate` (1 transaction, 1 fsync),
+//! `BulkWriteTables<'txn>`, commits it as every transaction is (one append to the commit log, ADR-305),
 //! publishes all oplog entries in HLC order, and wakes every follower with its exact result.
 //!
 //! Replaces, deletes, and updates and find-and-modifies of one document ride in the same waves
@@ -17,8 +17,7 @@
 //!
 //! Non-combinable writes (DDL, replication, swap mints, expiry, `write_batch`, `modify_where` over
 //! many documents or a collection scan, `put_vectors`) continue through `Engine::begin_write`
-//! untouched and serialize cleanly against the combiner leader on `writer_gate`, with any pending
-//! non-durable barrier tickets carried along by the combiner leader's inline durable commit.
+//! untouched and serialize cleanly against the combiner leader on `writer_gate`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -51,7 +50,7 @@ pub(crate) const MAX_COMBINED_OPS: usize = 256;
 pub(crate) const MAX_COMBINED_DOCS: usize = 1_000;
 
 /// Maximum adaptive document cap per combined wave when EWMA wave lock-hold is fast
-/// (`< FAST_WAVE_HOLD_THRESHOLD`), amortizing one fsync across up to 32 concurrent 100-doc bulks
+/// (`< FAST_WAVE_HOLD_THRESHOLD`), amortizing one append across up to 32 concurrent 100-doc bulks
 /// on NVMe/SSD storage (ADR-299).
 pub(crate) const MAX_ADAPTIVE_COMBINED_DOCS: usize = 3_200;
 
@@ -249,7 +248,7 @@ impl WriteCombiner {
         }
     }
 
-    /// Update the configured coalescing window (from `set_durability` / `set_durability_fixed_window`)
+    /// Update the configured coalescing window (from `Engine::set_durability`)
     /// and wake any lingering leader immediately.
     pub(crate) fn set_window(&self, window: Option<Duration>) {
         let mut state = self.state.lock();
@@ -916,10 +915,6 @@ impl Engine {
         let budget = write_wait_budget();
         let deadline = budget.and_then(|b| enqueued_at.checked_add(b));
 
-        // Track active writer BEFORE enqueueing so non-combinable writers and tests observe
-        // every queued combiner caller, and release strictly on exit via RAII.
-        let _active_guard = self.enter_active_writer();
-
         if self.enqueue_slot(&slot) {
             return blocking(|| self.run_combiner_leader(&slot));
         }
@@ -948,8 +943,6 @@ impl Engine {
         let enqueued_at = Instant::now();
         let budget = write_wait_budget();
         let deadline = budget.and_then(|b| enqueued_at.checked_add(b));
-
-        let _active_guard = self.enter_active_writer();
 
         if self.enqueue_slot(&slot) {
             return blocking(|| self.run_combiner_leader(&slot));
@@ -1112,9 +1105,9 @@ impl Engine {
                 self.adaptive_micro_linger();
             }
 
-            // Phase B: Acquire a `WriteTxn` via `Engine::begin_write_for_combiner` BEFORE draining
+            // Phase B: Acquire a `WriteTxn` via `Engine::begin_write` BEFORE draining
             // queues, so any writers arriving while we wait on `writer_gate` ride in this wave.
-            let mut txn = match self.begin_write_for_combiner(own_slot.kind.holder()) {
+            let mut txn = match self.begin_write(own_slot.kind.holder()) {
                 Ok(txn) => txn,
                 Err(StorageError::WriterBusy { waited }) => {
                     // Only this leader's budget expired; leave followers untouched in FIFO order
@@ -1160,6 +1153,7 @@ impl Engine {
                 }
             };
             let hold_started = Instant::now();
+            let committed = self.log.load().now();
 
             #[cfg(test)]
             panic_hook::maybe_panic_before_drain(self);
@@ -1288,9 +1282,11 @@ impl Engine {
             drop(leaders_deadline);
 
             let ended_at = Instant::now();
-            // The bulk cap follows what the inserts and the commit cost, not the mutations.
+            // The bulk cap follows what the inserts and the commit cost, not the mutations. What the wave adds to the next
+            // checkpoint is part of it: a log on a fast disk says nothing of the database file's.
             let wave_hold =
-                ended_at.saturating_duration_since(hold_started).saturating_sub(mutating);
+                ended_at.saturating_duration_since(hold_started).saturating_sub(mutating)
+                    + self.log.load().cost_since(committed);
             if let Some(took) = committing {
                 combiner.state.lock().record_commit(took);
             }
@@ -1329,7 +1325,7 @@ impl Engine {
         }
     }
 
-    /// Adaptive micro-linger before `begin_write_for_combiner`:
+    /// Adaptive micro-linger before `begin_write`:
     /// - Solo writer (`queued_ops == 1` and (`last_batch_ops <= 1` or > 10 ms idle)): `0 µs`!
     /// - Deferred bulk due (`bulk_skipped_waves >= 1`): `0 µs`!
     /// - Recent concurrency (`queued_ops < last_batch_ops` and `last_batch_ops > 1` within 10 ms):
@@ -2040,7 +2036,7 @@ fn drain_batch_locked(state: &mut CombinerState) -> (Vec<Arc<Slot>>, Vec<OpPaylo
     (slots, payloads, docs_in_batch, has_bulk)
 }
 
-/// Drain every non-cancelled slot across both queues when `begin_write_for_combiner` fails with a
+/// Drain every non-cancelled slot across both queues when `begin_write` fails with a
 /// terminal engine error (`Stopping`, `Halted`, or database failure).
 fn drain_all_for_failure_locked(state: &mut CombinerState) -> Vec<Arc<Slot>> {
     let mut out = Vec::with_capacity(state.queued_ops);
@@ -2456,7 +2452,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_and_fixed_window_bypass_combiner() {
+    fn the_durable_class_bypasses_the_combiner() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
         let coll = engine.create_collection("app", "byp").unwrap();
@@ -2475,8 +2471,8 @@ mod tests {
         engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(50));
         assert!(engine.combiner_enabled());
 
-        // Fixed-window disables combiner (preserves barrier-race & swap-mint tests).
-        engine.set_durability_fixed_window(Duration::from_millis(5));
+        // And back.
+        engine.set_durability(DurabilityClass::Durable, Duration::ZERO);
         assert!(!engine.combiner_enabled());
         engine.insert(&coll, doc! { "_id": 100 }).unwrap();
         assert_eq!(engine.count(&coll, WalkScope::Request).unwrap(), 5);

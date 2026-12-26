@@ -229,9 +229,7 @@ impl Disk for RealFile {
                     _ => Err(io::Error::last_os_error()),
                 }
             };
-            if let Err(error) = call(flags)
-                && error.kind() != io::ErrorKind::Interrupted
-            {
+            if let Err(error) = call(flags) {
                 return write_out_answer(error, call(0));
             }
         }

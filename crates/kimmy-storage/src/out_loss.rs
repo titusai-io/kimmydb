@@ -1496,8 +1496,6 @@ impl crate::Engine {
         };
         let record = Record::of_entry(&entry)?;
         crate::engine::append_oplog(txn, &entry)?;
-        // a swap's mint: the finding transaction's commit is flushed on its own
-        txn.owe_commits_flushed();
         txn.note_out_loss_minted(entry.clone());
         enter_in_txn(txn, &record)?;
         Ok(Some(entry))

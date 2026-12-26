@@ -576,7 +576,7 @@ impl TelemetryGuard {
             "kimmy.write_lock.held_seconds.durability",
             "kimmy.write_lock.holds.durability",
             WriterHolder::Durability,
-            "the shared fsync of the coalescing barrier"
+            "a checkpoint of the database file"
         );
         held_by!(
             "kimmy.write_lock.held_seconds.rewind",

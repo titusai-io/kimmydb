@@ -387,7 +387,7 @@ pub const TASKS: &[&str] = &[
 /// tasks; the thread golden tests check that every entry here has a
 /// [`supervise_thread`] call site and that every progress writer is a task or a
 /// thread.
-pub const THREADS: &[&str] = &["yield_evaluator"];
+pub const THREADS: &[&str] = &["checkpointer", "yield_evaluator"];
 
 /// Every task in [`TASKS`] with the number of times its work has been retried.
 ///

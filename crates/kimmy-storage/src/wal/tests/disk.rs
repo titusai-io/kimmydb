@@ -18,13 +18,13 @@ use super::super::file::{WalDir, WalFile};
 const SECTOR: usize = 512;
 
 /// The file of the store that uses the log. It is not in the log's directory.
-pub(super) const DB: &str = "db";
+pub(crate) const DB: &str = "db";
 
 /// The files of a disk after a power cut.
-pub(super) type Image = BTreeMap<String, Vec<u8>>;
+pub(crate) type Image = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Call {
+pub(crate) enum Call {
     Allocate,
     Write,
     Sync,
@@ -39,6 +39,10 @@ enum Op {
         offset: usize,
         data: Arc<[u8]>,
         direct: bool,
+    },
+    SetLen {
+        file: usize,
+        len: usize,
     },
     Sync {
         file: usize,
@@ -111,10 +115,16 @@ fn put(file: &mut Vec<u8>, offset: usize, data: &[u8]) {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Disk(Arc<Mutex<Inner>>);
+pub(crate) struct Disk(Arc<Mutex<Inner>>);
+
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Disk")
+    }
+}
 
 impl Disk {
-    pub(super) fn holding(image: &Image) -> Self {
+    pub(crate) fn holding(image: &Image) -> Self {
         let held = Held {
             files: image.values().cloned().collect(),
             names: image.keys().cloned().zip(0..).collect(),
@@ -124,14 +134,14 @@ impl Disk {
     }
 
     /// What is on it with the power on.
-    pub(super) fn now(&self) -> Image {
+    pub(crate) fn now(&self) -> Image {
         let inner = self.0.lock();
         inner.now.names.iter().map(|(n, f)| (n.clone(), inner.now.files[*f].clone())).collect()
     }
 
     /// The disk as the next process finds it if this one was killed after `cut` calls: all that
     /// was written can be read, and what was not synced can still be lost to a power cut.
-    pub(super) fn killed(&self, cut: usize) -> Self {
+    pub(crate) fn killed(&self, cut: usize) -> Self {
         let inner = self.0.lock();
         // The call that `at_cut` counts as begun was not made here.
         let (journal, open, before) = at_cut(&inner, cut);
@@ -143,46 +153,78 @@ impl Disk {
     }
 
     /// Change a file behind the log's back.
-    pub(super) fn edit(&self, name: &str, edit: impl FnOnce(&mut Vec<u8>)) {
+    pub(crate) fn edit(&self, name: &str, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut inner = self.0.lock();
         let file = inner.found(name).unwrap();
         edit(&mut inner.now.files[file]);
     }
 
     /// The call after `skip` others of its kind, and every one after it, fails.
-    pub(super) fn fail(&self, call: Call, skip: usize, errno: i32) {
+    pub(crate) fn fail(&self, call: Call, skip: usize, errno: i32) {
         self.0.lock().fail = Some((call, skip, errno));
     }
 
-    pub(super) fn heal(&self) {
+    pub(crate) fn heal(&self) {
         self.0.lock().fail = None;
     }
 
     /// Every read of this block of a file fails.
-    pub(super) fn wear_out(&self, name: &str, block: usize) {
+    pub(crate) fn wear_out(&self, name: &str, block: usize) {
         let mut inner = self.0.lock();
         inner.bad = Some((inner.found(name).unwrap(), block));
     }
 
-    pub(super) fn lie(&self, lies: bool) {
+    pub(crate) fn lie(&self, lies: bool) {
         self.0.lock().lies = lies;
     }
 
-    pub(super) fn calls(&self) -> Vec<Call> {
+    pub(crate) fn calls(&self) -> Vec<Call> {
         self.0.lock().calls.clone()
     }
 
-    pub(super) fn acknowledge(&self, lsn: u64) {
+    pub(crate) fn acknowledge(&self, lsn: u64) {
         self.0.lock().journal.push(Op::Acknowledged(lsn));
     }
 
+    /// The file of the store, there from the first call for it on. Its name is as durable as the store: a test that cuts the
+    /// power before the store was first synced sees a store that was never there.
+    fn store(inner: &mut Inner) -> usize {
+        if let Ok(file) = inner.found(DB) {
+            return file;
+        }
+        let file = inner.now.files.len();
+        inner.now.files.push(Vec::new());
+        inner.now.names.insert(DB.to_string(), file);
+        inner.journal.push(Op::Create { name: DB.to_string(), file });
+        file
+    }
+
+    pub(crate) fn write_the_store(&self, offset: u64, data: &[u8]) {
+        let mut inner = self.0.lock();
+        let file = Self::store(&mut inner);
+        inner.write(file, offset as usize, data, false);
+    }
+
+    pub(crate) fn set_len_of_the_store(&self, len: u64) {
+        let mut inner = self.0.lock();
+        let file = Self::store(&mut inner);
+        inner.now.files[file].resize(len as usize, 0);
+        inner.journal.push(Op::SetLen { file, len: len as usize });
+    }
+
+    pub(crate) fn sync_the_store(&self) {
+        let mut inner = self.0.lock();
+        let file = Self::store(&mut inner);
+        inner.journal.push(Op::Sync { file });
+    }
+
     /// How many points there are to cut the power at.
-    pub(super) fn cuts(&self) -> usize {
+    pub(crate) fn cuts(&self) -> usize {
         self.0.lock().journal.len() + 1
     }
 
     /// The last commit that was acknowledged before the cut.
-    pub(super) fn acknowledged(&self, cut: usize) -> u64 {
+    pub(crate) fn acknowledged(&self, cut: usize) -> u64 {
         let inner = self.0.lock();
         let acked = |op: &Op| if let Op::Acknowledged(lsn) = op { Some(*lsn) } else { None };
         inner.journal[..cut].iter().filter_map(acked).max().unwrap_or(0)
@@ -191,7 +233,7 @@ impl Disk {
     /// Some of the images a power cut can leave, with less left whole than [`Disk::images`] has:
     /// of each open call whether it was kept, of each open write any set of its sectors, and all
     /// of them in any order.
-    pub(super) fn shredded(&self, cut: usize, count: usize, seed: u64) -> Vec<Image> {
+    pub(crate) fn shredded(&self, cut: usize, count: usize, seed: u64) -> Vec<Image> {
         let inner = self.0.lock();
         let (journal, open, held) = at_cut(&inner, cut);
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -214,7 +256,7 @@ impl Disk {
 
     /// The images a power cut can leave after `cut` calls returned, while the next one is made.
     /// All of them, up to 2^`exhaustive` choices of what was kept; beyond that some, by `seed`.
-    pub(super) fn images(&self, cut: usize, exhaustive: usize, seed: u64) -> Vec<Image> {
+    pub(crate) fn images(&self, cut: usize, exhaustive: usize, seed: u64) -> Vec<Image> {
         let inner = self.0.lock();
         let (journal, open, held) = at_cut(&inner, cut);
         let mut images = Vec::new();
@@ -269,7 +311,7 @@ fn at_cut(inner: &Inner, cut: usize) -> (&[Op], Vec<usize>, Held) {
         // The call at the cut has begun and has not returned.
         _ if i >= cut => false,
         Op::Write { direct: true, .. } => true,
-        Op::Write { file, .. } => {
+        Op::Write { file, .. } | Op::SetLen { file, .. } => {
             journal[i..cut].iter().any(|op| matches!(op, Op::Sync { file: f } if f == file))
         }
         Op::Create { .. } | Op::Remove { .. } => {
@@ -291,7 +333,8 @@ fn play(
     kept: &dyn Fn(usize, usize) -> bool,
 ) -> Held {
     for &i in order {
-        if let Op::Write { file, .. } | Op::Create { file, .. } = &journal[i]
+        if let Op::Write { file, .. } | Op::SetLen { file, .. } | Op::Create { file, .. } =
+            &journal[i]
             && disk.files.len() <= *file
         {
             disk.files.resize(file + 1, Vec::new());
@@ -302,6 +345,7 @@ fn play(
                     put(&mut disk.files[*file], offset + n * SECTOR, sector);
                 }
             }
+            Op::SetLen { file, len } => disk.files[*file].resize(*len, 0),
             Op::Create { name, file } => {
                 disk.names.insert(name.clone(), *file);
             }

@@ -42,6 +42,7 @@ mod collection_mark;
 pub mod collection_names;
 #[cfg(test)]
 mod collection_names_tests;
+mod commit_log;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]
 mod append_only_tests;

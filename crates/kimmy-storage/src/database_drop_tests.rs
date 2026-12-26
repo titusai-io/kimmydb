@@ -1061,7 +1061,7 @@ fn a_failed_burial_after_the_head_is_partially_applied_with_an_empty_dropped() {
 #[test]
 fn a_head_whose_commit_outcome_is_unknown_is_a_plain_outcome_unknown_and_buries_nothing() {
     let (engine, _dir) = three_collections();
-    assert!(engine.arm_test_storage_failure("sync_data"));
+    assert!(engine.arm_test_storage_failure("wal_write"));
     let failed = engine.drop_database("shop").unwrap_err();
     assert!(matches!(failed, crate::StorageError::OutcomeUnknown(_)), "{failed:?}");
 }

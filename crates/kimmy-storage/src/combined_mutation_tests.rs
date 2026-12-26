@@ -634,7 +634,7 @@ fn a_commit_that_fails_fails_the_inserts_and_the_updates_that_share_it() {
     let coll = collection(&engine, MergePolicy::Document);
     let at = began(&engine, &coll);
     let commits = engine.grouped_commits();
-    assert!(engine.arm_test_storage_failure("sync_data"));
+    assert!(engine.arm_test_storage_failure("wal_write"));
     let mut requests: Vec<Request<String>> = Vec::new();
     for id in [40i64, 41] {
         let coll = coll.clone();
@@ -662,7 +662,7 @@ fn a_commit_that_fails_fails_every_answer_that_rests_on_it() {
     let (engine, _dir) = open(true);
     let coll = collection(&engine, MergePolicy::Document);
     let at = began(&engine, &coll);
-    assert!(engine.arm_test_storage_failure("sync_data"));
+    assert!(engine.arm_test_storage_failure("wal_write"));
     let request = |op: Op| {
         let (coll, at) = (coll.clone(), at.clone());
         Box::new(move |engine: &Engine| op.run(engine, &coll, &at)) as Box<_>

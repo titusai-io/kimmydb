@@ -207,7 +207,7 @@ fn a_frame_may_become_a_barrier_after_it_is_built() {
     let (engine, dir) = engine();
     let db = engine.db();
     let txn = db.begin_write().unwrap();
-    let mut txn = engine.recorded(txn);
+    let mut txn = Engine::recorded(txn);
     txn.open_table(tables::META).unwrap().insert("k", [1].as_slice()).unwrap();
     let mut captured = txn.take_captured().unwrap();
     assert!(matches!(&captured, Captured::Frame(payload) if payload.items == 1), "{captured:?}");
@@ -225,18 +225,4 @@ fn a_frame_may_become_a_barrier_after_it_is_built() {
     let mut built = Captured::Barrier(Barrier::IndexBuild);
     built.no_room();
     assert_eq!(built, Captured::Barrier(Barrier::IndexBuild), "the first cause stays");
-}
-
-/// Without the check, an engine records nothing, and its transactions have no recorder.
-#[test]
-fn an_engine_records_nothing_unless_it_is_asked_to() {
-    super::equivalence::not_in_this_test();
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
-    assert!(!engine.records_commits());
-    let db = engine.db();
-    let txn = db.begin_write().unwrap();
-    let mut txn = engine.recorded(txn);
-    txn.open_table(tables::META).unwrap().insert("k", [1].as_slice()).unwrap();
-    assert_eq!(txn.take_captured(), None);
 }

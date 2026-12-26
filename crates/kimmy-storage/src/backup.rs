@@ -203,7 +203,10 @@ impl Engine {
         let mut records = 0usize;
 
         macro_rules! simple {
-            ($tag:expr, $table:expr, $keybytes:expr) => {{
+            ($tag:expr, $table:expr, $keybytes:expr) => {
+                simple!($tag, $table, $keybytes, |_: &[u8]| true)
+            };
+            ($tag:expr, $table:expr, $keybytes:expr, $carried:expr) => {{
                 // A table absent from a database that never used it is not an
                 // error; a fresh node has never written some of these.
                 if let Some(t) = open_walk_table_if_exists(&txn, $table, walk)? {
@@ -211,6 +214,10 @@ impl Engine {
                         let (k, v) = entry?;
                         #[allow(clippy::redundant_closure_call)]
                         let key = ($keybytes)(k.value());
+                        #[allow(clippy::redundant_closure_call)]
+                        if !($carried)(&key) {
+                            continue;
+                        }
                         bytes += write_record(out, $tag, &key, v.value())?;
                         records += 1;
                     }
@@ -221,7 +228,10 @@ impl Engine {
         // META first, always: a restore reads the leading META records before
         // it creates a file, to refuse a newer schema with nothing written
         // (ADR-190). `meta_leads_the_backup_stream` pins the order.
-        simple!(T_META, tables::META, |k: &str| k.as_bytes().to_vec());
+        // Without what it says of the commit log, which is this store's own and in no backup (ADR-305).
+        simple!(T_META, tables::META, |k: &str| k.as_bytes().to_vec(), |key: &[u8]| {
+            !tables::META_WAL.iter().any(|wal| wal.as_bytes() == key)
+        });
         simple!(T_DATABASES, tables::DATABASES, |k: &str| k.as_bytes().to_vec());
         simple!(T_COLLECTIONS, tables::COLLECTIONS, |k: (&str, &str)| {
             let mut out = Vec::new();
@@ -403,6 +413,15 @@ pub fn restore_with(
         return Err(StorageError::Database(format!(
             "{} already exists; restore writes a new database rather than overwriting one",
             path.display()
+        )));
+    }
+    // A store that starts beside another one's commit log is refused, or takes it for its own to overwrite.
+    let log = crate::commit_log::directory(path);
+    if log.exists() {
+        return Err(StorageError::Database(format!(
+            "{} already exists, the commit log of a store that was here. It may hold acknowledged writes that are nowhere \
+             else; restore into an empty directory, or move it away first",
+            log.display()
         )));
     }
     // Written to a temporary path beside the target and published at it (a hard link, which never replaces an existing target) after every
@@ -617,6 +636,9 @@ fn restore_to_temp(
                     // the restored store must build it again at its first open.
                     T_META
                         if key.as_slice() == crate::tables::META_LOSS_PENDING_BUILT.as_bytes() => {}
+                    // What a source said of its commit log. No build writes these into a backup.
+                    T_META
+                        if tables::META_WAL.iter().any(|wal| wal.as_bytes() == key.as_slice()) => {}
                     T_META => {
                         meta.insert(as_str(&key)?, value.as_slice())?;
                     }
@@ -1605,7 +1627,7 @@ mod tests {
         let build = crate::format::BuildVersions {
             schema: one_back,
             upgrades_from: one_back,
-            written_by: kimmy_core::build::SCHEMA_14_RELEASE.into(),
+            written_by: kimmy_core::build::SCHEMA_16_RELEASE.into(),
             ..crate::format::BuildVersions::ours()
         };
         let engine = Engine::open_as(&dir.path().join("kimmy.redb"), None, &build).unwrap();

@@ -2930,14 +2930,12 @@ impl ChangeStream {
         let named = self.named.get(&entry.collection).cloned();
         #[cfg(test)]
         served_seam::READS.with(|reads| reads.borrow_mut().push(entry.collection));
-        let (served, found, newest) =
+        let (served, found) =
             crate::engine::blocking(|| engine.served_of(entry.collection, named.as_ref()))?;
         if let Some(found) = found {
             self.named.insert(entry.collection, found);
         }
-        if newest {
-            self.served.insert(entry.collection, served.clone());
-        }
+        self.served.insert(entry.collection, served.clone());
         Ok(served)
     }
 
@@ -3325,13 +3323,12 @@ impl Engine {
     /// - None stands under the id: [`Served::Never`] where the register buried it (presence of its mark decides, and
     ///   a buried physical is never alive again), and [`Served::Unnamed`] otherwise (a collection dropped).
     ///
-    /// Of flushed state; the last of the answer says whether that is the newest, and so whether it may be kept.
     pub(crate) fn served_of(
         &self,
         id: CollectionId,
         named: Option<&(String, String)>,
-    ) -> Result<(Served, NameFound, bool)> {
-        let (txn, newest) = self.consumer_read_or_newest()?;
+    ) -> Result<(Served, NameFound)> {
+        let txn = self.consumer_read()?;
         let row = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
@@ -3345,17 +3342,17 @@ impl Engine {
         let Some(row) = row else {
             let db = named.map(|(db, _)| db.clone());
             return Ok(match crate::ended_marks::register_mark_present(&*txn, id)? {
-                true => (Served::Never(db), None, newest),
-                false => (Served::Unnamed(db), None, newest),
+                true => (Served::Never(db), None),
+                false => (Served::Unnamed(db), None),
             });
         };
         let found = Some((row.db.clone(), row.name.clone()));
         if !kimmy_core::is_hidden_name(&row.name) {
-            return Ok((Served::Plain(row.db), found, newest));
+            return Ok((Served::Plain(row.db), found));
         }
         Ok(match self.made_visible_in(&txn, &row)? {
-            Some(at) => (Served::Above(row.db, at), found, newest),
-            None => (Served::Never(Some(row.db)), found, newest),
+            Some(at) => (Served::Above(row.db, at), found),
+            None => (Served::Never(Some(row.db)), found),
         })
     }
 

@@ -8,7 +8,7 @@ use redb::{Durability, StorageBackend as _};
 
 use super::super::{Backlog, EndsCheckpoint, LIMITS, Limits, OrderedFile, Synced};
 use super::disk::{Op, SimDisk};
-use super::{End, LARGE_CACHE, ROWS, Rng, SMALL, Store, contents, metered, open};
+use super::{End, LARGE_CACHE, ROWS, Rng, SMALL, Store, contents, open};
 use crate::health::StorageHealth;
 
 /// Long enough for anything that is not waiting to have happened.
@@ -498,29 +498,4 @@ fn a_checkpoint_is_durable_with_the_sync_after_its_header() {
     assert_eq!(durable_at(), None);
     file.sync().unwrap();
     assert_eq!(durable_at(), Some(4));
-}
-
-/// The snapshot that is let go when the disk has answered a commit's last sync (ADR-303) is not
-/// let go by a sync that the disk has not answered.
-#[test]
-fn a_checkpoints_sync_does_not_count_as_answered() {
-    let disk = SimDisk::default();
-    let health = Arc::new(StorageHealth::default());
-    let file = OrderedFile::new(disk, Arc::clone(&health), LIMITS);
-    let kept = Arc::new(crate::flushed_reads::Kept::default());
-    let reads = crate::flushed_reads::FlushedReads::new(Arc::clone(&kept));
-    let backend = metered(Arc::clone(&file), health, Arc::downgrade(&kept));
-    let db = redb::Database::builder().create_with_backend(backend).unwrap();
-    let let_go = |checkpoint: bool| {
-        reads.flushing(|| {
-            let txn = db.begin_write().unwrap();
-            if checkpoint {
-                file.next_checkpoint().unwrap().commit(txn, ()).unwrap().wait().unwrap();
-            } else {
-                txn.commit().unwrap();
-            }
-            Ok::<_, ()>(!kept.lets_go_at_this_sync())
-        })
-    };
-    assert_eq!((let_go(false), let_go(true)), (Ok(true), Ok(false)));
 }

@@ -1034,7 +1034,7 @@ fn a_commit_of_unknown_outcome_leaves_the_count_to_the_reopen() {
     let setup: Vec<OplogEntry> =
         everything(&a.engine).into_iter().filter(|e| e.doc_id.is_none()).collect();
     engine.apply_batch(&setup).unwrap();
-    assert!(engine.arm_test_storage_failure("sync_data"));
+    assert!(engine.arm_test_storage_failure("wal_write"));
     let failed = engine.apply_batch(&own_vector_entries(&d)).unwrap_err();
     assert!(matches!(failed, crate::StorageError::OutcomeUnknown(_)), "premise: {failed:?}");
     assert_eq!(engine.vector_aside_counts(), Default::default(), "CLAIM: nothing is counted");
@@ -1158,38 +1158,4 @@ fn a_record_held_over_an_unreadable_row_keeps_the_count_the_sides() {
     );
     assert_eq!(p.engine.vector_rows_aside(), 2, "CLAIM: the count is the side's");
     assert_eq!(aside_texts(&p), new_set(), "CLAIM: N is aside whole");
-}
-
-/// The window of one delete whose replay refuses one of two sets that wait aside, the other staying: it holds only document
-/// entries, no other count or generation moves for it, and it writes a removal record this member makes itself. So it is
-/// not shown before its flush (ADR-303).
-#[test]
-fn a_window_that_settles_a_set_aside_is_not_shown_before_its_flush() {
-    let Race { a, b, d, .. } = the_race();
-    takes(&b, &own_vector_entries(&d));
-    let of_the_second_life = own_vector_entries(&d);
-    later();
-    a.engine.delete(&orders(&a.engine), &one()).unwrap();
-    let ends_it = own(&a, OpKind::Delete).pop().unwrap();
-    later();
-    a.engine.insert(&orders(&a.engine), bson::doc! { "_id": 1i64, "text": "life three" }).unwrap();
-    sync_from(&d, &a);
-    a_client_puts(&d, ["third zero", "third one"], 1.0);
-    let of_the_third: Vec<OplogEntry> = own_vector_entries(&d)
-        .into_iter()
-        .filter(|entry| !of_the_second_life.contains(entry))
-        .collect();
-    takes(&b, &of_the_third);
-    let aside = aside_texts(&b).len();
-    b.engine.set_durability(
-        crate::engine::DurabilityClass::Coalesced,
-        std::time::Duration::from_millis(5),
-    );
-    let landed = b.engine.flushed_reads.landed_for_test();
-    let removals = b.engine.vector_removals().unwrap().len();
-    takes(&b, std::slice::from_ref(&ends_it));
-    let left = aside_texts(&b).len();
-    assert!(0 < left && left < aside, "premise: one set of the two was settled: {aside}, {left}");
-    assert!(b.engine.vector_removals().unwrap().len() > removals, "premise: and recorded here");
-    assert_eq!(b.engine.flushed_reads.landed_for_test(), landed, "CLAIM: not shown early");
 }
