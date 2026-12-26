@@ -39,7 +39,7 @@ pub(crate) use self::{
     error::WalError,
     file::{RealDir, WalDir},
     log::Log,
-    prepare::{NoLogNeeded, Prepared, prepare},
+    prepare::{NoLogNeeded, Prepared, no_later_commit_in, prepare},
     recover::{Recovered, recover},
     segment::{RunId, StoreId},
 };

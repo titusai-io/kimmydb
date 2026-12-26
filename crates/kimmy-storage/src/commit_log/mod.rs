@@ -29,9 +29,9 @@ pub(crate) use hooks::in_a_test;
 pub use meters::{
     CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings,
 };
-pub(crate) use open::{awaiting, take_over};
+pub(crate) use open::{Awaiting, awaiting, take_over};
 
 /// The directory of the commit log of the store at `database`, beside it like its format file.
-pub(crate) fn directory(database: &Path) -> PathBuf {
+pub fn directory(database: &Path) -> PathBuf {
     database.with_extension("wal")
 }

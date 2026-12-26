@@ -116,13 +116,31 @@ pub(crate) fn take_over(
     Ok(TakenOver { prepared, store, applied, recovery })
 }
 
-/// How many commits only the log of the store at `path` holds, or `None` where the database file says that it needs no log.
+/// What a start would find in the log of a store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Awaiting {
+    /// How many commits only the log holds, or `None` where the database file says that it needs no log.
+    pub(crate) commits: Option<u64>,
+    /// The end of the log, if that is no whole frame.
+    pub(crate) torn: Option<String>,
+}
+
+/// What a start would find in the log of the store at `path`, whose database file is `db`; an error is that start's refusal.
 /// The log is read as a start reads it, and nothing is changed.
-pub(crate) fn awaiting(db: &Database, path: &Path) -> Result<Option<usize>> {
+pub(crate) fn awaiting(db: &Database, path: &Path) -> Result<Awaiting> {
     let stored = Stored::read(db)?;
-    let (Some(run), Some(store)) = (stored.run, stored.store) else { return Ok(None) };
     let (dir, health) = (super::hooks::directory(path), StorageHealth::default());
-    Ok(Some(wal::recover(&*dir, &health, &store, &run, stored.applied)?.len()))
+    let Some(run) = stored.run else {
+        wal::no_later_commit_in(&*dir, &health, stored.applied)?;
+        return Ok(Awaiting::default());
+    };
+    // As the start does, which finds the log to be another store's.
+    let store = stored.store.unwrap_or_else(StoreId::random);
+    let recovered = wal::recover(&*dir, &health, &store, &run, stored.applied)?;
+    Ok(Awaiting {
+        commits: Some(recovered.len() as u64),
+        torn: recovered.torn().map(ToString::to_string),
+    })
 }
 
 /// Write the rows of every frame, and say that no log is needed, in one durable commit.

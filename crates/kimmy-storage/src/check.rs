@@ -41,6 +41,9 @@
 //!   the torn write redb's repair exists for, and the check cannot tell it
 //!   from damage confined to that commit.
 //!
+//! **The commit log** (ADR-305) is read too, as a start reads it and without applying anything: how many commits only the
+//! log holds, and whether a start would refuse the store for its log.
+//!
 //! **What the verdict means.** Only redb's `Corrupted`, a panic in redb, an
 //! integrity check that would repair, a repair the previous run's clean end
 //! rules out, or a pre-open refusal of a damaged store is damage
@@ -63,6 +66,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
+use crate::commit_log::Awaiting;
 use crate::error::{RefusedKind, StorageError};
 
 /// The most the copy-on-write view holds in memory. redb's writes during a
@@ -149,6 +153,10 @@ pub struct CheckReport {
     pub unclean_close: bool,
     /// That repair rolled back the latest commit.
     pub rolled_back: bool,
+    /// How many commits only the commit log holds, which the next start applies: 0 where the log was read and holds none.
+    /// `None` where the store needs no log (it was closed, or is of a build without one), and where the log was not read or
+    /// cannot be used, which `detail` then says.
+    pub log_only_commits: Option<u64>,
     pub elapsed_ms: u64,
     /// Bytes read from the file.
     pub bytes_read: u64,
@@ -167,6 +175,7 @@ impl CheckReport {
             "detail": self.detail,
             "unclean_close": self.unclean_close,
             "rolled_back": self.rolled_back,
+            "log_only_commits": self.log_only_commits,
             "elapsed_ms": self.elapsed_ms,
             "bytes_read": self.bytes_read,
         })
@@ -272,6 +281,7 @@ impl Found {
             detail: self.detail,
             unclean_close: false,
             rolled_back: false,
+            log_only_commits: None,
             elapsed_ms: 0,
             bytes_read: 0,
             file_writes: 0,
@@ -354,6 +364,7 @@ fn check(
         unclean_close: unclean_close.load(Ordering::Relaxed),
         rolled_back: rolled_back.load(Ordering::Relaxed),
     };
+    let mut log_only_commits = None;
     let found = match opened {
         Err(panic) => Found::damaged(redb_panicked(&*panic)),
         Ok(Err(e)) => from_redb("redb's open", e),
@@ -372,7 +383,11 @@ fn check(
             // A start reads it next, and refuses the store without it.
             let found = match found.verdict {
                 Verdict::Damaged | Verdict::NotChecked => found,
-                _ => with_the_commit_log(found, crate::commit_log::awaiting(&db, database)),
+                _ => {
+                    let awaiting = crate::commit_log::awaiting(&db, database);
+                    log_only_commits = awaiting.as_ref().ok().and_then(|awaiting| awaiting.commits);
+                    with_the_commit_log(found, awaiting)
+                }
             };
             // Decided: a stop, the cap or a read past the end during redb's
             // close, which commits the allocator state into the view, changes
@@ -390,25 +405,43 @@ fn check(
         detail: found.detail,
         unclean_close: repairs.unclean_close,
         rolled_back: repairs.rolled_back,
+        log_only_commits,
         elapsed_ms: 0,
         bytes_read: 0,
         file_writes: 0,
     })
 }
 
-/// The verdict once the commit log of a store that was not closed was read too. Nothing of it is applied.
-fn with_the_commit_log(found: Found, awaiting: crate::error::Result<Option<usize>>) -> Found {
-    match awaiting {
-        Ok(None) => found,
-        Ok(Some(commits)) => Found {
-            detail: format!(
-                "{}; its commit log is whole, and a start applies the {commits} commits that only the log holds",
-                found.detail
-            ),
-            ..found
-        },
-        Err(error) => refusal(error),
-    }
+/// The verdict once the commit log was read too, as a start would read it. Nothing of it is applied.
+fn with_the_commit_log(found: Found, awaiting: crate::error::Result<Awaiting>) -> Found {
+    let (commits, torn) = match awaiting {
+        Ok(Awaiting { commits: None, .. }) => return found,
+        Ok(Awaiting { commits: Some(commits), torn }) => (commits, torn),
+        Err(error) => {
+            let why = refusal(error);
+            return Found {
+                detail: format!(
+                    "the database file verified, and a start refuses the store all the same: {}",
+                    why.detail
+                ),
+                ..why
+            };
+        }
+    };
+    let whole = match (commits, torn) {
+        (0, None) => {
+            "its commit log is whole and holds nothing that the database file has not".into()
+        }
+        (n, None) => {
+            format!(
+                "its commit log is whole, and a start applies the {n} commits that only the log holds"
+            )
+        }
+        (n, Some(torn)) => {
+            format!("a start applies the {n} commits that only the commit log holds; {torn}")
+        }
+    };
+    Found { detail: format!("{}; {whole}", found.detail), ..found }
 }
 
 /// What redb's open repaired, from its repair callback.

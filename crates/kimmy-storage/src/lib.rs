@@ -432,7 +432,11 @@ mod shadow_sweep_marker_guard_tests;
 mod swap_routes_tests;
 
 #[cfg(test)]
+mod backup_log_tests;
+#[cfg(test)]
 mod backup_register_tests;
+#[cfg(test)]
+mod check_log_tests;
 
 #[cfg(test)]
 mod register_retention_tests;
@@ -581,6 +585,7 @@ mod log_capture;
 pub use live_walk::stop_open_after_rows_for_test;
 
 pub use clock_bound::{ClockBound, ClockRefusal, ClockStop, DEFAULT_MAX_CLOCK_SKEW_MS};
+pub use commit_log::directory as commit_log_directory;
 pub use commit_log::{
     CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings as LogTimings,
 };

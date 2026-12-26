@@ -94,6 +94,17 @@ pub(crate) fn prepare(
     Ok(Prepared { run, log: Log::new(shape, mode, health, first, slots) })
 }
 
+/// What [`prepare`] looks at first, without changing anything: an error is the one a start ends with.
+pub(crate) fn no_later_commit_in(
+    dir: &dyn WalDir,
+    health: &StorageHealth,
+    last_lsn: u64,
+) -> Result<()> {
+    let files = checked(health, "wal_list", "", dir.list())?;
+    let slots = files.iter().filter_map(|f| slot_of(f)).collect();
+    holds_no_later_commit(dir, health, &slots, last_lsn)
+}
+
 /// Refuse a ring that holds a commit after `last_lsn`, the last one of the database file.
 ///
 /// A start that is right to need no log finds none: it has applied every whole frame, or the last

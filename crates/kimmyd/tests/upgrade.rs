@@ -1306,6 +1306,12 @@ async fn a_store_the_previous_release_was_killed_on_upgrades_with_every_write_ke
     check_seed(&answers_before);
     node.kill();
     assert_eq!(home.sidecar().0, kimmy_storage::migrate::UPGRADES_FROM);
+    let files = home.store_files();
+    let checked = home.command(&this_build(), "check").arg("check-store").status().unwrap();
+    assert!(checked.success(), "{}", home.log("check"));
+    assert!(home.log("check").contains("\"log_only_commits\":null"), "{}", home.log("check"));
+    assert!(home.store_files() == files, "the check wrote to the store");
+    assert!(!home.data().join("kimmy.wal").exists(), "the check made a log");
     let mut home = home;
     for label in ["upgraded", "again"] {
         let (at, node) = home.start(&this_build(), label).await;

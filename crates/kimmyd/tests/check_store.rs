@@ -131,8 +131,15 @@ impl From<Output> for Checked {
         let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(lines.len(), 1, "stdout is one line: {stdout:?}; stderr: {stderr}");
         let json: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        for key in ["verdict", "detail", "unclean_close", "rolled_back", "elapsed_ms", "bytes_read"]
-        {
+        for key in [
+            "verdict",
+            "detail",
+            "unclean_close",
+            "rolled_back",
+            "log_only_commits",
+            "elapsed_ms",
+            "bytes_read",
+        ] {
             assert!(json.get(key).is_some(), "{key} is missing: {json}");
         }
         Checked { code: output.status.code(), json, stderr }
@@ -291,6 +298,7 @@ fn a_clean_store_exits_0_with_one_json_line_and_logs_on_stderr() {
     assert_eq!(checked.code, Some(0), "{} {}", checked.json, checked.stderr);
     assert_eq!(checked.verdict(), "clean");
     assert_eq!(checked.json["unclean_close"], false);
+    assert!(checked.json["log_only_commits"].is_null(), "a clean stop leaves nothing to apply");
     assert!(checked.json["bytes_read"].as_u64().unwrap() > 0);
     assert!(checked.stderr.contains("checking the store"), "the log is on stderr");
     assert_eq!(dir.listing(), before, "nothing in the data directory changed");
@@ -525,7 +533,9 @@ async fn a_node_killed_mid_write_is_checked_untouched_and_the_next_start_repairs
     let rolled_back = checked.json["rolled_back"].as_bool().unwrap();
     let verdict = if rolled_back { "rolled_back_after_unclean_stop" } else { "clean_after_repair" };
     assert_eq!(checked.verdict(), verdict, "{}", checked.json);
-    assert_eq!(dir.listing(), before, "the check repaired nothing on disk");
+    assert_eq!(dir.listing(), before, "the check repaired nothing on disk, and applied nothing");
+    let log_only =
+        checked.json["log_only_commits"].as_u64().expect("a store that the log was read of");
 
     let mut next = dir.spawn_node("next");
     next.wait_ready().await;
@@ -551,6 +561,10 @@ async fn a_node_killed_mid_write_is_checked_untouched_and_the_next_start_repairs
         .text()
         .await
         .unwrap();
+    assert!(
+        metrics.contains(&format!("kimmy_commit_log_applied_at_start {log_only}\n")),
+        "the start applied what the check had counted, {log_only}: {metrics}"
+    );
     let (kept, rolled) = if rolled_back { (0, 1) } else { (1, 0) };
     assert!(
         metrics.contains(&format!("kimmy_store_repairs_total{{rolled_back=\"false\"}} {kept}\n")),
