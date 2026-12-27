@@ -1407,6 +1407,53 @@ async fn binary_ids_sort_by_length_then_subtype_then_bytes() {
     assert_eq!(seen, expected, "each document once, in order");
 }
 
+/// A subdocument that spells a value in extended JSON, which this API does not read as that value, stays a subdocument in
+/// every answer, and its document can be written again (ADR-308).
+#[tokio::test]
+async fn a_document_that_spells_extended_json_is_answered_as_it_was_sent_and_can_be_changed() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({"name": "c"})).await;
+    let mut socket =
+        open_watch(&server.base, "/v1/db/shop/coll/c/watch?full_document=true", &token).await;
+    let values = [
+        json!({"$code": "f()"}),
+        json!({"$symbol": "x"}),
+        json!({"$oid": "674500000000000000000001", "x": 1}),
+        json!([{"$undefined": true}]),
+    ];
+    for (id, value) in values.iter().enumerate() {
+        let (path, sent) =
+            (format!("/v1/db/shop/coll/c/docs/{id}"), json!({"_id": id, "a": value}));
+        // By both routes: a single insert and a bulk one.
+        let res = if id % 2 == 0 {
+            server.post("/v1/db/shop/coll/c/docs", Some(&token), sent.clone()).await
+        } else {
+            server.post("/v1/db/shop/coll/c/bulk", Some(&token), json!([sent])).await
+        };
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        assert_eq!(server.get(&path, Some(&token)).await.body, sent);
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_text_frame(&mut socket))
+                .await
+                .expect("an event should arrive");
+        let event: Value = serde_json::from_str(&frame).expect("a JSON event");
+        assert_eq!(event["fullDocument"], sent, "{event}");
+
+        let update = json!({"filter": {"_id": id}, "update": {"$set": {"b": 1}}});
+        let res = server.post("/v1/db/shop/coll/c/update", Some(&token), update).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        assert_eq!(
+            server.get(&path, Some(&token)).await.body,
+            json!({"_id": id, "a": value, "b": 1})
+        );
+        read_text_frame(&mut socket).await;
+        let res = server.delete(&path, Some(&token)).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        read_text_frame(&mut socket).await;
+    }
+}
+
 /// A change stream's `documentKey` names the binary `_id` with its subtype.
 #[tokio::test]
 async fn a_change_stream_names_a_binary_id_with_its_subtype() {

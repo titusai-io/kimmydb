@@ -106,7 +106,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // The oplog window served to a peer, pushed to confirm a write, or read
     // for a client.
     "watch::Engine::read_oplog_by_arrival_keys_in",
-    "watch::Engine::read_oplog_linear_in",
+    "watch::Engine::read_oplog_linear_decoding",
 ];
 
 /// Functions that iterate a table without checking the stop, as
@@ -976,6 +976,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code reading the arrival index of a store of a few rows it wrote itself",
     ),
     (
+        "fresh_record_tests::entry_versions",
+        "test code reading the log of a store of a few rows it wrote itself",
+    ),
+    (
         "retention_record_tests::positions",
         "test code reading the arrival index of a store of a few rows it wrote itself",
     ),
@@ -1057,12 +1061,13 @@ const DELEGATES: &[(&str, &str)] = &[
     ("sync::Engine::entries_for_delivery", "Engine::entries_for_delivery_passing"),
     ("sync::Engine::entries_for_delivery_passing", "Engine::entries_for_delivery_in"),
     ("sync::Engine::entries_for_delivery_bounded", "Engine::entries_for_delivery_in"),
-    ("sync::Engine::entries_for_delivery_in", "Engine::read_oplog_linear_in"),
+    ("sync::Engine::entries_for_delivery_in", "Engine::read_oplog_linear_decoding"),
     // The oplog read from a position, in each of its forms.
     ("watch::Engine::read_oplog_from", "Engine::read_oplog_from_where"),
     ("watch::Engine::read_oplog_from_where", "Engine::read_oplog_from_skipping"),
     ("watch::Engine::read_oplog_from_skipping", "Engine::read_oplog_budgeted"),
     ("watch::Engine::read_oplog_budgeted", "Engine::read_oplog_linear_in"),
+    ("watch::Engine::read_oplog_linear_in", "Engine::read_oplog_linear_decoding"),
 ];
 
 /// Functions that open a table with `WalkStop::in_write()`, whose walks do

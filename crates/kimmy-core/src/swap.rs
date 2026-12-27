@@ -312,7 +312,7 @@ impl OutCell {
 /// collection. `None` when `post_image` is not a BSON document.
 pub fn document_image(post_image: &[u8]) -> Option<(Vec<u8>, bool)> {
     const EMPTY: usize = 5;
-    let whole: bson::Document = bson::deserialize_from_slice(post_image).ok()?;
+    let whole = crate::document_of_body(post_image).ok()?;
     let mut kept = bson::Document::new();
     let mut size = EMPTY;
     let mut cut = false;

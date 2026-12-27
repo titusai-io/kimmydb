@@ -7456,14 +7456,13 @@ mod decimal128_at_the_edge {
     }
 
     #[test]
-    fn an_entry_filed_before_the_fix_outlives_every_later_write() {
-        // What the changelog has to say plainly. Through 0.24.0 the edge
-        // handed storage a nested document where a Decimal128 was meant, and
-        // the index keyed it. Unfiling recomputes the old image's keys from
-        // its bytes, which decode to a Decimal128 and classify unkeyed, so
-        // every later write removes an unkeyed entry that was never there and
-        // leaves the keyed one. Only dropping and recreating the index
-        // clears it. Pinned here so the statement stays true.
+    fn an_entry_filed_before_the_fix_goes_with_the_next_write() {
+        // Through 0.24.0 the edge handed storage a nested document where a
+        // Decimal128 was meant, and the index keyed it. Unfiling recomputes
+        // the old image's keys from its bytes. Through 0.74.0 those were read
+        // back as a Decimal128, which has no key, so every later write left
+        // the entry behind. They are read back as what was stored now, so the
+        // next write removes the entry it was filed under.
         let dir = tempfile::tempdir().unwrap();
         let state = live_state_for(&dir);
         let coll = index(&state.engine);
@@ -7481,12 +7480,7 @@ mod decimal128_at_the_edge {
         let coll = state.engine.get_collection("app", "docs").unwrap();
         let (matched, stats) = collect_matching(&state, &coll, &filter, None).unwrap();
         assert_eq!(matched.len(), 1, "the document itself is unaffected");
-        assert_eq!(stats.index_entries, Some(2), "the pre-fix entry survives the write");
-
-        state.engine.drop_index("app", "docs", "av").unwrap();
-        let coll = index(&state.engine);
-        let (_, stats) = collect_matching(&state, &coll, &filter, None).unwrap();
-        assert_eq!(stats.index_entries, Some(1), "recreating the index is what clears it");
+        assert_eq!(stats.index_entries, Some(1), "the pre-fix entry went with the write");
     }
 
     fn live_state_for(dir: &tempfile::TempDir) -> SharedState {

@@ -10,6 +10,16 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **The merge state of a document as it was inserted is not stored ([ADR-308](docs/decisions.md#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored)).** Under the default merge policy `field` every document was stored a second time, field by field, in its row and in the log. For a document that was only ever inserted this says nothing that the row does not say, so it is made again when it is needed. A bulk load writes less than half as much to the disk and is faster. A document's first update writes its full state, as before.
+
+### Fixed
+
+- **A subdocument that spells a value in extended JSON is read as what was stored.** `{"$oid": "...", "x": 1}` was stored as it was sent, and read as an object id without its `x`; `{"$code": "f()"}` was read as JavaScript code. An update or a merge of such a document stored the wrong reading in its place, and what was lost that way does not come back. Documents that were only inserted or replaced hold what was sent, and are read as that now. **An index over a field that holds such subdocuments can have entries made from the wrong reading**: on members that received the document from a peer, and wherever the index was created after the document. Drop and create that index once after the upgrade. An index entry that 0.24.0 or an earlier release filed for a `$numberDecimal` that it did not read, which every later write left behind, now goes with the document's next write.
+
 ## 0.74.0 - 2026-12-26
 
 Writes are made durable in a commit log and no longer in the database file itself, with the same guarantee. On one NVMe workstation small writes over HTTP are 1.2 to 3.4 times as fast. A bulk load that keeps a drive at its limit can be slower. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

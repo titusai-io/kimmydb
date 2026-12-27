@@ -523,9 +523,9 @@ pub fn doc_record_raw_parts(input: &[u8]) -> Result<Option<RawDocParts<'_>>> {
 /// The raw BSON body of an encoded live document record, borrowed with zero
 /// allocations: `Ok(None)` for a tombstone, `Ok(Some(body))` for a live record.
 ///
-/// Validates the version byte (`FORMAT_VERSION` or `META_FORMAT_VERSION`),
-/// skips the 44-byte stamp, checks the deleted flag, and skips any
-/// varint-prefixed merge state (`META_FORMAT_VERSION`).
+/// Validates the version byte, skips the 44-byte stamp, checks the deleted flag,
+/// and skips what the record has of its merge state: the varint-prefixed state
+/// (`META_FORMAT_VERSION`) or its hash (`FRESH_FORMAT_VERSION`).
 pub fn doc_record_live_body(input: &[u8]) -> Result<Option<&[u8]>> {
     let raw = RawRecord::read(input)?;
     Ok((!raw.deleted).then_some(raw.body))
@@ -579,7 +579,8 @@ impl RecordView {
 }
 
 /// [`RecordView`] of an encoded record. A version 1 record is read from its header alone, as
-/// [`doc_record_header`] does; a version 2 record's merged state is decoded.
+/// [`doc_record_header`] does; a version 2 record's merged state is decoded. A version 3 record is read from its header
+/// and its hash: its state has seen the write that made it and no other.
 pub fn doc_record_view(input: &[u8]) -> Result<RecordView> {
     let RawRecord { stamp, deleted, state: raw, .. } = RawRecord::read(input)?;
     let live = !deleted;

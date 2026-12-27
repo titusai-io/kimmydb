@@ -325,6 +325,15 @@ catch_up_wait_secs = 3
         )
     }
 
+    /// The files of the commit log, by name.
+    fn commit_log(&self) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+        std::fs::read_dir(self.data().join("kimmy.wal"))
+            .unwrap()
+            .map(|file| file.unwrap())
+            .map(|file| (file.file_name(), std::fs::read(file.path()).unwrap()))
+            .collect()
+    }
+
     fn sidecar(&self) -> (u8, String) {
         let text = std::fs::read_to_string(self.data().join("kimmy.format")).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
@@ -1293,31 +1302,59 @@ async fn a_store_and_a_backup_of_the_previous_release_upgrade_with_every_row_kep
     node.stop(&restored);
 }
 
-/// A store that the previous release never closed is upgraded as well, with every write it had answered: the database file is
-/// repaired first, and has no log yet. The start that upgraded it is killed too, and leaves a store that this build opens.
+/// A store that the previous release never closed is upgraded as well, with every write it had answered. The last of them are
+/// in its commit log only, in the form that release logs them in, and this build applies them. The start that upgraded it is
+/// killed too, and leaves a store that this build opens.
 #[tokio::test]
 #[ignore = "needs the previous release's binary: see the module docs"]
 async fn a_store_the_previous_release_was_killed_on_upgrades_with_every_write_kept() {
     let (home, node) = Home::new().start(&previous(), "previous").await;
     let api = node.api().await;
     seed(&api).await;
-    let (_, before) = api.settled_backup().await;
+    api.ok("POST", "/v1/db/shop/collections", json!({ "name": "late" })).await;
+    api.settled_backup().await;
     let answers_before = answers(&api).await;
     check_seed(&answers_before);
+    // The last writes before the kill, each answered: inserts, an update and a delete.
+    let late = "/v1/db/shop/coll/late";
+    for id in 0..20 {
+        api.ok("POST", &format!("{late}/docs"), json!({ "_id": id, "n": id })).await;
+    }
+    let update = json!({ "filter": { "_id": 3 }, "update": { "$set": { "n": -3 } } });
+    api.ok("POST", &format!("{late}/update"), update).await;
+    api.ok("DELETE", &format!("{late}/docs/4"), Value::Null).await;
+    let before = Backup::parse(&api.backup().await);
     node.kill();
+    let late_kept: Vec<Value> = (0..20)
+        .filter(|id| *id != 4)
+        .map(|id| json!({ "_id": id, "n": if id == 3 { -3 } else { id } }))
+        .collect();
     assert_eq!(home.sidecar().0, kimmy_storage::migrate::UPGRADES_FROM);
-    let files = home.store_files();
+    let files = (home.store_files(), home.commit_log());
     let checked = home.command(&this_build(), "check").arg("check-store").status().unwrap();
-    assert!(checked.success(), "{}", home.log("check"));
-    assert!(home.log("check").contains("\"log_only_commits\":null"), "{}", home.log("check"));
-    assert!(home.store_files() == files, "the check wrote to the store");
-    assert!(!home.data().join("kimmy.wal").exists(), "the check made a log");
+    let said = home.log("check");
+    assert!(checked.success(), "{said}");
+    let report = said.lines().find(|line| line.starts_with('{')).expect("a line of JSON");
+    let report: Value = serde_json::from_str(report).unwrap();
+    assert!(
+        report["log_only_commits"].as_u64().is_some_and(|commits| commits > 0),
+        "premise: the kill left writes that only the log has: {report}"
+    );
+    assert!((home.store_files(), home.commit_log()) == files, "the check wrote to the store");
+    drop(files);
     let mut home = home;
     for label in ["upgraded", "again"] {
         let (at, node) = home.start(&this_build(), label).await;
         home = at;
         let api = node.api().await;
         assert_same_answers(&answers_before, &answers(&api).await, label);
+        let all = json!({ "sort": { "_id": 1 }, "limit": 1000 });
+        let found = api.ok("POST", &format!("{late}/find"), all).await;
+        assert_eq!(
+            found["documents"],
+            json!(late_kept),
+            "{label}: the last writes before the kill"
+        );
         let (_, after) = api.settled_backup().await;
         assert_eq!(after.node, before.node, "the same node");
         let index_entries = |of: &Backup| -> Vec<_> {
@@ -1334,9 +1371,9 @@ async fn a_store_the_previous_release_was_killed_on_upgrades_with_every_write_ke
     assert_eq!(home.sidecar().0, kimmy_storage::migrate::SCHEMA_VERSION);
 }
 
-/// The way back: the files the previous release left are put back over an upgraded store that was used, and that release
-/// runs on them, whatever lies beside them. The next upgrade refuses them for as long as the log of the first one is there,
-/// says what to move, and changes nothing; with the log moved away it goes through.
+/// The way back: the database file the previous release left is put back over an upgraded store that was used. Beside the log
+/// of the upgraded store neither release starts on it: each says what to move, and changes nothing. With the log moved away
+/// the previous release runs, and makes a log of its own, and the next upgrade goes through.
 #[tokio::test]
 #[ignore = "needs the previous release's binary: see the module docs"]
 async fn a_store_put_back_to_the_previous_release_upgrades_again_once_the_log_is_moved_away() {
@@ -1359,20 +1396,25 @@ async fn a_store_put_back_to_the_previous_release_upgrades_again_once_the_log_is
         std::fs::write(home.data().join("kimmy.format"), &format).unwrap();
     };
     put_back(&home);
-    let (home, node) = home.start(&previous(), "back").await;
-    write(&node, 3).await;
-    node.stop(&home);
-
-    let files = home.store_files();
-    let refused = run_to_end(home.command(&this_build(), "again"), "the second upgrade");
-    let (log, said) = (home.data().join("kimmy.wal"), home.log("again"));
-    assert!(!refused.success(), "it started beside the log of another run:\n{said}");
-    let step = format!("move {} aside, do not delete it, and start again", log.display());
-    assert!(said.contains(&step), "the refusal names the step:\n{said}");
-    assert!(home.store_files() == files, "the refused start wrote to the store");
+    let (files, log) = ((home.store_files(), home.commit_log()), home.data().join("kimmy.wal"));
+    for (label, binary) in [("back", previous()), ("again", this_build())] {
+        let refused = run_to_end(home.command(&binary, label), "a start beside another log");
+        let said = home.log(label);
+        assert!(!refused.success(), "{label}: it started beside the log of another run:\n{said}");
+        let step = format!("move {} aside, do not delete it, and start again", log.display());
+        assert!(said.contains(&step), "{label}: the refusal names the step:\n{said}");
+        assert!(
+            (home.store_files(), home.commit_log()) == files,
+            "{label}: the refused start wrote to the store"
+        );
+    }
+    drop(files);
 
     std::fs::rename(&log, home.dir.path().join("aside")).unwrap();
-    let (home, node) = home.start(&this_build(), "moved").await;
+    let (home, node) = home.start(&previous(), "moved").await;
+    write(&node, 3).await;
+    node.stop(&home);
+    let (home, node) = home.start(&this_build(), "upgraded again").await;
     let found = node
         .api()
         .await

@@ -201,7 +201,7 @@ impl OplogEntry {
 
     pub fn document(&self) -> Result<Option<bson::Document>> {
         match &self.body {
-            Some(bytes) => Ok(Some(bson::deserialize_from_slice(bytes)?)),
+            Some(bytes) => Ok(Some(crate::document_of_body(bytes)?)),
             None => Ok(None),
         }
     }
@@ -669,6 +669,31 @@ mod tests {
         "9QcdIs2ljgAAAAAAAAAAAAHfoQdFy8VC0b6fZM0gc8r2AAABonWdPDIAANv1Bx0izaWOAAABonWdPdsAAAcAAAGidZ093QAA",
         "AAABonWdPd4AAAAB36EHRcvFQtG-n2TNIHPK9gAAAaJ1nTwyAADb9QcdIs2ljgAAAaJ1nT3eAAA",
     );
+
+    /// What a change stream and a webhook show is what was stored, also where it spells a value in extended JSON.
+    #[test]
+    fn an_entrys_document_is_the_one_that_was_stored() {
+        let stored = bson::doc! {
+            "_id": 1,
+            "a": { "$code": "f()" },
+            "b": [{ "$oid": "674500000000000000000001", "x": 1 }],
+        };
+        let body = bson::serialize_to_vec(&stored).unwrap();
+        let entry = OplogEntry {
+            stamp: Stamp::new(Hlc::new(5, 0), NodeId::from_bytes([1; 16]), Epoch::ZERO),
+            kind: OpKind::Insert,
+            collection: crate::CollectionId(1),
+            doc_id: Some(DocId::Int64(1)),
+            body: Some(body.clone()),
+            meta: None,
+        };
+        assert_eq!(entry.document().unwrap(), Some(stored));
+        assert_eq!(
+            crate::swap::document_image(&body),
+            Some((body, false)),
+            "nor does a loss record's image change it"
+        );
+    }
 
     /// A token the previous release issued is read, and reads as what this build would issue for it (ADR-286).
     #[test]

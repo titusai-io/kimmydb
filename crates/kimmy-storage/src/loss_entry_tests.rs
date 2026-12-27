@@ -7,7 +7,7 @@ use kimmy_core::merge_state::{
     LossAt, LossKey, LossKind, LossValue, MStamp, MergeState, Path, Value, WriterId,
 };
 use kimmy_core::{DocId, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::{CollectionMeta, Engine, WalkScope, codec};
 
@@ -163,9 +163,7 @@ fn a_loss_record_for_a_collection_that_is_not_a_field_collection_is_ignored() {
         "and the body is not mistaken for a document"
     );
     let txn = b.db().begin_read().unwrap();
-    let parked = redb::ReadableTable::iter(&txn.open_table(crate::tables::LOSS_PENDING).unwrap())
-        .unwrap()
-        .count();
+    let parked = txn.open_table(crate::tables::LOSS_PENDING).unwrap().iter().unwrap().count();
     assert_eq!(parked, 0, "and nothing is parked for a later write to fold");
 }
 
@@ -197,4 +195,44 @@ fn a_loss_record_is_not_a_document_for_a_rewind() {
         "an entry above the target is discarded with the rest of the future"
     );
     let _ = LossAt::Document;
+}
+
+/// A bulk insert whose middle document takes in a parked record writes that document's row with its state and the record's
+/// own entry beside it, and every entry of the batch into the log, with a state or without as its row is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_insert_that_takes_in_a_parked_record_logs_every_document() {
+    for combined in [false, true] {
+        let (a, b, coll, _d) = pair();
+        let (key, value) = a_record_of(&a);
+        b.apply_batch(&[the_entry(&a, &coll, &key, &value)]).unwrap();
+        let coll = b.get_collection("shop", "orders").unwrap();
+        let before = everything(&b).len();
+
+        let documents: Vec<_> = (0..3).map(|id| doc! { "_id": id as i64, "x": 1 }).collect();
+        if combined {
+            b.insert_many_versioned_async(&coll, documents).await.unwrap();
+        } else {
+            b.insert_many(&coll, documents).unwrap();
+        }
+
+        let txn = b.db().begin_read().unwrap();
+        let docs = txn.open_table(crate::tables::DOCS).unwrap();
+        let log = txn.open_table(crate::tables::OPLOG).unwrap();
+        let new = everything(&b).split_off(before);
+        let mut inserts = Vec::new();
+        for entry in new.iter().filter(|entry| entry.kind == OpKind::Insert) {
+            let id = entry.doc_id.clone().unwrap();
+            let row = crate::docs::doc_key(&id).unwrap();
+            let row = docs.get((coll.id.0, row.as_slice())).unwrap().unwrap().value()[0];
+            let logged = log.get(codec::oplog_key(&entry.stamp).as_slice()).unwrap().unwrap();
+            assert_eq!(row, logged.value()[0], "{id:?}: the row and the entry have one form");
+            assert!(entry.meta.is_some(), "{id:?}: a peer is sent its state");
+            inserts.push((id, row));
+        }
+        let (with, without) = (codec::META_FORMAT_VERSION, codec::FRESH_FORMAT_VERSION);
+        let expected = [(0, without), (1, with), (2, without)];
+        assert_eq!(inserts, expected.map(|(id, form)| (DocId::Int64(id), form)));
+        let records = new.iter().filter(|entry| entry.kind == OpKind::LossRecord).count();
+        assert_eq!((records, new.len()), (1, 4), "the record's own entry, and no other");
+    }
 }

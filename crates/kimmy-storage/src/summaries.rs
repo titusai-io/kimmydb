@@ -575,7 +575,7 @@ impl crate::Engine {
                 continue;
             }
             let record = codec::decode_doc_record(raw)?;
-            let doc: Document = bson::deserialize_from_slice(&record.body)?;
+            let doc = kimmy_core::document_of_body(&record.body)?;
             let id = extract_id(&doc)?;
             if !f(id, key.value().1.to_vec(), view, doc)? {
                 break;
