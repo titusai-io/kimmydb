@@ -962,7 +962,7 @@ mod tests {
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
     const AUDITED_FNS: [(&str, &str); 26] = [
-        ("engine.rs", "append_row"),
+        ("engine.rs", "append_row_of"),
         // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
         // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
         ("engine.rs", "append_local_oplog"),

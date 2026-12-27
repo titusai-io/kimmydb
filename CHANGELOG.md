@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **A peer applies new documents about seven times as fast ([ADR-312](docs/decisions.md#adr-312--a-new-document-from-a-peer-is-applied-as-it-came)).** Under the default merge policy `field`, a member that took over another's inserts read, joined and rebuilt the merge state of every document, although a document it has never seen has nothing to be joined with. Now it is applied as it came. On a workstation, data in memory, that is 68,000 documents a second where it was 9,000. In a cluster of three members with 2 processors each, the peers held everything 7 s after a bulk load of 10 s, where it took 26 s. Updates, deletes and documents that are already there are applied as before. Nothing changes in the store or the protocol.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

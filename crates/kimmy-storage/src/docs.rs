@@ -17,7 +17,7 @@ use kimmy_core::{
 use redb::{ReadableDatabase, ReadableTable};
 use tracing::warn;
 
-use crate::codec;
+use crate::codec::{self, FreshInsert};
 use crate::combiner::Combined;
 use crate::engine::{
     BulkWriteTables, Engine, Position, WriteTxn, WriterHolder, append_oplog, doc_range_after,
@@ -2244,7 +2244,7 @@ impl Engine {
             // Collection-level operations carry no document to merge, and
             // nothing to write: decided before the writer is taken. The stamp
             // is bounded first (U1): a witnessed stamp moves the clock.
-            self.refuse_replicated_stamp(coll, entry)?; // U1: the single-entry form, before its witness
+            self.refuse_replicated_stamp(coll, entry, None)?; // U1: the single-entry form, before its witness
             self.witness(&entry.stamp);
             return Ok(false);
         }
@@ -2321,16 +2321,18 @@ impl Engine {
         position: Position,
     ) -> Result<RemoteApplied> {
         ReplicatedTables::within(txn, |tables| {
-            self.apply_remote_over(tables, coll, entry, position)
+            self.apply_remote_over(tables, coll, entry, FreshInsert::of(entry), position)
         })
     }
 
-    /// [`Self::apply_remote_in_txn`] over the tables of a run, which stay open for its next entry (ADR-302).
+    /// [`Self::apply_remote_in_txn`] over the tables of a run, which stay open for its next entry (ADR-302). `fresh` is
+    /// what [`FreshInsert::of`] said of the entry.
     pub(crate) fn apply_remote_over(
         &self,
         tables: &mut ReplicatedTables<'_, '_>,
         coll: &CollectionMeta,
         entry: &OplogEntry,
+        fresh: Option<FreshInsert>,
         position: Position,
     ) -> Result<RemoteApplied> {
         let txn = tables.txn();
@@ -2340,7 +2342,7 @@ impl Engine {
         // stamp would be every later stamp this member mints, and every other member would refuse them until due. A field
         // entry is also bounded by the state it carries; every other entry, a `document` entry and a loss record included,
         // by its stamp.
-        self.refuse_replicated_stamp(coll, entry)?; // U1: the choke point, before the first witness
+        self.refuse_replicated_stamp(coll, entry, fresh.as_ref())?; // U1: the choke point, before the first witness
         // A swap's loss record names a document and merges into none: it has its own arm of the batch step, and no
         // route of the document apply may carry it (ADR-272, decision 13). One that does is refused, not applied as a
         // write of the document it names.
@@ -2369,7 +2371,7 @@ impl Engine {
                 ));
             }
             let key = doc_key(&id)?;
-            return self.apply_field_over(tables, coll, entry, key, Some(id), position);
+            return self.apply_field_over(tables, coll, entry, fresh, key, Some(id), position);
         }
 
         let key = doc_key(&id)?;
@@ -3024,18 +3026,25 @@ impl Engine {
     /// bound `refuse_replicated_stamp` applies once the collection is held, with the state a `field` entry carries (the collection's
     /// merge policy is not known here, and an entry of a `document` collection carries none), and a loss record by its stamp. Read by
     /// `apply_one` before the entry is judged history, whose answers return `Taken` and are witnessed into the batch's vector.
-    pub(crate) fn refuse_entry_past_the_bound(&self, entry: &OplogEntry) -> Result<()> {
+    pub(crate) fn refuse_entry_past_the_bound(
+        &self,
+        entry: &OplogEntry,
+        fresh: Option<&FreshInsert>,
+    ) -> Result<()> {
         if entry.kind.is_loss_record() {
             self.refuse_if_past_the_bound(&entry.stamp, None)
         } else {
-            self.refuse_if_far_future(entry)
+            self.refuse_if_far_future(entry, fresh)
         }
     }
 
-    fn refuse_if_far_future(&self, entry: &OplogEntry) -> Result<()> {
-        let vv_max_wall_ms = match entry.meta.as_deref() {
-            Some(meta) => field_write::vv_max_wall_ms(meta)?,
-            None => None,
+    /// `fresh` is what [`FreshInsert::of`] said of the entry, if it was asked: such a state has seen the entry's own write
+    /// and no other, so it need not be read for that.
+    fn refuse_if_far_future(&self, entry: &OplogEntry, fresh: Option<&FreshInsert>) -> Result<()> {
+        let vv_max_wall_ms = match (fresh, entry.meta.as_deref()) {
+            (Some(_), _) => Some(entry.stamp.hlc.wall_ms),
+            (None, Some(meta)) => field_write::vv_max_wall_ms(meta)?,
+            (None, None) => None,
         };
         self.refuse_if_past_the_bound(&entry.stamp, vv_max_wall_ms)
     }
@@ -3047,9 +3056,10 @@ impl Engine {
         &self,
         coll: &CollectionMeta,
         entry: &OplogEntry,
+        fresh: Option<&FreshInsert>,
     ) -> Result<()> {
         if coll.merge_policy == MergePolicy::Field && !entry.kind.is_loss_record() {
-            self.refuse_if_far_future(entry)
+            self.refuse_if_far_future(entry, fresh)
         } else {
             self.refuse_if_past_the_bound(&entry.stamp, None)
         }
@@ -3082,9 +3092,9 @@ impl Engine {
         key: &[u8],
         id: Option<DocId>,
     ) -> Result<RemoteApplied> {
-        self.refuse_if_far_future(entry)?;
+        self.refuse_if_far_future(entry, None)?;
         ReplicatedTables::within(txn, |tables| {
-            self.apply_field_over(tables, coll, entry, key.to_vec(), id, Position::Hold)
+            self.apply_field_over(tables, coll, entry, None, key.to_vec(), id, Position::Hold)
         })
     }
 
@@ -3104,16 +3114,28 @@ impl Engine {
         crate::ended_marks::floor_for(txn, coll)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_field_over(
         &self,
         tables: &mut ReplicatedTables<'_, '_>,
         coll: &CollectionMeta,
         entry: &OplogEntry,
+        fresh: Option<FreshInsert>,
         key: Vec<u8>,
         id: Option<DocId>,
         position: Position,
     ) -> Result<RemoteApplied> {
         let txn = tables.txn();
+        let id = match (fresh, id) {
+            (Some(fresh), Some(id)) => {
+                if self.is_new_here(tables, coll, entry, &key, position)? {
+                    return self
+                        .apply_new_document_over(tables, coll, entry, fresh, &key, id, position);
+                }
+                Some(id)
+            }
+            (_, id) => id,
+        };
         let mut other = field_write::load(entry.meta.as_deref())?;
         // The floor of the life this collection stands in: a state is cumulative, so one stamped above
         // the floor can still carry the cells of the life before it, and those are history whatever
@@ -3280,8 +3302,82 @@ impl Engine {
         let id = id.ok_or_else(|| {
             StorageError::Corrupt("a field document moved with no _id to name it by".into())
         })?;
+        let moved = Moved { previous, next, key: &key, fresh: None, to_mint };
+        self.field_document_moved(tables, coll, entry, id, moved, position)
+    }
+
+    /// Whether a fresh insert's entry finds nothing here that its state could meet: no record under the key, no loss
+    /// parked for it, and a floor, if there is one, below the insert. The join of such a state into nothing is that state
+    /// ([`Self::apply_new_document_over`]). A snapshot document is left to the join: it records holes besides.
+    fn is_new_here(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        key: &[u8],
+        position: Position,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        if joins_every_entry() {
+            return Ok(false);
+        }
+        Ok(position != Position::Hold
+            && tables.floor_of(coll)?.is_none_or(|floor| floor.cut() < entry.stamp.hlc)
+            && !tables.has_parked_losses(coll.id, key)?
+            && tables.docs()?.get((coll.id.0, key))?.is_none())
+    }
+
+    /// Apply a fresh insert's entry where [`Self::is_new_here`]: what the join would store is what came, the state as the
+    /// hash it is stored by and the body as it is, so neither is built (ADR-312).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_new_document_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        fresh: FreshInsert,
+        key: &[u8],
+        id: DocId,
+        position: Position,
+    ) -> Result<RemoteApplied> {
+        #[cfg(test)]
+        NEW_DOCUMENTS.with(|n| n.set(n.get() + 1));
+        let txn = tables.txn();
+        let FreshInsert { hash, document } = fresh;
+        let body = entry.body.as_deref().unwrap_or_default();
+        crate::live_count::put_record_with_view(
+            txn,
+            tables.docs()?,
+            coll.id.0,
+            key,
+            &codec::encode_fresh_doc_record(&entry.stamp, body, &hash),
+            &codec::RecordView {
+                stamp: entry.stamp,
+                live: true,
+                state: Some(hash),
+                origins: vec![(entry.stamp.origin(), entry.stamp.hlc)],
+            },
+        )?;
+        let moved =
+            Moved { previous: None, next: Some(document), key, fresh: Some(hash), to_mint: None };
+        self.field_document_moved(tables, coll, entry, id, moved, position)
+    }
+
+    /// The rest of a `field` entry's apply once the record is written and the document has changed: the indexes, the log,
+    /// the loss entries and what is told of it.
+    fn field_document_moved(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        id: DocId,
+        moved: Moved<'_>,
+        position: Position,
+    ) -> Result<RemoteApplied> {
+        let txn = tables.txn();
+        let Moved { previous, next, key, fresh, to_mint } = moved;
         let (violations, filings) =
-            tables.maintain_indexes(self, coll, previous.as_ref(), next.as_ref(), &key)?;
+            tables.maintain_indexes(self, coll, previous.as_ref(), next.as_ref(), key)?;
         // An entry the log already holds keeps its place, which a reader may have passed. A snapshot document is state,
         // not history: no entry, no held mark.
         //
@@ -3293,7 +3389,12 @@ impl Engine {
             (false, false, false)
         } else {
             let covered = txn.witnessed_before_of(entry.stamp.origin())? >= entry.stamp.hlc;
-            let appended = crate::engine::append_row(tables, entry, position, true)?;
+            let appended = match &fresh {
+                Some(hash) => {
+                    crate::engine::append_row_of(tables, entry, Some(hash), position, true)?
+                }
+                None => crate::engine::append_row(tables, entry, position, true)?,
+            };
             (appended.new_arrival, appended.new_arrival && covered, appended.released)
         };
         self.witness(&entry.stamp);
@@ -3491,6 +3592,52 @@ pub(crate) fn unkeyed_details(
             (collection, detail)
         })
         .collect()
+}
+
+/// What a `field` entry did to its document, for [`Engine::field_document_moved`].
+struct Moved<'k> {
+    previous: Option<Document>,
+    next: Option<Document>,
+    key: &'k [u8],
+    /// The hash of the entry's merge state where it is known to be a fresh insert's.
+    fresh: Option<[u8; 16]>,
+    /// The document's `_id` and the loss records the join put into its state.
+    to_mint: Option<(
+        DocId,
+        Vec<(kimmy_core::merge_state::LossKey, kimmy_core::merge_state::LossValue)>,
+    )>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOINS_EVERY_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NEW_DOCUMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many entries this thread has applied without a join.
+#[cfg(test)]
+pub(crate) fn applied_without_a_join() -> usize {
+    NEW_DOCUMENTS.with(std::cell::Cell::get)
+}
+
+/// Whether this thread applies every `field` entry by the join, a new document's too: the reference its shortcut is
+/// held to.
+#[cfg(test)]
+fn joins_every_entry() -> bool {
+    JOINS_EVERY_ENTRY.with(std::cell::Cell::get)
+}
+
+/// Run `body` with [`joins_every_entry`].
+#[cfg(test)]
+pub(crate) fn joining_every_entry<T>(body: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            JOINS_EVERY_ENTRY.with(|on| on.set(self.0));
+        }
+    }
+    let _back = Back(JOINS_EVERY_ENTRY.with(|on| on.replace(true)));
+    body()
 }
 
 /// What [`Engine::apply_remote_in_txn`] decided, and what it left for after

@@ -1702,6 +1702,7 @@ const WRITERS: &[(&str, Told)] = &[
     ("modify.rs::write_chosen", Told::Entry),
     ("docs.rs::apply_remote_over", Told::EntryOrMark),
     ("docs.rs::apply_field_over", Told::EntryOrMark),
+    ("docs.rs::apply_new_document_over", Told::EntryOrMark),
     ("docs.rs::relay_loss_record", Told::NoRead),
     ("late_drop.rs::remove_stragglers", Told::Mark),
     ("late_drop.rs::remove_held_chunks_in_txn", Told::Mark),

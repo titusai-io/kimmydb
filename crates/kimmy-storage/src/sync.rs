@@ -28,6 +28,7 @@ use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::codec::{FreshInsert, Proofs};
 use crate::docs::RemoteApplied;
 use crate::engine::{Arrival, Engine, WriteTxn, WriterHolder};
 use crate::error::Result;
@@ -1593,12 +1594,15 @@ impl Engine {
         // Whether this member holds any event parked, as last read; `None` until read. Asked only of a batch with no window.
         let mut anything_parked: Option<bool> = None;
 
+        // Before the writer is taken, which the first entry that needs it does.
+        let mut proofs = Proofs::of(entries);
         let mut next = 0;
         loop {
             // The writes of a run's open transaction that need nothing else are taken together, over tables held open from
             // one to the next (ADR-302). What stops that is the entry the rest of this loop takes.
             next += self.apply_open_run(
-                &entries[next..],
+                (entries, next),
+                &mut proofs,
                 introduced,
                 position,
                 anything_parked,
@@ -1648,7 +1652,8 @@ impl Engine {
                 witnessed.observe(entry.stamp);
                 continue;
             }
-            let step = match self.apply_one(entry, position, run, &mut memo, outcome) {
+            let fresh = proofs.take(next - 1, entry);
+            let step = match self.apply_one(entry, fresh, position, run, &mut memo, outcome) {
                 Ok(step) => step,
                 // U1: an entry or state of a `field` collection whose clock is past the bound. Nothing
                 // was written and the entry is not observed: the batch ends here, so everything
@@ -1851,7 +1856,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Take the entries at the head of `entries` that write into the run's open transaction and into nothing else, over
+    /// Take the entries of `entries` from the one at `from` on that write into the run's open transaction and into nothing else, over
     /// one set of tables held open from the first of them to the last (ADR-302): the document writes and the loss
     /// records of collections that stand here. -> how many were taken, none where the run has no transaction.
     ///
@@ -1862,7 +1867,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn apply_open_run(
         &self,
-        entries: &[OplogEntry],
+        (entries, from): (&[OplogEntry], usize),
+        proofs: &mut Proofs,
         introduced: Option<Introduced<'_>>,
         position: crate::engine::Position,
         anything_parked: Option<bool>,
@@ -1883,7 +1889,7 @@ impl Engine {
         }
         let mut tables = ReplicatedTables::new(txn);
         let mut taken = 0;
-        for entry in entries {
+        for (nth, entry) in entries.iter().enumerate().skip(from) {
             if is_deferred(introduced, entry) {
                 outcome.deferred += 1;
                 taken += 1;
@@ -1895,8 +1901,9 @@ impl Engine {
             if self.memo_collection(memo, entry.collection)?.is_none() {
                 break;
             }
+            let fresh = proofs.take(nth, entry);
             // Asked again, and answered, by the caller.
-            if self.refuse_entry_past_the_bound(entry).is_err() {
+            if self.refuse_entry_past_the_bound(entry, fresh.as_ref()).is_err() {
                 break;
             }
             #[cfg(feature = "lab-hooks")]
@@ -1912,6 +1919,7 @@ impl Engine {
                         pending,
                         collection,
                         entry,
+                        fresh,
                         position,
                         outcome,
                     ) {
@@ -2967,9 +2975,12 @@ impl Engine {
     /// A document entry is written into `run`'s transaction, opening one if
     /// none is open; a schema change first commits the run, because the DDL
     /// path commits transactions of its own and redb has one writer.
+    ///
+    /// `fresh` is what [`FreshInsert::of`] said of the entry.
     fn apply_one<'e>(
         &'e self,
         entry: &OplogEntry,
+        fresh: Option<FreshInsert>,
         position: crate::engine::Position,
         run: &mut Run<'e>,
         memo: &mut Memo,
@@ -3115,7 +3126,7 @@ impl Engine {
         // witnessed into the batch's vector: the logical clock has no clamp, so an entry a day ahead for a collection this member
         // holds only a tombstone for was witnessed durably and dragged the clock at the next open. The bound inside
         // `apply_remote_in_txn` is never reached on those paths.
-        self.refuse_entry_past_the_bound(entry)?;
+        self.refuse_entry_past_the_bound(entry, fresh.as_ref())?;
         // A document or a delete stamped above the floor of a collection that is gone here makes it again from its row, before it
         // is judged: the run is committed first, as for a schema change, since the remake takes the writer. A Q7 loss record does not (it is
         // parked by its own rule), and one that meets the drop's rows still to be purged is left untaken.
@@ -3217,24 +3228,27 @@ impl Engine {
             unreachable!("opened just above");
         };
         let was_held = ReplicatedTables::within(txn, |tables| {
-            self.apply_to_run(tables, pending, collection, entry, position, outcome)
+            self.apply_to_run(tables, pending, collection, entry, fresh, position, outcome)
         })?;
         *released += u64::from(was_held);
         Ok(Step::Taken)
     }
 
     /// Apply one document entry, or one loss record, of the collection that stands here into the run's transaction,
-    /// keeping for the commit what waits for it. -> whether a held mark was released, for the commit to count.
+    /// keeping for the commit what waits for it. `fresh` is what [`FreshInsert::of`] said of the entry. -> whether a held
+    /// mark was released, for the commit to count.
+    #[allow(clippy::too_many_arguments)]
     fn apply_to_run(
         &self,
         tables: &mut ReplicatedTables<'_, '_>,
         pending: &mut Vec<Pending>,
         collection: Arc<CollectionMeta>,
         entry: &OplogEntry,
+        fresh: Option<FreshInsert>,
         position: crate::engine::Position,
         outcome: &mut SyncOutcome,
     ) -> Result<bool> {
-        Ok(match self.apply_remote_over(tables, &collection, entry, position)? {
+        Ok(match self.apply_remote_over(tables, &collection, entry, fresh, position)? {
             RemoteApplied::Applied { id, violations, unkeyed, released } => {
                 // decision 8's evaluation of a write applied to a physical that a register event superseded here, which is not buried yet
                 self.judge_late_write_over(tables, entry)?;

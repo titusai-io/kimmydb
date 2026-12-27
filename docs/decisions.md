@@ -33701,7 +33701,7 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ## ADR-302 — A replicated run keeps its tables open from one entry to the next
 
-**Status:** accepted. Amends [ADR-119](#adr-119--a-replica-applies-a-peer-batch-in-one-transaction).
+**Status:** accepted. Amends [ADR-119](#adr-119--a-replica-applies-a-peer-batch-in-one-transaction). Amended by [ADR-312](#adr-312--a-new-document-from-a-peer-is-applied-as-it-came): a new document of a `field` collection is applied without the join.
 
 **Decision.**
 
@@ -34052,7 +34052,7 @@ How long a purge takes says little without the bytes it read: with the pages in 
 
 ## ADR-308 — The merge state of a document as it was inserted is not stored
 
-**Status:** accepted, for 0.75.0. Storage schema 19. Belongs to [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), whose prepared template gives the state, and adds a form to the payload of [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file).
+**Status:** accepted, for 0.75.0. Storage schema 19. Belongs to [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), whose prepared template gives the state, and adds a form to the payload of [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file). [ADR-312](#adr-312--a-new-document-from-a-peer-is-applied-as-it-came) uses the same proof for what a peer sends.
 
 **Decision.**
 
@@ -34159,3 +34159,54 @@ Three runs of 5 s each, in turns. In memory shows what the code costs, with noth
 - A wave's entries are held in memory once more until the commit, and its decoded documents and their rows until it is over, where they were freed earlier. Requests share a wave up to 4 MiB of documents, but a single one is always taken whole. With `server.max_body_bytes` raised above its 2 MiB, one request of 40 MB took the node to 616 MB, 496 before; one of 10 MB made no difference.
 - Index keys that were made for a definition that has changed are thrown away.
 - Ids in no order cost up to four lookups of about twice the price before the wave goes back to plain ones, and again after each stretch that spared one.
+
+## ADR-312 — A new document from a peer is applied as it came
+
+**Status:** accepted, for 0.76.0. Amends [ADR-302](#adr-302--a-replicated-run-keeps-its-tables-open-from-one-entry-to-the-next) (the path of an entry over a run's tables) and builds on [ADR-308](#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored) (the proof that a merge state is a fresh insert's). Nothing changes in the store, the commit log or the protocol, and no guarantee changes.
+
+**Decision.** An entry of a `field` collection brings the document and its merge state. When it arrives, a member proves once whether that state is the one a fresh insert of that body at that stamp gives, byte for byte, and whether the body is what this member would write for the document (`codec::FreshInsert::of`). Where it is, and the entry finds nothing here that its state could meet, the entry is applied as it came: the body as it is, and the state as its hash, which is how ADR-308 stores it. No state is decoded, joined, rendered or encoded.
+
+It finds nothing to meet when all of these hold, asked in the transaction that applies it:
+
+1. No record stands under the key, neither a document nor a tombstone.
+2. No loss record is parked for the document.
+3. The collection's floor, if it has one, is below the entry's stamp.
+4. The entry comes as history and not as the state of a snapshot page, which also records what it cannot serve.
+
+Everything else goes through the join as before. What follows the record is the same code for both: the indexes, the log, the version vectors, the live counts and digests, the change streams.
+
+**Why it is the same.** The state of a fresh insert has one life, born at the entry's stamp, with every cell and the version vector at that stamp, and no delete, no counter and no loss record. The join of such a state into nothing is that state, and what it renders is the document. A floor below the stamp removes nothing of it. The clock bound asks for the newest write the state has seen, and that is the entry's own.
+
+**What depends on one entry alone is calculated side by side.** Two things are: the proof above, and on the member that serves a window the merge state that ADR-308 leaves out of a row. Each is done for the whole window by up to four threads, and by no more than there are processors, 64 entries or more for each. The proofs are made before the writer is taken, for at most 8 MiB of bodies ahead; the others are made as their entry's turn comes. The states are built after the rows of the window have been read, in the same read transaction. A window that is surely smaller than a frame is no longer serialized a first time only to find out how long it is.
+
+**Why.** Under a bulk load the peers fell behind. One member took about 100,000 documents a second from its clients, and its peers applied about 9,000. Most of that time went into decoding the same state three times, joining it into nothing, rendering the document that had come with it, and proving twice that the outcome was the fresh insert it had been at the start.
+
+**Measured** on one workstation, 100,000 documents of about 300 bytes applied in batches of 1,024, data in memory, one thread:
+
+| Collection | Before | After |
+|---|---:|---:|
+| `field`, entries each second | 9,060 to 9,170 | 68,100 to 68,500 |
+| `field`, CPU for each entry | 110 us | 15 us |
+| `document`, entries each second | 92,600 to 93,700 | 93,200 |
+
+Three members on that workstation, data in memory. 32 clients load the first for 10 s, 100 documents a request; the time is from the end of the load until both others hold every document. The rates of a load differ from run to run, so its size is given too:
+
+| Each member has | 0.75.0 | This, one thread | This |
+|---|---|---|---|
+| 2 processors | 362,000 documents, 26 s | 376,000, 9 s | 390,000, 7 s |
+| 3 processors, the largest load of three | 736,000, 70 s | 899,000, 32 s | 771,000, 19 s |
+| 3 processors, the smallest | 386,000, 29 s | 530,000, 14 s | 572,000, 9 s |
+
+After such loads the digests of all three members were equal, also where members of 0.75.0 and of this build were mixed.
+
+**How it is held to the join.** A test build can apply every entry by the join. Random runs of three writers' entries, out of order, repeated, with drops, indexes, deletes, losses and held state among them, are applied both ways to two copies of one store, and after every window every table the apply reaches, every published event and every answer are equal. 4,000 random documents of every type are compared with their join directly. `tests/applying_peer_kills.rs` kills an applying member again and again and holds its store to its own version vector each time.
+
+**Alternatives rejected.**
+- *To send the hash in place of the state.* It would save the network as well, and needs a new version of the cluster protocol.
+- *To trust the entry's kind.* `insert` says what the client asked for. An insert over a tombstone has a state that is not a fresh insert's, and only the bytes say so.
+
+- *To ask for the next window while one is applied.* The two would overlap, for some 10 ms of 40. What a member says that it holds would then be older than what it asks for, in the function that decides what is never asked for again. The target was reached without it.
+
+**Costs.**
+- An entry whose state looks like a fresh insert's and that finds the document here pays for the proof and then for the join.
+- A window takes up to four processors for a few milliseconds, on the member that serves it and on the one that applies it.

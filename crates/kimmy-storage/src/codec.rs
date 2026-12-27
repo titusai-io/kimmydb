@@ -148,6 +148,15 @@ fn fresh_state(stamp: &Stamp, body: &[u8], hash: &[u8; HASH_LEN]) -> Result<Vec<
 /// The hash of `state` if it is the merge state of a fresh insert of `body` at `stamp`, byte for byte: then it can be
 /// left out. What is stored is thereby a function of what it says, whichever way it came to this member.
 fn fresh_hash(stamp: &Stamp, body: &[u8], state: &[u8]) -> Option<[u8; HASH_LEN]> {
+    fresh_document(stamp, body, state).map(|(hash, _)| hash)
+}
+
+/// [`fresh_hash`], with the document it read from the body.
+fn fresh_document(
+    stamp: &Stamp,
+    body: &[u8],
+    state: &[u8],
+) -> Option<([u8; HASH_LEN], bson::Document)> {
     let writer = WriterId { node: stamp.node, epoch: stamp.epoch };
     if !MergeState::may_be_a_fresh_insert(state, &writer, stamp.hlc) {
         return None;
@@ -155,7 +164,7 @@ fn fresh_hash(stamp: &Stamp, body: &[u8], state: &[u8]) -> Option<[u8; HASH_LEN]
     let document = kimmy_core::document_of_body(body).ok()?;
     let (fresh, hash) =
         MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document).ok()?;
-    (fresh == state).then_some(hash)
+    (fresh == state).then_some((hash, document))
 }
 
 /// The hash with which a fresh insert of `document` by this member can be stored without its state, or `None` if it has
@@ -677,6 +686,59 @@ pub(crate) fn fresh_hash_of_entry(entry: &OplogEntry) -> Option<[u8; 16]> {
     fresh_hash(&entry.stamp, entry.body.as_deref()?, entry.meta.as_deref()?)
 }
 
+/// A replicated entry whose merge state is the one a fresh insert of its body gives: proven once, when it arrives, and
+/// handed to what applies it. The state then says nothing the entry's stamp and body do not: one life, born at the stamp,
+/// every cell of it and the version vector at that stamp, no delete and no loss record.
+pub(crate) struct FreshInsert {
+    /// The state's hash.
+    pub(crate) hash: [u8; HASH_LEN],
+    /// The entry's body, read.
+    pub(crate) document: bson::Document,
+}
+
+impl FreshInsert {
+    /// The proof for `entry`, or `None` where its state has to be read. The body is also the bytes this member would write
+    /// for the document: a join stores what the state renders, and only then is that the body as it came.
+    pub(crate) fn of(entry: &OplogEntry) -> Option<Self> {
+        let (body, state) = (entry.body.as_deref()?, entry.meta.as_deref()?);
+        let (hash, document) = fresh_document(&entry.stamp, body, state)?;
+        let written = bson::serialize_to_vec(&document).ok()?;
+        (written == body).then_some(Self { hash, document })
+    }
+}
+
+/// The proofs of a batch's entries, made on a few threads before the writer is taken ([`crate::side_by_side`]). Each is
+/// taken once, by the entry's place in the batch.
+pub(crate) struct Proofs(Vec<Option<FreshInsert>>);
+
+impl Proofs {
+    /// How many bytes of bodies are read ahead of the apply at most: what is read is held in memory until then.
+    const AHEAD: usize = 8 << 20;
+
+    pub(crate) fn of(entries: &[OplogEntry]) -> Self {
+        let mut bytes = 0;
+        let ahead = entries.iter().take_while(|entry| {
+            bytes += entry.body.as_ref().filter(|_| entry.meta.is_some()).map_or(0, Vec::len);
+            bytes <= Self::AHEAD
+        });
+        let ahead = &entries[..ahead.count()];
+        // Of a `document` collection's entries there is nothing to prove.
+        if ahead.iter().all(|entry| entry.meta.is_none()) {
+            return Self(ahead.iter().map(|_| None).collect());
+        }
+        Self(crate::side_by_side::each(ahead, FreshInsert::of))
+    }
+
+    /// The proof for `entry`, which is the batch's `nth`. Asked of the same one again, as after a refusal, it is `None`: the
+    /// entry's state is then read.
+    pub(crate) fn take(&mut self, nth: usize, entry: &OplogEntry) -> Option<FreshInsert> {
+        match self.0.get_mut(nth) {
+            Some(proof) => proof.take(),
+            None => FreshInsert::of(entry),
+        }
+    }
+}
+
 /// How long the row of [`encode_oplog_row_into`] is.
 pub(crate) fn oplog_row_len(entry: &OplogEntry, fresh: Option<&[u8; 16]>) -> usize {
     let id_len = entry.doc_id.as_ref().map_or(0, doc_id_encoded_len);
@@ -752,16 +814,40 @@ pub fn decode_oplog_kind_and_collection(mut input: &[u8]) -> Result<(OpKind, Col
 /// The entry stored under `key` with value `input`: the stamp is the key's
 /// ([`decode_oplog_key`]), the rest is the value ([`encode_oplog_entry`]).
 pub fn decode_oplog_entry(key: &[u8], input: &[u8]) -> Result<OplogEntry> {
+    let (mut entry, left_out) = decode_oplog_entry_leaving_out(key, input)?;
+    if let Some(hash) = left_out {
+        entry.meta = Some(state_left_out(&entry, &hash)?);
+    }
+    Ok(entry)
+}
+
+/// [`decode_oplog_entry`] for a reader of many: a merge state that the row leaves out ([`FRESH_FORMAT_VERSION`]) is not
+/// built, and its hash is given beside the entry, for [`state_left_out`].
+pub(crate) fn decode_oplog_entry_leaving_out(
+    key: &[u8],
+    input: &[u8],
+) -> Result<(OplogEntry, Option<[u8; HASH_LEN]>)> {
     decode_oplog_entry_inner(key, input, true)
+}
+
+/// The merge state that the row of `entry` leaves out, whose hash is `hash`.
+pub(crate) fn state_left_out(entry: &OplogEntry, hash: &[u8; HASH_LEN]) -> Result<Vec<u8>> {
+    let body = entry.body.as_deref();
+    let body = body.ok_or_else(|| corrupt("a fresh insert's entry has no body"))?;
+    fresh_state(&entry.stamp, body, hash)
 }
 
 /// The entry without its merge state, for a reader that shows the change and joins nothing: `meta` is `None` in the
 /// result, and nothing is built or copied for it.
 pub fn decode_oplog_entry_body(key: &[u8], input: &[u8]) -> Result<OplogEntry> {
-    decode_oplog_entry_inner(key, input, false)
+    Ok(decode_oplog_entry_inner(key, input, false)?.0)
 }
 
-fn decode_oplog_entry_inner(key: &[u8], mut input: &[u8], keep_meta: bool) -> Result<OplogEntry> {
+fn decode_oplog_entry_inner(
+    key: &[u8],
+    mut input: &[u8],
+    keep_meta: bool,
+) -> Result<(OplogEntry, Option<[u8; HASH_LEN]>)> {
     let stamp = decode_oplog_key(key)?;
     let form = take_form(&mut input)?;
     let kind = op_kind_from_tag(take(&mut input, 1)?[0])?;
@@ -773,18 +859,15 @@ fn decode_oplog_entry_inner(key: &[u8], mut input: &[u8], keep_meta: bool) -> Re
         None => None,
     };
     let body = take_opt_bytes(&mut input)?;
-    let meta = match form {
-        _ if !keep_meta => None,
-        Form::Without => None,
-        Form::Stored => Some(take_bytes(&mut input)?.to_vec()),
-        Form::Fresh => {
-            let body = body.ok_or_else(|| corrupt("a fresh insert's entry has no body"))?;
-            Some(fresh_state(&stamp, body, &take_hash(&mut input)?)?)
-        }
+    let (meta, left_out) = match form {
+        _ if !keep_meta => (None, None),
+        Form::Without => (None, None),
+        Form::Stored => (Some(take_bytes(&mut input)?.to_vec()), None),
+        Form::Fresh => (None, Some(take_hash(&mut input)?)),
     };
     let body = body.map(<[u8]>::to_vec);
 
-    Ok(OplogEntry { stamp, kind, collection, doc_id, body, meta })
+    Ok((OplogEntry { stamp, kind, collection, doc_id, body, meta }, left_out))
 }
 
 /// An entry encoded for the `OPLOG` table and read back under its own key: the round trip a

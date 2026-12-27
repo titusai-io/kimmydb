@@ -1806,7 +1806,8 @@ mod tests {
     }
 
     /// The lines of `body` that can write the documents table a replicated run holds open (`ReplicatedTables::docs`,
-    /// ADR-302) past this module: any use of it that is neither a read there and then nor handed to [`put_record`].
+    /// ADR-302) past this module: any use of it that is neither a read there and then nor handed to [`put_record`] or
+    /// [`put_record_with_view`].
     fn writes_through_a_run(body: &str) -> Vec<String> {
         const READS: [&str; 5] = [".get(", ".range(", ".iter(", ".len(", ".is_empty("];
         let mut found = Vec::new();
@@ -1827,7 +1828,9 @@ mod tests {
                 }
                 let reads = way == ".docs()" && READS.iter().any(|read| after.starts_with(read));
                 let counted = way == ".docs()"
-                    && before.ends_with("live_count::put_record(txn,tables")
+                    && ["put_record", "put_record_with_view"]
+                        .iter()
+                        .any(|put| before.ends_with(&format!("live_count::{put}(txn,tables")))
                     && after.starts_with(',');
                 let the_accessor = way == "open.docs" && after.starts_with(",tables::DOCS)}");
                 if !(reads || counted || the_accessor) {
