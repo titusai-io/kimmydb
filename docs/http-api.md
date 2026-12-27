@@ -167,7 +167,9 @@ small body whose result is over the cap is refused `document_too_large`: a 1 MiB
 `$set` through `arr.$[]` on a 20-element array stores 20 MiB. A `multi` update
 over the cap in its first chunk is a clean `413`; in a later one it is `500
 partially_applied` whose `cause` carries `document_too_large`, and the earlier
-chunks stay applied.
+chunks stay applied. A stored document is also **at most 128 levels deep**, itself
+included, checked in the same places: an update or a pipeline that would nest one
+deeper is refused with `400`.
 
 **Login may be restricted to the host.** Under `auth.local.login =
 "loopback_only"`, `/v1/auth/login` and `/v1/auth/refresh` answer `403

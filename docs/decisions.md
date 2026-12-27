@@ -31613,6 +31613,8 @@ decimal `_id` and a decimal-bound definition.
 
 **The case.** Nothing bounded the size of a document or of an `_id` a client could store. A peer frame is at most 64 MiB (`MAX_FRAME`), and a document that encodes to more than that cannot cross it: the write was applied on the member that took it, the sender could not write the frame, and every later write from that origin waited behind it, with no line logged and no error returned. An update could make the document: a `$set` of 1 MiB through `arr.$[]` on a 20-element array stores 20 MiB, and a longer array reached 100 MiB from a body under the 2 MiB `server.max_body_bytes`. No route checked the size of an `_id`, so a key could be as large as a body.
 
+> **Extended in 0.75.0: a stored document is at most 128 levels deep**, itself included (`MAX_DOCUMENT_LEVELS`), checked where the document cap is and refused as an invalid update, `400`. The JSON of a request was held to that already. But in a collection with the merge policy `document` each update could nest a document deeper, and after some ten of them a read of it overflowed the stack and ended the process, again after every start. The policy `field` has its own limit of 100 levels. A document that is short enough to hold fewer levels is not walked.
+
 **Decision.**
 
 1. **Two caps, in `kimmy_core::limits`.** `MAX_DOCUMENT_BYTES` is 16 MiB (16 * 1024 * 1024), measured on the encoding of the document that would be stored. `MAX_ID_BYTES` is 4096, measured as the bytes of a string `_id` or a binary `_id`; an ObjectId, an integer, a Uuid and a Decimal128 are never over it.

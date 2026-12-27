@@ -1450,7 +1450,7 @@ impl crate::Engine {
                     if existing_live_body.as_deref() == Some(chunk.body.as_slice()) {
                         continue;
                     }
-                    kimmy_core::limits::check_document(chunk.body.len())?;
+                    kimmy_core::limits::check_document(&chunk.body)?;
                 }
             }
 

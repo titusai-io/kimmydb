@@ -1,6 +1,7 @@
 //! The caps a client write is held to where it is stored (ADR-250): the final
 //! document at most 16 MiB, an `_id` at most 4 KiB, on insert, replace and every
-//! update's result. A write that changes nothing is never refused.
+//! update's result, and that document at most 128 levels deep. A write that
+//! changes nothing is never refused.
 
 use std::cmp::Ordering;
 
@@ -94,6 +95,49 @@ fn a_document_over_the_cap_is_refused_on_insert_replace_and_update_and_a_shrinki
     e.modify_where(&c, &crate::Candidates::Scan, &Pad(room), None).unwrap();
     e.modify_where(&c, &crate::Candidates::Scan, &Pad(10), None).unwrap();
     assert_eq!(e.get(&c, &id).unwrap().unwrap().get_str("pad").unwrap().len(), 10);
+}
+
+/// Puts what each document holds in `v` one level deeper, `times` times.
+struct Deepen(usize);
+
+impl ModifySpec for Deepen {
+    fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+        Ok(true)
+    }
+    fn compare(&self, _: &Document, _: &Document) -> Ordering {
+        Ordering::Equal
+    }
+    fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+        let mut next = doc.clone();
+        for _ in 0..self.0 {
+            let inner = next.remove("v").unwrap();
+            next.insert("v", doc! { "v": inner });
+        }
+        Ok(Some(next))
+    }
+    fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+        None
+    }
+}
+
+/// Without a limit a client could nest a document of a `document` collection a part with each update, until reading it
+/// overflowed the stack.
+#[test]
+fn updates_do_not_nest_a_document_without_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let policy = kimmy_core::MergePolicy::Document;
+    let c = e.create_collection_with_policy("shop", "c", policy, None).unwrap();
+    e.insert(&c, doc! { "_id": 1i64, "v": 1 }).unwrap();
+    let deepen = |by| e.modify_where(&c, &crate::Candidates::Scan, &Deepen(by), None);
+    deepen(60).unwrap();
+    // The document itself is the first level.
+    deepen(67).unwrap();
+    let err = core(deepen(1).unwrap_err());
+    assert!(matches!(&err, CoreError::InvalidUpdate(why) if why.contains("128 levels")), "{err}");
+    let stored = e.get(&c, &DocId::Int64(1)).unwrap().unwrap();
+    let err = core(e.replace(&c, &DocId::Int64(1), doc! { "v": stored }, false).unwrap_err());
+    assert!(matches!(err, CoreError::InvalidUpdate(_)), "{err}");
 }
 
 /// The length of `pad` that makes `{_id, pad}` encode to exactly `target` bytes.

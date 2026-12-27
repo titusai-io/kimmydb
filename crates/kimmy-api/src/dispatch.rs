@@ -3265,10 +3265,9 @@ impl DeadLetterEvent {
             match &shown.shown {
                 Some(s) => s.document.clone(),
                 None if entry.kind == OpKind::Delete => None,
-                None => entry
-                    .body
-                    .as_deref()
-                    .and_then(|mut bytes| Document::from_reader(&mut bytes).ok()),
+                None => {
+                    entry.body.as_deref().and_then(|body| kimmy_core::document_of_body(body).ok())
+                }
             }
         } else {
             None

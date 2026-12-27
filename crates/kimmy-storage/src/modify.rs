@@ -1101,7 +1101,7 @@ impl Engine {
         // The result is what is held to the cap: an update that shrinks a document
         // passes, one that grows it past 16 MiB is refused (ADR-250).
         if let Some(body) = body.as_ref().filter(|_| self.caps_apply()) {
-            kimmy_core::limits::check_document(body.len())?;
+            kimmy_core::limits::check_document(&body)?;
         }
         let next = rendered.as_ref().or(next);
         // The collection's validator, on the result, against the document as it stood

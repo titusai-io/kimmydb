@@ -4,6 +4,9 @@
 //! names; never on what a peer sends, a snapshot carries or a restore reads,
 //! which are state already admitted somewhere.
 
+use bson::RawDocument;
+use bson::raw::RawBsonRef;
+
 use crate::{DocId, Error, Result};
 
 /// The most bytes a stored document may encode to: 16 MiB, a quarter of the frame
@@ -14,12 +17,42 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// binary. The other kinds are a few bytes each.
 pub const MAX_ID_BYTES: usize = 4096;
 
-/// Refuse a document whose encoding is `bytes` long when that is over the cap.
-pub fn check_document(bytes: usize) -> Result<()> {
-    if bytes > MAX_DOCUMENT_BYTES {
-        return Err(Error::DocumentTooLarge { bytes, max: MAX_DOCUMENT_BYTES });
+/// The most documents and arrays that may lie within each other in a stored document, itself included. The JSON of a
+/// request is held to as many, so only updates and pipelines can build a deeper one, a part with each run. What reads a
+/// document goes down it by recursion, so without a limit one could be built that overflows the stack of every read.
+pub const MAX_DOCUMENT_LEVELS: usize = 128;
+
+/// The fewest bytes a level takes: its length, its type, an empty name and its end.
+const LEAST_LEVEL_BYTES: usize = 7;
+
+/// Refuse a document, given as it would be stored, that is over a cap: [`MAX_DOCUMENT_BYTES`] or [`MAX_DOCUMENT_LEVELS`].
+pub fn check_document(body: &[u8]) -> Result<()> {
+    if body.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::DocumentTooLarge { bytes: body.len(), max: MAX_DOCUMENT_BYTES });
+    }
+    // Most documents are too short to be that deep, and are not walked.
+    if body.len() >= MAX_DOCUMENT_LEVELS * LEAST_LEVEL_BYTES
+        && RawDocument::from_bytes(body).is_ok_and(|doc| deeper_than(doc, MAX_DOCUMENT_LEVELS))
+    {
+        return Err(Error::InvalidUpdate(format!(
+            "it would nest a document deeper than {MAX_DOCUMENT_LEVELS} levels"
+        )));
     }
     Ok(())
+}
+
+/// Whether `doc` holds more than `levels` levels, itself included. It goes no deeper than that. What does not parse is not
+/// this function's to judge.
+fn deeper_than(doc: &RawDocument, levels: usize) -> bool {
+    levels == 0
+        || doc.iter().flatten().any(|(_, value)| match value {
+            RawBsonRef::Document(inner) => deeper_than(inner, levels - 1),
+            // An array is laid out as a document.
+            RawBsonRef::Array(inner) => RawDocument::from_bytes(inner.as_bytes())
+                .is_ok_and(|inner| deeper_than(inner, levels - 1)),
+            RawBsonRef::JavaScriptCodeWithScope(code) => deeper_than(code.scope, levels - 1),
+            _ => false,
+        })
 }
 
 /// Refuse an `_id` over the cap. The refusal names the id's kind and length and
@@ -44,10 +77,41 @@ mod tests {
 
     #[test]
     fn a_document_at_the_cap_passes_and_one_byte_over_is_refused() {
-        assert!(check_document(MAX_DOCUMENT_BYTES).is_ok());
-        let err = check_document(MAX_DOCUMENT_BYTES + 1).unwrap_err();
+        assert!(check_document(&vec![0; MAX_DOCUMENT_BYTES]).is_ok());
+        let err = check_document(&vec![0; MAX_DOCUMENT_BYTES + 1]).unwrap_err();
         assert!(matches!(err, Error::DocumentTooLarge { bytes, max }
             if bytes == MAX_DOCUMENT_BYTES + 1 && max == MAX_DOCUMENT_BYTES));
+    }
+
+    /// Through documents, arrays and the scope of code, with names as short as they can be.
+    #[test]
+    fn a_document_at_the_deepest_level_passes_and_one_level_more_is_refused() {
+        use bson::{Bson, Document, doc};
+        let within: [fn(Bson) -> Bson; 3] = [
+            |inner| Bson::Document(doc! { "": inner }),
+            |inner| Bson::Array(vec![inner]),
+            |inner| {
+                let scope = doc! { "": inner };
+                Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                    code: String::new(),
+                    scope,
+                })
+            },
+        ];
+        for within in within {
+            // The document itself is a level, and so is the innermost value.
+            let of_levels = |levels| {
+                let innermost = Bson::Document(Document::new());
+                let value = (2..levels).fold(innermost, |inner, _| within(inner));
+                bson::serialize_to_vec(&doc! { "": value }).unwrap()
+            };
+            assert!(check_document(&of_levels(MAX_DOCUMENT_LEVELS)).is_ok());
+            let err = check_document(&of_levels(MAX_DOCUMENT_LEVELS + 1)).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidUpdate(why) if why.contains("128 levels")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

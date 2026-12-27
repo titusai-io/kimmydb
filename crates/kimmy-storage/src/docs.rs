@@ -1235,7 +1235,7 @@ impl Engine {
         let key = doc_key(&id)?;
         let body = bson::serialize_to_vec(&doc)?;
         if self.caps_apply() {
-            kimmy_core::limits::check_document(body.len())?;
+            kimmy_core::limits::check_document(&body)?;
         }
         // The collection's validator, on the document as it will be stored (ADR-257).
         self.check_validation(coll, None, &doc)?;
@@ -1739,7 +1739,7 @@ impl Engine {
             // writes a document's vector chunks, whose ids are longer than the id
             // they derive from.
             if self.caps_apply() {
-                kimmy_core::limits::check_document(body.len())?;
+                kimmy_core::limits::check_document(&body)?;
             }
             // The validator, on the image to be stored, against the stored document
             // when there is one (ADR-257): an upsert that creates it is an insert.

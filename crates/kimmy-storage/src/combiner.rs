@@ -646,7 +646,7 @@ fn prepare_doc_off_lock(
     let key = doc_key(&id)?;
     let body = bson::serialize_to_vec(&doc)?;
     if caps_apply {
-        kimmy_core::limits::check_document(body.len())?;
+        kimmy_core::limits::check_document(&body)?;
     }
     let field_template =
         field_writer.and_then(|writer| MergeState::prepare_fresh_template(writer, &doc).ok());
