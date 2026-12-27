@@ -1817,16 +1817,16 @@ what the background workers read
 ([ADR-309](decisions.md#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it))
 and what a bulk insert does while it holds the writer
 ([ADR-310](decisions.md#adr-310--what-a-bulk-wave-can-do-without-the-writer-it-does-before-it-takes-the-writer-or-after-it-hands-it-on)).
-Bulk inserts from 8 and 32 clients are about twice as fast. Nothing else became
-slower by more than runs of one version differ among themselves, except scans in
-the storage engine, by 3 to 5%.
+Bulk inserts from 8 and 32 clients are about twice as fast. Inside the storage
+engine a scan of 10,000 documents is 3 to 8% slower, and a read through an index 2
+to 3%. During a bulk load the peers of a cluster fall further behind than before.
 
 | | |
 |---|---|
 | Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption without discard, `schedutil` CPU governor |
 | Date | 2026-12-27 |
 | Comparison | `0.74.0` (`775296db`) vs `0.75.0` (`e5c1acb9`, whose code is that of the release), nothing else running, in alternating runs. Both were driven by the `0.75.0` harnesses |
-| Suites | `kimmyd` (`http`, 10,000 docs, 3 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable` |
+| Suites | `kimmyd` (`http`, 10,000 docs, 3 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable`, and all with the merge policy `field`, the default, except the benchmarks named `document` |
 
 The HTTP suites ran twice: with the data on the drive, which had rested for an
 hour and for one minute before each run, and with the data in memory (`tmpfs`),
@@ -1858,7 +1858,8 @@ was 17 ms and is 6 ms.
 The three runs at 32 clients lie within 3% of each other for both kinds of
 insert. The ratios above 1.1 for `delete one` and for the mixed load over TLS are
 single runs in which `0.74.0` had some long pauses. Replacing always the same
-document is level.
+document is level. **With one client `insert one` was 3 to 4% slower on the drive**,
+one run each, and 2 to 12% faster with the data in memory.
 
 With the data in memory:
 
@@ -1868,6 +1869,9 @@ With the data in memory:
 | `insert one` | 1 / 8 / 32 | 1,049 / 5,102 / 13,850 | **1,171** / **5,665** / **17,212** | **1.12×** / **1.11×** / **1.24×** |
 | `replace one` | 1 / 8 / 32 | 697 / 1,689 / 2,258 | 713 / 1,745 / 2,345 | 1.02× / 1.03× / 1.04× |
 | `delete one` | 1 / 8 / 32 | 933 / 3,079 / 5,061 | 998 / 3,182 / 5,472 | 1.07× / 1.03× / 1.08× |
+
+Over TLS bulk inserts gain as much (1.17×, 1.95× and 2.14×), and `insert one` only at
+32 clients (1.02×, 1.00× and 1.27×).
 
 **A bulk load of three minutes, on a drive that cannot keep up,** is where `0.74.0`
 could fall behind `0.73.1`. One node with 4 cores and 4 GiB, 32 clients that insert
@@ -1898,7 +1902,9 @@ client `point read` and `count` differ by up to a quarter from run to run in bot
 versions, in both directions.
 
 With 100,000 documents of 4 KiB, more than the page cache holds, point reads are
-level at 8 and 32 clients (31,699 → 33,113 and 53,437 → 55,573 req/s). Replacing
+level at 8 and 32 clients (31,699 → 33,113 and 53,437 → 55,573 req/s), and gave 6,657
+→ 5,679 with 1 client, one run each, which is within what one client gives from run to
+run. Replacing
 any one of them runs at 422 → 414 req/s with 1 client, **887 → 1,393** with 8 and
 **693 → 2,229** with 32, one run each, and storing the documents took **10.5 s**
 where it took 13.1 s.
@@ -1920,8 +1926,14 @@ empty stores were ready after 11.0 to 11.1 s.
 **During a bulk load the peers fall further behind than before**, because the member
 that is written to became much faster and applying became only a little faster: a
 peer takes 84 to 85 µs of one core for a document, 97 to 100 before, about 12,000
-documents each second. After 10 s of bulk load at full speed it had everything 73 s
-later. With `0.74.0`, which had stored half as many documents, it was 29 s.
+documents each second. Measured with two members on one host, their data in memory,
+and 32 clients that insert into one of them for 10 s, three runs of each version in
+turns:
+
+| | `0.74.0` | `0.75.0` |
+|---|---:|---:|
+| Documents each second, on the member written to | 32,000, 32,700 and 41,400 | 47,800, 49,800 and 96,200 |
+| The peer had them all after another | 20, 20 and 29 s | 32, 32 and 73 s |
 
 ### Storage engine (`kimmy-storage`, Criterion medians)
 
@@ -1942,11 +1954,13 @@ which the second confirms:
 | `count_10k/scan/1000` | 8.08 ms | 8.31 ms | 0.97× |
 | `find_10k/indexed/1000` | 1.128 ms | 1.150 ms | 0.98× |
 
-- **A scan of 10,000 documents takes 3 to 5% longer** (0.3 ms), in both rounds. The
-  `find` of a page over HTTP is faster all the same.
-- **`writers/1` is level.** It has two speeds in both versions, about 1.0 and 2.4 ms,
-  and the two rounds had it at 1.9 ms and at 2.4 ms. In 14 more runs of each version,
-  in turns, the medians were 2.40 and 2.42 ms.
+- **A scan of 10,000 documents takes 3 to 5% longer with `find` and 3 to 8% with
+  `count`** (0.2 to 0.6 ms), and a `find` through an index 2 to 3%. A page of `find`
+  over HTTP is faster all the same.
+- **`writers/1` had 1.9 ms with `0.74.0` and 2.4 ms with `0.75.0` in both rounds, and is
+  level all the same.** Single samples lie between 1.0 and 2.5 ms in both versions. In
+  14 more runs of each, in turns, the medians were 2.40 and 2.42 ms, and in 14 that were
+  held to two cores 2.05 and 1.98 ms.
 - The engine alone shows less than HTTP does, because one call at a time fills no wave
   with the requests of others.
 
@@ -1958,7 +1972,8 @@ stores by default. So its figures are higher than those of this table. The 20 of
 ### What was not measured
 
 A disk with rotating heads, a drive with power-loss protection, members on
-separate machines, `durable` durability over HTTP, and vector search, whose code
+separate machines, bulk inserts into a collection with the merge policy
+`document`, `durable` durability over HTTP, and vector search, whose code
 did not change.
 
 ---
