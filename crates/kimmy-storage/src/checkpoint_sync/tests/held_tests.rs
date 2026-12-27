@@ -411,6 +411,24 @@ fn the_sync_of_a_growth_is_the_flushers_though_it_has_the_length_already() {
     assert_eq!(synced, Ok(Synced::Ordered), "it waits for no disk");
 }
 
+/// And no sync is a growth's once the file has been made shorter, also where nothing is held any more.
+#[test]
+fn the_sync_after_a_shrink_is_no_growths() {
+    let disk = SimDisk::default();
+    let mut store = Store::new(disk.clone(), 3, None).unwrap();
+    store.transaction(End::Checkpoint).unwrap();
+    store.wait_for_one().unwrap();
+    let file = &store.file;
+    let len = file.len().unwrap();
+    file.write(len - 4096, &[7; 4096]).unwrap();
+    file.set_len(len + 4096).unwrap();
+    while file.state.lock().holds() {
+        std::thread::yield_now();
+    }
+    file.set_len(len).unwrap();
+    assert_eq!(file.sync().unwrap(), Synced::Durable);
+}
+
 /// Only the sync right after the growth is the growth's.
 #[test]
 fn a_sync_after_a_header_waits_though_the_file_has_just_grown() {
