@@ -279,7 +279,7 @@ commits to the database file, without a flush. From there readers, streams and
 peers see it, and the client gets its answer. Background checkpoints make the
 database file durable, and a start after a crash applies what only the log
 holds. A transaction that the log does not take (one over 16 MiB, an index
-build, one that finds the log full) is a durable commit of the database file
+drop, a large index build, one that finds the log full) is a durable commit of the database file
 instead, so the guarantee is the same. `storage.durability` decides only
 whether writes share a commit: under the default `coalesced`
 ([ADR-088](decisions.md), [ADR-291](decisions.md), [ADR-295](decisions.md)),

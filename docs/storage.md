@@ -577,8 +577,9 @@ already there. The database file is not flushed for it.
   result is the store as it was. A store that was closed cleanly needs no log.
 - **Some commits are not in the log** and are made durable in the database file
   instead, with everything before them: one that wrote more than 16 MiB, an index
-  build, an index drop and a rewind, and any commit while the log is full or the
-  disk has no room for all of the database file. They are as durable, and slower.
+  drop, the index build of a collection of more than 10,000 documents and a rewind,
+  and any commit while the log is full or the disk has no room for all of the
+  database file. They are as durable, and slower.
 - **The log is 256 MiB for every node**, allocated at its first start or by
   `kimmyd restore`. There is no
   setting for its size, and no way to run without it.

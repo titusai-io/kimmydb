@@ -3112,8 +3112,9 @@ build. With the writer, everybody else would wait too. Each wait is a `cause` of
   timeout`, with nothing written. What has no request behind it, such as a purge or a retention pass,
   waits until there is room.
 - `barrier`: an index drop, or the index build of a collection of more than 10,000
-  documents, is made durable in the database file with everything before it. It has the disk take that first, without the writer, for at most 30 s or
-  half of the time that its request may wait.
+  documents, is made durable in the database file with everything before it. It has
+  the disk take that first, without the writer, for at most 30 s or half of the time
+  that its request may wait.
 - `no_room`: a write that finds the log full all the same is made durable in the
   database file, and waits with the writer for all that a checkpoint waits for. So does
   every write while `kimmy_storage_blocks_missing` is 1.

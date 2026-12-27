@@ -3254,7 +3254,7 @@ fn render_commit_log(out: &mut String, log: &kimmy_storage::CommitLogReading) {
         &log.appends,
     );
     out.push_str(
-        "# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index build or drop had the disk take what was committed so far, before it took the writer.\n\
+        "# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index drop or a large index build had the disk take what was committed so far, before it took the writer.\n\
          # TYPE kimmy_commit_log_wait_seconds_total counter\n",
     );
     for why in kimmy_storage::LogWait::ALL {
@@ -5604,7 +5604,7 @@ kimmy_commit_log_append_seconds_bucket{le=\"1\"} 4
 kimmy_commit_log_append_seconds_bucket{le=\"+Inf\"} 5
 kimmy_commit_log_append_seconds_sum 4.25
 kimmy_commit_log_append_seconds_count 5
-# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index build or drop had the disk take what was committed so far, before it took the writer.
+# HELP kimmy_commit_log_wait_seconds_total Seconds writes took for the commit log or a checkpoint beyond their own append, by cause. crowded: a transaction let time pass before it took the writer, because the disk was behind with what was committed. memory: a write to the database file waited because the most that may be held in memory was held. no_room: commits made durable in the database file because the log was full or the disk had no room for all of the database file. barrier: an index drop or a large index build had the disk take what was committed so far, before it took the writer.
 # TYPE kimmy_commit_log_wait_seconds_total counter
 kimmy_commit_log_wait_seconds_total{cause=\"crowded\"} 1.25
 kimmy_commit_log_wait_seconds_total{cause=\"barrier\"} 2.25
