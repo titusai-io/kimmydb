@@ -3132,7 +3132,10 @@ the first sign.
 
 **On a rotational disk that bound is far lower. Use SSD or NVMe for write-heavy
 single-document workloads.** The pages of a checkpoint lie all over the database
-file, and a disk that seeks can take seconds for one (6 to 11 s on the one it was measured on), during which appends to the
+file, and a disk that seeks can take seconds for one: 6 to 11 s with one store
+writing to it, and up to 75 s with three members on it under a bulk load, with up to
+202 MiB of one member held for a checkpoint. New writes then wait in small steps (`crowded`), and
+the other members fall further behind. While a checkpoint is written, appends to the
 log on the same disk wait for the head as well. Checkpoints send their pages in
 small pieces so that an append waits for one of them and not for all. No setting
 changes where the storage engine puts its pages. A bulk amortises all of it: it is
@@ -3371,7 +3374,9 @@ and they converge once all run 0.74.0.
    database file it goes on, slower, and warns.
 2. Stop every member, each with a clean stop, and **copy each data directory aside**: the whole of it.
 3. Start every member on 0.74.0. Each logs `upgrading the store` and `upgraded the store`, and makes its log, which on
-   a slow disk takes as long as writing 256 MiB does.
+   a slow disk takes as long as writing 256 MiB does. **This first start also reads the whole retained oplog once**
+   (`verifying` on `/readyz`): 79 to 175 s for 1.86 million entries on a disk that seeks. Give the start that time
+   before anything restarts the member; later starts skip it.
 4. Check `/readyz` on each, and that `/v1/topology` lists every member.
 
 **There is no downgrade.** 0.73.x refuses the store from the moment its upgrade begins. **Rolling back:** stop every
