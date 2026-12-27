@@ -361,12 +361,14 @@ fn a_disk_that_is_slower_than_the_writers_does_not_make_anybody_hold_the_writer(
     });
 }
 
-/// An index build is a durable commit of the database file, which has to wait for everything before it.
+/// An index drop is a durable commit of the database file, which has to wait for everything before it.
 #[test]
 fn a_commit_that_waits_for_the_disk_waits_without_the_writer_first() {
     let hooks = Hooks { seeks: Some(Duration::from_millis(5)), ..Default::default() };
     scheduled(Hooks { shape: Some(Shape::default()), ..hooks }, |e, coll| {
         e.create_collection("shop", "empty").unwrap();
+        let by_v = vec![kimmy_core::IndexField::ascending("v")];
+        e.create_index("shop", "empty", by_v, false, Some("by_v".into())).unwrap();
         let flushing = || e.log.checkpoints().file().backlog().flushing;
         for from in (0i64..).step_by(200).take_while(|_| !flushing()) {
             let docs = (from..from + 200)
@@ -375,10 +377,9 @@ fn a_commit_that_waits_for_the_disk_waits_without_the_writer_first() {
         }
         let before = e.writer_hold_max();
         let begun = Instant::now();
-        e.create_index("shop", "empty", vec![kimmy_core::IndexField::ascending("v")], false, None)
-            .unwrap();
+        assert!(e.drop_index("shop", "empty", "by_v").unwrap());
         let (took, longest) = (begun.elapsed(), e.writer_hold_max());
-        println!("the index took {took:?}, the longest hold {longest:?}, and {before:?} before it");
+        println!("the drop took {took:?}, the longest hold {longest:?}, and {before:?} before it");
         assert!(took > Duration::from_secs(1), "premise: it waited for the disk: {took:?}");
         assert!(longest < took / 4, "the writer was held for {longest:?} of {took:?}");
     });

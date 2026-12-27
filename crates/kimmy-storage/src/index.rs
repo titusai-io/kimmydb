@@ -27,6 +27,10 @@ use crate::walk::{
 /// ceiling for a single-field index over one very large array.
 const MAX_KEYS_PER_DOCUMENT: usize = 1_000;
 
+/// Up to how many documents a collection has for an index over it to be built in a commit like any other (ADR-305, point 7).
+/// An entry is some 60 to 100 bytes, so the frame stays near 1 MB; at a few entries for each document it is still one.
+pub(crate) const LOGGED_BUILD_DOCUMENTS: u64 = if cfg!(test) { 64 } else { 10_000 };
+
 /// The index key under which a document the index **cannot key** is filed.
 ///
 /// Empty on purpose. Every real key begins with a type tag byte
@@ -2147,8 +2151,16 @@ impl crate::Engine {
                 )));
             }
 
-            let txn = self.begin_write_of_a_barrier(WriterHolder::IndexBuild)?;
-            txn.hold_as_barrier(crate::capture::Barrier::IndexBuild);
+            // A small build is a commit like any other, durable by one append to the log. A large one is a barrier from its start:
+            // it would be recorded only to be thrown away at the limit of a frame. The count may have risen since, or the
+            // documents may give many entries each: then the recorder finds that out.
+            let txn = if self.live_count(&meta)? <= LOGGED_BUILD_DOCUMENTS {
+                self.begin_write(WriterHolder::IndexBuild)?
+            } else {
+                let txn = self.begin_write_of_a_barrier(WriterHolder::IndexBuild)?;
+                txn.hold_as_barrier(crate::capture::Barrier::IndexBuild);
+                txn
+            };
             // The build reads every document of the collection, so it ends at
             // the stop: a client's build at the drain's deadline, answered
             // `node_stopping` with nothing written; a peer's at the signal, and

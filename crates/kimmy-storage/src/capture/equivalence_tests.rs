@@ -186,11 +186,14 @@ fn a_commit_after_a_barrier_is_checked() {
     let (engine, _dir) = engine();
     let coll = engine.create_collection("shop", "orders").unwrap();
     engine.insert(&coll, doc! { "_id": 1i64, "v": 1 }).unwrap();
+    for field in ["v", "w"] {
+        let fields = vec![kimmy_core::IndexField::ascending(field)];
+        engine.create_index("shop", "orders", fields, false, Some(format!("by_{field}"))).unwrap();
+    }
     engine.capture_check().take_captured();
-    let v = kimmy_core::IndexField::ascending("v");
-    engine.create_index("shop", "orders", vec![v], false, None).unwrap();
+    assert!(engine.drop_index("shop", "orders", "by_w").unwrap());
     let captured = engine.capture_check().take_captured();
-    assert!(captured.contains(&Captured::Barrier(Barrier::IndexBuild)), "{captured:?}");
+    assert!(captured.contains(&Captured::Barrier(Barrier::IndexDrop)), "{captured:?}");
     let coll = engine.get_collection("shop", "orders").unwrap();
     engine.replace(&coll, &DocId::Int64(1), doc! { "_id": 1i64, "v": 2 }, false).unwrap();
     assert_eq!(found(&engine), Vec::<String>::new());

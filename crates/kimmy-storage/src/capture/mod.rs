@@ -65,7 +65,7 @@ pub(crate) struct Payload {
 pub(crate) enum Barrier {
     /// It wrote more than [`payload::FRAME_LIMIT`].
     OverTheLimit,
-    /// It builds an index: one row for every key of the collection.
+    /// It builds an index of a large collection: one row for every key of it.
     IndexBuild,
     /// It removes every row of an index.
     IndexDrop,

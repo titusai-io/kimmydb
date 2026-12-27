@@ -513,6 +513,10 @@ fn a_power_cut_anywhere_in_a_planned_purge_leaves_a_store_that_goes_on_with_it()
 /// Commits that take the ring around more than once, with checkpoints.
 fn around_the_ring(engine: &Engine) {
     let coll = engine.create_collection("shop", "orders").unwrap();
+    for id in [15, 31] {
+        let by = vec![IndexField::ascending("v")];
+        engine.create_index("shop", "orders", by, false, Some(format!("by_{id}"))).unwrap();
+    }
     for id in 0..40i64 {
         engine.insert(&coll, doc! { "_id": id, "pad": "x".repeat(12_000) }).unwrap();
         if id % 5 == 4 {
@@ -520,9 +524,7 @@ fn around_the_ring(engine: &Engine) {
         }
         if id % 16 == 15 {
             // A barrier.
-            let name = format!("by_{id}");
-            let by = vec![IndexField::ascending("v")];
-            engine.create_index("shop", "orders", by, false, Some(name)).unwrap();
+            assert!(engine.drop_index("shop", "orders", &format!("by_{id}")).unwrap());
         }
     }
 }

@@ -279,9 +279,10 @@ fn the_documents_of_a_snapshot_page_are_written_out() {
     }
 }
 
-/// The three transactions that are barriers from their start say so, and which they are.
+/// The three transactions that are barriers from their start say so, and which they are. An index build is one only where the
+/// collection is large.
 #[test]
-fn an_index_build_an_index_drop_and_a_rewind_are_barriers() {
+fn a_large_index_build_an_index_drop_and_a_rewind_are_barriers() {
     let a = member();
     let coll = a.create_collection(DB, NAME).unwrap();
     a.insert(&coll, doc! { "_id": 1i64, "v": 1 }).unwrap();
@@ -300,16 +301,21 @@ fn an_index_build_an_index_drop_and_a_rewind_are_barriers() {
         let fields = vec![IndexField::ascending("v")];
         a.create_index(DB, NAME, fields, false, Some("by_v".into())).unwrap();
     };
-    assert_eq!(barriers(&index), [Barrier::IndexBuild]);
-    assert_eq!(
-        barriers(&|| assert!(a.drop_index(DB, NAME, "by_v").unwrap())),
-        [Barrier::IndexDrop]
-    );
+    let drop_it = || assert!(a.drop_index(DB, NAME, "by_v").unwrap());
+    assert_eq!(barriers(&index), [], "a small build is a frame of the log");
+    assert_eq!(barriers(&drop_it), [Barrier::IndexDrop]);
+    let limit = crate::index::LOGGED_BUILD_DOCUMENTS as i64;
+    a.insert_many(&coll, (2..=limit).map(|id| doc! { "_id": id, "v": id }).collect()).unwrap();
+    assert_eq!(barriers(&index), [], "{limit} documents");
+    drop_it();
+    a.insert(&coll, doc! { "_id": 0i64, "v": 0 }).unwrap();
+    assert_eq!(barriers(&index), [Barrier::IndexBuild], "one more than {limit}");
+    drop_it();
     let until = entries(&a).last().unwrap().stamp.hlc;
     later();
-    a.insert(&coll, doc! { "_id": 2i64 }).unwrap();
+    a.insert(&coll, doc! { "_id": -1i64 }).unwrap();
     assert_eq!(barriers(&|| drop(a.rewind_to(until).unwrap())), [Barrier::Rewind]);
-    assert!(a.get(&orders(&a), &DocId::Int64(2)).unwrap().is_none(), "premise: it was rewound");
+    assert!(a.get(&orders(&a), &DocId::Int64(-1)).unwrap().is_none(), "premise: it was rewound");
     assert_eq!(a.capture_check().found(), Vec::<String>::new());
 }
 
