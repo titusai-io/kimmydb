@@ -835,7 +835,7 @@ async fn pages_of_large_entries_are_sized_by_the_holder() {
     TEST_REPLAY_SERVE_TIME.with(|t| t.set(Some(Duration::from_secs(3600))));
     TEST_REPLAY_PAGES_SENT.with(|n| n.set(0));
     // 70 MiB in a debug build: how fast the machine is, is not what this asks.
-    f.round_within(Duration::from_secs(3600)).await.unwrap();
+    f.round_within(Duration::from_secs(600)).await.unwrap();
     let pages = TEST_REPLAY_PAGES_SENT.with(std::cell::Cell::get);
     TEST_REPLAY_SERVE_TIME.with(|t| t.set(None));
     // `write_frame` refuses a frame over MAX_FRAME, so every page that went out fits,

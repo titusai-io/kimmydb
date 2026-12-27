@@ -541,8 +541,11 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
   `document` is stored as `null` alongside `"documentOmitted": true` and
   `"omittedReason": "documentTooLarge"`. A dead letter is also one level deeper
   than its document. Where the collection does not take that (128 levels, or 100
-  with the merge policy `field`), the reason is `"documentTooDeep"`. So no valid
-  source document permanently stalls the subscription. Only after all dead-letter writes
+  with the merge policy `field`), the reason is `"documentTooDeep"`. So neither a large
+  nor a deep document permanently stalls the subscription. Keep the merge policy
+  `document`, which registration gives the collection: one made by hand with `field`
+  also refuses a document that holds a value of the types min key, max key, undefined,
+  symbol or code, and the subscription then waits at it. Only after all dead-letter writes
   succeed does the dispatcher advance progress, clear backoff, increment
   `kimmy_webhook_dead_lettered_total`, and move on to the next events. If
   writing to `deadLetterCollection` fails (for example, if the collection was

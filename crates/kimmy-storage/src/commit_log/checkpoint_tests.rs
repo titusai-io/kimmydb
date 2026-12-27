@@ -148,7 +148,7 @@ fn an_estimate_that_is_far_too_high_does_not_last() {
                 slow || id == 1 || took < IDLE / 2,
                 "document {id} took {took:?}, 16 MiB {disk:?}"
             );
-            let most = if slow { 24 } else { 6 } * IDLE;
+            let most = if slow { 12 } else { 6 } * IDLE;
             assert!(begun.elapsed() < most, "after {id} documents: {}", load.changed(1000));
         }
     });
