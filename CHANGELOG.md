@@ -10,7 +10,18 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
-## Unreleased
+## 0.75.0 - 2026-12-27
+
+Bulk inserts run at about twice the rate of 0.74.0 and write about half as much to the disk. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.
+
+**Read before upgrading**
+
+- **0.75.0 upgrades a 0.74.x store in place: stop every member, copy each data directory aside, start every member on 0.75.0. No wipe, no reseed.** The copy is of the whole directory, `kimmy.wal/` with it. Storage schema goes from **18 to 19**, in a step that changes no row; cluster protocol stays **8**, and the storage engine stays **redb 5.0.1**. See [Upgrades](docs/operations.md#upgrades).
+- **A store or backup of 0.69.x to 0.73.x (schema 17) is not upgraded directly.** It is refused with nothing written. Start every member on 0.74.x first, until each logs `upgraded the store`, then on 0.75.0.
+- **Do not upgrade one member after the other.** A member of 0.74.x and one of 0.75.0 refuse each other's connections, although the protocol number is the same, because their storage schemas differ. Until the last member is upgraded the two halves do not replicate with each other.
+- **There is no downgrade.** 0.74.x refuses a store or a backup of 0.75.0 and writes nothing to it. To go back, stop every member, move the whole data directory aside, put back the whole copy made before the upgrade, and start 0.74.x. What was written after the upgrade is lost.
+- **The first start reads the whole oplog once**, which on a slow disk can take minutes with a large one. `/healthz` answers meanwhile and `/readyz` says `503`.
+- **If documents hold subdocuments that look like extended JSON, such as `{"$oid": "...", "x": 1}`, drop and create the indexes over those fields once** after the upgrade. The reason is under Fixed.
 
 ### Changed
 
