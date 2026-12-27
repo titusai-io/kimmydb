@@ -117,6 +117,11 @@ impl Fixture {
 
     /// One round: C dials A, over the real serve and sync code.
     async fn round(&self) -> Result<SyncOutcome, ProtocolError> {
+        self.round_within(REQUEST_TIMEOUT).await
+    }
+
+    /// The same with `limit` on the contact, for a round whose work takes a slow machine longer than a peer is given.
+    async fn round_within(&self, limit: Duration) -> Result<SyncOutcome, ProtocolError> {
         let (mut ours, far) = tokio::io::duplex(MAX_FRAME);
         let serving = async {
             let _ = serve_peer(
@@ -133,8 +138,9 @@ impl Fixture {
         let mut stalls = PeerStalls::new();
         let asking = async {
             open_handshake(&self.c, &mut ours, SECRET, BINDING).await.unwrap();
+            let to = self.a.node_id();
             let outcome =
-                sync_over(&self.c, &mut ours, addr(), self.a.node_id(), None, &mut stalls).await;
+                sync_over_within(&self.c, &mut ours, addr(), to, None, &mut stalls, limit).await;
             drop(ours);
             outcome
         };
@@ -828,7 +834,8 @@ async fn pages_of_large_entries_are_sized_by_the_holder() {
     let f = fixture(5, 14 * 1024 * 1024);
     TEST_REPLAY_SERVE_TIME.with(|t| t.set(Some(Duration::from_secs(3600))));
     TEST_REPLAY_PAGES_SENT.with(|n| n.set(0));
-    f.round().await.unwrap();
+    // 70 MiB in a debug build: how fast the machine is, is not what this asks.
+    f.round_within(Duration::from_secs(3600)).await.unwrap();
     let pages = TEST_REPLAY_PAGES_SENT.with(std::cell::Cell::get);
     TEST_REPLAY_SERVE_TIME.with(|t| t.set(None));
     // `write_frame` refuses a frame over MAX_FRAME, so every page that went out fits,

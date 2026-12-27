@@ -133,14 +133,23 @@ fn an_estimate_that_is_far_too_high_does_not_last() {
         load.measured(8 << 20, 800 << 20);
         assert_eq!(load.changed(1000), 100_000);
         let begun = Instant::now();
-        let mut id = 0;
+        let (mut id, mut disk) = (0, Duration::ZERO);
         while load.changed(1000) > 5_000 {
             let before = Instant::now();
             insert(e, coll, id, 300);
             id += 1;
+            let took = before.elapsed();
+            // A writer is charged what the disk was seen to take, up to `OWED`, so with a slow one a long wait is right. The
+            // first one finds nothing to wait for but the disk.
+            disk = disk.max(e.log.checkpoints().file().time_for(16 << 20));
+            let slow = disk > IDLE / 10;
             // The wait for a store to be quiet is what they would need if none were due.
-            assert!(before.elapsed() < IDLE / 2, "document {id} took {:?}", before.elapsed());
-            assert!(begun.elapsed() < 6 * IDLE, "after {id} documents: {}", load.changed(1000));
+            assert!(
+                slow || id == 1 || took < IDLE / 2,
+                "document {id} took {took:?}, 16 MiB {disk:?}"
+            );
+            let most = if slow { 24 } else { 6 } * IDLE;
+            assert!(begun.elapsed() < most, "after {id} documents: {}", load.changed(1000));
         }
     });
 }
