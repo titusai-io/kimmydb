@@ -1807,6 +1807,162 @@ upgrade, which writes the log too.
 
 ---
 
+## 0.75.0 performance baseline
+
+Before-and-after measurements comparing `0.74.0` against `0.75.0` on the same
+machine with identical fixtures. What changed between them is how a new document
+is stored
+([ADR-308](decisions.md#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored)),
+what the background workers read
+([ADR-309](decisions.md#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it))
+and what a bulk insert does while it holds the writer
+([ADR-310](decisions.md#adr-310--what-a-bulk-wave-can-do-without-the-writer-it-does-before-it-takes-the-writer-or-after-it-hands-it-on)).
+Bulk inserts from 8 and 32 clients are about twice as fast. Nothing else became
+slower by more than runs of one version differ among themselves, except scans in
+the storage engine, by 3 to 5%.
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption without discard, `schedutil` CPU governor |
+| Date | 2026-12-27 |
+| Comparison | `0.74.0` (`775296db`) vs `0.75.0` (`e5c1acb9`, whose code is that of the release), nothing else running, in alternating runs. Both were driven by the `0.75.0` harnesses |
+| Suites | `kimmyd` (`http`, 10,000 docs, 3 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable` |
+
+The HTTP suites ran twice: with the data on the drive, which had rested for an
+hour and for one minute before each run, and with the data in memory (`tmpfs`),
+which shows what the code costs with nothing to wait for.
+
+### HTTP writes
+
+Data on the drive. At 32 clients each figure is the median of three runs; at 1
+and 8 clients it is one run.
+
+| Scenario | Transport | Clients | `0.74.0` req/s | `0.75.0` req/s | Ratio |
+|---|---|---:|---:|---:|---:|
+| `bulk insert 100` | Plaintext | 1 / 8 / 32 | 163 / 414 / 457 | **204** / **752** / **991** | **1.25×** / **1.82×** / **2.17×** |
+| `bulk insert 100` | TLS | 1 / 8 / 32 | 160 / 404 / 462 | **202** / **721** / **993** | **1.26×** / **1.78×** / **2.15×** |
+| `insert one` | Plaintext | 1 / 8 / 32 | 536 / 2,426 / 7,918 | 517 / **2,775** / **9,348** | 0.96× / **1.14×** / **1.18×** |
+| `insert one` | TLS | 1 / 8 / 32 | 518 / 2,392 / 7,882 | 505 / **2,618** / **9,519** | 0.97× / **1.09×** / **1.21×** |
+| `replace one` | Plaintext | 1 / 8 / 32 | 402 / 1,393 / 2,092 | 414 / 1,439 / 2,163 | 1.03× / 1.03× / 1.03× |
+| `replace one` | TLS | 1 / 8 / 32 | 399 / 1,389 / 2,076 | 407 / 1,427 / 2,166 | 1.02× / 1.03× / 1.04× |
+| `delete one` | Plaintext | 1 / 8 / 32 | 478 / 2,255 / 4,301 | 497 / 2,319 / 4,617 | 1.04× / 1.03× / 1.07× |
+| `delete one` | TLS | 1 / 8 / 32 | 469 / 1,822 / 4,251 | 476 / 2,277 / 4,568 | 1.01× / 1.25× / 1.07× |
+| three point reads to one replace | Plaintext | 1 / 8 / 32 | 1,085 / 5,325 / 7,457 | 1,120 / 5,396 / 7,563 | 1.03× / 1.01× / 1.01× |
+| three point reads to one replace | TLS | 1 / 8 / 32 | 904 / 4,555 / 7,365 | 1,072 / 5,412 / 7,436 | 1.19× / 1.19× / 1.01× |
+
+**The slowest requests of a load became faster too.** At 32 clients the p99 of
+`bulk insert 100` falls from 102 to 108 ms to 50 to 52 ms, and that of `insert
+one` from 8 to 10 ms to about 6 ms. With one client the p99 of `bulk insert 100`
+was 17 ms and is 6 ms.
+
+The three runs at 32 clients lie within 3% of each other for both kinds of
+insert. The ratios above 1.1 for `delete one` and for the mixed load over TLS are
+single runs in which `0.74.0` had some long pauses. Replacing always the same
+document is level.
+
+With the data in memory:
+
+| Scenario, plaintext | Clients | `0.74.0` req/s | `0.75.0` req/s | Ratio |
+|---|---:|---:|---:|---:|
+| `bulk insert 100` | 1 / 8 / 32 | 211 / 468 / 525 | **255** / **896** / **1,172** | **1.21×** / **1.91×** / **2.23×** |
+| `insert one` | 1 / 8 / 32 | 1,049 / 5,102 / 13,850 | **1,171** / **5,665** / **17,212** | **1.12×** / **1.11×** / **1.24×** |
+| `replace one` | 1 / 8 / 32 | 697 / 1,689 / 2,258 | 713 / 1,745 / 2,345 | 1.02× / 1.03× / 1.04× |
+| `delete one` | 1 / 8 / 32 | 933 / 3,079 / 5,061 | 998 / 3,182 / 5,472 | 1.07× / 1.03× / 1.08× |
+
+**A bulk load of three minutes, on a drive that cannot keep up,** is where `0.74.0`
+could fall behind `0.73.1`. One node with 4 cores and 4 GiB, 32 clients that insert
+100 documents of 357 bytes a request, two runs of each version in turns, each after
+five minutes of rest:
+
+| | `0.74.0` | `0.75.0` |
+|---|---:|---:|
+| Documents each second | 17,000 and 17,900 | **41,400** and **44,800** |
+| p50 of a request | 156 and 163 ms | **75** and **76 ms** |
+| p99 of a request | 697 and 856 ms | **156** and **236 ms** |
+| Longest request | 1.25 and 1.34 s | **0.29** and **0.41 s** |
+| Written to the drive for each document | 4.6 and 4.8 KB | **2.3 KB** |
+| CPU of the node for each document | 57 µs | **31 µs** |
+
+### HTTP reads
+
+| Scenario | Transport | Clients | `0.74.0` req/s | `0.75.0` req/s | Ratio |
+|---|---|---:|---:|---:|---:|
+| `find`, page of 100 | Plaintext | 1 / 8 / 32 | 816 / 8,654 / 12,254 | **896** / **9,388** / **13,303** | **1.10×** / **1.08×** / **1.09×** |
+| `find`, page of 100 | TLS | 1 / 8 / 32 | 750 / 8,006 / 11,274 | **841** / **8,867** / **12,106** | **1.12×** / **1.11×** / **1.07×** |
+| `point read` | Plaintext | 8 / 32 | 37,972 / 69,168 | 39,011 / 69,849 | 1.03× / 1.01× |
+| `point read` | TLS | 8 / 32 | 33,236 / 61,485 | 33,764 / 62,464 | 1.02× / 1.02× |
+| `count` | Plaintext | 8 / 32 | 35,983 / 60,116 | 36,378 / 60,217 | 1.01× / 1.00× |
+
+A page of documents that were only inserted has no merge state to pass over. At 1
+client `point read` and `count` differ by up to a quarter from run to run in both
+versions, in both directions.
+
+With 100,000 documents of 4 KiB, more than the page cache holds, point reads are
+level at 8 and 32 clients (31,699 → 33,113 and 53,437 → 55,573 req/s). Replacing
+any one of them runs at 422 → 414 req/s with 1 client, **887 → 1,393** with 8 and
+**693 → 2,229** with 32, one run each, and storing the documents took **10.5 s**
+where it took 13.1 s.
+
+### Three members
+
+Three nodes on one host, their peer traffic over TLS as always; 300 spaced writes
+in each run, the median of three, on the drive:
+
+| A write readable on both peers | `0.74.0` p50 / p95 / p99 | `0.75.0` p50 / p95 / p99 |
+|---|---:|---:|
+| after its answer | 3.73 / 4.30 / 7.29 ms | 3.59 / 4.14 / 7.78 ms |
+| after the request was sent | 5.90 / 6.96 / 9.81 ms | 5.77 / 6.63 / 10.07 ms |
+
+A member that was killed, and started again 100,000 documents behind, held them
+all after 9.8 to 10.0 s with both versions, its start included. Three members on
+empty stores were ready after 11.0 to 11.1 s.
+
+**During a bulk load the peers fall further behind than before**, because the member
+that is written to became much faster and applying became only a little faster: a
+peer takes 84 to 85 µs of one core for a document, 97 to 100 before, about 12,000
+documents each second. After 10 s of bulk load at full speed it had everything 73 s
+later. With `0.74.0`, which had stored half as many documents, it was 29 s.
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+With the data in memory, each version twice in turns; the first of the two rounds,
+which the second confirms:
+
+| Benchmark | `0.74.0` | `0.75.0` | Ratio |
+|---|---:|---:|---:|
+| `bulk/batch_size/10` | 0.138 ms | **0.128 ms** | 1.08× |
+| `bulk/batch_size/100` | 0.583 ms | **0.498 ms** | 1.17× |
+| `bulk/batch_size/1000` | 5.72 ms | **4.74 ms** | 1.21× |
+| `bulk_new` (a peer's inserts) | 6.14 ms | **5.28 ms** | 1.16× |
+| `insert/field/20` | 0.095 ms | **0.086 ms** | 1.11× |
+| `insert/field/5` | 0.080 ms | **0.075 ms** | 1.06× |
+| `replace_one_field/field/100` | 2.80 ms | 2.83 ms | 0.99× |
+| `mutation/replace` | 0.062 ms | 0.061 ms | 1.02× |
+| `find_10k/scan/1000` | 8.10 ms | 8.38 ms | 0.97× |
+| `count_10k/scan/1000` | 8.08 ms | 8.31 ms | 0.97× |
+| `find_10k/indexed/1000` | 1.128 ms | 1.150 ms | 0.98× |
+
+- **A scan of 10,000 documents takes 3 to 5% longer** (0.3 ms), in both rounds. The
+  `find` of a page over HTTP is faster all the same.
+- **`writers/1` is level.** It has two speeds in both versions, about 1.0 and 2.4 ms,
+  and the two rounds had it at 1.9 ms and at 2.4 ms. In 14 more runs of each version,
+  in turns, the medians were 2.40 and 2.42 ms.
+- The engine alone shows less than HTTP does, because one call at a time fills no wave
+  with the requests of others.
+
+`scripts/bench-baseline.json` was refreshed for the 87 benchmarks of
+`kimmy-storage`, from a run of `0.75.0` on the drive, where `cargo bench` puts its
+stores by default. So its figures are higher than those of this table. The 20 of
+`kimmy-vector` stay as they were: the code they measure did not change.
+
+### What was not measured
+
+A disk with rotating heads, a drive with power-loss protection, members on
+separate machines, `durable` durability over HTTP, and vector search, whose code
+did not change.
+
+---
+
 ## The baseline
 
 `scripts/bench-baseline.py` records every Criterion median to
