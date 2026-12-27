@@ -34141,15 +34141,15 @@ Three of the six runs on the drive are left out of the second row: the drive cou
 | data in memory, 32 clients | 42,700 to 44,400 | 102,900 to 107,500 |
 | data in memory, 8 clients | 40,400 to 40,800 | 91,900 to 92,800 |
 | data in memory, 1 client | 20,400 to 20,600 | 26,200 to 26,400 |
-| data in memory, 32 clients, one secondary index | 30,200 and 30,300 | 52,500 and 58,100 |
-| an NVMe drive at its limit, 32 clients | 19,100 to 22,600 | 40,700 to 50,400 |
+| data in memory, 32 clients, one secondary index | 29,500 to 30,800 | 53,800 to 56,300 |
+| on an NVMe drive, 32 clients | 18,100, 27,300 and 29,500 | 23,100, 62,800 and 65,500 |
 
 | For each document, 32 clients | 0.74.0 | with both |
 |---|---:|---:|
 | CPU of the node, data in memory | 55 to 56 us | 34 to 35 us |
-| written to the drive | 3.7 to 5.7 KB | 2.0 to 2.3 KB |
+| written to the drive | 5.1 to 5.7 KB | 2.2, 2.3 and 3.8 KB |
 
-Three runs of 5 s each, two with the index. In memory shows what the code costs, with nothing to wait for. The drive gave far less than it can: it had been written to for hours, and with less rest both releases fell to 10,000 documents each second and once to a stall.
+Three runs of 5 s each, in turns. In memory shows what the code costs, with nothing to wait for. The drive had rested for ten minutes, and for one before each run. The lowest figure of both is from the same pair of runs. With less rest the drive decides: after hours of writing, two such pairs gave 10,200 against 18,300 and 10,400 against 10,600, and one run with a single client stalled at 260.
 
 **Alternatives rejected.**
 - *To fill the tables from several threads in one transaction.* It is slower, 6 us for each document instead of 3.3, because the threads wait for each other inside the storage engine.
