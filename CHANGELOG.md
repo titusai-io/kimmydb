@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **Reading whole documents takes 4 to 5 % less time than with 0.75.0**, which had made scans that much slower. Values of the common types are read from a stored document directly. In a scan of 10,000 small documents in memory that is 8.3 ms, as with 0.74.0, where 0.75.0 took 8.7.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.
