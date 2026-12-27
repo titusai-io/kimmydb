@@ -158,19 +158,6 @@ struct Concerning {
     ceased: Option<u64>,
 }
 
-impl Concerning {
-    /// Whether an entry of `kind` is for the feature's worker whatever its collection: a change of the configuration,
-    /// which is what the worker learns of it from, and for summaries a drop.
-    fn always(self, kind: OpKind) -> bool {
-        match self.feature {
-            Feature::Vectors => kind == OpKind::ConfigureVectors,
-            Feature::Summaries => {
-                matches!(kind, OpKind::ConfigureSummaries | OpKind::DropCollection)
-            }
-        }
-    }
-}
-
 /// What [`ChangeStream::next_concerning`] met.
 #[derive(Debug)]
 // One is on the stack at a time, and an event is not worth an allocation more.
@@ -1618,7 +1605,7 @@ impl Engine {
                     None => true,
                     Some(of) => {
                         let (kind, id) = codec::decode_oplog_kind_and_collection(raw.value())?;
-                        of.always(kind)
+                        of.feature.is_told_of(kind)
                             || match asked {
                                 Some((known, uses)) if known == id => uses,
                                 _ => {

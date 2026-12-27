@@ -3475,6 +3475,8 @@ impl Engine {
         // member's own clock to it, and a creation stamped far ahead outlives every honest drop. The entry
         // is not witnessed and the window ends at it (`apply_batch_run` turns the error into the stop).
         self.refuse_if_past_the_bound(&entry.stamp, None)?;
+        // To the end: the change and its entry are two commits.
+        let _applying = self.applying_change(entry.kind);
         let Some(body) = &entry.body else {
             // A legacy `Collection` entry, which names nothing.
             return Ok(DdlOutcome::Applied);

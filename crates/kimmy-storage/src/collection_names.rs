@@ -40,13 +40,26 @@ use crate::engine::Engine;
 use crate::error::Result;
 use crate::meta::CollectionMeta;
 use crate::tables;
-use kimmy_core::CollectionId;
+use kimmy_core::{CollectionId, OpKind};
 
 /// A background feature whose worker reads the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     Vectors,
     Summaries,
+}
+
+impl Feature {
+    /// Whether an entry of `kind` is for the feature's worker whatever its collection: a change of the configuration,
+    /// which is what the worker learns of it from, and for summaries a drop.
+    pub(crate) fn is_told_of(self, kind: OpKind) -> bool {
+        match self {
+            Feature::Vectors => kind == OpKind::ConfigureVectors,
+            Feature::Summaries => {
+                matches!(kind, OpKind::ConfigureSummaries | OpKind::DropCollection)
+            }
+        }
+    }
 }
 
 /// The background features a collection's entries can concern.
@@ -105,11 +118,37 @@ impl Kept {
     }
 }
 
-/// How many of the kept collections can concern one feature, and how often one of them ceased to.
+/// How many of the kept collections can concern one feature, and how often one of them ceased to. A peer's change that
+/// is being applied counts as one that does, and at its end as one that ceased to ([`Arriving`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct Users {
     standing: usize,
+    arriving: usize,
     ceased: u64,
+}
+
+/// Held while a peer's change of a collection is applied. The change writes the catalogue in one commit and its entry in
+/// another, and a stream that read between the two would see that a feature is off and not that its entry is still to
+/// come. While this is held the streams go by the rows, and once more after it, as after a change made here.
+pub(crate) struct Arriving<'a> {
+    names: &'a CollectionNames,
+    kind: OpKind,
+}
+
+impl<'a> Arriving<'a> {
+    fn new(names: &'a CollectionNames, kind: OpKind) -> Self {
+        names.0.write().told_of(kind, |users| users.arriving += 1);
+        Self { names, kind }
+    }
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.names.0.write().told_of(self.kind, |users| {
+            users.arriving -= 1;
+            users.ceased += 1;
+        });
+    }
 }
 
 /// The count of removals taken before a snapshot was opened ([`Read::seen`]).
@@ -152,6 +191,17 @@ impl Inner {
         match feature {
             Feature::Vectors => self.vectors,
             Feature::Summaries => self.summaries,
+        }
+    }
+
+    /// `change` the users of every feature whose worker is told of `kind`.
+    fn told_of(&mut self, kind: OpKind, change: impl Fn(&mut Users)) {
+        for (feature, users) in
+            [(Feature::Vectors, &mut self.vectors), (Feature::Summaries, &mut self.summaries)]
+        {
+            if feature.is_told_of(kind) {
+                change(users);
+            }
         }
     }
 
@@ -371,10 +421,16 @@ impl Engine {
     }
 
     /// Whether no collection uses `feature`, nor has used it since [`Self::ceased_to_use`] answered `ceased`. One that is
-    /// turned on counts from before its commit is visible, and one that was turned on and off again has ceased.
+    /// turned on counts from before its commit is visible, and one that was turned on and off again has ceased. A peer's
+    /// change counts until its entry is in the log.
     pub(crate) fn none_used_since(&self, feature: Feature, ceased: u64) -> bool {
         let users = self.collection_names.0.read().users(feature);
-        users.standing == 0 && users.ceased == ceased
+        users.standing == 0 && users.arriving == 0 && users.ceased == ceased
+    }
+
+    /// To be held while a peer's entry of `kind`, a change of a collection, is applied.
+    pub(crate) fn applying_change(&self, kind: OpKind) -> Arriving<'_> {
+        Arriving::new(&self.collection_names, kind)
     }
 }
 

@@ -382,3 +382,48 @@ async fn whatever_the_order_nothing_the_worker_needs_is_passed_over() {
         }
     }
 }
+
+/// A peer's change is applied in one commit and its entry is appended in the next. A stream that reads between the two
+/// is handed the entry all the same.
+#[test]
+fn a_peers_turn_off_read_between_its_two_commits_is_handed_over() {
+    // Not for summaries: their collection stands after the turn-off, and the stream goes by the rows.
+    let feature = Feature::Vectors;
+    let rt = std::rc::Rc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap(),
+    );
+    let ((a, _da), (b, _db)) = (engine(), engine());
+    let b = std::rc::Rc::new(b);
+    a.create_collection("app", "docs").unwrap();
+    turn(&a, feature, "docs", true);
+    turn(&a, feature, "docs", false);
+    let log = a.read_oplog_from(Hlc::ZERO, 1_000, WalkScope::Background).unwrap();
+    let (off, before) = log.split_last().unwrap();
+    assert_eq!(off.kind, change_of(feature));
+    b.apply_batch(before).unwrap();
+    let stream =
+        std::rc::Rc::new(std::cell::RefCell::new(rt.block_on(unused_from_start(&b, feature))));
+    {
+        let (b2, stream, rt) = (b.clone(), stream.clone(), rt.clone());
+        crate::sync::race_hooks::at(crate::sync::race_hooks::Race::DdlAppend, move || {
+            rt.block_on(drain(&b2, &mut stream.borrow_mut(), feature));
+        });
+    }
+    b.apply_batch(std::slice::from_ref(off)).unwrap();
+    assert_eq!(newest(&b), off.stamp, "premise: its entry is in the log");
+    let taken = rt.block_on(drain(&b, &mut stream.borrow_mut(), feature));
+    assert!(
+        taken.entries.iter().any(|entry| entry.stamp == off.stamp),
+        "the turn-off was passed over"
+    );
+}
+
+async fn unused_from_start(e: &Engine, feature: Feature) -> ChangeStream {
+    let mut stream = e.watch(WatchScope::Cluster, WatchOptions::wake_up(None)).unwrap();
+    drain(e, &mut stream, feature).await;
+    stream
+}
