@@ -33610,6 +33610,8 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 **Status:** accepted, for 0.72.0. Amends [ADR-294](#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest) and [ADR-295](#adr-295--local-insert-fast-path-bulkwritetables--fresh-field-compact-encoder-and-multi-writer-single-transaction-group-commit-writecombiner).
 
+> **Amended by [ADR-310](#adr-310--what-a-bulk-wave-can-do-without-the-writer-it-does-before-it-takes-the-writer-or-after-it-hands-it-on).** Ids are hashed and index keys are made before the writer is taken, a wave is recorded for the commit log whole, and its rows are freed after the writer was handed on.
+
 **Decision.**
 1. **Wave-wide Phase 1 -> Phase 2 split, `redb 5.0.1` `CursorMut::insert_before` sorted bulk-splicing, zero-clone codecs, and batched `live_counts`.**
    - In `WriteCombiner::execute_combined_batch`, separate wave execution into a read-only wave-wide Phase 1 followed by a sorted table-by-table Phase 2 flush. Phase 1 validates every drained operation against stored `DOCS` / `INDEX_ENTRIES` plus wave-level `wave_written_ids` and `wave_unique_keys`, committing an operation's keys into the wave sets only after the entire operation passes Phase 1 (preserving all-or-nothing bulk error isolation, exact same-wave duplicate ordering, and zero HLC movement on refusal under ADR-208).
@@ -34115,3 +34117,45 @@ Three of the six runs on the drive are left out of the second row: the drive cou
 - After a collection was created, whatever it uses, or a change of one came from a peer, the next read goes by the rows. That is at most what came within one rest.
 - A collection that holds summaries counts as one that uses them, also when they are turned off. Until it is dropped, the summary worker goes by the rows.
 - **A configuration entry that changed nothing here may be passed over.** That is one from a peer that lost to a later turn-off made here. The embedding worker used to scan the collection for it, under a configuration that was off.
+
+---
+
+## ADR-310 — What a bulk wave can do without the writer, it does before it takes the writer or after it hands it on
+
+**Status:** accepted, for 0.75.0. Amends [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), whose two phases stay, and says how a wave gets into the log of [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file). Nothing changes in the store, the log's format or the protocol.
+
+**Decision.**
+
+1. **A wave is recorded for the commit log whole.** Its entries are encoded once, in the form that a frame of the log has them, and the tables take their rows from there. The tables are written with recording turned off, and the wave is told to the transaction in one call afterwards (`Table::unrecorded`, `Txn::record_inserts`). Before, each row of the four tables was recorded as it was written, through a hash map for each table. The check that a commit's record gives the commit's rows when it is applied runs over this path in the tests, as over every other.
+2. **An id is hashed before the writer is taken.** Which ids a wave has already is asked of these hashes. They are keyed by the process, and an id that is found is compared.
+3. **The keys of the secondary indexes are made before the writer is taken**, from the definitions as they stood then. Under the writer they are used only for an index whose definition is still the same, whole. For any other the keys are made again there, and so are those of a document that an index cannot key: the refusal is made where it always was, and names the same document.
+4. **An id is not looked up where the store is known to have none.** A lookup finds the next row of the collection too, and every id of the wave that sorts between the two is free. After four such stretches that spared no lookup, the wave goes back to plain ones.
+5. **A wave's documents and rows are freed after the writer was handed on.**
+
+**Why.** One thread at a time writes, and it was busy for 98.6 % of a bulk load, three quarters of that with computing. What it does for others has to be what only the writer can do. After ADR-308 the recording for the log was about a third of its time; it is 1.4 % now.
+
+**Measured** on one workstation, one node with 4 cores and 4 GiB, clients that insert 100 documents of 357 bytes a request, in turns with 0.74.0, with ADR-308 and this together:
+
+| Documents each second | 0.74.0 | with both |
+|---|---:|---:|
+| data in memory, 32 clients | 42,700 to 44,400 | 102,900 to 107,500 |
+| data in memory, 8 clients | 40,400 to 40,800 | 91,900 to 92,800 |
+| data in memory, 1 client | 20,400 to 20,600 | 26,200 to 26,400 |
+| data in memory, 32 clients, one secondary index | 30,200 and 30,300 | 52,500 and 58,100 |
+| an NVMe drive at its limit, 32 clients | 19,100 to 22,600 | 40,700 to 50,400 |
+
+| For each document, 32 clients | 0.74.0 | with both |
+|---|---:|---:|
+| CPU of the node, data in memory | 55 to 56 us | 34 to 35 us |
+| written to the drive | 3.7 to 5.7 KB | 2.0 to 2.3 KB |
+
+Three runs of 5 s each, two with the index. In memory shows what the code costs, with nothing to wait for. The drive gave far less than it can: it had been written to for hours, and with less rest both releases fell to 10,000 documents each second and once to a stall.
+
+**Alternatives rejected.**
+- *To fill the tables from several threads in one transaction.* It is slower, 6 us for each document instead of 3.3, because the threads wait for each other inside the storage engine.
+- *To check the ids before the writer is taken as well.* Another wave can insert the same id in between, so it would have to be asked again.
+
+**Costs.**
+- A wave's entries are held in memory once more until the commit, at most 4 MiB of documents and what their rows add.
+- Index keys that were made for a definition that has changed are thrown away.
+- An id in no order costs up to four lookups of about twice the price for each wave.

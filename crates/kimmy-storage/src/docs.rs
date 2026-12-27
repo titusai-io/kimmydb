@@ -1278,6 +1278,7 @@ impl Engine {
     /// Phase 2 per-document staging for batched inserts (`WriteCombiner` and `insert_many_versioned`,
     /// ADR-299): mints the stamp in exact apply order, builds zero-clone encoded record bytes and
     /// oplog entry, and defers `DOCS` / `OPLOG` mutations for sorted `CursorMut` bulk-splicing.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_insert_for_batch(
         &self,
         txn: &WriteTxn<'_>,
