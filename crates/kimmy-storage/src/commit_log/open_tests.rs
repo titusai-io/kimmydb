@@ -68,6 +68,8 @@ fn a_commit_that_fails_after_its_append_ends_the_storage_and_is_there_after_a_re
     let path = dir.path().join("kimmy.redb");
     let e = Engine::open(&path).unwrap();
     e.create_collection("shop", "orders").unwrap();
+    let by_v = || vec![kimmy_core::IndexField::ascending("v")];
+    e.create_index("shop", "orders", by_v(), false, Some("by_v".into())).unwrap();
     insert(&e, 1).unwrap();
     let failed = with(Hooks { refused: true, ..Default::default() }, || insert(&e, 2)).unwrap_err();
     assert!(matches!(failed, StorageError::OutcomeUnknown(_)), "{failed:?}");
@@ -76,15 +78,14 @@ fn a_commit_that_fails_after_its_append_ends_the_storage_and_is_there_after_a_re
     // Neither one that would be appended nor one that is a barrier.
     for _ in 0..2 {
         assert!(insert(&e, 3).is_err(), "no write is taken");
-        let by_v = vec![kimmy_core::IndexField::ascending("v")];
-        assert!(e.create_index("shop", "orders", by_v, false, None).is_err(), "nor an index");
+        assert!(e.drop_index("shop", "orders", "by_v").is_err(), "and no index is dropped");
     }
     assert!(!holds(&e, 2) && !holds(&e, 3), "and nothing more is shown");
     drop(e);
     let e = Engine::open(&path).unwrap();
     assert!(holds(&e, 1) && holds(&e, 2) && !holds(&e, 3));
     assert_eq!(e.repairs_at_open().rolled_back, 0);
-    assert!(e.get_collection("shop", "orders").unwrap().indexes.is_empty());
+    assert_eq!(e.get_collection("shop", "orders").unwrap().indexes.len(), 1);
     insert(&e, 3).unwrap();
 }
 

@@ -20,7 +20,7 @@ pub const CHECKPOINT_BUCKETS_US: [u64; 10] =
 pub enum LogWait {
     /// The disk was behind with what was committed, and a transaction let time pass before it took the writer.
     Crowded,
-    /// An index build or drop had the disk take what was committed so far, before it took the writer.
+    /// An index drop or a large index build had the disk take what was committed so far, before it took the writer.
     Barrier,
     /// The commit found no room in the ring, or the database file has no space of its own on the disk, and the commit was made
     /// durable in the database file while the writer was held.

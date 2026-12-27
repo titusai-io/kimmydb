@@ -130,12 +130,7 @@ impl Log {
     /// may be on the disk, and the log takes no other.
     pub(crate) fn append(&self, lsn: u64, items: u32, payload: &[u8]) -> Result<()> {
         let mut ring = self.ring.lock();
-        ring.usable()?;
-        if lsn != ring.next_lsn {
-            let wrong = WalError::WrongNumber { expected: ring.next_lsn, given: lsn };
-            self.lost_count(&mut ring, wrong.to_string());
-            return Err(wrong);
-        }
+        self.is_next(&mut ring, lsn)?;
         self.write(&mut ring, items, payload)?;
         self.sync(&mut ring)
     }
@@ -232,6 +227,22 @@ impl Log {
         ring.failed = Some(what.clone());
         self.changed.notify_all();
         self.health.record("wal_number", &std::io::Error::other(what));
+    }
+
+    /// Whether the next commit is `lsn`, for a barrier before it commits. An error says that it must not: the log has failed, or
+    /// has a commit of that number.
+    pub(crate) fn expects(&self, lsn: u64) -> Result<()> {
+        self.is_next(&mut self.ring.lock(), lsn)
+    }
+
+    fn is_next(&self, ring: &mut Ring, lsn: u64) -> Result<()> {
+        ring.usable()?;
+        if lsn != ring.next_lsn {
+            let wrong = WalError::WrongNumber { expected: ring.next_lsn, given: lsn };
+            self.lost_count(ring, wrong.to_string());
+            return Err(wrong);
+        }
+        Ok(())
     }
 
     /// A barrier has committed durably to the database file as `lsn`, the caller's count as for

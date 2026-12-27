@@ -137,6 +137,8 @@ impl CommitLog {
     }
 
     fn commit_durably(&self, mut txn: Txn, lsn: u64) -> Result<()> {
+        // A commit that failed can be in the log under this very number. This one would take its place.
+        self.log.expects(lsn)?;
         if breaks(Broken::BarrierWithoutItsNumber) {
             txn.open_table(META)?.insert(META_WAL_APPLIED, (lsn - 1).to_be_bytes().as_slice())?;
         }

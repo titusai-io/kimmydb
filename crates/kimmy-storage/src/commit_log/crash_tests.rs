@@ -223,11 +223,23 @@ fn swap(e: &Engine) {
     assert_eq!(e.resolve("shop", "orders").unwrap().meta.id, made.id, "premise: it was swapped");
 }
 
+/// An index drop, which goes to the database file with everything before it and not to the log. The build of a small collection's
+/// index is a commit like others.
+fn a_barrier(e: &Engine, collection: &str, index: &str) {
+    let appended = e.commit_log_reading().appends.count;
+    assert!(e.drop_index("shop", collection, index).unwrap());
+    assert_eq!(e.commit_log_reading().appends.count, appended, "premise: it is a barrier");
+}
+
 /// Commits of every kind, with checkpoints among them.
 fn every_kind_of_commit(e: &Engine, peers: &[OplogEntry]) {
     let orders = e.create_collection("shop", "orders").unwrap();
     let fields = e.create_collection_with_policy("shop", "fields", MergePolicy::Field, None);
     let fields = fields.unwrap();
+    for collection in ["orders", "fields"] {
+        let by_pad = vec![IndexField::ascending("pad")];
+        e.create_index("shop", collection, by_pad, false, Some("by_pad".into())).unwrap();
+    }
     for id in 0..6i64 {
         e.insert(&orders, doc! { "_id": id, "v": id, "pad": "x".repeat(300) }).unwrap();
         e.insert(&fields, doc! { "_id": id, "v": id }).unwrap();
@@ -239,6 +251,7 @@ fn every_kind_of_commit(e: &Engine, peers: &[OplogEntry]) {
     e.delete(&fields, &DocId::Int64(2)).unwrap();
     e.insert_many(&orders, (10..30i64).map(|id| doc! { "_id": id, "v": id }).collect()).unwrap();
     // A barrier, with commits before and after it that no checkpoint covers.
+    a_barrier(e, "orders", "by_pad");
     let by_v = vec![IndexField::ascending("v")];
     e.create_index("shop", "orders", by_v, false, Some("by_v".into())).unwrap();
     let orders = e.get_collection("shop", "orders").unwrap();
@@ -287,6 +300,9 @@ fn every_kind_of_commit(e: &Engine, peers: &[OplogEntry]) {
         while !checkpoints.is_finished() || id < 80 {
             e.insert(&fields, doc! { "_id": id, "pad": "g".repeat(3_000) }).unwrap();
             id += 1;
+            if id == 65 {
+                a_barrier(e, "fields", "by_pad");
+            }
             if id == 70 {
                 let by_v = vec![IndexField::ascending("v")];
                 e.create_index("shop", "fields", by_v, false, Some("by_v".into())).unwrap();
