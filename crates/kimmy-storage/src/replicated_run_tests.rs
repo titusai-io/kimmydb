@@ -9,14 +9,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bson::{Document, doc};
+use bson::{Bson, Document, doc};
+use kimmy_core::merge_state::{MergeState, WriterId};
 use kimmy_core::{
-    CollectionId, DocId, Hlc, IndexField, MergePolicy, OpKind, OplogEntry, Stamp, VersionVector,
+    CollectionId, DocId, Epoch, Hlc, IndexField, MergePolicy, NodeId, OpKind, OplogEntry, Stamp,
+    VersionVector,
 };
 use redb::{ReadableDatabase, ReadableTable};
 use tokio::sync::broadcast::Receiver;
 
+use crate::codec::FreshInsert;
 use crate::digest_probe::{ScanBudget, SelfCheck};
+use crate::docs::{applied_without_a_join, joining_every_entry};
 use crate::engine::Position;
 use crate::sync::run_hooks;
 use crate::{Engine, SyncOutcome, WalkScope, WriterHolder, tables};
@@ -421,6 +425,7 @@ struct Met {
     tombstones: usize,
     own_losses: usize,
     multikey: usize,
+    new_documents: usize,
 }
 
 fn run_a_case(seed: u64, policy: MergePolicy, met: &mut Met) {
@@ -430,6 +435,8 @@ fn run_a_case(seed: u64, policy: MergePolicy, met: &mut Met) {
     let template = template(&mut rng, &feed, dir.path());
     let mut shared = Member::copy_of(&template, "shared.redb");
     let mut each = Member::copy_of(&template, "each.redb");
+    // The reference of what a new document's entry does without a join (ADR-312).
+    let mut joins = Member::copy_of(&template, "joins.redb");
     // A commit for every entry, so not in every case.
     let singles = seed.is_multiple_of(3).then(|| Member::copy_of(&template, "singles.redb"));
     let own = shared.engine.origin();
@@ -437,12 +444,23 @@ fn run_a_case(seed: u64, policy: MergePolicy, met: &mut Met) {
 
     for (n, window) in windows(&mut rng, &feed).iter().enumerate() {
         let what = format!("{policy:?}, seed {seed}, window {n}");
+        let before = applied_without_a_join();
         let taken = window.apply(&shared.engine);
+        met.new_documents += applied_without_a_join() - before;
         let expected = run_hooks::each_entry_its_own_tables(|| window.apply(&each.engine));
         assert_eq!(taken, expected, "{what}: the outcome");
         assert_same_rows(&rows(&shared.engine), &rows(&each.engine), &what);
         let published = shared.published();
         assert_eq!(published, each.published(), "{what}: the published events");
+        if policy == MergePolicy::Field {
+            let before = applied_without_a_join();
+            let joined = joining_every_entry(|| window.apply(&joins.engine));
+            assert_eq!(applied_without_a_join(), before, "premise: this member joins every entry");
+            assert_eq!(taken, joined, "{what}: the outcome of a join of every entry");
+            let what = format!("{what}, a join of every entry");
+            assert_same_rows(&rows(&shared.engine), &rows(&joins.engine), &what);
+            assert_eq!(published, joins.published(), "{what}: the published events");
+        }
         assert_exact_digest(&shared.engine, &what);
         assert_marked_as_counted(&shared.engine, &what);
 
@@ -541,7 +559,8 @@ fn a_run_over_shared_tables_is_the_run_entry_by_entry_in_a_field_collection() {
             && met.violations > 0
             && met.unkeyed > 0
             && met.tombstones > 0
-            && met.multikey > 0,
+            && met.multikey > 0
+            && met.new_documents > 0,
         "premise: the cases met every kind of entry: {met:?}"
     );
 }
@@ -579,4 +598,184 @@ fn a_loss_record_parked_in_a_run_is_taken_in_by_a_later_entry_of_it() {
     assert_eq!(taken, run_hooks::each_entry_its_own_tables(|| whole.apply(&each)));
     assert_eq!(rows(&shared)["LOSS_PENDING"].len(), 0, "the record stays parked");
     assert_same_rows(&rows(&shared), &rows(&each), "a record parked in a run");
+}
+
+/// Any value a `field` collection takes, arrays and documents in it three deep.
+fn any_value(rng: &mut Rng, depth: usize) -> Bson {
+    const KEYS: [&str; 10] = ["z", "a", "m", "a.b", "$x", "", "\u{e9}", "k1", "k10", "b"];
+    match rng.below(if depth < 3 { 15 } else { 12 }) {
+        0 => Bson::Null,
+        1 => Bson::Int32(rng.next() as i32),
+        2 => Bson::Int64(rng.next() as i64),
+        3 => Bson::Double(f64::from_bits(rng.next())),
+        4 => Bson::Double([0.0, -0.0, f64::NAN, f64::INFINITY][rng.below(4)]),
+        5 => Bson::Boolean(rng.one_in(2)),
+        6 => Bson::String("s".repeat(rng.below(200))),
+        7 => Bson::DateTime(bson::DateTime::from_millis(rng.next() as i64 % 1_000_000)),
+        8 => Bson::Decimal128(bson::Decimal128::from_bytes(u128::from(rng.next()).to_le_bytes())),
+        9 => Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![7; rng.below(5)],
+        }),
+        10 => Bson::Timestamp(bson::Timestamp { time: rng.next() as u32, increment: 1 }),
+        11 => Bson::RegularExpression(bson::Regex {
+            pattern: "a.c".try_into().unwrap(),
+            options: ["", "i", "xi", "mix"][rng.below(4)].try_into().unwrap(),
+        }),
+        12 => Bson::Array((0..rng.below(4)).map(|_| any_value(rng, depth + 1)).collect()),
+        _ => {
+            let mut doc = Document::new();
+            for _ in 0..rng.below(5) {
+                doc.insert(KEYS[rng.below(KEYS.len())], any_value(rng, depth + 1));
+            }
+            Bson::Document(doc)
+        }
+    }
+}
+
+fn writer_of(stamp: &Stamp) -> WriterId {
+    WriterId { node: stamp.node, epoch: stamp.epoch }
+}
+
+/// The entry of an insert of `doc` at `stamp`, as its writer sends it.
+fn inserted(collection: CollectionId, stamp: Stamp, doc: &Document) -> OplogEntry {
+    // Twice through its bytes: a regular expression's options come back in order.
+    let body = bson::serialize_to_vec(doc).unwrap();
+    let doc = kimmy_core::document_of_body(&body).unwrap();
+    let (state, _) =
+        MergeState::encode_fresh_insert_compact(writer_of(&stamp), stamp.hlc, &doc).unwrap();
+    OplogEntry {
+        stamp,
+        collection,
+        kind: OpKind::Insert,
+        doc_id: Some(DocId::Int64(doc.get_i64("_id").unwrap())),
+        body: Some(bson::serialize_to_vec(&doc).unwrap()),
+        meta: Some(state),
+    }
+}
+
+/// The proof an entry carries, and what a join of its state into nothing stores: the same state under the same hash, the
+/// body as it came, one write seen, no loss and nothing refused.
+#[test]
+fn a_fresh_insert_is_what_a_join_of_it_into_nothing_stores() {
+    let mut rng = Rng(312);
+    let (mut proven, mut refused) = (0, 0);
+    for n in 0..4_000_i64 {
+        let stamp = Stamp::new(
+            Hlc::new(1 + rng.next() % 1_000_000, rng.next() as u16),
+            NodeId::generate(),
+            Epoch::ZERO,
+        );
+        let mut doc = doc! { "_id": n };
+        for field in 0..rng.below(6) {
+            doc.insert(format!("f{field}"), any_value(&mut rng, 0));
+        }
+        let entry = inserted(CollectionId(1), stamp, &doc);
+        let (body, state) = (entry.body.clone().unwrap(), entry.meta.clone().unwrap());
+        let joined_as = |state: &[u8]| {
+            let state = crate::field_write::load(Some(state)).unwrap();
+            crate::field_write::join(writer_of(&stamp), None, &state).unwrap()
+        };
+        let fresh = FreshInsert::of(&entry).unwrap_or_else(|| panic!("no proof of {doc}"));
+        assert_eq!(bson::serialize_to_vec(&fresh.document).unwrap(), body);
+        assert_eq!(MergeState::loss_free_hash_of(&state).unwrap(), fresh.hash);
+        assert_eq!(
+            crate::field_write::vv_max_wall_ms(&state).unwrap(),
+            Some(stamp.hlc.wall_ms),
+            "what the clock bound reads"
+        );
+        let joined = joined_as(&state);
+        assert!(joined.alive && joined.changed && joined.fresh.is_empty(), "{doc}");
+        assert_eq!(joined.loss_counts, Default::default());
+        assert_eq!((&joined.meta, &joined.body), (&state, &body), "{doc}");
+
+        // A state one byte off is a fresh insert's no longer: it is read, and refused or joined as what it is.
+        let mut off = entry.clone();
+        let at = rng.below(state.len());
+        off.meta.as_mut().unwrap()[at] ^= 1 << rng.below(8);
+        assert!(FreshInsert::of(&off).is_none(), "byte {at} of {}", state.len());
+        // Nor is it one at another stamp, or over another body.
+        let later = Stamp::new(stamp.hlc.successor(), stamp.node, stamp.epoch);
+        assert!(FreshInsert::of(&OplogEntry { stamp: later, ..entry.clone() }).is_none());
+        doc.insert("more", 1);
+        let more = Some(bson::serialize_to_vec(&doc).unwrap());
+        assert!(FreshInsert::of(&OplogEntry { body: more, ..entry.clone() }).is_none());
+        proven += 1;
+        refused += 3;
+    }
+    assert_eq!((proven, refused), (4_000, 12_000));
+
+    // A field twice in the body: read, it is the document the state is of, and it is not what a join would store.
+    let stamp = Stamp::new(Hlc::new(9, 0), NodeId::generate(), Epoch::ZERO);
+    let mut entry = inserted(CollectionId(1), stamp, &doc! { "_id": 1_i64, "a": 1 });
+    assert!(FreshInsert::of(&entry).is_some(), "premise");
+    let body = entry.body.as_mut().unwrap();
+    let element = [&[0x10, b'a', 0], 1_i32.to_le_bytes().as_slice()].concat();
+    let end = body.len() - 1;
+    body.splice(end..end, element);
+    let length = body.len() as i32;
+    body[..4].copy_from_slice(&length.to_le_bytes());
+    assert_eq!(kimmy_core::document_of_body(body).unwrap(), doc! { "_id": 1_i64, "a": 1 });
+    assert!(FreshInsert::of(&entry).is_none());
+}
+
+/// A new document against the floor of a collection made again: above it, at it and below it, by every position, and
+/// one past the clock bound. What each does is what the join does, and only the first is new here.
+#[test]
+fn a_new_document_meets_the_floor_and_the_clock_bound_as_a_join_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("template.redb");
+    let member = Engine::open(&path).unwrap();
+    member.create_collection_with_policy(DB, KEPT, MergePolicy::Field, None).unwrap();
+    member.drop_collection(DB, KEPT).unwrap();
+    let kept = member.create_collection_with_policy(DB, KEPT, MergePolicy::Field, None).unwrap();
+    // The floor of the collection that stands is the drop of the one before it.
+    let floor = everything(&member)
+        .iter()
+        .find(|entry| entry.kind == OpKind::DropCollection)
+        .expect("premise: a drop")
+        .stamp
+        .hlc;
+    drop(member);
+    let template = (path, Hlc::new(crate::physical_now_ms() + 3_600_000, 0));
+
+    let below = Hlc::new(floor.wall_ms - 1, 0);
+    let due = Hlc::new(crate::physical_now_ms() + 86_400_000, 0);
+    let mut without_a_join = 0;
+    for (n, (what, hlc)) in
+        [("above", floor.successor()), ("at", floor), ("below", below), ("a day ahead", due)]
+            .into_iter()
+            .enumerate()
+    {
+        for (p, position) in [Position::Raise, Position::Hold].into_iter().enumerate() {
+            let entry = inserted(
+                kept.id,
+                Stamp::new(hlc, NodeId::from_bytes([9; 16]), Epoch::ZERO),
+                &doc! { "_id": 1_i64, "a": { "b": 1 } },
+            );
+            let apply = |name: &str| {
+                let member = Member::copy_of(&template, &format!("{name}-{n}-{p}.redb"));
+                let txn = member.engine.begin_write(WriterHolder::Replication).unwrap();
+                let applied = member.engine.apply_remote_in_txn(&txn, &kept, &entry, position);
+                let applied = applied.map(|applied| format!("{applied:?}"));
+                let applied = applied.map_err(|refused| format!("{refused:?}"));
+                txn.commit().unwrap();
+                (applied, rows(&member.engine))
+            };
+            let before = applied_without_a_join();
+            let (did, left) = apply("without");
+            let taken = applied_without_a_join() - before;
+            assert_eq!(taken, usize::from(n == 0 && position == Position::Raise), "{what}");
+            without_a_join += taken;
+            let (joined, expected) = joining_every_entry(|| apply("joins"));
+            if n == 3 {
+                // The refusal says how far ahead, by the clock of the moment.
+                assert!(did.is_err() && joined.is_err(), "{what}: {did:?} {joined:?}");
+            } else {
+                assert_eq!(did, joined, "{what}, {position:?}");
+            }
+            assert_same_rows(&left, &expected, what);
+        }
+    }
+    assert_eq!(without_a_join, 1);
 }

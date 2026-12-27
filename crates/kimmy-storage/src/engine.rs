@@ -11240,11 +11240,24 @@ pub(crate) fn append_row(
     position: Position,
     applied: bool,
 ) -> Result<Appended> {
+    append_row_of(tables, entry, codec::fresh_hash_of_entry(entry).as_ref(), position, applied)
+}
+
+/// [`append_row`] by a caller that knows: `fresh` is the hash of the entry's merge state if that is a fresh insert's.
+pub(crate) fn append_row_of(
+    tables: &mut ReplicatedTables<'_, '_>,
+    entry: &OplogEntry,
+    fresh: Option<&[u8; 16]>,
+    position: Position,
+    applied: bool,
+) -> Result<Appended> {
+    debug_assert_eq!(fresh, codec::fresh_hash_of_entry(entry).as_ref(), "{:?}", entry.stamp);
     let key = codec::oplog_key(&entry.stamp);
     tables.txn().note_mutation();
+    let mut row = Vec::new();
+    codec::encode_oplog_row_into(entry, fresh, &mut row);
     let oplog = tables.oplog()?;
-    let existed =
-        oplog.insert(key.as_slice(), codec::encode_oplog_entry(entry).as_slice())?.is_some();
+    let existed = oplog.insert(key.as_slice(), row.as_slice())?.is_some();
     // The one way a violation entry enters the oplog, and so the one place its
     // row is written: in the entry's own transaction, idempotent for a
     // re-appended one (ADR-200).

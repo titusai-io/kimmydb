@@ -131,6 +131,7 @@ mod replicated_run_tests;
 mod replicated_tables;
 mod retention_record;
 pub mod rewind;
+mod side_by_side;
 pub mod snapshot;
 #[cfg(test)]
 mod source_files;

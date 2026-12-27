@@ -1947,6 +1947,8 @@ impl Engine {
         let lower = codec::oplog_key_lower_bound(from);
 
         let mut window = OplogWindow { exhausted: true, ..OplogWindow::default() };
+        // The entries whose rows leave out the merge state, by their place in the window.
+        let mut left_out = Vec::new();
         let mut examined = 0u64;
         let mut first_row: Option<std::time::Instant> = None;
         for row in by_stamp.range(lower.as_slice()..)? {
@@ -1960,9 +1962,11 @@ impl Engine {
                 let Some(body) = oplog.get(key.value())? else {
                     return Ok(Err(KeyWalkFallback::MissingBody));
                 };
-                let entry = codec::decode_oplog_entry(key.value(), body.value())?;
+                let (entry, state) =
+                    codec::decode_oplog_entry_leaving_out(key.value(), body.value())?;
                 window.scanned_to = entry.stamp.hlc;
                 if keep(&entry) {
+                    left_out.extend(state.map(|hash| (window.entries.len(), hash)));
                     window.entries.push(entry);
                     if window.entries.len() >= limit {
                         window.exhausted = false;
@@ -1978,6 +1982,12 @@ impl Engine {
                 window.passed_through = Some(stamp);
                 break;
             }
+        }
+        let states = crate::side_by_side::each(&left_out, |(nth, hash)| {
+            codec::state_left_out(&window.entries[*nth], hash)
+        });
+        for ((nth, _), state) in left_out.iter().zip(states) {
+            window.entries[*nth].meta = Some(state?);
         }
         Ok(Ok(window))
     }

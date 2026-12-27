@@ -60,12 +60,25 @@ pub(crate) enum Fits {
     Only(usize),
 }
 
+/// A size `entry` does not exceed on the wire, found without serializing it.
+fn at_most(entry: &OplogEntry) -> usize {
+    let id = entry.doc_id.as_ref().map_or(0, kimmy_storage::codec::doc_id_encoded_len);
+    let long = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, Vec::len);
+    1024 + 4 * id + long(&entry.body) + long(&entry.meta)
+}
+
 /// How many leading entries fit inside [`ENTRY_BUDGET`].
 ///
 /// Sizes each entry once and takes a running total, rather than serializing the
 /// whole batch to find out it is too big and then doing it again for a smaller one.
 /// The common case is a single pass that says `All`.
+///
+/// A batch that fits by far is not serialized for this: what an entry has beside its body, its state and its `_id` is
+/// a few hundred bytes.
 pub(crate) fn how_many_fit(entries: &[OplogEntry]) -> Fits {
+    if entries.iter().map(at_most).sum::<usize>() <= ENTRY_BUDGET {
+        return Fits::All;
+    }
     let mut total = 0usize;
     for (i, entry) in entries.iter().enumerate() {
         let size = match bson::serialize_to_vec(entry) {
@@ -18375,6 +18388,44 @@ mod tests {
         // And at the most a frame holds, the framing is under 1% of the slack.
         let slack = MAX_FRAME - ENTRY_BUDGET;
         assert!(32 * MAX_BATCH + 256 < slack / 16, "the slack is far more than the framing");
+    }
+
+    /// [`how_many_fit`] answers most batches from [`at_most`], so that must be no less than what the entry takes: the
+    /// largest numbers an entry holds, every kind of `_id`, and ids whose text is longest.
+    #[test]
+    fn an_entry_takes_no_more_than_the_size_a_batch_is_judged_by() {
+        use kimmy_core::DocId;
+        let ids = [
+            None,
+            Some(DocId::generate()),
+            Some(DocId::Int64(i64::MIN)),
+            Some(DocId::String(String::new())),
+            Some(DocId::String("\u{0}\u{10ffff}".repeat(500))),
+            Some(DocId::Binary { subtype: 255, bytes: vec![255; 1_000] }),
+            DocId::try_from_bson(&bson::Bson::Decimal128(
+                "-1.234567890123456789E-6000".parse().unwrap(),
+            ))
+            .ok(),
+        ];
+        assert!(ids[6].is_some());
+        for id in ids {
+            for (body, meta) in [(0, 0), (5, 0), (100_000, 3), (1, 100_000)] {
+                let entry = OplogEntry {
+                    stamp: kimmy_core::Stamp::new(
+                        Hlc::new(i64::MAX as u64, u16::MAX),
+                        kimmy_core::NodeId::from_bytes([255; 16]),
+                        Epoch::MAX,
+                    ),
+                    kind: kimmy_core::OpKind::Insert,
+                    collection: kimmy_core::CollectionId(u64::MAX),
+                    doc_id: id.clone(),
+                    body: Some(vec![255; body]),
+                    meta: Some(vec![255; meta]),
+                };
+                let takes = bson::serialize_to_vec(&entry).unwrap().len();
+                assert!(takes <= at_most(&entry), "{id:?}: {takes}");
+            }
+        }
     }
 }
 
