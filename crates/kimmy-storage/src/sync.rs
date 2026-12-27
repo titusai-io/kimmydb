@@ -4951,6 +4951,8 @@ impl Engine {
         // looked the same. Found by the cluster harness, which is the only
         // thing that could have: a single node applies its own drop directly.
         self.publish(vec![entry.clone()]);
+        #[cfg(test)]
+        race_hooks::reach(race_hooks::Race::DdlPublished);
         Ok(outcome)
     }
 
@@ -5295,6 +5297,9 @@ pub(crate) mod race_hooks {
         /// A replicated schema change found its entry not held here, and has
         /// not yet taken the writer to append it.
         DdlAppend,
+        /// A replicated schema change has its entry in the log and is published, and is still being applied: not a race, a
+        /// point at which a test reads a stream.
+        DdlPublished,
         /// A `multi` write committed a chunk and has not yet taken the writer
         /// for the next one: not a race, the point between a request's
         /// commits (ADR-192).

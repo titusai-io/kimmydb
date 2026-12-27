@@ -384,9 +384,14 @@ async fn whatever_the_order_nothing_the_worker_needs_is_passed_over() {
 }
 
 /// A peer's change is applied in one commit and its entry is appended in the next. A stream that reads between the two
-/// is handed the entry all the same.
+/// is handed the entry all the same, also when it reads again while the change is still being applied.
 #[test]
 fn a_peers_turn_off_read_between_its_two_commits_is_handed_over() {
+    turn_off_read_between(false);
+    turn_off_read_between(true);
+}
+
+fn turn_off_read_between(while_it_is_applied: bool) {
     // Not for summaries: their collection stands after the turn-off, and the stream goes by the rows.
     let feature = Feature::Vectors;
     let rt = std::rc::Rc::new(
@@ -407,19 +412,28 @@ fn a_peers_turn_off_read_between_its_two_commits_is_handed_over() {
     b.apply_batch(before).unwrap();
     let stream =
         std::rc::Rc::new(std::cell::RefCell::new(rt.block_on(unused_from_start(&b, feature))));
-    {
-        let (b2, stream, rt) = (b.clone(), stream.clone(), rt.clone());
-        crate::sync::race_hooks::at(crate::sync::race_hooks::Race::DdlAppend, move || {
-            rt.block_on(drain(&b2, &mut stream.borrow_mut(), feature));
-        });
-    }
+    let told = std::rc::Rc::new(std::cell::Cell::new(false));
+    let stamp = off.stamp;
+    let read = {
+        let (b, stream, rt, told) = (b.clone(), stream.clone(), rt.clone(), told.clone());
+        move || {
+            let taken = rt.block_on(drain(&b, &mut stream.borrow_mut(), feature));
+            told.set(told.get() || taken.entries.iter().any(|entry| entry.stamp == stamp));
+        }
+    };
+    use crate::sync::race_hooks::{Race, at};
+    let (again, last) = (read.clone(), read.clone());
+    at(Race::DdlAppend, move || {
+        read();
+        if while_it_is_applied {
+            at(Race::DdlPublished, again);
+        }
+    });
     b.apply_batch(std::slice::from_ref(off)).unwrap();
     assert_eq!(newest(&b), off.stamp, "premise: its entry is in the log");
-    let taken = rt.block_on(drain(&b, &mut stream.borrow_mut(), feature));
-    assert!(
-        taken.entries.iter().any(|entry| entry.stamp == off.stamp),
-        "the turn-off was passed over"
-    );
+    assert!(while_it_is_applied || !told.get(), "premise: nothing read it yet");
+    last();
+    assert!(told.get(), "the turn-off was passed over, while_it_is_applied {while_it_is_applied}");
 }
 
 async fn unused_from_start(e: &Engine, feature: Feature) -> ChangeStream {
