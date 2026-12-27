@@ -1774,7 +1774,12 @@ mod fresh_insert_tests {
         ] {
             assert!(!MergeState::may_be_a_fresh_insert(&bytes, &writer, hlc));
         }
-        assert!((0..64).all(|n| !MergeState::may_be_a_fresh_insert(&bytes[..n], &writer, hlc)));
+        // Bytes that end before the life's stamp does are a no, and nothing after it is looked at.
+        let looked_at = MAGIC.len() + 2 + 16 + writer.epoch.0.len() + 1 + hlc.to_bytes().len();
+        for n in 0..bytes.len() {
+            let yes = MergeState::may_be_a_fresh_insert(&bytes[..n], &writer, hlc);
+            assert_eq!(yes, n >= looked_at, "{n} bytes");
+        }
     }
 
     #[test]

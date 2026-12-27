@@ -961,11 +961,13 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 25] = [
+    const AUDITED_FNS: [(&str, &str); 26] = [
         ("engine.rs", "append_row"),
         // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
         // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
         ("engine.rs", "append_local_oplog"),
+        // what `append_local_oplog` does with a row that is encoded as its caller says, under the same position
+        ("engine.rs", "append_local_row"),
         // bulk-spliced local oplog append: same invariant as `append_local_oplog`, falling back to
         // it whenever OPLOG_HELD/OPLOG_UNAPPLIED are non-empty or keys do not append past `last()`
         ("engine.rs", "append_local_oplog_batch"),

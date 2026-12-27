@@ -94,7 +94,8 @@ fn a_write_over_a_record_of_either_form_gives_the_same_state() {
     other.apply_remote(&g, &entry_of(g.id, &inserted)).unwrap();
     // The other member holds it as schema 18 stored it.
     {
-        let txn = other.db().begin_write().unwrap();
+        let db = other.db();
+        let txn = db.begin_write().unwrap();
         txn.open_table(crate::tables::DOCS)
             .unwrap()
             .insert((g.id.0, key.as_slice()), with_its_state(&inserted).as_slice())
