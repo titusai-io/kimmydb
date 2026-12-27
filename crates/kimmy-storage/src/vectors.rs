@@ -2175,7 +2175,7 @@ impl WriteScope<'_> {
             chunk_fault::before_a_chunk(written)?;
             #[cfg(not(test))]
             let _ = written;
-            let doc: bson::Document = bson::deserialize_from_slice(&chunk.body)
+            let doc = kimmy_core::document_of_body(&chunk.body)
                 .map_err(|e| StorageError::Corrupt(format!("decoding vector record: {e}")))?;
             self.replace(shadow, &chunk.id, doc, true)?;
         }

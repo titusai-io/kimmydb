@@ -703,7 +703,7 @@ impl Engine {
                     None
                 };
                 let (id, entry) = self.insert_created_in_txn(txn, coll, doc, creation.as_ref())?;
-                let inserted: Document = bson::deserialize_from_slice(
+                let inserted = kimmy_core::document_of_body(
                     entry.body.as_deref().expect("an insert carries its body"),
                 )?;
                 let outcome = ModifyOutcome {
@@ -934,7 +934,7 @@ impl Engine {
                 if record.deleted {
                     continue;
                 }
-                let doc = bson::deserialize_from_slice(&record.body)?;
+                let doc = kimmy_core::document_of_body(&record.body)?;
                 if !consider(record, doc, matches)? {
                     break;
                 }
@@ -966,7 +966,7 @@ impl Engine {
                             if record.deleted {
                                 return Ok(true);
                             }
-                            let doc = bson::deserialize_from_slice(&record.body)?;
+                            let doc = kimmy_core::document_of_body(&record.body)?;
                             consider(record, doc, &mut matches)
                         },
                     )?;
@@ -1086,7 +1086,7 @@ impl Engine {
                 match image {
                     None => return Ok(None),
                     Some(image) => {
-                        rendered = Some(bson::deserialize_from_slice(&image.body)?);
+                        rendered = Some(kimmy_core::document_of_body(&image.body)?);
                         body = Some(image.body);
                     }
                 }
@@ -1222,7 +1222,7 @@ fn scan_until(
         if record.deleted {
             continue;
         }
-        let doc = bson::deserialize_from_slice(&record.body)?;
+        let doc = kimmy_core::document_of_body(&record.body)?;
         if !f(record, doc)? {
             break;
         }

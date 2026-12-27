@@ -11720,7 +11720,8 @@ impl<'txn> BulkWriteTables<'txn> {
     ) -> Result<()> {
         use std::ops::Bound;
 
-        debug_assert_eq!(entries.len(), fresh.len(), "one for each entry");
+        // Not only in a debug build: the two are walked together, and the shorter one would end the walk.
+        assert_eq!(entries.len(), fresh.len(), "one for each entry");
 
         if entries.is_empty() {
             return Ok(());
@@ -12001,7 +12002,7 @@ pub(crate) fn drop_superseded_covered_marks(txn: &crate::capture::Txn) -> Result
             let Some(raw) = oplog.get(key.value())? else {
                 continue;
             };
-            let entry = codec::decode_oplog_entry(key.value(), raw.value())?;
+            let entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
             let Some(id) = entry.doc_id.as_ref() else {
                 continue;
             };
@@ -12028,7 +12029,7 @@ pub(crate) fn drop_superseded_covered_marks(txn: &crate::capture::Txn) -> Result
             // that stands says nothing about whether the entry's own writes are in it, so its
             // mark is never dropped by the stamp test (Step 3: the entry is asked for until
             // the vectors cover it, and kept when it arrives).
-            if entry.meta.is_some() {
+            if codec::oplog_entry_carries_state(raw.value()) {
                 continue;
             }
             let doc_key = crate::docs::doc_key(id)?;

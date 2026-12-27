@@ -43,6 +43,15 @@ pub struct DocRecord {
     pub meta: Option<Vec<u8>>,
 }
 
+/// The document that is stored as `body`, value for value.
+///
+/// **This, and not `bson::deserialize_from_slice`, for whatever a client stored.** That function goes through `serde`,
+/// where a subdocument with a key of extended JSON is taken for the value it would spell: `{"$code": "f()"}` comes back as
+/// JavaScript, and `{"$oid": "...", "x": 1}` as an object id without its `x`.
+pub fn document_of_body(body: &[u8]) -> Result<bson::Document, bson::error::Error> {
+    bson::Document::try_from(bson::RawDocument::from_bytes(body)?)
+}
+
 impl DocRecord {
     pub fn live(stamp: Stamp, body: Vec<u8>) -> Self {
         Self { stamp, deleted: false, body, meta: None }
@@ -74,7 +83,7 @@ impl DocRecord {
         if !self.deleted || self.body.is_empty() {
             return None;
         }
-        let doc: bson::Document = bson::deserialize_from_slice(&self.body).ok()?;
+        let doc = document_of_body(&self.body).ok()?;
         if doc.len() != 1 {
             return None;
         }
@@ -87,7 +96,7 @@ impl DocRecord {
         if self.deleted {
             return self.tombstone_id();
         }
-        let doc: bson::Document = bson::deserialize_from_slice(&self.body).ok()?;
+        let doc = document_of_body(&self.body).ok()?;
         crate::DocId::try_from_bson(doc.get("_id")?).ok()
     }
 
@@ -106,7 +115,7 @@ impl DocRecord {
         if self.deleted {
             return Ok(None);
         }
-        Ok(Some(bson::deserialize_from_slice(&self.body)?))
+        Ok(Some(document_of_body(&self.body)?))
     }
 
     /// Resolve a conflict between this record and an incoming one.

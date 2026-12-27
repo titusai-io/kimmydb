@@ -1102,12 +1102,12 @@ async fn check_step_answers(api: &Api) {
     assert_eq!(
         desc["appendOnly"],
         json!(false),
-        "collections upgraded from schema 17 keep appendOnly: false: {desc}"
+        "collections upgraded from schema 18 keep appendOnly: false: {desc}"
     );
     assert_eq!(
         desc["summary"],
         Value::Null,
-        "collections upgraded from schema 17 keep summary: null: {desc}"
+        "collections upgraded from schema 18 keep summary: null: {desc}"
     );
     let (status, sum_cfg) = api.call("GET", "/v1/db/shop/coll/orders/summary", None).await;
     assert_eq!(status, 200, "GET /summary on upgraded collection: {sum_cfg}");

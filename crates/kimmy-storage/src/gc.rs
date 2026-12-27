@@ -506,7 +506,7 @@ impl Engine {
                     // longer an entry here, which the rewind of the document must know (`missing.rs`), in the
                     // transaction that removes it.
                     if codec::oplog_entry_carries_state(old.value())
-                        && let Ok(entry) = codec::decode_oplog_entry(key, old.value())
+                        && let Ok(entry) = codec::decode_oplog_entry_body(key, old.value())
                         && entry.kind.is_document()
                         && let Some(id) = &entry.doc_id
                     {

@@ -263,7 +263,7 @@ impl WriteScope<'_> {
             if record.deleted {
                 continue;
             }
-            let doc: Document = bson::deserialize_from_slice(&record.body)?;
+            let doc = kimmy_core::document_of_body(&record.body)?;
             let id = extract_id(&doc)?;
             if !f(id, doc)? {
                 break;
@@ -563,7 +563,7 @@ impl Engine {
                 if record.deleted {
                     continue;
                 }
-                let doc: Document = bson::deserialize_from_slice(&record.body)?;
+                let doc = kimmy_core::document_of_body(&record.body)?;
                 let id = extract_id(&doc)?;
                 if !f(place, id, doc)? {
                     break;
@@ -614,7 +614,7 @@ impl Engine {
             if record.deleted {
                 continue;
             }
-            let doc: Document = bson::deserialize_from_slice(&record.body)?;
+            let doc = kimmy_core::document_of_body(&record.body)?;
             let id = extract_id(&doc)?;
             if !f(id, codec::doc_record_seen(&record, value.value(), asked)?, doc)? {
                 break;
@@ -663,7 +663,7 @@ impl Engine {
                     return Some(None);
                 }
                 // not a row: the record's body, reported as undecodable.
-                let doc: Document = bson::deserialize_from_slice(&record.body).ok()?;
+                let doc = kimmy_core::document_of_body(&record.body).ok()?;
                 // not a row: the body's `_id`, reported as undecodable.
                 extract_id(&doc).ok()?;
                 Some(Some(doc))
@@ -1349,7 +1349,11 @@ impl Engine {
             (MergePolicy::Field, Some(h)) if !has_prior && entered.is_empty() => (true, Some(h)),
             _ => (false, None),
         };
-        let encoded = match &state_hash {
+        // A state that is not stored: the fresh insert's own (ADR-308).
+        let fresh = state_hash.and_then(|hash| {
+            codec::fresh_hash_of_insert(&stamp, doc, &body, meta.as_deref(), &hash)
+        });
+        let encoded = match &fresh {
             Some(hash) => codec::encode_fresh_doc_record(&stamp, &body, hash),
             None => codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref()),
         };
@@ -1379,7 +1383,7 @@ impl Engine {
             (MergePolicy::Field, Some(h)) => kimmy_core::DocVersion::Etag(stamp, h),
             _ => version_of_entry(&entry),
         };
-        Ok(StagedBatchInsert { id, version, doc_write, entry, fresh: state_hash, loss_entries })
+        Ok(StagedBatchInsert { id, version, doc_write, entry, fresh, loss_entries })
     }
 
     /// The half of an insert that writes: the stamp, the record and the oplog
@@ -1461,7 +1465,9 @@ impl Engine {
             None => (body, None, None, Vec::new()),
         };
         // A state that is not stored: the fresh insert's own (ADR-308).
-        let fresh = hash.filter(|_| !has_prior && entered.is_empty());
+        let fresh = hash.filter(|_| !has_prior && entered.is_empty()).and_then(|hash| {
+            codec::fresh_hash_of_insert(&stamp, doc, &body, meta.as_deref(), &hash)
+        });
         {
             let encoded = match &fresh {
                 Some(hash) => codec::encode_fresh_doc_record(&stamp, &body, hash),
@@ -1692,7 +1698,7 @@ impl Engine {
                     None => unchanged = true,
                     Some(image) => {
                         body = image.body;
-                        doc = bson::deserialize_from_slice(&body)?;
+                        doc = kimmy_core::document_of_body(&body)?;
                     }
                 }
             }
@@ -3241,7 +3247,7 @@ impl Engine {
             Some((named, joined.fresh.clone()))
         };
         let next: Option<Document> =
-            if joined.alive { Some(bson::deserialize_from_slice(&joined.body)?) } else { None };
+            if joined.alive { Some(kimmy_core::document_of_body(&joined.body)?) } else { None };
         if previous == next {
             // Whether the entry takes a new place in this member's log here, asked before it can be appended.
             let new_arrival = position != Position::Hold

@@ -741,10 +741,9 @@ pub(crate) fn apply_vector_plan(
                             entry.stamp
                         )));
                     };
-                    let after_doc =
-                        bson::deserialize_from_slice::<bson::Document>(&body).map_err(|e| {
-                            StorageError::Database(format!("decoding a restored vector row: {e}"))
-                        })?;
+                    let after_doc = kimmy_core::document_of_body(&body).map_err(|e| {
+                        StorageError::Database(format!("decoding a restored vector row: {e}"))
+                    })?;
                     (body, after_doc)
                 }
                 RowSource::KeptEmptySet(record) => {

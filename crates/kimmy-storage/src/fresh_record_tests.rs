@@ -176,6 +176,17 @@ fn a_record_that_does_not_give_the_state_it_was_stored_with_is_corrupt() {
     }
 }
 
+/// A field's name: any, and the keys that extended JSON gives a meaning to.
+fn name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        3 => "[a-d.$]{0,3}",
+        1 => prop::sample::select(vec![
+            "$oid", "$code", "$scope", "$symbol", "$date", "$numberLong", "$undefined", "$uuid",
+        ])
+        .prop_map(String::from),
+    ]
+}
+
 fn value() -> impl Strategy<Value = bson::Bson> {
     let leaf = prop_oneof![
         any::<i32>().prop_map(bson::Bson::Int32),
@@ -188,10 +199,93 @@ fn value() -> impl Strategy<Value = bson::Bson> {
     leaf.prop_recursive(3, 24, 5, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..5).prop_map(bson::Bson::Array),
-            prop::collection::vec(("[a-d.$]{0,3}", inner), 0..5)
+            prop::collection::vec((name(), inner), 0..5)
                 .prop_map(|fields| bson::Bson::Document(fields.into_iter().collect())),
         ]
     })
+}
+
+/// Documents that `serde` would read back as another: a subdocument that spells a value in extended JSON, and a regular
+/// expression whose options are not in order.
+fn that_serde_takes_for_others() -> Vec<bson::Bson> {
+    let oid = "674500000000000000000001";
+    let regex = |options: &str| {
+        bson::Bson::RegularExpression(bson::Regex {
+            pattern: "^a".try_into().unwrap(),
+            options: options.try_into().unwrap(),
+        })
+    };
+    let spelled = [
+        doc! { "$code": "f()" },
+        doc! { "$code": "f()", "$scope": { "x": 1 } },
+        doc! { "$symbol": "x" },
+        doc! { "$oid": oid },
+        doc! { "$oid": oid, "x": 1 },
+        doc! { "$undefined": true },
+        doc! { "$uuid": "c8edabc3-f738-4ca3-b68d-ab92a91478a3" },
+        doc! { "$date": { "$numberLong": "5" }, "x": 1 },
+        doc! { "$numberLong": "5", "x": 1 },
+        doc! { "$dbPointer": { "$ref": "a", "$id": { "$oid": oid } } },
+    ];
+    let mut values: Vec<bson::Bson> = spelled.into_iter().map(bson::Bson::Document).collect();
+    values.extend([regex("i"), regex("xi"), regex("im")]);
+    values
+}
+
+/// Each is inserted, read as it was given, sent to a peer, updated and deleted, and the members agree.
+#[test]
+fn a_document_that_serde_would_take_for_another_is_written_read_and_sent_as_it_is() {
+    let (e, _dir) = open();
+    let f = field(&e);
+    let mut documents = Vec::new();
+    for value in that_serde_takes_for_others() {
+        for value in [value.clone(), bson::Bson::Array(vec![value])] {
+            documents.push(doc! { "_id": documents.len() as i64, "a": value });
+        }
+    }
+    let (one, many) = documents.split_at(documents.len() / 2);
+    for document in one {
+        e.insert(&f, document.clone()).unwrap();
+    }
+    e.insert_many(&f, many.to_vec()).unwrap();
+
+    let as_stored = |document: &Document| {
+        let body = bson::serialize_to_vec(document).unwrap();
+        Document::try_from(bson::RawDocument::from_bytes(&body).unwrap()).unwrap()
+    };
+    for (id, document) in documents.iter().enumerate() {
+        let read = e.get(&f, &DocId::Int64(id as i64)).unwrap().expect("a document");
+        assert_eq!(read, as_stored(document));
+        let version = row(&e, &f, id as i64)[0];
+        // The state has the options as they were given, and the body has them in order.
+        let unordered = format!("{document:?}").contains("options: \"xi\"");
+        assert_eq!(version == META_FORMAT_VERSION, unordered, "{document}");
+    }
+
+    let (other, _other_dir) = open();
+    let g = field(&other);
+    let send = |from: Hlc| {
+        let entries = e.read_oplog_from(from, 1_000, WalkScope::Background).unwrap();
+        for entry in entries.into_iter().filter(|entry| entry.kind.is_document()) {
+            other.apply_remote(&g, &OplogEntry { collection: g.id, ..entry }).unwrap();
+        }
+    };
+    send(Hlc::ZERO);
+    for id in 0..documents.len() as i64 {
+        assert_eq!(row(&e, &f, id), row(&other, &g, id), "document {id}");
+        let id = DocId::Int64(id);
+        let mut document = e.get(&f, &id).unwrap().unwrap();
+        document.insert("b", 1);
+        e.replace(&f, &id, document.clone(), false).unwrap();
+        assert_eq!(e.get(&f, &id).unwrap().unwrap(), document);
+    }
+    for id in (0..documents.len() as i64).step_by(2) {
+        assert!(e.delete(&f, &DocId::Int64(id)).unwrap());
+    }
+    send(Hlc::ZERO);
+    for id in 0..documents.len() as i64 {
+        assert_eq!(row(&e, &f, id), row(&other, &g, id), "document {id} after its writes");
+    }
 }
 
 proptest! {

@@ -162,7 +162,7 @@ pub fn body(entry: &OplogEntry, omit_image: Option<&str>) -> Option<Value> {
                 None => {
                     event["image"] = match &loss.image {
                         Some(bytes) => {
-                            let image: bson::Document = bson::deserialize_from_slice(bytes).ok()?;
+                            let image = kimmy_core::document_of_body(bytes).ok()?;
                             crate::json::document_to_json(&image)
                         }
                         None => Value::Null,

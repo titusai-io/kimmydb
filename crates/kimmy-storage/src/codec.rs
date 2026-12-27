@@ -136,7 +136,7 @@ fn take_hash(input: &mut &[u8]) -> Result<[u8; HASH_LEN]> {
 /// The merge state of a fresh insert of `body` at `stamp`, which has the hash `hash`.
 fn fresh_state(stamp: &Stamp, body: &[u8], hash: &[u8; HASH_LEN]) -> Result<Vec<u8>> {
     let writer = WriterId { node: stamp.node, epoch: stamp.epoch };
-    let document: bson::Document = bson::deserialize_from_slice(body)?;
+    let document = kimmy_core::document_of_body(body)?;
     let (state, found) = MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document)
         .map_err(|e| corrupt(&format!("a fresh record's body has no merge state: {e:?}")))?;
     if found != *hash {
@@ -152,10 +152,54 @@ fn fresh_hash(stamp: &Stamp, body: &[u8], state: &[u8]) -> Option<[u8; HASH_LEN]
     if !MergeState::may_be_a_fresh_insert(state, &writer, stamp.hlc) {
         return None;
     }
-    let document: bson::Document = bson::deserialize_from_slice(body).ok()?;
+    let document = kimmy_core::document_of_body(body).ok()?;
     let (fresh, hash) =
         MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document).ok()?;
     (fresh == state).then_some(hash)
+}
+
+/// The hash with which a fresh insert of `document` by this member can be stored without its state, or `None` if it has
+/// to be stored with it. `body` is what the document is stored as, `state` the insert's merge state and `hash` its hash.
+///
+/// `state` was made of the document and is made again of the body, so the document has to come back from the body as it
+/// is. Every value does but a regular expression, whose options are stored in order.
+pub(crate) fn fresh_hash_of_insert(
+    stamp: &Stamp,
+    document: &bson::Document,
+    body: &[u8],
+    state: Option<&[u8]>,
+    hash: &[u8; HASH_LEN],
+) -> Option<[u8; HASH_LEN]> {
+    fn comes_back(value: &bson::Bson) -> bool {
+        use bson::Bson;
+        match value {
+            Bson::RegularExpression(regex) => regex.options.as_str().len() < 2,
+            Bson::Array(items) => items.iter().all(comes_back),
+            Bson::Document(document) => document.values().all(comes_back),
+            Bson::JavaScriptCodeWithScope(code) => code.scope.values().all(comes_back),
+            Bson::Double(_)
+            | Bson::String(_)
+            | Bson::Boolean(_)
+            | Bson::Null
+            | Bson::JavaScriptCode(_)
+            | Bson::Int32(_)
+            | Bson::Int64(_)
+            | Bson::Timestamp(_)
+            | Bson::Binary(_)
+            | Bson::ObjectId(_)
+            | Bson::DateTime(_)
+            | Bson::Symbol(_)
+            | Bson::Decimal128(_)
+            | Bson::Undefined
+            | Bson::MaxKey
+            | Bson::MinKey
+            | Bson::DbPointer(_) => true,
+        }
+    }
+    let compared = || fresh_hash(stamp, body, state?);
+    let fresh = if document.values().all(comes_back) { Some(*hash) } else { compared() };
+    debug_assert_eq!(fresh, compared(), "a state that is left out can be made again: {document}");
+    fresh
 }
 
 /// The merge state of a stored record, as far as it can be told without building or decoding one.

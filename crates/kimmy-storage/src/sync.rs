@@ -962,7 +962,15 @@ impl Engine {
                 }
         };
         let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind) && !dropped(entry);
-        let window = self.read_oplog_linear_in(&txn, from, limit, scope, skip, keep, budget)?;
+        let window = self.read_oplog_linear_decoding(
+            &txn,
+            (from, limit, scope),
+            skip,
+            keep,
+            budget,
+            // A consumer is shown the change and joins nothing, so it gets no merge state.
+            crate::codec::decode_oplog_entry_body,
+        )?;
         match failed.into_inner() {
             Some(e) => Err(e.into()),
             None => Ok(window),
@@ -1376,7 +1384,7 @@ impl Engine {
             let Some(value) = oplog.get(key.value())? else {
                 continue;
             };
-            let entry = crate::codec::decode_oplog_entry(key.value(), value.value())?;
+            let entry = crate::codec::decode_oplog_entry_body(key.value(), value.value())?;
             if collections.contains(&entry.collection)
                 && is_delivered_to_consumers(entry.kind)
                 && takes(&entry)

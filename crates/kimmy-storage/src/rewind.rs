@@ -255,7 +255,7 @@ impl Engine {
             for entry in oplog.iter()? {
                 let (key, value) = entry?;
                 let never_applied = unapplied.get(key.value())?.is_some();
-                let entry = codec::decode_oplog_entry(key.value(), value.value())?;
+                let entry = codec::decode_oplog_entry_body(key.value(), value.value())?;
                 let after = entry.stamp.hlc > until;
 
                 let shadow_meta = collections
@@ -758,13 +758,11 @@ impl Engine {
                                     )),
                                 )?;
                                 outcome.reverted += 1;
-                                Some(bson::deserialize_from_slice::<bson::Document>(body).map_err(
-                                    |e| {
-                                        StorageError::Database(format!(
-                                            "decoding a restored document: {e}"
-                                        ))
-                                    },
-                                )?)
+                                Some(kimmy_core::document_of_body(body).map_err(|e| {
+                                    StorageError::Database(format!(
+                                        "decoding a restored document: {e}"
+                                    ))
+                                })?)
                             }
                             // An entry of a writing kind with no body cannot happen,
                             // and treating it as a delete would quietly lose data.
@@ -872,8 +870,8 @@ impl Engine {
             let mut oplog = txn.open_table(tables::OPLOG)?;
             let mut doomed = Vec::new();
             for entry in oplog.iter()? {
-                let (key, value) = entry?;
-                if codec::decode_oplog_entry(key.value(), value.value())?.stamp.hlc > until {
+                let (key, _) = entry?;
+                if codec::decode_oplog_key(key.value())?.hlc > until {
                     doomed.push(key.value().to_vec());
                 }
             }
@@ -1216,11 +1214,8 @@ impl Engine {
                 }
             };
             record.meta = Some(joined.meta);
-            let after = if joined.alive {
-                Some(bson::deserialize_from_slice::<bson::Document>(&joined.body)?)
-            } else {
-                None
-            };
+            let after =
+                if joined.alive { Some(kimmy_core::document_of_body(&joined.body)?) } else { None };
             plan.push((key, Planned::Field(FieldTarget::Record { record, after })));
         }
 

@@ -1323,7 +1323,7 @@ impl Engine {
         // after the drop was made after that delete, so it is after the drop and stays alive), but a peer's or a
         // damaged store's state can, and the sweep must neither stop nor miscount on it: it becomes a tombstone.
         let (rewritten, next) = if joined.alive {
-            let next: bson::Document = bson::deserialize_from_slice(&joined.body)?;
+            let next = kimmy_core::document_of_body(&joined.body)?;
             (kimmy_core::DocRecord::live(record.stamp, joined.body.clone()), Some(next))
         } else {
             // The `_id` it keeps: the live document's or the tombstone's, and only that.

@@ -1686,6 +1686,21 @@ impl Engine {
         keep: impl Fn(&OplogEntry) -> bool,
         budget: Option<(ExamineBudget, Hlc)>,
     ) -> Result<OplogWindow> {
+        let decode = codec::decode_oplog_entry;
+        self.read_oplog_linear_decoding(txn, (from, limit, scope), skip, keep, budget, decode)
+    }
+
+    /// [`Self::read_oplog_linear_in`] with the function that makes an entry of a row: [`codec::decode_oplog_entry`], or
+    /// [`codec::decode_oplog_entry_body`] for a reader of no merge state.
+    pub(crate) fn read_oplog_linear_decoding(
+        &self,
+        txn: &redb::ReadTransaction,
+        (from, limit, scope): (Hlc, usize, WalkScope),
+        skip: impl Fn(&Stamp) -> bool,
+        keep: impl Fn(&OplogEntry) -> bool,
+        budget: Option<(ExamineBudget, Hlc)>,
+        decode: fn(&[u8], &[u8]) -> Result<OplogEntry>,
+    ) -> Result<OplogWindow> {
         let oplog = open_walk_table(txn, tables::OPLOG, self.walk(scope))?;
         let lower = codec::oplog_key_lower_bound(from);
 
@@ -1702,7 +1717,7 @@ impl Engine {
             if skip(&stamp) {
                 window.scanned_to = stamp.hlc;
             } else {
-                let entry = codec::decode_oplog_entry(key.value(), value.value())?;
+                let entry = decode(key.value(), value.value())?;
                 // Every entry the scan *examines* moves the window's end, kept or
                 // not: the peer has read past it either way, and a stamp it will
                 // never ship must not be able to hold the window open.
