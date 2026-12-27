@@ -677,6 +677,17 @@ pub(crate) fn fresh_hash_of_entry(entry: &OplogEntry) -> Option<[u8; 16]> {
     fresh_hash(&entry.stamp, entry.body.as_deref()?, entry.meta.as_deref()?)
 }
 
+/// How long the row of [`encode_oplog_row_into`] is.
+pub(crate) fn oplog_row_len(entry: &OplogEntry, fresh: Option<&[u8; 16]>) -> usize {
+    let id_len = entry.doc_id.as_ref().map_or(0, doc_id_encoded_len);
+    let body_len = entry.body.as_ref().map_or(0, Vec::len);
+    let meta_part = match fresh {
+        Some(hash) => hash.len(),
+        None => entry.meta.as_ref().map_or(0, |m| 4 + m.len()),
+    };
+    1 + 1 + 8 + 4 + id_len + 4 + body_len + meta_part
+}
+
 /// [`encode_oplog_entry_into`] by a caller that knows: `fresh` is the hash of the entry's merge state if that is a fresh
 /// insert's, and the state is then not stored ([`FRESH_FORMAT_VERSION`]).
 pub(crate) fn encode_oplog_row_into(
@@ -685,12 +696,7 @@ pub(crate) fn encode_oplog_row_into(
     out: &mut Vec<u8>,
 ) {
     let id_len = entry.doc_id.as_ref().map_or(0, doc_id_encoded_len);
-    let body_len = entry.body.as_ref().map_or(0, Vec::len);
-    let meta_part = match fresh {
-        Some(hash) => hash.len(),
-        None => entry.meta.as_ref().map_or(0, |m| 4 + m.len()),
-    };
-    let total = 1 + 1 + 8 + 4 + id_len + 4 + body_len + meta_part;
+    let total = oplog_row_len(entry, fresh);
     out.reserve(total);
     out.push(match (fresh, &entry.meta) {
         (Some(_), _) => FRESH_FORMAT_VERSION,

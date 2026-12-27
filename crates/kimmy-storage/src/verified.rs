@@ -970,7 +970,7 @@ mod tests {
         ("engine.rs", "append_local_row"),
         // bulk-spliced local oplog append: same invariant as `append_local_oplog`, falling back to
         // it whenever OPLOG_HELD/OPLOG_UNAPPLIED are non-empty or keys do not append past `last()`
-        ("engine.rs", "append_local_oplog_batch"),
+        ("engine.rs", "store_wave"),
         ("engine.rs", "decide_violations_ready"),
         ("violations_table.rs", "record_violations_backfill"),
         ("violations_table.rs", "advance_violations_through"),

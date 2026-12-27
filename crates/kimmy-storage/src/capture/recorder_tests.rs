@@ -2,7 +2,7 @@
 
 use kimmy_core::{CollectionId, DocId, DocRecord, Epoch, Hlc, NodeId, OpKind, OplogEntry, Stamp};
 
-use super::payload::{FRAME_LIMIT, Item, items};
+use super::payload::{Entries, FRAME_LIMIT, Item, items};
 use super::recorder::Recorder;
 use super::{Barrier, Captured, numbers};
 use crate::codec;
@@ -229,4 +229,96 @@ fn a_barrier_keeps_its_first_cause() {
     recorder.put(META, b"k", &[0; 100]);
     recorder.barrier(Barrier::IndexDrop);
     assert_eq!(recorder.finish(), Captured::Barrier(Barrier::Rewind));
+}
+
+/// A wave of inserts recorded whole gives the bytes that its rows give one by one, between other rows of the transaction,
+/// with documents in the order of their keys and not of their entries, and with one that its entry does not give.
+#[test]
+fn a_wave_recorded_whole_is_its_rows_recorded_one_by_one() {
+    for wrong in [None, Some(0), Some(3)] {
+        let ids = [4i64, 1, 300, 2, 3];
+        let mut wave: Vec<_> =
+            ids.iter().zip(20..).map(|(id, at)| insert(at, *id, *id as usize)).collect();
+        if let Some(wrong) = wrong {
+            *wave[wrong].1.1.last_mut().unwrap() ^= 1;
+        }
+        let mut by_key: Vec<usize> = (0..wave.len()).collect();
+        by_key.sort_by(|a, b| wave[*a].1.0.cmp(&wave[*b].1.0));
+        let ((before, before_value), (document, record)) = insert(10, 9, 3);
+        let ((after, after_value), (later, later_record)) = insert(30, 1, 7);
+        let around = |wave: &dyn Fn(&Recorder)| {
+            let recorder = Recorder::new();
+            recorder.put(numbers::DOCS, &document, &record);
+            recorder.put(numbers::OPLOG, &before, &before_value);
+            arrive(&recorder, 6, &before);
+            wave(&recorder);
+            // A write over a document of the wave, in the same transaction.
+            recorder.put(numbers::DOCS, &later, &later_record);
+            recorder.put(numbers::OPLOG, &after, &after_value);
+            arrive(&recorder, 100, &after);
+            recorder.delete(numbers::OPLOG_ARRIVAL, &8u64.to_le_bytes());
+            frame(recorder)
+        };
+
+        let one_by_one = around(&|recorder| {
+            for ((key, value), _) in &wave {
+                recorder.put(numbers::OPLOG, key, value);
+            }
+            for (((key, _), _), position) in wave.iter().zip(7u64..) {
+                arrive(recorder, position, key);
+            }
+            for at in &by_key {
+                let (key, record) = &wave[*at].1;
+                recorder.put(numbers::DOCS, key, record);
+            }
+        });
+        let whole = around(&|recorder| {
+            let mut entries = Entries::with_capacity(wave.len());
+            for (((key, value), _), position) in wave.iter().zip(7u64..) {
+                entries.push(key.as_slice().try_into().unwrap(), position, value.len(), |out| {
+                    out.extend_from_slice(value);
+                });
+            }
+            for (at, ((key, value), _)) in wave.iter().enumerate() {
+                assert_eq!((entries.key(at), entries.value(at)), (&key[..], &value[..]));
+            }
+            recorder.put_inserts(
+                entries,
+                by_key.iter().map(|at| {
+                    let (key, record) = &wave[*at].1;
+                    let collection = u64::from_le_bytes(key[..8].try_into().unwrap());
+                    (*at, (collection, &key[8..]), record.as_slice())
+                }),
+            );
+        });
+        assert_eq!(read(&whole), read(&one_by_one));
+        assert_eq!(whole, one_by_one);
+        let written_out = read(&whole)
+            .into_iter()
+            .filter(|item| matches!(item, Item::Put { table: numbers::DOCS, .. }))
+            .count();
+        assert_eq!(written_out, usize::from(wrong.is_some()), "premise: {wrong:?}");
+    }
+}
+
+/// A wave counts for the limit as what it is in the log.
+#[test]
+fn a_wave_past_the_limit_is_a_barrier() {
+    let ((key, value), (document, record)) = insert(10, 1, 500);
+    let record_into = |recorder: &Recorder| {
+        let mut entries = Entries::with_capacity(1);
+        entries.push(key.as_slice().try_into().unwrap(), 7, value.len(), |out| {
+            out.extend_from_slice(&value);
+        });
+        recorder.put_inserts(entries, [(0, (5, &document[8..]), record.as_slice())].into_iter());
+    };
+    let recorder = Recorder::new();
+    record_into(&recorder);
+    let len = frame(recorder).len();
+    let recorder = Recorder::with_limit(len);
+    record_into(&recorder);
+    assert_eq!(frame(recorder).len(), len, "at the limit");
+    let recorder = Recorder::with_limit(len - 1);
+    record_into(&recorder);
+    assert_eq!(recorder.finish(), Captured::Barrier(Barrier::OverTheLimit));
 }

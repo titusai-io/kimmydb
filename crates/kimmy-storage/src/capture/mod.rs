@@ -31,6 +31,7 @@ pub(crate) mod replay;
 mod replay_tests;
 mod txn;
 
+pub(crate) use payload::Entries;
 pub(crate) use txn::{Table, Txn, Unlogged};
 
 /// What a transaction gives the commit to make durable.

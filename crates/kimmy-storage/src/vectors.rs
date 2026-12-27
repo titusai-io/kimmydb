@@ -1485,6 +1485,7 @@ impl crate::Engine {
                     state_hash: None,
                     single_origin: true,
                     has_prior: existed,
+                    entry: oplog_entries.len(),
                 });
                 oplog_entries.push(kimmy_core::OplogEntry {
                     stamp,
@@ -1500,15 +1501,8 @@ impl crate::Engine {
                 });
             }
 
-            doc_writes.sort_unstable_by(|a, b| {
-                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
-            });
-            crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)?;
-            tables.append_local_oplog_batch(
-                &txn,
-                &oplog_entries,
-                &vec![None; oplog_entries.len()],
-            )?;
+            let fresh = vec![None; oplog_entries.len()];
+            tables.store_wave(&txn, &mut doc_writes, &oplog_entries, &fresh)?;
             tables.finish(&txn)?;
 
             let mut marked = false;

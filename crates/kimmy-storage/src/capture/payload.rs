@@ -80,6 +80,56 @@ impl Item<'_> {
     }
 }
 
+/// The entries of a wave of inserts with their arrivals, encoded as the items they are in a frame ([`Item::Entry`]). The
+/// rows of the tables are borrowed from here, so that a wave's entries are written out once for both.
+#[derive(Default)]
+pub(crate) struct Entries {
+    pub(super) bytes: Vec<u8>,
+    /// Where each entry's key begins, and where its value does and ends.
+    rows: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl Entries {
+    pub(crate) fn with_capacity(entries: usize) -> Self {
+        Self { bytes: Vec::new(), rows: Vec::with_capacity(entries) }
+    }
+
+    /// Add the entry stored under `key`, which arrives at `arrival`. `value` appends its row to what it is given, and
+    /// `len` says how long that is.
+    pub(crate) fn push(
+        &mut self,
+        key: &[u8; STAMP],
+        arrival: u64,
+        len: usize,
+        value: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let out = &mut self.bytes;
+        out.push(ENTRY_ARRIVED);
+        put_varint(STAMP as u32, out);
+        let at = out.len();
+        out.extend_from_slice(key);
+        put_varint(len as u32, out);
+        let begins = out.len();
+        value(out);
+        assert_eq!(out.len() - begins, len, "the length stands before the value");
+        self.rows.push((at, begins..out.len()));
+        out.extend_from_slice(&arrival.to_le_bytes());
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn key(&self, entry: usize) -> &[u8] {
+        let at = self.rows[entry].0;
+        &self.bytes[at..at + STAMP]
+    }
+
+    pub(crate) fn value(&self, entry: usize) -> &[u8] {
+        &self.bytes[self.rows[entry].1.clone()]
+    }
+}
+
 /// Bytes that are no payload: what was wrong, and how many bytes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Malformed {

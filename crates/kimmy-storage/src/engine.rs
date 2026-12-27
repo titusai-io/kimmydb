@@ -11708,13 +11708,17 @@ impl<'txn> BulkWriteTables<'txn> {
         Ok(())
     }
 
-    /// Append a batch of local, non-observation oplog entries in exact HLC order, bulk-splicing
-    /// `OPLOG`, `OPLOG_ARRIVAL`, and `OPLOG_ARRIVAL_SEQ` via `CursorMut::insert_before` when the
-    /// batch appends strictly past each table's current end and `OPLOG_HELD` / `OPLOG_UNAPPLIED`
-    /// are empty (ADR-299). `fresh` has one for each entry ([`Self::append_local_row`]). Falls back transparently to [`Self::append_local_oplog`] otherwise.
-    pub(crate) fn append_local_oplog_batch(
+    /// Store the documents of a wave and the log entries they came with, in exact HLC order: local writes that are no
+    /// observations. `documents` name their entries by place, and are sorted here. `fresh` has one for each entry
+    /// ([`Self::append_local_row`]).
+    ///
+    /// The rows of `DOCS`, `OPLOG`, `OPLOG_ARRIVAL` and `OPLOG_ARRIVAL_SEQ` are bulk-spliced by `CursorMut::insert_before`
+    /// (ADR-299), and told to the commit log as the wave that they are, if the entries go past each table's current end
+    /// and `OPLOG_HELD` and `OPLOG_UNAPPLIED` are empty. Otherwise the entries are appended one at a time.
+    pub(crate) fn store_wave(
         &mut self,
         txn: &WriteTxn<'_>,
+        documents: &mut [crate::live_count::BatchDocWrite],
         entries: &[OplogEntry],
         fresh: &[Option<[u8; 16]>],
     ) -> Result<()> {
@@ -11722,18 +11726,15 @@ impl<'txn> BulkWriteTables<'txn> {
 
         // Not only in a debug build: the two are walked together, and the shorter one would end the walk.
         assert_eq!(entries.len(), fresh.len(), "one for each entry");
-
-        if entries.is_empty() {
-            return Ok(());
-        }
-        if entries.len() == 1 {
-            return self.append_local_row(txn, &entries[0], fresh[0].as_ref());
-        }
+        documents.sort_unstable_by(|a, b| {
+            a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
+        });
 
         let keys: Vec<[u8; codec::STAMP_LEN]> =
             entries.iter().map(|e| codec::oplog_key(&e.stamp)).collect();
         let strictly_ascending = keys.windows(2).all(|w| w[0] < w[1]);
-        let can_fast_splice = self.held_empty
+        let can_fast_splice = entries.len() > 1
+            && self.held_empty
             && self.unapplied_empty
             && strictly_ascending
             && self.oplog.last()?.is_none_or(|(k, _)| k.value() < keys[0].as_slice())
@@ -11741,6 +11742,7 @@ impl<'txn> BulkWriteTables<'txn> {
             && self.arrival.last()?.is_none_or(|(k, _)| k.value() < self.next_arrival_seq);
 
         if !can_fast_splice {
+            crate::live_count::put_records_sorted(txn, &mut self.docs, documents)?;
             for (entry, fresh) in entries.iter().zip(fresh) {
                 self.append_local_row(txn, entry, fresh.as_ref())?;
             }
@@ -11757,48 +11759,49 @@ impl<'txn> BulkWriteTables<'txn> {
             }
         };
 
-        // 1. Bulk-splice `OPLOG` with a single reused encoding buffer.
-        {
-            let mut cursor = self.oplog.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
-            let mut encoded = Vec::with_capacity(256);
-            for ((entry, fresh), key) in entries.iter().zip(fresh).zip(&keys) {
-                debug_assert!(
-                    !entry.kind.is_local_observation(),
-                    "BulkWriteTables::append_local_oplog_batch is only for non-observation writes"
-                );
-                debug_assert!(
-                    entry.kind != OpKind::UniqueViolation,
-                    "UniqueViolation entries belong in append_row"
-                );
-                encoded.clear();
-                codec::encode_oplog_row_into(entry, fresh.as_ref(), &mut encoded);
-                cursor.insert_before(key.as_slice(), encoded.as_slice()).map_err(map_cursor_err)?;
-            }
-            cursor.close()?;
-        }
-
+        // The entries as a frame of the commit log has them: the tables take their rows from here.
         let base_seq = self.next_arrival_seq;
-        // 2. Bulk-splice `OPLOG_ARRIVAL`.
-        {
-            let mut cursor = self.arrival.upper_bound_mut(Bound::<u64>::Unbounded)?;
-            for (i, key) in keys.iter().enumerate() {
-                cursor
-                    .insert_before(base_seq + i as u64, key.as_slice())
-                    .map_err(map_cursor_err)?;
-            }
-            cursor.close()?;
+        let mut rows = crate::capture::Entries::with_capacity(entries.len());
+        for (at, ((entry, fresh), key)) in entries.iter().zip(fresh).zip(&keys).enumerate() {
+            debug_assert!(!entry.kind.is_local_observation(), "only for non-observation writes");
+            debug_assert!(
+                entry.kind != OpKind::UniqueViolation,
+                "UniqueViolation entries belong in append_row"
+            );
+            let fresh = fresh.as_ref();
+            rows.push(key, base_seq + at as u64, codec::oplog_row_len(entry, fresh), |out| {
+                codec::encode_oplog_row_into(entry, fresh, out);
+            });
         }
 
-        // 3. Bulk-splice `OPLOG_ARRIVAL_SEQ`.
-        {
-            let mut cursor = self.by_stamp.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
-            for (i, key) in keys.iter().enumerate() {
-                cursor
-                    .insert_before(key.as_slice(), base_seq + i as u64)
-                    .map_err(map_cursor_err)?;
+        self.docs.unrecorded(|docs| crate::live_count::put_records_sorted(txn, docs, documents))?;
+        self.oplog.unrecorded(|oplog| -> Result<()> {
+            let mut cursor = oplog.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
+            for at in 0..rows.len() {
+                cursor.insert_before(rows.key(at), rows.value(at)).map_err(map_cursor_err)?;
             }
-            cursor.close()?;
-        }
+            Ok(cursor.close()?)
+        })?;
+        self.arrival.unrecorded(|arrival| -> Result<()> {
+            let mut cursor = arrival.upper_bound_mut(Bound::<u64>::Unbounded)?;
+            for (seq, key) in (base_seq..).zip(&keys) {
+                cursor.insert_before(seq, key.as_slice()).map_err(map_cursor_err)?;
+            }
+            Ok(cursor.close()?)
+        })?;
+        self.by_stamp.unrecorded(|by_stamp| -> Result<()> {
+            let mut cursor = by_stamp.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
+            for (seq, key) in (base_seq..).zip(&keys) {
+                cursor.insert_before(key.as_slice(), seq).map_err(map_cursor_err)?;
+            }
+            Ok(cursor.close()?)
+        })?;
+        txn.record_inserts(
+            rows,
+            documents.iter().map(|doc| {
+                (doc.entry, (doc.collection, doc.key.as_slice()), doc.record.as_slice())
+            }),
+        );
 
         self.next_arrival_seq = base_seq + entries.len() as u64;
         for entry in entries {

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::payload::{self, Document, Item, STAMP};
+use super::payload::{self, Document, Entries, Item, STAMP};
 use super::{Barrier, Captured, Payload, numbers};
 
 pub(crate) struct Recorder(parking_lot::Mutex<State>);
@@ -82,6 +82,11 @@ enum Op {
     },
     /// An arrival row that went with its entry.
     WithItsEntry,
+    /// So many items that are encoded already.
+    Encoded {
+        bytes: Vec<u8>,
+        items: u32,
+    },
 }
 
 impl Recorder {
@@ -118,6 +123,19 @@ impl Recorder {
 
     pub(crate) fn delete(&self, table: u8, key: &[u8]) {
         self.record(|log| log.delete(table, key));
+    }
+
+    /// Record a wave of inserts whole: the rows of `entries` in `OPLOG` and in both arrival tables, and `documents`, each a
+    /// row of `DOCS` (its key and record) with the place of its entry in `entries`. None of these rows is recorded otherwise.
+    ///
+    /// It gives what [`Self::put`] would give of the rows one by one, without looking for what belongs together. The rows are
+    /// written with nothing between them, so it does not matter in which order.
+    pub(crate) fn put_inserts<'a>(
+        &self,
+        entries: Entries,
+        documents: impl Iterator<Item = (usize, (u64, &'a [u8]), &'a [u8])>,
+    ) {
+        self.record(|log| log.put_inserts(entries, documents));
     }
 
     fn record(&self, write: impl FnOnce(&mut Log)) {
@@ -254,6 +272,34 @@ impl Log {
         self.ops.push(Op::Unmatched { key, record: record.to_vec() });
     }
 
+    fn put_inserts<'a>(
+        &mut self,
+        mut entries: Entries,
+        documents: impl Iterator<Item = (usize, (u64, &'a [u8]), &'a [u8])>,
+    ) {
+        let mut items = entries.len() as u32;
+        let (mut encoded, mut key) = (Vec::new(), Vec::new());
+        for (entry, (collection, id), record) in documents {
+            // As redb stores a key of `DOCS`.
+            key.clear();
+            key.extend_from_slice(&collection.to_le_bytes());
+            key.extend_from_slice(id);
+            let given = Document::of(entries.key(entry), entries.value(entry))
+                .is_some_and(|of| of.collection == collection && of.is(record));
+            let item = if given {
+                Item::Document { entry: self.entries + entry as u32, key: &key }
+            } else {
+                Item::Put { table: numbers::DOCS, key: &key, value: record }
+            };
+            item.encode_into(&mut encoded);
+            items += 1;
+        }
+        self.entries += entries.len() as u32;
+        entries.bytes.extend_from_slice(&encoded);
+        self.settled += entries.bytes.len();
+        self.ops.push(Op::Encoded { bytes: entries.bytes, items });
+    }
+
     fn refer(&mut self, entry: u32, key: &[u8]) {
         self.push(Item::Document { entry, key }, |bytes| Op::Document {
             entry,
@@ -308,16 +354,21 @@ impl Log {
                 Item::Put { table: *table, key: at(key), value: at(value) }
             }
             Op::Delete { table, key } => Item::Delete { table: *table, key: at(key) },
-            Op::WithItsEntry => return None,
+            Op::WithItsEntry | Op::Encoded { .. } => return None,
         })
     }
 
     fn encode(&self) -> Payload {
         let mut bytes = Vec::with_capacity(self.settled + self.waiting);
         let mut items = 0;
-        for item in self.ops.iter().filter_map(|op| self.item(op)) {
-            item.encode_into(&mut bytes);
-            items += 1;
+        for op in &self.ops {
+            if let Op::Encoded { bytes: encoded, items: of } = op {
+                bytes.extend_from_slice(encoded);
+                items += of;
+            } else if let Some(item) = self.item(op) {
+                item.encode_into(&mut bytes);
+                items += 1;
+            }
         }
         debug_assert_eq!(bytes.len(), self.settled + self.waiting, "the length is counted as told");
         Payload { bytes, items }

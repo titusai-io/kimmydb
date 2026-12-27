@@ -1069,7 +1069,15 @@ impl Engine {
             let mut any_loss_entries = false;
             for (index, (doc, checked)) in pending.into_iter().enumerate() {
                 let staged = self
-                    .stage_insert_for_batch(&txn, &tables, coll, &doc, checked, InsertMode::Plain)
+                    .stage_insert_for_batch(
+                        &txn,
+                        &tables,
+                        coll,
+                        &doc,
+                        checked,
+                        InsertMode::Plain,
+                        oplog_entries.len(),
+                    )
                     .map_err(|source| BulkInsertError { index: Some(index), source })?;
                 ids.push((staged.id, staged.version));
                 doc_writes.push(staged.doc_write);
@@ -1081,13 +1089,8 @@ impl Engine {
                     fresh.resize(oplog_entries.len(), None);
                 }
             }
-            doc_writes.sort_unstable_by(|a, b| {
-                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
-            });
-            crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)
-                .map_err(BulkInsertError::transaction)?;
             tables
-                .append_local_oplog_batch(&txn, &oplog_entries, &fresh)
+                .store_wave(&txn, &mut doc_writes, &oplog_entries, &fresh)
                 .map_err(BulkInsertError::transaction)?;
             if any_loss_entries {
                 oplog_entries.retain(|e| e.kind != OpKind::LossRecord);
@@ -1283,6 +1286,7 @@ impl Engine {
         doc: &Document,
         checked: CheckedInsert,
         mode: InsertMode<'_>,
+        place: usize,
     ) -> Result<StagedBatchInsert> {
         let CheckedInsert { id, key, body, prior_meta } = checked;
         let has_prior = prior_meta.is_some();
@@ -1365,6 +1369,7 @@ impl Engine {
             state_hash,
             single_origin,
             has_prior,
+            entry: place,
         };
         let entry = OplogEntry {
             stamp,

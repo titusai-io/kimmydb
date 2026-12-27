@@ -622,6 +622,16 @@ struct Wave {
     wrote: bool,
     /// Why the transaction cannot be committed: an operation failed after it changed something.
     failed: Option<StorageError>,
+    /// What the inserts were made of and nobody needs any more.
+    spent: Spent,
+}
+
+/// The documents and rows of a wave that are written. To free them takes about as long as one table's rows, so it is done
+/// when the next wave has the writer.
+#[derive(Default)]
+struct Spent {
+    _documents: Vec<Document>,
+    _rows: Vec<crate::live_count::BatchDocWrite>,
 }
 
 /// Prepare a single document off-lock (steps 1–6 of `check_insert`, plus `Field` compact
@@ -1214,7 +1224,7 @@ impl Engine {
                 self.run_mutations(&txn, &mut batch_guard, &mut wave, budget);
                 mutating = started.elapsed();
             }
-            let Wave { staged, entries, succeeded_ops, failed, .. } = wave;
+            let Wave { staged, entries, succeeded_ops, failed, spent, .. } = wave;
             let batch_ops = batch_guard.slots.len();
 
             // Phase E: Commit (or abort if 0 ops succeeded), publish, hand off, and wake followers.
@@ -1316,6 +1326,7 @@ impl Engine {
                 }
             }
 
+            drop(spent);
             if let Some(outcome) = own_outcome {
                 return outcome;
             }
@@ -1491,6 +1502,7 @@ impl Engine {
         let mut oplog_entries = Vec::with_capacity(total_accepted_docs);
         let mut fresh = Vec::with_capacity(total_accepted_docs);
         let mut any_loss_entries = false;
+        let mut documents = Vec::with_capacity(total_accepted_docs);
 
         let phase2_result: Result<()> = (|| {
             for op in accepted {
@@ -1508,6 +1520,7 @@ impl Engine {
                             &item.doc,
                             item.checked,
                             mode,
+                            oplog_entries.len(),
                         )?;
                         if let Some((cache_pos, planned)) = item.planned_indexes {
                             tables.stage_planned_indexes_for_insert(
@@ -1520,6 +1533,7 @@ impl Engine {
                         }
                         ids.push((res.id, res.version));
                         doc_writes.push(res.doc_write);
+                        documents.push(item.doc);
                         oplog_entries.push(res.entry);
                         fresh.push(res.fresh);
                         if !res.loss_entries.is_empty() {
@@ -1542,6 +1556,7 @@ impl Engine {
                         &item.doc,
                         item.checked,
                         mode,
+                        oplog_entries.len(),
                     )?;
                     if let Some((cache_pos, planned)) = item.planned_indexes {
                         tables.stage_planned_indexes_for_insert(
@@ -1555,6 +1570,7 @@ impl Engine {
                     staged[op.op_idx] =
                         Some(StagedOp::Applied(OpOutcome::Single(Ok((res.id, res.version)))));
                     doc_writes.push(res.doc_write);
+                    documents.push(item.doc);
                     oplog_entries.push(res.entry);
                     fresh.push(res.fresh);
                     if !res.loss_entries.is_empty() {
@@ -1571,11 +1587,7 @@ impl Engine {
                 index_writes.dedup();
                 tables.splice_index_entries(txn, &index_writes)?;
             }
-            doc_writes.sort_unstable_by(|a, b| {
-                a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
-            });
-            crate::live_count::put_records_sorted(txn, &mut tables.docs, &doc_writes)?;
-            tables.append_local_oplog_batch(txn, &oplog_entries, &fresh)?;
+            tables.store_wave(txn, &mut doc_writes, &oplog_entries, &fresh)?;
             tables.finish(txn)?;
             Ok(())
         })();
@@ -1591,7 +1603,8 @@ impl Engine {
         }
         let staged =
             staged.into_iter().map(|s| s.expect("every op produced a staged outcome")).collect();
-        Wave { staged, entries: oplog_entries, succeeded_ops, wrote: true, failed: None }
+        let spent = Spent { _documents: documents, _rows: doc_writes };
+        Wave { staged, entries: oplog_entries, succeeded_ops, wrote: true, failed: None, spent }
     }
 
     /// Run the queued mutations on the wave's transaction, oldest first, until none is waiting or

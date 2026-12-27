@@ -336,6 +336,8 @@ pub(crate) struct BatchDocWrite {
     pub single_origin: bool,
     /// Hint from Phase 1 that a prior record (e.g. a tombstone) already occupies `(collection, key)`.
     pub has_prior: bool,
+    /// The place of its log entry among the entries of the batch.
+    pub entry: usize,
 }
 
 /// Write a sorted batch of distinct `(collection, key)` records into `DOCS` using `redb 5.0.1`'s

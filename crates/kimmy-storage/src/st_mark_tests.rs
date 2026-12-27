@@ -1695,8 +1695,7 @@ enum Told {
 /// with the sweep's mark).
 const WRITERS: &[(&str, Told)] = &[
     ("docs.rs::write_insert", Told::Entry),
-    ("docs.rs::insert_many_versioned", Told::Entry),
-    ("combiner.rs::execute_combined_batch", Told::Entry),
+    ("engine.rs::store_wave", Told::Entry),
     ("vectors.rs::put_vectors_of_a_client_many", Told::Entry),
     ("docs.rs::replace_in_txn", Told::Entry),
     ("docs.rs::delete_in_txn", Told::Entry),

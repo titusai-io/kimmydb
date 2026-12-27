@@ -4,6 +4,7 @@ use std::borrow::Borrow;
 use std::ops::{Bound, Deref, DerefMut};
 
 use super::numbers;
+use super::payload::Entries;
 use super::recorder::Recorder;
 use super::{Barrier, Captured};
 use redb::{
@@ -40,6 +41,17 @@ impl Txn {
     /// What was recorded, once the last row is written. `None` for a transaction that records nothing.
     pub(crate) fn take_captured(&mut self) -> Option<Captured> {
         self.recorder.take().map(Recorder::finish)
+    }
+
+    /// Record a wave of inserts whose rows were written through [`Table::unrecorded`]: see [`Recorder::put_inserts`].
+    pub(crate) fn record_inserts<'a>(
+        &self,
+        entries: Entries,
+        documents: impl Iterator<Item = (usize, (u64, &'a [u8]), &'a [u8])>,
+    ) {
+        if let Some(recorder) = &self.recorder {
+            recorder.put_inserts(entries, documents);
+        }
     }
 
     /// Open `table` for reading and writing. As with redb, the table is made if the store has none.
@@ -155,6 +167,15 @@ impl Log<'_> {
 }
 
 impl<K: Key + 'static, V: Value + 'static> Table<'_, K, V> {
+    /// Do `write` with nothing of it recorded. **The caller tells the transaction of every row**
+    /// ([`Txn::record_inserts`]), or a start after a crash does not have it.
+    pub(crate) fn unrecorded<T>(&mut self, write: impl FnOnce(&mut Self) -> T) -> T {
+        let log = self.log.take();
+        let out = write(self);
+        self.log = log;
+        out
+    }
+
     /// Store `value` under `key`, and give back what was there.
     pub(crate) fn insert<'k, 'v>(
         &mut self,
