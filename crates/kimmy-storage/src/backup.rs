@@ -1627,7 +1627,7 @@ mod tests {
         let build = crate::format::BuildVersions {
             schema: one_back,
             upgrades_from: one_back,
-            written_by: kimmy_core::build::SCHEMA_16_RELEASE.into(),
+            written_by: kimmy_core::build::SCHEMA_17_RELEASE.into(),
             ..crate::format::BuildVersions::ours()
         };
         let engine = Engine::open_as(&dir.path().join("kimmy.redb"), None, &build).unwrap();

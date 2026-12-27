@@ -1489,6 +1489,7 @@ impl Engine {
         let mut doc_writes = Vec::with_capacity(total_accepted_docs);
         let mut index_writes: Vec<(u64, u32, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut oplog_entries = Vec::with_capacity(total_accepted_docs);
+        let mut fresh = Vec::with_capacity(total_accepted_docs);
         let mut any_loss_entries = false;
 
         let phase2_result: Result<()> = (|| {
@@ -1520,9 +1521,11 @@ impl Engine {
                         ids.push((res.id, res.version));
                         doc_writes.push(res.doc_write);
                         oplog_entries.push(res.entry);
+                        fresh.push(res.fresh);
                         if !res.loss_entries.is_empty() {
                             any_loss_entries = true;
                             oplog_entries.extend(res.loss_entries);
+                            fresh.resize(oplog_entries.len(), None);
                         }
                     }
                     staged[op.op_idx] = Some(StagedOp::Applied(OpOutcome::Bulk(Ok(ids))));
@@ -1553,9 +1556,11 @@ impl Engine {
                         Some(StagedOp::Applied(OpOutcome::Single(Ok((res.id, res.version)))));
                     doc_writes.push(res.doc_write);
                     oplog_entries.push(res.entry);
+                    fresh.push(res.fresh);
                     if !res.loss_entries.is_empty() {
                         any_loss_entries = true;
                         oplog_entries.extend(res.loss_entries);
+                        fresh.resize(oplog_entries.len(), None);
                     }
                 }
             }
@@ -1570,7 +1575,7 @@ impl Engine {
                 a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
             });
             crate::live_count::put_records_sorted(txn, &mut tables.docs, &doc_writes)?;
-            tables.append_local_oplog_batch(txn, &oplog_entries)?;
+            tables.append_local_oplog_batch(txn, &oplog_entries, &fresh)?;
             tables.finish(txn)?;
             Ok(())
         })();

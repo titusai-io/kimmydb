@@ -225,6 +225,9 @@ the highest entry of the state's version vector, a tombstone keeps the state, an
 document the state renders, in the state's field order. A `document` collection's record is
 version `1` and is byte for byte what it was. The reader that only wants the document skips the
 state without copying it; a site that reads a record and writes it back reads the state too.
+**The state of a document as it was inserted is not stored** ([ADR-308](decisions.md)). Such a record is version `3` and has the
+state's hash in its place: `ver(3) ‖ stamp ‖ 0 ‖ hash(16) ‖ BSON body`. The state is built again from the body and the stamp when
+it is asked for, and has to have that hash. The first update of the document writes version `2`.
 A document's version identity is read from the stored bytes, with no decode: the header stamp and,
 for a `field` record, the hash of the stored state (the etag, [HTTP API](http-api.md)).
 
@@ -244,7 +247,8 @@ replicated replace with an empty document must not be applied as a delete.
 
 An entry of a `field` collection is version `2`: the version `1` layout and then the writer's
 whole merge state of the document after the write, length-prefixed (`meta`). An entry of a
-`document` collection is version `1` and carries none. On the wire `meta` is binary and absent when
+`document` collection is version `1` and carries none. The entry of an insert whose state its body gives is version `3`, with
+the hash of the state in place of the state, as its record is. On the wire `meta` is binary and absent when
 there is none.
 
 Entries carry the **full post-image**, not a diff. Full images make replication
@@ -615,11 +619,11 @@ table in Compatibility. This table is the engine's side of the same facts.
 
 ## Format versioning
 
-`FORMAT_VERSION` is `1`; a record or an entry that carries a merge state is version `2`, and nothing else is read. Two independent checks:
+`FORMAT_VERSION` is `1`; a record or an entry that carries a merge state is version `2`, one whose merge state is built from its body is version `3`, and nothing else is read. Two independent checks:
 
-1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`, currently `18`). A store of
-   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`, currently `17`) is upgraded in place first
-   ([ADR-286](decisions.md), [ADR-305](decisions.md) — step `17 -> 18` changes no row: it is there so that a build that does not know the commit log refuses the store); any other is refused, by name, before anything is written.
+1. **On open** — `meta.format_version` is the storage schema (`kimmy_storage::migrate::SCHEMA_VERSION`, currently `19`). A store of
+   this build's schema opens; one of the previous release's schema (`UPGRADES_FROM`, currently `18`) is upgraded in place first
+   ([ADR-286](decisions.md), [ADR-308](decisions.md) — step `18 -> 19` changes no row: it is there so that a build that does not know version `3` refuses the store); any other is refused, by name, before anything is written.
 2. **Per record** — every `DocRecord` and `OplogEntry` leads with its version.
 
 Refusing to open is the right failure. Silently misinterpreting a data directory

@@ -11645,6 +11645,17 @@ impl<'txn> BulkWriteTables<'txn> {
         txn: &WriteTxn<'_>,
         entry: &OplogEntry,
     ) -> Result<()> {
+        self.append_local_row(txn, entry, codec::fresh_hash_of_entry(entry).as_ref())
+    }
+
+    /// [`Self::append_local_oplog`], where `fresh` is the hash of the entry's merge state if that is a fresh insert's
+    /// and need not be stored ([`codec::FRESH_FORMAT_VERSION`]).
+    pub(crate) fn append_local_row(
+        &mut self,
+        txn: &WriteTxn<'_>,
+        entry: &OplogEntry,
+        fresh: Option<&[u8; 16]>,
+    ) -> Result<()> {
         debug_assert!(
             !entry.kind.is_local_observation(),
             "BulkWriteTables::append_local_oplog is only for non-observation local writes"
@@ -11655,10 +11666,9 @@ impl<'txn> BulkWriteTables<'txn> {
         );
         txn.note_mutation();
         let key = codec::oplog_key(&entry.stamp);
-        let existed = self
-            .oplog
-            .insert(key.as_slice(), codec::encode_oplog_entry(entry).as_slice())?
-            .is_some();
+        let mut encoded = Vec::new();
+        codec::encode_oplog_row_into(entry, fresh, &mut encoded);
+        let existed = self.oplog.insert(key.as_slice(), encoded.as_slice())?.is_some();
         let moved = existed
             && !self.unapplied_empty
             && txn.open_table(tables::OPLOG_UNAPPLIED)?.remove(key.as_slice())?.is_some();
@@ -11701,19 +11711,22 @@ impl<'txn> BulkWriteTables<'txn> {
     /// Append a batch of local, non-observation oplog entries in exact HLC order, bulk-splicing
     /// `OPLOG`, `OPLOG_ARRIVAL`, and `OPLOG_ARRIVAL_SEQ` via `CursorMut::insert_before` when the
     /// batch appends strictly past each table's current end and `OPLOG_HELD` / `OPLOG_UNAPPLIED`
-    /// are empty (ADR-299). Falls back transparently to [`Self::append_local_oplog`] otherwise.
+    /// are empty (ADR-299). `fresh` has one for each entry ([`Self::append_local_row`]). Falls back transparently to [`Self::append_local_oplog`] otherwise.
     pub(crate) fn append_local_oplog_batch(
         &mut self,
         txn: &WriteTxn<'_>,
         entries: &[OplogEntry],
+        fresh: &[Option<[u8; 16]>],
     ) -> Result<()> {
         use std::ops::Bound;
+
+        debug_assert_eq!(entries.len(), fresh.len(), "one for each entry");
 
         if entries.is_empty() {
             return Ok(());
         }
         if entries.len() == 1 {
-            return self.append_local_oplog(txn, &entries[0]);
+            return self.append_local_row(txn, &entries[0], fresh[0].as_ref());
         }
 
         let keys: Vec<[u8; codec::STAMP_LEN]> =
@@ -11727,8 +11740,8 @@ impl<'txn> BulkWriteTables<'txn> {
             && self.arrival.last()?.is_none_or(|(k, _)| k.value() < self.next_arrival_seq);
 
         if !can_fast_splice {
-            for entry in entries {
-                self.append_local_oplog(txn, entry)?;
+            for (entry, fresh) in entries.iter().zip(fresh) {
+                self.append_local_row(txn, entry, fresh.as_ref())?;
             }
             return Ok(());
         }
@@ -11747,7 +11760,7 @@ impl<'txn> BulkWriteTables<'txn> {
         {
             let mut cursor = self.oplog.upper_bound_mut(Bound::<&[u8]>::Unbounded)?;
             let mut encoded = Vec::with_capacity(256);
-            for (entry, key) in entries.iter().zip(&keys) {
+            for ((entry, fresh), key) in entries.iter().zip(fresh).zip(&keys) {
                 debug_assert!(
                     !entry.kind.is_local_observation(),
                     "BulkWriteTables::append_local_oplog_batch is only for non-observation writes"
@@ -11757,7 +11770,7 @@ impl<'txn> BulkWriteTables<'txn> {
                     "UniqueViolation entries belong in append_row"
                 );
                 encoded.clear();
-                codec::encode_oplog_entry_into(entry, &mut encoded);
+                codec::encode_oplog_row_into(entry, fresh.as_ref(), &mut encoded);
                 cursor.insert_before(key.as_slice(), encoded.as_slice()).map_err(map_cursor_err)?;
             }
             cursor.close()?;

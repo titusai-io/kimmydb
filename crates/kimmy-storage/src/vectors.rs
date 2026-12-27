@@ -1504,7 +1504,11 @@ impl crate::Engine {
                 a.collection.cmp(&b.collection).then_with(|| a.key.cmp(&b.key))
             });
             crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)?;
-            tables.append_local_oplog_batch(&txn, &oplog_entries)?;
+            tables.append_local_oplog_batch(
+                &txn,
+                &oplog_entries,
+                &vec![None; oplog_entries.len()],
+            )?;
             tables.finish(&txn)?;
 
             let mut marked = false;

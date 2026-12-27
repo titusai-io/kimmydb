@@ -62,6 +62,8 @@ mod field_write;
 mod flushed_reads;
 #[cfg(test)]
 mod flushed_reads_tests;
+#[cfg(test)]
+mod fresh_record_tests;
 pub mod health;
 pub mod hold_meter;
 pub mod index;

@@ -874,8 +874,8 @@ impl Engine {
             let (oldest, lives) = match coll.merge_policy {
                 MergePolicy::Document => (Some(stamp.hlc), Vec::new()),
                 MergePolicy::Field => {
-                    let meta = codec::doc_record_meta(bytes);
-                    let state = field_write::load(meta)?;
+                    let meta = codec::doc_record_meta(bytes)?;
+                    let state = field_write::load(meta.as_deref())?;
                     let oldest = source_oldest(&state, paths);
                     let options = field_options.as_ref().expect("field policy options");
                     let lives = state.alive(options).into_iter().map(life_stamp).collect();

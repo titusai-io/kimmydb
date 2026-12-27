@@ -229,8 +229,19 @@ fn bytes_len(len: usize) -> usize {
 pub(crate) struct Document<'a> {
     pub(crate) collection: u64,
     stamp: &'a [u8; STAMP],
-    state: Option<&'a [u8]>,
+    state: State<'a>,
     body: Body<'a>,
+}
+
+/// What a record says of its merge state, by its version.
+#[derive(Clone, Copy)]
+enum State<'a> {
+    /// Version 1: it has none.
+    Without,
+    /// Version 2: the state, after its length.
+    Stored(&'a [u8]),
+    /// Version 3: the hash of a state that is not stored.
+    Fresh(&'a [u8; 16]),
 }
 
 enum Body<'a> {
@@ -243,16 +254,21 @@ impl<'a> Document<'a> {
     pub(crate) fn of(key: &'a [u8], value: &'a [u8]) -> Option<Self> {
         let stamp = key.try_into().ok()?;
         let mut rest = value;
-        let with_state = match take_byte(&mut rest).ok()? {
-            1 => false,
-            2 => true,
-            _ => return None,
-        };
+        let version = take_byte(&mut rest).ok()?;
         let _kind = take_byte(&mut rest).ok()?;
         let collection = u64::from_be_bytes(take_array(&mut rest).ok()?);
         let id = take_field(&mut rest)??;
         let body = take_field(&mut rest)?;
-        let state = if with_state { Some(take_field(&mut rest)??) } else { None };
+        let state = match version {
+            1 => State::Without,
+            2 => State::Stored(take_field(&mut rest)??),
+            3 => {
+                let (hash, after) = rest.split_first_chunk()?;
+                rest = after;
+                State::Fresh(hash)
+            }
+            _ => return None,
+        };
         if !rest.is_empty() {
             return None;
         }
@@ -265,16 +281,30 @@ impl<'a> Document<'a> {
 
     pub(crate) fn record(&self) -> Vec<u8> {
         let (deleted, body) = self.body();
-        let state = self.state.map_or(0, |state| 5 + state.len());
+        let state = match self.state {
+            State::Without => 0,
+            State::Stored(state) => 5 + state.len(),
+            State::Fresh(hash) => hash.len(),
+        };
         let mut out = Vec::with_capacity(1 + STAMP + 1 + state + body.len());
-        out.push(if self.state.is_some() { 2 } else { 1 });
+        out.push(self.version());
         out.extend_from_slice(self.stamp);
         out.push(u8::from(deleted));
-        if let Some(state) = self.state {
-            put_bytes(state, &mut out);
+        match self.state {
+            State::Without => {}
+            State::Stored(state) => put_bytes(state, &mut out),
+            State::Fresh(hash) => out.extend_from_slice(hash),
         }
         out.extend_from_slice(body);
         out
+    }
+
+    fn version(&self) -> u8 {
+        match self.state {
+            State::Without => 1,
+            State::Stored(_) => 2,
+            State::Fresh(_) => 3,
+        }
     }
 
     /// Whether [`Self::record`] is `record`, without making it.
@@ -282,18 +312,26 @@ impl<'a> Document<'a> {
         let (deleted, body) = self.body();
         let mut rest = record;
         let mut next = |len: usize| take(&mut rest, len).ok();
-        if next(1) != Some(&[if self.state.is_some() { 2 } else { 1 }])
+        if next(1) != Some(&[self.version()])
             || next(STAMP) != Some(self.stamp)
             || next(1) != Some(&[u8::from(deleted)])
         {
             return false;
         }
-        if let Some(state) = self.state {
-            // The bytes of the length and not what they say: a longer form of the same number is another record.
-            let mut len = Vec::with_capacity(5);
-            put_varint(state.len() as u32, &mut len);
-            if next(len.len()) != Some(&len) || next(state.len()) != Some(state) {
-                return false;
+        match self.state {
+            State::Without => {}
+            State::Stored(state) => {
+                // The bytes of the length and not what they say: a longer form of the same number is another record.
+                let mut len = Vec::with_capacity(5);
+                put_varint(state.len() as u32, &mut len);
+                if next(len.len()) != Some(&len) || next(state.len()) != Some(state) {
+                    return false;
+                }
+            }
+            State::Fresh(hash) => {
+                if next(hash.len()) != Some(hash) {
+                    return false;
+                }
             }
         }
         rest == body

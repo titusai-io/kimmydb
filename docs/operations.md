@@ -3273,15 +3273,15 @@ and the CLI it installed is not currently distributed ([ADR-193](decisions.md)).
 KimmyDB runs one version in a cluster. **From 0.64.0 an upgrade keeps the data:** a
 release opens the store and the backups of the release before it and upgrades them, one
 release at a time ([ADR-286](decisions.md)). The on-disk **storage schema** is checked on
-open. 0.74.0 writes schema **18**, opens a store of schema 18, and upgrades a store of
-schema **17**, which 0.69.x to 0.73.x write (those upgrade schema 16; 0.68.x and 0.67.x upgrade schema 15; 0.66.x and 0.65.x upgrade schema 14; 0.64.x upgrades schema 13; 0.63.x opens only 13; 0.62.x only 12;
+open. 0.75.0 writes schema **19**, opens a store of schema 19, and upgrades a store of
+schema **18**, which 0.74.x writes (that upgrades schema 17; 0.69.x to 0.73.x upgrade schema 16; 0.68.x and 0.67.x upgrade schema 15; 0.66.x and 0.65.x upgrade schema 14; 0.64.x upgrades schema 13; 0.63.x opens only 13; 0.62.x only 12;
 0.61.x only 11):
 
 | Stored version | Behaviour |
 |---|---|
-| The previous release's (schema 17, 0.69.x to 0.73.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
-| The one before that (schema 16, 0.68.x / 0.67.x) | **Refused to start**, by name, with nothing written, and **not wiped**: the message says `This one is 0.67.x's (storage schema 16), which 0.73.x upgrades: stop every member, start each on 0.73.x until it logs `upgraded the store` (restore a backup with 0.73.x and start it there), then start every member on this build. Nothing is wiped.` |
-| Older than that | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.73.x wrote (storage schema 17), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
+| The previous release's (schema 18, 0.74.x) | **Upgraded at the first start.** `kimmy.format` is raised to this build's schema first, so the previous release refuses the store from then on, and then one transaction brings the store to this build's schema; the start logs `upgrading the store` for each step (`from`, `to` and what it changes) and `upgraded the store` once. A stop before that commit leaves the store's rows as they were, and the next start upgrades it again |
+| The one before that (schema 17, 0.69.x to 0.73.x) | **Refused to start**, by name, with nothing written, and **not wiped**: the message says `This one is 0.69.x's (storage schema 17), which 0.74.x upgrades: stop every member, start each on 0.74.x until it logs `upgraded the store` (restore a backup with 0.74.x and start it there), then start every member on this build. Nothing is wiped.` |
+| Older than that | **Refused to start**, by name: the message names the build that wrote the store and says `This build upgrades a store or backup that 0.74.x wrote (storage schema 18), and none older: stop every member, wipe this data directory, start on an empty one and reseed.` If the store holds collections under names 0.62 reserves (a name that contains `.__stg.` or `.__rc.`, which 0.61 let a client make), the message also **lists them** (twenty, then how many more) and says what to do: 0.61.0 has no rename, so copy each collection to a new name and drop the original **on 0.61.0, before you wipe**, or the reseed will refuse the name. The list is read from the store without writing to it; a store that cannot be opened read-only (it needs repair) gets the message without the list, and the refusal of an older **backup** cannot list names at all. A store of this schema is never scanned: its stages and recreations hold such names legitimately. Nothing is written to the store |
 | Equal | Opens normally |
 | Newer | **Refuses to start** |
 
@@ -3356,6 +3356,26 @@ because a commit is now in the [commit log](storage.md#the-commit-log) before th
 nothing of `kimmy.wal/`, would open the database file without what only the log has, and so must not open it at all. It
 refuses an upgraded store or backup as a newer build's and writes nothing to it. The handshake says
 `this member keeps storage schema 18 (KimmyDB 0.74.0)` to a peer that keeps 17.
+
+**Storage schema 19.** 0.75.0 writes schema 19 ([ADR-308](decisions.md)). Its step changes no row. It is there because
+0.75.0 does not store the merge state of a document as it was inserted, and 0.74.x would call such a record damaged. It
+refuses an upgraded store or backup as a newer build's and writes nothing to it. The handshake says
+`this member keeps storage schema 19 (KimmyDB 0.75.0)` to a peer that keeps 18.
+
+**Upgrading from 0.74.x to 0.75.0: stop all, start all. No wipe.** The cluster protocol stays 8 and the storage
+engine redb 5.0.1. **A store that 0.69.x to 0.73.x wrote (schema 17) is refused**, with nothing written: start every
+member on 0.74.x first, until each logs `upgraded the store`, and go on from there.
+
+**Do not upgrade one member after the other.** The handshake names the storage schema, and a member of schema 18 and one
+of schema 19 refuse each other's: until the last member is upgraded the two halves do not replicate with each other. Each
+goes on taking writes, and they converge once all run 0.75.0.
+1. Stop every member, each with a clean stop, and **copy each data directory aside**: the whole of it, `kimmy.wal/` with it.
+2. Start every member on 0.75.0. Each logs `upgraded the store` once. **The first start under a new release reads the whole
+   oplog once**, which on a slow disk can take minutes with a large one; `/readyz` says `503` meanwhile.
+3. What was stored before stays as it is. A document takes less space only if it is inserted under 0.75.0.
+
+**There is no downgrade.** To go back, stop every member, move the whole data directory aside, put back the whole copy of
+step 1 and start 0.74.x. What was written after the upgrade is lost.
 
 **Upgrading from 0.73.x to 0.74.0: stop all, start all. No wipe.** The cluster protocol stays 8 and the storage
 engine redb 5.0.1. A store that 0.69.x to 0.72.x wrote is upgraded the same way. **One that 0.67.x or 0.68.x wrote

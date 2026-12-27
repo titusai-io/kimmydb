@@ -34043,3 +34043,43 @@ How long a purge takes says little without the bytes it read: with the pages in 
 - A chunk is as many whole leaves as fit into 1,000 rows and 8 MiB, so there are some more chunks than there were, and many more for documents of hundreds of kilobytes.
 - **What no plan covers is read a page at a time again.** Where no plan can be made, the rows go in the order of their keys, and nothing took the place of the megabyte that ADR-304 read around a slow page. The rows that a dropped collection has in the side tables (vectors held aside, missing entries and loss records) are in no plan either. They are read as they are removed, with the writer held, as before; ADR-304 helped them only where they lay beside documents or index entries. Neither was measured on a disk that seeks.
 - What part of the file cache the collection already has is not used first. A purge that finds everything cached gains nothing.
+
+---
+
+## ADR-308 — The merge state of a document as it was inserted is not stored
+
+**Status:** accepted, for 0.75.0. Storage schema 19. Belongs to [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), whose prepared template gives the state, and adds a form to the payload of [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file).
+
+**Decision.**
+
+1. **A record or a log entry whose merge state is the one that a fresh insert of its body gives is stored without that state.** It is version `3`, and has the 16 bytes of the state's hash where version 2 has the state: `3 ‖ stamp ‖ 0 ‖ hash ‖ body` in `DOCS`, and `3 ‖ kind ‖ collection ‖ id ‖ body ‖ hash` in `OPLOG`.
+2. **The state is built again when it is asked for**, from the body, the stamp and the writer, whom the stamp names. The hash has to agree, or the row is reported as corrupt. No reader of the state sees which form a row has.
+3. **Whether a state can be left out is decided by comparing bytes, and by nothing else.** Whoever writes a row builds the state of a fresh insert and compares, unless it has just made the row that way itself. So a row depends only on what it says, whether it came from a client, from a peer, in a snapshot or from a repair. A look at the state's header, which names one writer and one life begun at the row's own stamp, turns nearly all others away before anything is built.
+4. **The function that builds the state is part of the stored form.** A test holds it to fixed bytes for a document with a value of every type. A change to it needs a new version, and version 3 keeps the old function.
+5. **Nothing else changes.** Peers are sent the state as before, so the cluster protocol stays 8. The digest, the etag and the repair use the hash, which is the same in both forms. Rows of schema 18 are read as they are and are not rewritten; the step to schema 19 changes no row. It is there because 0.74.x would call a version 3 row damaged.
+6. **A reader that joins nothing asks for no state.** Change streams, webhooks, durable cursors and the embedding and summary workers read an entry without it. What a stream shows of a `field` document comes from the document's row, as before.
+
+**Why.** `field` is the default merge policy, and its state holds every value of the document again, with the path, the stamps and the order of each field. In a bulk load of documents of 357 bytes each of them was stored four times: body and state, in `DOCS` and in `OPLOG`, and twice again in the commit log. The same load into a `document` collection was 1.7 times as fast and wrote less than half as much. Yet of a document that was only ever inserted the state says nothing that the row does not say already.
+
+**Measured** on one workstation with an NVMe drive, one node with 4 cores and 4 GiB, 32 clients that insert 100 documents of 357 bytes a request, runs of 6 s in turns with 0.74.0:
+
+| | 0.74.0 | This |
+|---|---|---|
+| Documents a second, in memory | 42,800 | 69,200 |
+| Documents a second, on the rested drive | 40,200 | 62,400 and 64,200 |
+| Written to the drive for each document | 5.2 KB | 2.3 KB |
+| CPU time of the node for each document, without the embedding and summary workers | 44 us | 33 us |
+
+Three of the six runs on the drive are left out of the second row: the drive could not keep up in them, and the rates were 17,500 to 26,500 with either build.
+
+**Alternatives rejected.**
+- *The state stored once, in `OPLOG` or in `DOCS`, for every document.* It would have helped updated documents too, but one of the two rows would then depend on the other. Retention removes entries, and an entry is read long after the document has changed again.
+- *A shorter spelling of the state.* The compact form is close to what a spelling can give while it still holds the values.
+- *Leaving the state out for peers as well.* It would save the same bytes on the network and needs another cluster protocol. A peer checks what it is sent by comparing, which needs both.
+- *No hash in the row.* It would save 16 bytes and with them the check that the state is still the one that was written. The digest, the etag and the reads need it too, and would have to build the state for it.
+
+**Costs.**
+- **Reading the state of such a row costs building it**, which takes several times as long as copying it did. The reads that need it are the first update of a document, and sending an entry or a snapshot page to a peer.
+- **The first update of a document writes its full state**, so a document that is updated takes as much space as before.
+- A peer that applies an insert builds the state once more to compare.
+

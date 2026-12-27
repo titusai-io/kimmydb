@@ -1504,7 +1504,8 @@ impl Engine {
                     warn!("arrival index points at a missing oplog entry");
                     continue;
                 };
-                out.push((seq.value(), codec::decode_oplog_entry(key.value(), raw.value())?));
+                // Without its merge state: what a stream shows of a `field` document is read from the document's row.
+                out.push((seq.value(), codec::decode_oplog_entry_body(key.value(), raw.value())?));
                 if out.len() >= limit {
                     reached_tail = arrival.range(seq.value() + 1..)?.next().transpose()?.is_none();
                     break;
@@ -1543,7 +1544,7 @@ impl Engine {
             if unapplied.get(key.value())?.is_none()
                 && let Some(raw) = oplog.get(key.value())?
             {
-                let entry = codec::decode_oplog_entry(key.value(), raw.value())?;
+                let entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
                 if keep(seq.value(), &entry) {
                     window.entries.push((seq.value(), entry));
                     if window.entries.len() >= limit {

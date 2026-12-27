@@ -177,12 +177,16 @@ use crate::tables;
 /// no row. 0.73.x would open the database file of a store that was not closed without its log, and lose the commits that only the
 /// log has, so the step records that a build of 0.74.0 opened the store and 0.73.x refuses it, and a backup taken of it, as a newer
 /// build's.
-pub const SCHEMA_VERSION: u8 = 18;
+/// **19 (ADR-308) does not store the merge state of a document as it was inserted.** Such a record, and the entry of such an
+/// insert, has the version [`crate::codec::FRESH_FORMAT_VERSION`] and the hash of the state in its place. Records and entries of
+/// schema 18 are read as they are and are not rewritten, so the step changes no row. 0.74.x does not know that version and would
+/// call the store damaged, so the step records that a build of 0.75.0 opened the store and 0.74.x refuses it, and a backup taken
+/// of it, as a newer build's.
+pub const SCHEMA_VERSION: u8 = 19;
 
-/// The oldest schema this build upgrades: the schema of the previous release, 0.73.x (every patch of it, and 0.69.x to 0.72.x which
-/// wrote the same schema). A store or backup of this schema, or of any between it and [`SCHEMA_VERSION`], is brought to
+/// The oldest schema this build upgrades: the schema of the previous release, 0.74.x (every patch of it). A store or backup of this schema, or of any between it and [`SCHEMA_VERSION`], is brought to
 /// [`SCHEMA_VERSION`] by [`STEPS`]; an older one is refused.
-pub const UPGRADES_FROM: u8 = 17;
+pub const UPGRADES_FROM: u8 = 18;
 
 // A build upgrades a schema older than its own.
 const _: () = assert!(UPGRADES_FROM < SCHEMA_VERSION);
@@ -202,8 +206,8 @@ pub(crate) struct Step {
 
 /// The steps from [`UPGRADES_FROM`] to [`SCHEMA_VERSION`], one for each schema above the first, in order.
 pub(crate) const STEPS: &[Step] = &[Step {
-    to: 18,
-    what: "records that 0.74.0 opened the store, whose commits are kept in a log beside the database file; no row changes",
+    to: 19,
+    what: "records that 0.75.0 opened the store, which does not store the merge state of a document as it was inserted; no row changes",
     rewrites: false,
     run: |_| Ok(()),
 }];
@@ -354,7 +358,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
     }
     let line = |release: &'static str| release.rsplit_once('.').map_or(release, |(line, _)| line);
     let previous = line(kimmy_core::build::UPGRADES_FROM_RELEASE);
-    let before = line(kimmy_core::build::SCHEMA_16_RELEASE);
+    let before = line(kimmy_core::build::SCHEMA_17_RELEASE);
     format!(
         "This build upgrades a store or backup that {previous}.x wrote (storage schema {UPGRADES_FROM}), and none older. This one is \
          {before}.x's (storage schema {found}), which {previous}.x upgrades: stop every member, start each on {previous}.x until it \
@@ -364,7 +368,7 @@ pub(crate) fn no_upgrade_of(found: u8) -> String {
 }
 
 // The release that wrote the schema before the previous release's, named by `no_upgrade_of`.
-const _: () = assert!(UPGRADES_FROM - 1 == 16);
+const _: () = assert!(UPGRADES_FROM - 1 == 17);
 
 /// How many reserved names a refusal lists before it says how many more there are.
 const RESERVED_LISTED: usize = 20;
@@ -848,7 +852,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kimmy.redb");
         drop(Engine::open(&path).unwrap());
-        assert_eq!(SCHEMA_VERSION, 18);
+        assert_eq!(SCHEMA_VERSION, 19);
         let db = Database::create(&path).unwrap();
         assert_eq!(stored_version(&db).unwrap(), Some(SCHEMA_VERSION));
     }
@@ -970,7 +974,7 @@ mod tests {
     fn a_store_one_release_too_old_is_sent_to_the_previous_release_and_an_older_one_to_the_wipe() {
         let one_back = no_upgrade_of(UPGRADES_FROM - 1);
         assert!(one_back.contains(&format!("storage schema {}", UPGRADES_FROM - 1)), "{one_back}");
-        assert!(one_back.contains("start each on 0.73.x"), "{one_back}");
+        assert!(one_back.contains("start each on 0.74.x"), "{one_back}");
         assert!(one_back.contains("Nothing is wiped"), "{one_back}");
         assert!(!one_back.contains("wipe this data directory"), "{one_back}");
         assert_eq!(
@@ -990,7 +994,7 @@ mod tests {
         let one_back = BuildVersions {
             schema: UPGRADES_FROM - 1,
             upgrades_from: UPGRADES_FROM - 1,
-            written_by: kimmy_core::build::SCHEMA_16_RELEASE.into(),
+            written_by: kimmy_core::build::SCHEMA_17_RELEASE.into(),
             ..BuildVersions::ours()
         };
         {

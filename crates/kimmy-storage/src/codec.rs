@@ -11,6 +11,9 @@
 //! [`crate::meta`]. It is read rarely and being human-inspectable during
 //! debugging is worth more than the bytes.
 
+use std::borrow::Cow;
+
+use kimmy_core::merge_state::{MergeState, WriterId};
 use kimmy_core::{
     DocId, DocRecord, HLC_ENCODED_LEN, Hlc, OpKind, OplogEntry, Stamp, ids::CollectionId,
 };
@@ -95,14 +98,147 @@ fn check_version(input: &mut &[u8]) -> Result<()> {
 /// record, and the same flag for an oplog entry. A `document` collection never writes it.
 pub const META_FORMAT_VERSION: u8 = 2;
 
-/// The version byte of a document record or an oplog entry: 1, or 2 when it carries `meta`.
-/// Returns whether `meta` follows the header.
-fn check_version_meta(input: &mut &[u8]) -> Result<bool> {
-    let version = take(input, 1)?[0];
-    match version {
-        FORMAT_VERSION => Ok(false),
-        META_FORMAT_VERSION => Ok(true),
-        found => Err(StorageError::UnsupportedFormat { found, expected: META_FORMAT_VERSION }),
+/// The format version of a record whose merge state is the one a fresh insert of its body gives, and is therefore
+/// not stored (ADR-308): in its place stands the state's hash. `version ‖ stamp ‖ 0 ‖ hash ‖ body` for a document
+/// record; for an oplog entry the hash is where version 2 has the state.
+///
+/// The state is built again from the body, the stamp and [`MergeState::encode_fresh_insert_compact`] when it is
+/// asked for, and the hash has to agree. **What that function gives is part of this format.**
+pub const FRESH_FORMAT_VERSION: u8 = 3;
+
+/// The width of a merge state's hash.
+const HASH_LEN: usize = 16;
+
+/// How a record or an entry holds its merge state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// It has none: a `document` collection's.
+    Without,
+    /// Its bytes are stored.
+    Stored,
+    /// It is a fresh insert's: only its hash is stored.
+    Fresh,
+}
+
+fn take_form(input: &mut &[u8]) -> Result<Form> {
+    match take(input, 1)?[0] {
+        FORMAT_VERSION => Ok(Form::Without),
+        META_FORMAT_VERSION => Ok(Form::Stored),
+        FRESH_FORMAT_VERSION => Ok(Form::Fresh),
+        found => Err(StorageError::UnsupportedFormat { found, expected: FRESH_FORMAT_VERSION }),
+    }
+}
+
+fn take_hash(input: &mut &[u8]) -> Result<[u8; HASH_LEN]> {
+    Ok(take(input, HASH_LEN)?.try_into().expect("HASH_LEN bytes"))
+}
+
+/// The merge state of a fresh insert of `body` at `stamp`, which has the hash `hash`.
+fn fresh_state(stamp: &Stamp, body: &[u8], hash: &[u8; HASH_LEN]) -> Result<Vec<u8>> {
+    let writer = WriterId { node: stamp.node, epoch: stamp.epoch };
+    let document: bson::Document = bson::deserialize_from_slice(body)?;
+    let (state, found) = MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document)
+        .map_err(|e| corrupt(&format!("a fresh record's body has no merge state: {e:?}")))?;
+    if found != *hash {
+        return Err(corrupt("the merge state of a fresh record is not the one it was stored with"));
+    }
+    Ok(state)
+}
+
+/// The hash of `state` if it is the merge state of a fresh insert of `body` at `stamp`, byte for byte: then it can be
+/// left out. What is stored is thereby a function of what it says, whichever way it came to this member.
+fn fresh_hash(stamp: &Stamp, body: &[u8], state: &[u8]) -> Option<[u8; HASH_LEN]> {
+    let writer = WriterId { node: stamp.node, epoch: stamp.epoch };
+    if !MergeState::may_be_a_fresh_insert(state, &writer, stamp.hlc) {
+        return None;
+    }
+    let document: bson::Document = bson::deserialize_from_slice(body).ok()?;
+    let (fresh, hash) =
+        MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document).ok()?;
+    (fresh == state).then_some(hash)
+}
+
+/// The merge state of a stored record, as far as it can be told without building or decoding one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawState<'a> {
+    /// A `document` collection's record.
+    Without,
+    /// The state's bytes.
+    Stored(&'a [u8]),
+    /// The state of a fresh insert: its hash, and one write seen, which is the record's stamp.
+    Fresh([u8; HASH_LEN]),
+}
+
+impl RawState<'_> {
+    /// The hash of the state without its loss records, or `None` for a record without one.
+    pub fn hash(&self) -> Result<Option<[u8; HASH_LEN]>> {
+        match self {
+            Self::Without => Ok(None),
+            Self::Stored(state) => MergeState::loss_free_hash_of(state)
+                .map(Some)
+                .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}"))),
+            Self::Fresh(hash) => Ok(Some(*hash)),
+        }
+    }
+
+    /// Whether the record stored at `stamp` has seen each write in `asked`. The state is decoded only when something is
+    /// asked.
+    pub fn covers(&self, stamp: &Stamp, asked: &[Stamp]) -> Result<Vec<bool>> {
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(match self {
+            Self::Without => asked.iter().map(|s| stamp >= s).collect(),
+            Self::Fresh(_) => {
+                asked.iter().map(|s| s.origin() == stamp.origin() && stamp.hlc >= s.hlc).collect()
+            }
+            Self::Stored(state) => {
+                let state = MergeState::decode_compact(state)
+                    .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}")))?;
+                let seen = |s: &Stamp| {
+                    let writer = WriterId { node: s.node, epoch: s.epoch };
+                    state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                };
+                asked.iter().map(seen).collect()
+            }
+        })
+    }
+}
+
+/// A stored document record, borrowed: every reader of one goes through this.
+struct RawRecord<'a> {
+    stamp: Stamp,
+    deleted: bool,
+    state: RawState<'a>,
+    body: &'a [u8],
+}
+
+impl<'a> RawRecord<'a> {
+    fn read(mut input: &'a [u8]) -> Result<Self> {
+        let form = take_form(&mut input)?;
+        let stamp = take_stamp(&mut input)?;
+        let deleted = take(&mut input, 1)?[0] != 0;
+        let state = match form {
+            Form::Without => RawState::Without,
+            Form::Stored => {
+                let len = take_varint(&mut input)?;
+                RawState::Stored(take(&mut input, len)?)
+            }
+            Form::Fresh if deleted => {
+                return Err(corrupt("a tombstone is stored as a fresh insert"));
+            }
+            Form::Fresh => RawState::Fresh(take_hash(&mut input)?),
+        };
+        // The body is the remainder; no length prefix needed since it is last.
+        Ok(Self { stamp, deleted, state, body: input })
+    }
+
+    fn meta(&self) -> Result<Option<Cow<'a, [u8]>>> {
+        Ok(match &self.state {
+            RawState::Without => None,
+            RawState::Stored(state) => Some(Cow::Borrowed(*state)),
+            RawState::Fresh(hash) => Some(Cow::Owned(fresh_state(&self.stamp, self.body, hash)?)),
+        })
     }
 }
 
@@ -214,7 +350,8 @@ pub fn decode_doc_id(input: &mut &[u8]) -> Result<DocId> {
 // DocRecord
 // ---------------------------------------------------------------------------
 
-/// Zero-clone encoder for a document record from borrowed parts (ADR-299).
+/// Zero-clone encoder for a document record from borrowed parts (ADR-299). It stores `meta` as it is given:
+/// [`encode_doc_record`] leaves out one that can be built again.
 pub fn encode_doc_record_parts(
     stamp: &Stamp,
     deleted: bool,
@@ -235,6 +372,11 @@ pub fn encode_doc_record_parts(
 }
 
 pub fn encode_doc_record(record: &DocRecord) -> Vec<u8> {
+    if let (false, Some(meta)) = (record.deleted, &record.meta)
+        && let Some(hash) = fresh_hash(&record.stamp, &record.body, meta)
+    {
+        return encode_fresh_doc_record(&record.stamp, &record.body, &hash);
+    }
     encode_doc_record_parts(&record.stamp, record.deleted, &record.body, record.meta.as_deref())
 }
 
@@ -250,37 +392,34 @@ pub fn decode_doc_record_with_meta(input: &[u8]) -> Result<DocRecord> {
     decode_doc_record_inner(input, true)
 }
 
-fn decode_doc_record_inner(mut input: &[u8], keep_meta: bool) -> Result<DocRecord> {
-    let has_meta = check_version_meta(&mut input)?;
-    let stamp = take_stamp(&mut input)?;
-    let deleted = take(&mut input, 1)?[0] != 0;
-    let mut meta = None;
-    if has_meta {
-        let len = take_varint(&mut input)?;
-        let bytes = take(&mut input, len)?;
-        if keep_meta {
-            meta = Some(bytes.to_vec());
-        }
-    }
-    // The body is the remainder; no length prefix needed since it is last.
-    Ok(DocRecord { stamp, deleted, body: input.to_vec(), meta })
+fn decode_doc_record_inner(input: &[u8], keep_meta: bool) -> Result<DocRecord> {
+    let raw = RawRecord::read(input)?;
+    let meta = if keep_meta { raw.meta()?.map(Cow::into_owned) } else { None };
+    Ok(DocRecord { stamp: raw.stamp, deleted: raw.deleted, body: raw.body.to_vec(), meta })
+}
+
+/// A live document record whose merge state is a fresh insert's, with the hash `hash`: the state is not stored
+/// ([`FRESH_FORMAT_VERSION`]). The caller has built the state and knows that it is that one.
+pub(crate) fn encode_fresh_doc_record(stamp: &Stamp, body: &[u8], hash: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + STAMP_LEN + 1 + HASH_LEN + body.len());
+    out.push(FRESH_FORMAT_VERSION);
+    put_stamp(stamp, &mut out);
+    out.push(0);
+    out.extend_from_slice(hash);
+    out.extend_from_slice(body);
+    out
 }
 
 /// The hash of the merged state an encoded document record carries, read from the stored bytes
 /// without copying or decoding the state: `None` for a version 1 record (no state) or bytes
 /// that are not a record.
 pub fn doc_record_state_hash(input: &[u8]) -> Option<[u8; 16]> {
-    kimmy_core::merge_state::MergeState::loss_free_hash_of(doc_record_meta(input)?).ok()
+    RawRecord::read(input).ok()?.state.hash().ok()?
 }
 
-/// The merged-state bytes of an encoded record, borrowed: `None` for a version 1 record.
-pub(crate) fn doc_record_meta(mut input: &[u8]) -> Option<&[u8]> {
-    if !check_version_meta(&mut input).ok()? {
-        return None;
-    }
-    take(&mut input, STAMP_LEN + 1).ok()?;
-    let len = take_varint(&mut input).ok()?;
-    take(&mut input, len).ok()
+/// The merged-state bytes of an encoded record: `None` for a version 1 record.
+pub(crate) fn doc_record_meta(input: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
+    RawRecord::read(input)?.meta()
 }
 
 /// What a read of the record answers besides the document: its version identity and, for each
@@ -294,21 +433,7 @@ pub fn doc_record_seen(
     asked: &[Stamp],
 ) -> Result<crate::docs::Seen> {
     let version = doc_record_version(record, raw);
-    let covers = match (asked.is_empty(), doc_record_meta(raw)) {
-        (true, _) => Vec::new(),
-        (false, None) => asked.iter().map(|s| record.stamp >= *s).collect(),
-        (false, Some(meta)) => {
-            let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
-                .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}")))?;
-            asked
-                .iter()
-                .map(|s| {
-                    let writer = kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
-                    state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
-                })
-                .collect()
-        }
-    };
+    let covers = RawRecord::read(raw)?.state.covers(&record.stamp, asked)?;
     Ok(crate::docs::Seen { version, covers })
 }
 
@@ -324,44 +449,19 @@ pub fn doc_record_version(record: &DocRecord, raw: &[u8]) -> kimmy_core::DocVers
 /// Header-only [`doc_record_seen`]: reads the record's version identity and optional `covers`
 /// answers directly from `raw` without copying or decoding the BSON body.
 pub fn doc_record_seen_raw(raw: &[u8], asked: &[Stamp]) -> Result<crate::docs::Seen> {
-    let mut input = raw;
-    let has_meta = check_version_meta(&mut input)?;
-    let stamp = take_stamp(&mut input)?;
-    take(&mut input, 1)?;
-    let meta = if has_meta {
-        let len = take_varint(&mut input)?;
-        Some(take(&mut input, len)?)
-    } else {
-        None
+    let RawRecord { stamp, state, .. } = RawRecord::read(raw)?;
+    let version = match state.hash().ok().flatten() {
+        Some(hash) => kimmy_core::DocVersion::Etag(stamp, hash),
+        None => kimmy_core::DocVersion::Stamp(stamp),
     };
-    let version =
-        match meta.and_then(|m| kimmy_core::merge_state::MergeState::loss_free_hash_of(m).ok()) {
-            Some(hash) => kimmy_core::DocVersion::Etag(stamp, hash),
-            None => kimmy_core::DocVersion::Stamp(stamp),
-        };
-    let covers = match (asked.is_empty(), meta) {
-        (true, _) => Vec::new(),
-        (false, None) => asked.iter().map(|s| stamp >= *s).collect(),
-        (false, Some(meta)) => {
-            let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
-                .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}")))?;
-            asked
-                .iter()
-                .map(|s| {
-                    let writer = kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
-                    state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
-                })
-                .collect()
-        }
-    };
-    Ok(crate::docs::Seen { version, covers })
+    Ok(crate::docs::Seen { version, covers: state.covers(&stamp, asked)? })
 }
 
 /// Borrowed header, optional merge state, and raw BSON body of a live record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawDocParts<'a> {
     pub stamp: Stamp,
-    pub meta: Option<&'a [u8]>,
+    pub state: RawState<'a>,
     pub body: &'a [u8],
 }
 
@@ -371,20 +471,9 @@ pub struct RawDocParts<'a> {
 /// Returns `Ok(None)` for a tombstone, or `Ok(Some(RawDocParts))` for
 /// a live record. Validates the format version byte, stamp, deleted flag, and
 /// varint-prefixed merge state length identically to [`decode_doc_record_with_meta`].
-pub fn doc_record_raw_parts(mut input: &[u8]) -> Result<Option<RawDocParts<'_>>> {
-    let has_meta = check_version_meta(&mut input)?;
-    let stamp = take_stamp(&mut input)?;
-    let deleted = take(&mut input, 1)?[0] != 0;
-    let meta = if has_meta {
-        let len = take_varint(&mut input)?;
-        Some(take(&mut input, len)?)
-    } else {
-        None
-    };
-    if deleted {
-        return Ok(None);
-    }
-    Ok(Some(RawDocParts { stamp, meta, body: input }))
+pub fn doc_record_raw_parts(input: &[u8]) -> Result<Option<RawDocParts<'_>>> {
+    let RawRecord { stamp, deleted, state, body } = RawRecord::read(input)?;
+    Ok((!deleted).then_some(RawDocParts { stamp, state, body }))
 }
 
 /// The raw BSON body of an encoded live document record, borrowed with zero
@@ -393,18 +482,9 @@ pub fn doc_record_raw_parts(mut input: &[u8]) -> Result<Option<RawDocParts<'_>>>
 /// Validates the version byte (`FORMAT_VERSION` or `META_FORMAT_VERSION`),
 /// skips the 44-byte stamp, checks the deleted flag, and skips any
 /// varint-prefixed merge state (`META_FORMAT_VERSION`).
-pub fn doc_record_live_body(mut input: &[u8]) -> Result<Option<&[u8]>> {
-    let has_meta = check_version_meta(&mut input)?;
-    take(&mut input, STAMP_LEN)?;
-    let deleted = take(&mut input, 1)?[0] != 0;
-    if has_meta {
-        let len = take_varint(&mut input)?;
-        take(&mut input, len)?;
-    }
-    if deleted {
-        return Ok(None);
-    }
-    Ok(Some(input))
+pub fn doc_record_live_body(input: &[u8]) -> Result<Option<&[u8]>> {
+    let raw = RawRecord::read(input)?;
+    Ok((!raw.deleted).then_some(raw.body))
 }
 
 /// Whether an encoded document record is live, read from its fixed-width header
@@ -416,7 +496,7 @@ pub fn doc_record_live_body(mut input: &[u8]) -> Result<Option<&[u8]>> {
 /// key — but the copy [`decode_doc_record`] makes of every body, and the BSON
 /// parse a document read adds to it, are not (ADR-133's addendum).
 pub fn doc_record_is_live(mut input: &[u8]) -> Result<bool> {
-    check_version_meta(&mut input)?;
+    take_form(&mut input)?;
     take(&mut input, STAMP_LEN)?;
     Ok(take(&mut input, 1)?[0] == 0)
 }
@@ -427,7 +507,7 @@ pub fn doc_record_is_live(mut input: &[u8]) -> Result<bool> {
 /// For a walk that asks only whether any record was written after a point, as
 /// [`doc_record_is_live`] is for one that only counts.
 pub fn doc_record_header(mut input: &[u8]) -> Result<(Stamp, bool)> {
-    check_version_meta(&mut input)?;
+    take_form(&mut input)?;
     let stamp = take_stamp(&mut input)?;
     Ok((stamp, take(&mut input, 1)?[0] == 0))
 }
@@ -457,22 +537,28 @@ impl RecordView {
 /// [`RecordView`] of an encoded record. A version 1 record is read from its header alone, as
 /// [`doc_record_header`] does; a version 2 record's merged state is decoded.
 pub fn doc_record_view(input: &[u8]) -> Result<RecordView> {
-    let (stamp, live) = doc_record_header(input)?;
-    let Some(meta) = doc_record_meta(input) else {
-        return Ok(RecordView::plain(stamp, live));
+    let RawRecord { stamp, deleted, state: raw, .. } = RawRecord::read(input)?;
+    let live = !deleted;
+    let meta = match raw {
+        RawState::Without => return Ok(RecordView::plain(stamp, live)),
+        // It has seen its own write and no other.
+        RawState::Fresh(hash) => {
+            let origins = vec![(stamp.origin(), stamp.hlc)];
+            return Ok(RecordView { stamp, live, state: Some(hash), origins });
+        }
+        RawState::Stored(meta) => meta,
     };
-    let state = kimmy_core::merge_state::MergeState::decode_compact(meta)
+    let state = MergeState::decode_compact(meta)
         .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?;
     // Without its loss records: read from the header, no second encoding (the state was decoded above, which
     // checked the header's hash).
-    let hash = kimmy_core::merge_state::MergeState::loss_free_hash_of(meta)
-        .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?;
+    let hash = raw.hash()?;
     let origins = state
         .vv
         .iter()
         .map(|(w, h)| (kimmy_core::Origin { node: w.node, epoch: w.epoch }, *h))
         .collect();
-    Ok(RecordView { stamp, live, state: Some(hash), origins })
+    Ok(RecordView { stamp, live, state: hash, origins })
 }
 
 // ---------------------------------------------------------------------------
@@ -538,12 +624,34 @@ fn op_kind_from_tag(tag: u8) -> Result<OpKind> {
 /// Encode an [`OplogEntry`] into `out`, appending directly with exact pre-reservation and zero
 /// temporary allocations (ADR-299).
 pub fn encode_oplog_entry_into(entry: &OplogEntry, out: &mut Vec<u8>) {
+    encode_oplog_row_into(entry, fresh_hash_of_entry(entry).as_ref(), out);
+}
+
+/// The hash of the entry's merge state if that is a fresh insert's.
+pub(crate) fn fresh_hash_of_entry(entry: &OplogEntry) -> Option<[u8; 16]> {
+    fresh_hash(&entry.stamp, entry.body.as_deref()?, entry.meta.as_deref()?)
+}
+
+/// [`encode_oplog_entry_into`] by a caller that knows: `fresh` is the hash of the entry's merge state if that is a fresh
+/// insert's, and the state is then not stored ([`FRESH_FORMAT_VERSION`]).
+pub(crate) fn encode_oplog_row_into(
+    entry: &OplogEntry,
+    fresh: Option<&[u8; 16]>,
+    out: &mut Vec<u8>,
+) {
     let id_len = entry.doc_id.as_ref().map_or(0, doc_id_encoded_len);
     let body_len = entry.body.as_ref().map_or(0, Vec::len);
-    let meta_part = entry.meta.as_ref().map_or(0, |m| 4 + m.len());
+    let meta_part = match fresh {
+        Some(hash) => hash.len(),
+        None => entry.meta.as_ref().map_or(0, |m| 4 + m.len()),
+    };
     let total = 1 + 1 + 8 + 4 + id_len + 4 + body_len + meta_part;
     out.reserve(total);
-    out.push(if entry.meta.is_some() { META_FORMAT_VERSION } else { FORMAT_VERSION });
+    out.push(match (fresh, &entry.meta) {
+        (Some(_), _) => FRESH_FORMAT_VERSION,
+        (None, Some(_)) => META_FORMAT_VERSION,
+        (None, None) => FORMAT_VERSION,
+    });
     out.push(op_kind_tag(entry.kind));
     out.extend_from_slice(&entry.collection.0.to_be_bytes());
 
@@ -556,9 +664,11 @@ pub fn encode_oplog_entry_into(entry: &OplogEntry, out: &mut Vec<u8>) {
     }
 
     put_opt_bytes(entry.body.as_deref(), out);
-    // version 2 only: the merge state follows the body
-    if let Some(meta) = &entry.meta {
-        put_bytes(meta, out);
+    // The merge state follows the body, or the hash of one that is not stored.
+    match (fresh, &entry.meta) {
+        (Some(hash), _) => out.extend_from_slice(hash),
+        (None, Some(meta)) => put_bytes(meta, out),
+        (None, None) => {}
     }
 }
 
@@ -571,7 +681,7 @@ pub fn encode_oplog_entry(entry: &OplogEntry) -> Vec<u8> {
 /// Whether an encoded oplog entry carries a merge state: the entry of a `field` collection does, and one of a
 /// `document` collection does not, which its version byte says before anything else is read.
 pub fn oplog_entry_carries_state(input: &[u8]) -> bool {
-    input.first() == Some(&META_FORMAT_VERSION)
+    matches!(input.first(), Some(&(META_FORMAT_VERSION | FRESH_FORMAT_VERSION)))
 }
 
 /// The kind and collection of an encoded oplog entry, read from its fixed-width
@@ -581,7 +691,7 @@ pub fn oplog_entry_carries_state(input: &[u8]) -> bool {
 /// entry is judged on these nine bytes, and only a match pays for
 /// [`decode_oplog_entry`] and the copy of its body.
 pub fn decode_oplog_kind_and_collection(mut input: &[u8]) -> Result<(OpKind, CollectionId)> {
-    check_version_meta(&mut input)?;
+    take_form(&mut input)?;
     let kind = op_kind_from_tag(take(&mut input, 1)?[0])?;
     let collection =
         CollectionId(u64::from_be_bytes(take(&mut input, 8)?.try_into().expect("8 bytes")));
@@ -590,9 +700,19 @@ pub fn decode_oplog_kind_and_collection(mut input: &[u8]) -> Result<(OpKind, Col
 
 /// The entry stored under `key` with value `input`: the stamp is the key's
 /// ([`decode_oplog_key`]), the rest is the value ([`encode_oplog_entry`]).
-pub fn decode_oplog_entry(key: &[u8], mut input: &[u8]) -> Result<OplogEntry> {
+pub fn decode_oplog_entry(key: &[u8], input: &[u8]) -> Result<OplogEntry> {
+    decode_oplog_entry_inner(key, input, true)
+}
+
+/// The entry without its merge state, for a reader that shows the change and joins nothing: `meta` is `None` in the
+/// result, and nothing is built or copied for it.
+pub fn decode_oplog_entry_body(key: &[u8], input: &[u8]) -> Result<OplogEntry> {
+    decode_oplog_entry_inner(key, input, false)
+}
+
+fn decode_oplog_entry_inner(key: &[u8], mut input: &[u8], keep_meta: bool) -> Result<OplogEntry> {
     let stamp = decode_oplog_key(key)?;
-    let has_meta = check_version_meta(&mut input)?;
+    let form = take_form(&mut input)?;
     let kind = op_kind_from_tag(take(&mut input, 1)?[0])?;
     let collection =
         CollectionId(u64::from_be_bytes(take(&mut input, 8)?.try_into().expect("8 bytes")));
@@ -601,8 +721,17 @@ pub fn decode_oplog_entry(key: &[u8], mut input: &[u8]) -> Result<OplogEntry> {
         Some(mut bytes) => Some(decode_doc_id(&mut bytes)?),
         None => None,
     };
-    let body = take_opt_bytes(&mut input)?.map(<[u8]>::to_vec);
-    let meta = if has_meta { Some(take_bytes(&mut input)?.to_vec()) } else { None };
+    let body = take_opt_bytes(&mut input)?;
+    let meta = match form {
+        _ if !keep_meta => None,
+        Form::Without => None,
+        Form::Stored => Some(take_bytes(&mut input)?.to_vec()),
+        Form::Fresh => {
+            let body = body.ok_or_else(|| corrupt("a fresh insert's entry has no body"))?;
+            Some(fresh_state(&stamp, body, &take_hash(&mut input)?)?)
+        }
+    };
+    let body = body.map(<[u8]>::to_vec);
 
     Ok(OplogEntry { stamp, kind, collection, doc_id, body, meta })
 }
@@ -778,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn a_meta_length_past_the_end_is_corrupt_and_version_3_is_unsupported() {
+    fn a_meta_length_past_the_end_is_corrupt_and_version_4_is_unsupported() {
         let good =
             encode_doc_record(&DocRecord::live(stamp(1, 1), Vec::new()).with_meta(meta_of(10)));
         // cut inside the meta
@@ -794,12 +923,12 @@ mod tests {
         let mut endless = good[..at].to_vec();
         endless.extend_from_slice(&[0xff; 8]);
         assert!(decode_doc_record(&endless).is_err());
-        let mut v3 = good.clone();
-        v3[0] = 3;
-        for r in [decode_doc_record(&v3), decode_doc_record_with_meta(&v3)] {
-            assert!(matches!(r, Err(StorageError::UnsupportedFormat { found: 3, .. })));
+        let mut v4 = good.clone();
+        v4[0] = 4;
+        for r in [decode_doc_record(&v4), decode_doc_record_with_meta(&v4)] {
+            assert!(matches!(r, Err(StorageError::UnsupportedFormat { found: 4, .. })));
         }
-        assert!(doc_record_header(&v3).is_err() && doc_record_is_live(&v3).is_err());
+        assert!(doc_record_header(&v4).is_err() && doc_record_is_live(&v4).is_err());
     }
 
     #[test]
@@ -1002,7 +1131,7 @@ mod tests {
     #[test]
     fn a_future_format_version_is_rejected() {
         let mut bytes = encode_doc_record(&DocRecord::tombstone(stamp(1, 1)));
-        bytes[0] = META_FORMAT_VERSION + 1;
+        bytes[0] = FRESH_FORMAT_VERSION + 1;
         assert!(matches!(decode_doc_record(&bytes), Err(StorageError::UnsupportedFormat { .. })));
     }
 
@@ -1055,7 +1184,8 @@ mod tests {
                 let got_body = got.expect("live record returns Some(body)");
                 let parts = parts.expect("live record returns Some(parts)");
                 assert_eq!(parts.stamp, decoded.stamp);
-                assert_eq!(parts.meta, decoded.meta.as_deref());
+                let state = decoded.meta.as_deref().map_or(RawState::Without, RawState::Stored);
+                assert_eq!(parts.state, state);
                 assert_eq!(parts.body, decoded.body.as_slice());
                 assert_eq!(got_body, decoded.body.as_slice());
                 if !got_body.is_empty() {
@@ -1095,15 +1225,15 @@ mod tests {
         assert!(matches!(doc_record_live_body(&endless), Err(StorageError::Corrupt(_))));
         assert!(matches!(doc_record_raw_parts(&endless), Err(StorageError::Corrupt(_))));
 
-        let mut v3 = v1;
-        v3[0] = META_FORMAT_VERSION + 1;
+        let mut v4 = v1;
+        v4[0] = FRESH_FORMAT_VERSION + 1;
         assert!(matches!(
-            doc_record_live_body(&v3),
-            Err(StorageError::UnsupportedFormat { found: 3, .. })
+            doc_record_live_body(&v4),
+            Err(StorageError::UnsupportedFormat { found: 4, .. })
         ));
         assert!(matches!(
-            doc_record_raw_parts(&v3),
-            Err(StorageError::UnsupportedFormat { found: 3, .. })
+            doc_record_raw_parts(&v4),
+            Err(StorageError::UnsupportedFormat { found: 4, .. })
         ));
     }
 
@@ -1141,11 +1271,11 @@ mod tests {
 
         // Truncated header and unsupported version fail cleanly.
         assert!(doc_record_seen_raw(&v1_raw[..10], &[]).is_err());
-        let mut v3 = v1_raw;
-        v3[0] = META_FORMAT_VERSION + 1;
+        let mut v4 = v1_raw;
+        v4[0] = FRESH_FORMAT_VERSION + 1;
         assert!(matches!(
-            doc_record_seen_raw(&v3, &[]),
-            Err(StorageError::UnsupportedFormat { found: 3, .. })
+            doc_record_seen_raw(&v4, &[]),
+            Err(StorageError::UnsupportedFormat { found: 4, .. })
         ));
     }
 }

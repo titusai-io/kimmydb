@@ -96,7 +96,7 @@ const MAY_DIFFER: &[(u8, &str)] = &[(T_META, "format_version"), (T_META, "gc:tom
 const RESTORE_MAY_DIFFER: &[(u8, &str)] = &[(T_META, "epoch"), (T_META, "founding_epoch")];
 
 /// The backup records the steps rewrite, by table tag and key prefix. Each is checked by [`check_steps`]. None: the step to
-/// schema 18 changes no row.
+/// schema 19 changes no row.
 const STEP_CHANGES: &[(u8, &[u8])] = &[];
 
 /// The tables the single node's seed must leave rows in, by backup tag, so that the comparison covers each (vectors are

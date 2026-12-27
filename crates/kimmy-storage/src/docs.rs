@@ -430,6 +430,8 @@ pub(crate) struct StagedBatchInsert {
     pub(crate) version: kimmy_core::DocVersion,
     pub(crate) doc_write: crate::live_count::BatchDocWrite,
     pub(crate) entry: OplogEntry,
+    /// The hash of the entry's merge state if that is a fresh insert's and need not be stored.
+    pub(crate) fresh: Option<[u8; 16]>,
     pub(crate) loss_entries: Vec<OplogEntry>,
 }
 
@@ -807,25 +809,11 @@ impl Engine {
         let Some(parts) = codec::doc_record_raw_parts(raw.value())? else {
             return Ok(RawDocReadOutcome::NotFound);
         };
-        let (version, covers) = match (resolved.meta.merge_policy, parts.meta) {
-            (MergePolicy::Field, Some(meta)) => {
-                let hash = kimmy_core::merge_state::MergeState::loss_free_hash_of(meta)
-                    .map_err(|e| StorageError::Corrupt(format!("the merge state: {e:?}")))?;
-                let covers = if asked.is_empty() {
-                    Vec::new()
-                } else {
-                    let state = field_write::load(Some(meta))?;
-                    asked
-                        .iter()
-                        .map(|s| {
-                            let writer =
-                                kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
-                            state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
-                        })
-                        .collect()
-                };
-                (kimmy_core::DocVersion::Etag(parts.stamp, hash), covers)
-            }
+        let (version, covers) = match (resolved.meta.merge_policy, parts.state.hash()?) {
+            (MergePolicy::Field, Some(hash)) => (
+                kimmy_core::DocVersion::Etag(parts.stamp, hash),
+                parts.state.covers(&parts.stamp, asked)?,
+            ),
             (MergePolicy::Field, None) => {
                 return Err(StorageError::Corrupt(
                     "a record of a field collection carries no merge state".into(),
@@ -1077,6 +1065,7 @@ impl Engine {
             let mut ids = Vec::with_capacity(pending.len());
             let mut doc_writes = Vec::with_capacity(pending.len());
             let mut oplog_entries = Vec::with_capacity(pending.len());
+            let mut fresh = Vec::with_capacity(pending.len());
             let mut any_loss_entries = false;
             for (index, (doc, checked)) in pending.into_iter().enumerate() {
                 let staged = self
@@ -1085,9 +1074,11 @@ impl Engine {
                 ids.push((staged.id, staged.version));
                 doc_writes.push(staged.doc_write);
                 oplog_entries.push(staged.entry);
+                fresh.push(staged.fresh);
                 if !staged.loss_entries.is_empty() {
                     any_loss_entries = true;
                     oplog_entries.extend(staged.loss_entries);
+                    fresh.resize(oplog_entries.len(), None);
                 }
             }
             doc_writes.sort_unstable_by(|a, b| {
@@ -1096,7 +1087,7 @@ impl Engine {
             crate::live_count::put_records_sorted(&txn, &mut tables.docs, &doc_writes)
                 .map_err(BulkInsertError::transaction)?;
             tables
-                .append_local_oplog_batch(&txn, &oplog_entries)
+                .append_local_oplog_batch(&txn, &oplog_entries, &fresh)
                 .map_err(BulkInsertError::transaction)?;
             if any_loss_entries {
                 oplog_entries.retain(|e| e.kind != OpKind::LossRecord);
@@ -1353,11 +1344,14 @@ impl Engine {
             }
             None => (body, None, None, Vec::new()),
         };
-        let encoded = codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref());
         let (single_origin, state_hash) = match (coll.merge_policy, hash) {
             (MergePolicy::Document, _) => (true, None),
             (MergePolicy::Field, Some(h)) if !has_prior && entered.is_empty() => (true, Some(h)),
             _ => (false, None),
+        };
+        let encoded = match &state_hash {
+            Some(hash) => codec::encode_fresh_doc_record(&stamp, &body, hash),
+            None => codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref()),
         };
         let doc_write = crate::live_count::BatchDocWrite {
             collection: coll.id.0,
@@ -1385,7 +1379,7 @@ impl Engine {
             (MergePolicy::Field, Some(h)) => kimmy_core::DocVersion::Etag(stamp, h),
             _ => version_of_entry(&entry),
         };
-        Ok(StagedBatchInsert { id, version, doc_write, entry, loss_entries })
+        Ok(StagedBatchInsert { id, version, doc_write, entry, fresh: state_hash, loss_entries })
     }
 
     /// The half of an insert that writes: the stamp, the record and the oplog
@@ -1466,8 +1460,13 @@ impl Engine {
             }
             None => (body, None, None, Vec::new()),
         };
+        // A state that is not stored: the fresh insert's own (ADR-308).
+        let fresh = hash.filter(|_| !has_prior && entered.is_empty());
         {
-            let encoded = codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref());
+            let encoded = match &fresh {
+                Some(hash) => codec::encode_fresh_doc_record(&stamp, &body, hash),
+                None => codec::encode_doc_record_parts(&stamp, false, &body, meta.as_deref()),
+            };
             match (coll.merge_policy, hash) {
                 (MergePolicy::Document, _) => {
                     let view = codec::RecordView::plain(stamp, true);
@@ -1516,7 +1515,7 @@ impl Engine {
             body: Some(body),
             meta,
         };
-        tables.append_local_oplog(txn, &entry)?;
+        tables.append_local_row(txn, &entry, fresh.as_ref())?;
         // After the entry of the write that stored the state: a stream reads the change before the news of the loss.
         if !entered.is_empty() {
             self.append_own_loss_entries_with(txn, coll, &id, entered, |entry| {

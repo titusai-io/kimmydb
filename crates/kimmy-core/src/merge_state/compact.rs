@@ -766,6 +766,20 @@ impl MergeState {
         Ok(Self::prepare_fresh_insert(doc)?.encode_compact(writer, hlc))
     }
 
+    /// Whether `bytes`, a compact state, can be what [`MergeState::encode_fresh_insert_compact`] gives for `writer` and
+    /// `hlc`: a look at the header, the one writer and the one life. It says no at once of nearly every state that is
+    /// not a fresh insert's (a later write has a later stamp than the life), and yes is only a reason to compare.
+    pub fn may_be_a_fresh_insert(bytes: &[u8], writer: &WriterId, hlc: Hlc) -> bool {
+        let mut r = R::new(bytes);
+        let mut next = |want: &[u8]| r.take(want.len()).is_ok_and(|found| found == want);
+        next(&MAGIC)
+            && next(&[VERSION, 1])
+            && next(&writer.node.to_bytes())
+            && next(&writer.epoch.0)
+            && next(&[1])
+            && next(&hlc.to_bytes())
+    }
+
     /// Build a reusable off-lock compact template for a fresh `MergePolicy::Field` insert
     /// (`prior == None`) by `writer` (ADR-299).
     ///
@@ -1710,6 +1724,57 @@ mod fresh_insert_tests {
         );
         let decoded = MergeState::decode_compact(&fast_bytes).expect("canonical decode");
         assert_eq!(decoded, w.state, "decoded MergeState mismatch for {doc:?}");
+    }
+
+    /// Storage keeps the hash of this and not the bytes (ADR-308), and builds the bytes again from the document, for as
+    /// long as the row lies there. **A change of either value here is a change of the stored form**: it needs a new record
+    /// version in `kimmy_storage::codec`, and the old one keeps this function.
+    #[test]
+    fn a_fresh_insert_of_a_document_gives_the_same_state_for_good() {
+        let writer = WriterId {
+            node: NodeId::from_bytes([0xa1; 16]),
+            epoch: super::super::types::Epoch(std::array::from_fn(|i| i as u8)),
+        };
+        let hlc = Hlc::new(1_798_000_000_123, 7);
+        let doc = doc! {
+            "_id": bson::oid::ObjectId::from_bytes([7; 12]),
+            "null": Bson::Null,
+            "i32": -7i32,
+            "i64": 1i64 << 42,
+            "dbl": -0.0f64,
+            "nan": f64::from_bits(0x7ff8_0000_0000_0001),
+            "dec": Bson::Decimal128("1.50".parse().unwrap()),
+            "s": "caf\u{e9} \u{1f980}",
+            "b": true,
+            "d": bson::DateTime::from_millis(-5),
+            "bin": Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Uuid,
+                bytes: vec![1; 16],
+            }),
+            "ts": Bson::Timestamp(bson::Timestamp { time: 9, increment: 2 }),
+            "re": Bson::RegularExpression(bson::Regex {
+                pattern: "^foo".try_into().unwrap(),
+                options: "i".try_into().unwrap(),
+            }),
+            "empty": {},
+            "sub": { "z": 1, "a": { "deep": [1, [2i64, { "k": Bson::Null }], {}] } },
+            "": "no name",
+            "a.b": "a dot",
+        };
+        let body = bson::serialize_to_vec(&doc).unwrap();
+        let doc: bson::Document = bson::deserialize_from_slice(&body).unwrap();
+        let (bytes, hash) = MergeState::encode_fresh_insert_compact(writer, hlc, &doc).unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(&hash), "8047ed6bb079db439504756e50f847a0");
+        assert_eq!((hex(&bytes[..4]), bytes.len()), ("514d5302".into(), 1190));
+        assert!(MergeState::may_be_a_fresh_insert(&bytes, &writer, hlc));
+        for (writer, hlc) in [
+            (WriterId { node: NodeId::from_bytes([1; 16]), ..writer }, hlc),
+            (writer, Hlc::new(1_798_000_000_123, 8)),
+        ] {
+            assert!(!MergeState::may_be_a_fresh_insert(&bytes, &writer, hlc));
+        }
+        assert!((0..64).all(|n| !MergeState::may_be_a_fresh_insert(&bytes[..n], &writer, hlc)));
     }
 
     #[test]

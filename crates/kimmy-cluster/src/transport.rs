@@ -15686,7 +15686,7 @@ mod tests {
                 reason.starts_with(&format!(
                     "this member keeps storage schema {} (KimmyDB {})",
                     crate::protocol::SCHEMA,
-                    kimmy_core::build::SCHEMA_18_RELEASE
+                    kimmy_core::build::SCHEMA_19_RELEASE
                 )),
                 "{reason}"
             );

@@ -130,6 +130,28 @@ fn the_composition_of_a_document_is_fixed() {
     record.extend_from_slice(&[0, 1, 0xee, 0xb0, 0xb1]);
     assert_eq!(Document::of(&key, &value).unwrap().record(), record);
 
+    // Version 3, the same id and body, and the hash of a merge state that is not stored.
+    let mut value = vec![3, 1, 0, 0, 0, 0, 0, 0, 0, 5];
+    value.extend_from_slice(&[0, 0, 0, 9, 3, 0, 0, 0, 0, 0, 0, 1, 2]);
+    value.extend_from_slice(&[0, 0, 0, 2, 0xb0, 0xb1]);
+    value.extend_from_slice(&[0xcd; 16]);
+    let mut record = vec![3];
+    record.extend_from_slice(&key);
+    record.push(0);
+    record.extend_from_slice(&[0xcd; 16]);
+    record.extend_from_slice(&[0xb0, 0xb1]);
+    let document = Document::of(&key, &value).unwrap();
+    assert_eq!(document.record(), record);
+    assert!(document.is(&record));
+    for at in 0..record.len() {
+        let mut other = record.clone();
+        other[at] ^= 1;
+        assert!(!document.is(&other), "byte {at} is compared");
+    }
+    for len in 0..value.len() {
+        assert!(Document::of(&key, &value[..len]).is_none(), "cut at {len}");
+    }
+
     // Version 1, the same id, no body: deleted, and `{_id: 258}`.
     let mut value = vec![1, 4, 0, 0, 0, 0, 0, 0, 0, 5];
     value.extend_from_slice(&[0, 0, 0, 9, 3, 0, 0, 0, 0, 0, 0, 1, 2]);
