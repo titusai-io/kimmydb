@@ -844,6 +844,8 @@ impl redb::StorageBackend for OrderedFile {
             }
             return Ok(());
         }
+        // The file has another length than the growth gave it: the next sync is not the growth's.
+        state.growing = None;
         Ok(self.directly(state, |disk| {
             if len > now {
                 self.allocate(&mut blocks, now, len)?;
