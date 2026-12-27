@@ -256,7 +256,16 @@ pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<
             if under_id(target_path) {
                 return Err(Error::InvalidUpdate("_id is immutable and cannot be updated".into()));
             }
+            // Before anything goes along the path: a write makes a document for each name of it.
+            let names = |path: &str| {
+                kimmy_core::limits::check_path_names(path)
+                    .map_err(|why| Error::InvalidUpdate(format!("${op}: {why}")))
+            };
+            names(target_path)?;
             let kind = parse_op(op, arg)?;
+            if let OpKind::Rename(target) = &kind {
+                names(target)?;
+            }
             let identifiers = positional_identifiers(target_path)?;
             if let OpKind::Rename(target) = &kind
                 && (has_positional(target_path) || has_positional(target))

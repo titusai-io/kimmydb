@@ -11,8 +11,17 @@
 //! total and stops at the first element that takes it over the limit, so it never
 //! holds more than the limit and one element. Every function takes the limit as a
 //! parameter, so a test reaches it with a small one.
+//!
+//! The same walk counts the **levels** of a value, the documents and arrays that lie
+//! within each other in it ([`Extent`]), and a builder refuses what would be nested
+//! deeper than [`MAX_QUERY_LEVELS`] (`400`). It is counted before the value is
+//! built, from the value that goes inside, so nothing deeper than the limit is ever
+//! there to be copied, compared, encoded or dropped, each of which goes down a value
+//! by recursion. A builder that asks nothing here is one that cannot answer more
+//! levels than it was given.
 
 use bson::{Bson, Document};
+use kimmy_core::limits::MAX_QUERY_LEVELS;
 use kimmy_core::{Error, Result};
 
 /// The longest string an expression may build: one byte short of 16 MiB. The
@@ -49,11 +58,56 @@ fn digits(n: usize) -> usize {
     n.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
+/// What a value takes, by one walk of it: its bytes as a BSON payload, and its levels, the
+/// documents and arrays that lie within each other in it, itself included. A scalar has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub(crate) bytes: usize,
+    pub(crate) levels: usize,
+}
+
+impl Extent {
+    fn scalar(bytes: usize) -> Self {
+        Extent { bytes, levels: 0 }
+    }
+
+    /// The container of `elements`, each given as the bytes its type and name take and the value
+    /// in it. The bytes saturate; there are never more levels than the walk is deep.
+    fn of_container<'a>(elements: impl Iterator<Item = (usize, &'a Bson)>) -> Self {
+        let (bytes, inside) = elements.fold((5usize, 0usize), |(bytes, inside), (framing, v)| {
+            let of = extent(v);
+            (bytes.saturating_add(framing).saturating_add(of.bytes), inside.max(of.levels))
+        });
+        Extent { bytes, levels: inside + 1 }
+    }
+
+    /// The document `d`.
+    pub(crate) fn of_document(d: &Document) -> Self {
+        Self::of_container(d.iter().map(|(k, v)| (2usize.saturating_add(k.len()), v)))
+    }
+}
+
 /// What the document is as a BSON document, saturating.
 pub(crate) fn document_bytes(d: &Document) -> usize {
-    d.iter().fold(5usize, |sum, (k, v)| {
-        sum.saturating_add(2usize.saturating_add(k.len())).saturating_add(bson_bytes(v))
-    })
+    Extent::of_document(d).bytes
+}
+
+/// Refuse a value of `levels` levels that `what` is about to build, when that is more than a
+/// value in a query may have.
+///
+/// An [`Error::Limit`], as the size limits are no error of the one value either: `$and` and
+/// `$or` do not hold it back while another argument decides.
+#[inline]
+pub(crate) fn check_levels(what: &'static str, levels: usize) -> Result<()> {
+    if levels > MAX_QUERY_LEVELS { Err(too_many_levels(what)) } else { Ok(()) }
+}
+
+#[cold]
+fn too_many_levels(what: &'static str) -> Error {
+    Error::Limit(format!(
+        "{what} would be nested deeper than {MAX_QUERY_LEVELS} levels, the limit for a value in a \
+         query; build a flatter value, or fewer levels in each stage"
+    ))
 }
 
 /// The bytes of binary data as the encoder writes them after its length: the payload, and for
@@ -69,7 +123,12 @@ pub(crate) fn binary_length(b: &bson::Binary) -> usize {
 /// What the value is as the payload of a BSON element (its name and type byte
 /// excluded), saturating.
 pub(crate) fn bson_bytes(value: &Bson) -> usize {
-    match value {
+    extent(value).bytes
+}
+
+/// What the value takes: [`bson_bytes`], and its levels.
+pub(crate) fn extent(value: &Bson) -> Extent {
+    Extent::scalar(match value {
         Bson::Double(_) | Bson::Int64(_) | Bson::DateTime(_) | Bson::Timestamp(_) => 8,
         Bson::Int32(_) => 4,
         Bson::Decimal128(_) => 16,
@@ -89,17 +148,17 @@ pub(crate) fn bson_bytes(value: &Bson) -> usize {
         // and the document's terminator (1).
         Bson::DbPointer(_) => bson::serialize_to_vec(&bson::doc! { "a": value.clone() })
             .map_or(17, |bytes| bytes.len().saturating_sub(8)),
+        // The scope is a document, and a level, inside the value.
         Bson::JavaScriptCodeWithScope(c) => {
-            let scope = c.scope.iter().fold(5usize, |sum, (k, v)| {
-                sum.saturating_add(2 + k.len()).saturating_add(bson_bytes(v))
-            });
-            9usize.saturating_add(c.code.len()).saturating_add(scope)
+            let scope = Extent::of_document(&c.scope);
+            let bytes = 9usize.saturating_add(c.code.len()).saturating_add(scope.bytes);
+            return Extent { bytes, ..scope };
         }
-        Bson::Document(d) => document_bytes(d),
-        Bson::Array(items) => items.iter().enumerate().fold(5usize, |sum, (i, v)| {
-            sum.saturating_add(2 + digits(i)).saturating_add(bson_bytes(v))
-        }),
-    }
+        Bson::Document(d) => return Extent::of_document(d),
+        Bson::Array(items) => {
+            return Extent::of_container(items.iter().enumerate().map(|(i, v)| (2 + digits(i), v)));
+        }
+    })
 }
 
 /// The bytes an array of an expression is growing to, element by element. `add`
@@ -123,7 +182,7 @@ impl ArrayBudget {
     }
 
     /// The estimate of the memory the array holds parsed: the elements counted with
-    /// [`Self::add_tracked`] and [`Self::add_payload_held`], and the array's own header.
+    /// [`Self::add_tracked`] and [`Self::add_extent_held`], and the array's own header.
     pub(crate) fn held(&self) -> usize {
         self.held.saturating_add(std::mem::size_of::<Vec<Bson>>())
     }
@@ -134,10 +193,10 @@ impl ArrayBudget {
         self.add(value)
     }
 
-    /// [`Self::add_payload`], also counting `held` bytes of parsed memory for the element.
-    pub(crate) fn add_payload_held(&mut self, payload: usize, held: usize) -> Result<()> {
+    /// [`Self::add_extent`], also counting `held` bytes of parsed memory for the element.
+    pub(crate) fn add_extent_held(&mut self, element: Extent, held: usize) -> Result<()> {
         self.held = self.held.saturating_add(held);
-        self.add_payload(payload)
+        self.add_extent(element)
     }
 
     /// The size of the array as counted so far.
@@ -160,12 +219,19 @@ impl ArrayBudget {
         Ok(())
     }
 
-    /// Count `value` as the next element.
+    /// Count `value` as the next element, which is a level inside the array.
     pub(crate) fn add(&mut self, value: &Bson) -> Result<()> {
-        self.add_payload(bson_bytes(value))
+        self.add_extent(extent(value))
     }
 
-    /// Count an element whose payload is `payload` bytes.
+    /// [`Self::add`] for an element whose extent is known.
+    pub(crate) fn add_extent(&mut self, element: Extent) -> Result<()> {
+        check_levels(self.what, element.levels + 1)?;
+        self.add_payload(element.bytes)
+    }
+
+    /// Count an element whose payload is `payload` bytes: one that holds no document or array,
+    /// or whose levels the caller checks.
     pub(crate) fn add_payload(&mut self, payload: usize) -> Result<()> {
         let bytes = self.bytes.saturating_add(2 + digits(self.count)).saturating_add(payload);
         self.count += 1;
@@ -173,7 +239,7 @@ impl ArrayBudget {
     }
 }
 
-/// Refuse `items` as an array of `what` when it is over `max` bytes.
+/// Refuse `items` as an array of `what` when it is over `max` bytes, or too deep.
 pub(crate) fn check_array_within(what: &'static str, items: &[Bson], max: usize) -> Result<()> {
     let mut budget = ArrayBudget::new(what, max);
     items.iter().try_for_each(|item| budget.add(item))
@@ -229,27 +295,26 @@ impl DocBudget {
     }
 
     /// A budget for the document `what` builds, which is `doc` so far. Refuses
-    /// when `doc` is over `max` already.
+    /// when `doc` is over `max`, or too deep, already.
     pub(crate) fn of_document(what: &'static str, max: usize, doc: &Document) -> Result<Self> {
-        let budget = Self::starting_at(what, max, document_bytes(doc));
+        let whole = Extent::of_document(doc);
+        check_levels(what, whole.levels)?;
+        let budget = Self::starting_at(what, max, whole.bytes);
         budget.check(budget.bytes)?;
         Ok(budget)
     }
 
     /// Count the field `key` set to `value`, which replaces `old` (a value's
-    /// payload size) if the document has the key. Refuses before the value is
-    /// stored.
+    /// payload size) if the document has the key. The value is a level inside the
+    /// document. Refuses before the value is stored.
     pub(crate) fn set(&mut self, key: &str, old: Option<usize>, value: &Bson) -> Result<()> {
-        self.set_payload(key, old, bson_bytes(value))
+        let of = extent(value);
+        check_levels(self.what, of.levels + 1)?;
+        self.set_payload(key, old, of.bytes)
     }
 
-    /// [`Self::set`] for a value whose payload is `payload` bytes.
-    pub(crate) fn set_payload(
-        &mut self,
-        key: &str,
-        old: Option<usize>,
-        payload: usize,
-    ) -> Result<()> {
+    /// Count the field `key` set to a value whose payload is `payload` bytes.
+    fn set_payload(&mut self, key: &str, old: Option<usize>, payload: usize) -> Result<()> {
         let kept = self.bytes.saturating_sub(old.map_or(0, |o| 2 + key.len() + o));
         let bytes = kept.saturating_add(2 + key.len()).saturating_add(payload);
         self.check(bytes)?;
@@ -347,6 +412,15 @@ impl HeldArray {
         }
         Ok(())
     }
+}
+
+/// Refuse the document `doc`, which `what` has just built out of values that were each held to
+/// the limits, when it is over `max` bytes as a whole or too deep. It is as deep as such values
+/// and the few levels the builder put around them, so it is safe to walk and to drop.
+pub(crate) fn check_document(what: &'static str, doc: &Document, max: usize) -> Result<()> {
+    let whole = Extent::of_document(doc);
+    check_levels(what, whole.levels)?;
+    check_document_bytes(what, whole.bytes, max)
 }
 
 /// Refuse a document of `bytes` bytes, over `max`, that `what` is about to build or

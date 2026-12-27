@@ -3,6 +3,7 @@
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -54,6 +55,7 @@ pub fn parse_sort(doc: &Document) -> Result<Vec<SortKey>> {
                     "sort direction for {path:?} must be 1 or -1"
                 )));
             };
+            check_path_names(path).map_err(|why| Error::InvalidQuery(format!("sort: {why}")))?;
             Ok(SortKey::new(path.clone(), descending))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1053,7 +1055,12 @@ pub fn parse_find_projection(doc: &Document) -> Result<Option<FindProjection>> {
 /// `what` names the place in the message (`projection field`, `$sort key`): the stage parsers of
 /// `aggregate` refuse the same names (q7s4d0020 to d0022, d0030, d0031, d0052, d0053, d0057,
 /// d0063).
+///
+/// A path of too many names is refused first ([`check_path_names`]): the limit on the nesting of
+/// a request does not see one, being one string, and what is made of it is as deep as it is long
+/// (a [`PathTree`], and the documents a stage writes along it).
 pub(crate) fn check_field_path(what: &str, name: &str) -> Result<()> {
+    check_path_names(name).map_err(|why| Error::InvalidQuery(format!("{what}: {why}")))?;
     let refuse = |why: &str| Err(Error::InvalidQuery(format!("{what} {name:?}: {why}")));
     if name.is_empty() {
         return refuse("FieldPath cannot be constructed with empty string");

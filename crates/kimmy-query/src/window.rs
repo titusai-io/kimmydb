@@ -50,6 +50,7 @@ use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
 use kimmy_core::decimal::arith;
 use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result, path};
 
 use crate::accumulators::{self, Kind};
@@ -217,8 +218,12 @@ pub(crate) fn parse_sort_by(stage: &str, value: &Bson) -> Result<Vec<SortKey>> {
     shape::parse_sort(doc)
 }
 
-/// Parse a field name an operator writes: not empty, no `$` start, no empty path segment.
+/// Parse a field name an operator writes: not empty, no `$` start, no empty path segment, and
+/// no more names than a value in a query has levels, each of which can become a document.
 pub(crate) fn check_output_name(stage: &str, name: &str) -> Result<()> {
+    if let Err(why) = check_path_names(name) {
+        return bad(format!("{stage} output field name: {why}"));
+    }
     if name.is_empty()
         || name.starts_with('$')
         || name.contains('\0')
@@ -899,9 +904,7 @@ fn run_partition(
                 if path::resolve(doc, &output.name).is_empty() {
                     lease.charge(crate::budget::held_frame_growth(doc.len(), 1))?;
                 }
-                path::set(doc, &output.name, v.clone()).map_err(|e| {
-                    Error::InvalidQuery(format!("cannot set {:?}: {e}", output.name))
-                })?;
+                crate::aggregate::set_path(doc, &output.name, v.clone())?;
                 added = true;
             }
         }

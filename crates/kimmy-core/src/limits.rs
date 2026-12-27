@@ -16,9 +16,21 @@ pub const MAX_ID_BYTES: usize = 4096;
 
 /// The most documents and arrays that may lie within each other in a stored document, itself included. The JSON of a
 /// request is held to as many, so only updates and pipelines can build a deeper one. What reads a document goes down it by
-/// recursion, so without a limit one could be stored that overflows the stack of every read. This is about what is stored
-/// and not about what a pipeline builds on the way there.
+/// recursion, so without a limit one could be stored that overflows the stack of every read. This is about what is stored;
+/// what a pipeline builds on the way there has [`MAX_QUERY_LEVELS`].
 pub const MAX_DOCUMENT_LEVELS: usize = 128;
+
+/// The most documents and arrays that may lie within each other in a value a query builds, itself included: what an
+/// expression answers, what a variable holds, and each document that goes from one pipeline stage to the next. It is twice
+/// [`MAX_DOCUMENT_LEVELS`], so that a stage can put a stored document inside another one.
+///
+/// Whatever takes such a value (counting its size, copying, comparing, encoding, dropping it) goes down it by recursion, and
+/// a query of a few bytes can nest one a level deeper for every element of an array. So a builder counts the levels of what it
+/// is about to build and refuses before it builds one that is deeper: none is ever there that a thread's stack could not take.
+///
+/// A dotted path has at most as many names. One with more could name nothing in such a value, and writing to it would make a
+/// document for every name.
+pub const MAX_QUERY_LEVELS: usize = 2 * MAX_DOCUMENT_LEVELS;
 
 /// The most levels of a document that a collection with the merge policy `field` takes whatever they are made of: a path in
 /// its merge state has at most as many names.
@@ -95,6 +107,23 @@ fn deeper_than(doc: &[u8], levels: usize) -> Option<bool> {
         }
         at = end;
     }
+}
+
+/// Why a dotted path is refused that has more than [`MAX_QUERY_LEVELS`] names, for the caller to say where it stood. The path is
+/// not repeated: it is as long as it is wrong.
+pub fn check_path_names(path: &str) -> std::result::Result<(), String> {
+    // So many names take a dot between every two, so a shorter path is not read for them.
+    if path.len() < MAX_QUERY_LEVELS {
+        return Ok(());
+    }
+    let names = path.bytes().filter(|b| *b == b'.').count() + 1;
+    if names > MAX_QUERY_LEVELS {
+        return Err(format!(
+            "a path of {names} names is over the limit of {MAX_QUERY_LEVELS} levels a value in a \
+             query may be nested"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse an `_id` over the cap. The refusal names the id's kind and length and
@@ -206,6 +235,18 @@ mod tests {
         let body = bson::serialize_to_vec(&doc! { "text": "x".repeat(100), "deep": deep }).unwrap();
         assert!((0..body.len()).all(|end| nests_within(&body[..end], 2) || end > 110));
         assert!(nests_within(&[&[90, 0, 0, 0, 0x55, 0][..], &[1; 84]].concat(), 1));
+    }
+
+    #[test]
+    fn a_path_has_as_many_names_as_a_value_in_a_query_has_levels() {
+        for name in ["a", "", "name"] {
+            let of_names = |names| vec![name; names].join(".");
+            assert_eq!(check_path_names(&of_names(MAX_QUERY_LEVELS)), Ok(()));
+            let why = check_path_names(&of_names(MAX_QUERY_LEVELS + 1)).unwrap_err();
+            assert!(why.contains("257 names") && why.contains("256 levels"), "{why}");
+        }
+        assert_eq!(check_path_names(""), Ok(()));
+        assert_eq!(check_path_names(&"a".repeat(100_000)), Ok(()));
     }
 
     #[test]

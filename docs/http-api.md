@@ -172,6 +172,19 @@ included, and at most 100 in a collection with the merge policy `field`, the def
 This is checked in the same places, on the document as it would be stored: a write
 that would store a deeper one is refused with `400`.
 
+**A value a query builds is at most 256 levels deep.** That is every document and array
+that lies within another in what an expression answers, in what a `$reduce` or a `$let`
+holds on the way, and in the documents that go from one stage of a pipeline to the next,
+the document itself included. It counts whether or not the value is part of the answer,
+in an aggregation, in an update pipeline and in the `$expr` of a filter. The step that
+would build a deeper value is refused with `400 bad_request`, whose message names what
+would be too deep and the limit. A value can be built deeper than a document may be
+stored, so a stage can put a stored document inside another one; what is written is still
+held to the limits above. **A dotted path has at most 256 names** for the same reason,
+wherever a query or an update projects, computes, sorts or writes by one, and in the
+equality of a filter that an upsert makes its document from. One with more is refused with
+`400`, and so is a value that a path puts deeper than 256 levels.
+
 **Login may be restricted to the host.** Under `auth.local.login =
 "loopback_only"`, `/v1/auth/login` and `/v1/auth/refresh` answer `403
 forbidden` to any connection whose TCP peer is not loopback; under `"disabled"`

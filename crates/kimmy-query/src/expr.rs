@@ -81,9 +81,9 @@ mod values;
 
 pub(crate) use dates::{add_to_date, is_date_unit, unit_millis};
 pub(crate) use sizes::{
-    ArrayBudget, DocBudget, HeldArray, MAX_ARRAY_BYTES, MAX_STRING_BYTES, array_bytes, bson_bytes,
-    check_array_bytes, check_array_within, check_document_bytes, check_string_len_within,
-    document_bytes,
+    ArrayBudget, DocBudget, Extent, HeldArray, MAX_ARRAY_BYTES, MAX_STRING_BYTES, array_bytes,
+    bson_bytes, check_array_bytes, check_array_within, check_document, check_document_bytes,
+    check_levels, check_string_len_within, document_bytes, extent,
 };
 
 pub(crate) use docops::{merge_budget, merge_into};
@@ -832,12 +832,14 @@ impl<'a> Scope<'a> {
 }
 
 /// The stack a variable's evaluation must find left when it begins, or the stack
-/// grows first: the most one evaluation may use between two such checks. The
-/// deepest eager `$let` measured under 128 KiB in a release build (a request body
-/// is held to 128 levels of nesting), so this is twice that. A debug build's
-/// frames are about ten times larger, so its margin is the same in proportion.
+/// grows first: the most one evaluation may use between two such checks. That is an
+/// expression as deep as a request may nest (128 levels) over a value as deep as a
+/// query may build ([`kimmy_core::limits::MAX_QUERY_LEVELS`]), which is counted,
+/// copied and dropped by recursion. The deepest measured 300 KiB in a release build
+/// and 1.2 MiB in a debug build, whose frames are larger, so each has over half as
+/// much again to spare.
 #[cfg(not(debug_assertions))]
-const NEEDED_RED_ZONE: usize = 256 * 1024;
+const NEEDED_RED_ZONE: usize = 512 * 1024;
 #[cfg(debug_assertions)]
 const NEEDED_RED_ZONE: usize = 2 * 1024 * 1024;
 
@@ -1523,6 +1525,9 @@ impl Expr {
         }
         if path.is_some_and(str::is_empty) {
             return Err(Error::InvalidQuery(format!("$${name}. needs a field path after the dot")));
+        }
+        if let Some(Err(why)) = path.map(kimmy_core::limits::check_path_names) {
+            return Err(Error::InvalidQuery(format!("the path of a variable: {why}")));
         }
         // `$$NOW` is the request's date, read once when the pipeline is parsed
         // (`RequestClock`), and `$$REMOVE` drops the field it is the value of
@@ -4053,7 +4058,8 @@ fn element_truth(op: Op, value: &Bson) -> Result<Bson> {
 /// The document an object literal builds, within `max` bytes. The size is counted
 /// field by field, before each value is stored, so a literal that copies a large
 /// variable twice (`{l: "$$value", r: "$$value"}`) is refused at the field that
-/// takes it over the limit.
+/// takes it over the limit, and one that nests a variable a level deeper each time
+/// (a `$reduce` whose body is `{v: "$$value"}`) at the level that is one too many.
 fn eval_object(fields: &[(String, Expr)], scope: &Scope<'_>, max: usize) -> Result<Bson> {
     let mut budget = DocBudget::new("the document an object literal builds", max);
     let mut out = Document::new();
@@ -4085,8 +4091,13 @@ fn object_to_array_within(fields: &Document, max: usize) -> Result<Bson> {
     let mut budget = ArrayBudget::new("the array $objectToArray builds", max);
     let mut out = Vec::with_capacity(fields.len());
     for (k, v) in fields {
-        // `{k: <string>, v: <value>}`: framing, then the two elements.
-        budget.add_payload(5 + (2 + 1 + 5 + k.len()) + (2 + 1 + bson_bytes(v)))?;
+        // `{k: <string>, v: <value>}`: framing, then the two elements. The pair is a level
+        // around the value.
+        let value = extent(v);
+        budget.add_extent(Extent {
+            bytes: 5 + (2 + 1 + 5 + k.len()) + (2 + 1 + value.bytes),
+            levels: value.levels + 1,
+        })?;
         let mut pair = Document::new();
         pair.insert("k", k.as_str());
         pair.insert("v", v.clone());
