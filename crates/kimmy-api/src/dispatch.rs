@@ -5753,7 +5753,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// If embedding the source document pushes the dead-letter envelope past
 /// [`kimmy_core::limits::MAX_DOCUMENT_BYTES`], `document` is omitted (`null`) with
 /// `documentOmitted: true` and `omittedReason: "documentTooLarge"` so a valid near-16 MiB
-/// source document never permanently wedges the subscription.
+/// source document never permanently wedges the subscription. The same with
+/// `omittedReason: "documentTooDeep"` where the envelope, which is a level around it, would nest
+/// deeper than the collection takes.
 ///
 /// Returns the number of newly inserted dead-letter documents.
 fn write_dead_letter_batch(
@@ -5766,6 +5768,10 @@ fn write_dead_letter_batch(
 ) -> Result<usize, String> {
     let meta = crate::exec::collection_for_write(state, &job.database, dlq_collection)
         .map_err(|e| e.message)?;
+    let levels = match meta.merge_policy {
+        kimmy_core::MergePolicy::Field => kimmy_core::limits::MAX_FIELD_POLICY_LEVELS,
+        kimmy_core::MergePolicy::Document => kimmy_core::limits::MAX_DOCUMENT_LEVELS,
+    };
     let dead_lettered_at = kimmy_storage::physical_now_ms() as i64;
     let mut written = 0usize;
     state
@@ -5802,15 +5808,23 @@ fn write_dead_letter_batch(
                     "lastError": failure.message.clone(),
                     "deadLetteredAt": dead_lettered_at,
                 };
-                // Check serialized size BEFORE calling `scope.insert` so a near-MAX_DOCUMENT_BYTES
-                // source document never poisons `WriteScope` with `DocumentTooLarge`.
-                let fits = bson::serialize_to_vec(&dlq_doc)
-                    .is_ok_and(|bytes| bytes.len() <= kimmy_core::limits::MAX_DOCUMENT_BYTES);
-                if !fits {
+                // Check serialized size and depth BEFORE calling `scope.insert` so a source document near
+                // a cap never poisons `WriteScope` with the refusal.
+                let refused = match bson::serialize_to_vec(&dlq_doc) {
+                    Ok(bytes) if bytes.len() > kimmy_core::limits::MAX_DOCUMENT_BYTES => {
+                        Some("documentTooLarge")
+                    }
+                    Ok(bytes) if !kimmy_core::limits::nests_within(&bytes, levels) => {
+                        Some("documentTooDeep")
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some("documentTooLarge"),
+                };
+                if let Some(reason) = refused {
                     if !matches!(dlq_doc.get("document"), None | Some(bson::Bson::Null)) {
                         dlq_doc.insert("document", bson::Bson::Null);
                         dlq_doc.insert("documentOmitted", true);
-                        dlq_doc.insert("omittedReason", "documentTooLarge");
+                        dlq_doc.insert("omittedReason", reason);
                     }
                     let still_too_large = !bson::serialize_to_vec(&dlq_doc)
                         .is_ok_and(|bytes| bytes.len() <= kimmy_core::limits::MAX_DOCUMENT_BYTES);

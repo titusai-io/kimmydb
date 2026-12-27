@@ -4,9 +4,6 @@
 //! names; never on what a peer sends, a snapshot carries or a restore reads,
 //! which are state already admitted somewhere.
 
-use bson::RawDocument;
-use bson::raw::RawBsonRef;
-
 use crate::{DocId, Error, Result};
 
 /// The most bytes a stored document may encode to: 16 MiB, a quarter of the frame
@@ -18,11 +15,18 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ID_BYTES: usize = 4096;
 
 /// The most documents and arrays that may lie within each other in a stored document, itself included. The JSON of a
-/// request is held to as many, so only updates and pipelines can build a deeper one, a part with each run. What reads a
-/// document goes down it by recursion, so without a limit one could be built that overflows the stack of every read.
+/// request is held to as many, so only updates and pipelines can build a deeper one. What reads a document goes down it by
+/// recursion, so without a limit one could be stored that overflows the stack of every read. This is about what is stored
+/// and not about what a pipeline builds on the way there.
 pub const MAX_DOCUMENT_LEVELS: usize = 128;
 
-/// The fewest bytes a level takes: its length, its type, an empty name and its end.
+/// The most levels of a document that a collection with the merge policy `field` takes whatever they are made of: a path in
+/// its merge state has at most as many names.
+pub const MAX_FIELD_POLICY_LEVELS: usize = 100;
+
+/// The fewest bytes a document takes, and the fewest that each level around it adds: its length, its type, an empty name and
+/// its end.
+const EMPTY_BYTES: usize = 5;
 const LEAST_LEVEL_BYTES: usize = 7;
 
 /// Refuse a document, given as it would be stored, that is over a cap: [`MAX_DOCUMENT_BYTES`] or [`MAX_DOCUMENT_LEVELS`].
@@ -30,10 +34,7 @@ pub fn check_document(body: &[u8]) -> Result<()> {
     if body.len() > MAX_DOCUMENT_BYTES {
         return Err(Error::DocumentTooLarge { bytes: body.len(), max: MAX_DOCUMENT_BYTES });
     }
-    // Most documents are too short to be that deep, and are not walked.
-    if body.len() >= MAX_DOCUMENT_LEVELS * LEAST_LEVEL_BYTES
-        && RawDocument::from_bytes(body).is_ok_and(|doc| deeper_than(doc, MAX_DOCUMENT_LEVELS))
-    {
+    if !nests_within(body, MAX_DOCUMENT_LEVELS) {
         return Err(Error::InvalidUpdate(format!(
             "it would nest a document deeper than {MAX_DOCUMENT_LEVELS} levels"
         )));
@@ -41,18 +42,59 @@ pub fn check_document(body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Whether `doc` holds more than `levels` levels, itself included. It goes no deeper than that. What does not parse is not
-/// this function's to judge.
-fn deeper_than(doc: &RawDocument, levels: usize) -> bool {
-    levels == 0
-        || doc.iter().flatten().any(|(_, value)| match value {
-            RawBsonRef::Document(inner) => deeper_than(inner, levels - 1),
-            // An array is laid out as a document.
-            RawBsonRef::Array(inner) => RawDocument::from_bytes(inner.as_bytes())
-                .is_ok_and(|inner| deeper_than(inner, levels - 1)),
-            RawBsonRef::JavaScriptCodeWithScope(code) => deeper_than(code.scope, levels - 1),
-            _ => false,
-        })
+/// Whether the document encoded in `body` has at most `levels` levels, itself included. What is no document is not this
+/// function's to judge, and passes.
+pub fn nests_within(body: &[u8], levels: usize) -> bool {
+    deeper_than(body, levels) != Some(true)
+}
+
+/// Whether `doc`, a document or an array, holds more than `levels` levels, itself included. It goes no deeper than that, and
+/// not into what is too short for it. None where it does not parse.
+///
+/// Every client write is asked this, so the elements are stepped over by their lengths and none is decoded.
+fn deeper_than(doc: &[u8], levels: usize) -> Option<bool> {
+    if doc.len() < EMPTY_BYTES + levels * LEAST_LEVEL_BYTES {
+        return Some(false);
+    }
+    if levels == 0 {
+        return Some(true);
+    }
+    let length = |at: usize| -> Option<usize> {
+        let bytes = doc.get(at..at.checked_add(4)?)?;
+        usize::try_from(i32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let after_text = |at: usize| Some(at + doc.get(at..)?.iter().position(|b| *b == 0)? + 1);
+    let mut at = 4;
+    loop {
+        let kind = *doc.get(at)?;
+        if kind == 0 {
+            return Some(false);
+        }
+        at = after_text(at + 1)?;
+        let (inner, takes) = match kind {
+            0x03 | 0x04 => (Some(at), length(at)?),
+            // Code with a scope: the length of all of it, the code, and the scope at the end.
+            0x0F => (Some(at + 8 + length(at + 4)?), length(at)?),
+            0x01 | 0x09 | 0x11 | 0x12 => (None, 8),
+            0x02 | 0x0D | 0x0E => (None, 4 + length(at)?),
+            0x05 => (None, 5 + length(at)?),
+            0x06 | 0x0A | 0x7F | 0xFF => (None, 0),
+            0x07 => (None, 12),
+            0x08 => (None, 1),
+            0x0B => (None, after_text(after_text(at)?)? - at),
+            0x0C => (None, 16 + length(at)?),
+            0x10 => (None, 4),
+            0x13 => (None, 16),
+            _ => return None,
+        };
+        let end = at.checked_add(takes)?;
+        if let Some(inner) = inner
+            && deeper_than(doc.get(inner..end)?, levels - 1)?
+        {
+            return Some(true);
+        }
+        at = end;
+    }
 }
 
 /// Refuse an `_id` over the cap. The refusal names the id's kind and length and
@@ -112,6 +154,58 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// Whatever stands before the deep part, it is stepped over by its true length.
+    #[test]
+    fn a_deep_part_is_found_behind_a_value_of_every_kind() {
+        use bson::{Bson, Document, doc};
+        let code = |scope| {
+            let code = "f()".into();
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope { code, scope })
+        };
+        let binary = |subtype, bytes| Bson::Binary(bson::Binary { subtype, bytes });
+        let regex =
+            bson::Regex { pattern: "a.b".try_into().unwrap(), options: "i".try_into().unwrap() };
+        let pointer =
+            [&[26, 0, 0, 0, 0x0C, b'p', 0, 2, 0, 0, 0, b'n', 0][..], &[7; 12], &[0]].concat();
+        let pointer = bson::deserialize_from_slice::<Document>(&pointer).unwrap();
+        let kinds = [
+            Bson::Double(1.5),
+            Bson::String("text".into()),
+            Bson::Document(doc! { "a": 1, "b": [1, "two"] }),
+            Bson::Array(vec![Bson::Null, Bson::Int32(7)]),
+            binary(bson::spec::BinarySubtype::Generic, vec![1, 0, 3]),
+            binary(bson::spec::BinarySubtype::BinaryOld, vec![1, 0, 3]),
+            Bson::Undefined,
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([9; 12])),
+            Bson::Boolean(true),
+            Bson::DateTime(bson::DateTime::from_millis(1)),
+            Bson::Null,
+            Bson::RegularExpression(regex),
+            pointer.get("p").unwrap().clone(),
+            Bson::JavaScriptCode("f()".into()),
+            Bson::Symbol("sym".into()),
+            code(doc! { "x": 1 }),
+            Bson::Int32(1),
+            Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 }),
+            Bson::Int64(1),
+            Bson::Decimal128("1.5".parse().unwrap()),
+            Bson::MinKey,
+            Bson::MaxKey,
+        ];
+        let deep = (0..8).fold(doc! {}, |inner, _| doc! { "": inner });
+        for before in kinds {
+            let body =
+                bson::serialize_to_vec(&doc! { "before": before.clone(), "deep": deep.clone() })
+                    .unwrap();
+            assert!(nests_within(&body, 10), "{before:?}");
+            assert!(!nests_within(&body, 9), "{before:?}");
+        }
+        // Cut short, and of a kind that there is not: it is no document, and passes.
+        let body = bson::serialize_to_vec(&doc! { "text": "x".repeat(100), "deep": deep }).unwrap();
+        assert!((0..body.len()).all(|end| nests_within(&body[..end], 2) || end > 110));
+        assert!(nests_within(&[&[90, 0, 0, 0, 0x55, 0][..], &[1; 84]].concat(), 1));
     }
 
     #[test]

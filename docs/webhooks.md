@@ -539,8 +539,10 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
   `lastStatus` is `null` for transport, timeout, or egress failures. If
   embedding the source document would exceed the 16 MiB maximum document size,
   `document` is stored as `null` alongside `"documentOmitted": true` and
-  `"omittedReason": "documentTooLarge"` so a large valid source document never
-  permanently stalls the subscription. Only after all dead-letter writes
+  `"omittedReason": "documentTooLarge"`. A dead letter is also one level deeper
+  than its document. Where the collection does not take that (128 levels, or 100
+  with the merge policy `field`), the reason is `"documentTooDeep"`. So no valid
+  source document permanently stalls the subscription. Only after all dead-letter writes
   succeed does the dispatcher advance progress, clear backoff, increment
   `kimmy_webhook_dead_lettered_total`, and move on to the next events. If
   writing to `deadLetterCollection` fails (for example, if the collection was

@@ -2731,6 +2731,62 @@ async fn near_max_document_bytes_source_doc_omits_document_and_dead_letters_clea
     assert!(seen.lock()[0].body.contains("after-huge"));
 }
 
+/// A dead letter is a level around its document. One that is as deep as a collection takes is left out, and what comes after it
+/// is not held up: under each policy, at the last document that is kept and at the first that is not.
+#[tokio::test]
+async fn a_document_too_deep_for_a_dead_letter_is_left_out_and_holds_nothing_up() {
+    use kimmy_core::MergePolicy::{Document, Field};
+    for (levels, source, letters, kept) in [
+        (127, Document, Document, true),
+        (128, Document, Document, false),
+        (99, Field, Field, true),
+        (100, Field, Field, false),
+        (99, Document, Field, true),
+        (128, Document, Field, false),
+    ] {
+        let case = format!("{levels} levels, {source:?} into {letters:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_for(&dir);
+        let e = &state.engine;
+        let orders = e.create_collection_with_policy("shop", "orders", source, None).unwrap();
+        e.create_collection_with_policy("shop", "orders_dlq", letters, None).unwrap();
+        let (addr, status, seen, _) = switchable_receiver(500).await;
+        let req = registration(serde_json::json!({
+            "url": format!("http://{addr}/hook"),
+            "maxAttempts": 1,
+            "deadLetterCollection": "orders_dlq"
+        }))
+        .unwrap();
+        register_through_the_api(&state, &req).await;
+
+        // The document is a level, and so is the innermost value.
+        let innermost = bson::Bson::Document(doc! {});
+        let value =
+            (2..levels).fold(innermost, |inner, _| bson::Bson::Document(doc! { "v": inner }));
+        e.insert(&orders, doc! { "_id": "deep", "v": value.clone() }).unwrap();
+        let mut backoff = dispatch::Backoff::default();
+        assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 1, "{case}");
+
+        let dead = dlq_docs(&state, "shop", "orders_dlq");
+        assert_eq!(dead.len(), 1, "{case}");
+        assert_eq!(dead[0].get_document("documentKey").unwrap().get_str("_id").unwrap(), "deep");
+        if kept {
+            assert_eq!(dead[0].get_document("document").unwrap().get("v"), Some(&value), "{case}");
+            assert!(!dead[0].contains_key("documentOmitted"), "{case}");
+        } else {
+            assert_eq!(dead[0].get("document"), Some(&bson::Bson::Null), "{case}");
+            assert!(dead[0].get_bool("documentOmitted").unwrap(), "{case}");
+            assert_eq!(dead[0].get_str("omittedReason").unwrap(), "documentTooDeep", "{case}");
+        }
+
+        status.store(200, Ordering::SeqCst);
+        seen.lock().clear();
+        e.insert(&orders, doc! { "_id": "after", "v": 1 }).unwrap();
+        assert_eq!(pass_with(&state, &mut backoff).await.delivered, 1, "{case}");
+        assert!(seen.lock()[0].body.contains("after"), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn replicated_conflict_resolved_deduplicates_to_one_dlq_document_by_canonical_event_id() {
     let dir_a = tempfile::tempdir().unwrap();
