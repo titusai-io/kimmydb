@@ -68,6 +68,15 @@ fn document_of(raw: &bson::RawDocument) -> Result<bson::Document, bson::error::E
 fn value_of(raw: bson::RawBsonRef<'_>) -> Result<bson::Bson, bson::error::Error> {
     use bson::{Bson, RawBsonRef};
     Ok(match raw {
+        // The types nearly every field has come first and by themselves: through `Bson::try_from` they take longer.
+        RawBsonRef::String(text) => Bson::String(text.to_owned()),
+        RawBsonRef::Int32(number) => Bson::Int32(number),
+        RawBsonRef::Int64(number) => Bson::Int64(number),
+        RawBsonRef::Double(number) => Bson::Double(number),
+        RawBsonRef::Boolean(truth) => Bson::Boolean(truth),
+        RawBsonRef::ObjectId(id) => Bson::ObjectId(id),
+        RawBsonRef::DateTime(time) => Bson::DateTime(time),
+        RawBsonRef::Null => Bson::Null,
         RawBsonRef::Document(document) => Bson::Document(document_of(document)?),
         RawBsonRef::Array(values) => {
             Bson::Array(values.into_iter().map(|value| value_of(value?)).collect::<Result<_, _>>()?)
@@ -172,6 +181,55 @@ mod tests {
 
     fn rec(ms: u64, n: u8, body: &str) -> DocRecord {
         DocRecord::live(stamp(ms, n), body.as_bytes().to_vec())
+    }
+
+    /// A value of each type there is, at the top, in a document and in an array, bit for bit.
+    #[test]
+    fn a_body_is_read_value_for_value_whatever_its_types() {
+        use bson::{Bson, spec::BinarySubtype};
+        let of_a_type = vec![
+            Bson::Double(-0.0),
+            Bson::Double(f64::from_bits(0x7ff8_0000_0000_0123)),
+            Bson::String("a\u{0}\u{10ffff}".into()),
+            Bson::String(String::new()),
+            Bson::Array(vec![]),
+            Bson::Document(bson::doc! { "$oid": "x", "$code": 1 }),
+            Bson::Boolean(true),
+            Bson::Boolean(false),
+            Bson::Null,
+            Bson::RegularExpression(bson::Regex {
+                pattern: "a.*".try_into().unwrap(),
+                options: "i".try_into().unwrap(),
+            }),
+            Bson::JavaScriptCode("f()".into()),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f()".into(),
+                scope: bson::doc! { "$numberLong": "5" },
+            }),
+            Bson::Int32(i32::MIN),
+            Bson::Int64(i64::MIN),
+            Bson::Timestamp(bson::Timestamp { time: u32::MAX, increment: 7 }),
+            Bson::Binary(bson::Binary { subtype: BinarySubtype::Uuid, bytes: vec![0, 255] }),
+            Bson::ObjectId(bson::oid::ObjectId::new()),
+            Bson::DateTime(bson::DateTime::from_millis(i64::MIN)),
+            Bson::Symbol("s".into()),
+            Bson::Decimal128("1.50".parse().unwrap()),
+            Bson::Undefined,
+            Bson::MaxKey,
+            Bson::MinKey,
+        ];
+        let mut document = bson::Document::new();
+        for (i, value) in of_a_type.iter().enumerate() {
+            document.insert(format!("v{i}"), value.clone());
+        }
+        document.insert("array", of_a_type);
+        document.insert("nested", document.clone());
+        let body = bson::serialize_to_vec(&document).unwrap();
+        let read = document_of_body(&body).unwrap();
+        // By their bytes: a NaN equals nothing, and 0.0 equals -0.0.
+        assert_eq!(bson::serialize_to_vec(&read).unwrap(), body);
+        // Another type of the same number would show in its text.
+        assert_eq!(format!("{read:?}"), format!("{document:?}"));
     }
 
     /// [`document_of_body`] reads what the `bson` crate reads: a fresh document's merge state is built from it (ADR-308).
