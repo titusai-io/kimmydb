@@ -143,7 +143,7 @@ impl Recorder {
         let State::Recording(log) = &mut *state else { return };
         write(log);
         // The documents that wait are not counted with the rest yet: most of them become references. Each part is held
-        // to the limit on its own, so the bytes of the rows are at most twice the limit and one row. The memory is more
+        // to the limit on its own, so the bytes of the rows are at most twice the limit and one row or one wave. The memory is more
         // than that: an `Op` for each row, about 48 bytes, and what the maps hold for an entry, its arrival rows and a
         // document that waits. Of a transaction of very short rows that is more than the rows.
         if log.settled > log.limit || log.waiting > log.limit {

@@ -2293,6 +2293,29 @@ mod tests {
         }
     }
 
+    /// What a lookup found free in one collection says nothing of another that the same wave writes to.
+    #[test]
+    fn a_stretch_without_rows_is_of_one_collection() {
+        let (engine, _dir, _path) = open_coalesced();
+        let empty = engine.create_collection("app", "empty").unwrap();
+        let coll = engine.create_collection("app", "taken").unwrap();
+        engine.insert(&coll, doc! { "_id": 5_i64 }).unwrap();
+
+        let payloads = [
+            engine.prepare_bulk_slot(&empty, vec![doc! { "_id": 1_i64 }, doc! { "_id": 2_i64 }]),
+            engine.prepare_bulk_slot(&coll, vec![doc! { "_id": 5_i64 }]),
+        ]
+        .map(|slot| slot.state.lock().payload.take().unwrap());
+        let txn = engine.begin_write(WriterHolder::Bulk).unwrap();
+        let wave = engine.execute_combined_batch(&txn, payloads.into());
+        assert!(matches!(wave.staged[0], super::StagedOp::Applied(super::OpOutcome::Bulk(Ok(_)))));
+        assert!(matches!(
+            wave.staged[1],
+            super::StagedOp::Rejected(super::OpOutcome::Bulk(Err(_)))
+        ));
+        txn.abort().unwrap();
+    }
+
     /// Whatever the order of the ids and whatever stands around them, an insert is refused for an id that a live document
     /// has, and for no other: also where a stretch without rows spares the lookup.
     #[test]
@@ -3334,6 +3357,7 @@ mod tests {
             let (e, c, p) = (Arc::clone(&engine), coll.clone(), heavy_single_pad);
             std::thread::spawn(move || e.insert(&c, doc! { "_id": "heavy-s2", "p": p }).unwrap())
         };
+        let deadline = Instant::now() + Duration::from_secs(5);
         while engine.combiner().state.lock().queued_ops < 2 {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));

@@ -34130,7 +34130,7 @@ Three of the six runs on the drive are left out of the second row: the drive cou
 2. **An id is hashed before the writer is taken.** Which ids a wave has already is asked of these hashes. They are keyed by the process, and an id that is found is compared.
 3. **The keys of the secondary indexes are made before the writer is taken**, from the definitions as they stood then. Under the writer they are used only for an index whose definition is still the same, whole. For any other the keys are made again there, and so are those of a document that an index cannot key: the refusal is made where it always was, and names the same document.
 4. **An id is not looked up where the store is known to have none.** A lookup finds the next row of the collection too, and every id of the wave that sorts between the two is free. After four such stretches that spared no lookup, the wave goes back to plain ones.
-5. **A wave's documents and rows are freed after the writer was handed on.**
+5. **A wave's documents and rows are freed after the writer was handed on**, where another wave waits for it.
 
 **Why.** One thread at a time writes, and it was busy for 98.6 % of a bulk load, three quarters of that with computing. What it does for others has to be what only the writer can do. After ADR-308 the recording for the log was about a third of its time; it is 1.4 % now.
 
@@ -34156,6 +34156,6 @@ Three runs of 5 s each, two with the index. In memory shows what the code costs,
 - *To check the ids before the writer is taken as well.* Another wave can insert the same id in between, so it would have to be asked again.
 
 **Costs.**
-- A wave's entries are held in memory once more until the commit, at most 4 MiB of documents and what their rows add.
+- A wave's entries are held in memory once more until the commit, and its decoded documents and their rows until it is over, where they were freed earlier. Requests share a wave up to 4 MiB of documents, but a single one is always taken whole. With `server.max_body_bytes` raised above its 2 MiB, one request of 40 MB took the node to 616 MB, 496 before; one of 10 MB made no difference.
 - Index keys that were made for a definition that has changed are thrown away.
-- An id in no order costs up to four lookups of about twice the price for each wave.
+- Ids in no order cost up to four lookups of about twice the price before the wave goes back to plain ones, and again after each stretch that spared one.
