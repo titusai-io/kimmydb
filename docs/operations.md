@@ -3134,8 +3134,8 @@ the first sign.
 single-document workloads.** The pages of a checkpoint lie all over the database
 file, and a disk that seeks can take seconds for one: 6 to 11 s with one store
 writing to it, and up to 75 s with three members on it under a bulk load, with up to
-202 MiB of one member held for a checkpoint. New writes then wait in small steps (`crowded`), and
-the other members fall further behind. While a checkpoint is written, appends to the
+202 MiB of one member held for a checkpoint. New writes then wait for the disk (`crowded`, up to 5 s
+each), and so do the entries of a peer, so a member can fall further behind. While a checkpoint is written, appends to the
 log on the same disk wait for the head as well. Checkpoints send their pages in
 small pieces so that an append waits for one of them and not for all. No setting
 changes where the storage engine puts its pages. A bulk amortises all of it: it is
@@ -3375,8 +3375,9 @@ and they converge once all run 0.74.0.
 2. Stop every member, each with a clean stop, and **copy each data directory aside**: the whole of it.
 3. Start every member on 0.74.0. Each logs `upgrading the store` and `upgraded the store`, and makes its log, which on
    a slow disk takes as long as writing 256 MiB does. **This first start also reads the whole retained oplog once**
-   (`verifying` on `/readyz`): 79 to 175 s for 1.86 million entries on a disk that seeks. Give the start that time
-   before anything restarts the member; later starts skip it.
+   (`verifying` on `/readyz`, see "Start time" under [Capacity](#capacity)): 79 to 175 s for 1.86 million entries,
+   1.8 GB, with three members reading at once on one disk that seeks. Later starts skip it once it has finished; a
+   start that is stopped before that begins it again.
 4. Check `/readyz` on each, and that `/v1/topology` lists every member.
 
 **There is no downgrade.** 0.73.x refuses the store from the moment its upgrade begins. **Rolling back:** stop every
