@@ -968,6 +968,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "no table: one entry of the test's own map of the rows it wrote",
     ),
     (
+        "combiner::probe_existing_for_insert",
+        "the first row at or after the id that a document is inserted under, in the insert's write",
+    ),
+    (
         "combined_mutation_tests::stored",
         "test code reading a store of a few dozen rows it wrote itself",
     ),

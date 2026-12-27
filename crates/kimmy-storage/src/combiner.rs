@@ -292,6 +292,17 @@ enum OpPayload {
     Mutation(Mutation),
 }
 
+impl OpPayload {
+    /// How many documents it inserts.
+    fn documents(&self) -> usize {
+        match self {
+            OpPayload::Single { .. } => 1,
+            OpPayload::Bulk { docs, .. } => docs.len(),
+            OpPayload::Mutation(_) => 0,
+        }
+    }
+}
+
 /// What a replace, delete or modify did in the transaction it was given: [`Engine::submit_combined_mutation`].
 pub(crate) enum Combined<T> {
     /// The caller's answer, and the entry to publish when something was written.
@@ -599,6 +610,8 @@ struct WaveIds {
     places: HashMap<u64, (usize, usize), std::hash::BuildHasherDefault<HashedAlready>>,
     /// What the request that is looked at put there.
     own: Vec<u64>,
+    /// Where the store has none.
+    vacant: Vacant,
 }
 
 /// The hasher of what is a hash.
@@ -669,7 +682,57 @@ impl WaveIds {
     }
 }
 
-/// The refusal of a second document with the id of `prepared`.
+/// A stretch of `DOCS` with no row in it, as a lookup of this wave found it: from the key looked up to the next row of the
+/// collection, or to its end. The ids of a request mostly come in order, and those that fall into it need no lookup.
+///
+/// It holds for as long as the wave has written nothing (its Phase 1).
+#[derive(Default)]
+struct Vacant {
+    stretch: Option<Stretch>,
+    /// The stretches found since the last one that spared a lookup.
+    unused: u8,
+}
+
+struct Stretch {
+    collection: u64,
+    from: Vec<u8>,
+    /// The next row's key; `None` where the collection has none.
+    until: Option<Vec<u8>>,
+}
+
+impl Vacant {
+    /// Finding a stretch costs more than a plain lookup, so ids in no order stop looking for one.
+    const UNUSED: u8 = 4;
+
+    /// For a wave of `documents`: one alone has no use for a stretch.
+    fn for_wave_of(documents: usize) -> Self {
+        Self { stretch: None, unused: if documents > 1 { 0 } else { Self::UNUSED } }
+    }
+
+    fn holds(&mut self, collection: u64, key: &[u8]) -> bool {
+        let holds = self.stretch.as_ref().is_some_and(|stretch| {
+            stretch.collection == collection
+                && stretch.from.as_slice() <= key
+                && stretch.until.as_deref().is_none_or(|until| key < until)
+        });
+        if holds {
+            self.unused = 0;
+        }
+        holds
+    }
+
+    fn worth_finding(&self) -> bool {
+        self.unused < Self::UNUSED
+    }
+
+    fn found(&mut self, collection: u64, from: &[u8], until: Option<&[u8]>) {
+        let (from, until) = (from.to_vec(), until.map(<[u8]>::to_vec));
+        self.stretch = Some(Stretch { collection, from, until });
+        self.unused += 1;
+    }
+}
+
+/// The refusal of a document whose id is taken, in the store or by the wave.
 fn id_is_taken(prepared: &PreparedDoc) -> StorageError {
     let named =
         prepared.doc.get(ID_FIELD).map_or_else(|| prepared.id.to_string(), ToString::to_string);
@@ -1501,7 +1564,8 @@ impl Engine {
 
         // ---- Wave-Wide Phase 1 (READ-ONLY — zero redb mutations, zero HLC stamps minted) ----
         let mut staged: Vec<Option<StagedOp>> = (0..op_count).map(|_| None).collect();
-        let mut ids = WaveIds::default();
+        let documents = payloads.iter().map(OpPayload::documents).sum();
+        let mut ids = WaveIds { vacant: Vacant::for_wave_of(documents), ..WaveIds::default() };
         let mut wave_unique_keys: HashMap<(u64, u32), HashSet<Vec<u8>>> = HashMap::new();
         let mut accepted: Vec<AcceptedWaveOp> = Vec::with_capacity(op_count);
         let mut total_accepted_docs = 0usize;
@@ -1790,8 +1854,7 @@ impl Engine {
         if !ids.take(coll, &prepared, accepted, &[]) {
             return Err(id_is_taken(&prepared));
         }
-        let prior_meta =
-            probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)?;
+        let prior_meta = probe_existing_for_insert(tables, coll, &prepared, &mut ids.vacant)?;
         let places = tables.places_of_ready_keys(txn, coll)?;
         let planned_indexes = tables.plan_indexes_for_insert(
             self,
@@ -1861,9 +1924,8 @@ impl Engine {
             if !ids.take(coll, &prepared, accepted, &stage1) {
                 return Err(BulkInsertError { index: Some(index), source: id_is_taken(&prepared) });
             }
-            let prior_meta =
-                probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)
-                    .map_err(|source| BulkInsertError { index: Some(index), source })?;
+            let prior_meta = probe_existing_for_insert(tables, coll, &prepared, &mut ids.vacant)
+                .map_err(|source| BulkInsertError { index: Some(index), source })?;
             let planned_indexes = if has_any_index {
                 tables
                     .plan_indexes_for_insert(
@@ -1949,11 +2011,27 @@ fn commit_unique_keys_to_wave(
 fn probe_existing_for_insert(
     tables: &BulkWriteTables<'_>,
     coll: &CollectionMeta,
-    key: &[u8],
-    doc: &Document,
-    id: &DocId,
+    prepared: &PreparedDoc,
+    vacant: &mut Vacant,
 ) -> Result<Option<Vec<u8>>> {
-    let (occupied, prior_meta) = match tables.docs.get((coll.id.0, key))? {
+    let key = prepared.key.as_slice();
+    if vacant.holds(coll.id.0, key) {
+        return Ok(None);
+    }
+    let row = if vacant.worth_finding() {
+        match tables.docs.range((coll.id.0, key)..)?.next().transpose()? {
+            Some((next, row)) if next.value() == (coll.id.0, key) => Some(row),
+            next => {
+                let next = next.as_ref().map(|(next, _)| next.value());
+                let until = next.filter(|(of, _)| *of == coll.id.0).map(|(_, key)| key);
+                vacant.found(coll.id.0, key, until);
+                None
+            }
+        }
+    } else {
+        tables.docs.get((coll.id.0, key))?
+    };
+    let (occupied, prior_meta) = match row {
         Some(raw) => {
             let bytes = raw.value();
             if codec::doc_record_is_live(bytes)? {
@@ -1972,8 +2050,7 @@ fn probe_existing_for_insert(
         None => (false, None),
     };
     if occupied {
-        let named = doc.get(ID_FIELD).map_or_else(|| id.to_string(), ToString::to_string);
-        return Err(CoreError::DuplicateKey(named).into());
+        return Err(id_is_taken(prepared));
     }
     Ok(prior_meta)
 }
@@ -2213,6 +2290,63 @@ mod tests {
         for n in 1..=5 {
             let id = DocId::String(format!("solo-{n}"));
             assert_eq!(reopened.get(&coll, &id).unwrap().unwrap().get_i32("v").unwrap(), 41 + n);
+        }
+    }
+
+    /// Whatever the order of the ids and whatever stands around them, an insert is refused for an id that a live document
+    /// has, and for no other: also where a stretch without rows spares the lookup.
+    #[test]
+    fn an_id_is_found_taken_in_any_order_beside_any_rows() {
+        for policy in [MergePolicy::Field, MergePolicy::Document] {
+            let (engine, _dir, _path) = open_coalesced();
+            let coll = |name: &str| {
+                engine.create_collection_with_policy("app", name, policy, None).unwrap()
+            };
+            // Neighbours on either side in `DOCS`, whichever ids the names give.
+            let colls = [coll("a"), coll("b"), coll("c")];
+            let mut standing = [const { std::collections::BTreeSet::<i64>::new() }; 3];
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let mut below = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            let (mut taken, mut refused) = (0, 0);
+            for _ in 0..400 {
+                let which = below(3) as usize;
+                let (coll, standing) = (&colls[which], &mut standing[which]);
+                if below(4) == 0
+                    && let Some(id) = standing.iter().nth(below(20) as usize).copied()
+                {
+                    assert!(engine.delete(coll, &DocId::Int64(id)).unwrap());
+                    standing.remove(&id);
+                    continue;
+                }
+                let (from, len) = (below(1_500) as i64, below(12) as i64 + 1);
+                let mut ids: Vec<i64> = match below(4) {
+                    0 => (from..from + len).collect(),
+                    1 => (from..from + len).rev().collect(),
+                    2 => (from..from + 7 * len).step_by(7).collect(),
+                    _ => (0..len).map(|_| below(1_500) as i64).collect(),
+                };
+                let mut seen = std::collections::HashSet::new();
+                ids.retain(|id| seen.insert(*id));
+                let first_taken = ids.iter().position(|id| standing.contains(id));
+                let documents = ids.iter().map(|id| doc! { "_id": *id }).collect();
+                match (engine.insert_many_versioned(coll, documents), first_taken) {
+                    (Ok(_), None) => {
+                        standing.extend(ids);
+                        taken += 1;
+                    }
+                    (Err(error), Some(at)) => {
+                        assert_eq!(error.index, Some(at), "{ids:?}: {error:?}");
+                        refused += 1;
+                    }
+                    (answer, expected) => panic!("{ids:?}: {expected:?}, and {answer:?}"),
+                }
+            }
+            assert!(taken > 50 && refused > 50, "premise: both came up: {taken}, {refused}");
         }
     }
 
