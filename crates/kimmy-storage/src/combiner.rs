@@ -38,7 +38,7 @@ use crate::engine::{
 };
 use crate::error::{Result, StorageError};
 use crate::field_write;
-use crate::index::PlannedInsertIndexes;
+use crate::index::{PlannedInsertIndexes, ReadyKeys};
 use crate::meta::CollectionMeta;
 
 /// Maximum number of logical operations drained into a single combined transaction.
@@ -277,9 +277,13 @@ impl WriteCombiner {
 struct PreparedDoc {
     id: DocId,
     key: Vec<u8>,
+    /// Of the collection and `key`, for [`WaveIds`].
+    hash: u64,
     doc: Document,
     body: Vec<u8>,
     field_template: Option<PreparedFreshTemplate>,
+    /// Its keys in the indexes that the caller's copy of the collection names.
+    index_keys: Vec<ReadyKeys>,
 }
 
 enum OpPayload {
@@ -587,6 +591,91 @@ struct ValidatedWaveDoc {
     field_template: Option<PreparedFreshTemplate>,
 }
 
+/// The ids that the accepted requests of a wave insert, and those of the request that is looked at. An id is found by a
+/// hash that was made before the writer was taken, and is then compared.
+#[derive(Default)]
+struct WaveIds {
+    /// Where the first document of each hash stands: its request's place among the accepted, and its own in the request.
+    places: HashMap<u64, (usize, usize), std::hash::BuildHasherDefault<HashedAlready>>,
+    /// What the request that is looked at put there.
+    own: Vec<u64>,
+}
+
+/// The hasher of what is a hash.
+#[derive(Default)]
+struct HashedAlready(u64);
+
+impl std::hash::Hasher for HashedAlready {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only hashes are kept");
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+impl WaveIds {
+    /// The hash of a document's id in its collection. It is keyed by this process, so that no client can make ids of one
+    /// hash.
+    fn hash(coll: kimmy_core::CollectionId, key: &[u8]) -> u64 {
+        use std::hash::BuildHasher as _;
+        static KEYED: std::sync::LazyLock<std::hash::RandomState> =
+            std::sync::LazyLock::new(std::hash::RandomState::new);
+        KEYED.hash_one((coll.0, key))
+    }
+
+    /// Take the id of `doc`, the next document of the request after `request`. False when the wave inserts it already.
+    fn take(
+        &mut self,
+        coll: &CollectionMeta,
+        doc: &PreparedDoc,
+        accepted: &[AcceptedWaveOp],
+        request: &[ValidatedWaveDoc],
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        let same = |other: &ValidatedWaveDoc| other.checked.key == doc.key;
+        let (op, at) = match self.places.entry(doc.hash) {
+            Entry::Vacant(place) => {
+                place.insert((accepted.len(), request.len()));
+                self.own.push(doc.hash);
+                return true;
+            }
+            Entry::Occupied(place) => *place.get(),
+        };
+        let of_coll = |op: &&AcceptedWaveOp| op.coll.id == coll.id;
+        let first = match accepted.get(op) {
+            Some(op) => of_coll(&op) && same(&op.docs[at]),
+            None => same(&request[at]),
+        };
+        // Two ids of one hash, which does not happen: only the first has a place, so look at every one.
+        let taken = first
+            || request.iter().any(same)
+            || accepted.iter().filter(of_coll).any(|op| op.docs.iter().any(same));
+        !taken
+    }
+
+    /// The request that was looked at is accepted, or it is refused and none of its ids are taken.
+    fn settle(&mut self, accepted: bool) {
+        for hash in self.own.drain(..) {
+            if !accepted {
+                self.places.remove(&hash);
+            }
+        }
+    }
+}
+
+/// The refusal of a second document with the id of `prepared`.
+fn id_is_taken(prepared: &PreparedDoc) -> StorageError {
+    let named =
+        prepared.doc.get(ID_FIELD).map_or_else(|| prepared.id.to_string(), ToString::to_string);
+    CoreError::DuplicateKey(named).into()
+}
+
 /// An operation that passed full Phase 1 validation and is queued for wave-wide Phase 2 apply.
 struct AcceptedWaveOp {
     op_idx: usize,
@@ -637,6 +726,7 @@ struct Spent {
 /// Prepare a single document off-lock (steps 1–6 of `check_insert`, plus `Field` compact
 /// template when `field_writer` is `Some`).
 fn prepare_doc_off_lock(
+    coll: &CollectionMeta,
     caps_apply: bool,
     field_writer: Option<WriterId>,
     doc: Document,
@@ -660,20 +750,23 @@ fn prepare_doc_off_lock(
     }
     let field_template =
         field_writer.and_then(|writer| MergeState::prepare_fresh_template(writer, &doc).ok());
-    Ok(PreparedDoc { id, key, doc, body, field_template })
+    let hash = WaveIds::hash(coll.id, &key);
+    let index_keys = crate::index::ready_keys(&coll.indexes, &doc);
+    Ok(PreparedDoc { id, key, hash, doc, body, field_template, index_keys })
 }
 
 /// Prepare a bulk batch off-lock, stopping at the first pure-input error (later documents can
 /// never be reached before an earlier pure-input error, while earlier documents must still be
 /// checked against stored state inside the transaction to preserve exact error-index ordering).
 fn prepare_docs_off_lock(
+    coll: &CollectionMeta,
     caps_apply: bool,
     field_writer: Option<WriterId>,
     docs: Vec<Document>,
 ) -> Vec<Result<PreparedDoc>> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
-        match prepare_doc_off_lock(caps_apply, field_writer, doc) {
+        match prepare_doc_off_lock(coll, caps_apply, field_writer, doc) {
             Ok(prepared) => out.push(Ok(prepared)),
             Err(e) => {
                 out.push(Err(e));
@@ -806,7 +899,7 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_doc_off_lock(self.caps_apply(), field_writer, doc);
+        let prepared = prepare_doc_off_lock(coll, self.caps_apply(), field_writer, doc);
         let payload_bytes = prepared.as_ref().map_or(0, |p| p.body.len());
         Slot::new(
             OpPayload::Single { coll: coll.clone(), doc: Box::new(prepared) },
@@ -821,7 +914,7 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_docs_off_lock(self.caps_apply(), field_writer, docs);
+        let prepared = prepare_docs_off_lock(coll, self.caps_apply(), field_writer, docs);
         let payload_bytes: usize =
             prepared.iter().map(|r| r.as_ref().map_or(0, |p| p.body.len())).sum();
         Slot::new(
@@ -1408,7 +1501,7 @@ impl Engine {
 
         // ---- Wave-Wide Phase 1 (READ-ONLY — zero redb mutations, zero HLC stamps minted) ----
         let mut staged: Vec<Option<StagedOp>> = (0..op_count).map(|_| None).collect();
-        let mut wave_written_ids: HashMap<u64, HashSet<Vec<u8>>> = HashMap::new();
+        let mut ids = WaveIds::default();
         let mut wave_unique_keys: HashMap<(u64, u32), HashSet<Vec<u8>>> = HashMap::new();
         let mut accepted: Vec<AcceptedWaveOp> = Vec::with_capacity(op_count);
         let mut total_accepted_docs = 0usize;
@@ -1416,21 +1509,22 @@ impl Engine {
         for (op_idx, payload) in payloads.into_iter().enumerate() {
             match payload {
                 OpPayload::Single { coll, doc } => {
-                    match self.validate_single_in_wave(
+                    let validated = self.validate_single_in_wave(
                         txn,
                         &mut tables,
                         &coll,
                         *doc,
-                        &wave_written_ids,
+                        (&mut ids, &accepted),
                         &wave_unique_keys,
-                    ) {
+                    );
+                    ids.settle(validated.is_ok());
+                    match validated {
                         Ok(validated) => {
                             if op_idx + 1 < op_count {
-                                commit_doc_keys_to_wave(
+                                commit_unique_keys_to_wave(
                                     &tables,
                                     coll.id.0,
                                     &validated,
-                                    &mut wave_written_ids,
                                     &mut wave_unique_keys,
                                 );
                             }
@@ -1449,22 +1543,23 @@ impl Engine {
                     }
                 }
                 OpPayload::Bulk { coll, docs } => {
-                    match self.validate_bulk_in_wave(
+                    let validated = self.validate_bulk_in_wave(
                         txn,
                         &mut tables,
                         &coll,
                         docs,
-                        &wave_written_ids,
+                        (&mut ids, &accepted),
                         &wave_unique_keys,
-                    ) {
+                    );
+                    ids.settle(validated.is_ok());
+                    match validated {
                         Ok(validated_docs) => {
                             if op_idx + 1 < op_count {
                                 for vd in &validated_docs {
-                                    commit_doc_keys_to_wave(
+                                    commit_unique_keys_to_wave(
                                         &tables,
                                         coll.id.0,
                                         vd,
-                                        &mut wave_written_ids,
                                         &mut wave_unique_keys,
                                     );
                                 }
@@ -1687,29 +1782,24 @@ impl Engine {
         tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         prepared: Result<PreparedDoc>,
-        wave_written_ids: &HashMap<u64, HashSet<Vec<u8>>>,
+        (ids, accepted): (&mut WaveIds, &[AcceptedWaveOp]),
         wave_unique_keys: &HashMap<(u64, u32), HashSet<Vec<u8>>>,
     ) -> Result<ValidatedWaveDoc> {
-        let prepared = prepared?;
+        let mut prepared = prepared?;
         self.check_validation(coll, None, &prepared.doc)?;
-        if wave_written_ids
-            .get(&coll.id.0)
-            .is_some_and(|seen| seen.contains(prepared.key.as_slice()))
-        {
-            let named = prepared
-                .doc
-                .get(ID_FIELD)
-                .map_or_else(|| prepared.id.to_string(), ToString::to_string);
-            return Err(CoreError::DuplicateKey(named).into());
+        if !ids.take(coll, &prepared, accepted, &[]) {
+            return Err(id_is_taken(&prepared));
         }
         let prior_meta =
             probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)?;
+        let places = tables.places_of_ready_keys(txn, coll)?;
         let planned_indexes = tables.plan_indexes_for_insert(
             self,
             txn,
             coll,
             &prepared.doc,
             &prepared.key,
+            Some((&places, &mut prepared.index_keys)),
             Some(wave_unique_keys),
             None,
         )?;
@@ -1747,49 +1837,33 @@ impl Engine {
         tables: &mut BulkWriteTables<'txn>,
         coll: &CollectionMeta,
         prepared_docs: Vec<Result<PreparedDoc>>,
-        wave_written_ids: &HashMap<u64, HashSet<Vec<u8>>>,
+        (ids, accepted): (&mut WaveIds, &[AcceptedWaveOp]),
         wave_unique_keys: &HashMap<(u64, u32), HashSet<Vec<u8>>>,
     ) -> std::result::Result<Vec<ValidatedWaveDoc>, BulkInsertError> {
         let len = prepared_docs.len();
-        let mut seen_ids: HashSet<Vec<u8>> = HashSet::with_capacity(len);
         let has_any_index =
             tables.has_any_index(txn, coll).map_err(BulkInsertError::transaction)?;
+        let places =
+            tables.places_of_ready_keys(txn, coll).map_err(BulkInsertError::transaction)?;
         let has_unique = has_any_index
             && tables.has_unique_index(txn, coll).map_err(BulkInsertError::transaction)?;
         let mut seen_unique_keys: Option<HashSet<(u32, Vec<u8>)>> =
             (has_unique && len > 1).then(|| HashSet::with_capacity(len));
-        let wave_ids_for_coll = wave_written_ids.get(&coll.id.0);
 
         // Phase 1a (READ-ONLY): pure-input errors, validation, DOCS + wave + intra-batch `_id`
         // uniqueness, and secondary index keyability + uniqueness.
         let mut stage1: Vec<ValidatedWaveDoc> = Vec::with_capacity(len);
         for (index, item) in prepared_docs.into_iter().enumerate() {
-            let prepared = item.map_err(|source| BulkInsertError { index: Some(index), source })?;
+            let mut prepared =
+                item.map_err(|source| BulkInsertError { index: Some(index), source })?;
             self.check_validation(coll, None, &prepared.doc)
                 .map_err(|source| BulkInsertError { index: Some(index), source })?;
-            if wave_ids_for_coll.is_some_and(|seen| seen.contains(prepared.key.as_slice())) {
-                let named = prepared
-                    .doc
-                    .get(ID_FIELD)
-                    .map_or_else(|| prepared.id.to_string(), ToString::to_string);
-                return Err(BulkInsertError {
-                    index: Some(index),
-                    source: CoreError::DuplicateKey(named).into(),
-                });
+            if !ids.take(coll, &prepared, accepted, &stage1) {
+                return Err(BulkInsertError { index: Some(index), source: id_is_taken(&prepared) });
             }
             let prior_meta =
                 probe_existing_for_insert(tables, coll, &prepared.key, &prepared.doc, &prepared.id)
                     .map_err(|source| BulkInsertError { index: Some(index), source })?;
-            if !seen_ids.insert(prepared.key.clone()) {
-                let named = prepared
-                    .doc
-                    .get(ID_FIELD)
-                    .map_or_else(|| prepared.id.to_string(), ToString::to_string);
-                return Err(BulkInsertError {
-                    index: Some(index),
-                    source: CoreError::DuplicateKey(named).into(),
-                });
-            }
             let planned_indexes = if has_any_index {
                 tables
                     .plan_indexes_for_insert(
@@ -1798,6 +1872,7 @@ impl Engine {
                         coll,
                         &prepared.doc,
                         &prepared.key,
+                        Some((&places, &mut prepared.index_keys)),
                         Some(wave_unique_keys),
                         seen_unique_keys.as_mut(),
                     )
@@ -1848,16 +1923,14 @@ impl Engine {
     }
 }
 
-/// Record a validated document's `_id` key and any unique secondary index keys into the wave's
-/// Phase 1 sets (called ONLY after the entire owning op passed Phase 1).
-fn commit_doc_keys_to_wave(
+/// Record a validated document's unique secondary index keys into the wave's
+/// Phase 1 set (called ONLY after the entire owning op passed Phase 1).
+fn commit_unique_keys_to_wave(
     tables: &BulkWriteTables<'_>,
     coll_id: u64,
     doc: &ValidatedWaveDoc,
-    wave_written_ids: &mut HashMap<u64, HashSet<Vec<u8>>>,
     wave_unique_keys: &mut HashMap<(u64, u32), HashSet<Vec<u8>>>,
 ) {
-    wave_written_ids.entry(coll_id).or_default().insert(doc.checked.key.clone());
     if let Some((cache_pos, planned)) = &doc.planned_indexes {
         for (idx_pos, keys, _) in planned {
             let (index_id, unique) = tables.cached_index_id_and_unique(*cache_pos, *idx_pos);
@@ -2087,7 +2160,12 @@ mod tests {
         DocId, Error as CoreError, MergePolicy, ValidationAction, ValidationLevel, ValidatorSpec,
     };
 
-    use crate::combiner::{MAX_COMBINED_DOCS, panic_hook};
+    use crate::combiner::{
+        AcceptedWaveOp, MAX_COMBINED_DOCS, PreparedDoc, ValidatedWaveDoc, WaveIds, panic_hook,
+        prepare_doc_off_lock,
+    };
+    use crate::docs::CheckedInsert;
+    use crate::meta::CollectionMeta;
     use crate::{
         DurabilityClass, Engine, IndexField, StorageError, WalkScope, WriterHolder,
         with_write_wait_budget,
@@ -2291,6 +2369,81 @@ mod tests {
         for id in ["u5", "bad-7"] {
             assert!(reopened.get(&coll, &DocId::String(id.into())).unwrap().is_none());
         }
+    }
+
+    /// The keys that a caller makes before it has the writer are of the indexes that its copy of the collection names. The
+    /// rows are of those that there are: with an index made since, one dropped, and one dropped and made again of another
+    /// field under its name, which gives it the same id.
+    #[test]
+    fn index_rows_are_of_the_indexes_that_there_are_and_not_of_the_callers_copy() {
+        use redb::{ReadableDatabase as _, ReadableTable as _};
+
+        let (engine, _dir, _path) = open_coalesced();
+        engine.create_collection("app", "keys").unwrap();
+        let make = |name: &str, field: &str, unique: bool| {
+            let fields = vec![IndexField::ascending(field)];
+            engine.create_index("app", "keys", fields, unique, Some(name.into())).unwrap();
+        };
+        make("stays", "a", false);
+        make("again", "a", false);
+        make("goes", "b", false);
+        let before = engine.get_collection("app", "keys").unwrap();
+        engine.drop_index("app", "keys", "again").unwrap();
+        make("again", "b", false);
+        engine.drop_index("app", "keys", "goes").unwrap();
+        make("new", "c", true);
+        let now = engine.get_collection("app", "keys").unwrap();
+        let id = |of: &CollectionMeta, name: &str| {
+            of.indexes.iter().find(|index| index.name == name).unwrap().id
+        };
+        assert_eq!(id(&before, "again"), id(&now, "again"), "premise: one id for both");
+
+        let doc = |id: i64| doc! { "_id": id, "a": id, "b": [id, id + 100], "c": -id };
+        let mut docs = Vec::new();
+        for (coll, first) in [(&before, 0), (&now, 10), (&before, 20)] {
+            engine.insert(coll, doc(first)).unwrap();
+            engine.insert_many(coll, (first + 1..first + 5).map(doc).collect()).unwrap();
+            docs.extend((first..first + 5).map(doc));
+        }
+        // A unique index that the caller does not know of refuses all the same.
+        let again = doc! { "_id": 99, "c": -3_i64 };
+        for result in [
+            engine.insert(&before, again.clone()).map(|_| ()),
+            engine.insert_many(&before, vec![again]).map(|_| ()).map_err(|e| e.source),
+        ] {
+            let refused = matches!(
+                result,
+                Err(StorageError::Core(CoreError::UniqueViolation { ref index, .. })) if index == "new"
+            );
+            assert!(refused, "{result:?}");
+        }
+
+        let mut expected = Vec::new();
+        for index in &now.indexes {
+            for doc in &docs {
+                let of = crate::docs::doc_key(&DocId::Int64(doc.get_i64("_id").unwrap())).unwrap();
+                for key in crate::index::index_keys(index, doc).unwrap() {
+                    expected.push((now.id.0, index.id, key, of.clone()));
+                }
+            }
+        }
+        expected.sort();
+        let txn = engine.db().begin_read().unwrap();
+        let stored: Vec<_> = txn
+            .open_table(crate::tables::INDEX_ENTRIES)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                let (coll, index, key, doc) = row.0.value();
+                (coll, index, key.to_vec(), doc.to_vec())
+            })
+            .collect();
+        assert_eq!(stored, expected);
+        let again = engine.get_collection("app", "keys").unwrap();
+        let multikey: Vec<_> = again.indexes.iter().map(|i| (&*i.name, i.multikey)).collect();
+        assert!(multikey.contains(&("again", true)) && multikey.contains(&("stays", false)));
     }
 
     #[test]
@@ -3137,5 +3290,58 @@ mod tests {
             let out = engine.insert_many_versioned_async(&coll, bulk).await.unwrap();
             assert_eq!(out.len(), 2);
         });
+    }
+
+    /// Ids are told apart by their keys and not by their hashes, in one request and between two, and the ids of a refused
+    /// request are free for the next.
+    #[test]
+    fn ids_of_one_hash_are_told_apart_and_a_refused_requests_are_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let coll = engine.create_collection("app", "ids").unwrap();
+        let elsewhere = engine.create_collection("app", "elsewhere").unwrap();
+        let prepared = |id: i64, hash: u64| {
+            let doc = prepare_doc_off_lock(&coll, true, None, doc! { "_id": id }).unwrap();
+            PreparedDoc { hash, ..doc }
+        };
+        let validated = |doc: PreparedDoc| ValidatedWaveDoc {
+            doc: doc.doc,
+            checked: CheckedInsert { id: doc.id, key: doc.key, body: doc.body, prior_meta: None },
+            planned_indexes: None,
+            field_template: None,
+        };
+
+        let mut ids = WaveIds::default();
+        let mut accepted = Vec::new();
+        // One request takes three ids, of which two have one hash.
+        let mut request = Vec::new();
+        for (id, hash) in [(1, 7), (2, 7), (3, 8)] {
+            let doc = prepared(id, hash);
+            assert!(ids.take(&coll, &doc, &accepted, &request), "{id} is new");
+            request.push(validated(doc));
+        }
+        for (id, hash) in [(1, 7), (2, 7), (3, 8)] {
+            assert!(!ids.take(&coll, &prepared(id, hash), &accepted, &request), "{id} in it");
+        }
+        ids.settle(true);
+        let docs = request;
+        accepted.push(AcceptedWaveOp { op_idx: 0, is_bulk: true, coll: coll.clone(), docs });
+
+        // The next is refused for an id of the first, after it took one of its own and one of a hash that is there.
+        let mut request = Vec::new();
+        for (id, hash) in [(4, 9), (5, 8)] {
+            let doc = prepared(id, hash);
+            assert!(ids.take(&coll, &doc, &accepted, &request), "{id} is new");
+            request.push(validated(doc));
+        }
+        assert!(!ids.take(&coll, &prepared(2, 7), &accepted, &request));
+        ids.settle(false);
+
+        assert!(ids.take(&coll, &prepared(4, 9), &accepted, &[]), "nobody inserted it");
+        ids.settle(false);
+        for (id, hash) in [(1, 7), (2, 7), (3, 8)] {
+            assert!(!ids.take(&coll, &prepared(id, hash), &accepted, &[]), "{id} is taken still");
+            assert!(ids.take(&elsewhere, &prepared(id, hash), &accepted, &[]), "not there");
+        }
     }
 }

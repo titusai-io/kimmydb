@@ -555,6 +555,39 @@ fn maintain_local(
 /// Planned index entries for a single local insert: `(index_position, encoded_keys, multikey)`.
 pub(crate) type PlannedInsertIndexes = Vec<(usize, Vec<Vec<u8>>, bool)>;
 
+/// The keys of a document in one index, made before the writer was taken: what [`DocumentKeys::Keyed`] holds. `None` where
+/// the document has none, so that the refusal is made under the writer.
+pub(crate) type ReadyKeys = Option<(Vec<Vec<u8>>, bool)>;
+
+/// The keys of `doc` in each of `indexes`.
+pub(crate) fn ready_keys(indexes: &[IndexMeta], doc: &Document) -> Vec<ReadyKeys> {
+    indexes
+        .iter()
+        .map(|index| match document_keys(index, doc) {
+            Ok(DocumentKeys::Keyed { keys, multikey }) => Some((keys, multikey)),
+            Ok(DocumentKeys::Unkeyed { .. }) | Err(_) => None,
+        })
+        .collect()
+}
+
+/// For each of the indexes that a transaction sees, the place of the same one in `before`, the indexes for which keys were
+/// made. One that was made again, or changed, has none: its keys are made of what it is now.
+pub(crate) fn places_of_ready_keys(
+    indexes: &[IndexMeta],
+    before: &[IndexMeta],
+) -> Vec<Option<usize>> {
+    indexes
+        .iter()
+        .map(|index| {
+            before.iter().position(|then| {
+                // Whether it is multikey says what the documents were, and nothing of a key.
+                then.id == index.id
+                    && IndexMeta { multikey: index.multikey, ..then.clone() } == *index
+            })
+        })
+        .collect()
+}
+
 /// Wave-wide unique secondary index keys already claimed by earlier accepted operations in the
 /// same combined wave: `(collection_id, index_id) -> set of encoded index keys` (ADR-299).
 pub(crate) type WaveUniqueKeys =
@@ -583,12 +616,15 @@ pub(crate) fn plan_insert_indexes_with_table(
         doc,
         doc_key,
         None,
+        None,
         intra_batch_unique,
     )
 }
 
 /// Wave-aware Phase 1 index validation (ADR-299): checks stored `INDEX_ENTRIES`, previously
 /// accepted wave-wide unique keys (`wave_unique`), and optional op-local `intra_batch_unique`.
+/// `ready` has the keys that were made before the writer was taken, with the place of each index's among them
+/// ([`places_of_ready_keys`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_insert_indexes_with_wave(
     engine: &crate::Engine,
@@ -597,12 +633,21 @@ pub(crate) fn plan_insert_indexes_with_wave(
     indexes: &[IndexMeta],
     doc: &Document,
     doc_key: &[u8],
+    ready: Option<(&[Option<usize>], &mut [ReadyKeys])>,
     wave_unique: Option<&WaveUniqueKeys>,
     intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
 ) -> Result<PlannedInsertIndexes> {
     let mut planned: PlannedInsertIndexes = Vec::with_capacity(indexes.len());
+    let mut ready = ready;
     for (idx_pos, index) in indexes.iter().enumerate() {
-        match document_keys(index, doc)? {
+        let made_before = ready
+            .as_mut()
+            .and_then(|(places, keys)| places[idx_pos].and_then(|at| keys[at].take()));
+        let keys = match made_before {
+            Some((keys, multikey)) => DocumentKeys::Keyed { keys, multikey },
+            None => document_keys(index, doc)?,
+        };
+        match keys {
             DocumentKeys::Unkeyed { reason, cause, .. } => {
                 engine.count_unkeyed_refusal();
                 if index.unique {

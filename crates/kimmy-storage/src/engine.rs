@@ -11405,6 +11405,17 @@ impl<'txn> BulkWriteTables<'txn> {
         Ok(!self.indexes_cache[pos].1.is_empty())
     }
 
+    /// [`crate::index::places_of_ready_keys`] for the indexes of `coll` in this transaction, with keys made for those that
+    /// `coll` names.
+    pub(crate) fn places_of_ready_keys(
+        &mut self,
+        txn: &'txn WriteTxn<'_>,
+        coll: &crate::meta::CollectionMeta,
+    ) -> Result<Vec<Option<usize>>> {
+        let pos = self.ensure_indexes_cached(txn, coll)?;
+        Ok(crate::index::places_of_ready_keys(&self.indexes_cache[pos].1, &coll.indexes))
+    }
+
     /// Whether `coll` has at least one unique secondary index in this transaction.
     pub(crate) fn has_unique_index(
         &mut self,
@@ -11427,6 +11438,7 @@ impl<'txn> BulkWriteTables<'txn> {
         coll: &crate::meta::CollectionMeta,
         doc: &bson::Document,
         doc_key: &[u8],
+        ready: Option<(&[Option<usize>], &mut [crate::index::ReadyKeys])>,
         wave_unique: Option<&crate::index::WaveUniqueKeys>,
         intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
     ) -> Result<Option<(usize, crate::index::PlannedInsertIndexes)>> {
@@ -11449,6 +11461,7 @@ impl<'txn> BulkWriteTables<'txn> {
             &self.indexes_cache[pos].1,
             doc,
             doc_key,
+            ready,
             wave_unique,
             intra_batch_unique,
         )?;
@@ -11630,7 +11643,7 @@ impl<'txn> BulkWriteTables<'txn> {
         doc_key: &[u8],
     ) -> Result<()> {
         if let Some((pos, planned)) =
-            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None, None)?
+            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None, None, None)?
         {
             txn.note_mutation();
             self.apply_planned_indexes_for_insert(coll, pos, doc_key, planned)?;
