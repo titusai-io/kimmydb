@@ -15,6 +15,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 ### Changed
 
 - **The merge state of a document as it was inserted is not stored ([ADR-308](docs/decisions.md#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored)).** Under the default merge policy `field` every document was stored a second time, field by field, in its row and in the log. For a document that was only ever inserted this says nothing that the row does not say, so it is made again when it is needed. A bulk load writes less than half as much to the disk and is faster. A document's first update writes its full state, as before.
+- **Embeddings and summaries cost next to nothing where no collection uses them ([ADR-309](docs/decisions.md#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it)).** The two background workers read and decoded every entry of the oplog, their own or not. While no collection has a vector configuration, or summaries, its worker now moves its position to the end of the oplog without looking at the entries, at most ten times a second. Where some collections have one, the entries of all others are passed over by the first bytes of their rows. Turning a feature on works as before: what was written before the change is covered by the scan that the change starts. Under a steady stream of writes that scan can begin up to 0.1 s later. There is no setting, and nothing changes in the store or the protocol.
 
 ### Fixed
 

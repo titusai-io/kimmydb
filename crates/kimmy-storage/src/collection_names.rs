@@ -26,6 +26,9 @@
 //! snapshot itself is walked. A removal can send to that walk only the lookups under way while it lands, so its cost
 //! follows the removals and not the entries read: an id that was dropped long ago, whose entries the log still holds, is
 //! answered from here with no row read at all.
+//!
+//! **Beside the names, how many of them use a feature** ([`Users`]), so that a worker can be told that none does without
+//! a question for each entry ([`Engine::none_used_since`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -38,6 +41,13 @@ use crate::error::Result;
 use crate::meta::CollectionMeta;
 use crate::tables;
 use kimmy_core::CollectionId;
+
+/// A background feature whose worker reads the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    Vectors,
+    Summaries,
+}
 
 /// The background features a collection's entries can concern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +63,13 @@ impl Concerns {
         Self {
             vectors: meta.vector.is_some() && !kimmy_core::vector_meta::is_shadow(&meta.name),
             summaries: meta.summary.is_some() || kimmy_core::summary_meta::is_shadow(&meta.name),
+        }
+    }
+
+    fn has(self, feature: Feature) -> bool {
+        match feature {
+            Feature::Vectors => self.vectors,
+            Feature::Summaries => self.summaries,
         }
     }
 }
@@ -81,6 +98,18 @@ impl Kept {
     pub(crate) fn name(&self) -> &Arc<(String, String)> {
         &self.name
     }
+
+    /// Whether the collection's entries can concern `feature`: where only the row can say, they can.
+    fn may_concern(&self, feature: Feature) -> bool {
+        self.concerns.is_none_or(|concerns| concerns.has(feature))
+    }
+}
+
+/// How many of the kept collections can concern one feature, and how often one of them ceased to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Users {
+    standing: usize,
+    ceased: u64,
 }
 
 /// The count of removals taken before a snapshot was opened ([`Read::seen`]).
@@ -114,6 +143,39 @@ impl std::ops::Deref for Read {
 struct Inner {
     ids: HashMap<CollectionId, Kept>,
     removals: u64,
+    vectors: Users,
+    summaries: Users,
+}
+
+impl Inner {
+    fn users(&self, feature: Feature) -> Users {
+        match feature {
+            Feature::Vectors => self.vectors,
+            Feature::Summaries => self.summaries,
+        }
+    }
+
+    /// Keep `kept` under `id`, or nothing: the one place that changes `ids`, so that the users are always counted.
+    fn set(&mut self, id: CollectionId, kept: Option<Kept>) {
+        let held = self.ids.get(&id);
+        for (feature, users) in
+            [(Feature::Vectors, &mut self.vectors), (Feature::Summaries, &mut self.summaries)]
+        {
+            let may = |kept: Option<&Kept>| kept.is_some_and(|kept| kept.may_concern(feature));
+            match (may(held), may(kept.as_ref())) {
+                (false, true) => users.standing += 1,
+                (true, false) => {
+                    users.standing -= 1;
+                    users.ceased += 1;
+                }
+                _ => {}
+            }
+        }
+        match kept {
+            Some(kept) => self.ids.insert(id, kept),
+            None => self.ids.remove(&id),
+        };
+    }
 }
 
 /// The names of the standing collections by id (module documentation).
@@ -125,7 +187,7 @@ impl CollectionNames {
     pub(crate) fn load(
         collections: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
     ) -> Result<Self> {
-        let mut ids = HashMap::new();
+        let mut inner = Inner::default();
         for row in collections.iter()? {
             let (key, value) = row?;
             let (db, name) = key.value();
@@ -135,9 +197,9 @@ impl CollectionNames {
                 }
                 Err(_) => (CollectionId::derive(db, name), Kept::unread(db, name)),
             };
-            ids.insert(id, kept);
+            inner.set(id, Some(kept));
         }
-        Ok(Self(RwLock::new(Inner { ids, removals: 0 })))
+        Ok(Self(RwLock::new(inner)))
     }
 
     /// Before the inner commit of a transaction that wrote these rows: their names, and no answer about their features
@@ -155,7 +217,7 @@ impl CollectionNames {
             {
                 continue;
             }
-            inner.ids.insert(*id, Kept { name: Arc::clone(&kept.name), concerns: None });
+            inner.set(*id, Some(Kept { name: Arc::clone(&kept.name), concerns: None }));
         }
     }
 
@@ -173,9 +235,11 @@ impl CollectionNames {
             inner.removals += 1;
         }
         for id in removed {
-            inner.ids.remove(&id);
+            inner.set(id, None);
         }
-        inner.ids.extend(written);
+        for (id, kept) in written {
+            inner.set(id, Some(kept));
+        }
     }
 
     /// The name kept for `id`, for a caller that holds the writer.
@@ -200,9 +264,9 @@ impl CollectionNames {
         (inner.ids.get(&id).map(|kept| Arc::clone(&kept.name)), RemovalsSeen(inner.removals))
     }
 
-    /// Whether `of` can hold of the collection `id`: `false` where nothing stands under it.
-    fn may_concern(&self, id: CollectionId, of: impl Fn(Concerns) -> bool) -> bool {
-        self.0.read().ids.get(&id).is_some_and(|kept| kept.concerns.is_none_or(of))
+    /// Whether an entry of the collection `id` can concern `feature`: `false` where nothing stands under it.
+    fn may_concern(&self, id: CollectionId, feature: Feature) -> bool {
+        self.0.read().ids.get(&id).is_some_and(|kept| kept.may_concern(feature))
     }
 }
 
@@ -228,6 +292,10 @@ impl CollectionNames {
                 "what is kept of the features of {:?}",
                 row.name
             );
+        }
+        for feature in [Feature::Vectors, Feature::Summaries] {
+            let using = kept.ids.values().filter(|held| held.may_concern(feature)).count();
+            assert_eq!(kept.users(feature).standing, using, "the users counted of {feature:?}");
         }
         for (id, held) in &kept.ids {
             assert!(stored.ids.contains_key(id), "{:?} is kept and does not stand", held.name);
@@ -284,13 +352,29 @@ impl Engine {
     /// before that commit landed, and its document is there for the scan the change of configuration owes; an entry
     /// written after the change is judged under the new one.
     pub fn may_concern_vectors(&self, id: CollectionId) -> bool {
-        self.collection_names.may_concern(id, |concerns| concerns.vectors)
+        self.may_concern(id, Feature::Vectors)
     }
 
     /// [`Self::may_concern_vectors`] for the summary worker: `false` only where nothing stands under the id, or what
     /// does has no summary configuration and holds no other collection's summaries.
     pub fn may_concern_summaries(&self, id: CollectionId) -> bool {
-        self.collection_names.may_concern(id, |concerns| concerns.summaries)
+        self.may_concern(id, Feature::Summaries)
+    }
+
+    pub(crate) fn may_concern(&self, id: CollectionId, feature: Feature) -> bool {
+        self.collection_names.may_concern(id, feature)
+    }
+
+    /// How often a collection has ceased to use `feature`, for [`Self::none_used_since`].
+    pub(crate) fn ceased_to_use(&self, feature: Feature) -> u64 {
+        self.collection_names.0.read().users(feature).ceased
+    }
+
+    /// Whether no collection uses `feature`, nor has used it since [`Self::ceased_to_use`] answered `ceased`. One that is
+    /// turned on counts from before its commit is visible, and one that was turned on and off again has ceased.
+    pub(crate) fn none_used_since(&self, feature: Feature, ceased: u64) -> bool {
+        let users = self.collection_names.0.read().users(feature);
+        users.standing == 0 && users.ceased == ceased
     }
 }
 

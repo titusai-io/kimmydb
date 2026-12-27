@@ -43,6 +43,8 @@ pub mod collection_names;
 #[cfg(test)]
 mod collection_names_tests;
 mod commit_log;
+#[cfg(test)]
+mod concerning_tests;
 // The field path of a write (insert, replace, delete) over a record's merge state.
 #[cfg(test)]
 mod append_only_tests;
@@ -592,6 +594,7 @@ mod log_capture;
 pub use live_walk::stop_open_after_rows_for_test;
 
 pub use clock_bound::{ClockBound, ClockRefusal, ClockStop, DEFAULT_MAX_CLOCK_SKEW_MS};
+pub use collection_names::Feature;
 pub use commit_log::directory as commit_log_directory;
 pub use commit_log::{
     CHECKPOINT_BUCKETS_US, CommitLogReading, LOG_APPEND_BUCKETS_US, LogWait, Timings as LogTimings,
@@ -693,8 +696,8 @@ pub use vectors::{
     HydratedVectorHit, LiveHydratedVectorHit, RawVector, RescanPut, VectorWrite, VectorsOff,
 };
 pub use watch::{
-    ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, OplogWindow, Reader,
-    ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,
+    ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, Met, OplogWindow,
+    Reader, ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,
     set_test_serve_walk_budget, set_test_serve_walk_linear,
 };
 #[cfg(test)]

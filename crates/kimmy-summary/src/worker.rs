@@ -21,7 +21,9 @@ use kimmy_core::{
 };
 use kimmy_storage::class_step;
 use kimmy_storage::summaries::{SummaryGuard, SummaryWriteOutcome};
-use kimmy_storage::{ChangeEvent, Engine, Reader, WalkScope, WatchOptions, WatchScope};
+use kimmy_storage::{
+    ChangeEvent, Engine, Feature, Met, Reader, WalkScope, WatchOptions, WatchScope,
+};
 use kimmy_task::Shutdown;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -461,6 +463,9 @@ pub struct SummaryWorker {
     opened: Arc<Mutex<Vec<WatchOptions>>>,
     #[cfg(test)]
     oplog_entries_seen: Arc<std::sync::atomic::AtomicU64>,
+    /// The last entry the stream passed over with none that concerns summaries after it.
+    #[cfg(test)]
+    passed_to: Arc<Mutex<Option<Stamp>>>,
 }
 
 impl SummaryWorker {
@@ -497,6 +502,8 @@ impl SummaryWorker {
             opened: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             oplog_entries_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            passed_to: Arc::default(),
         }
     }
 
@@ -542,6 +549,11 @@ impl SummaryWorker {
     #[cfg(test)]
     fn oplog_entries_seen(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.oplog_entries_seen)
+    }
+
+    #[cfg(test)]
+    fn passed_to(&self) -> Arc<Mutex<Option<Stamp>>> {
+        Arc::clone(&self.passed_to)
     }
 
     fn is_owner_of(&self, db: &str, collection: &str) -> bool {
@@ -767,10 +779,20 @@ impl SummaryWorker {
                     }
                 }
 
-                event = stream.next(&self.engine) => {
+                met = stream.next_concerning(&self.engine, Feature::Summaries) => {
                     class_step::phase(class_step::Phase::Local);
-                    match event {
-                        Some(ChangeEvent::Change { entry, token, .. }) => {
+                    match met {
+                        // Entries of collections with no summaries, however many: a position to hold.
+                        Some(Met::Passed(token)) => {
+                            #[cfg(test)]
+                            {
+                                *self.passed_to.lock() = Some(token.to_stamp());
+                            }
+                            pending_token = Some(token);
+                            token_held_since.get_or_insert_with(Instant::now);
+                            class_step::beat();
+                        }
+                        Some(Met::Event(ChangeEvent::Change { entry, token, .. })) => {
                             #[cfg(test)]
                             self.oplog_entries_seen
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -779,7 +801,7 @@ impl SummaryWorker {
                             token_held_since.get_or_insert_with(Instant::now);
                             class_step::beat();
                         }
-                        Some(ChangeEvent::Invalidate { reason }) => {
+                        Some(Met::Event(ChangeEvent::Invalidate { reason })) => {
                             join_set.shutdown().await;
                             in_flight_tasks.clear();
                             for st in self.collections.values_mut() {
@@ -1000,9 +1022,10 @@ impl SummaryWorker {
             _ => return Ok(()),
         }
 
-        // Answered from memory for the entries of every collection with no summaries, which are most
-        // of what this worker is shown. One passed over here was met before a configuration was
-        // visible, and the change's own entry schedules the reconcile that reads its document.
+        // Answered from memory, as the stream asked when it read the entry
+        // (`ChangeStream::next_concerning`): the summaries can have been turned off since. One passed
+        // over was met before a configuration was visible, and the change's own entry schedules the
+        // reconcile that reads its document.
         if !self.engine.may_concern_summaries(entry.collection) {
             return Ok(());
         }
@@ -2151,6 +2174,11 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    fn newest_stamp(engine: &Engine) -> Stamp {
+        let all = kimmy_storage::WalkScope::Background;
+        engine.read_oplog_from(Hlc::ZERO, 10_000, all).unwrap().last().unwrap().stamp
+    }
+
     /// Wait until the one summary of `app.msgs` on `engine` covers `count` documents.
     async fn the_summary_covers(engine: &Engine, count: i64) {
         let all = DocId::String(summary_meta::WHOLE_COLLECTION_GROUP_ID.into());
@@ -2188,14 +2216,14 @@ mod tests {
         let mut worker =
             SummaryWorker::with_config(Arc::clone(&here), fast_worker_config(), shutdown.clone());
         worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
-        let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
+        let (opened, passed) = (worker.opened_watches(), worker.passed_to());
         let handle = tokio::spawn(async move { worker.run().await });
         wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
 
         insert(0..5);
         take_everything();
-        // The collection's creation, and its five documents.
-        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 6).await;
+        let newest = newest_stamp(&here);
+        wait_until(Duration::from_secs(5), || *passed.lock() == Some(newest)).await;
         assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
         insert(5..10);
         peer.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
@@ -2230,14 +2258,15 @@ mod tests {
                 shutdown.clone(),
             );
             worker.set_provider_override(Arc::clone(&provider) as Arc<dyn SummaryProvider>);
-            let (opened, met) = (worker.opened_watches(), worker.oplog_entries_seen());
+            let (opened, passed) = (worker.opened_watches(), worker.passed_to());
             let handle = tokio::spawn(async move { worker.run().await });
             wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
-            (provider, met, shutdown, handle)
+            (provider, passed, shutdown, handle)
         };
-        let (provider, met, shutdown, handle) = start().await;
+        let (provider, passed, shutdown, handle) = start().await;
         insert(0..5);
-        wait_until(Duration::from_secs(5), || met.load(Ordering::SeqCst) >= 5).await;
+        let newest = newest_stamp(&engine);
+        wait_until(Duration::from_secs(5), || *passed.lock() == Some(newest)).await;
         assert_eq!(provider.call_count(), 0, "premise: passed over, with nothing configured");
         shutdown.begin();
         handle.await.unwrap().unwrap();
@@ -2245,7 +2274,7 @@ mod tests {
         insert(5..10);
         engine.configure_summaries("app", "msgs", summary_config(None, 20, 10, 600)).unwrap();
         insert(10..15);
-        let (_provider, _met, shutdown, handle) = start().await;
+        let (_provider, _passed, shutdown, handle) = start().await;
         the_summary_covers(&engine, 15).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         insert(15..20);
@@ -3189,6 +3218,39 @@ mod tests {
         })
         .await;
 
+        shutdown.begin();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// While no collection has summaries the worker decodes no entry of the log, and gets to its end; and where a
+    /// position is recorded, from a time when one had, it goes on being.
+    #[tokio::test]
+    async fn with_no_summaries_the_worker_reads_no_entry() {
+        let (engine, _dir) = test_engine();
+        let coll = engine.create_collection("app", "plain").unwrap();
+        let start = ResumeToken::new(newest_stamp(&engine).hlc, engine.origin());
+        engine.put_consumer_position(CONSUMER, start).unwrap();
+        let shutdown = Shutdown::new();
+        let mut worker =
+            SummaryWorker::with_config(Arc::clone(&engine), fast_worker_config(), shutdown.clone());
+        let (opened, passed) = (worker.opened_watches(), worker.passed_to());
+        let handle = tokio::spawn(async move { worker.run().await });
+        wait_until(Duration::from_secs(5), || !opened.lock().is_empty()).await;
+
+        let read = kimmy_storage::watch::entry_reads::on_this_thread;
+        let before = read();
+        for batch in 0..20i64 {
+            let docs = (0..50i64).map(|n| doc! { "_id": batch * 50 + n }).collect();
+            engine.insert_many(&coll, docs).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let newest = newest_stamp(&engine);
+        wait_until(Duration::from_secs(5), || *passed.lock() == Some(newest)).await;
+        wait_until(Duration::from_secs(5), || {
+            engine.consumer_position(CONSUMER).unwrap().map(|at| at.to_stamp()) == Some(newest)
+        })
+        .await;
+        assert_eq!(read() - before, 0, "entries decoded");
         shutdown.begin();
         handle.await.unwrap().unwrap();
     }

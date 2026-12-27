@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 use kimmy_core::{ChunkConfig, ChunkSource, Hlc, OpKind, Unstamped, VectorConfig, VectorRecord};
 use kimmy_storage::class_step;
 use kimmy_storage::{
-    ChangeEvent, CollectionMeta, Engine, Reader, SourceRead, VectorWrite, WatchOptions, WatchScope,
-    WriterHolder, extract_text, source_version, text_fingerprint,
+    ChangeEvent, CollectionMeta, Engine, Feature, Met, Reader, SourceRead, VectorWrite,
+    WatchOptions, WatchScope, WriterHolder, extract_text, source_version, text_fingerprint,
 };
 use tracing::{debug, error, info, warn};
 
@@ -1176,18 +1176,18 @@ impl EmbeddingWorker {
             let waited = tokio::time::timeout(wait, async {
                 tokio::select! {
                     biased;
-                    _ = &mut cleanup_wake => Ok::<Option<Option<ChangeEvent>>, std::convert::Infallible>(None),
-                    event = stream.next(&self.engine) => Ok(Some(event)),
+                    _ = &mut cleanup_wake => Ok::<Option<Option<Met>>, std::convert::Infallible>(None),
+                    met = stream.next_concerning(&self.engine, Feature::Vectors) => Ok(Some(met)),
                 }
             })
             .await;
             class_step::phase(class_step::Phase::Local);
-            let event = match waited {
+            let met = match waited {
                 Ok(Ok(None)) => {
                     // Woken for a due vector cleanup; loop immediately to run it.
                     continue;
                 }
-                Ok(Ok(Some(Some(event)))) => event,
+                Ok(Ok(Some(Some(met)))) => met,
                 Ok(Ok(Some(None))) => {
                     // A stream the stop ended: what it gathered is embedded
                     // after the restart, and no position is written for it.
@@ -1227,9 +1227,11 @@ impl EmbeddingWorker {
                 }
             };
 
-            let (entry, token) = match event {
-                ChangeEvent::Change { entry, token, .. } => (entry, token),
-                ChangeEvent::Invalidate { reason } => {
+            let (entry, token) = match met {
+                Met::Event(ChangeEvent::Change { entry, token, .. }) => (Some(entry), token),
+                // Entries of collections with no vector configuration, however many: a position to hold.
+                Met::Passed(token) => (None, token),
+                Met::Event(ChangeEvent::Invalidate { reason }) => {
                     // What was gathered is real work from a stream that was
                     // good when it delivered it; cheaper to finish than to
                     // leave for the rescan.
@@ -1242,11 +1244,14 @@ impl EmbeddingWorker {
             // configuration. Anything gathered under the old one goes first:
             // its stamp check would still pass after the scan, and it would
             // overwrite the new model's vectors with the old model's.
-            if entry.kind == OpKind::ConfigureVectors {
+            if entry.as_ref().is_some_and(|entry| entry.kind == OpKind::ConfigureVectors) {
                 self.flush(&mut pending).await?;
             }
 
-            let prepared = self.prepare_or_skip(&entry).await?;
+            let prepared = match &entry {
+                Some(entry) => self.prepare_or_skip(entry).await?,
+                None => Prepared::Done(Outcome::Skipped),
+            };
 
             match prepared {
                 // Held, not written: the position is recorded by a flush,
@@ -1833,10 +1838,10 @@ impl EmbeddingWorker {
             return Ok(Prepared::Done(self.backfill_from_entry(entry).await?));
         }
 
-        // Most entries of most stores are of collections with no vector configuration, and this
-        // worker is shown every one of them: answered from memory, with no row read. Nothing is
+        // The stream asked the same as it read the entry (`ChangeStream::next_concerning`), and the
+        // configuration can have gone since: answered from memory, with no row read. Nothing is
         // missed when a configuration arrives in the middle of the stream: an entry passed over
-        // here was met before the change was visible, so its document is there for the scan the
+        // was met before the change was visible, so its document is there for the scan the
         // change's own entry starts, above.
         if !self.engine.may_concern_vectors(entry.collection) {
             return Ok(Prepared::Done(Outcome::Skipped));
@@ -4534,6 +4539,22 @@ pub(crate) mod tests {
             Some(last_entry(&engine).stamp),
             "the one position write must cover the whole burst"
         );
+    }
+
+    /// While no collection has a vector configuration the worker decodes no entry of the log, and its
+    /// recorded position still reaches the last one.
+    #[tokio::test]
+    async fn with_no_vector_configuration_the_worker_reads_no_entry() {
+        let (engine, coll, _settled, _dir) = setup_skipping_worker().await;
+        let read = kimmy_storage::watch::entry_reads::on_this_thread;
+        let before = read();
+        for batch in 0..20i64 {
+            let docs = (0..50i64).map(|n| doc! { "_id": batch * 50 + n }).collect();
+            engine.insert_many(&coll, docs).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        position_reaches(&engine, last_entry(&engine).stamp).await;
+        assert_eq!(read() - before, 0, "entries decoded");
     }
 
     /// The other half of the trade: holding the position must not mean

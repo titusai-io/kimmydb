@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::codec;
+use crate::collection_names::Feature;
 use crate::engine::Engine;
 use crate::error::{Result, StorageError};
 use crate::meta::{CollectionMark, CollectionMeta};
@@ -37,6 +38,10 @@ use crate::walk::{Rows, WalkScope, WalkTable, open_walk_table};
 
 /// How many oplog entries are read per replay batch.
 const REPLAY_BATCH: usize = 1024;
+
+/// How long a stream read for a feature that nothing uses rests once it has moved to the end of the log. Every write
+/// wakes it, and one move covers all that came meanwhile. An entry after a quiet time is not kept waiting.
+const UNUSED_REST: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a stream is watching.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,11 +136,49 @@ struct ReplayRead {
     witnessed: Option<VersionVector>,
     /// The last arrival position the read passed.
     last: Option<u64>,
+    /// The stamp of the last entry passed over for the feature read for, where no entry handed out comes after it.
+    passed: Option<Stamp>,
+    /// Whether the read moved to the end of the log without looking at its entries ([`Engine::end_if_unused`]).
+    unread: bool,
+    /// How often a collection had ceased to use that feature, taken before the read's snapshot was opened.
+    ceased: u64,
     /// The present retention pass, read in the read's transaction.
     pass: u64,
     /// The watched collection's mark, read in the same transaction (plan 1.5), for a collection stream; `None`
     /// where the stream has none to compare, or the row is gone.
     mark: Option<crate::meta::CollectionMark>,
+}
+
+/// Whose entries a read by arrival is for ([`ChangeStream::next_concerning`]).
+#[derive(Clone, Copy)]
+struct Concerning {
+    feature: Feature,
+    /// How often a collection had ceased to use the feature when this reader last reached the end of the log
+    /// ([`Engine::ceased_to_use`]); `None` before it has.
+    ceased: Option<u64>,
+}
+
+impl Concerning {
+    /// Whether an entry of `kind` is for the feature's worker whatever its collection: a change of the configuration,
+    /// which is what the worker learns of it from, and for summaries a drop.
+    fn always(self, kind: OpKind) -> bool {
+        match self.feature {
+            Feature::Vectors => kind == OpKind::ConfigureVectors,
+            Feature::Summaries => {
+                matches!(kind, OpKind::ConfigureSummaries | OpKind::DropCollection)
+            }
+        }
+    }
+}
+
+/// What [`ChangeStream::next_concerning`] met.
+#[derive(Debug)]
+// One is on the stack at a time, and an event is not worth an allocation more.
+#[allow(clippy::large_enum_variant)]
+pub enum Met {
+    Event(ChangeEvent),
+    /// Entries that do not concern the feature, and none that does after them: the position past the last of them.
+    Passed(ResumeToken),
 }
 
 /// A collection stream's chain (R2): when it was opened, and the mark and `created` its open read.
@@ -322,8 +365,41 @@ pub(crate) mod served_seam {
 /// Test seam: how many times a stream on this thread read the log for what has arrived.
 #[cfg(test)]
 pub(crate) mod replay_seam {
+    type Step = Box<dyn FnOnce(&crate::Engine)>;
+
     thread_local! {
         pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `step` once, in the next of those reads on this thread, after its snapshot is open.
+    pub(crate) fn after_the_snapshot(step: impl FnOnce(&crate::Engine) + 'static) {
+        STEP.with(|held| *held.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn opened(engine: &crate::Engine) {
+        if let Some(step) = STEP.with(|held| held.borrow_mut().take()) {
+            step(engine);
+        }
+    }
+}
+
+/// How many entries the streams of this thread have decoded from the log, for the tests that hold a worker with nothing
+/// to do to none.
+pub mod entry_reads {
+    #[cfg(any(test, feature = "test-hooks"))]
+    thread_local! {
+        static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        #[cfg(any(test, feature = "test-hooks"))]
+        READ.with(|read| read.set(read.get() + 1));
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn on_this_thread() -> u64 {
+        READ.with(std::cell::Cell::get)
     }
 }
 
@@ -588,6 +664,9 @@ impl Engine {
             batch_pass: opened.pass,
             last_delivered_pass: opened.pass,
             last_filtered: None,
+            passed: None,
+            ceased: None,
+            rests_until: None,
             issuer: self.origin(),
             delivered: opened.delivered,
             pending: None,
@@ -1429,7 +1508,7 @@ impl Engine {
         limit: usize,
     ) -> Result<(Vec<OplogEntry>, Option<VersionVector>, Option<u64>)> {
         let read = self
-            .read_arrival_batch_until(from, None, limit, u64::MAX, None)?
+            .read_arrival_batch_until(from, None, limit, u64::MAX, None, None)?
             .expect("no pass comes after the last one");
         Ok((read.entries.into_iter().map(|(_, entry)| entry).collect(), read.witnessed, read.last))
     }
@@ -1460,6 +1539,12 @@ impl Engine {
     /// 18, `crate::retention_record`). Asked in this read's transaction, before its rows: the reader is ended there,
     /// never handed the rows around the gap. Otherwise the read answers the present pass, read in the same
     /// transaction, which every token of its entries carries.
+    ///
+    /// **For one feature** (`concerning`) it passes over the entries of every collection that does not use it by the
+    /// kind and the collection at the head of the row, and nothing else of them is read. They count towards `limit`.
+    /// Whether a collection uses it is asked after the snapshot was opened, so an entry passed over was committed
+    /// before any change that turns the feature on, and the change's own entry comes after it
+    /// ([`Engine::may_concern_vectors`]).
     fn read_arrival_batch_until(
         &self,
         from: u64,
@@ -1467,8 +1552,13 @@ impl Engine {
         limit: usize,
         since: u64,
         mark_of: Option<(&str, &str)>,
+        concerning: Option<Concerning>,
     ) -> Result<Option<ReplayRead>> {
+        // Before the snapshot: a collection that ceased to use the feature after this is found to have, next time.
+        let ceased = concerning.map_or(0, |of| self.ceased_to_use(of.feature));
         let txn = self.consumer_read()?;
+        #[cfg(test)]
+        replay_seam::opened(self);
         if crate::retention_record::lagged_in(&txn, since, from)? {
             return Ok(None);
         }
@@ -1478,8 +1568,28 @@ impl Engine {
             Some((db, name)) => crate::collection_mark::mark_in(&txn, db, name)?,
             None => None,
         };
+        if until.is_none()
+            && let Some((end, passed)) = self.end_if_unused(&txn, concerning, from)?
+        {
+            let witnessed = Some(Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?);
+            let (entries, last, passed) = (Vec::new(), Some(end), Some(passed));
+            return Ok(Some(ReplayRead {
+                entries,
+                witnessed,
+                last,
+                passed,
+                unread: true,
+                ceased,
+                pass,
+                mark,
+            }));
+        }
         let mut out = Vec::new();
         let mut last = None;
+        let mut passed = None;
+        let mut passed_over = 0;
+        // The last collection asked about: entries of one come in runs.
+        let mut asked: Option<(CollectionId, bool)> = None;
         let mut reached_tail = true;
         {
             let arrival =
@@ -1504,9 +1614,32 @@ impl Engine {
                     warn!("arrival index points at a missing oplog entry");
                     continue;
                 };
-                // Without its merge state: what a stream shows of a `field` document is read from the document's row.
-                out.push((seq.value(), codec::decode_oplog_entry_body(key.value(), raw.value())?));
-                if out.len() >= limit {
+                let concerns = match concerning {
+                    None => true,
+                    Some(of) => {
+                        let (kind, id) = codec::decode_oplog_kind_and_collection(raw.value())?;
+                        of.always(kind)
+                            || match asked {
+                                Some((known, uses)) if known == id => uses,
+                                _ => {
+                                    let uses = self.may_concern(id, of.feature);
+                                    asked = Some((id, uses));
+                                    uses
+                                }
+                            }
+                    }
+                };
+                if concerns {
+                    entry_reads::note();
+                    // Without its merge state: what a stream shows of a `field` document is read from the document's row.
+                    let entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
+                    out.push((seq.value(), entry));
+                    passed = None;
+                } else {
+                    passed = Some(codec::decode_oplog_key(key.value())?);
+                    passed_over += 1;
+                }
+                if out.len() + passed_over >= limit {
                     reached_tail = arrival.range(seq.value() + 1..)?.next().transpose()?.is_none();
                     break;
                 }
@@ -1516,7 +1649,49 @@ impl Engine {
             true => Some(Engine::read_versions_in(&txn, tables::OPLOG_WITNESSED)?),
             false => None,
         };
-        Ok(Some(ReplayRead { entries: out, witnessed, last, pass, mark }))
+        Ok(Some(ReplayRead {
+            entries: out,
+            witnessed,
+            last,
+            passed,
+            unread: false,
+            ceased,
+            pass,
+            mark,
+        }))
+    }
+
+    /// The last position of the log in `txn` and its entry's stamp, where there is one at or past `from` and none of
+    /// those entries is for the feature read for: no collection uses it, nor has since the reader was last at the end
+    /// of the log. `None` where the entries have to be looked at.
+    ///
+    /// **It is asked after `txn` was opened, and that order is what makes the move safe.** A configuration that `txn`
+    /// holds was announced before its commit, so it is found here and its entry is read. One that is not found here
+    /// lands after `txn`, and its entry lies past the end that is moved to. Asked before `txn`, a configuration could
+    /// land between the two, and the move would pass its entry unread.
+    fn end_if_unused(
+        &self,
+        txn: &redb::ReadTransaction,
+        concerning: Option<Concerning>,
+        from: u64,
+    ) -> Result<Option<(u64, Stamp)>> {
+        let Some(Concerning { feature, ceased: Some(ceased) }) = concerning else {
+            return Ok(None);
+        };
+        if !self.none_used_since(feature, ceased) {
+            return Ok(None);
+        }
+        let arrival = txn.open_table(tables::OPLOG_ARRIVAL)?;
+        let Some((end, key)) = arrival.last()? else {
+            return Ok(None);
+        };
+        // A position names an entry that this member applied, as it does where the entries are read.
+        if end.value() < from
+            || txn.open_table(tables::OPLOG_UNAPPLIED)?.get(key.value())?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some((end.value(), codec::decode_oplog_key(key.value())?)))
     }
 
     /// Walk `OPLOG_ARRIVAL` starting at arrival sequence `from_seq` (inclusive),
@@ -2249,6 +2424,12 @@ pub struct ChangeStream {
     /// (`embedding_worker`) so long runs of filtered-out entries still advance its persisted
     /// consumer position past oplog retention without changing [`Self::resume_token`].
     last_filtered: Option<(Stamp, u64)>,
+    /// The last entry of the batch now being handed out, where it was passed over for the feature read for.
+    passed: Option<Stamp>,
+    /// [`Concerning::ceased`], kept between reads.
+    ceased: Option<u64>,
+    /// Until when [`UNUSED_REST`] keeps the stream from reading.
+    rests_until: Option<tokio::time::Instant>,
     /// This member, which issues every token the stream hands out.
     issuer: Origin,
     /// Per origin, a stamp at or below which this stream has taken every entry
@@ -2370,6 +2551,29 @@ impl ChangeStream {
     /// non-event: the data is on disk either way, so a `Lagged` receiver is
     /// just a wake-up that arrived late.
     pub async fn next(&mut self, engine: &Engine) -> Option<ChangeEvent> {
+        loop {
+            // Nothing is passed over for a stream that is read for everything.
+            if let Met::Event(event) = self.advance(engine, None).await? {
+                return Some(event);
+            }
+        }
+    }
+
+    /// [`Self::next`] for the worker of `feature`: only what can concern it, and where the stream has got to when
+    /// entries that cannot were passed over. For a [`Reader::WakeUp`] stream of the whole cluster, read for one feature
+    /// throughout.
+    ///
+    /// An entry of a collection that does not use the feature is passed over unread but for the head of its row, and
+    /// while no collection uses it the stream moves to the end of the log at most once in [`UNUSED_REST`], with none of
+    /// the entries looked at. A change of a collection's configuration is always handed over, unless it changed nothing
+    /// here, where one made after it had already turned the feature off.
+    ///
+    /// Safe to abandon where [`Self::next`] is, and while it rests.
+    pub async fn next_concerning(&mut self, engine: &Engine, feature: Feature) -> Option<Met> {
+        self.advance(engine, Some(feature)).await
+    }
+
+    async fn advance(&mut self, engine: &Engine, feature: Option<Feature>) -> Option<Met> {
         if self.finished {
             return None;
         }
@@ -2380,7 +2584,7 @@ impl ChangeStream {
                 #[cfg(test)]
                 shown_seam::before_the_read();
                 if let Some(event) = self.accept(engine, position, Arc::new(entry)) {
-                    return Some(event);
+                    return Some(Met::Event(event));
                 }
                 // S2's read failed: nothing of the entry is sent, and the stream ends.
                 if self.finished {
@@ -2393,6 +2597,18 @@ impl ChangeStream {
             // read's vector covers is behind the stream now.
             if let Some(witnessed) = self.pending.take() {
                 self.delivered.merge(&witnessed);
+            }
+            if let Some(stamp) = self.passed.take() {
+                self.last_filtered = Some((stamp, self.batch_pass));
+                if let Some(token) = self.take_filtered_checkpoint() {
+                    return Some(Met::Passed(token));
+                }
+            }
+            if let Some(until) = self.rests_until {
+                tokio::time::sleep_until(until).await;
+                self.rests_until = None;
+                // What the wake-ups of the meantime are of is found by the read below, as in phase 3.
+                self.rx = self.rx.resubscribe();
             }
 
             let from = self.next_replay_from.unwrap_or(self.resume_floor);
@@ -2415,6 +2631,7 @@ impl ChangeStream {
             tokio::task::consume_budget().await;
             let since = self.chain_pass;
             let mark_of = self.chain.as_ref().map(|chain| chain.row.clone());
+            let concerning = feature.map(|feature| Concerning { feature, ceased: self.ceased });
             #[cfg(test)]
             replay_seam::READS.with(|reads| reads.set(reads.get() + 1));
             let read = crate::engine::blocking(|| {
@@ -2435,25 +2652,42 @@ impl ChangeStream {
                     REPLAY_BATCH,
                     since,
                     mark_of.as_ref().map(|(db, name)| (db.as_str(), name.as_str())),
+                    concerning,
                 )
             });
             match read {
                 Ok(None) => {
                     self.finished = true;
-                    return Some(ChangeEvent::Invalidate {
+                    return Some(Met::Event(ChangeEvent::Invalidate {
                         reason: InvalidateReason::ConsumerLagged,
-                    });
+                    }));
                 }
-                Ok(Some(ReplayRead { entries: batch, witnessed, last, pass, mark })) => {
+                Ok(Some(ReplayRead {
+                    entries: batch,
+                    witnessed,
+                    last,
+                    passed,
+                    unread,
+                    ceased,
+                    pass,
+                    mark,
+                })) => {
                     // **A mark that rose ends the stream before anything of this batch is handed over**:
                     // something changed what a read of the collection returns with no event of its own.
                     if let (Some(chain), Some(now)) = (&self.chain, mark)
                         && let Some(reason) = now.risen_over(&chain.mark)
                     {
                         self.finished = true;
-                        return Some(ChangeEvent::Invalidate { reason });
+                        return Some(Met::Event(ChangeEvent::Invalidate { reason }));
                     }
                     self.batch_pass = pass;
+                    // At the end of the log, with every change of a configuration up to there handed over.
+                    if witnessed.is_some() {
+                        self.ceased = Some(ceased);
+                    }
+                    if unread {
+                        self.rests_until = Some(tokio::time::Instant::now() + UNUSED_REST);
+                    }
                     // Past the last position the read reached, not past as
                     // many positions as it returned entries: a hole left by a
                     // rewind or by retention would otherwise put the next read
@@ -2461,7 +2695,8 @@ impl ChangeStream {
                     if let Some(last) = last {
                         self.next_replay_from = Some(last + 1);
                     }
-                    if !batch.is_empty() {
+                    if !batch.is_empty() || passed.is_some() {
+                        self.passed = passed;
                         self.batch_spares_documents =
                             self.spares_documents_from.is_some_and(|boundary| from >= boundary);
                         self.replay = batch.into_iter();
@@ -2543,7 +2778,7 @@ impl ChangeStream {
                             | crate::BuryCause::Doomed
                             | crate::BuryCause::Orphan => InvalidateReason::CollectionDropped,
                         };
-                        return Some(ChangeEvent::Invalidate { reason });
+                        return Some(Met::Event(ChangeEvent::Invalidate { reason }));
                     }
                 }
                 // Missed notices: which collections they named is unknown, so
@@ -2581,7 +2816,7 @@ impl ChangeStream {
                     };
                     if let Some(reason) = gone_reason {
                         self.finished = true;
-                        return Some(ChangeEvent::Invalidate { reason });
+                        return Some(Met::Event(ChangeEvent::Invalidate { reason }));
                     }
                 }
                 Woken::Buried(Err(broadcast::error::RecvError::Closed)) => self.buried = None,

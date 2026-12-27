@@ -773,7 +773,9 @@ floor, and shows a relayed creation as any entry of its collection.
 
 **Every scope a client is given is SHOWN:** its `field` events are what the
 member holds, as above. The one reader that is not is the embedding worker's (WAKE-UP), which acts on each entry and is
-shown no document.
+shown no document. The summary worker reads in the same way. Entries that cannot concern the worker are passed over
+for it unread ([ADR-309](decisions.md#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it)); a client's
+stream passes over nothing in this way.
 
 ---
 

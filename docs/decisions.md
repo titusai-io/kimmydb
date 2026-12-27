@@ -33645,7 +33645,7 @@ When `v0.70.0` ran low-concurrency workloads on HDD-backed stores, opening a non
 
 ## ADR-300 — A collection is found by its id from memory, and background workers are told which collections concern them
 
-**Status:** accepted, for 0.73.0.
+**Status:** accepted, for 0.73.0. Point 4 is taken further by [ADR-309](#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it).
 
 **Decision.**
 1. **One point read, checked.** An oplog entry names its collection by id, and the catalogue (`COLLECTIONS`) is keyed by database and name. `Engine::collection_by_id`, and the reads a change stream and a webhook make for an entry, now take the name from an in-memory map of the standing collections and read that one row from their own snapshot. The row is used only if it carries the id asked for. The map (`collection_names.rs`) is the one that already refused hash collisions at a creation; it was seeded at open and still is.
@@ -34084,3 +34084,31 @@ Three of the six runs on the drive are left out of the second row: the drive cou
 - **The first update of a document writes its full state**, so a document that is updated takes as much space as before.
 - A peer that applies an insert builds the state twice more to compare, once for the row and once for the log entry.
 
+---
+
+## ADR-309 — A worker passes over what is not its own without reading it
+
+**Status:** accepted, for 0.75.0. Takes point 4 of [ADR-300](#adr-300--a-collection-is-found-by-its-id-from-memory-and-background-workers-are-told-which-collections-concern-them) further, for the embedding and the summary worker. A client's stream, a webhook and a peer read as before.
+
+**Decision.**
+
+1. **The stream asks whose an entry is, before it decodes it.** A worker reads its stream for one feature (`ChangeStream::next_concerning`). The kind and the collection are the first ten bytes of an oplog row. If the collection does not use the feature, the entry is passed over with nothing else read of it. The entry of a change of configuration is always handed over, and for summaries that of a drop too.
+2. **While no collection uses the feature, the entries are not looked at at all.** The memory that ADR-300 keeps of the catalogue also counts, for each feature, the collections that use it. Where that is none, the stream reads the last row of the arrival index and moves its position there.
+3. **The snapshot first, then the question.** A read opens its snapshot, asks whether anything uses the feature, and moves to the end of the log *in that snapshot*. A configuration is counted before its commit can be seen. So one that the snapshot holds is found, and the entries are read. One that is not found commits after the snapshot, and its entry lies past the position moved to. In the other order a configuration, and documents written under it, could land between the answer and the snapshot, and the move would pass them.
+4. **A feature that was turned on and off again is not missed either.** The count of collections is none again then, so it is also counted how often one ceased to use the feature. A stream moves only if that has not changed since it was last at the end of the log. Otherwise it goes by the rows, as in point 1.
+5. **A stream that has moved rests for 100 ms** before it reads again. Every write wakes it, and one move covers all that came meanwhile. The first entry after a quiet time is met at once.
+6. **The position is the one that reading would have given:** the stamp of the last entry, the witnessed vector and the retention pass, all of one snapshot. The worker holds it and writes it once a second as before. Retention that has removed entries ahead of the position ends the stream, as before.
+
+**What a feature turned on finds** is what ADR-300 says: an entry passed over was met before the configuration could be seen, so its document stands when the change's own entry is handed over, and that starts the scan of the whole collection.
+
+**Why.** In a bulk load with neither feature in use the two workers took about 5 µs of CPU for each document, each, of 54 µs for the whole node. ADR-300 had taken away what they looked up for an entry, and not what it took to find out that it was not theirs. For each entry that was a row of the arrival index, a lookup of the entry and one in the table of unapplied entries, a copy of its body, a token with a copy of the version vector, and a turn of the worker's loop with its timers. One bulk request woke the worker many times over, because each entry sends a wake-up of its own.
+
+**Alternatives rejected.**
+- *Not to run a worker while nothing is configured.* Starting it would need the position from which to read, so something would have to keep one all the same.
+- *To ask first and then read the end of the log.* This is the race of point 3.
+- *To be woken by a change of configuration and not by writes.* The recorded position would fall behind retention on a node that has only writes, and following it by a timer would be a move ten times a second on an idle node too.
+
+**Costs.**
+- Under a steady stream of writes, the scan that a first configuration starts begins up to 100 ms later.
+- After a collection was created, whatever it uses, the next read goes by the rows. That is at most what came within one rest.
+- **A configuration entry that changed nothing here may be passed over.** That is one from a peer that lost to a later turn-off made here. The embedding worker used to scan the collection for it, under a configuration that was off.

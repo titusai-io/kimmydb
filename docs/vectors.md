@@ -70,6 +70,11 @@ position, or from the beginning of the log on first run. Enabling embedding on a
 collection that already holds a million documents is the same code path as
 embedding the next insert — the worker is simply behind.
 
+**What it does not embed costs little.** The worker passes over the entries of a
+collection with no vector configuration by the first bytes of their rows. While
+no collection has one, it moves its position to the end of the log without
+looking at the entries ([ADR-309](decisions.md#adr-309--a-worker-passes-over-what-is-not-its-own-without-reading-it)).
+
 This is the same reuse described in [Architecture](architecture.md): the oplog
 was built for change streams, and the embedding pipeline is its second consumer.
 
