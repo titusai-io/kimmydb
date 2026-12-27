@@ -48,8 +48,39 @@ pub struct DocRecord {
 /// **This, and not `bson::deserialize_from_slice`, for whatever a client stored.** That function goes through `serde`,
 /// where a subdocument with a key of extended JSON is taken for the value it would spell: `{"$code": "f()"}` comes back as
 /// JavaScript, and `{"$oid": "...", "x": 1}` as an object id without its `x`.
+///
+/// Nor `Document::try_from(&RawDocument)`, which reads the same values: it copies the bytes of a nested document before it
+/// goes into it, at every level, and holds all the copies until it is done. A document of 15 MiB nested 99 deep took 1.5 GB.
+/// Here a value is copied once, where it ends up.
 pub fn document_of_body(body: &[u8]) -> Result<bson::Document, bson::error::Error> {
-    bson::Document::try_from(bson::RawDocument::from_bytes(body)?)
+    document_of(bson::RawDocument::from_bytes(body)?)
+}
+
+fn document_of(raw: &bson::RawDocument) -> Result<bson::Document, bson::error::Error> {
+    let mut document = bson::Document::new();
+    for field in raw {
+        let (key, value) = field?;
+        document.insert(key.as_str(), value_of(value)?);
+    }
+    Ok(document)
+}
+
+fn value_of(raw: bson::RawBsonRef<'_>) -> Result<bson::Bson, bson::error::Error> {
+    use bson::{Bson, RawBsonRef};
+    Ok(match raw {
+        RawBsonRef::Document(document) => Bson::Document(document_of(document)?),
+        RawBsonRef::Array(values) => {
+            Bson::Array(values.into_iter().map(|value| value_of(value?)).collect::<Result<_, _>>()?)
+        }
+        RawBsonRef::JavaScriptCodeWithScope(code) => {
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: code.code.to_owned(),
+                scope: document_of(code.scope)?,
+            })
+        }
+        // It holds no other value, so this copies it once.
+        single => Bson::try_from(single)?,
+    })
 }
 
 impl DocRecord {
@@ -141,6 +172,67 @@ mod tests {
 
     fn rec(ms: u64, n: u8, body: &str) -> DocRecord {
         DocRecord::live(stamp(ms, n), body.as_bytes().to_vec())
+    }
+
+    /// [`document_of_body`] reads what the `bson` crate reads: a fresh document's merge state is built from it (ADR-308).
+    #[test]
+    fn a_body_is_read_as_the_bson_crate_reads_it() {
+        use bson::{Bson, doc};
+        let every = [
+            Bson::Double(-0.0),
+            Bson::Double(f64::INFINITY),
+            Bson::String("\u{e9}\0".into()),
+            Bson::Document(doc! {}),
+            Bson::Document(doc! { "$oid": "674500000000000000000001", "x": 1 }),
+            Bson::Array(vec![]),
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Uuid,
+                bytes: vec![7; 16],
+            }),
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::BinaryOld,
+                bytes: vec![1, 2],
+            }),
+            Bson::Undefined,
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([9; 12])),
+            Bson::Boolean(true),
+            Bson::DateTime(bson::DateTime::from_millis(-1)),
+            Bson::Null,
+            Bson::RegularExpression(bson::Regex {
+                pattern: "^a".try_into().unwrap(),
+                options: "xi".try_into().unwrap(),
+            }),
+            Bson::JavaScriptCode("f()".into()),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "g()".into(),
+                scope: doc! { "y": [1, { "$code": "f()" }] },
+            }),
+            Bson::Symbol("s".into()),
+            Bson::Int32(-1),
+            Bson::Timestamp(bson::Timestamp { time: 3, increment: 4 }),
+            Bson::Int64(i64::MIN),
+            Bson::Decimal128("1.50".parse().unwrap()),
+            Bson::MinKey,
+            Bson::MaxKey,
+        ];
+        let mut document = doc! { "_id": 1 };
+        for (n, value) in every.iter().enumerate() {
+            document.insert(format!("f{n}"), value.clone());
+        }
+        document.insert("all", every.to_vec());
+        document.insert("deep", doc! { "all": [every.to_vec(), { "b": every.to_vec() }] });
+        let body = bson::serialize_to_vec(&document).unwrap();
+        let by_the_crate =
+            bson::Document::try_from(bson::RawDocument::from_bytes(&body).unwrap()).unwrap();
+        let read = document_of_body(&body).unwrap();
+        assert_eq!(read, by_the_crate);
+        // Equality takes 0.0 for -0.0, and does not look at the order of the keys.
+        assert_eq!(format!("{read:?}"), format!("{by_the_crate:?}"));
+        assert_eq!(bson::serialize_to_vec(&read).unwrap(), body);
+
+        for len in 0..body.len() {
+            assert!(document_of_body(&body[..len]).is_err(), "cut at {len}");
+        }
     }
 
     #[test]

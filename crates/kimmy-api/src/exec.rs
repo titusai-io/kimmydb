@@ -7460,9 +7460,9 @@ mod decimal128_at_the_edge {
         // Through 0.24.0 the edge handed storage a nested document where a
         // Decimal128 was meant, and the index keyed it. Unfiling recomputes
         // the old image's keys from its bytes. Through 0.74.0 those were read
-        // back as a Decimal128, which has no key, so every later write left
-        // the entry behind. They are read back as what was stored now, so the
-        // next write removes the entry it was filed under.
+        // back as a Decimal128, whose key is another one, so every later write
+        // left the entry behind. They are read back as what was stored now, so
+        // the next write removes the entry it was filed under.
         let dir = tempfile::tempdir().unwrap();
         let state = live_state_for(&dir);
         let coll = index(&state.engine);

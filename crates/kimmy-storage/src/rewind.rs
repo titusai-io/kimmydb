@@ -1082,7 +1082,8 @@ impl Engine {
             let unapplied = txn.open_table(tables::OPLOG_UNAPPLIED)?;
             for row in oplog.iter()? {
                 let (key, value) = row?;
-                let entry = codec::decode_oplog_entry(key.value(), value.value())?;
+                // Without its state, which may have to be built, until the document is known to be wanted.
+                let entry = codec::decode_oplog_entry_body(key.value(), value.value())?;
                 if entry.stamp.hlc > until {
                     break;
                 }
@@ -1116,6 +1117,7 @@ impl Engine {
                     })?;
                     Held::Loss(record, value)
                 } else {
+                    let entry = codec::decode_oplog_entry(key.value(), value.value())?;
                     Held::Meta(crate::field_write::load(entry.meta.as_deref())?)
                 };
                 held.entry(doc_key).or_default().push((entry.stamp, item));
