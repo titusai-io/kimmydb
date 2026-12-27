@@ -10,6 +10,13 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Fixed
+
+- **A query can no longer end the process by nesting a value too deep.** A `$reduce` whose body puts its value inside a document or an array (`{"v": "$$value"}`) nests it a level deeper for each element, and so does each stage of a long pipeline that wraps what it is given. After some thousands of levels the node ended with a stack overflow, whether the value was part of the answer or not: with a request of under 200 bytes, in an aggregation or in the `$expr` of a `find` by any user who may read, and in an update pipeline. A value a query builds is now at most **256 levels** deep, itself included, and a request that would build a deeper one is refused with `400` and a message that names the limit. That is twice what a stored document may have, and the limit on what is stored stays 128 levels. See [the HTTP reference](docs/http-api.md).
+- **Nor can a dotted path that is thousands of names long.** A projection, a computed field, `$unset`, the output of `$setWindowFields` and `$fill`, `includeArrayIndex`, an update's `$set` or `$rename`, and the filter of an upsert each made a level for every name of a path, and a path of a few thousand names ended the node in the same way. A path in any of these places, or in a sort or an expression, now has at most 256 names; a longer one is refused with `400`.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

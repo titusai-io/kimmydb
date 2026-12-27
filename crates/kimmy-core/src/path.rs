@@ -482,7 +482,11 @@ impl<'a> Walker<'a> {
 ///
 /// Traverses existing arrays only by numeric index; it will not fan a write out
 /// across array elements, because a write must have exactly one destination.
+///
+/// Each name of the path can become a document, so a path is refused that has more of them than
+/// a value in a query may have levels ([`crate::limits::check_path_names`]).
 pub fn set(doc: &mut Document, path: &str, value: Bson) -> Result<(), String> {
+    crate::limits::check_path_names(path)?;
     let segs = segments(path);
     set_in_document(doc, &segs, value)
 }
@@ -544,12 +548,14 @@ pub type Created = Vec<Vec<String>>;
 /// [`settle_created`] to put in order once the whole update has been applied.
 /// Unlike [`set`], which the aggregation stages share and which makes room by
 /// replacing a scalar with a document, this is the update language's write.
+/// A path of more names than [`set`] takes is refused here too.
 pub fn set_checked(
     doc: &mut Document,
     path: &str,
     value: Bson,
     created: &mut Created,
 ) -> Result<(), String> {
+    crate::limits::check_path_names(path)?;
     let segs = segments(path);
     write_in_document(doc, &segs, value, &mut Vec::new(), created)
 }

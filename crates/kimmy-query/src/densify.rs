@@ -47,6 +47,7 @@ use std::cmp::Ordering;
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result, path};
 
 use crate::aggregate::{Limits, check_limit, group_key};
@@ -97,6 +98,9 @@ pub struct DensifySpec {
 }
 
 fn field_path(what: &str, name: &str) -> Result<()> {
+    if let Err(why) = check_path_names(name) {
+        return bad(format!("$densify {what}: {why}"));
+    }
     if name.is_empty()
         || name.starts_with('$')
         || name.contains('\0')

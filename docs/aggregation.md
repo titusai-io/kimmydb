@@ -1828,6 +1828,13 @@ limit is earlier (see [Deviations](deviations.md)).
 as it is completed and refused `413` at the one that passes the limit, as `$addFields` refuses it:
 `the document the stage builds is N bytes, over the 16 MiB document limit`.
 
+**No value a query builds is deeper than 256 levels** of documents and arrays within each other.
+A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass
+the limit, and so do an object or array literal, `$map`, `$zip`, `$objectToArray` and `$setField`, an
+accumulator, and a stage that puts its input inside another document, with a `400`: `the document an
+object literal builds would be nested deeper than 256 levels, the limit for a value in a query`. A
+dotted path has at most 256 names. See [the HTTP reference](http-api.md) for what is counted.
+
 ### Getting, setting and merging fields
 
 ```json
