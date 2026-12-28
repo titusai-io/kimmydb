@@ -112,7 +112,11 @@ serde = { version = "1", features = ["derive"] }
 # shipped `kimmyd`. `kimmyd/tests/json_floats.rs` pins hard cases in a build
 # without `jsonschema`, and a guard in `kimmy-api`'s `json` tests holds this
 # line.
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+#
+# `unbounded_depth` changes nothing by itself: it is the method that lets one
+# reader take the nesting limit off, which `kimmy_storage::codec::from_row` does
+# for a row whose brackets it has counted (ADR-314).
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 # Encodes a `Vec<u8>` as BSON binary rather than as an array of int32s, which is
 # what serde does by default and what made every replicated document twelve times
 # its own size on the wire. Pure Rust, and already in the tree under `bson`.

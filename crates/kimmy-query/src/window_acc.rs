@@ -31,7 +31,10 @@ use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
 
 use crate::accumulators::{Best, Kind, Row, Spec, Welford, numeric, sort_key};
 use crate::aggregate::group_key;
+use crate::budget::{Lease, held_bytes_bson, held_set_key};
+use crate::deadline;
 use crate::expr::{Binding, Expr, Scope};
+use crate::shape::sort_by_until_deadline;
 
 /// Evaluate `expr` against `doc`; a missing field is `null`.
 pub(crate) fn eval(expr: &Expr, doc: &Document, vars: &[Binding<'_>]) -> Result<Bson> {
@@ -47,12 +50,65 @@ pub(crate) fn eval_present(
     expr.eval_present(&Scope::with_bindings(doc, vars))
 }
 
-/// A running state over a window that moves forward.
+/// What the state of a window holds, charged to the budget of the request (ADR-314): a window
+/// can hold a value for every document of its partition, each as large as a document.
+pub(crate) struct Kept {
+    lease: Lease,
+    /// The bytes the state holds; what is charged is this or a little more ([`KEPT_STEP`]).
+    held: usize,
+}
+
+/// A state is charged in steps, so that a window of small values asks for one in a few hundred.
+const KEPT_STEP: usize = 16 * 1024;
+
+impl Kept {
+    pub(crate) fn on(lease: Lease) -> Self {
+        Kept { lease, held: 0 }
+    }
+
+    /// The state holds `bytes` more.
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<()> {
+        self.held = self.held.saturating_add(bytes);
+        let more = self.held.saturating_sub(self.lease.bytes());
+        // The step ahead is a favour: what it alone would take over the limit is not refused.
+        if more > 0 && self.lease.room() > KEPT_STEP * 4 + more {
+            return self.lease.charge(more + KEPT_STEP);
+        }
+        self.lease.charge(more)
+    }
+
+    /// The state holds `bytes` less.
+    pub(crate) fn give(&mut self, bytes: usize) {
+        self.held = self.held.saturating_sub(bytes);
+        let spare = self.lease.bytes().saturating_sub(self.held);
+        if spare > 4 * KEPT_STEP {
+            self.lease.release(spare - KEPT_STEP);
+        }
+    }
+
+    /// The state holds nothing.
+    pub(crate) fn clear(&mut self) {
+        self.give(self.held);
+    }
+}
+
+/// What a value takes in the state of a window: itself, and its places in the queues, trees and
+/// tables that hold it, of which each has two at the most.
+fn kept_bytes(value: &Bson) -> usize {
+    held_bytes_bson(value).saturating_add(KEPT_PLACES)
+}
+
+/// The places of one value: a position and a pointer or two in at most two containers, each up to
+/// twice as long as what it holds.
+const KEPT_PLACES: usize = 64;
+
+/// A running state over a window that moves forward. What it holds is counted by `kept`: a value
+/// is charged when it enters and given back when it leaves.
 pub(crate) trait Slider {
     /// The document at `i` enters the window.
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()>;
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()>;
     /// The document at `i`, the oldest held, leaves.
-    fn remove(&mut self, i: usize, docs: &[Document]) -> Result<()>;
+    fn remove(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()>;
     /// Hold nothing, the window being empty and starting at `at`.
     fn reset(&mut self, at: usize);
     /// The answer over the window `[s, e)`, which the state holds.
@@ -360,7 +416,7 @@ impl<'a, 'v> SumSlider<'a, 'v> {
 }
 
 impl Slider for SumSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         let v = eval(self.expr, &docs[i], self.vars)?;
         if matches!(v, Bson::Decimal128(_)) {
             self.dec_n += 1;
@@ -368,6 +424,7 @@ impl Slider for SumSlider<'_, '_> {
                 // The first decimal: bring in the numbers already in the window.
                 let mut sum = RunningSum::new();
                 for doc in &docs[self.lo..self.hi] {
+                    deadline::tick()?;
                     if let Some(t) = decimal_term(&eval(self.expr, doc, self.vars)?) {
                         sum.add(&t);
                     }
@@ -384,7 +441,7 @@ impl Slider for SumSlider<'_, '_> {
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn remove(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         let v = eval(self.expr, &docs[i], self.vars)?;
         if matches!(v, Bson::Decimal128(_)) {
             self.dec_n = self.dec_n.saturating_sub(1);
@@ -459,7 +516,8 @@ pub(crate) struct ExtremeSlider<'a, 'v> {
     pub(crate) expr: &'a Expr,
     pub(crate) max: bool,
     pub(crate) vars: &'a [Binding<'v>],
-    deque: VecDeque<(usize, Bson)>,
+    /// Each with its position and what it is charged.
+    deque: VecDeque<(usize, Bson, usize)>,
 }
 
 impl<'a, 'v> ExtremeSlider<'a, 'v> {
@@ -469,28 +527,31 @@ impl<'a, 'v> ExtremeSlider<'a, 'v> {
 }
 
 impl Slider for ExtremeSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()> {
         let v = eval(self.expr, &docs[i], self.vars)?;
         if matches!(v, Bson::Null) {
             return Ok(());
         }
-        while let Some((_, back)) = self.deque.back() {
+        while let Some((_, back, bytes)) = self.deque.back() {
             let o = canonical_cmp(back, &v);
             // A candidate the newcomer beats can never be the answer again; an equal
             // one goes too for `$max` (the last wins) and stays for `$min`.
             if (self.max && o.is_le()) || (!self.max && o.is_gt()) {
+                kept.give(*bytes);
                 self.deque.pop_back();
             } else {
                 break;
             }
         }
-        self.deque.push_back((i, v));
+        let bytes = kept_bytes(&v);
+        kept.take(bytes)?;
+        self.deque.push_back((i, v, bytes));
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, _: &[Document]) -> Result<()> {
-        if self.deque.front().is_some_and(|(at, _)| *at == i) {
-            self.deque.pop_front();
+    fn remove(&mut self, i: usize, _: &[Document], kept: &mut Kept) -> Result<()> {
+        if let Some((_, _, bytes)) = self.deque.pop_front_if(|(at, _, _)| *at == i) {
+            kept.give(bytes);
         }
         Ok(())
     }
@@ -500,7 +561,7 @@ impl Slider for ExtremeSlider<'_, '_> {
     }
 
     fn value(&mut self, _: &[Document], _: usize, _: usize) -> Result<Bson> {
-        Ok(self.deque.front().map_or(Bson::Null, |(_, v)| v.clone()))
+        Ok(self.deque.front().map_or(Bson::Null, |(_, v, _)| v.clone()))
     }
 }
 
@@ -525,7 +586,8 @@ pub(crate) struct QueueSlider<'a, 'v> {
     pub(crate) kind: Queue,
     pub(crate) n: usize,
     pub(crate) vars: &'a [Binding<'v>],
-    live: VecDeque<(usize, Bson)>,
+    /// Each with its position and what it is charged.
+    live: VecDeque<(usize, Bson, usize)>,
 }
 
 impl<'a, 'v> QueueSlider<'a, 'v> {
@@ -535,20 +597,22 @@ impl<'a, 'v> QueueSlider<'a, 'v> {
 }
 
 impl Slider for QueueSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()> {
         let value = match self.kind {
             Queue::Push => eval_present(self.expr, &docs[i], self.vars)?,
             _ => Some(eval(self.expr, &docs[i], self.vars)?),
         };
         if let Some(v) = value {
-            self.live.push_back((i, v));
+            let bytes = kept_bytes(&v);
+            kept.take(bytes)?;
+            self.live.push_back((i, v, bytes));
         }
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, _: &[Document]) -> Result<()> {
-        if self.live.front().is_some_and(|(at, _)| *at == i) {
-            self.live.pop_front();
+    fn remove(&mut self, i: usize, _: &[Document], kept: &mut Kept) -> Result<()> {
+        if let Some((_, _, bytes)) = self.live.pop_front_if(|(at, _, _)| *at == i) {
+            kept.give(bytes);
         }
         Ok(())
     }
@@ -561,11 +625,11 @@ impl Slider for QueueSlider<'_, '_> {
         // Skip before copying: a window of a hundred thousand is not copied to answer three.
         let values = self.live.iter();
         Ok(Bson::Array(match self.kind {
-            Queue::Push => values.map(|(_, v)| v.clone()).collect(),
-            Queue::First => values.take(self.n).map(|(_, v)| v.clone()).collect(),
+            Queue::Push => values.map(|(_, v, _)| v.clone()).collect(),
+            Queue::First => values.take(self.n).map(|(_, v, _)| v.clone()).collect(),
             Queue::Last => {
                 let skip = self.live.len().saturating_sub(self.n);
-                values.skip(skip).map(|(_, v)| v.clone()).collect()
+                values.skip(skip).map(|(_, v, _)| v.clone()).collect()
             }
         }))
     }
@@ -579,8 +643,8 @@ impl Slider for QueueSlider<'_, '_> {
 pub(crate) struct SetSlider<'a, 'v> {
     pub(crate) expr: &'a Expr,
     pub(crate) vars: &'a [Binding<'v>],
-    /// The window's present values by position.
-    live: BTreeMap<usize, Bson>,
+    /// The window's present values by position, each with what it is charged.
+    live: BTreeMap<usize, (Bson, usize)>,
     /// The positions each distinct value holds, oldest first.
     positions: HashMap<Vec<u8>, VecDeque<usize>>,
     /// The first position of each distinct value.
@@ -600,20 +664,26 @@ impl<'a, 'v> SetSlider<'a, 'v> {
 }
 
 impl Slider for SetSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()> {
         if let Some(v) = eval_present(self.expr, &docs[i], self.vars)? {
-            let queue = self.positions.entry(group_key(&v)).or_default();
+            let key = group_key(&v);
+            // The key as if each position had its own: what is charged for a value is given back
+            // with it, whichever of its equals leaves last.
+            let bytes = kept_bytes(&v).saturating_add(held_set_key(key.len()));
+            kept.take(bytes)?;
+            let queue = self.positions.entry(key).or_default();
             if queue.is_empty() {
                 self.firsts.insert(i);
             }
             queue.push_back(i);
-            self.live.insert(i, v);
+            self.live.insert(i, (v, bytes));
         }
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, _: &[Document]) -> Result<()> {
-        if let Some(v) = self.live.remove(&i) {
+    fn remove(&mut self, i: usize, _: &[Document], kept: &mut Kept) -> Result<()> {
+        if let Some((v, bytes)) = self.live.remove(&i) {
+            kept.give(bytes);
             let key = group_key(&v);
             if let Some(queue) = self.positions.get_mut(&key) {
                 queue.pop_front();
@@ -638,7 +708,7 @@ impl Slider for SetSlider<'_, '_> {
     }
 
     fn value(&mut self, _: &[Document], _: usize, _: usize) -> Result<Bson> {
-        Ok(Bson::Array(self.firsts.iter().map(|p| self.live[p].clone()).collect()))
+        Ok(Bson::Array(self.firsts.iter().map(|p| self.live[p].0.clone()).collect()))
     }
 }
 
@@ -675,7 +745,8 @@ pub(crate) struct RankedSlider<'a, 'v> {
     bottom: bool,
     dirs: Arc<[bool]>,
     set: BTreeSet<RankRow>,
-    fifo: VecDeque<Arc<Row>>,
+    /// In order of arrival, each with what it is charged.
+    fifo: VecDeque<(Arc<Row>, usize)>,
     seq: u64,
 }
 
@@ -699,19 +770,32 @@ impl<'a, 'v> RankedSlider<'a, 'v> {
 }
 
 impl Slider for RankedSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
-        let keys = self.spec.sort.iter().map(|k| sort_key(&docs[i], &k.path)).collect();
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()> {
+        let mut bytes = 0;
+        let mut keys = Vec::with_capacity(self.spec.sort.len());
+        for key in &self.spec.sort {
+            let key = sort_key(&docs[i], &key.path);
+            // Charged one by one: each may be a copy of most of the document.
+            let more = held_bytes_bson(&key);
+            kept.take(more)?;
+            bytes += more;
+            keys.push(key);
+        }
         let output = eval(&self.spec.value, &docs[i], self.vars)?;
+        let more = kept_bytes(&output);
+        kept.take(more)?;
+        bytes += more;
         let row = Arc::new(Row { keys, output, seq: self.seq, dirs: Arc::clone(&self.dirs) });
         self.seq += 1;
         self.set.insert(RankRow(Arc::clone(&row)));
-        self.fifo.push_back(row);
+        self.fifo.push_back((row, bytes));
         Ok(())
     }
 
-    fn remove(&mut self, _: usize, _: &[Document]) -> Result<()> {
-        if let Some(row) = self.fifo.pop_front() {
+    fn remove(&mut self, _: usize, _: &[Document], kept: &mut Kept) -> Result<()> {
+        if let Some((row, bytes)) = self.fifo.pop_front() {
             self.set.remove(&RankRow(row));
+            kept.give(bytes);
         }
         Ok(())
     }
@@ -726,7 +810,7 @@ impl Slider for RankedSlider<'_, '_> {
         // `$bottom*` ranked by the reverse order to choose its rows and answers them in
         // the order asked for; equal rows stay in order of arrival either way.
         if self.bottom {
-            rows.sort_by(|a, b| a.cmp_rank(b, true));
+            rows = sort_by_until_deadline(rows, |a, b| a.cmp_rank(b, true))?;
         }
         if self.single {
             return Ok(rows.first().map_or(Bson::Null, |r| r.output.clone()));
@@ -762,7 +846,8 @@ pub(crate) struct BestSlider<'a, 'v> {
     n: usize,
     max: bool,
     set: BTreeSet<BestRow>,
-    fifo: VecDeque<(usize, Arc<Best>)>,
+    /// In order of arrival, each with its position and what it is charged.
+    fifo: VecDeque<(usize, Arc<Best>, usize)>,
     seq: u64,
 }
 
@@ -781,23 +866,24 @@ impl<'a, 'v> BestSlider<'a, 'v> {
 }
 
 impl Slider for BestSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], kept: &mut Kept) -> Result<()> {
         let value = eval(self.expr, &docs[i], self.vars)?;
         // `$maxN` and `$minN` skip null and missing.
         if !matches!(value, Bson::Null | Bson::Undefined) {
+            let bytes = kept_bytes(&value);
+            kept.take(bytes)?;
             let best = Arc::new(Best { value, seq: self.seq, max: self.max });
             self.seq += 1;
             self.set.insert(BestRow(Arc::clone(&best)));
-            self.fifo.push_back((i, best));
+            self.fifo.push_back((i, best, bytes));
         }
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, _: &[Document]) -> Result<()> {
-        if self.fifo.front().is_some_and(|(at, _)| *at == i)
-            && let Some((_, best)) = self.fifo.pop_front()
-        {
+    fn remove(&mut self, i: usize, _: &[Document], kept: &mut Kept) -> Result<()> {
+        if let Some((_, best, bytes)) = self.fifo.pop_front_if(|(at, _, _)| *at == i) {
             self.set.remove(&BestRow(best));
+            kept.give(bytes);
         }
         Ok(())
     }
@@ -876,7 +962,7 @@ impl<'a, 'v> StdDevSlider<'a, 'v> {
 }
 
 impl Slider for StdDevSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         match self.number(i, docs)? {
             Some(x) if x.is_finite() => {
                 let pivot = *self.pivot.get_or_insert(x);
@@ -889,7 +975,7 @@ impl Slider for StdDevSlider<'_, '_> {
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn remove(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         match self.number(i, docs)? {
             Some(x) if x.is_finite() => {
                 self.w.remove(x - self.pivot.unwrap_or(x));
@@ -917,6 +1003,7 @@ impl Slider for StdDevSlider<'_, '_> {
             self.w = Welford::default();
             self.pivot = None;
             for i in self.lo..self.hi {
+                deadline::tick()?;
                 if let Some(x) = self.number(i, docs)?
                     && x.is_finite()
                 {
@@ -1013,7 +1100,7 @@ impl<'a, 'v> CovSlider<'a, 'v> {
 }
 
 impl Slider for CovSlider<'_, '_> {
-    fn add(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn add(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         match self.pair(i, docs)? {
             Some((x, y)) if x.is_finite() && y.is_finite() => {
                 let (px, py) = *self.pivot.get_or_insert((x, y));
@@ -1026,7 +1113,7 @@ impl Slider for CovSlider<'_, '_> {
         Ok(())
     }
 
-    fn remove(&mut self, i: usize, docs: &[Document]) -> Result<()> {
+    fn remove(&mut self, i: usize, docs: &[Document], _: &mut Kept) -> Result<()> {
         match self.pair(i, docs)? {
             Some((x, y)) if x.is_finite() && y.is_finite() => {
                 let (px, py) = self.pivot.unwrap_or((x, y));
@@ -1054,6 +1141,7 @@ impl Slider for CovSlider<'_, '_> {
             self.m = CoMoment::default();
             self.pivot = None;
             for i in self.lo..self.hi {
+                deadline::tick()?;
                 if let Some((x, y)) = self.pair(i, docs)?
                     && x.is_finite()
                     && y.is_finite()

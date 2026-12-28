@@ -241,7 +241,7 @@ impl CollectionNames {
         for row in collections.iter()? {
             let (key, value) = row?;
             let (db, name) = key.value();
-            let (id, kept) = match serde_json::from_slice::<CollectionMeta>(value.value()) {
+            let (id, kept) = match crate::codec::from_row::<CollectionMeta>(value.value()) {
                 Ok(meta) => {
                     (meta.id, Kept { name: Kept::unread(db, name).name, ..Kept::of(&meta) })
                 }
@@ -372,7 +372,7 @@ impl Engine {
             && let Some(raw) = collections.get((name.0.as_str(), name.1.as_str()))?
         {
             row_reads::note();
-            let meta: CollectionMeta = serde_json::from_slice(raw.value())?;
+            let meta: CollectionMeta = crate::codec::from_row(raw.value())?;
             if meta.id == id {
                 return Ok(Some(meta));
             }
@@ -443,7 +443,7 @@ fn walk_for_id(
     for row in collections.iter()? {
         let (_, value) = row?;
         row_reads::note();
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        let meta: CollectionMeta = crate::codec::from_row(value.value())?;
         if meta.id == id {
             return Ok(Some(meta));
         }

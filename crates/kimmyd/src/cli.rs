@@ -143,6 +143,11 @@ pub struct Overrides {
     #[arg(long, env = "KIMMY_AGGREGATE_MEMORY_POOL_BYTES")]
     pub aggregate_memory_pool_bytes: Option<usize>,
 
+    /// The most bytes the values in hand of expressions may take, of all requests together.
+    /// Over it, 413; past what others hold, 503.
+    #[arg(long, env = "KIMMY_AGGREGATE_EXPRESSION_MEMORY_BYTES")]
+    pub aggregate_expression_memory_bytes: Option<usize>,
+
     /// Requests allowed per authenticated principal per window. 0 disables it.
     #[arg(long, env = "KIMMY_RATE_LIMIT_PER_PRINCIPAL")]
     pub rate_limit_per_principal: Option<u32>,
@@ -389,6 +394,9 @@ impl Overrides {
         }
         if let Some(bytes) = self.aggregate_memory_pool_bytes {
             cfg.aggregate.memory_pool_bytes = Some(bytes);
+        }
+        if let Some(bytes) = self.aggregate_expression_memory_bytes {
+            cfg.aggregate.expression_memory_bytes = Some(bytes);
         }
         if let Some(burst) = self.rate_limit_per_principal {
             cfg.server.rate_limit.per_principal = burst;
@@ -683,11 +691,14 @@ mod tests {
             "134217728",
             "--aggregate-memory-pool-bytes",
             "268435456",
+            "--aggregate-expression-memory-bytes",
+            "67108864",
         ]);
         let mut cfg = Config::default();
         cli.overrides.apply(&mut cfg).unwrap();
         assert_eq!(cfg.aggregate.memory_limit_bytes, Some(128 << 20));
         assert_eq!(cfg.aggregate.memory_pool_bytes, Some(256 << 20));
+        assert_eq!(cfg.aggregate.expression_memory_bytes, Some(64 << 20));
 
         let cli = parse(&[]);
         let mut cfg = Config::default();

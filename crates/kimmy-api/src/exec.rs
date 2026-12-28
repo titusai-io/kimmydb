@@ -805,7 +805,7 @@ fn execute_find(
                         ));
                     }
                 }
-                let _deadline = crate::limits::deadline_scope();
+                let _work = crate::limits::work_scope(state);
                 let mut examined = 0usize;
                 let mut matched = 0usize;
                 let mut seen = 0usize;
@@ -1128,7 +1128,7 @@ async fn find_response_inner(
             continuable,
         };
         let outcome = {
-            let _deadline = crate::limits::deadline_scope();
+            let _work = crate::limits::work_scope(state);
             state.engine.read_covered_exact_page(
                 db,
                 coll,
@@ -1439,6 +1439,9 @@ struct Ranked<'a> {
     /// (`TopK::into_sorted`): a document the window drops, or that `skip`
     /// steps over, is never shown to the caller, so it is not judged.
     doc: Result<bson::Document, kimmy_core::Error>,
+    /// The keys, counted to what the request's expressions hold: a key can be as large as the
+    /// document it was read from.
+    _held: kimmy_query::expr::Holding,
 }
 
 impl Ord for Ranked<'_> {
@@ -1501,11 +1504,13 @@ impl<'a> TopK<'a> {
         // Moved rather than shaped when there is no projection:
         // `shape::project(None, ..)` is a clone, and the window may as well
         // hold the document it was handed.
+        let mut held = kimmy_query::expr::Holding::default();
+        held.hold_read(&keys)?;
         let doc = match self.projection {
             None => Ok(doc),
             Some(projection) => projection.project(self.filter, &doc),
         };
-        self.heap.push(Ranked { order: self.order, stamp, keys, doc });
+        self.heap.push(Ranked { order: self.order, stamp, keys, doc, _held: held });
         Ok(())
     }
 
@@ -1597,7 +1602,7 @@ fn count_resolved(
         let scan =
             kimmy_storage::CoveredIndexScan { index_id: covered.index_id, ranges: &covered.ranges };
         let counted = kimmy_storage::blocking(|| {
-            let _deadline = crate::limits::deadline_scope();
+            let _work = crate::limits::work_scope(state);
             state.engine.count_index_covered(meta, &scan, kimmy_storage::WalkScope::Request)
         })?;
         match counted {
@@ -2162,7 +2167,7 @@ where
     // Every read of documents goes through here (find, count, an aggregate's source,
     // the vector filter), so the request's deadline is set once for all of
     // them; the walks below tick it per row (ADR-266).
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let after = match order {
         Order::ById { after } => after,
         Order::Any => None,
@@ -2597,7 +2602,7 @@ pub fn update(
     let _clock = kimmy_query::expr::RequestClock::open();
     let _span = op_span("update", db, Some(coll)).entered();
     // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
     refuse_if_append_only(&meta, db, coll, "update")?;
@@ -2641,6 +2646,7 @@ pub fn update(
         expected,
         answer: None,
         failures: Default::default(),
+        memory: state.aggregate_memory().expressions().clone(),
     };
     let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
     // The answer is built from counts, but nothing after the engine's commits may be cut.
@@ -2789,6 +2795,8 @@ struct Modify {
     /// size limit (`ValueTooLarge`) reaches the client as the `413` it is, as on
     /// an aggregate, and not as the `400` of the string it travelled in.
     failures: std::sync::Mutex<Vec<(String, kimmy_core::Error)>>,
+    /// What the filter and the update hold as they are evaluated is drawn from this.
+    memory: kimmy_query::budget::ExpressionMemory,
 }
 
 /// A [`Modify`] whose plan is an index range that gathers its keys: they are charged to the node's
@@ -2839,6 +2847,12 @@ impl<'a> Gathering<'a> {
 }
 
 impl Modify {
+    /// What is in force while the update is worked out inside the write transaction: the node's
+    /// memory for expressions, on whichever request's thread this is, and no wait for it.
+    fn writing(&self) -> (kimmy_query::budget::ExpressionScope, kimmy_query::budget::NoWait) {
+        (self.memory.scope(), kimmy_query::budget::NoWait::now())
+    }
+
     /// The string an update's refusal is reported as; a refusal that is a size
     /// limit is also kept, typed, for [`kimmy_storage::ModifySpec::refusal_for`].
     fn reported(
@@ -2846,8 +2860,11 @@ impl Modify {
         e: kimmy_core::Error,
     ) -> String {
         match e {
-            kimmy_core::Error::InvalidQuery(reason) => reason,
-            e @ kimmy_core::Error::ValueTooLarge { .. } => {
+            kimmy_core::Error::InvalidQuery(reason) | kimmy_core::Error::Limit(reason) => reason,
+            e @ (kimmy_core::Error::ValueTooLarge { .. }
+            | kimmy_core::Error::DocumentTooLarge { .. }
+            | kimmy_core::Error::MemoryBusy { .. }
+            | kimmy_core::Error::DeadlineExceeded) => {
                 let text = e.to_string();
                 if let Ok(mut held) = failures.lock() {
                     held.push((text.clone(), e));
@@ -2885,6 +2902,7 @@ impl kimmy_storage::ModifySpec for Modify {
     }
 
     fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+        let _writing = self.writing();
         filter::matches(&self.filter, doc)
     }
 
@@ -2895,7 +2913,8 @@ impl kimmy_storage::ModifySpec for Modify {
     /// The keys of a match, taken before any two are compared: refused with the reference's
     /// 16746 when the sort reads a position beside a field of that name.
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
-        shape::sort_keys(&self.sort, doc).map(|_| ())
+        let _writing = self.writing();
+        shape::check_comparable(&self.sort, doc)
     }
 
     fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
@@ -2904,6 +2923,7 @@ impl kimmy_storage::ModifySpec for Modify {
             self.check_answer(doc, doc)?;
             return Ok(None);
         };
+        let _writing = self.writing();
         let mut next = doc.clone();
         // The engine reports this string as an `InvalidQuery`, so a refusal
         // that already is one gives its reason alone, rather than
@@ -2931,6 +2951,7 @@ impl kimmy_storage::ModifySpec for Modify {
         doc: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::Effects, String>> {
         let update = self.update.as_ref()?;
+        let _writing = self.writing();
         match kimmy_query::update_effects::apply_with_effects(
             update,
             Some(&*self.filter),
@@ -2948,6 +2969,7 @@ impl kimmy_storage::ModifySpec for Modify {
         _doc: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::UpsertEffects, String>> {
         let update = self.update.as_ref()?;
+        let _writing = self.writing();
         match kimmy_query::update_effects::plan_upsert(update, &self.filter, self.now) {
             Ok(kimmy_query::update_effects::UpsertPlan::Effects { effects, .. }) => {
                 Some(Ok(effects))
@@ -3044,7 +3066,7 @@ pub fn find_and_modify(
     let _span = op_span("find_and_modify", db, Some(coll)).entered();
     // The match is found, and sorted, in the write transaction before anything is
     // written, so a stop there writes nothing (ADR-266).
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
     refuse_if_append_only(&meta, db, coll, "find_and_modify")?;
 
@@ -3176,6 +3198,7 @@ pub fn find_and_modify(
         expected,
         answer: answer.map(|p| (p, spec.return_document)),
         failures,
+        memory: state.aggregate_memory().expressions().clone(),
     };
 
     // The last look before the transaction: an upsert on a primary key that is not there
@@ -3259,7 +3282,7 @@ pub fn delete(
 ) -> Result<Value, ApiError> {
     let _span = op_span("delete", db, Some(coll)).entered();
     // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize_delete(state, auth, db, coll)?;
     let filter = parse_filter(params.filter.as_ref())?;
@@ -3285,6 +3308,7 @@ pub fn delete(
         expected,
         answer: None,
         failures: Default::default(),
+        memory: state.aggregate_memory().expressions().clone(),
     };
     let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
     // The answer is built from counts, but nothing after the engine's commits may be cut.
@@ -3529,7 +3553,7 @@ pub fn violations(
     index: Option<&str>,
 ) -> Result<Value, ApiError> {
     let _span = op_span("violations", db, Some(coll)).entered();
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let meta = authorize(state, auth, Action::Read, db, coll)?;
     // A pass over the retained oplog, as long as retention makes it, and so a
     // walk like any other (ADR-153). Skipped by the engine when no unique index
@@ -4365,7 +4389,7 @@ fn scan_pipeline(
     let (meta, filter, what) = source;
     // `visit_matching_until` sets the same deadline for its own walk, inside this one: the
     // earlier of two scopes holds, and both are the request's, so they are the one instant.
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
 
     // When a leading `$sort` (directly after any leading `$match`) is satisfied by a
     // non-multikey index's entry order, stream directly in index order and elide `$sort`.
@@ -4648,7 +4672,7 @@ fn finish_pipeline(
     source_stats: Option<QueryStats>,
     shape: Shape,
 ) -> Result<PipelineOutcome, ApiError> {
-    let _deadline = crate::limits::deadline_scope();
+    let _work = crate::limits::work_scope(state);
     let docs = run_stages_held(state, auth, db, stages, docs, limits, &[], pipeline::OUTPUT)?;
     conclude(state, docs, limits, sink, source_stats, shape)
 }
@@ -7783,6 +7807,7 @@ mod positional_answer {
             expected: None,
             answer: Some((Arc::new(projection), after)),
             failures: Default::default(),
+            memory: Default::default(),
         };
         modify.apply(stored)
     }

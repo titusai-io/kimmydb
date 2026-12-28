@@ -1816,7 +1816,9 @@ its cells (1,000,000), a `400`.
 `$mergeObjects` (also the accumulator), `$setField` and `$arrayToObject` count the
 document as they build it and answer `413` at the field that takes it past 16 MiB
 (`the document an object literal builds is 18874393 bytes, over the 16 MiB
-document limit`), and so do the fields `$addFields`, `$set` and `$project` write.
+document limit`), and so do the fields `$addFields`, `$set` and `$project` write. A
+computed name that goes through an array (`items.total`) writes its value to every element,
+and it is counted at each, before the first is written.
 A `$reduce` that doubles an object (`{l: "$$value", r: "$$value"}`) therefore
 stops at the step that would pass the limit. The reference shares the copies and
 refuses a document only when it is written out; here the copies are real, so the
@@ -1827,6 +1829,29 @@ limit is earlier (see [Deviations](deviations.md)).
 16 MiB on its own; two together can make a document no collection could hold. The document is checked
 as it is completed and refused `413` at the one that passes the limit, as `$addFields` refuses it:
 `the document the stage builds is N bytes, over the 16 MiB document limit`.
+
+**What expressions have in hand is counted, for the whole member.** An operator has all its
+operands before it begins, so `{$concatArrays: ["$items", "$items", ...]}` holds a copy of the
+field for each. An operator that only looks at its operands (a comparison, `$size`, `$in`, `$sum`,
+`$setEquals` and the like), or takes a part of one, reads a field or a variable where it is and
+has no copy of it, and neither have `$map`, `$filter`, `$reduce` and `$zip` of what they walk. The
+other operands of an operator before its last, what is made to be walked, the variables of a
+`$lookup`, those of a `$let` that are read in more than one place, what has been built so far and
+the values a document is sorted by are counted together, as an estimate of the memory they take (a
+document of many small fields takes many times its BSON). They are drawn from
+`aggregate.expression_memory_bytes`, a quarter of the member's memory by default. A request that
+needs more is refused with a `413` that names the setting; one that other requests leave too
+little to waits for its turn, up to five seconds, and is then refused with `503 timeout`,
+`retry: wait`.
+This holds wherever an expression is evaluated, also in the filter of a `find` or a write. See
+[Operations](operations.md#memory-of-expressions).
+
+**No value a query builds is deeper than 256 levels** of documents and arrays within each other.
+A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass
+the limit, and so do an object or array literal, `$map`, `$zip`, `$objectToArray` and `$setField`, an
+accumulator, and a stage that puts its input inside another document, with a `400`: `the document an
+object literal builds would be nested deeper than 256 levels, the limit for a value in a query`. A
+dotted path has at most 256 names. See [the HTTP reference](http-api.md) for what is counted.
 
 ### Getting, setting and merging fields
 
@@ -2514,7 +2539,9 @@ as it grows, and the request is refused `413 answer_too_large` at the first byte
 | **`$group`, `$bucket`, `$sortByCount`; a `$sort` with a `$limit`; `$sample`** | the state: each bucket when it is made, and what `$push`, `$addToSet`, `$firstN`, `$lastN`, `$top*`, `$bottom*`, `$maxN`, `$minN`, `$mergeObjects`, `$min`, `$max`, `$first` and `$last` keep, as it is kept (a `$top` that drops a row gives its bytes back), the first `skip + limit` documents with their keys, the documents of the sample | the stage returns |
 | **`$lookup`, `$graphLookup`, `$unionWith`** | the foreign documents read (the read stops at the one that passes the limit), a copy of them for each run of a `$lookup` sub-pipeline (charged before it is made), the arrays attached and the documents appended | the stage returns |
 | **`$facet`** | its input, and a copy of it for each branch but the last (charged before the copy is made); the stages inside a branch charge as any stage does, and each run of a sub-pipeline gives its bytes back when it ends | the stage returns |
-| **`$setWindowFields`, `$densify`, `$fill`** | the documents they buffer, the sort keys they take and the values they add | the stage returns |
+| **`$setWindowFields`, `$densify`, `$fill`** | the documents they buffer, the sort keys they take and the values they add | the stage returns; the sort keys of a partition of `$setWindowFields`, and of `$fill` with a method, until it is sorted |
+| **The windows of `$setWindowFields`** | what a sliding window keeps of the rows in it, as they come in | the row leaves the window |
+| **The columns of `$setWindowFields`, and of `$fill` with a method** | a place for each document and output, and the lists the outputs are worked out from, before they are made: some 130 bytes for each document and output, whatever the document holds; the table of the partitions | the values are in the documents; the lists, until the output is worked out; the table, until the documents are in order |
 | **The answer** | the output documents and the JSON each becomes (its serialised length), document by document, so an answer that would pass the limit is refused before the rest is built; once built, the documents' bytes are given back and the JSON's are kept | the response body has been written or dropped (the client went away) |
 
 A stage's input stays charged until it returns, so `$addFields` over 100,000 documents of 4 KB

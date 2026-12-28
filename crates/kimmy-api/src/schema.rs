@@ -105,7 +105,7 @@ pub fn describe_collection(
     // O(1) lookup from the kept `LIVE_COUNTS` table.
     let total = kimmy_storage::blocking(|| {
         // The sample walk ticks the request's deadline (ADR-266), which this scope sets.
-        let _deadline = crate::limits::deadline_scope();
+        let _work = crate::limits::work_scope(state);
         state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_, doc| {
             observe_document(&doc, &mut fields);
             sampled += 1;
@@ -140,7 +140,7 @@ pub fn describe_collection(
     // (ADR-199). The unbound stages of the name are found by a prefix of its stage names and a point read of each, with no
     // document read (ADR-272, decision 15); an MCP answer reads none.
     let unbound_stages = kimmy_storage::blocking(|| {
-        let _deadline = crate::limits::deadline_scope();
+        let _work = crate::limits::work_scope(state);
         for index in &meta.indexes {
             indexes.push(index_to_json(index, state.engine.unkeyed_count(&meta, index.id)?));
         }

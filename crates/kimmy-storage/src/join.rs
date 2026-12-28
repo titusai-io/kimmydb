@@ -110,7 +110,7 @@ impl Engine {
         let mut n: CollectionMeta = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let Some(row) = collections.get((db, into))? else { return Ok(()) };
-            serde_json::from_slice(row.value())?
+            crate::codec::from_row(row.value())?
         };
         if held.id == Some(n.id) {
             return Ok(());
@@ -363,7 +363,7 @@ impl Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             collections
                 .get((db, physical))?
-                .map(|row| serde_json::from_slice(row.value()))
+                .map(|row| crate::codec::from_row(row.value()))
                 .transpose()?
         };
         let Some(mut meta) = held else {
@@ -400,7 +400,7 @@ impl Engine {
             let Some(row) = collections.get((db, physical))? else {
                 return Ok((Vec::new(), false));
             };
-            serde_json::from_slice(row.value())?
+            crate::codec::from_row(row.value())?
         };
         let fill = self.walk(WalkScope::Background);
         let mut ended_ids: Vec<u32> = Vec::new();

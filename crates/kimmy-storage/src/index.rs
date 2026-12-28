@@ -27,6 +27,74 @@ use crate::walk::{
 /// ceiling for a single-field index over one very large array.
 const MAX_KEYS_PER_DOCUMENT: usize = 1_000;
 
+/// The most bytes the keys of one document in one index may take together, for a write a client
+/// makes: four times the largest document.
+///
+/// A compound index has a key for each element of an array, and each holds the other fields
+/// whole, so a field of a few megabytes beside a thousand elements is a write of gigabytes. A
+/// document that a peer or an earlier release has taken is keyed as it was: its keys are made
+/// again to be removed, and must be the ones that were stored.
+const MAX_KEY_BYTES_PER_DOCUMENT: usize = 4 * kimmy_core::limits::MAX_DOCUMENT_BYTES;
+
+/// How many bytes of index entries end a commit of a request that is made in several (an update or
+/// a delete of many documents, `$merge`, `$out`): the next document goes into the next one, and the
+/// writer is free for others between them. It is what one document may have in one index, so a
+/// commit of one document that has it is divided no further. Smaller under test, where a request
+/// that passes it is a few hundred documents and not a minute of writing.
+pub(crate) const ENTRY_BYTES_ENDING_A_COMMIT: usize =
+    if cfg!(test) { 512 * 1024 } else { MAX_KEY_BYTES_PER_DOCUMENT };
+
+/// The most bytes of index entries that a client's request may add in one commit, where it cannot be
+/// divided: a document with all its indexes, or a bulk insert, which is stored whole or not at all.
+///
+/// The writer is one, so every other write of the node waits for as long as one commit takes. Four
+/// times what ends a commit that can be divided: a document may have what one index allows it in
+/// four of them.
+pub(crate) const MAX_ENTRY_BYTES_OF_A_REQUEST: usize = 4 * ENTRY_BYTES_ENDING_A_COMMIT;
+
+/// The most bytes of keys that a request makes before it has the writer, where many may be at it
+/// together: what a wave of writes takes of documents. The rest are made under the writer.
+pub(crate) const MAX_READY_KEY_BYTES: usize = 4 * 1024 * 1024;
+
+/// What an entry takes beside its key and its document's: the collection's id and the index's.
+const ENTRY_IDS_BYTES: usize = size_of::<u64>() + size_of::<u32>();
+
+/// The bytes of the entries of `keys` for the document `doc_key`.
+fn entry_bytes(keys: &[Vec<u8>], doc_key: &[u8]) -> usize {
+    keys.iter().map(|key| key.len() + doc_key.len() + ENTRY_IDS_BYTES).sum()
+}
+
+/// The bytes of index entries that a client's request has asked for in one commit, held to
+/// [`MAX_ENTRY_BYTES_OF_A_REQUEST`]. A replicated write and a rewind are not counted: what a member has
+/// accepted is stored.
+#[derive(Default)]
+pub(crate) struct RequestEntries(usize);
+
+impl RequestEntries {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0
+    }
+
+    fn add(&mut self, keys: &[Vec<u8>], doc_key: &[u8]) -> Result<()> {
+        self.0 = self.0.saturating_add(entry_bytes(keys, doc_key));
+        if self.0 <= MAX_ENTRY_BYTES_OF_A_REQUEST {
+            return Ok(());
+        }
+        Err(StorageError::Core(CoreError::ValueTooLarge {
+            what: "what this write would add to the indexes",
+            bytes: self.0,
+            max: MAX_ENTRY_BYTES_OF_A_REQUEST,
+            limit: format!(
+                "{} MiB limit of index entries that one commit may add",
+                MAX_ENTRY_BYTES_OF_A_REQUEST / (1024 * 1024)
+            ),
+            remedy: "a compound index has an entry for each element of an array, and each holds \
+                     the other fields whole: insert fewer documents in one request, or index fewer \
+                     elements beside a large field",
+        }))
+    }
+}
+
 /// Up to how many documents a collection has for an index over it to be built in a commit like any other (ADR-305, point 7).
 /// An entry is some 60 to 100 bytes, so the frame stays near 1 MB; at a few entries for each document it is still one.
 pub(crate) const LOGGED_BUILD_DOCUMENTS: u64 = if cfg!(test) { 64 } else { 10_000 };
@@ -107,6 +175,9 @@ pub(crate) enum UnkeyedCause {
     ParallelArrays,
     /// More than [`MAX_KEYS_PER_DOCUMENT`] keys from one document.
     TooManyKeys,
+    /// Keys of more than [`MAX_KEY_BYTES_PER_DOCUMENT`] in all. Only a client's write is held to
+    /// it, and that is refused: no document is filed for it.
+    KeysTooLarge,
     /// The key encoder refused a value. Unreachable since schema 5, kept as a
     /// filing rather than a panic.
     Unencodable,
@@ -122,7 +193,7 @@ impl UnkeyedCause {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::ParallelArrays => "parallel_arrays",
-            Self::TooManyKeys => "too_many_keys",
+            Self::TooManyKeys | Self::KeysTooLarge => "too_many_keys",
             Self::Unencodable => "unencodable",
             Self::AmbiguousPosition => "ambiguous_position",
         }
@@ -191,6 +262,16 @@ pub fn index_keys(index: &IndexMeta, doc: &Document) -> Result<Vec<Vec<u8>>> {
 /// The only error left is a partial filter that will not parse, which is a
 /// fact about the definition rather than the document.
 pub(crate) fn document_keys(index: &IndexMeta, doc: &Document) -> Result<DocumentKeys> {
+    keys_within(index, doc, usize::MAX)
+}
+
+/// [`document_keys`] of a document that a client writes, whose keys may take
+/// [`MAX_KEY_BYTES_PER_DOCUMENT`]: one over it is unkeyed, which is refused to a client.
+fn client_document_keys(index: &IndexMeta, doc: &Document) -> Result<DocumentKeys> {
+    keys_within(index, doc, MAX_KEY_BYTES_PER_DOCUMENT)
+}
+
+fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<DocumentKeys> {
     // A partial index holds exactly the documents its filter selects, as `find`
     // reads the filter (ADR-183) -- a `Decimal128` at a path the filter reads
     // included, since the comparator places it by its exact value (ADR-238,
@@ -282,37 +363,52 @@ pub(crate) fn document_keys(index: &IndexMeta, doc: &Document) -> Result<Documen
         );
     }
 
-    // Cartesian product across fields.
-    let mut keys: Vec<Vec<(Bson, bool)>> = vec![Vec::new()];
+    // Cartesian product across fields, counted before any of it is made: each key of a large
+    // array holds the document's other fields whole.
+    let count = per_field.iter().fold(1usize, |count, values| count.saturating_mul(values.len()));
+    if count > MAX_KEYS_PER_DOCUMENT {
+        return unkeyed(
+            UnkeyedCause::TooManyKeys,
+            format!("it would produce more than {MAX_KEYS_PER_DOCUMENT} entries"),
+        );
+    }
+    // A compound key is the keys of its fields one after the other, so each value is encoded once.
+    let mut parts: Vec<Vec<Vec<u8>>> = Vec::with_capacity(per_field.len());
+    let mut bytes = 0usize;
     for (field, values) in index.fields.iter().zip(per_field) {
-        let mut next = Vec::with_capacity(keys.len() * values.len());
-        for prefix in &keys {
-            for value in &values {
-                let mut combined = prefix.clone();
-                combined.push((value.clone(), field.descending));
-                next.push(combined);
+        let times = count / values.len();
+        let mut of_field = Vec::with_capacity(values.len());
+        for value in values {
+            match keyenc::encode_compound_ordered(&[(value, field.descending)]) {
+                Ok(part) => {
+                    bytes = bytes.saturating_add(part.len().saturating_mul(times));
+                    of_field.push(part);
+                }
+                // Unreachable since schema 5 keys every value, a `Decimal128`
+                // included (ADR-238); kept as a filing rather than a panic, since
+                // the encoder still answers a `Result`. Its sentence alone: the
+                // refusal that carries it is prefixed once, where it is raised.
+                Err(CoreError::InvalidQuery(why)) => {
+                    return unkeyed(UnkeyedCause::Unencodable, why);
+                }
+                Err(e) => return unkeyed(UnkeyedCause::Unencodable, e.to_string()),
             }
         }
-        keys = next;
-        if keys.len() > MAX_KEYS_PER_DOCUMENT {
-            return unkeyed(
-                UnkeyedCause::TooManyKeys,
-                format!("it would produce more than {MAX_KEYS_PER_DOCUMENT} entries"),
-            );
-        }
+        parts.push(of_field);
+    }
+    if bytes > most {
+        return unkeyed(
+            UnkeyedCause::KeysTooLarge,
+            format!("its {count} entries would take {bytes} bytes, over the {most} one may have"),
+        );
     }
 
-    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-    for key in &keys {
-        match keyenc::encode_compound_ordered(key) {
-            Ok(bytes) => encoded.push(bytes),
-            // Unreachable since schema 5 keys every value, a `Decimal128`
-            // included (ADR-238); kept as a filing rather than a panic, since
-            // the encoder still answers a `Result`. Its sentence alone: the
-            // refusal that carries it is prefixed once, where it is raised.
-            Err(CoreError::InvalidQuery(why)) => return unkeyed(UnkeyedCause::Unencodable, why),
-            Err(e) => return unkeyed(UnkeyedCause::Unencodable, e.to_string()),
-        }
+    let mut encoded: Vec<Vec<u8>> = vec![Vec::new()];
+    for of_field in parts {
+        encoded = encoded
+            .iter()
+            .flat_map(|prefix| of_field.iter().map(move |part| [&prefix[..], part].concat()))
+            .collect();
     }
     encoded.sort();
     encoded.dedup();
@@ -341,7 +437,13 @@ fn unique_keys(
     index: &IndexMeta,
     doc: &Document,
 ) -> Result<Vec<Vec<u8>>> {
-    match document_keys(index, doc)? {
+    // A rewind puts back what was stored, whatever its keys take.
+    let keys = if refusing.is_some() {
+        client_document_keys(index, doc)
+    } else {
+        document_keys(index, doc)
+    };
+    match keys? {
         DocumentKeys::Keyed { keys, .. } => Ok(keys),
         DocumentKeys::Unkeyed { reason, .. } => {
             if let Some(engine) = refusing {
@@ -354,7 +456,7 @@ fn unique_keys(
     }
 }
 
-/// Refuse a document an index cannot key, for a **local** write.
+/// The keys of a document in an index, refused where it cannot be keyed, for a **local** write.
 ///
 /// The reference refuses it, and a client on the member that accepts the write
 /// is there to be told: `cannot index parallel arrays [sizes] [tags]`, or a
@@ -365,9 +467,14 @@ fn unique_keys(
 ///
 /// A unique index has its own, stronger refusal in [`unique_keys`], with a
 /// message that says why it applies to every document.
-fn refuse_unkeyed(engine: &crate::Engine, index: &IndexMeta, doc: &Document) -> Result<()> {
-    let DocumentKeys::Unkeyed { reason, cause, .. } = document_keys(index, doc)? else {
-        return Ok(());
+fn refuse_unkeyed(
+    engine: &crate::Engine,
+    index: &IndexMeta,
+    doc: &Document,
+) -> Result<Vec<Vec<u8>>> {
+    let (reason, cause) = match client_document_keys(index, doc)? {
+        DocumentKeys::Keyed { keys, .. } => return Ok(keys),
+        DocumentKeys::Unkeyed { reason, cause, .. } => (reason, cause),
     };
     engine.count_unkeyed_refusal();
     Err(StorageError::Core(CoreError::InvalidQuery(refusal_message(index, doc, cause, &reason))))
@@ -384,12 +491,15 @@ pub(crate) fn check_keyable(
     indexes: &[IndexMeta],
     doc: &Document,
 ) -> Result<()> {
+    let mut entries = RequestEntries::default();
     for index in indexes {
-        if index.unique {
-            unique_keys(Some(engine), index, doc)?;
+        let keys = if index.unique {
+            unique_keys(Some(engine), index, doc)?
         } else {
-            refuse_unkeyed(engine, index, doc)?;
-        }
+            refuse_unkeyed(engine, index, doc)?
+        };
+        // The document's own key is not known for one that has no `_id` yet: the write counts it.
+        entries.add(&keys, &[])?;
     }
     Ok(())
 }
@@ -413,7 +523,7 @@ fn refusal_message(index: &IndexMeta, doc: &Document, cause: UnkeyedCause, reaso
             "document would produce more than {MAX_KEYS_PER_DOCUMENT} index keys, the most one document may have in an index (index {:?}, _id {id})",
             index.name
         ),
-        UnkeyedCause::Unencodable => format!("{reason} (_id {id})"),
+        UnkeyedCause::KeysTooLarge | UnkeyedCause::Unencodable => format!("{reason} (_id {id})"),
         UnkeyedCause::AmbiguousPosition => {
             format!("{} (index {:?}, _id {id})", path::Ambiguous16746, index.name)
         }
@@ -529,14 +639,19 @@ fn maintain_local(
     // Check every constraint first. Failing halfway through the mutations
     // would leave the index describing a write that was then rejected.
     if let Some(new) = new {
+        let mut entries = RequestEntries::default();
         for index in &indexes {
             if !index.unique {
                 if refuse {
-                    refuse_unkeyed(engine, index, new)?;
+                    entries.add(&refuse_unkeyed(engine, index, new)?, doc_key)?;
                 }
                 continue;
             }
-            for key in unique_keys(refuse.then_some(engine), index, new)? {
+            let keys = unique_keys(refuse.then_some(engine), index, new)?;
+            if refuse {
+                entries.add(&keys, doc_key)?;
+            }
+            for key in keys {
                 for holder in holders_of(&table, coll.id, index.id, &key, None)? {
                     if holder != doc_key {
                         return Err(StorageError::Core(CoreError::UniqueViolation {
@@ -559,13 +674,30 @@ pub(crate) type PlannedInsertIndexes = Vec<(usize, Vec<Vec<u8>>, bool)>;
 /// the document has none, so that the refusal is made under the writer.
 pub(crate) type ReadyKeys = Option<(Vec<Vec<u8>>, bool)>;
 
-/// The keys of `doc` in each of `indexes`.
-pub(crate) fn ready_keys(indexes: &[IndexMeta], doc: &Document) -> Vec<ReadyKeys> {
+/// The keys of `doc` in each of `indexes`, as long as there is `room` for them, which they are taken
+/// from. The first that does not fit ends it: there is no room left for any after it.
+pub(crate) fn ready_keys(
+    indexes: &[IndexMeta],
+    doc: &Document,
+    room: &mut usize,
+) -> Vec<ReadyKeys> {
     indexes
         .iter()
-        .map(|index| match document_keys(index, doc) {
-            Ok(DocumentKeys::Keyed { keys, multikey }) => Some((keys, multikey)),
-            Ok(DocumentKeys::Unkeyed { .. }) | Err(_) => None,
+        .map(|index| {
+            if *room == 0 {
+                return None;
+            }
+            match keys_within(index, doc, *room) {
+                Ok(DocumentKeys::Keyed { keys, multikey }) => {
+                    *room -= keys.iter().map(Vec::len).sum::<usize>();
+                    Some((keys, multikey))
+                }
+                Ok(DocumentKeys::Unkeyed { cause: UnkeyedCause::KeysTooLarge, .. }) => {
+                    *room = 0;
+                    None
+                }
+                Ok(DocumentKeys::Unkeyed { .. }) | Err(_) => None,
+            }
         })
         .collect()
 }
@@ -599,6 +731,7 @@ pub(crate) type WaveUniqueKeys =
 /// Mutates neither redb nor `indexes`. Checks unkeyed refusals and unique constraints against
 /// the stored `INDEX_ENTRIES` table, optional wave-committed unique keys (`wave_unique`), and any
 /// optional `intra_batch_unique` keys already validated for earlier documents in the same op.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_insert_indexes_with_table(
     engine: &crate::Engine,
     table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
@@ -607,6 +740,7 @@ pub(crate) fn plan_insert_indexes_with_table(
     doc: &Document,
     doc_key: &[u8],
     intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+    entries: &mut RequestEntries,
 ) -> Result<PlannedInsertIndexes> {
     plan_insert_indexes_with_wave(
         engine,
@@ -618,13 +752,15 @@ pub(crate) fn plan_insert_indexes_with_table(
         None,
         None,
         intra_batch_unique,
+        entries,
     )
 }
 
 /// Wave-aware Phase 1 index validation (ADR-299): checks stored `INDEX_ENTRIES`, previously
 /// accepted wave-wide unique keys (`wave_unique`), and optional op-local `intra_batch_unique`.
-/// `ready` has the keys that were made before the writer was taken, with the place of each index's among them
-/// ([`places_of_ready_keys`]).
+/// `ready` has the keys that were made before the writer was taken, with the place of each
+/// index's among them ([`places_of_ready_keys`]). `entries` counts what the document's request
+/// asks for in all.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_insert_indexes_with_wave(
     engine: &crate::Engine,
@@ -636,6 +772,7 @@ pub(crate) fn plan_insert_indexes_with_wave(
     ready: Option<(&[Option<usize>], &mut [ReadyKeys])>,
     wave_unique: Option<&WaveUniqueKeys>,
     intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+    entries: &mut RequestEntries,
 ) -> Result<PlannedInsertIndexes> {
     let mut planned: PlannedInsertIndexes = Vec::with_capacity(indexes.len());
     let mut ready = ready;
@@ -645,7 +782,7 @@ pub(crate) fn plan_insert_indexes_with_wave(
             .and_then(|(places, keys)| places[idx_pos].and_then(|at| keys[at].take()));
         let keys = match made_before {
             Some((keys, multikey)) => DocumentKeys::Keyed { keys, multikey },
-            None => document_keys(index, doc)?,
+            None => client_document_keys(index, doc)?,
         };
         match keys {
             DocumentKeys::Unkeyed { reason, cause, .. } => {
@@ -660,6 +797,7 @@ pub(crate) fn plan_insert_indexes_with_wave(
                 ))));
             }
             DocumentKeys::Keyed { keys, multikey } => {
+                entries.add(&keys, doc_key)?;
                 if index.unique {
                     for key in &keys {
                         if let Some(wave) = wave_unique
@@ -741,7 +879,17 @@ pub(crate) fn maintain_insert_with_table(
     doc: &Document,
     doc_key: &[u8],
 ) -> Result<Vec<u32>> {
-    let planned = plan_insert_indexes_with_table(engine, table, coll, indexes, doc, doc_key, None)?;
+    let mut entries = RequestEntries::default();
+    let planned = plan_insert_indexes_with_table(
+        engine,
+        table,
+        coll,
+        indexes,
+        doc,
+        doc_key,
+        None,
+        &mut entries,
+    )?;
     apply_planned_insert_indexes_with_table(table, coll, indexes, doc_key, planned)
 }
 
@@ -760,7 +908,7 @@ pub(crate) fn current_indexes(
 ) -> Result<Vec<IndexMeta>> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     Ok(match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-        Some(raw) => serde_json::from_slice::<crate::CollectionMeta>(raw.value())?.indexes,
+        Some(raw) => crate::codec::from_row::<crate::CollectionMeta>(raw.value())?.indexes,
         // Not stored: the collection is being created or restored in this very
         // transaction, and the caller's copy is the only truth there is.
         None => coll.indexes.clone(),
@@ -905,6 +1053,15 @@ fn apply_entries(
     }
     if let Some(txn) = client {
         txn.note_mutation();
+        let sides = planned.iter().flat_map(|(_, before, after)| [before, after]);
+        txn.note_entry_bytes(
+            sides
+                .map(|keys| match keys {
+                    Some(DocumentKeys::Keyed { keys, .. }) => entry_bytes(keys, doc_key),
+                    _ => 0,
+                })
+                .sum(),
+        );
     }
 
     let mut newly_multikey = Vec::new();
@@ -974,10 +1131,12 @@ fn keep_changed(before: &mut Vec<Vec<u8>>, after: &mut Vec<Vec<u8>>) {
         after.clear();
         return;
     }
-    let was: std::collections::HashSet<Vec<u8>> = before.iter().cloned().collect();
-    let is: std::collections::HashSet<Vec<u8>> = after.iter().cloned().collect();
-    before.retain(|key| !is.contains(key));
-    after.retain(|key| !was.contains(key));
+    // Both are sorted, each key once (`keys_within`), and may be large: neither is copied.
+    debug_assert!(before.is_sorted() && after.is_sorted());
+    let stays: Vec<bool> = after.iter().map(|key| before.binary_search(key).is_ok()).collect();
+    before.retain(|key| after.binary_search(key).is_err());
+    let mut stays = stays.into_iter();
+    after.retain(|_| !stays.next().expect("one for each key"));
 }
 
 /// A page of [`Engine::unkeyed_documents`].
@@ -1041,7 +1200,9 @@ impl crate::Engine {
             // decided here like any other (ADR-238): selected, it is
             // keyed and, for a local unique index, a repeat of its key
             // refuses the creation below; not selected, it has no keys.
-            let (keys, multikey) = match document_keys(index, &doc)? {
+            let keys =
+                if local { client_document_keys(index, &doc) } else { document_keys(index, &doc) };
+            let (keys, multikey) = match keys? {
                 DocumentKeys::Keyed { keys, multikey } => (keys, multikey),
                 DocumentKeys::Unkeyed { reason, cause, multikey } => {
                     // A unique index must be able to key every document
@@ -1183,7 +1344,7 @@ pub(crate) fn mark_multikey(
     }
     let mut collections = txn.open_table(tables::COLLECTIONS)?;
     let mut meta: crate::CollectionMeta = match collections.get((db, collection))? {
-        Some(raw) => serde_json::from_slice(raw.value())?,
+        Some(raw) => crate::codec::from_row(raw.value())?,
         // Gone mid-transaction cannot happen — writes are serialized — but a
         // missing definition is not worth failing the document write over.
         None => return Ok(()),
@@ -1588,7 +1749,7 @@ pub(crate) enum CreateOrigin<'e> {
 /// member that took the definition from a snapshot page built something else
 /// again.
 pub(crate) fn as_stored(index: IndexMeta) -> Result<IndexMeta> {
-    Ok(serde_json::from_slice(&serde_json::to_vec(&index)?)?)
+    Ok(crate::codec::from_row(&serde_json::to_vec(&index)?)?)
 }
 
 /// The body of the `CreateIndex` entry for `index`: the definition, and
@@ -1736,6 +1897,21 @@ impl crate::Engine {
     ) -> Result<IndexMeta> {
         kimmy_core::Error::refuse_stage_name(collection)?; // ADR-272, decision 15: first, on the name alone, before any lookup or state-dependent refusal
         self.refuse_ddl_if_own_stamps_would_be_refused()?; // U1 (b): a schema change fails closed when this member's stamps will be refused
+        if let Some(filter) = &partial_filter {
+            crate::meta::check_definition("the partial filter of the index", |meta| {
+                meta.indexes.push(IndexMeta {
+                    id: 0,
+                    name: String::new(),
+                    fields: Vec::new(),
+                    unique: false,
+                    enforcement: Enforcement::Local,
+                    multikey: false,
+                    expire_after_secs: None,
+                    partial_filter: Some(filter.clone()),
+                    created: None,
+                });
+            })?;
+        }
         let (created, violations) = self.create_index_inner(
             db,
             collection,
@@ -2773,7 +2949,7 @@ impl crate::Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     // Dropped since the plan was built. This same snapshot
                     // holds no documents either, so empty is the truth.
                     None => return Ok(Some(Vec::new())),
@@ -3673,7 +3849,7 @@ impl crate::Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     None => return Ok(Some(IndexScanOutcome::default())),
                 };
             let refuses_multikey = scan.both_bounds || is_index_order;
@@ -3795,7 +3971,7 @@ impl crate::Engine {
             let collections = open_walk_table(&txn, tables::COLLECTIONS, self.walk(scope))?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     None => return Ok(Some(0)),
                 };
             if fresh.id != coll.id {
@@ -4550,6 +4726,72 @@ mod tests {
             "a Decimal128 has an exact key and is keyed like any number"
         );
         assert!(index_keys(&single, &decimal).is_ok(), "and the strict form keys it");
+    }
+
+    /// Every key of a compound index over an array holds the other fields whole. How many there
+    /// are, and what they take, is known before any is made: these are 100 GB, and 900 MB.
+    #[test]
+    fn a_large_field_beside_an_array_is_counted_in_every_key() {
+        let compound =
+            |unique| index(vec![IndexField::ascending("b"), IndexField::descending("a")], unique);
+        let wide = |b: usize, a: i32| doc! { "_id": 1, "b": "x".repeat(b), "a": (0..a).collect::<Vec<i32>>() };
+        let many = document_keys(&compound(false), &wide(1 << 20, 100_000)).unwrap();
+        assert!(
+            matches!(&many, DocumentKeys::Unkeyed { cause: UnkeyedCause::TooManyKeys, .. }),
+            "{many:?}"
+        );
+        // 900 elements and the whole array.
+        let over = wide(1 << 20, 900);
+        for unique in [false, true] {
+            let held = client_document_keys(&compound(unique), &over).unwrap();
+            let DocumentKeys::Unkeyed { reason, cause: UnkeyedCause::KeysTooLarge, .. } = held
+            else {
+                panic!("{unique}: {:?}", matches!(held, DocumentKeys::Keyed { .. }));
+            };
+            assert!(reason.contains("its 901 entries would take 9"), "{reason}");
+            assert!(reason.contains("over the 67108864 one may have"), "{reason}");
+        }
+
+        // By the doors a client has: the write, and the index over what is stored already.
+        let dir = tempfile::tempdir().unwrap();
+        let e = crate::Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        for unique in [false, true] {
+            let coll = e.create_collection("lab", if unique { "u" } else { "c" }).unwrap();
+            let fields = compound(unique).fields;
+            e.insert(&coll, over.clone()).unwrap();
+            let refused = |got: Result<()>| {
+                let why = got.unwrap_err().to_string();
+                assert!(why.contains("its 901 entries would take 9"), "{why}");
+            };
+            refused(e.create_index("lab", &coll.name, fields.clone(), unique, None).map(drop));
+            e.delete(&coll, &DocId::Int64(1)).unwrap();
+            e.create_index("lab", &coll.name, fields, unique, None).unwrap();
+            let coll = e.get_collection("lab", &coll.name).unwrap();
+            refused(e.insert(&coll, over.clone()).map(drop));
+            // Under the limit it is keyed as it was, and found.
+            e.insert(&coll, wide(1 << 10, 900)).unwrap();
+            refused(e.replace(&coll, &DocId::Int64(1), over.clone(), false).map(drop));
+            e.delete(&coll, &DocId::Int64(1)).unwrap();
+        }
+    }
+
+    /// What a peer or an earlier release has taken is keyed, whatever its keys take: they are
+    /// made again to be removed, and one that is not would stay in the index.
+    #[test]
+    fn a_document_taken_before_the_limit_is_keyed_as_it_was() {
+        let compound = index(vec![IndexField::ascending("b"), IndexField::ascending("a")], false);
+        let over = doc! { "b": "x".repeat(1 << 17), "a": (0..600).collect::<Vec<i32>>() };
+        let of = |held: DocumentKeys| match held {
+            DocumentKeys::Keyed { keys, multikey: true } => keys,
+            other => panic!("{:?}", matches!(other, DocumentKeys::Keyed { .. })),
+        };
+        let keys = of(document_keys(&compound, &over).unwrap());
+        assert_eq!(keys.len(), 601);
+        assert!(keys.iter().map(Vec::len).sum::<usize>() > MAX_KEY_BYTES_PER_DOCUMENT);
+        assert!(matches!(
+            client_document_keys(&compound, &over).unwrap(),
+            DocumentKeys::Unkeyed { cause: UnkeyedCause::KeysTooLarge, .. }
+        ));
     }
 
     #[test]

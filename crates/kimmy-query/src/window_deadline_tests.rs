@@ -117,31 +117,32 @@ fn densify_and_fill_stop_on_their_first_iteration() {
 
 #[test]
 fn a_window_over_a_partitioned_sorted_input_ticks_for_each_loop_over_its_documents() {
-    // The partition loop, the sort-key loop, the slide of the accumulator and the
-    // write-back: four loops over the documents.
+    // The partition loop and the one that puts the documents in the order of the partitions, the
+    // sort-key loop and the one that puts them in that order, the ends of the windows, the slide
+    // of the accumulator, what is added to it, and the write-back: eight loops over the documents.
     let (out, ticks) = ticks_of(|| window(sum_spec(), rows(N)).unwrap());
     assert_eq!(out.len(), N);
-    assert!(ticks >= floor(4 * N), "{ticks} ticks for {N} documents");
+    assert!(ticks + 1 >= floor(8 * N), "{ticks} ticks for {N} documents");
 }
 
 #[test]
 fn the_ranking_and_filling_functions_tick_for_each_document() {
     for (spec, loops) in [
-        (doc! { "sortBy": { "v": 1 }, "output": { "r": { "$rank": {} } } }, 4),
+        (doc! { "sortBy": { "v": 1 }, "output": { "r": { "$rank": {} } } }, 5),
         (
             doc! { "sortBy": { "v": 1 }, "output": { "e": { "$expMovingAvg": { "input": "$v", "N": 2 } } } },
-            4,
+            5,
         ),
-        (doc! { "sortBy": { "v": 1 }, "output": { "l": { "$locf": "$gap" } } }, 4),
+        (doc! { "sortBy": { "v": 1 }, "output": { "l": { "$locf": "$gap" } } }, 5),
         (
             doc! { "sortBy": { "v": 1 }, "output": { "s": { "$shift": { "output": "$v", "by": 1 } } } },
-            4,
+            5,
         ),
     ] {
         let name = format!("{spec}");
         let (out, ticks) = ticks_of(|| window(spec, rows(N)).unwrap());
         assert_eq!(out.len(), N);
-        assert!(ticks >= floor(loops * N), "{name}: {ticks} ticks");
+        assert!(ticks + 1 >= floor(loops * N), "{name}: {ticks} ticks");
     }
 }
 
@@ -171,19 +172,22 @@ fn fill_ticks_for_each_document_it_fills() {
 
 #[test]
 fn linear_fill_ticks_for_each_document_in_each_of_its_loops() {
-    // The partition loop, the sort-key loop, the three passes of the fill and the write-back:
-    // what each costs per document, so that the loop that fills the last cells is counted.
+    // The partition loop, the sort-key loop, the move to its place, the six passes of the fill and
+    // the write-back: what each costs per document, so that the loop that fills the last cells is
+    // counted.
     let spec = doc! { "sortBy": { "v": 1 }, "output": { "l": { "$linearFill": "$gap" } } };
     let (out, ticks) = ticks_of(|| window(spec, rows(N)).unwrap());
     assert_eq!(out.len(), N);
-    // Nine looks for a document, less the first tick of the scope, which the count does not keep.
-    assert!(ticks + 1 >= floor(9 * N), "{ticks} ticks for {N} documents");
+    // Ten looks for a document, less the first tick of the scope, which the count does not keep.
+    // Two neighbours are compared once.
+    assert!(ticks + 2 >= floor(10 * N), "{ticks} ticks for {N} documents");
 }
 
 #[test]
 fn the_window_looks_at_the_deadline_between_partitions() {
     // One document in each partition: the look before a partition, and the loops over its one
-    // document, six looks in all. Without the look between partitions there are five.
+    // document (it is filed, moved to its place, given its window, added and written), six looks
+    // in all. Without the look between partitions there are five.
     let partitions = |p: usize| -> Vec<Document> {
         (0..p as i64).map(|i| doc! { "_id": i, "k": i, "v": i }).collect()
     };
@@ -191,4 +195,67 @@ fn the_window_looks_at_the_deadline_between_partitions() {
         |p: usize| kimmy_core::deadline::looks_of(|| window(sum_spec(), partitions(p)).unwrap()).1;
     let diff = reads(80) - reads(20);
     assert_eq!(diff, 6 * 60, "{diff} looks for sixty more partitions");
+}
+
+/// How often a window looks at the deadline for each document of one partition.
+fn looks_for_a_document(spec: &Document, row: impl Fn(i64) -> Document) -> u64 {
+    let looks = |n: i64| {
+        let input: Vec<Document> = (0..n).map(&row).collect();
+        kimmy_core::deadline::looks_of(|| window(spec.clone(), input).unwrap()).1
+    };
+    let (few, many) = (looks(20), looks(80));
+    assert_eq!((many - few) % 60, 0, "{spec}: {few} looks for 20 documents and {many} for 80");
+    (many - few) / 60
+}
+
+#[test]
+fn each_loop_over_a_partition_looks_at_the_deadline() {
+    // Each document is charged, its sort key taken, it is moved to its place, and written: four.
+    let of = |output: Document| doc! { "sortBy": { "v": 1 }, "output": { "o": output } };
+    let whole = |op: &str| doc! { op: "$v" };
+    let sliding = |op: &str| doc! { op: "$v", "window": { "documents": [-3, "current"] } };
+    let row = |i: i64| doc! { "_id": i, "v": i };
+    for (output, looks) in [
+        // The column.
+        (doc! { "$rank": {} }, 5),
+        (doc! { "$shift": { "output": "$v", "by": 1 } }, 5),
+        (doc! { "$expMovingAvg": { "input": "$v", "N": 2 } }, 5),
+        (doc! { "$locf": "$v" }, 5),
+        // Added to the state, which answers for all.
+        (whole("$sum"), 5),
+        // The ends of the window and the column.
+        (sliding("$first"), 6),
+        (doc! { "$count": {}, "window": { "documents": [-3, "current"] } }, 6),
+        // The ends, the column, and in and out of the state.
+        (sliding("$sum"), 8),
+        (sliding("$push"), 8),
+        // The ends and the axis they are found on, the column, and in and out of the state.
+        (doc! { "$sum": "$v", "window": { "range": [-3, "current"] } }, 9),
+        // The ends, the axis, the input and the column; for an area those between two as well.
+        (doc! { "$derivative": { "input": "$v" }, "window": { "documents": [-3, "current"] } }, 8),
+        (doc! { "$integral": { "input": "$v" }, "window": { "documents": [-3, "current"] } }, 9),
+    ] {
+        assert_eq!(looks_for_a_document(&of(output.clone()), row), looks, "{output}");
+    }
+}
+
+#[test]
+fn the_sorts_of_a_window_look_at_the_deadline() {
+    // Of more documents than one run of the sort: an input that comes in order has nothing to
+    // merge, and one that comes the other way round looks once for each document merged.
+    let n = 3 * crate::shape::SORT_RUN as i64;
+    let looks = |spec: &Document, falling: bool| {
+        let input: Vec<Document> =
+            (0..n).map(|i| doc! { "_id": i, "v": if falling { n - i } else { i } }).collect();
+        let (out, looks) = kimmy_core::deadline::looks_of(|| window(spec.clone(), input).unwrap());
+        assert!(out.is_sorted_by_key(|doc| doc.get_i64("v").unwrap()), "{spec}");
+        looks
+    };
+    for spec in [
+        doc! { "sortBy": { "v": 1 }, "output": { "r": { "$rank": {} } } },
+        doc! { "partitionBy": "$v", "output": { "s": { "$sum": 1 } } },
+    ] {
+        let merged = looks(&spec, true) - looks(&spec, false);
+        assert!(merged >= n as u64, "{spec}: {merged} looks for {n} documents merged");
+    }
 }

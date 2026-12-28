@@ -57,6 +57,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body::{Frame, SizeHint};
 use http_body_util::BodyExt;
+use kimmy_query::budget::ExpressionMemory;
 use tokio::sync::oneshot;
 use tracing::debug;
 
@@ -141,12 +142,28 @@ pub const DEFAULT_AGGREGATE_MEMORY_POOL_BYTES: usize =
 pub struct AggregateMemory {
     pool: kimmy_query::budget::MemoryPool,
     limit: usize,
+    /// What the expressions of all requests hold while they are evaluated, documents and results
+    /// aside (`aggregate.expression_memory_bytes`, ADR-314).
+    expressions: ExpressionMemory,
 }
 
 impl AggregateMemory {
     /// A request limit of `limit` bytes and a pool of `pool` bytes.
     pub fn new(limit: usize, pool: usize) -> Self {
-        Self { pool: kimmy_query::budget::MemoryPool::new(pool), limit }
+        let expressions = ExpressionMemory::default();
+        Self { pool: kimmy_query::budget::MemoryPool::new(pool), limit, expressions }
+    }
+
+    /// With `bytes` for what expressions hold, in place of the fallback of a state nobody has
+    /// given a figure.
+    #[must_use]
+    pub fn with_expressions(self, bytes: usize) -> Self {
+        Self { expressions: ExpressionMemory::new(bytes), ..self }
+    }
+
+    /// What the expressions of the node draw on.
+    pub fn expressions(&self) -> &ExpressionMemory {
+        &self.expressions
     }
 
     /// The limits of one aggregation: the default document ceiling and a fresh budget of
@@ -234,6 +251,22 @@ pub fn request_time_left() -> Option<Duration> {
 /// it across an `.await`, which is why a future that does is refused by the compiler.
 pub fn deadline_scope() -> kimmy_core::deadline::Deadline {
     kimmy_core::deadline::Deadline::scope(request_time_left())
+}
+
+/// What a request puts in force on its thread for the synchronous work it does: its deadline
+/// ([`deadline_scope`]), and the node's memory for expressions, which what its filter, its update
+/// and its stages have in hand is drawn from (ADR-314).
+///
+/// As the deadline's guard, it belongs to the thread and cannot be held across an `.await`.
+#[must_use = "the deadline and the memory are out of force when the guard drops"]
+pub struct Work {
+    _deadline: kimmy_core::deadline::Deadline,
+    _memory: kimmy_query::budget::ExpressionScope,
+}
+
+/// Put the request's [`Work`] in force until the returned guard drops.
+pub fn work_scope(state: &crate::state::AppState) -> Work {
+    Work { _deadline: deadline_scope(), _memory: state.aggregate_memory().expressions().scope() }
 }
 
 /// Run `handler` as [`enforce_timeout`] runs one: under a request deadline of

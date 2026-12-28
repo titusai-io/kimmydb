@@ -279,7 +279,7 @@ pub fn summary_status(
     let shadow_name = summary_meta::shadow_name(&meta.name);
 
     let (shadow_exists, total, current, stale, error) = kimmy_storage::blocking(|| {
-        let _deadline = crate::limits::deadline_scope();
+        let _work = crate::limits::work_scope(state);
         let shadow_meta = match state.engine.get_collection(db, &shadow_name) {
             Ok(m) => m,
             Err(kimmy_storage::StorageError::Core(kimmy_core::Error::CollectionNotFound {

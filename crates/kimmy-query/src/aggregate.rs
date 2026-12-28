@@ -69,7 +69,7 @@ use kimmy_core::{Error, Result, path};
 
 use crate::budget::{Lease, input_of, output_of};
 use crate::deadline::{self, Ticker};
-use crate::expr::{Binding, Expr, Mean, Scope, Total, type_name};
+use crate::expr::{Binding, Expr, Holding, Mean, Scope, Total, type_name};
 use crate::filter::{self, Filter};
 use crate::shape::{self, ID_FIELD, Projection, SortKey};
 use crate::stages;
@@ -1202,7 +1202,8 @@ fn parse_facet(spec: &Document, vars: &[String], at: Placement) -> Result<Stage>
 /// ceiling, and the answer, which is one document, may not exceed the size a
 /// stored document may (`kimmy_core::limits::MAX_DOCUMENT_BYTES`), counted as the
 /// facets finish and refused at the first document that passes it, so a later
-/// facet never runs for an answer that cannot be returned. A facet that
+/// facet never runs for an answer that cannot be returned. It is refused in the same
+/// way when it would be nested deeper than a value in a query may be. A facet that
 /// fails fails the stage. `$$NOW` is the same date in every facet: it is read
 /// when the pipeline is parsed.
 pub fn run_facet<E: From<Error>>(
@@ -1265,8 +1266,13 @@ pub fn run_facet<E: From<Error>>(
             let encoded = bson::serialize_to_vec(doc)
                 .map_err(|e| Error::Internal(format!("$facet output could not be encoded: {e}")))?;
             // Refused as soon as it is over, so a later facet is never run for an answer
-            // that cannot be returned.
+            // that cannot be returned. The document is two levels down in the answer: in the
+            // array of its facet, which is a field of it.
             charge(&mut bytes, 1 + index.to_string().len() + 1 + encoded.len())?;
+            let levels = kimmy_core::limits::MAX_QUERY_LEVELS - 2;
+            if !kimmy_core::limits::nests_within(&encoded, levels) {
+                crate::expr::check_levels("the $facet answer", levels + 3)?;
+            }
         }
         answer.insert(name.clone(), Bson::Array(out.into_iter().map(Bson::Document).collect()));
     }
@@ -1776,6 +1782,11 @@ fn parse_unwind(value: &Bson) -> Result<Stage> {
                         return Err(Error::InvalidQuery(
                             "$unwind `includeArrayIndex` cannot be an empty field name".into(),
                         ));
+                    }
+                    if let Err(why) = kimmy_core::limits::check_path_names(name) {
+                        return Err(Error::InvalidQuery(format!(
+                            "$unwind `includeArrayIndex`: {why}"
+                        )));
                     }
                     // A name this language's own field-path syntax cannot
                     // read back: `"$name"` in an expression means the field
@@ -2327,9 +2338,32 @@ pub fn bind_let(
     vars: &[(String, Expr)],
     doc: &Document,
     outer: &[Binding<'_>],
-) -> Result<Vec<(String, Bson)>> {
+) -> Result<LetValues> {
     let scope = Scope::with_bindings(doc, outer);
-    vars.iter().map(|(name, expr)| Ok((name.clone(), expr.eval_in(&scope)?))).collect()
+    let mut held = Holding::default();
+    let mut values = Vec::with_capacity(vars.len());
+    for (name, expr) in vars {
+        let value = expr.eval_in(&scope)?;
+        held.hold(&value)?;
+        values.push((name.clone(), value));
+    }
+    Ok(LetValues { values, _held: held })
+}
+
+/// The values of a `$lookup`'s `let` for one input document ([`bind_let`]), with their names.
+/// They count to what the expressions of the sub-pipeline hold until this is dropped.
+#[derive(Debug)]
+pub struct LetValues {
+    values: Vec<(String, Bson)>,
+    _held: Holding,
+}
+
+impl std::ops::Deref for LetValues {
+    type Target = [(String, Bson)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
 }
 
 /// The single value at a **field path** — a stage option that names a field,
@@ -2704,13 +2738,14 @@ fn set_computed(
 /// value can hold a copy of the document it is added to (`{a: "$$ROOT"}`), so a
 /// stage that did only that, repeated, would double the document each time.
 ///
-/// The size is counted before a value is stored: from the document's own size,
-/// less the value a field replaces, plus the new one, and a field that would take
-/// it over the limit is refused with nothing stored. A value that is the whole
-/// input (`$$ROOT`, `$$CURRENT`) is counted from the input, before the copy is
-/// made. A name that is not a plain top-level one may add nested documents whose
-/// framing is not known until it is written; when the count cannot rule the
-/// write out nor in, the document is measured after it.
+/// The size is counted before a value is stored, and so are the levels: what the document will be
+/// after the write is found by following the name through it ([`Writing`]), and a field that would
+/// take it over a limit is refused with nothing stored. **A name that goes through an array writes
+/// the value into each of its elements, and it is counted as often as it is written**, or a value
+/// of a few megabytes added to an array of a few thousand elements would take all the memory of
+/// the node before anything measured it. A value that is the whole input (`$$ROOT`, `$$CURRENT`)
+/// is counted from the input, before the copy is made; a stage that wraps its input
+/// (`{v: {v: "$v"}}`), repeated, would nest a document as deep as there are stages for.
 fn set_computed_within(
     target: &mut Document,
     computed: &[(String, Expr)],
@@ -2722,41 +2757,151 @@ fn set_computed_within(
     }
     let what = "the document the stage builds";
     let mut size = crate::expr::document_bytes(target);
+    let mut held = Holding::default();
     for (name, expr) in computed {
         // The input as a whole is counted without copying it.
         let known = match expr {
             Expr::Var { name: var, path: None } if var == "ROOT" || var == "CURRENT" => {
-                Some(crate::expr::document_bytes(source.root()))
+                Some(crate::expr::Extent::of_document(source.root()))
             }
             _ => None,
         };
-        let replaced = replaced_bytes(target, name);
-        if let Some(payload) = known {
-            admit(what, size, name, replaced, payload, max)?;
+        let writing = Writing::at(target, name);
+        if let Some(whole) = known {
+            writing.admit(what, size, whole, max)?;
+            held.hold_more(writing.places.saturating_mul(whole.held()))?;
         }
         // `$$REMOVE` leaves the field out: not written, and removed if the stage
         // would otherwise carry it (ADR-253).
         match expr.eval_field(source)? {
             Some(value) => {
-                let payload = known.unwrap_or_else(|| crate::expr::bson_bytes(&value));
-                let exact = admit(what, size, name, replaced, payload, max)?;
+                let of = known.unwrap_or_else(|| crate::expr::extent(&value));
+                let after = writing.admit(what, size, of, max)?;
+                // A copy for each place, counted until the stage charges the document.
+                if known.is_none() && (writing.places > 1 || of.heap > 0) {
+                    held.hold_more(writing.places.saturating_mul(of.held()))?;
+                }
                 write_stage_path(target, name, Some(value));
-                size = match exact {
-                    Some(after) => after,
-                    None => {
-                        let after = crate::expr::document_bytes(target);
-                        crate::expr::check_document_bytes(what, after, max)?;
-                        after
-                    }
-                };
+                size = after;
             }
             None => {
+                // The parents of the name are made documents all the same, in every element of
+                // an array on the way.
+                crate::expr::check_levels(what, writing.above)?;
+                if writing.framing > 0 {
+                    let least = size.saturating_sub(writing.replaced);
+                    let least = least.saturating_add(writing.framing);
+                    crate::expr::check_document_bytes(what, least, max)?;
+                }
                 write_stage_path(target, name, None);
                 size = crate::expr::document_bytes(target);
             }
         }
     }
     Ok(())
+}
+
+/// What [`write_stage_path`] will do to a document at a name, found by going the way it goes and
+/// writing nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Writing {
+    /// The levels there will be around the value, the document itself included: one for each name
+    /// and one for each array on the way, the most over all the places it is written to.
+    pub(crate) above: usize,
+    /// How many places the value is written to: one, or one for each element of the arrays on
+    /// the way.
+    pub(crate) places: usize,
+    /// The bytes of the values that are written over: those at the name, and what is on the way
+    /// to it and cannot hold it.
+    replaced: usize,
+    /// The bytes of what is added around the value: its own name where that is new, and the names
+    /// and documents that are made on the way to it.
+    framing: usize,
+}
+
+impl Writing {
+    pub(crate) fn at(doc: &Document, name: &str) -> Self {
+        let mut out = Self::default();
+        // A plain name is a field of the document, which is nearly every one there is.
+        if name.contains('.') {
+            out.in_document(doc, &path::segments(name), 1);
+        } else {
+            out.in_document(doc, &[name], 1);
+        }
+        out
+    }
+
+    /// The value is written into a document at `level`.
+    fn place(&mut self, level: usize) {
+        self.places += 1;
+        self.above = self.above.max(level);
+    }
+
+    /// The type and the end of a field's name are a byte each.
+    fn name(&mut self, name: &str) {
+        self.framing = self.framing.saturating_add(2 + name.len());
+    }
+
+    /// `level` is that of `doc`.
+    fn in_document(&mut self, doc: &Document, segments: &[&str], level: usize) {
+        let Some((head, rest)) = segments.split_first() else { return };
+        let held = doc.get(*head);
+        if held.is_none() {
+            self.name(head);
+        }
+        match held {
+            Some(old) if rest.is_empty() => {
+                self.replaced = self.replaced.saturating_add(crate::expr::bson_bytes(old));
+                self.place(level);
+            }
+            Some(child) => self.in_value(child, rest, level + 1),
+            None if rest.is_empty() => self.place(level),
+            None => self.in_new_document(rest, level + 1),
+        }
+    }
+
+    fn in_value(&mut self, value: &Bson, segments: &[&str], level: usize) {
+        match value {
+            Bson::Document(doc) => self.in_document(doc, segments, level),
+            Bson::Array(items) => {
+                for item in items {
+                    self.in_value(item, segments, level + 1);
+                }
+            }
+            other => {
+                self.replaced = self.replaced.saturating_add(crate::expr::bson_bytes(other));
+                self.in_new_document(segments, level);
+            }
+        }
+    }
+
+    /// A document that holds what is left of the name, and nothing else.
+    fn in_new_document(&mut self, segments: &[&str], level: usize) {
+        for name in segments {
+            // The length of a document and its end are five bytes.
+            self.framing = self.framing.saturating_add(5);
+            self.name(name);
+        }
+        self.place(level + segments.len() - 1);
+    }
+
+    /// The size of the document of `size` bytes once a value of `of` is written, or the refusal
+    /// where that is over `max` or where the value would be too deep in it.
+    pub(crate) fn admit(
+        &self,
+        what: &'static str,
+        size: usize,
+        of: crate::expr::Extent,
+        max: usize,
+    ) -> Result<usize> {
+        crate::expr::check_levels(what, self.above + of.levels)?;
+        let after = size
+            .saturating_sub(self.replaced)
+            .saturating_add(self.framing)
+            .saturating_add(self.places.saturating_mul(of.bytes));
+        crate::expr::check_document_bytes(what, after, max)?;
+        Ok(after)
+    }
 }
 
 /// Write `value` at the dotted path `name` of `doc` as `$addFields`, `$set` and the computed
@@ -2859,55 +3004,6 @@ fn documents_along(value: &Bson, segments: &[&str]) -> Bson {
     }
 }
 
-/// The payload of the value at `name` in `target`, if the path runs through
-/// documents to it. A path through an array is not followed: nothing is known.
-fn replaced_bytes(target: &Document, name: &str) -> Option<usize> {
-    let mut segments = name.split('.');
-    let mut current = target.get(segments.next()?)?;
-    for segment in segments {
-        current = match current {
-            Bson::Document(d) => d.get(segment)?,
-            _ => return None,
-        };
-    }
-    Some(crate::expr::bson_bytes(current))
-}
-
-/// Whether a value of `payload` bytes may be written at `name` into a document of
-/// `size` bytes, within `max`; refused, with nothing stored, when even the
-/// smallest the document can become is over it. `Some(size)` is the size the
-/// document will be when that is known exactly (the field is replaced in place),
-/// `None` when the write may add nested documents and the document must be
-/// measured after it.
-fn admit(
-    what: &'static str,
-    size: usize,
-    name: &str,
-    replaced: Option<usize>,
-    payload: usize,
-    max: usize,
-) -> Result<Option<usize>> {
-    let leaf = name.rsplit('.').next().map_or(name.len(), str::len);
-    match replaced {
-        Some(old) => {
-            let after = size.saturating_sub(old).saturating_add(payload);
-            crate::expr::check_document_bytes(what, after, max)?;
-            Ok(Some(after))
-        }
-        None => {
-            let least = size.saturating_add(2 + leaf).saturating_add(payload);
-            crate::expr::check_document_bytes(what, least, max)?;
-            // Every segment is a field, and each one but the last holds a document of
-            // five bytes of framing: the most the write can add.
-            let segments = name.split('.').count();
-            let framing: usize =
-                name.split('.').map(|s| 2 + s.len()).sum::<usize>() + 5 * (segments - 1);
-            let most = size.saturating_add(framing).saturating_add(payload);
-            Ok((most <= max).then_some(most))
-        }
-    }
-}
-
 /// The `as` array of a join (`$lookup`, `$graphLookup`), held to 16 MiB of BSON
 /// like every array an expression builds, and counted as it grows: a document is
 /// counted before it is copied in, and the join is refused with the `413`
@@ -2934,18 +3030,18 @@ impl JoinedArray {
     /// Join a copy of `doc`, with `Int64` `depth` written at `depth_field` when
     /// given. Counted before the copy is made.
     pub fn push_copy(&mut self, doc: &Document, depth_field: Option<(&str, i64)>) -> Result<()> {
-        let mut payload = crate::expr::document_bytes(doc);
+        let mut of = crate::expr::Extent::of_document(doc);
         if let Some((field, _)) = depth_field {
             // Counted as a new field: a field of that name already there is
             // replaced, so this can only be high.
-            payload = payload.saturating_add(2 + field.len() + 8);
+            of.bytes = of.bytes.saturating_add(2 + field.len() + 8);
         }
         let held =
             crate::budget::held_bytes(doc).saturating_add(depth_field.map_or(0, |(f, _)| {
                 crate::budget::held_element(f, &Bson::Int64(0))
                     + crate::budget::held_frame_growth(doc.len(), 1)
             }));
-        self.budget.add_payload_held(payload, held)?;
+        self.budget.add_extent_held(of, held)?;
         let mut copy = doc.clone();
         if let Some((field, depth)) = depth_field {
             copy.insert(field, Bson::Int64(depth));
@@ -2957,8 +3053,8 @@ impl JoinedArray {
     /// Join `docs`, which are already built, by moving them in.
     pub fn push_all(&mut self, docs: Vec<Document>) -> Result<()> {
         for doc in docs {
-            self.budget.add_payload_held(
-                crate::expr::document_bytes(&doc),
+            self.budget.add_extent_held(
+                crate::expr::Extent::of_document(&doc),
                 crate::budget::held_bytes(&doc),
             )?;
             self.items.push(Bson::Document(doc));
@@ -3283,29 +3379,40 @@ fn group_document_name(stage: &str) -> &'static str {
     }
 }
 
-/// Refuse a group's output document when it is over `max` bytes as a whole. Each
+/// Refuse a group's output document when it is over `max` bytes as a whole, or too deep. Each
 /// accumulator's array or document is held to 16 MiB as a value (ADR-267), and two of them
 /// together make a document that no collection could hold and no answer could carry; the
 /// sum is checked as the document is built (ADR-269).
 fn check_group_document(stage: &str, doc: &Document, max: usize) -> Result<()> {
-    crate::expr::check_document_bytes(
-        group_document_name(stage),
-        crate::expr::document_bytes(doc),
-        max,
-    )
+    crate::expr::check_document(group_document_name(stage), doc, max)
 }
 
 /// Refuse a document a stage built by adding fields to its input when it is over `max`
-/// bytes as a whole, with the refusal `$addFields` gives (`the document the stage builds`).
+/// bytes as a whole, or too deep, with the refusal `$addFields` gives (`the document the stage builds`).
 /// `$fill`, `$setWindowFields`, `$lookup` and `$graphLookup` add values that are each held
 /// to 16 MiB on their own, and two of them in one document make one that no collection could
 /// hold and no answer could carry; the document is checked as it is completed.
 pub fn check_built_document(doc: &Document, max: usize) -> Result<()> {
-    crate::expr::check_document_bytes(
-        "the document the stage builds",
-        crate::expr::document_bytes(doc),
-        max,
-    )
+    crate::expr::check_document("the document the stage builds", doc, max)
+}
+
+/// Write `value` at the dotted path `name` of `doc`, as `$setWindowFields` and `$fill` write it
+/// ([`path::set`]), refused before it is written where the names of the path and the value would
+/// together be too deep. A plain name is a single level more, which [`check_built_document`]
+/// finds in the document as it is completed.
+pub(crate) fn set_path(doc: &mut Document, name: &str, value: Bson) -> Result<()> {
+    if name.contains('.') {
+        let levels = path::segments(name).len() + crate::expr::extent(&value).levels;
+        crate::expr::check_levels("the document the stage builds", levels)?;
+    }
+    let nulls = path::set_and_count(doc, name, value)
+        .map_err(|e| Error::InvalidQuery(format!("cannot set {name:?}: {e}")))?;
+    // A position past the end of an array fills it up to there: a stage with an output for each
+    // of many arrays does not do that to the next one before the document is measured.
+    if nulls > 0 {
+        check_built_document(doc, crate::expr::MAX_ARRAY_BYTES)?;
+    }
+    Ok(())
 }
 
 /// Run a grouping stage over a whole input: the documents through a [`GroupState`] one after
@@ -3408,6 +3515,8 @@ impl<'a> GroupState<'a> {
             GroupKind::Group(Expr::Object(fields)) if fields.len() == 1 => {
                 let (name, expr) = &fields[0];
                 let value = expr.eval_field(scope)?.unwrap_or(Bson::Null);
+                let levels = crate::expr::extent(&value).levels + 1;
+                crate::expr::check_levels("the `_id` of a $group", levels)?;
                 let mut key = Document::new();
                 key.insert(name.clone(), value);
                 Ok(Bson::Document(key))
@@ -3642,12 +3751,17 @@ pub(crate) enum Ties {
 /// `$min` (or, with `max`, `$max`) taking one value: a null is skipped, and a value replaces
 /// the current one when it orders before (after) it, or equal to it under [`Ties::Last`]. The
 /// `$group` accumulators and the expression forms of the operators share it.
-pub(crate) fn keep_extreme(current: &mut Option<Bson>, value: Bson, max: bool, ties: Ties) {
-    if matches!(value, Bson::Null) {
+pub(crate) fn keep_extreme<T: std::borrow::Borrow<Bson>>(
+    current: &mut Option<T>,
+    value: T,
+    max: bool,
+    ties: Ties,
+) {
+    if matches!(value.borrow(), Bson::Null) {
         return;
     }
-    let ahead = |c: &Bson| {
-        let order = kimmy_core::cmp::canonical_cmp(&value, c);
+    let ahead = |c: &T| {
+        let order = kimmy_core::cmp::canonical_cmp(value.borrow(), c.borrow());
         match (max, ties) {
             (true, Ties::First) => order.is_gt(),
             (true, Ties::Last) => order.is_ge(),
@@ -3764,14 +3878,8 @@ static NULL: Bson = Bson::Null;
 /// does not join a local `1`, and `a.0.0` gives 1: q7s4i 417). Every other value is a key with
 /// the elements of the array it is.
 pub fn foreign_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
-    let rule = path::Rule {
-        mode: path::Mode::Filter,
-        on_ambiguous: path::OnAmbiguous::Ignore,
-        positions: path::Positions::Read,
-    };
-    let walked = path::walk_document(doc, field, rule).map(|walk| walk.values).unwrap_or_default();
     let mut out = Vec::new();
-    for (value, by_position) in walked {
+    for (value, by_position) in path::read_document(doc, field).values {
         out.push(value);
         if let Bson::Array(items) = value
             && !by_position
@@ -3791,15 +3899,10 @@ pub fn foreign_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> 
 /// local `[]` joins 2, 3 and 6). A local `[[]]` still meets a foreign `[]` through its element
 /// and a foreign `[[]]` as itself.
 pub fn local_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
-    let segments: Vec<&str> = field.split('.').collect();
-    let mut found = Vec::new();
-    if let Some((head, rest)) = segments.split_first()
-        && let Some(value) = doc.get(*head)
-    {
-        local_descend(value, rest, &mut found);
-    }
+    let rule = path::Rule { mode: path::Mode::Join, ..path::FILTER };
+    let walked = path::walk_document(doc, field, rule).unwrap_or_default();
     let mut out = Vec::new();
-    for value in found {
+    for (value, _) in walked.values {
         match value {
             Bson::Array(items) if items.is_empty() => out.push(&NULL),
             Bson::Array(items) => {
@@ -3810,36 +3913,6 @@ pub fn local_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
         }
     }
     out
-}
-
-fn local_descend<'a>(value: &'a Bson, segments: &[&str], out: &mut Vec<&'a Bson>) {
-    let Some((head, rest)) = segments.split_first() else {
-        out.push(value);
-        return;
-    };
-    match value {
-        Bson::Document(doc) => {
-            if let Some(next) = doc.get(*head) {
-                local_descend(next, rest, out);
-            }
-        }
-        Bson::Array(items) => {
-            if let Some(index) = path::read_position(head)
-                && let Some(item) = items.get(index)
-                && matches!(item, Bson::Document(_))
-            {
-                local_descend(item, rest, out);
-            }
-            for item in items {
-                if let Bson::Document(doc) = item
-                    && let Some(next) = doc.get(*head)
-                {
-                    local_descend(next, rest, out);
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// [`join_values`] for the links of a `$graphLookup`: a position is a run of digits, leading

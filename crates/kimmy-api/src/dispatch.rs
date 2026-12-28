@@ -62,12 +62,13 @@
 use kimmy_core::Epoch;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
 use kimmy_core::{
     Hlc, MAX_TOKEN_ORIGINS, NodeId, OpKind, OplogEntry, Origin, ResumeToken, Stamp, VersionVector,
 };
+use kimmy_query::budget::ExpressionMemory;
 use kimmy_storage::sync::{WindowEnd, coverage_up_to};
 use kimmy_storage::{ConflictReport, ResumeRefusal, ShownForDelivery};
 use serde_json::{Value, json};
@@ -75,6 +76,7 @@ use tracing::{debug, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::egress::EgressPolicy;
+use crate::event_filter::mark_not_evaluated;
 use crate::semantic::{
     BoundedSetCache, ResolvedSemantic, SEMANTIC_MATCH, VECTOR_CONFIG_CHANGED, VectorSetKey,
     decode_vector_entry, render_webhook_semantic_match, score_chunks,
@@ -2864,6 +2866,61 @@ fn envelope_overhead(subscription: &str) -> usize {
     envelope(subscription, &[]).len()
 }
 
+/// What a subscription's filter may take over the events of one batch: a tick. The dispatcher goes
+/// through its subscriptions one after another, and one whose filter took longer would keep the
+/// others from being looked at when they are due.
+const FILTER_TIME: Duration = TICK;
+
+/// A subscription's filter over one batch, with what is left of its time.
+struct BatchFilter<'a> {
+    filter: &'a crate::event_filter::EventFilter,
+    memory: &'a ExpressionMemory,
+    left: Duration,
+    subscription: &'a str,
+}
+
+/// What a filter says of an event.
+enum Judged {
+    Is(bool),
+    /// The time or the memory for one evaluation is not enough for this event: it is sent and
+    /// says so ([`mark_not_evaluated`]).
+    NotEvaluated,
+    /// The events before it have taken the time: the batch ends here, and the event is the first
+    /// of the next, which has all of it.
+    NextBatch,
+}
+
+impl BatchFilter<'_> {
+    /// `first` is whether nothing of the batch was judged before this event.
+    fn judge(&mut self, target: &crate::event_filter::EventTarget<'_>, first: bool) -> Judged {
+        let began = Instant::now();
+        let answer = {
+            let _deadline = kimmy_core::deadline::Deadline::scope(Some(self.left));
+            let _memory = self.memory.scope();
+            self.filter.matches_event(target)
+        };
+        self.left = self.left.saturating_sub(began.elapsed());
+        match answer {
+            Ok(matches) => Judged::Is(matches),
+            Err(kimmy_core::Error::DeadlineExceeded | kimmy_core::Error::MemoryBusy { .. })
+                if !first =>
+            {
+                Judged::NextBatch
+            }
+            Err(err) => {
+                warn!(
+                    subscription = self.subscription,
+                    operation = target.operation,
+                    error = %err,
+                    "a webhook's filter could not be evaluated for an event; the event is sent \
+                     without its document"
+                );
+                Judged::NotEvaluated
+            }
+        }
+    }
+}
+
 /// Choose the events that fit within `max_payload_bytes`, and render them.
 ///
 /// Returns the body and the stamps it covers — the stamps rather than the
@@ -2888,6 +2945,9 @@ fn envelope_overhead(subscription: &str) -> usize {
 /// `first` are the `invalidate`s that go in front of the batch, for either kind of receiver: the read-again a receiver
 /// that holds none is owed, or the notice of the span. They are counted in the payload, and the first change is sent
 /// whatever they leave of it (rule 2 asks `len() == ahead`, never `is_empty()`).
+///
+/// `memory` is what the filter's expressions hold is drawn from.
+///
 /// Optional context passed into [`assemble`] for evaluating semantic shadow oplog entries.
 struct SemanticAssemble<'a> {
     parent_meta: &'a kimmy_storage::CollectionMeta,
@@ -2904,8 +2964,15 @@ fn assemble(
     keeping: Option<&KeepingFrame>,
     first: Vec<Value>,
     semantic_ctx: Option<SemanticAssemble<'_>>,
+    memory: &ExpressionMemory,
 ) -> kimmy_storage::Result<Assembled> {
     let subscription = job.id.as_str();
+    let mut filter = job.filter.as_ref().map(|filter| BatchFilter {
+        filter,
+        memory,
+        left: FILTER_TIME,
+        subscription,
+    });
     let mut out = Assembled {
         events: first,
         stamps: Vec::new(),
@@ -2996,19 +3063,28 @@ fn assemble(
                 out.filtered += 1;
                 continue;
             };
-            if let Some(filter) = &job.filter
-                && !filter.matches_event(&crate::event_filter::EventTarget {
-                    operation: SEMANTIC_MATCH,
-                    doc_id: Some(&matched.source),
-                    document: Some(&parent_doc),
-                })
-            {
-                in_batch_seen.insert(set_key);
-                out.stamps.push(entry.stamp);
-                out.filtered += 1;
-                continue;
-            }
-            let candidate = render_webhook_semantic_match(
+            let judged = filter.as_mut().map_or(Judged::Is(true), |filter| {
+                filter.judge(
+                    &crate::event_filter::EventTarget {
+                        operation: SEMANTIC_MATCH,
+                        doc_id: Some(&matched.source),
+                        document: Some(&parent_doc),
+                    },
+                    out.stamps.is_empty(),
+                )
+            });
+            let not_evaluated = match judged {
+                Judged::Is(true) => false,
+                Judged::NotEvaluated => true,
+                Judged::NextBatch => break,
+                Judged::Is(false) => {
+                    in_batch_seen.insert(set_key);
+                    out.stamps.push(entry.stamp);
+                    out.filtered += 1;
+                    continue;
+                }
+            };
+            let mut candidate = render_webhook_semantic_match(
                 &event_id(entry),
                 &job.database,
                 &job.collection,
@@ -3017,6 +3093,9 @@ fn assemble(
                 entry.stamp.hlc,
                 None,
             );
+            if not_evaluated {
+                mark_not_evaluated(&mut candidate);
+            }
             let cost = candidate.to_string().len() + usize::from(!out.events.is_empty());
             if used + cost <= max_payload_bytes {
                 used += cost;
@@ -3099,7 +3178,8 @@ fn assemble(
         // Server-side `filter`: shared predicate with WebSocket `watch` so evaluation semantics
         // never diverge. Filtered-out entries still join `out.stamps` so progress/coverage
         // advances past them without sending an event (and without adding to H or `lowest`).
-        if let Some(filter) = &job.filter {
+        let mut not_evaluated = false;
+        if let Some(filter) = &mut filter {
             let (operation, document) = if entry.kind.is_document() {
                 let op = if keeping.is_some() {
                     shown.shown.as_ref().map_or_else(|| own_operation(entry.kind), |s| s.operation)
@@ -3119,24 +3199,33 @@ fn assemble(
             } else {
                 (own_operation(entry.kind), None)
             };
-            if !filter.matches_event(&crate::event_filter::EventTarget {
+            let target = crate::event_filter::EventTarget {
                 operation,
                 doc_id: entry.doc_id.as_ref(),
                 document,
-            }) {
-                out.stamps.push(entry.stamp);
-                out.filtered += 1;
-                continue;
+            };
+            match filter.judge(&target, out.stamps.is_empty()) {
+                Judged::Is(true) => {}
+                Judged::NotEvaluated => not_evaluated = true,
+                Judged::NextBatch => break,
+                Judged::Is(false) => {
+                    out.stamps.push(entry.stamp);
+                    out.filtered += 1;
+                    continue;
+                }
             }
         }
         // A loss entry is told by the owner whatever its origin (V6M2), as the event of its record: the same
         // `eventId` for every entry that carries it. What it reports is read here, at the delivery being planned.
         // The size judged below is the size of what is sent: for a keeping receiver, the document S2 showed.
-        let Some(candidate) =
+        let Some(mut candidate) =
             render_entry(entry, &job.database, &job.collection, &shown, job.keeps_token, false)
         else {
             continue;
         };
+        if not_evaluated {
+            mark_not_evaluated(&mut candidate);
+        }
         let cost = candidate.to_string().len() + usize::from(!out.events.is_empty());
         if used + cost <= max_payload_bytes {
             used += cost;
@@ -5309,6 +5398,7 @@ async fn dispatch_round_owned(
                     frame.as_ref(),
                     first,
                     semantic_ctx,
+                    state.aggregate_memory().expressions(),
                 ) {
                     Ok(assembled) => assembled,
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
@@ -7729,9 +7819,17 @@ pub(crate) mod tests {
             "premise: the whole event does not fit"
         );
 
-        let assembled =
-            assemble(&engine, &job, std::slice::from_ref(&told), cap, None, Vec::new(), None)
-                .unwrap();
+        let assembled = assemble(
+            &engine,
+            &job,
+            std::slice::from_ref(&told),
+            cap,
+            None,
+            Vec::new(),
+            None,
+            &ExpressionMemory::default(),
+        )
+        .unwrap();
 
         assert_eq!(assembled.events.len(), 1, "the event is sent, not skipped");
         assert_eq!(assembled.events[0]["imageOmitted"], true, "{}", assembled.events[0]);

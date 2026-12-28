@@ -6,6 +6,7 @@
 //! runs on [`crate::aggregate::GroupState`], with `$group`).
 
 use bson::{Bson, Document};
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result};
 
 use crate::aggregate::{Limits, Stage, as_document};
@@ -78,6 +79,7 @@ pub(crate) fn parse_unset(value: &Bson) -> Result<Stage> {
         }
     };
     for path in &paths {
+        check_path_names(path).map_err(|why| Error::InvalidQuery(format!("$unset: {why}")))?;
         if path.is_empty() || path.split('.').any(|seg| seg.is_empty() || seg.starts_with('$')) {
             return Err(Error::InvalidQuery(format!(
                 "$unset paths are field names whose parts are not empty and do not start with \

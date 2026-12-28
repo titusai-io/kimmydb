@@ -22,7 +22,12 @@ use kimmy_core::deadline;
 use kimmy_core::regex::{RegexMatch, RegexPattern};
 use kimmy_core::{Error, Result};
 
-use super::{Declared, Expr, MAX_STRING_BYTES, Op, Scope, check_string_len_within, type_name};
+use crate::budget::{doc_frame, heap_block, slots};
+
+use super::{
+    ArrayInHand, Declared, Expr, Extent, Holding, MAX_STRING_BYTES, Op, Scope,
+    check_string_len_within, type_name,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -149,6 +154,8 @@ impl StrExpr {
                 if nullish(&input) {
                     return Ok(Bson::Null);
                 }
+                let mut held = Holding::default();
+                held.hold(&input)?;
                 let Bson::String(input) = &input else {
                     return Err(Error::InvalidQuery(format!(
                         "{name} requires its input to be a string, got {} instead",
@@ -177,11 +184,12 @@ impl StrExpr {
             }
             StrExpr::Replace { all, input, find, replacement } => {
                 let name = if *all { "$replaceAll" } else { "$replaceOne" };
-                let values = [
-                    ("input", input.eval_in(scope)?),
-                    ("find", find.eval_in(scope)?),
-                    ("replacement", replacement.eval_in(scope)?),
-                ];
+                let mut held = Holding::default();
+                let mut values = ["input", "find", "replacement"].map(|what| (what, Bson::Null));
+                for (value, expr) in values.iter_mut().zip([input, find, replacement]) {
+                    value.1 = expr.eval_in(scope)?;
+                    held.hold(&value.1)?;
+                }
                 // Type errors come before the null answer, as the reference's do.
                 for (what, v) in &values {
                     if !nullish(v) && !matches!(v, Bson::String(_)) {
@@ -369,8 +377,11 @@ fn eval_regex(
         RegexKind::Find => Bson::Null,
         RegexKind::FindAll => Bson::Array(Vec::new()),
     };
+    let mut held = Holding::default();
     let input = input.eval_in(scope)?;
+    held.hold(&input)?;
     let regex = regex.eval_in(scope)?;
+    held.hold(&regex)?;
     let options = match options {
         Some(o) => o.eval_in(scope)?,
         None => Bson::Null,
@@ -400,7 +411,10 @@ fn eval_regex(
     Ok(match kind {
         RegexKind::Match => Bson::Boolean(pattern.is_match(text)),
         RegexKind::Find => match pattern.first_match(text) {
-            Some(m) => match_document(text, &m, text[..m.start].chars().count()),
+            // A group can match all of the text, and a pattern has room for many.
+            Some(m) => super::held::made(match_extent(text, &m).held(), || {
+                match_document(text, &m, text[..m.start].chars().count())
+            })?,
             None => Bson::Null,
         },
         RegexKind::FindAll => find_all_documents(pattern, text, FIND_ALL_MAX_BYTES)?,
@@ -424,6 +438,7 @@ pub(super) fn find_all_documents(
 ) -> Result<Bson> {
     let mut found = Vec::new();
     let mut bytes = 0usize;
+    let mut budget = ArrayInHand::new("the $regexFindAll output", usize::MAX);
     // The match last seen: its byte offset and its code point index.
     let (mut at_byte, mut at_cp) = (0usize, 0usize);
     pattern.try_for_each_match(text, |m| {
@@ -442,10 +457,25 @@ pub(super) fn find_all_documents(
                 remedy: "match a narrower pattern, or $limit or $substrBytes the input",
             });
         }
+        budget.add_extent(match_extent(text, m))?;
         found.push(match_document(text, m, at_cp));
         Ok(())
     })?;
-    Ok(Bson::Array(found))
+    budget.done(found)
+}
+
+/// What the document `{match, idx, captures}` of a match takes, before it is made.
+fn match_extent(text: &str, m: &RegexMatch) -> Extent {
+    let captured = |(a, b): (usize, usize)| heap_block(b - a);
+    let groups = m.groups.iter().flatten().map(|&g| captured(g)).fold(0, usize::saturating_add);
+    let names = heap_block("match".len()) + heap_block("idx".len()) + heap_block("captures".len());
+    Extent {
+        bytes: match_bytes(text, m, 0),
+        levels: 2,
+        heap: groups
+            .saturating_add(heap_block(m.end - m.start))
+            .saturating_add(doc_frame(3) + names + slots(m.groups.len())),
+    }
 }
 
 /// What the match is as an element of the answer's array, in BSON bytes: the

@@ -71,24 +71,29 @@
 mod arrayacc;
 mod dates;
 mod docops;
+pub(crate) mod held;
 mod math;
 pub(crate) mod random;
 pub(crate) mod sizes;
 mod strings;
 mod trig;
+pub(crate) mod turns;
 mod tz;
 mod values;
 
 pub(crate) use dates::{add_to_date, is_date_unit, unit_millis};
 pub(crate) use sizes::{
-    ArrayBudget, DocBudget, HeldArray, MAX_ARRAY_BYTES, MAX_STRING_BYTES, array_bytes, bson_bytes,
-    check_array_bytes, check_array_within, check_document_bytes, check_string_len_within,
-    document_bytes,
+    ArrayBudget, DocBudget, Extent, HeldArray, MAX_ARRAY_BYTES, MAX_STRING_BYTES, array_bytes,
+    bson_bytes, check_array_bytes, check_document, check_document_bytes, check_levels,
+    check_string_len_within, document_bytes, extent,
 };
 
 pub(crate) use docops::{merge_budget, merge_into};
+pub use held::Holding;
+pub(crate) use held::{ArrayInHand, DocInHand};
 pub(crate) use random::unit as random_draw;
 
+use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 
 use bson::{Bson, Document};
@@ -487,6 +492,45 @@ impl Op {
     fn is_lazy(self) -> bool {
         matches!(self, Op::Cond | Op::IfNull | Op::And | Op::Or | Op::Literal)
     }
+
+    /// Whether the operator only looks at its operands, or takes a part of one of them: they are
+    /// read where they are ([`Expr::place`]), and are not copied for it.
+    fn only_reads(self) -> bool {
+        matches!(
+            self,
+            Op::Eq
+                | Op::Ne
+                | Op::Gt
+                | Op::Gte
+                | Op::Lt
+                | Op::Lte
+                | Op::Cmp
+                | Op::Not
+                | Op::StrLenCp
+                | Op::StrLenBytes
+                | Op::Size
+                | Op::ArrayElemAt
+                | Op::First
+                | Op::Last
+                | Op::Slice
+                | Op::In
+                | Op::IndexOfArray
+                | Op::IsArray
+                | Op::SetEquals
+                | Op::SetIsSubset
+                | Op::AnyElementTrue
+                | Op::AllElementsTrue
+                | Op::IsNumber
+                | Op::BinarySize
+                | Op::BsonSize
+        )
+    }
+
+    /// Whether the operator copies members of its operands and does not count the copies as it
+    /// makes them ([`held::operands`]): the sets, which are at most as large as the operands.
+    fn copies(self) -> bool {
+        matches!(self, Op::SetUnion | Op::SetIntersection | Op::SetDifference)
+    }
 }
 
 /// The type a `$convert` produces.
@@ -628,8 +672,9 @@ pub enum Expr {
         on_error: Option<Box<Expr>>,
         on_null: Option<Box<Expr>>,
     },
-    /// `{$let: {vars: {name: <expr>, ...}, in: <expr>}}`.
-    Let { vars: Vec<(String, Expr)>, body: Box<Expr> },
+    /// `{$let: {vars: {name: <expr>, ...}, in: <expr>}}`, and for each variable whether the body
+    /// has one place that reads it and is evaluated once, or none ([`Declared::reads`]).
+    Let { vars: Vec<(String, Expr)>, once: Vec<bool>, body: Box<Expr> },
     /// `{$filter: {input: <expr>, as: "name", cond: <expr>, limit: <expr>}}`.
     Filter { input: Box<Expr>, as_name: String, cond: Box<Expr>, limit: Option<Box<Expr>> },
     /// `{$map: {input: <expr>, as: "name", in: <expr>}}`.
@@ -705,7 +750,49 @@ enum Frame<'a> {
 struct Needed<'a> {
     name: &'a str,
     expr: &'a Expr,
-    value: std::cell::OnceCell<Bson>,
+    /// The body has one place that reads it, and comes to that once at most: its value goes to
+    /// the reader and is not kept, so that many large variables are not in hand together.
+    once: bool,
+    value: std::cell::OnceCell<(Bson, Holding)>,
+}
+
+/// What a name is bound to in a [`Scope`].
+enum Bound<'a> {
+    Value(&'a Bson),
+    /// A variable of a `$let`, and the scope around that.
+    Needed(&'a Needed<'a>, &'a Scope<'a>),
+}
+
+impl<'a> Bound<'a> {
+    /// The value, evaluated now if it is a variable that nothing has read, and kept.
+    fn value(self) -> Result<&'a Bson> {
+        let (variable, enclosing) = match self {
+            Bound::Value(value) => return Ok(value),
+            Bound::Needed(variable, enclosing) => (variable, enclosing),
+        };
+        if let Some((value, _)) = variable.value.get() {
+            return Ok(value);
+        }
+        let value = variable.make(enclosing)?;
+        let mut held = Holding::default();
+        held.hold(&value)?;
+        Ok(&variable.value.get_or_init(|| (value, held)).0)
+    }
+}
+
+impl Needed<'_> {
+    /// Evaluate the variable in the scope around its `$let`.
+    fn make(&self, enclosing: &Scope<'_>) -> Result<Bson> {
+        #[cfg(test)]
+        NEEDED_EVALUATIONS.with(|n| n.set(n.get() + 1));
+        // The variable is evaluated here, on top of the stack that read it, so a
+        // variable read deep in a body that is itself deep stands on both. Each
+        // is bounded by the 128 levels a request body may nest, but their sum is
+        // not, and a chain of variables each read through the one before sums
+        // them again (ADR-219): the stack grows onto the heap when it runs low,
+        // so no request is refused for it and none can find the end of a worker's.
+        stacker::maybe_grow(NEEDED_RED_ZONE, NEEDED_STACK_SEGMENT, || self.expr.eval_in(enclosing))
+    }
 }
 
 /// The size of a frame past which its names are kept in order and bisected, so
@@ -749,6 +836,13 @@ impl<'a> Scope<'a> {
         self.root
     }
 
+    /// The document `$$ROOT` or `$$CURRENT` names. `$$ROOT` is the top document inside a
+    /// `$redact` level below the top; every other place it is the document, as `$$CURRENT`
+    /// always is.
+    fn system(&self, name: &str) -> &'a Document {
+        if name == "ROOT" { self.top.unwrap_or(self.root) } else { self.root }
+    }
+
     fn nested<'b>(&'b self, bindings: &'b [Binding<'b>]) -> Scope<'b> {
         Scope {
             root: self.root,
@@ -786,6 +880,11 @@ impl<'a> Scope<'a> {
     /// frame binds it; `Some(Err(_))` when a variable bound by need fails to
     /// evaluate, which is the failure of the expression that read it.
     fn get(&self, name: &str) -> Option<Result<&'a Bson>> {
+        self.find(name).map(Bound::value)
+    }
+
+    /// What `name` is bound to, in the innermost frame that binds it.
+    fn find(&self, name: &str) -> Option<Bound<'a>> {
         let compared = |bound: &str| {
             #[cfg(test)]
             FRAME_COMPARISONS.with(|n| n.set(n.get() + 1));
@@ -795,7 +894,7 @@ impl<'a> Scope<'a> {
             Frame::Values(bindings) => {
                 // Only a `$let`'s frame can be large, and it is bound by need.
                 let at = bindings.iter().rposition(|(bound, _)| compared(bound).is_eq());
-                at.map(|at| Ok(bindings[at].1))
+                at.map(|at| Bound::Value(bindings[at].1))
             }
             Frame::Needed(needed) => {
                 let at = if self.sorted {
@@ -803,41 +902,23 @@ impl<'a> Scope<'a> {
                 } else {
                     needed.iter().rposition(|n| compared(n.name).is_eq())
                 };
-                at.map(|at| self.need(&needed[at]))
+                let around = || self.parent.expect("a `$let` frame has the scope around it");
+                at.map(|at| Bound::Needed(&needed[at], around()))
             }
         };
-        found.or_else(|| self.parent.and_then(|parent| parent.get(name)))
-    }
-
-    /// A variable bound by need: its value, evaluated on the first read in the
-    /// scope around the `$let` (this frame's parent) and kept.
-    fn need(&self, variable: &'a Needed<'a>) -> Result<&'a Bson> {
-        if let Some(value) = variable.value.get() {
-            return Ok(value);
-        }
-        let enclosing = self.parent.expect("a `$let` frame has the scope around it");
-        #[cfg(test)]
-        NEEDED_EVALUATIONS.with(|n| n.set(n.get() + 1));
-        // The variable is evaluated here, on top of the stack that read it, so a
-        // variable read deep in a body that is itself deep stands on both. Each
-        // is bounded by the 128 levels a request body may nest, but their sum is
-        // not, and a chain of variables each read through the one before sums
-        // them again (ADR-219): the stack grows onto the heap when it runs low,
-        // so no request is refused for it and none can find the end of a worker's.
-        let value = stacker::maybe_grow(NEEDED_RED_ZONE, NEEDED_STACK_SEGMENT, || {
-            variable.expr.eval_in(enclosing)
-        })?;
-        Ok(variable.value.get_or_init(|| value))
+        found.or_else(|| self.parent.and_then(|parent| parent.find(name)))
     }
 }
 
 /// The stack a variable's evaluation must find left when it begins, or the stack
-/// grows first: the most one evaluation may use between two such checks. The
-/// deepest eager `$let` measured under 128 KiB in a release build (a request body
-/// is held to 128 levels of nesting), so this is twice that. A debug build's
-/// frames are about ten times larger, so its margin is the same in proportion.
+/// grows first: the most one evaluation may use between two such checks. That is an
+/// expression as deep as a request may nest (128 levels) over a value as deep as a
+/// query may build ([`kimmy_core::limits::MAX_QUERY_LEVELS`]), which is counted,
+/// copied and dropped by recursion. The deepest measured 300 KiB in a release build
+/// and 1.2 MiB in a debug build, whose frames are larger, so each has over half as
+/// much again to spare.
 #[cfg(not(debug_assertions))]
-const NEEDED_RED_ZONE: usize = 256 * 1024;
+const NEEDED_RED_ZONE: usize = 512 * 1024;
 #[cfg(debug_assertions)]
 const NEEDED_RED_ZONE: usize = 2 * 1024 * 1024;
 
@@ -1013,37 +1094,53 @@ impl Drop for RequestClock {
 }
 
 /// The lexical environment of a parse: the names in scope, innermost last, and
-/// how many bindings of each are in scope, so that asking whether a name is
+/// where each name was bound last, so that asking whether a name is
 /// bound is one hash lookup and not a walk of everything bound (ADR-105). A
 /// `$let` with thousands of variables, each read once, was quadratic here, on
 /// the request thread, where the request timeout cannot interrupt it.
 ///
-/// A name bound again by an inner construct is counted twice, so leaving the
+/// A binding remembers the one it hides, so leaving the
 /// inner one leaves the outer one bound, which is what shadowing is.
 struct Declared {
-    stack: Vec<std::rc::Rc<str>>,
+    stack: Vec<Binder>,
     bound: BoundNames,
+    /// How many names were in scope where the innermost body began that is evaluated for each
+    /// element of an array: what reads one of them there reads it again and again.
+    repeated: usize,
     /// Parsing a `$redact` expression, where `$$DESCEND`, `$$PRUNE` and `$$KEEP` exist.
     redact: bool,
 }
 
-/// How many enclosing bindings each name has; the one thing a lookup consults.
+/// One name in scope.
+struct Binder {
+    name: std::rc::Rc<str>,
+    /// The place in the stack of the binding of the same name that this one hides.
+    hides: Option<usize>,
+    /// How many places read it, two for one that is evaluated for each element of an array.
+    reads: usize,
+}
+
+/// Where in the stack each name is bound last; the one thing a lookup consults.
 #[derive(Default)]
 struct BoundNames(std::collections::HashMap<std::rc::Rc<str>, usize>);
 
 impl BoundNames {
     /// One probe.
-    fn contains(&self, name: &str) -> bool {
+    fn place(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
         LOOKUPS.with(|n| n.set(n.get() + 1));
-        self.0.contains_key(name)
+        self.0.get(name).copied()
     }
 }
 
 impl Declared {
     fn new(vars: &[String]) -> Self {
-        let mut declared =
-            Declared { stack: Vec::new(), bound: BoundNames::default(), redact: false };
+        let mut declared = Declared {
+            stack: Vec::new(),
+            bound: BoundNames::default(),
+            repeated: 0,
+            redact: false,
+        };
         for name in vars {
             declared.push(name);
         }
@@ -1056,26 +1153,26 @@ impl Declared {
 
     fn push(&mut self, name: &str) {
         let name: std::rc::Rc<str> = name.into();
-        self.stack.push(std::rc::Rc::clone(&name));
-        *self.bound.0.entry(name).or_insert(0) += 1;
+        let hides = self.bound.0.insert(std::rc::Rc::clone(&name), self.stack.len());
+        self.stack.push(Binder { name, hides, reads: 0 });
     }
 
     /// Leave every binding made since the scope was `depth` deep.
     fn truncate(&mut self, depth: usize) {
         while self.stack.len() > depth {
-            let name = self.stack.pop().expect("longer than depth");
-            if let Some(count) = self.bound.0.get_mut(&*name) {
-                *count -= 1;
-                if *count == 0 {
-                    self.bound.0.remove(&name);
-                }
-            }
+            let Binder { name, hides, .. } = self.stack.pop().expect("longer than depth");
+            match hides {
+                Some(outer) => self.bound.0.insert(name, outer),
+                None => self.bound.0.remove(&name),
+            };
         }
     }
 
-    /// Whether `name` is bound by an enclosing construct. One probe.
-    fn binds(&self, name: &str) -> bool {
-        self.bound.contains(name)
+    /// Whether `name`, which is read here, is bound by an enclosing construct. One probe.
+    fn reads(&mut self, name: &str) -> bool {
+        let Some(place) = self.bound.place(name) else { return false };
+        self.stack[place].reads += if place < self.repeated { 2 } else { 1 };
+        true
     }
 }
 
@@ -1145,7 +1242,7 @@ impl Expr {
                     || on_error.as_ref().is_some_and(|e| e.reads_document())
                     || on_null.as_ref().is_some_and(|e| e.reads_document())
             }
-            Expr::Let { vars, body } => {
+            Expr::Let { vars, body, .. } => {
                 vars.iter().any(|(_, e)| e.reads_document()) || body.reads_document()
             }
             Expr::Filter { input, cond, limit, .. } => {
@@ -1222,7 +1319,7 @@ impl Expr {
                     || on_error.as_ref().is_some_and(|e| e.reads_variable(names))
                     || on_null.as_ref().is_some_and(|e| e.reads_variable(names))
             }
-            Expr::Let { vars, body } => {
+            Expr::Let { vars, body, .. } => {
                 vars.iter().any(|(_, e)| e.reads_variable(names)) || body.reads_variable(names)
             }
             Expr::Filter { input, cond, limit, .. } => {
@@ -1272,7 +1369,7 @@ impl Expr {
                     || on_error.as_ref().is_some_and(|e| e.draws_random())
                     || on_null.as_ref().is_some_and(|e| e.draws_random())
             }
-            Expr::Let { vars, body } => {
+            Expr::Let { vars, body, .. } => {
                 vars.iter().any(|(_, e)| e.draws_random()) || body.draws_random()
             }
             Expr::Filter { input, cond, limit, .. } => {
@@ -1322,7 +1419,7 @@ impl Expr {
                     && on_error.as_ref().is_none_or(|e| e.reads_only_id())
                     && on_null.as_ref().is_none_or(|e| e.reads_only_id())
             }
-            Expr::Let { vars, body } => {
+            Expr::Let { vars, body, .. } => {
                 vars.iter().all(|(_, e)| e.reads_only_id()) && body.reads_only_id()
             }
             Expr::Filter { input, cond, limit, .. } => {
@@ -1403,7 +1500,7 @@ impl Expr {
                 }
                 Ok(())
             }
-            Expr::Let { vars, body } => {
+            Expr::Let { vars, body, .. } => {
                 for (_, e) in vars {
                     e.check_complexity(max_depth, max_nodes, next, nodes)?;
                 }
@@ -1513,7 +1610,7 @@ impl Expr {
     /// called `$ROOT` — which is what a naive reading does — would silently
     /// yield null in every row, and a typo in `$$this` deserves the same
     /// refusal as a typo in an operator name.
-    fn parse_variable(spec: &str, declared: &Declared) -> Result<Self> {
+    fn parse_variable(spec: &str, declared: &mut Declared) -> Result<Self> {
         let (name, path) = match spec.split_once('.') {
             Some((name, path)) => (name, Some(path)),
             None => (spec, None),
@@ -1523,6 +1620,9 @@ impl Expr {
         }
         if path.is_some_and(str::is_empty) {
             return Err(Error::InvalidQuery(format!("$${name}. needs a field path after the dot")));
+        }
+        if let Some(Err(why)) = path.map(kimmy_core::limits::check_path_names) {
+            return Err(Error::InvalidQuery(format!("the path of a variable: {why}")));
         }
         // `$$NOW` is the request's date, read once when the pipeline is parsed
         // (`RequestClock`), and `$$REMOVE` drops the field it is the value of
@@ -1556,7 +1656,7 @@ impl Expr {
             }
             return Ok(Expr::Literal(Bson::String(answer.to_string())));
         }
-        if !SYSTEM_VARIABLES.contains(&name) && !declared.binds(name) {
+        if !SYSTEM_VARIABLES.contains(&name) && !declared.reads(name) {
             // Collecting free variables: a lowercase name nothing binds is the
             // answer, not an error. An uppercase one is a system variable this
             // build does not have, and is refused below as ever.
@@ -1809,18 +1909,21 @@ impl Expr {
         }
     }
 
-    /// Parse `body` with `names` bound, and unbind them after.
-    fn parse_scoped<'n>(
+    /// Parse `body`, which is evaluated for each element of an array, with `names` bound, and
+    /// unbind them after.
+    fn parse_repeated<'n>(
         body: &Bson,
         names: impl IntoIterator<Item = &'n str>,
         declared: &mut Declared,
     ) -> Result<Self> {
         let depth = declared.depth();
+        let around = std::mem::replace(&mut declared.repeated, depth);
         for name in names {
             declared.push(name);
         }
         let parsed = Self::parse_in(body, declared);
         declared.truncate(depth);
+        declared.repeated = around;
         parsed
     }
 
@@ -1844,8 +1947,12 @@ impl Expr {
         // The values are parsed before the names are declared, so a value
         // cannot see its sibling — the same rule evaluation follows.
         let vars = Self::parse_bindings_in(raw_vars, declared)?;
-        let body = Self::parse_scoped(body, vars.iter().map(|(n, _)| n.as_str()), declared)?;
-        Ok(Expr::Let { vars, body: Box::new(body) })
+        let depth = declared.depth();
+        vars.iter().for_each(|(name, _)| declared.push(name));
+        let body = Self::parse_in(body, declared);
+        let once = declared.stack[depth..].iter().map(|variable| variable.reads <= 1).collect();
+        declared.truncate(depth);
+        Ok(Expr::Let { vars, once, body: Box::new(body?) })
     }
 
     fn parse_filter(raw: &Bson, declared: &mut Declared) -> Result<Self> {
@@ -1857,7 +1964,7 @@ impl Expr {
         };
         let as_name = Self::as_name("$filter", spec)?;
         let cond = Self::required("$filter", spec, "cond")?;
-        let cond = Self::parse_scoped(cond, [as_name.as_str()], declared)?;
+        let cond = Self::parse_repeated(cond, [as_name.as_str()], declared)?;
         Ok(Expr::Filter { input: Box::new(input), as_name, cond: Box::new(cond), limit })
     }
 
@@ -1866,7 +1973,7 @@ impl Expr {
         let input = Self::parse_in(Self::required("$map", spec, "input")?, declared)?;
         let as_name = Self::as_name("$map", spec)?;
         let body = Self::required("$map", spec, "in")?;
-        let body = Self::parse_scoped(body, [as_name.as_str()], declared)?;
+        let body = Self::parse_repeated(body, [as_name.as_str()], declared)?;
         Ok(Expr::Map { input: Box::new(input), as_name, body: Box::new(body) })
     }
 
@@ -1959,7 +2066,7 @@ impl Expr {
         let input = Self::parse_in(Self::required("$reduce", spec, "input")?, declared)?;
         let initial = Self::parse_in(Self::required("$reduce", spec, "initialValue")?, declared)?;
         let body = Self::required("$reduce", spec, "in")?;
-        let body = Self::parse_scoped(body, ["value", "this"], declared)?;
+        let body = Self::parse_repeated(body, ["value", "this"], declared)?;
         Ok(Expr::Reduce {
             input: Box::new(input),
             initial: Box::new(initial),
@@ -2047,15 +2154,18 @@ impl Expr {
     /// (ADR-219).
     fn with_let_frame<T>(
         vars: &[(String, Expr)],
+        once: &[bool],
         body: &Expr,
         scope: &Scope<'_>,
         run: impl FnOnce(&Expr, &Scope<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut frame: Vec<Needed<'_>> = vars
             .iter()
-            .map(|(name, expr)| Needed {
+            .zip(once)
+            .map(|((name, expr), &once)| Needed {
                 name: name.as_str(),
                 expr,
+                once,
                 value: std::cell::OnceCell::new(),
             })
             .collect();
@@ -2071,6 +2181,7 @@ impl Expr {
     /// nothing, or an `$cond`, `$switch` or `$let` whose chosen result is, and the field
     /// is then left out (ADR-253, ADR-263). Anywhere else a missing value reads as null.
     pub fn eval_field(&self, scope: &Scope<'_>) -> Result<Option<Bson>> {
+        held::next_expression();
         match self {
             Expr::Var { name, path } => eval_variable_opt(name, path.as_deref(), scope),
             // A field path that finds nothing is a missing value, so the field is left out
@@ -2101,8 +2212,8 @@ impl Expr {
                     )),
                 }
             }
-            Expr::Let { vars, body } => {
-                Self::with_let_frame(vars, body, scope, |body, scope| body.eval_field(scope))
+            Expr::Let { vars, once, body } => {
+                Self::with_let_frame(vars, once, body, scope, |body, scope| body.eval_field(scope))
             }
             // An absent field read by `$getField` is left out, not written null.
             Expr::Doc(d) => d.eval_opt(scope),
@@ -2115,14 +2226,55 @@ impl Expr {
     /// An explicit `null` is a value. This is how `$push`, `$addToSet`, `$first`, `$last`
     /// and `$shift` tell a missing field from a null one.
     pub fn eval_present(&self, scope: &Scope<'_>) -> Result<Option<Bson>> {
+        held::next_expression();
         match self {
             Expr::Field(p) => Ok(field_path(scope.root, p)),
             other => other.eval_field(scope),
         }
     }
 
+    /// The value where it is, for whoever only reads it: a constant, a field of the document or
+    /// of a variable, and the first of an `$ifNull` that is there. A missing one reads as null, as
+    /// in [`Self::eval_in`]. `None` for what has to be made, which a path through an array is.
+    fn place<'s>(&'s self, scope: &'s Scope<'_>) -> Result<Option<&'s Bson>> {
+        match self {
+            Expr::Literal(value) => Ok(Some(value)),
+            Expr::Field(path) => Ok(field_place(scope.root, path)),
+            Expr::Var { name, path } if SYSTEM_VARIABLES.contains(&name.as_str()) => {
+                Ok(path.as_deref().and_then(|path| field_place(scope.system(name), path)))
+            }
+            Expr::Var { name, path } => {
+                let value = match scope.find(name) {
+                    // Its value goes to the one that reads it; and an unbound name is an error.
+                    Some(Bound::Needed(Needed { once: true, .. }, _)) | None => return Ok(None),
+                    Some(bound) => bound.value()?,
+                };
+                Ok(match (value, path) {
+                    (value, None) => Some(value),
+                    (Bson::Document(doc), Some(path)) => field_place(doc, path),
+                    (Bson::Array(_), Some(_)) => None,
+                    (_, Some(_)) => Some(&NOTHING),
+                })
+            }
+            Expr::Op(Op::Literal, args) => args[0].place(scope),
+            Expr::Op(Op::IfNull, args) => {
+                deadline::tick()?;
+                let mut first = None;
+                for arg in args {
+                    first = arg.place(scope)?;
+                    if !matches!(first, Some(Bson::Null | Bson::Undefined)) {
+                        break;
+                    }
+                }
+                Ok(first)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Resolve in a scope that may already bind variables.
     pub fn eval_in(&self, scope: &Scope<'_>) -> Result<Bson> {
+        held::next_expression();
         // One tick for every node that is an operation: an operator (both arms, `$and`, `$or`
         // and `$cond` among them, which are lazy), `$sortArray`, `$zip`, the string forms, the
         // N accumulators, the dates, `$convert`, `$let`, the document operators and the
@@ -2143,14 +2295,14 @@ impl Expr {
             // that fails fails the array, with its own error, which is a
             // value error like any other and may be held by `$and`/`$or`.
             Expr::Array(items) => {
-                let mut budget = ArrayBudget::new("the array literal", MAX_ARRAY_BYTES);
+                let mut budget = ArrayInHand::new("the array literal", MAX_ARRAY_BYTES);
                 let mut out = Vec::with_capacity(items.len());
                 for e in items {
                     let value = e.eval_in(scope)?;
                     budget.add(&value)?;
                     out.push(value);
                 }
-                Ok(Bson::Array(out))
+                budget.done(out)
             }
             Expr::Switch { branches, default } => {
                 for (case, then) in branches {
@@ -2183,13 +2335,16 @@ impl Expr {
                 match convert(&value, *to) {
                     Ok(converted) => Ok(converted),
                     Err(e) => match on_error {
-                        Some(fallback) => fallback.eval_in(scope),
+                        Some(fallback) => {
+                            drop(value);
+                            fallback.eval_in(scope)
+                        }
                         None => Err(e),
                     },
                 }
             }
-            Expr::Let { vars, body } => {
-                Self::with_let_frame(vars, body, scope, |body, scope| body.eval_in(scope))
+            Expr::Let { vars, once, body } => {
+                Self::with_let_frame(vars, once, body, scope, |body, scope| body.eval_in(scope))
             }
             Expr::Filter { input, as_name, cond, limit } => {
                 eval_filter(input, as_name, cond, limit.as_deref(), scope)
@@ -2197,20 +2352,25 @@ impl Expr {
             Expr::Map { input, as_name, body } => eval_map(input, as_name, body, scope),
             Expr::Reduce { input, initial, body } => eval_reduce(input, initial, body, scope),
             Expr::SortArray { input, order } => {
-                let Some(items) = iteration_input("$sortArray", input.eval_in(scope)?)? else {
+                let Some(items) = iteration_input("$sortArray", input, scope)? else {
                     return Ok(Bson::Null);
                 };
+                let items = items.made();
                 // The sort is a comparison of every element, nested ones included.
                 charge_elements(&items)?;
-                Ok(Bson::Array(sort_array(items, order)))
+                sort_array(items, order).map(Bson::Array)
             }
             Expr::Zip { inputs, longest, defaults } => {
                 eval_zip(inputs, *longest, defaults.as_deref(), scope)
             }
             Expr::Op(op, args) if op.is_lazy() => eval_lazy(*op, args, scope),
+            Expr::Op(op, args) if op.only_reads() => {
+                let (mut values, _held) = held::read_operands(args, scope, false)?;
+                eval_reading(*op, &mut values)
+            }
             Expr::Op(op, args) => {
-                let values = args.iter().map(|a| a.eval_in(scope)).collect::<Result<Vec<_>>>()?;
-                eval_op(*op, &values)
+                let (mut values, mut held) = held::operands(args, scope, op.copies())?;
+                eval_op(*op, &mut values, &mut held)
             }
         }
     }
@@ -2271,6 +2431,31 @@ fn field_path_segments(doc: &Document, segs: &[&str]) -> Option<Bson> {
     }
 }
 
+/// What a missing value reads as.
+static NOTHING: Bson = Bson::Null;
+
+/// The value of [`field_path`] where it is in `doc`, a missing one as null; `None` where the path
+/// goes through an array, which makes one of what it finds.
+fn field_place<'d>(mut doc: &'d Document, path: &str) -> Option<&'d Bson> {
+    let (mut head, mut rest) = match path.split_once('.') {
+        None => return Some(doc.get(path).unwrap_or(&NOTHING)),
+        Some((head, rest)) => (head, Some(rest)),
+    };
+    loop {
+        let Some(value) = doc.get(head) else { return Some(&NOTHING) };
+        let Some(behind) = rest else { return Some(value) };
+        doc = match value {
+            Bson::Document(inner) => inner,
+            Bson::Array(_) => return None,
+            _ => return Some(&NOTHING),
+        };
+        (head, rest) = match behind.split_once('.') {
+            None => (behind, None),
+            Some((head, rest)) => (head, Some(rest)),
+        };
+    }
+}
+
 /// The rest of a path applied to each document element of an array crossed
 /// midway — the one rule in [`field_path`] that produces an array.
 fn fan_out(items: &[Bson], rest: &[&str]) -> Vec<Bson> {
@@ -2313,24 +2498,29 @@ fn eval_variable_opt(name: &str, path: Option<&str>, scope: &Scope<'_>) -> Resul
         return Ok(None);
     }
     if SYSTEM_VARIABLES.contains(&name) {
-        // `$$ROOT` is the top document inside a `$redact` level below the top; every
-        // other place it is the document, as `$$CURRENT` always is.
-        let doc = if name == "ROOT" { scope.top.unwrap_or(scope.root) } else { scope.root };
+        let doc = scope.system(name);
         return Ok(match path {
             None => Some(Bson::Document(doc.clone())),
             // `$$ROOT.items.sku` is `$items.sku` spelled out.
             Some(p) => field_path(doc, p),
         });
     }
-    let Some(value) = scope.get(name) else {
+    let value = match scope.find(name) {
         // Parsing declares every name before reading its body, so this is a
         // caller evaluating with fewer bindings than it parsed with: a bug,
         // which an `$or` with a true argument must not hide (ADR-211).
-        return Err(Error::Internal(format!("variable $${name} is not bound")));
+        None => return Err(Error::Internal(format!("variable $${name} is not bound"))),
+        Some(Bound::Needed(variable, enclosing)) if variable.once => {
+            let value = variable.make(enclosing)?;
+            let Some(path) = path else { return Ok(Some(value)) };
+            let mut held = Holding::default();
+            held.hold(&value)?;
+            return Ok(value_path(&value, path));
+        }
+        Some(bound) => bound.value()?,
     };
-    let value = value?;
     Ok(match path {
-        None => Some(value.clone()),
+        None => Some(held::copy_of(value)?),
         Some(p) => value_path(value, p),
     })
 }
@@ -2460,14 +2650,74 @@ fn decide<T>(
 /// The array an iteration operator walks, or `None` when the input is null
 /// and the whole result should be. A non-array is refused: `$map` over a
 /// string has no meaning, and returning null would hide the type error.
-fn iteration_input(op: &str, value: Bson) -> Result<Option<Vec<Bson>>> {
-    match value {
+fn iteration_input<'s>(
+    op: &str,
+    input: &'s Expr,
+    scope: &'s Scope<'_>,
+) -> Result<Option<Items<'s>>> {
+    let not_an_array = |found: &Bson| {
+        let found = type_name(found);
+        Error::InvalidQuery(format!("{op} needs an array as its input, found {found}"))
+    };
+    if let Some(value) = input.place(scope)? {
+        return match value {
+            Bson::Null | Bson::Undefined => Ok(None),
+            Bson::Array(items) => Ok(Some(Items::Here(items))),
+            other => Err(not_an_array(other)),
+        };
+    }
+    match input.eval_in(scope)? {
         Bson::Null | Bson::Undefined => Ok(None),
-        Bson::Array(items) => Ok(Some(items)),
-        other => Err(Error::InvalidQuery(format!(
-            "{op} needs an array as its input, found {}",
-            type_name(&other)
-        ))),
+        Bson::Array(items) => Ok(Some(Items::Made(items))),
+        other => Err(not_an_array(&other)),
+    }
+}
+
+/// The elements an iteration goes over: where they are, or made for it.
+enum Items<'s> {
+    Here(&'s [Bson]),
+    Made(Vec<Bson>),
+}
+
+impl Items<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Items::Here(items) => items.len(),
+            Items::Made(items) => items.len(),
+        }
+    }
+
+    fn made(self) -> Vec<Bson> {
+        match self {
+            Items::Here(items) => items.to_vec(),
+            Items::Made(items) => items,
+        }
+    }
+
+    /// What was made is in hand while its elements are gone over.
+    fn hold(&self) -> Result<Holding> {
+        let mut held = Holding::default();
+        if let Items::Made(items) = self {
+            held.hold_all(items)?;
+        }
+        Ok(held)
+    }
+
+    /// Give `step` each element, with a look at the deadline before it. One that was made is
+    /// dropped when its step is done.
+    fn each(self, mut step: impl FnMut(&Bson) -> Result<()>) -> Result<()> {
+        // The thread's shared count (ADR-266): an iteration operator is evaluated for
+        // each document, often over a few elements, and a nested one multiplies.
+        match self {
+            Items::Here(items) => items.iter().try_for_each(|item| {
+                deadline::tick()?;
+                step(item)
+            }),
+            Items::Made(items) => items.into_iter().try_for_each(|item| {
+                deadline::tick()?;
+                step(&item)
+            }),
+        }
     }
 }
 
@@ -2478,9 +2728,10 @@ fn eval_filter(
     limit: Option<&Expr>,
     scope: &Scope<'_>,
 ) -> Result<Bson> {
-    let Some(items) = iteration_input("$filter", input.eval_in(scope)?)? else {
+    let Some(items) = iteration_input("$filter", input, scope)? else {
         return Ok(Bson::Null);
     };
+    let _held = items.hold()?;
     // A null limit means no limit, as in MongoDB. Zero or a negative number is
     // refused: neither can be what a caller meant, and an empty result would
     // look exactly like a condition nothing satisfied.
@@ -2499,52 +2750,82 @@ fn eval_filter(
             }
         },
     };
-
-    let mut out = Vec::new();
-    for item in &items {
-        if limit.is_some_and(|n| out.len() >= n) {
-            break;
-        }
-        // The thread's shared count (ADR-266): an iteration operator is evaluated for
-        // each document, often over a few elements, and a nested one multiplies.
+    let limit = limit.unwrap_or(usize::MAX);
+    let keeps = |item: &Bson| {
         deadline::tick()?;
         let frame = [(as_name, item)];
-        if truthy(&cond.eval_in(&scope.nested(&frame))?) {
-            out.push(item.clone());
+        Ok::<_, Error>(truthy(&cond.eval_in(&scope.nested(&frame))?))
+    };
+    let mut items = match items {
+        // What is kept is copied. It is no larger than what it is taken from, so it has no limit
+        // of its own.
+        Items::Here(items) => {
+            let mut budget = ArrayInHand::new("the array $filter keeps", usize::MAX);
+            let mut kept = Vec::new();
+            for item in items {
+                if kept.len() >= limit {
+                    break;
+                }
+                if keeps(item)? {
+                    budget.add(item)?;
+                    kept.push(item.clone());
+                }
+            }
+            kept.shrink_to_fit();
+            return budget.done(kept);
+        }
+        Items::Made(items) => items,
+    };
+    // What is kept moves to the front of what was made for this, so that a filter that keeps a
+    // large array holds it once.
+    let mut kept = 0;
+    for at in 0..items.len() {
+        if kept >= limit {
+            break;
+        }
+        if keeps(&items[at])? {
+            items.swap(kept, at);
+            kept += 1;
         }
     }
-    Ok(Bson::Array(out))
+    items.truncate(kept);
+    items.shrink_to_fit();
+    Ok(Bson::Array(items))
 }
 
 fn eval_map(input: &Expr, as_name: &str, body: &Expr, scope: &Scope<'_>) -> Result<Bson> {
-    let Some(items) = iteration_input("$map", input.eval_in(scope)?)? else {
+    let Some(items) = iteration_input("$map", input, scope)? else {
         return Ok(Bson::Null);
     };
+    let _held = items.hold()?;
+    let mut budget = ArrayInHand::new("the array $map builds", MAX_ARRAY_BYTES);
     let mut out = Vec::with_capacity(items.len());
-    let mut budget = ArrayBudget::new("the array $map builds", MAX_ARRAY_BYTES);
-    for item in &items {
-        deadline::tick()?;
+    items.each(|item| {
         let frame = [(as_name, item)];
         let mapped = body.eval_in(&scope.nested(&frame))?;
         budget.add(&mapped)?;
         out.push(mapped);
-    }
-    Ok(Bson::Array(out))
+        Ok(())
+    })?;
+    budget.done(out)
 }
 
 fn eval_reduce(input: &Expr, initial: &Expr, body: &Expr, scope: &Scope<'_>) -> Result<Bson> {
-    let Some(items) = iteration_input("$reduce", input.eval_in(scope)?)? else {
+    let Some(items) = iteration_input("$reduce", input, scope)? else {
         return Ok(Bson::Null);
     };
+    let _held = items.hold()?;
     // The initial value is evaluated in the enclosing scope, once: it may not
     // refer to `$$this`, and there is no element for it to refer to.
     let mut acc = initial.eval_in(scope)?;
-    for item in &items {
-        deadline::tick()?;
+    items.each(|item| {
+        let so_far = held::Carried::hold(&acc)?;
         let frame = [("value", &acc), ("this", item)];
         let next = body.eval_in(&scope.nested(&frame))?;
+        drop(so_far);
         acc = next;
-    }
+        Ok(())
+    })?;
     Ok(acc)
 }
 
@@ -2558,8 +2839,8 @@ fn eval_reduce(input: &Expr, initial: &Expr, body: &Expr, scope: &Scope<'_>) -> 
 /// document as an empty one, so every key is null and it ties with a document
 /// holding none of them. With `sortBy: 1` or `-1` whole elements are compared,
 /// documents included, by [`canonical_cmp`].
-fn sort_array(items: Vec<Bson>, order: &ArrayOrder) -> Vec<Bson> {
-    match order {
+fn sort_array(items: Vec<Bson>, order: &ArrayOrder) -> Result<Vec<Bson>> {
+    Ok(match order {
         ArrayOrder::Whole(descending) => {
             let mut items = items;
             items.sort_by(|a, b| {
@@ -2570,17 +2851,23 @@ fn sort_array(items: Vec<Bson>, order: &ArrayOrder) -> Vec<Bson> {
         }
         ArrayOrder::Keys(keys) => {
             let none = Document::new();
-            let mut keyed: Vec<(Vec<Bson>, Bson)> = items
-                .into_iter()
-                .map(|item| {
-                    let doc = if let Bson::Document(d) = &item { d } else { &none };
-                    (shape::element_sort_keys(keys, doc), item)
-                })
-                .collect();
+            // A place for each key of each element, whatever the elements hold.
+            let row = std::mem::size_of::<(Vec<&Bson>, usize)>()
+                + crate::budget::heap_block(keys.len() * std::mem::size_of::<&Bson>());
+            let mut held = Holding::default();
+            held.hold_to(items.len().saturating_mul(row))?;
+            let mut keyed: Vec<(Vec<&Bson>, usize)> = Vec::with_capacity(items.len());
+            for (at, item) in items.iter().enumerate() {
+                deadline::tick_n(keys.len())?;
+                let doc = if let Bson::Document(d) = item { d } else { &none };
+                keyed.push((shape::element_sort_keys(keys, doc), at));
+            }
             keyed.sort_by(|a, b| shape::compare_keys(keys, &a.0, &b.0));
-            keyed.into_iter().map(|(_, item)| item).collect()
+            let order: Vec<usize> = keyed.into_iter().map(|(_, at)| at).collect();
+            let mut items = items;
+            order.into_iter().map(|at| std::mem::replace(&mut items[at], Bson::Null)).collect()
         }
-    }
+    })
 }
 
 /// The most cells (rows times inputs) `$zip` will build.
@@ -2598,13 +2885,13 @@ fn eval_zip(
 ) -> Result<Bson> {
     // Every input's type is checked before a null is honoured, so a non-array
     // is refused wherever it stands.
-    let values = inputs.iter().map(|e| e.eval_in(scope)).collect::<Result<Vec<_>>>()?;
+    let (values, mut held) = held::read_operands(inputs, scope, true)?;
     // The rows are made from copies of every element of every input.
-    charge_values(&values)?;
+    charge_values(values.iter().map(|value| &**value))?;
     let mut arrays = Vec::with_capacity(values.len());
     let mut any_null = false;
     for value in &values {
-        match value {
+        match &**value {
             Bson::Null | Bson::Undefined => any_null = true,
             Bson::Array(items) => arrays.push(items.as_slice()),
             other => {
@@ -2633,29 +2920,26 @@ fn eval_zip(
     // A shorter input's padding: its default, or null. Defaults are read in
     // the scope the `$zip` sits in, and only when `useLongestLength` is set.
     let padding = match defaults {
-        Some(exprs) if longest => exprs
-            .iter()
-            .map(|e| match e.eval_in(scope)? {
-                Bson::Undefined => Ok(Bson::Null),
-                v => Ok(v),
-            })
-            .collect::<Result<Vec<_>>>()?,
+        Some(exprs) if longest => {
+            let mut padding = held.values(exprs, scope)?;
+            for pad in &mut padding {
+                if matches!(pad, Bson::Undefined) {
+                    *pad = Bson::Null;
+                }
+            }
+            padding
+        }
         _ => vec![Bson::Null; arrays.len()],
     };
-    let mut budget = ArrayBudget::new("the array $zip builds", MAX_ARRAY_BYTES);
+    let mut budget = ArrayInHand::new("the array $zip builds", MAX_ARRAY_BYTES);
     let mut out = Vec::with_capacity(rows);
     for i in 0..rows {
-        let row = Bson::Array(
-            arrays
-                .iter()
-                .zip(&padding)
-                .map(|(array, pad)| array.get(i).unwrap_or(pad).clone())
-                .collect(),
-        );
-        budget.add(&row)?;
-        out.push(row);
+        // Counted before it is made: every row past the end of an input holds its default.
+        let cells = || arrays.iter().zip(&padding).map(|(array, pad)| array.get(i).unwrap_or(pad));
+        budget.add_extent(sizes::Extent::of_array(cells()))?;
+        out.push(Bson::Array(cells().cloned().collect()));
     }
-    Ok(Bson::Array(out))
+    budget.done(out)
 }
 
 /// An integer result in the narrowest width that holds it: an `Int32`, or an
@@ -2760,11 +3044,11 @@ fn charge_values<'a>(values: impl IntoIterator<Item = &'a Bson>) -> Result<()> {
 
 /// [`charge_values`] for the elements of an array the operator is about to walk: each
 /// element counts as one, and so does everything inside it.
-fn charge_elements(items: &[Bson]) -> Result<()> {
+fn charge_elements<T: Borrow<Bson>>(items: &[T]) -> Result<()> {
     let Some(left) = deadline::remaining_stride() else { return Ok(()) };
     let bound = left.max(CHARGE_FLOOR);
     let mut weight = items.len();
-    for item in items {
+    for item in items.iter().map(Borrow::borrow) {
         if weight >= bound {
             break;
         }
@@ -2785,7 +3069,8 @@ fn charge_text(bytes: usize) -> Result<()> {
     if weight >= 32 && deadline::Deadline::is_set() { deadline::tick_n(weight) } else { Ok(()) }
 }
 
-fn eval_op(op: Op, args: &[Bson]) -> Result<Bson> {
+/// The value of `op`, whose operands `held` counts.
+fn eval_op(op: Op, args: &mut [Bson], held: &mut Holding) -> Result<Bson> {
     charge_bulk(args)?;
     match op {
         Op::Add => arithmetic_add(args),
@@ -2822,55 +3107,87 @@ fn eval_op(op: Op, args: &[Bson]) -> Result<Bson> {
         Op::Substr => strings::substr_bytes(args),
         Op::SubstrCp => substr_cp(args),
         Op::Split => split(&args[0], &args[1]),
-        Op::StrLenCp => Ok(count_bson(as_string_strict(&args[0], op)?.chars().count())),
         Op::IndexOfCp | Op::IndexOfBytes => strings::index_of(op, args),
         Op::Strcasecmp => strings::strcasecmp(&args[0], &args[1]),
-        Op::StrLenBytes => strings::str_len_bytes(&args[0]),
         Op::SubstrBytes => strings::substr_bytes(args),
 
-        Op::Eq => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) == Ordering::Equal)),
-        Op::Ne => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) != Ordering::Equal)),
-        Op::Gt => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) == Ordering::Greater)),
-        Op::Gte => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) != Ordering::Less)),
-        Op::Lt => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) == Ordering::Less)),
-        Op::Lte => Ok(Bson::Boolean(canonical_cmp(&args[0], &args[1]) != Ordering::Greater)),
-        Op::Cmp => Ok(Bson::Int32(match canonical_cmp(&args[0], &args[1]) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        })),
-
-        Op::Not => Ok(Bson::Boolean(!truthy(&args[0]))),
-
-        Op::Size => array_size(&args[0]),
-        Op::ArrayElemAt => array_elem_at(&args[0], &args[1]),
-        Op::First | Op::Last => array_end(op, &args[0]),
-        Op::Slice => array_slice(args),
         Op::ConcatArrays => concat_arrays(args),
-        Op::In => array_in(&args[0], &args[1]),
-        Op::IndexOfArray => index_of_array(args),
-        Op::IsArray => Ok(Bson::Boolean(matches!(args[0], Bson::Array(_)))),
-        Op::ReverseArray => reverse_array(&args[0]),
+        Op::ReverseArray => reverse_array(&mut args[0]),
         Op::Range => range(args),
 
         Op::SetUnion => set_union(args),
         Op::SetIntersection => set_intersection(args),
         Op::SetDifference => set_difference(args),
-        Op::SetEquals => set_equals(args),
-        Op::SetIsSubset => set_is_subset(args),
-        Op::AnyElementTrue | Op::AllElementsTrue => element_truth(op, &args[0]),
-        Op::ObjectToArray => object_to_array(&args[0]),
+        Op::ObjectToArray => object_to_array(&mut args[0]),
         Op::ArrayToObject => array_to_object(&args[0]),
-        Op::MergeObjects => docops::merge_objects(args),
-        Op::IsNumber => Ok(docops::is_number(&args[0])),
-        Op::BinarySize => values::binary_size(&args[0]),
-        Op::BsonSize => values::bson_size(&args[0]),
+        Op::MergeObjects => docops::merge_objects(args, held),
         Op::TsSecond | Op::TsIncrement => values::timestamp_part(op, &args[0]),
         Op::Rand => Ok(Bson::Double(random::unit())),
 
+        Op::Eq
+        | Op::Ne
+        | Op::Gt
+        | Op::Gte
+        | Op::Lt
+        | Op::Lte
+        | Op::Cmp
+        | Op::Not
+        | Op::StrLenCp
+        | Op::StrLenBytes
+        | Op::Size
+        | Op::ArrayElemAt
+        | Op::First
+        | Op::Last
+        | Op::Slice
+        | Op::In
+        | Op::IndexOfArray
+        | Op::IsArray
+        | Op::SetEquals
+        | Op::SetIsSubset
+        | Op::AnyElementTrue
+        | Op::AllElementsTrue
+        | Op::IsNumber
+        | Op::BinarySize
+        | Op::BsonSize => {
+            unreachable!("read where they are")
+        }
         Op::Cond | Op::IfNull | Op::And | Op::Or | Op::Literal => {
             unreachable!("handled lazily")
         }
+    }
+}
+
+/// [`eval_op`] for the operators of [`Op::only_reads`].
+fn eval_reading(op: Op, args: &mut [Cow<'_, Bson>]) -> Result<Bson> {
+    charge_values(args.iter().map(|value| &**value))?;
+    let holds = |test: fn(Ordering) -> bool, args: &[Cow<'_, Bson>]| {
+        Ok(Bson::Boolean(test(canonical_cmp(&args[0], &args[1]))))
+    };
+    match op {
+        Op::Eq => holds(Ordering::is_eq, args),
+        Op::Ne => holds(Ordering::is_ne, args),
+        Op::Gt => holds(Ordering::is_gt, args),
+        Op::Gte => holds(Ordering::is_ge, args),
+        Op::Lt => holds(Ordering::is_lt, args),
+        Op::Lte => holds(Ordering::is_le, args),
+        Op::Cmp => Ok(Bson::Int32(canonical_cmp(&args[0], &args[1]) as i32)),
+        Op::Not => Ok(Bson::Boolean(!truthy(&args[0]))),
+        Op::StrLenCp => Ok(count_bson(as_string_strict(&args[0], op)?.chars().count())),
+        Op::StrLenBytes => strings::str_len_bytes(&args[0]),
+        Op::Size => array_size(&args[0]),
+        Op::ArrayElemAt => array_elem_at(args),
+        Op::First | Op::Last => array_end(op, &mut args[0]),
+        Op::Slice => array_slice(args),
+        Op::In => array_in(&args[0], &args[1]),
+        Op::IndexOfArray => index_of_array(args),
+        Op::IsArray => Ok(Bson::Boolean(matches!(*args[0], Bson::Array(_)))),
+        Op::SetEquals => set_equals(args),
+        Op::SetIsSubset => set_is_subset(args),
+        Op::AnyElementTrue | Op::AllElementsTrue => element_truth(op, &args[0]),
+        Op::IsNumber => Ok(docops::is_number(&args[0])),
+        Op::BinarySize => values::binary_size(&args[0]),
+        Op::BsonSize => values::bson_size(&args[0]),
+        _ => unreachable!("the others are given operands of their own"),
     }
 }
 
@@ -3617,13 +3934,13 @@ fn split(value: &Bson, delimiter: &Bson) -> Result<Bson> {
 /// The pieces are counted as they are cut, so a long string of delimiters (one
 /// empty string per byte) stops at the limit, not after it.
 fn split_within(s: &str, d: &str, max: usize) -> Result<Bson> {
-    let mut budget = ArrayBudget::new("the array $split builds", max);
+    let mut budget = ArrayInHand::new("the array $split builds", max);
     let mut out = Vec::new();
     for part in s.split(d) {
-        budget.add_payload(5 + part.len())?;
+        budget.add_text(part.len())?;
         out.push(Bson::String(part.to_string()));
     }
-    Ok(Bson::Array(out))
+    budget.done(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3696,7 +4013,8 @@ fn array_size(value: &Bson) -> Result<Bson> {
 
 /// Out of range on either side is null, which is as near to MongoDB's
 /// "missing" as a value can come — see `docs/deviations.md`.
-fn array_elem_at(array: &Bson, index: &Bson) -> Result<Bson> {
+fn array_elem_at(args: &mut [Cow<'_, Bson>]) -> Result<Bson> {
+    let [array, index] = args else { unreachable!("arity checked at parse") };
     let Some(items) = as_array(Op::ArrayElemAt, array)? else {
         return Ok(Bson::Null);
     };
@@ -3710,32 +4028,42 @@ fn array_elem_at(array: &Bson, index: &Bson) -> Result<Bson> {
             "$arrayElemAt's second argument must be representable as a 32-bit integer: {i}"
         )));
     }
-    Ok(position(items.len(), i).and_then(|p| items.get(p)).cloned().unwrap_or(Bson::Null))
+    Ok(position(items.len(), i).map_or(Bson::Null, |at| taken(array, at)))
 }
 
-fn array_end(op: Op, value: &Bson) -> Result<Bson> {
-    let Some(items) = as_array(op, value)? else {
+fn array_end(op: Op, array: &mut Cow<'_, Bson>) -> Result<Bson> {
+    let Some(items) = as_array(op, array)? else {
         return Ok(Bson::Null);
     };
-    let picked = match op {
-        Op::First => items.first(),
-        Op::Last => items.last(),
-        _ => unreachable!("only $first and $last reach here"),
+    let at = match op {
+        Op::First => (!items.is_empty()).then_some(0),
+        _ => items.len().checked_sub(1),
     };
-    Ok(picked.cloned().unwrap_or(Bson::Null))
+    Ok(at.map_or(Bson::Null, |at| taken(array, at)))
+}
+
+/// The element `at` of an array: a copy, or the element itself where the array was made for the
+/// operator, and the rest is dropped with it.
+fn taken(array: &mut Cow<'_, Bson>, at: usize) -> Bson {
+    match array {
+        Cow::Borrowed(Bson::Array(items)) => items[at].clone(),
+        Cow::Owned(Bson::Array(items)) => std::mem::replace(&mut items[at], Bson::Null),
+        _ => unreachable!("its elements were counted"),
+    }
 }
 
 /// `[array, n]` takes the first `n`, or the last `|n|` when `n` is negative.
 /// `[array, position, n]` takes `n` from `position`, counted from the end when
 /// negative. Both are MongoDB's readings, and a window past either end is
 /// empty rather than an error, as `$substr` past the end is.
-fn array_slice(args: &[Bson]) -> Result<Bson> {
-    let Some(items) = as_array(Op::Slice, &args[0])? else {
+fn array_slice(args: &mut [Cow<'_, Bson>]) -> Result<Bson> {
+    let (array, window) = args.split_first_mut().expect("arity checked at parse");
+    let Some(items) = as_array(Op::Slice, array)? else {
         return Ok(Bson::Null);
     };
     let len = items.len();
-    let (start, count) = match args {
-        [_, n] => {
+    let (start, count) = match &*window {
+        [n] => {
             let Some(n) = integer_or_null(n, "$slice count")? else {
                 return Ok(Bson::Null);
             };
@@ -3745,7 +4073,7 @@ fn array_slice(args: &[Bson]) -> Result<Bson> {
                 (0, n.unsigned_abs() as usize)
             }
         }
-        [_, pos, n] => {
+        [pos, n] => {
             let (Some(pos), Some(n)) =
                 (integer_or_null(pos, "$slice position")?, integer_or_null(n, "$slice count")?)
             else {
@@ -3766,7 +4094,8 @@ fn array_slice(args: &[Bson]) -> Result<Bson> {
         }
         _ => unreachable!("arity checked at parse"),
     };
-    Ok(Bson::Array(items.iter().skip(start).take(count).cloned().collect()))
+    let end = start.saturating_add(count).min(len);
+    Ok(Bson::Array((start..end).map(|at| taken(array, at)).collect()))
 }
 
 fn concat_arrays(args: &[Bson]) -> Result<Bson> {
@@ -3786,7 +4115,7 @@ fn concat_arrays_within(args: &[Bson], max: usize) -> Result<Bson> {
             Some(items) => arrays.push(items),
         }
     }
-    let mut budget = ArrayBudget::new("the array $concatArrays builds", max);
+    let mut budget = ArrayInHand::new("the array $concatArrays builds", max);
     let mut len = 0usize;
     for items in &arrays {
         items.iter().try_for_each(|item| budget.add(item))?;
@@ -3794,7 +4123,7 @@ fn concat_arrays_within(args: &[Bson], max: usize) -> Result<Bson> {
     }
     let mut out = Vec::with_capacity(len);
     arrays.iter().for_each(|items| out.extend_from_slice(items));
-    Ok(Bson::Array(out))
+    budget.done(out)
 }
 
 /// Membership by the canonical order, so `5` is in `[5.0]` — the same equality
@@ -3808,17 +4137,17 @@ fn array_in(value: &Bson, array: &Bson) -> Result<Bson> {
 
 /// `[array, value, start?, end?]` — the first index of `value` in
 /// `array[start..end]`, or `-1`.
-fn index_of_array(args: &[Bson]) -> Result<Bson> {
+fn index_of_array(args: &[Cow<'_, Bson>]) -> Result<Bson> {
     let Some(items) = as_array(Op::IndexOfArray, &args[0])? else {
         return Ok(Bson::Null);
     };
     let needle = &args[1];
-    let start = match args.get(2) {
+    let start = match args.get(2).map(|start| &**start) {
         None => 0,
         Some(Bson::Null | Bson::Undefined) => return Ok(Bson::Null),
         Some(v) => as_count(v, "$indexOfArray start")?,
     };
-    let end = match args.get(3) {
+    let end = match args.get(3).map(|end| &**end) {
         None => items.len(),
         Some(Bson::Null | Bson::Undefined) => return Ok(Bson::Null),
         Some(v) => as_count(v, "$indexOfArray end")?.min(items.len()),
@@ -3833,11 +4162,12 @@ fn index_of_array(args: &[Bson]) -> Result<Bson> {
     Ok(found.map_or(Bson::Int32(-1), count_bson))
 }
 
-fn reverse_array(value: &Bson) -> Result<Bson> {
-    Ok(match as_array(Op::ReverseArray, value)? {
-        None => Bson::Null,
-        Some(items) => Bson::Array(items.iter().rev().cloned().collect()),
-    })
+fn reverse_array(value: &mut Bson) -> Result<Bson> {
+    let Bson::Array(items) = value else {
+        return as_array(Op::ReverseArray, value).map(|_| Bson::Null);
+    };
+    items.reverse();
+    Ok(Bson::Array(std::mem::take(items)))
 }
 
 /// `[start, end, step?]` — integers from `start` up to but excluding `end`.
@@ -3877,7 +4207,10 @@ fn range_within(args: &[Bson], max: usize) -> Result<Bson> {
     check_array_bytes("the array $range builds", range_bytes(count), max)?;
     // The elements about to be made count as ticks (ADR-266): their number, not this call.
     deadline::tick_n(usize::try_from(count).unwrap_or(usize::MAX))?;
-    Ok(Bson::Array((0..count as i64).map(|i| Bson::Int32((start + i * step) as i32)).collect()))
+    let bytes = crate::budget::in_hand_of_heap(crate::budget::slots(count as usize));
+    held::made(bytes, || {
+        Bson::Array((0..count as i64).map(|i| Bson::Int32((start + i * step) as i32)).collect())
+    })
 }
 
 /// What an array of `count` `Int32`s encodes to: the framing, then for each
@@ -3943,11 +4276,11 @@ type Members<'a> = std::collections::BTreeSet<Member<'a>>;
 /// Every argument's type is checked before a null is honoured, so a
 /// non-array is refused wherever it stands; a set has no first argument that
 /// could hide the others.
-fn set_inputs(op: Op, args: &[Bson]) -> Result<Option<Vec<&[Bson]>>> {
+fn set_inputs<T: Borrow<Bson>>(op: Op, args: &[T]) -> Result<Option<Vec<&[Bson]>>> {
     let mut arrays = Vec::with_capacity(args.len());
     let mut null = false;
     for arg in args {
-        match as_array(op, arg)? {
+        match as_array(op, arg.borrow())? {
             None => null = true,
             Some(items) => arrays.push(items),
         }
@@ -4013,7 +4346,7 @@ fn set_difference(args: &[Bson]) -> Result<Bson> {
 }
 
 /// Whether every array has the same members, duplicates and order aside.
-fn set_equals(args: &[Bson]) -> Result<Bson> {
+fn set_equals(args: &[Cow<'_, Bson>]) -> Result<Bson> {
     let Some(arrays) = set_inputs(Op::SetEquals, args)? else {
         return Ok(Bson::Null);
     };
@@ -4022,7 +4355,7 @@ fn set_equals(args: &[Bson]) -> Result<Bson> {
 }
 
 /// Whether every member of the first array is a member of the second.
-fn set_is_subset(args: &[Bson]) -> Result<Bson> {
+fn set_is_subset(args: &[Cow<'_, Bson>]) -> Result<Bson> {
     let Some(arrays) = set_inputs(Op::SetIsSubset, args)? else {
         return Ok(Bson::Null);
     };
@@ -4053,25 +4386,26 @@ fn element_truth(op: Op, value: &Bson) -> Result<Bson> {
 /// The document an object literal builds, within `max` bytes. The size is counted
 /// field by field, before each value is stored, so a literal that copies a large
 /// variable twice (`{l: "$$value", r: "$$value"}`) is refused at the field that
-/// takes it over the limit.
+/// takes it over the limit, and one that nests a variable a level deeper each time
+/// (a `$reduce` whose body is `{v: "$$value"}`) at the level that is one too many.
 fn eval_object(fields: &[(String, Expr)], scope: &Scope<'_>, max: usize) -> Result<Bson> {
-    let mut budget = DocBudget::new("the document an object literal builds", max);
+    let mut budget = DocInHand::new("the document an object literal builds", max);
     let mut out = Document::new();
     for (key, expr) in fields {
         if let Some(value) = expr.eval_field(scope)? {
-            budget.set(key, None, &value)?;
+            budget.add(out.len(), key, &value)?;
             out.insert(key.clone(), value);
         }
     }
-    Ok(Bson::Document(out))
+    budget.done(out)
 }
 
 /// A document as `[{k, v}, ...]`, in the document's field order. Only the top
 /// level is turned over; a value that is itself a document stays one.
-fn object_to_array(value: &Bson) -> Result<Bson> {
+fn object_to_array(value: &mut Bson) -> Result<Bson> {
     match value {
         Bson::Null | Bson::Undefined => Ok(Bson::Null),
-        Bson::Document(fields) => object_to_array_within(fields, MAX_ARRAY_BYTES),
+        Bson::Document(fields) => object_to_array_within(std::mem::take(fields), MAX_ARRAY_BYTES),
         other => Err(Error::InvalidQuery(format!(
             "$objectToArray needs a document, found {}",
             type_name(other)
@@ -4079,20 +4413,31 @@ fn object_to_array(value: &Bson) -> Result<Bson> {
     }
 }
 
-/// Each pair `{k, v}` is counted before it is built: a document of small fields
-/// turns into an array a few times its size.
-fn object_to_array_within(fields: &Document, max: usize) -> Result<Bson> {
-    let mut budget = ArrayBudget::new("the array $objectToArray builds", max);
+/// Every pair `{k, v}` is counted before the first is built: a document of small fields
+/// turns into an array a few times its size. The names and values go from the document into
+/// the pairs.
+fn object_to_array_within(fields: Document, max: usize) -> Result<Bson> {
+    let mut budget = ArrayInHand::of_fields("the array $objectToArray builds", max, &fields);
+    // A document of the two names `k` and `v`.
+    let pair_frame = crate::budget::doc_frame(2) + 2 * crate::budget::heap_block(1);
+    for (k, v) in &fields {
+        // `{k: <string>, v: <value>}`: framing, then the two elements. The pair is a level
+        // around the value.
+        let value = extent(v);
+        budget.add_extent(Extent {
+            bytes: 5 + (2 + 1 + 5 + k.len()) + (2 + 1 + value.bytes),
+            levels: value.levels + 1,
+            heap: pair_frame.saturating_add(crate::budget::heap_block(k.len())) + value.heap,
+        })?;
+    }
     let mut out = Vec::with_capacity(fields.len());
     for (k, v) in fields {
-        // `{k: <string>, v: <value>}`: framing, then the two elements.
-        budget.add_payload(5 + (2 + 1 + 5 + k.len()) + (2 + 1 + bson_bytes(v)))?;
         let mut pair = Document::new();
-        pair.insert("k", k.as_str());
-        pair.insert("v", v.clone());
+        pair.insert("k", k);
+        pair.insert("v", v);
         out.push(Bson::Document(pair));
     }
-    Ok(Bson::Array(out))
+    budget.done(out)
 }
 
 /// The two spellings of one key-value pair `$arrayToObject` reads.
@@ -4134,7 +4479,7 @@ fn array_to_object_within(value: &Bson, max: usize) -> Result<Bson> {
         return Ok(Bson::Null);
     };
     let mut out = Document::new();
-    let mut budget = DocBudget::new("the document $arrayToObject builds", max);
+    let mut budget = DocInHand::new("the document $arrayToObject builds", max);
     let mut form = None;
     for (i, item) in items.iter().enumerate() {
         let (this, key, value) = match item {
@@ -4192,10 +4537,10 @@ fn array_to_object_within(value: &Bson, max: usize) -> Result<Bson> {
                  name cannot"
             )));
         }
-        budget.set(key, out.get(key.as_str()).map(bson_bytes), value)?;
+        budget.set(&out, key, value)?;
         out.insert(key.as_str(), value.clone());
     }
-    Ok(Bson::Document(out))
+    budget.done(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4463,6 +4808,9 @@ pub(crate) fn type_name(value: &Bson) -> &'static str {
 mod strdoc_tests;
 
 #[cfg(test)]
+mod place_tests;
+
+#[cfg(test)]
 mod size_tests;
 
 #[cfg(test)]
@@ -4720,16 +5068,16 @@ mod tests {
     #[test]
     fn a_scope_index_keeps_shadowing_and_leaving_a_scope() {
         let mut declared = Declared::new(&["a".to_string(), "a".to_string()]);
-        assert!(declared.binds("a") && !declared.binds("b"));
+        assert!(declared.reads("a") && !declared.reads("b"));
         let depth = declared.depth();
         declared.push("b");
         declared.push("a");
-        assert!(declared.binds("b"));
+        assert!(declared.reads("b"));
         declared.truncate(depth);
-        assert!(declared.binds("a"), "the outer bindings of `a` are still in scope");
-        assert!(!declared.binds("b"), "`b` went with its scope");
+        assert!(declared.reads("a"), "the outer bindings of `a` are still in scope");
+        assert!(!declared.reads("b"), "`b` went with its scope");
         declared.truncate(0);
-        assert!(!declared.binds("a"));
+        assert!(!declared.reads("a"));
 
         // Through the parser: an inner `$let` of `x` shadows and then restores,
         // and a name is unbound after the construct that bound it.
