@@ -1364,7 +1364,9 @@ async fn start_and_serve(
         memory.bytes
     );
     state.engine.set_merge_state_memory(limit_bytes);
-    kimmy_storage::before_a_large_write(crate::allocator::give_back);
+    kimmy_storage::before_a_large_write(move || {
+        crate::allocator::give_back_if_half_full(memory.bytes);
+    });
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here
