@@ -137,7 +137,7 @@ mod upsert_tests;
 mod work_tests;
 
 pub use codec::{DecodeError, V1CannotHold};
-pub use compact::{PreparedFreshInsert, PreparedFreshTemplate};
+pub use compact::{PreparedFreshInsert, PreparedFreshTemplate, paths_len};
 pub use counter::Num;
 pub use join::{InvalidIntBound, InvalidLossLimits, JoinOptions, LossCounts, join, join_counted};
 pub use late::{LateCell, late_cells, window_keeps};

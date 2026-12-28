@@ -876,6 +876,7 @@ fn data_can_raise(e: &kimmy_core::Error) -> bool {
         | E::StageCollection { .. }
         | E::InvalidUpdate(_)
         | E::DocumentTooLarge { .. }
+        | E::MergeStateTooLarge { .. }
         | E::DocumentInvalid { .. }
         | E::AnswerTooLarge { .. }
         | E::ValueTooLarge { .. }

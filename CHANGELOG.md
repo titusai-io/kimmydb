@@ -10,6 +10,17 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **A write is refused with `413 document_too_large` if the document takes more than 40 MiB with its merge state ([ADR-311](docs/decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused-and-a-member-that-holds-one-can-replicate-again)).** This holds in collections with the merge policy `field`, the default, at every insert, replace and update, also with `$merge` and `$out`. The state names each field by its whole path up to three times, so it is large where many fields lie under long names: 100,000 numbers in a map under a name of 200 characters, or a map of a million numbers. Documents of records are nowhere near it. Before, such a write was stored, and then nothing that the member wrote after it reached the others. Deletes always pass, and so do all writes to collections with the policy `document`. An insert of an ordinary document takes as long as before.
+
+### Fixed
+
+- **A member that holds an entry too large to be sent can replicate again.** Up to 0.75.0 one write with more than 63 MiB of merge state stopped all replication from its member, while writes were answered `200` and `/readyz` too, and neither deleting the document nor dropping its collection helped until retention had removed the entry. **Now delete the document or drop its collection**, if that is not done already: every member that lacks the entry then takes one snapshot of the whole database in its place, answers `503 catching_up` until it has it, and replicates by entries from there on. The member that holds the entry logs at `ERROR` which document it is and what to do, and counts the asks in the new `kimmy_sync_unsendable_total`. See [An oplog entry is too large to be sent](docs/operations.md#an-oplog-entry-is-too-large-to-be-sent).
+- **A small request could make a member need any amount of memory.** The state of 130,000 fields under one name of 1 MB is 400 GB, from a request of 2 MB, and it was built before anything looked at its size. It is counted first now.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

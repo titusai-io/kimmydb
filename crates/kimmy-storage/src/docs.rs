@@ -461,7 +461,12 @@ impl Engine {
                 coll.db, coll.name
             ))
         })?;
-        Ok(crate::field_write::FieldWriter { writer: self.field_writer_id(), retention_ms, loss })
+        Ok(crate::field_write::FieldWriter {
+            writer: self.field_writer_id(),
+            retention_ms,
+            loss,
+            capped: self.caps_apply(),
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1175,7 +1180,7 @@ impl Engine {
                     field_write::upsert(writer, prior, effects, &doc, &mut mint)?;
                 }
                 None => {
-                    field_write::validate_insert(writer, prior_meta, &doc)?;
+                    field_write::validate_insert(writer, prior_meta, &doc, checked.body.len())?;
                 }
             }
         }
@@ -1203,6 +1208,14 @@ impl Engine {
         seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
     ) -> Result<(Document, CheckedInsert)> {
         let (doc, checked) = self.check_unfiled(tables, coll, doc, seen)?;
+        let prior_meta = checked.prior_meta.as_deref();
+        // What is written builds the state again, so only a document that could be over the limit is measured here.
+        if coll.merge_policy == MergePolicy::Field
+            && !field_write::always_admitted(prior_meta.map_or(0, <[u8]>::len), checked.body.len())
+        {
+            let writer = self.field_writer(coll)?;
+            field_write::validate_insert(writer, prior_meta, &doc, checked.body.len())?;
+        }
         // Same transaction as the document write, so the index cannot describe
         // a state that never existed. A unique violation returns here, before
         // anything is minted, and the caller aborts, which discards the index
@@ -1700,6 +1713,10 @@ impl Engine {
                 let state = prior.clone().expect("a field record has a state");
                 let writer = self.field_writer(coll)?;
                 let probe = field_write::provisional(writer.writer, &state);
+                // The stored document sent again changes nothing, so it is held to no cap (see below).
+                if existing.as_ref().is_some_and(|record| record.body != body) {
+                    writer.admit_paths(&doc)?;
+                }
                 match field_write::replace(writer, state, &doc, &mut || probe)? {
                     None => unchanged = true,
                     Some(image) => {
@@ -1756,7 +1773,8 @@ impl Engine {
             // behind in the transaction (ADR-301).
             if field && !existed {
                 let prior_meta = existing.as_ref().and_then(|record| record.meta.as_deref());
-                field_write::validate_insert(self.field_writer(coll)?, prior_meta, &doc)?;
+                let writer = self.field_writer(coll)?;
+                field_write::validate_insert(writer, prior_meta, &doc, body.len())?;
             }
             // Same transaction as the document write, so the index cannot
             // describe a state that never existed. A unique violation returns

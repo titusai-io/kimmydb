@@ -1388,6 +1388,35 @@ pub struct PreparedFreshInsert<'a> {
     sorted: Vec<usize>,
 }
 
+/// The bytes that `n` takes as a varint.
+const fn varint_len(n: usize) -> usize {
+    (usize::BITS - (n | 1).leading_zeros()).div_ceil(7) as usize
+}
+
+/// The bytes that a field name takes in a path.
+const fn name_len(name: &str) -> usize {
+    varint_len(name.len()) + name.len()
+}
+
+/// The bytes that the paths of all fields of `doc` encode to, once, in all its documents and in no array.
+///
+/// No state in which `doc` stands is smaller, because it names each field of it at least once. So a write can be
+/// refused for its size by this, before a state is built that may take many times the memory `doc` does.
+pub fn paths_len(doc: &bson::Document) -> usize {
+    fn walk(doc: &bson::Document, depth: usize, above: usize) -> usize {
+        let mut sum = 0usize;
+        for (name, value) in doc {
+            let path = above + name_len(name);
+            sum = sum.saturating_add(varint_len(depth) + path);
+            if let bson::Bson::Document(inner) = value {
+                sum = sum.saturating_add(walk(inner, depth + 1, path));
+            }
+        }
+        sum
+    }
+    walk(doc, 1, 0)
+}
+
 /// Pre-serialized `QMS` v2 compact byte template for a fresh `MergePolicy::Field` insert
 /// (`prior == None`) built off-lock before acquiring the storage writer gate (ADR-299).
 ///
@@ -1421,6 +1450,77 @@ impl PreparedFreshTemplate {
 }
 
 impl PreparedFreshInsert<'_> {
+    /// The bytes of a state with no cell: the header, the table of one writer and the one of one life, the life, the
+    /// version vector and a count of 0 for each of the other sections.
+    const FIXED: usize =
+        4 + (1 + 16 + size_of::<Epoch>()) + (1 + 10 + 1) + 5 + 2 + 2 + (1 + 1 + 10) + 2;
+
+    /// The bytes that the paths of all cells encode to, once: [`paths_len`] of the document.
+    fn paths_len(&self) -> usize {
+        self.cells.iter().fold(0, |sum: usize, cell| {
+            let names = &self.seg_pool[cell.seg_start..cell.seg_start + cell.seg_len];
+            let path: usize = names.iter().map(|name| name_len(name)).sum();
+            sum.saturating_add(varint_len(cell.seg_len) + path)
+        })
+    }
+
+    /// At least what [`Self::encoded_len`] is, from the paths and the number of the cells alone. `body` is the length of
+    /// the document's own encoding.
+    ///
+    /// A cell takes its path three times and at most 46 bytes beside it and its value. A value takes at most what its
+    /// element does in the document, whose name is then empty; only a regular expression of over 32 KiB takes a few
+    /// bytes more, for two lengths where the document has two ends.
+    pub fn encoded_len_at_most(&self, body: usize) -> usize {
+        self.paths_len()
+            .saturating_mul(3)
+            .saturating_add(self.cells.len() * 46)
+            .saturating_add(body + body / 1024)
+            .saturating_add(Self::FIXED + 3 * 10)
+    }
+
+    /// The bytes that [`Self::encode_compact`] gives, counted and not written: for a document whose names repeat they can
+    /// be many times what the process holds.
+    pub fn encoded_len(&self) -> usize {
+        // The values are the document's own, so the scratch is never larger than the largest of them.
+        let mut scratch = W {
+            out: Vec::new(),
+            scan: false,
+            seen_writers: BTreeSet::new(),
+            seen_lives: BTreeSet::new(),
+            writers: BTreeMap::new(),
+            lives: BTreeMap::new(),
+        };
+        let mut cells = 0;
+        for cell in &self.cells {
+            // Section 6: the life, the flags, the value, and the empty `seen` of what is no number.
+            cells += 2 + usize::from(!bson_is_numeric(cell.bson));
+            match cell.bson {
+                None => cells += 1,
+                Some(b) => {
+                    write_bson_value(&mut scratch, b);
+                    cells += scratch.out.len();
+                    scratch.out.clear();
+                }
+            }
+            // Section 10: the life, floor, count, writer, stamp and position of the first, then the flags, stamp and
+            // position of the last.
+            cells += 4 + 10 + 1 + 1 + 10 + 1 + 2 * varint_len(cell.pos as usize);
+        }
+        // The count of the cells is in sections 3, 6 and 10; `FIXED` holds one byte of each.
+        let counts = 3 * (varint_len(self.cells.len()) - 1);
+        Self::FIXED + counts + self.paths_len().saturating_mul(3).saturating_add(cells)
+    }
+
+    /// Refuse a document of `body` bytes that could not be sent with this state as one, if it is over
+    /// [`crate::limits::MAX_SENT_BYTES`] with it. The paths say yes for nearly every one; only near the limit is the state
+    /// counted, and it is never built.
+    pub fn check_sent(&self, body: usize) -> crate::Result<()> {
+        if crate::limits::check_sent(self.encoded_len_at_most(body), body).is_err() {
+            crate::limits::check_sent(self.encoded_len(), body)?;
+        }
+        Ok(())
+    }
+
     fn write_compact_bytes(
         &self,
         writer: WriterId,
@@ -1716,6 +1816,12 @@ mod fresh_insert_tests {
             MergeState::encode_fresh_insert_compact(writer, hlc, doc).expect("fast encode");
 
         assert_eq!(fast_bytes, expected_bytes, "compact bytes mismatch for {doc:?}");
+        let prepared = MergeState::prepare_fresh_insert(doc).expect("prepared");
+        assert_eq!(prepared.encoded_len(), fast_bytes.len(), "counted for {doc:?}");
+        let body = bson::serialize_to_vec(doc).unwrap().len();
+        let at_most = prepared.encoded_len_at_most(body);
+        assert!(at_most >= fast_bytes.len(), "{at_most} of {} for {doc:?}", fast_bytes.len());
+        assert_eq!(paths_len(doc), prepared.paths_len(), "the paths of {doc:?}");
         assert_eq!(fast_hash, expected_hash, "loss_free_hash mismatch for {doc:?}");
         assert_eq!(
             MergeState::loss_free_hash_of(&fast_bytes).unwrap(),
@@ -1857,6 +1963,26 @@ mod fresh_insert_tests {
         for d in &docs {
             assert_matches_writer(w, hlc, d);
         }
+    }
+
+    /// Each count and position that takes more than one byte, and names that do.
+    #[test]
+    fn the_length_of_a_fresh_state_is_counted_as_it_is_written() {
+        let numbers = |n: usize| (0..n).map(|i| (format!("k{i}"), Bson::from(1i64))).collect();
+        let long = |n: usize| "n".repeat(n);
+        for cells in [0, 1, 126, 127, 128, 129, 16_383, 16_384] {
+            let inner: Document = numbers(cells);
+            assert_matches_writer(wid(2, 3), Hlc::new(77, 1), &doc! { "_id": 1, long(300): inner });
+        }
+        for name in [0, 1, 127, 128, 16_383, 16_384] {
+            let inner =
+                doc! { long(name): { long(name): "v" }, "x": { long(name): [1i64, { "": 1i64 }] } };
+            assert_matches_writer(wid(2, 3), Hlc::new(77, 1), &inner);
+        }
+        assert_eq!(
+            [0, 1, 127, 128, 16_383, 16_384, usize::MAX].map(varint_len),
+            [1, 1, 1, 2, 2, 3, 10]
+        );
     }
 
     #[test]

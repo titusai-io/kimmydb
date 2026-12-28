@@ -1256,11 +1256,13 @@ impl From<CoreError> for ApiError {
             }
             // The same 413 as a body over the ceiling, for the same reason: what was
             // sent is too big, and sending it again changes nothing.
-            CoreError::DocumentTooLarge { .. } => ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                ErrorCode::DocumentTooLarge,
-                e.to_string(),
-            ),
+            CoreError::DocumentTooLarge { .. } | CoreError::MergeStateTooLarge { .. } => {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    ErrorCode::DocumentTooLarge,
+                    e.to_string(),
+                )
+            }
             // A query that builds more than a cap allows: its own code, since the document the
             // client sent is not too large.
             CoreError::AnswerTooLarge { .. } | CoreError::ValueTooLarge { .. } => ApiError::new(
@@ -2236,5 +2238,10 @@ mod value_too_large_tests {
             CoreError::DocumentTooLarge { bytes: 17_000_000, max: 16 << 20 }.into();
         assert_eq!(document.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(document.code, ErrorCode::DocumentTooLarge);
+        let state: ApiError =
+            CoreError::MergeStateTooLarge { state: 41 << 20, body: 1 << 20, max: 40 << 20 }.into();
+        assert_eq!(state.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(state.code, ErrorCode::DocumentTooLarge);
+        assert!(state.message.contains("merge state"), "{}", state.message);
     }
 }

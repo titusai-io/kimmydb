@@ -14,15 +14,19 @@
 //!   it was given, and the stamp is strictly above everything the state has seen.
 //! * **No loss records.** One member's writes are sequential, so the state of a document that
 //!   only this member has written holds no loss record.
+//! * **A client's write is held to what can be sent.** The state and the body cross to a peer as one,
+//!   so together they are held to `limits::MAX_SENT_BYTES` (ADR-311), on the dry run and so before
+//!   a stamp is minted. A delete and a join are never refused for it.
 //! * **The document policy does not come here.** A `document` collection keeps its records
 //!   and entries as they were (version 1, no meta); the one `if` is at each call site.
 
 use bson::Document;
 use kimmy_core::effects::{CellTag, CreationCell, Effects, Outcome, UpsertEffects};
+use kimmy_core::limits::check_sent;
 use kimmy_core::merge_state::bridge::{bson_to_value, document_to_fields, ordered_to_document};
 use kimmy_core::merge_state::{
-    JoinOptions, MStamp, MergeState, Path, StampError, UpdateError, UpdateRefused, Writer,
-    WriterId, Written,
+    InvalidValue, JoinOptions, MStamp, MergeState, Path, PreparedFreshInsert, StampError,
+    UpdateError, UpdateRefused, Writer, WriterId, Written, paths_len,
 };
 use kimmy_core::{Error as CoreError, Hlc, Origin, Stamp};
 
@@ -60,6 +64,9 @@ pub(crate) struct FieldWriter {
     pub retention_ms: u64,
     /// `K` and the cut of the collection's loss records, carried from its creation like `R`.
     pub loss: kimmy_core::LossLimits,
+    /// Whether an insert, a replace or an update is held to [`kimmy_core::limits::MAX_SENT_BYTES`]
+    /// (always, outside a test).
+    pub capped: bool,
 }
 
 impl FieldWriter {
@@ -72,6 +79,19 @@ impl FieldWriter {
             .with_loss_limits(usize::from(self.loss.cap), self.loss.cut_bytes as usize)
             .expect("the limits of a collection are validated where it is created or taken")
     }
+
+    /// Refuse what a write left if it could not be sent as one.
+    fn admitted(&self, image: Option<Image>) -> Result<Option<Image>> {
+        if let Some(image) = image.as_ref().filter(|_| self.capped) {
+            check_sent(image.meta.len(), image.body.len())?;
+        }
+        Ok(image)
+    }
+
+    /// [`admit_paths`], if this writer is held to the limit.
+    pub(crate) fn admit_paths(&self, doc: &Document) -> Result<()> {
+        if self.capped { admit_paths(doc) } else { Ok(()) }
+    }
 }
 
 /// A writer with the default retention, for the tests of this module and the ones that need a writer and
@@ -83,6 +103,7 @@ impl From<WriterId> for FieldWriter {
             writer,
             retention_ms: JoinOptions::default().retention,
             loss: kimmy_core::LossLimits::DEFAULT,
+            capped: true,
         }
     }
 }
@@ -248,12 +269,58 @@ pub(crate) fn insert(
     doc: &Document,
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
+    let writer = writer.into();
+    writer.admit_paths(doc)?;
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))
+    writer.admitted(write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))?)
+}
+
+/// Refuse `doc`, what a write is to leave, if the paths of its fields are over the limit alone. The write itself builds
+/// a state that names each of them several times before anyone knows its size, and that can be thousands of times what a
+/// request may hold.
+fn admit_paths(doc: &Document) -> Result<()> {
+    let paths = paths_len(doc);
+    if paths > kimmy_core::limits::MAX_SENT_BYTES {
+        check_sent(paths, bson::serialize_to_vec(doc)?.len())?;
+    }
+    Ok(())
+}
+
+/// At least what the merge state of a freshly inserted document takes, for any document whose BSON takes `body` bytes.
+pub(crate) fn state_of_any_insert(body: usize) -> usize {
+    // A field takes 2 bytes beside its name, so `n` fields under names of `body - 2n` bytes are the most of `n` and of
+    // the length of a path at once: `body * body / 8` bytes of paths, and the state has each three times.
+    (body.saturating_mul(body) / 8).saturating_mul(3).saturating_add(64 * body + 4096)
+}
+
+/// Whether an insert is so small that its state is within the limit whatever the document looks like, one of 10 KB
+/// say. `prior` is the length of the state of the tombstone that it goes over.
+pub(crate) fn always_admitted(prior: usize, body: usize) -> bool {
+    let most = state_of_any_insert(body).saturating_add(prior).saturating_add(body);
+    most <= kimmy_core::limits::MAX_SENT_BYTES
+}
+
+/// `doc`, `body` bytes of it, prepared to be inserted fresh. If `capped`, refused if it could not be sent, and before
+/// the work that takes long for one that is far from it: its paths are sorted, and one of 1 MB is compared to the next.
+pub(crate) fn prepare_fresh(
+    capped: bool,
+    doc: &Document,
+    body: usize,
+) -> Result<std::result::Result<PreparedFreshInsert<'_>, InvalidValue>> {
+    let measured = capped && !always_admitted(0, body);
+    if measured {
+        admit_paths(doc)?;
+    }
+    let prepared = MergeState::prepare_fresh_insert(doc);
+    if let (true, Ok(prepared)) = (measured, &prepared) {
+        prepared.check_sent(body)?;
+    }
+    Ok(prepared)
 }
 
 /// Validate a `Field` insert without mutating state or minting a stamp (Phase 1 of combined
-/// writes, preserving ADR-208 non-minting across multi-doc batches).
+/// writes, preserving ADR-208 non-minting across multi-doc batches). `body` is the length of
+/// `doc` as it is stored.
 ///
 /// For fresh inserts (`prior_meta.is_none()`), returns `Ok(Some(prepared))` on the 1-pass compact
 /// fast path, or `Ok(None)` if the full bridge accepts the document via the fallback writer.
@@ -264,10 +331,11 @@ pub(crate) fn validate_insert<'a>(
     writer: impl Into<FieldWriter>,
     prior_meta: Option<&[u8]>,
     doc: &'a Document,
-) -> Result<Option<kimmy_core::merge_state::PreparedFreshInsert<'a>>> {
+    body: usize,
+) -> Result<Option<PreparedFreshInsert<'a>>> {
     let writer = writer.into();
     match prior_meta {
-        None => match MergeState::prepare_fresh_insert(doc) {
+        None => match prepare_fresh(writer.capped, doc, body)? {
             Ok(prepared) => Ok(Some(prepared)),
             Err(_) => {
                 // Surface the exact error message `insert` would produce on refused values.
@@ -290,7 +358,7 @@ pub(crate) fn validate_insert<'a>(
 /// minted stamp, reusing the caller's serialized BSON `body`.
 pub(crate) fn encode_prepared_fresh(
     writer: impl Into<FieldWriter>,
-    prepared: kimmy_core::merge_state::PreparedFreshInsert<'_>,
+    prepared: PreparedFreshInsert<'_>,
     body: Vec<u8>,
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
@@ -355,26 +423,32 @@ pub(crate) fn insert_fresh(
 }
 
 /// A replace: the fields that changed are set, the ones that are gone are unset, as one write.
-/// `None` when nothing would change: no stamp is minted and nothing is stored.
+/// `None` when nothing would change: no stamp is minted and nothing is stored. The caller has held
+/// `doc` to [`FieldWriter::admit_paths`], unless it is the stored one.
 pub(crate) fn replace(
     writer: impl Into<FieldWriter>,
     prior: MergeState,
     doc: &Document,
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
+    let writer = writer.into();
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    write(writer, Some(prior), mint, |w, stamp| w.write_replace_stamped(&fields, stamp))
+    let image =
+        write(writer, Some(prior), mint, |w, stamp| w.write_replace_stamped(&fields, stamp))?;
+    writer.admitted(image)
 }
 
 /// An operator update as effects: the writer applies them as one write at one stamp, so a
 /// concurrent write of another field, or another member's increment, is kept by the join. `None`
 /// when nothing changes (no stamp is minted). A refusal of the writer is an error here; W6 maps it.
+/// The caller has held the document that results to [`FieldWriter::admit_paths`].
 pub(crate) fn update(
     writer: impl Into<FieldWriter>,
     prior: MergeState,
     effects: &Effects,
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
+    let writer = writer.into();
     let mut refusal = None;
     let image =
         write(writer, Some(prior), mint, |w, stamp| match effects.apply_stamped(w, stamp) {
@@ -388,7 +462,7 @@ pub(crate) fn update(
         })?;
     match refusal {
         Some(r) => Err(update_refused(r)),
-        None => Ok(image),
+        None => writer.admitted(image),
     }
 }
 
@@ -424,6 +498,8 @@ pub(crate) fn upsert(
     doc: &Document,
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
+    let writer = writer.into();
+    writer.admit_paths(doc)?;
     let order = post_image_order(doc);
     // The effects never name `_id` (it is the upsert's key, the engine's); the document's own
     // `_id` is the first cell of the creation, as it is the first field of an insert.
@@ -445,7 +521,7 @@ pub(crate) fn upsert(
         })?;
     match refusal {
         Some(r) => Err(update_refused(r)),
-        None => Ok(image),
+        None => writer.admitted(image),
     }
 }
 

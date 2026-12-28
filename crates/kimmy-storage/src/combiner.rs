@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use bson::Document;
 use kimmy_core::deadline::Deadline;
-use kimmy_core::merge_state::{MergeState, PreparedFreshTemplate, WriterId};
+use kimmy_core::merge_state::{PreparedFreshTemplate, WriterId};
 use kimmy_core::{DocId, DocVersion, Error as CoreError, MergePolicy, OpKind, OplogEntry};
 use parking_lot::{Condvar, Mutex};
 use redb::ReadableTable;
@@ -811,8 +811,13 @@ fn prepare_doc_off_lock(
     if caps_apply {
         kimmy_core::limits::check_document(&body)?;
     }
-    let field_template =
-        field_writer.and_then(|writer| MergeState::prepare_fresh_template(writer, &doc).ok());
+    let mut field_template = None;
+    // What the merge state cannot hold is left to the check in the transaction, which names it.
+    if let Some(writer) = field_writer
+        && let Ok(prepared) = field_write::prepare_fresh(caps_apply, &doc, body.len())?
+    {
+        field_template = Some(prepared.build_template(writer));
+    }
     let hash = WaveIds::hash(coll.id, &key);
     let index_keys = crate::index::ready_keys(&coll.indexes, &doc);
     Ok(PreparedDoc { id, key, hash, doc, body, field_template, index_keys })
@@ -1874,7 +1879,12 @@ impl Engine {
             {
                 Some(tmpl)
             } else {
-                let _ = field_write::validate_insert(writer, prior_meta.as_deref(), &prepared.doc)?;
+                let _ = field_write::validate_insert(
+                    writer,
+                    prior_meta.as_deref(),
+                    &prepared.doc,
+                    prepared.body.len(),
+                )?;
                 None
             }
         } else {
@@ -1976,6 +1986,7 @@ impl Engine {
                     writer,
                     item.checked.prior_meta.as_deref(),
                     &item.doc,
+                    item.checked.body.len(),
                 )
                 .map_err(|source| BulkInsertError { index: Some(index), source })?;
             }
