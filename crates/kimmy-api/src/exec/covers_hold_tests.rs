@@ -18,6 +18,22 @@ fn root() -> Auth {
     Auth(kimmy_auth::Principal::superuser("test"))
 }
 
+/// A state over the store of `state` with a memory of its own, which is set once for a state.
+fn with_memory(state: &SharedState, limit: usize, pool: usize) -> SharedState {
+    let tokens =
+        kimmy_auth::TokenIssuer::new("an-adequately-long-test-secret-for-hs256", 3600).unwrap();
+    let state = crate::state_with_egress(
+        state.engine.clone(),
+        tokens,
+        false,
+        crate::RateLimits::disabled(),
+        crate::egress::EgressPolicy::public_only(crate::egress::WEBHOOKS),
+    )
+    .unwrap();
+    state.set_aggregate_memory(AggregateMemory::new(limit, pool));
+    state
+}
+
 /// `DOCS` documents under an index on `t`, and the stamp of the first, asked for `STAMPS` times
 /// beside one no copy has seen.
 fn asked(dir: &tempfile::TempDir) -> (SharedState, String) {
@@ -88,8 +104,8 @@ fn the_answers_to_covers_are_charged_for_each_stamp_and_document_and_held_until_
         let listed = (page + skipped) * STAMPS;
         let most = (page * STAMPS + written).max(listed);
 
-        state.set_aggregate_memory(AggregateMemory::new(most, most));
-        let (answer, held) = sent(&state, params(&covers, way.clone())).unwrap();
+        let enough = with_memory(&state, most, most);
+        let (answer, held) = sent(&enough, params(&covers, way.clone())).unwrap();
         assert_eq!(held, written, "{way}");
         let lists = answer["covers"].as_array().unwrap();
         assert_eq!((lists.len(), answer["documents"].as_array().unwrap().len()), (page, page));
@@ -101,13 +117,12 @@ fn the_answers_to_covers_are_charged_for_each_stamp_and_document_and_held_until_
             assert_eq!(list[STAMPS - 1], false, "{way}");
         }
         // The value a caller in the process gets is the same answer.
-        state.set_aggregate_memory(AggregateMemory::default());
         let value = find(&state, &root(), "app", "orders", params(&covers, way.clone())).unwrap();
         assert_eq!(value, answer, "{way}");
 
         // A byte less, and it is refused with what to do about it, and gives back what it had.
-        state.set_aggregate_memory(AggregateMemory::new(most - 1, most));
-        let err = sent(&state, params(&covers, way.clone())).unwrap_err();
+        let small = with_memory(&state, most - 1, most);
+        let err = sent(&small, params(&covers, way.clone())).unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{way}: {}", err.message);
         assert_eq!(err.code, ErrorCode::AnswerTooLarge);
         let limit = most - 1;
@@ -119,11 +134,11 @@ fn the_answers_to_covers_are_charged_for_each_stamp_and_document_and_held_until_
         );
         assert!(err.message.starts_with(start), "{}", err.message);
         assert!(err.message.ends_with(&end), "{}", err.message);
-        assert_eq!(state.aggregate_memory().pool().used(), 0, "{way}");
+        assert_eq!(small.aggregate_memory().pool().used(), 0, "{way}");
 
         // While others have the pool it is `503`, which another try can answer.
-        state.set_aggregate_memory(AggregateMemory::new(most, most - 1));
-        let err = sent(&state, params(&covers, way.clone())).unwrap_err();
+        let busy = with_memory(&state, most, most - 1);
+        let err = sent(&busy, params(&covers, way.clone())).unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{way}");
     }
 }
@@ -135,7 +150,7 @@ fn few_answers_to_covers_ask_the_pool_for_nothing() {
     // As many documents as fit what is not charged, and one more.
     let free = COVERS_UNCHARGED / (STAMPS * (1 + COVERS_IN_A_BODY));
     assert!((2..DOCS).contains(&free));
-    state.set_aggregate_memory(AggregateMemory::new(0, 0));
+    let state = with_memory(&state, 0, 0);
     for sort in [json!({ "_id": 1 }), json!({ "t": 1 }), json!({ "u": 1 })] {
         let way = |limit: usize| json!({ "sort": sort, "limit": limit });
         let (answer, held) = sent(&state, params(&covers, way(free))).unwrap();

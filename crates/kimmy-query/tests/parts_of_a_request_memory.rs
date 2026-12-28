@@ -106,7 +106,7 @@ fn a_condition_inside_others_is_not_copied_at_each_level() {
     is_the_same_at_every_depth("$graphLookup", 60, not, listed, |condition| {
         let stage = doc! { "$graphLookup": {
             "from": "c", "startWith": "$a", "connectFromField": "a", "connectToField": "b",
-            "as": "x", "restrictSearchWithMatch": { "a": condition.clone() },
+            "as": "x", "maxDepth": 3, "restrictSearchWithMatch": { "a": condition.clone() },
         } };
         aggregate::parse(&[stage]).unwrap();
     });
