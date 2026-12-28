@@ -319,7 +319,7 @@ impl W {
     }
     fn name(&mut self, name: &[u8]) {
         self.len(name.len());
-        self.out.extend_from_slice(name);
+        self.raw(name);
     }
     fn path_segs(&mut self, segs: &[&str]) {
         self.len(segs.len());
@@ -711,7 +711,13 @@ impl MergeState {
         for l in &lives {
             w.stamp(l);
         }
+        let before = w.out.len();
         self.write_sections(&mut w, records);
+        debug_assert!(
+            (scan.counted + scan.indexes..=scan.counted + scan.indexes * index)
+                .contains(&(w.out.len() - before)),
+            "the first pass counts what the second writes"
+        );
         (w.out, w.marked.map(|(_, at)| at).unwrap_or_default())
     }
 
@@ -2078,6 +2084,69 @@ mod fresh_insert_tests {
             [0, 1, 127, 128, 16_383, 16_384, usize::MAX].map(varint_len),
             [1, 1, 1, 2, 2, 3, 10]
         );
+    }
+
+    /// What the first pass counts is what the second writes: the cut of a loss record goes by the count, and so does the
+    /// room for a state. Each kind of value, under one name and under several.
+    #[test]
+    fn the_first_pass_counts_what_the_second_writes() {
+        use crate::merge_state::tests;
+        let kinds = doc! {
+            "null": Bson::Null, "i32": -7i32, "i64": 1i64 << 42, "dbl": -0.5f64, "s": "caf\u{e9}".repeat(90), "b": true,
+            "dec": Bson::Decimal128("1.50".parse().unwrap()),
+            "date": bson::DateTime::from_millis(-5),
+            "id": ObjectId::from_bytes([7; 12]),
+            "bin": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![1; 16] },
+            "ts": bson::Timestamp { time: 9, increment: 2 },
+            "re": bson::Regex { pattern: "^foo".try_into().unwrap(), options: "i".try_into().unwrap() },
+            "map": {},
+            "array": [1, [2i64, { "name in an array": Bson::Null, "b": [] }], {}],
+        };
+        let doc = doc! { "one": 1, "a name": { "and one under it": kinds.clone() }, "last": kinds };
+        let mut state = Writer::new(wid(7, 42), JoinOptions::default());
+        let stamp = MStamp { hlc: Hlc::new(77, 1), writer: wid(7, 42) };
+        state.insert_stamped(&document_to_fields(&doc).unwrap(), &mut || stamp).unwrap().unwrap();
+        let mut state = state.state;
+        let names = |of: &[&str]| Path::new(of.iter().copied()).unwrap();
+        let fields =
+            [names(&["one"]), names(&["two", "names"]), names(&["", "x", &"n".repeat(300)])];
+        let mut lost: Vec<LossValue> = vec![
+            LossValue::Fields(fields[..1].to_vec()),
+            LossValue::Fields(fields.to_vec()),
+            LossValue::CutFields(fields.to_vec()),
+            LossValue::Total(Num::Int32(-70_000)),
+            LossValue::Total(Num::Int64(1 << 42)),
+            LossValue::Total(Num::Decimal128([3; 16])),
+        ];
+        for register in state.regs.values() {
+            lost.push(LossValue::Value(register.value.clone()));
+            lost.push(LossValue::CutValue(register.value.clone()));
+        }
+        for (i, value) in lost.into_iter().enumerate() {
+            let mut written = W::after(Vec::new());
+            written.loss_value(&value);
+            assert_eq!(loss_value_len(&value), written.out.len(), "{value:?}");
+            let stamp = MStamp { hlc: Hlc::new(i as u64, 0), ..stamp };
+            let key = LossKey::field(LossKind::Clash, fields[i % fields.len()].clone(), stamp);
+            state.losses.insert(key, value);
+        }
+        // The others have counters, deletes, dead lives and what several writers did.
+        for state in [
+            state,
+            tests::golden_170(),
+            tests::golden_mixed(),
+            tests::golden_delete(),
+            tests::golden_obs(),
+            tests::golden_typed(),
+        ] {
+            let mut scan = W::scanning();
+            state.write_sections(&mut scan, true);
+            assert!(scan.out.is_empty(), "the first pass writes nothing");
+            let (writers, lives) = (scan.seen_writers.len(), scan.seen_lives.len());
+            assert!(writers < 128 && lives < 128, "an index takes one byte");
+            let tables = 2 + writers * WriterId::LEN + lives * (Hlc::ZERO.to_bytes().len() + 1);
+            assert_eq!(scan.counted + scan.indexes, state.compact_bytes().len() - tables);
+        }
     }
 
     #[test]
