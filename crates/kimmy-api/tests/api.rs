@@ -2599,7 +2599,7 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .post(
             "/v1/db/shop/coll/orders/find_and_modify",
             Some(&token),
-            json!({"filter": bad, "update": {"$set": {"flag": true}}}),
+            json!({"filter": bad, "update": {"$set": {"flag": true}}, "sort": {"_id": 1}}),
         )
         .await;
     refused(&res, "find_and_modify");
@@ -2607,7 +2607,7 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .post(
             "/v1/db/shop/coll/orders/find_and_modify",
             Some(&token),
-            json!({"filter": bad, "remove": true}),
+            json!({"filter": bad, "remove": true, "sort": {"_id": 1}}),
         )
         .await;
     refused(&res, "find_and_modify remove");
@@ -2649,6 +2649,70 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .await;
     assert_eq!(res.status, 200, "{:?}", res.body);
     assert_eq!(res.body["documents"], json!([{"_id": 2}]));
+}
+
+/// A request that takes one document is refused by a document its filter cannot be
+/// evaluated for when the scan reaches that document before the first match, and writes
+/// nothing; one behind the first match is never looked at. A `sort` looks at every document,
+/// so it is refused by either (ADR-315), but for that of a `find` whose documents are read in
+/// its order.
+#[tokio::test]
+async fn a_request_for_one_document_is_refused_by_what_it_reaches_before_its_match() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    let good = |id: i32| json!({"_id": id, "qty": 12});
+    let odd = |id: i32| json!({"_id": id, "qty": "twelve"});
+    let flagged = json!({"_id": 1, "qty": 12, "flag": true});
+    let filter = json!({"$expr": {"$gt": [{"$add": ["$qty", 1]}, 10]}});
+    let set = json!({"$set": {"flag": true}});
+    // Each with what it leaves of a match and the odd document behind it, or `None` when it
+    // looks at every document.
+    let cases = [
+        ("find", json!({"limit": 1}), Some(vec![good(1), odd(2)])),
+        ("find", json!({"limit": 1, "sort": {"_id": 1}}), Some(vec![good(1), odd(2)])),
+        ("find", json!({"limit": 1, "sort": {"qty": 1}}), None),
+        ("update", json!({"update": set}), Some(vec![flagged.clone(), odd(2)])),
+        ("delete", json!({}), Some(vec![odd(2)])),
+        ("find_and_modify", json!({"update": set}), Some(vec![flagged, odd(2)])),
+        ("find_and_modify", json!({"remove": true}), Some(vec![odd(2)])),
+        ("find_and_modify", json!({"update": set, "sort": {"_id": 1}}), None),
+        ("find_and_modify", json!({"remove": true, "sort": {"_id": 1}}), None),
+    ];
+    for (n, (route, mut body, leaves)) in cases.into_iter().enumerate() {
+        body["filter"] = filter.clone();
+        let what = format!("{route} {body}");
+        // The odd document first, which every request is refused by, and then second.
+        let first = (vec![odd(1), good(2)], None);
+        let second = (vec![good(1), odd(2)], leaves);
+        for (place, (docs, leaves)) in [("first", first), ("second", second)] {
+            let coll = format!("{place}{n}");
+            server.post("/v1/db/shop/collections", Some(&token), json!({"name": coll})).await;
+            let path = format!("/v1/db/shop/coll/{coll}");
+            for doc in &docs {
+                let res = server.post(&format!("{path}/docs"), Some(&token), doc.clone()).await;
+                assert_eq!(res.status, 200, "{:?}", res.body);
+            }
+            let res = server.post(&format!("{path}/{route}"), Some(&token), body.clone()).await;
+            if leaves.is_some() {
+                assert_eq!(res.status, 200, "{what}, {place}: {:?}", res.body);
+            } else {
+                let id = if place == "first" { 1 } else { 2 };
+                assert_eq!(res.status, 400, "{what}, {place}: {:?}", res.body);
+                assert_eq!(
+                    res.body["message"],
+                    format!(
+                        "invalid query: $expr cannot be evaluated for the document with _id {id}: \
+                         $add needs numbers, found a string"
+                    ),
+                    "{what}, {place}"
+                );
+            }
+            let left = server
+                .post(&format!("{path}/find"), Some(&token), json!({"sort": {"_id": 1}}))
+                .await;
+            assert_eq!(left.body["documents"], json!(leaves.unwrap_or(docs)), "{what}, {place}");
+        }
+    }
 }
 
 /// An expression's `$and` is false when any argument is false, and its `$or`
