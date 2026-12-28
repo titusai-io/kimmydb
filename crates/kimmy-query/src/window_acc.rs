@@ -32,7 +32,9 @@ use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
 use crate::accumulators::{Best, Kind, Row, Spec, Welford, numeric, sort_key};
 use crate::aggregate::group_key;
 use crate::budget::{Lease, held_bytes_bson, held_set_key};
+use crate::deadline;
 use crate::expr::{Binding, Expr, Scope};
+use crate::shape::sort_by_until_deadline;
 
 /// Evaluate `expr` against `doc`; a missing field is `null`.
 pub(crate) fn eval(expr: &Expr, doc: &Document, vars: &[Binding<'_>]) -> Result<Bson> {
@@ -422,6 +424,7 @@ impl Slider for SumSlider<'_, '_> {
                 // The first decimal: bring in the numbers already in the window.
                 let mut sum = RunningSum::new();
                 for doc in &docs[self.lo..self.hi] {
+                    deadline::tick()?;
                     if let Some(t) = decimal_term(&eval(self.expr, doc, self.vars)?) {
                         sum.add(&t);
                     }
@@ -807,7 +810,7 @@ impl Slider for RankedSlider<'_, '_> {
         // `$bottom*` ranked by the reverse order to choose its rows and answers them in
         // the order asked for; equal rows stay in order of arrival either way.
         if self.bottom {
-            rows.sort_by(|a, b| a.cmp_rank(b, true));
+            rows = sort_by_until_deadline(rows, |a, b| a.cmp_rank(b, true))?;
         }
         if self.single {
             return Ok(rows.first().map_or(Bson::Null, |r| r.output.clone()));
@@ -1000,6 +1003,7 @@ impl Slider for StdDevSlider<'_, '_> {
             self.w = Welford::default();
             self.pivot = None;
             for i in self.lo..self.hi {
+                deadline::tick()?;
                 if let Some(x) = self.number(i, docs)?
                     && x.is_finite()
                 {
@@ -1137,6 +1141,7 @@ impl Slider for CovSlider<'_, '_> {
             self.m = CoMoment::default();
             self.pivot = None;
             for i in self.lo..self.hi {
+                deadline::tick()?;
                 if let Some((x, y)) = self.pair(i, docs)?
                     && x.is_finite()
                     && y.is_finite()

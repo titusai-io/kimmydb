@@ -1547,16 +1547,22 @@ fn the_value_bound_and_the_budget_each_refuse_alone_and_count_the_same_bytes_onc
 #[test]
 fn a_window_output_that_makes_a_documents_table_grow_is_charged_the_growth() {
     // Documents of three fields have a table that holds three: the fourth, `n`, takes it to
-    // seven. Each document is charged its input, the sort key taken, the cell and the growth.
+    // seven. Each document is charged its input and its cell, and then its place in the column or,
+    // once it is written, the growth: the column of a short partition is one block, which is
+    // given back with its last value.
     let input: Vec<Document> = (0..10).map(|i| doc! {"_id": i, "a": 1, "b": 2}).collect();
     let held_in = held_docs_bytes(&input);
     let stage = doc! {"$setWindowFields": {"sortBy": {"_id": 1},
     "output": {"n": {"$documentNumber": {}}}}};
-    let key = held_bytes_bson(&Bson::Int32(0));
+    let column = crate::budget::held_slots::<Option<Bson>>(10);
     let cell = crate::budget::held_element("n", &Bson::Int32(0));
     let growth = crate::budget::held_frame_growth(3, 1);
     assert!(growth > 200, "a doubling of a small table is a few hundred bytes: {growth}");
-    let exact = held_in + 10 * (key + cell + growth);
+    let exact = held_in + 10 * cell + 9 * growth + column.max(growth);
+    // The keys it was sorted by are given back before that, and were less.
+    let keys =
+        10 * (held_bytes_bson(&Bson::Int32(0)) + 2 * std::mem::size_of::<(Vec<Bson>, usize)>());
+    assert!(held_in + 2 * keys < exact);
     let smallest = smallest_cap(&stage, &input, 4 * held_in);
     assert_eq!(smallest, exact);
 }

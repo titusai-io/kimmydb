@@ -35,16 +35,22 @@
 //! and removed once ([`crate::window_acc`] holds the states). The loops that walk a partition
 //! tick the request's deadline (ADR-266) once for each document they pass, on the count the
 //! thread shares (`deadline::tick`): the partition and sort-key build, each output's
-//! computation, and the write-back. A loop added here does the same.
+//! computation, and the write-back. A sort looks at it as the sort of a pipeline does
+//! ([`shape::sort_by_until_deadline`]). A loop added here does the same.
 //!
 //! # Memory
 //!
-//! Every document buffered, every sort key taken and every value produced is charged to the
-//! request's byte budget ([`crate::budget`]), as it grows, and the stage is refused `413` at
-//! the first byte over. A cumulative `$push` over a large partition, whose output is
-//! quadratic, is refused while it is made and not after.
+//! Whatever is as long as the input is charged to the request's byte budget
+//! ([`crate::budget`]), before it is made or as it grows, and the stage is refused `413` at the
+//! first byte over (ADR-314): the documents, which stay in the one list they came in; the table
+//! of the partitions, until the documents are in their order; the sort keys of a partition,
+//! until it is sorted; for each output the column its values wait in, until they are in the
+//! documents, and the lists it reads the partition into; what it keeps of the documents in its
+//! window; and every value produced. A cumulative `$push` over a large partition, whose output
+//! is quadratic, is refused while it is made and not after.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
@@ -55,7 +61,7 @@ use kimmy_core::{Error, Result, path};
 
 use crate::accumulators::{self, Kind};
 use crate::aggregate::{Accumulator, Limits, group_key, parse_accumulators};
-use crate::budget::Lease;
+use crate::budget::{Lease, held_entry, held_slots};
 use crate::deadline;
 use crate::expr::{Binding, Expr, add_to_date, as_integer, type_name, unit_millis};
 use crate::shape::{self, SortKey};
@@ -678,24 +684,126 @@ pub(crate) fn element_bytes(name: &str, value: &Bson) -> usize {
 // Running
 // ---------------------------------------------------------------------------
 
-/// The values one output takes, a document each; `None` leaves the field out.
+/// How many values a [`Blocks`] has in one block.
+const BLOCK: usize = 1024;
+
+/// A list as long as the input at the most, in blocks: it grows without a move, and a block that
+/// was read to its end is given back while the rest is still read. Each is charged before it is
+/// made.
+struct Blocks<T> {
+    blocks: VecDeque<VecDeque<T>>,
+    /// The values the last block has room for, and those that may come after it.
+    room: usize,
+    left: usize,
+    held: Lease,
+}
+
+impl<T> Blocks<T> {
+    /// An empty list for `n` values at the most, charged beside `account`.
+    fn new(n: usize, account: &Lease) -> Self {
+        let held = account.beside(account.what());
+        Blocks { blocks: VecDeque::new(), room: 0, left: n, held }
+    }
+
+    fn push(&mut self, value: T) -> Result<()> {
+        if self.room == 0 {
+            self.room = self.left.clamp(1, BLOCK);
+            self.left = self.left.saturating_sub(self.room);
+            self.held.charge(held_slots::<T>(self.room))?;
+            self.blocks.push_back(VecDeque::with_capacity(self.room));
+        }
+        if let Some(block) = self.blocks.back_mut() {
+            block.push_back(value);
+            self.room -= 1;
+        }
+        Ok(())
+    }
+
+    fn last(&self) -> Option<&T> {
+        self.blocks.back()?.back()
+    }
+
+    /// Take the first value out.
+    fn pop(&mut self) -> Option<T> {
+        let block = self.blocks.front_mut()?;
+        let value = block.pop_front();
+        if block.is_empty() {
+            let made = held_slots::<T>(block.capacity());
+            self.blocks.pop_front();
+            self.held.release(made);
+        }
+        value
+    }
+}
+
+/// Of a list nothing was taken from.
+impl<T> std::ops::Index<usize> for Blocks<T> {
+    type Output = T;
+
+    fn index(&self, i: usize) -> &T {
+        &self.blocks[i / BLOCK][i % BLOCK]
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for Blocks<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.blocks[i / BLOCK][i % BLOCK]
+    }
+}
+
+/// The values an output has computed, one for each document until the partition is written;
+/// `None` leaves the field out. A place is as large as the largest value, whatever is in it.
+type Column = Blocks<Option<Bson>>;
+
+/// The values one output takes, a document each.
 enum Cells {
-    Same(Option<Bson>),
-    Per(Vec<Option<Bson>>),
+    /// The same for each document, and for how many more.
+    Same(Option<Bson>, usize),
+    Per(Column),
 }
 
 impl Cells {
-    fn at(&self, i: usize) -> Option<&Bson> {
+    /// The value of the next document. It is taken out of here, so there is no second copy of it
+    /// beside the one in the document.
+    fn take_next(&mut self) -> Option<Bson> {
         match self {
-            Cells::Same(v) => v.as_ref(),
-            Cells::Per(v) => v[i].as_ref(),
+            Cells::Same(value, left) => {
+                *left = left.saturating_sub(1);
+                if *left == 0 { value.take() } else { value.clone() }
+            }
+            Cells::Per(column) => column.pop().flatten(),
         }
     }
 }
 
+/// Where an output puts what it computes, and what it is charged to (ADR-314).
 struct Sink<'a> {
+    /// The documents of the stage, which the values go into and stay in.
     lease: &'a mut Lease,
+    /// The columns the values wait in until they are written, and the lists beside them.
+    columns: &'a Lease,
     name: &'a str,
+}
+
+/// What the lists an output reads its partition into take for each document: the ends of its
+/// window and its place on the axis, the numbers of its input and how many before it are none, the
+/// areas between two of them, or for a line its value and the nearest on either side.
+fn list_bytes(func: &Func) -> usize {
+    use std::mem::size_of;
+    let (ends, axis) = (size_of::<(usize, usize)>(), size_of::<f64>());
+    match func {
+        Func::Acc { .. } | Func::Covariance { .. } => ends + axis,
+        Func::Derivative { .. } | Func::Integral { .. } => {
+            ends + 2 * axis + 2 * size_of::<f64>() + size_of::<usize>()
+        }
+        Func::LinearFill(_) => 2 * axis + size_of::<Bson>() + 2 * size_of::<Option<usize>>(),
+        Func::Rank
+        | Func::DenseRank
+        | Func::DocumentNumber
+        | Func::Shift { .. }
+        | Func::ExpMovingAvg { .. }
+        | Func::Locf(_) => 0,
+    }
 }
 
 impl Sink<'_> {
@@ -775,6 +883,14 @@ pub(crate) fn compare_fields(
 }
 
 impl Rep {
+    /// The estimate of what the value holds beside its place in a list.
+    fn held(&self) -> usize {
+        match self {
+            Rep::One(value) => crate::budget::held_element("", value),
+            Rep::Fields(values) => crate::budget::held_options(values),
+        }
+    }
+
     fn compare(&self, other: &Rep) -> Ordering {
         match (self, other) {
             (Rep::One(a), Rep::One(b)) => canonical_cmp(a, b),
@@ -820,45 +936,102 @@ pub(crate) fn apply_in(
     vars: &[Binding<'_>],
     lease: &mut Lease,
 ) -> Result<Vec<Document>> {
-    let partitions = partitions(&spec.partition, input, vars, lease)?;
+    // The documents stay in the one list they came in: put in order in it, partition by
+    // partition, and their fields added where they are.
+    let mut docs = input;
+    let mut table = lease.beside(buffer_name(spec.stage));
+    let ends = partitions(&spec.partition, &mut docs, vars, lease, &mut table)?;
     let run = Run { vars, max_document_bytes };
-    let mut out = Vec::new();
-    for docs in partitions {
-        deadline::check()?;
-        out.extend(run_partition(spec, docs, &run, lease)?);
+    let mut start = 0;
+    for end in ends {
+        deadline::tick()?;
+        run_partition(spec, &mut docs[start..end], &run, lease)?;
+        start = end;
     }
-    Ok(out)
+    Ok(docs)
 }
 
-/// The input filed under its partitions, each charged to the budget, the partitions in
-/// ascending order of their values (stably: equal partitions cannot be two).
+/// Charge the documents to `lease` and put them in the order of their partitions, which ascend by
+/// their values (stably: equal partitions cannot be two). Where each partition ends; the list of
+/// that is charged to `table`.
 fn partitions(
     partition: &Partition,
-    input: Vec<Document>,
+    docs: &mut [Document],
     vars: &[Binding<'_>],
     lease: &mut Lease,
-) -> Result<Vec<Vec<Document>>> {
-    let mut order: Vec<(Rep, Vec<Document>)> = Vec::new();
+    table: &mut Lease,
+) -> Result<Vec<usize>> {
+    let n = docs.len();
     if matches!(partition, Partition::Whole) {
-        for doc in &input {
+        for doc in docs {
             deadline::tick()?;
             lease.charge_doc(doc)?;
         }
-        return Ok(if input.is_empty() { Vec::new() } else { vec![input] });
+        return Ok(if n == 0 { Vec::new() } else { vec![n] });
     }
-    let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-    for doc in input {
+    // The number of the partition of each document, given as they come, and of each partition
+    // what it stands for and how many documents it has.
+    let mut filing = table.beside(table.what());
+    filing.charge(held_slots::<usize>(n))?;
+    let mut of: Vec<usize> = Vec::with_capacity(n);
+    let mut found: Blocks<(Rep, usize)> = Blocks::new(n, table);
+    let mut number_of: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut numbers = table.beside(table.what());
+    let mut count = 0;
+    for doc in docs.iter() {
         deadline::tick()?;
-        lease.charge_doc(&doc)?;
-        let (key, rep) = partition_key(partition, &doc, vars)?;
-        let slot = *index.entry(key).or_insert_with(|| {
-            order.push((rep, Vec::new()));
-            order.len() - 1
-        });
-        order[slot].1.push(doc);
+        lease.charge_doc(doc)?;
+        let (key, rep) = partition_key(partition, doc, vars)?;
+        let number = match number_of.get(&key) {
+            Some(&number) => number,
+            None => {
+                filing.charge(rep.held())?;
+                found.push((rep, 0))?;
+                let entry = held_entry::<(Vec<u8>, usize)>();
+                numbers.charge(entry.saturating_add(held_slots::<u8>(key.len())))?;
+                number_of.insert(key, count);
+                count += 1;
+                count - 1
+            }
+        };
+        found[number].1 += 1;
+        of.push(number);
     }
-    order.sort_by(|a, b| a.0.compare(&b.0));
-    Ok(order.into_iter().map(|(_, docs)| docs).collect())
+    drop(number_of);
+    drop(numbers);
+    // The numbers in the order of the partitions; twice, for the sort.
+    filing.charge(held_slots::<usize>(count).saturating_mul(2))?;
+    table.charge(held_slots::<usize>(count))?;
+    let order: Vec<usize> = (0..count).collect();
+    let order = shape::sort_by_until_deadline(order, |&a, &b| found[a].0.compare(&found[b].0))?;
+    let mut ends = Vec::with_capacity(order.len());
+    let mut end = 0;
+    for number in order {
+        // From here on where the next document of the partition goes.
+        let len = std::mem::replace(&mut found[number].1, end);
+        end += len;
+        ends.push(end);
+    }
+    for of in &mut of {
+        let next = &mut found[*of].1;
+        *of = *next;
+        *next += 1;
+    }
+    arrange(docs, of)?;
+    Ok(ends)
+}
+
+/// Put each of `docs` where `to` says it goes, each place once.
+fn arrange(docs: &mut [Document], mut to: Vec<usize>) -> Result<()> {
+    for i in 0..docs.len() {
+        deadline::tick()?;
+        while to[i] != i {
+            let place = to[i];
+            docs.swap(i, place);
+            to.swap(i, place);
+        }
+    }
+    Ok(())
 }
 
 /// The value at `path` as the document holds it: `None` when it is missing.
@@ -866,45 +1039,54 @@ fn raw(doc: &Document, path: &str) -> Option<Bson> {
     path::resolve(doc, path).into_iter().next().cloned()
 }
 
+/// Put the documents of one partition in the order of `sortBy`, and the outputs into them.
 fn run_partition(
     spec: &WindowSpec,
-    docs: Vec<Document>,
+    docs: &mut [Document],
     run: &Run<'_, '_>,
     lease: &mut Lease,
-) -> Result<Vec<Document>> {
-    let mut docs = docs;
-    if !spec.sort.is_empty() {
-        // Sorted once, on the values taken once, which are charged while they are held.
-        let mut keyed: Vec<(Vec<Bson>, Document)> = Vec::with_capacity(docs.len());
-        for doc in docs {
+) -> Result<()> {
+    let n = docs.len();
+    let columns = lease.beside(buffer_name(spec.stage));
+    if !spec.sort.is_empty() && n > 1 {
+        // Sorted once, on the values taken once, which are charged while they are held, each
+        // with the place its document has now. The sort has two such lists at a time.
+        let mut held = columns.beside(columns.what());
+        let list = held_slots::<(Vec<Bson>, usize)>(n);
+        held.charge(list.saturating_mul(2))?;
+        let mut keyed: Vec<(Vec<Bson>, usize)> = Vec::with_capacity(n);
+        for (at, doc) in docs.iter().enumerate() {
             deadline::tick()?;
-            let keys = shape::sort_keys(&spec.sort, &doc)?;
-            lease.charge(keys.iter().map(crate::budget::held_bytes_bson).sum())?;
-            keyed.push((keys, doc));
+            let keys = shape::sort_keys(&spec.sort, doc)?;
+            held.charge(keys.iter().map(crate::budget::held_bytes_bson).sum())?;
+            keyed.push((keys, at));
         }
-        // The partition is no longer than the pipeline's document limit and the keys are
-        // taken, so the comparison sort is bounded; the look before it is the last one.
-        deadline::check()?;
-        keyed.sort_by(|a, b| shape::compare_keys(&spec.sort, &a.0, &b.0));
-        docs = keyed.into_iter().map(|(_, d)| d).collect();
+        let keyed = shape::sort_by_until_deadline(keyed, |a, b| {
+            shape::compare_keys(&spec.sort, &a.0, &b.0)
+        })?;
+        let mut to = vec![0; n];
+        for (place, (_, at)) in keyed.into_iter().enumerate() {
+            to[at] = place;
+        }
+        arrange(docs, to)?;
     }
 
     let mut results: Vec<Cells> = Vec::with_capacity(spec.outputs.len());
     for output in &spec.outputs {
-        let mut sink = Sink { lease, name: &output.name };
-        results.push(compute(&output.func, &docs, &spec.sort, run, &mut sink)?);
+        let mut sink = Sink { lease, columns: &columns, name: &output.name };
+        results.push(compute(&output.func, docs, &spec.sort, run, &mut sink)?);
     }
-    for (i, doc) in docs.iter_mut().enumerate() {
+    for doc in docs.iter_mut() {
         deadline::tick()?;
         let mut added = false;
-        for (output, cells) in spec.outputs.iter().zip(&results) {
-            if let Some(v) = cells.at(i) {
+        for (output, cells) in spec.outputs.iter().zip(&mut results) {
+            if let Some(v) = cells.take_next() {
                 // The values were charged as they were computed; what the document's table
                 // grows by to hold the field is charged as it is written.
                 if path::resolve(doc, &output.name).is_empty() {
                     lease.charge(crate::budget::held_frame_growth(doc.len(), 1))?;
                 }
-                crate::aggregate::set_path(doc, &output.name, v.clone())?;
+                crate::aggregate::set_path(doc, &output.name, v)?;
                 added = true;
             }
         }
@@ -913,7 +1095,7 @@ fn run_partition(
             crate::aggregate::check_built_document(doc, run.max_document_bytes)?;
         }
     }
-    Ok(docs)
+    Ok(())
 }
 
 /// A double as the reference reads it into a `Decimal128`: rounded to 15 significant digits
@@ -939,7 +1121,7 @@ fn ema_term(value: &Bson) -> Option<Raw> {
     }
 }
 
-fn per(out: Vec<Option<Bson>>) -> Result<Cells> {
+fn per(out: Column) -> Result<Cells> {
     Ok(Cells::Per(out))
 }
 
@@ -951,6 +1133,9 @@ fn compute(
     sink: &mut Sink<'_>,
 ) -> Result<Cells> {
     let n = docs.len();
+    // The lists it reads the partition into, which are gone when it has its values.
+    let mut lists = sink.columns.beside(sink.columns.what());
+    lists.charge(list_bytes(func).saturating_mul(n))?;
     match func {
         Func::Acc { acc, window } => {
             let ends = endpoints(acc_name(acc), window, docs, sort)?;
@@ -966,7 +1151,7 @@ fn compute(
             let path = &sort[0].path;
             let (mut rank, mut dense) = (0i64, 0i64);
             let mut previous: Option<Option<Bson>> = None;
-            let mut out = Vec::with_capacity(n);
+            let mut out = Column::new(n, sink.columns);
             for (i, doc) in docs.iter().enumerate() {
                 deadline::tick()?;
                 // Documents tie when the value is the same; a missing one is not a null one.
@@ -987,7 +1172,7 @@ fn compute(
                     _ => i as i64 + 1,
                 })));
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             per(out)
         }
@@ -996,7 +1181,7 @@ fn compute(
                 Some(e) => Some(eval(e, &docs[0], run.vars)?),
                 None => Some(Bson::Null),
             };
-            let mut out = Vec::with_capacity(n);
+            let mut out = Column::new(n, sink.columns);
             for i in 0..n {
                 deadline::tick()?;
                 let at = i as i128 + i128::from(*by);
@@ -1007,7 +1192,7 @@ fn compute(
                     default.clone()
                 };
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             per(out)
         }
@@ -1015,7 +1200,7 @@ fn compute(
             let ends = endpoints("$derivative", window, docs, sort)?;
             let x = Axis::of("$derivative", docs, &sort[0].path, unit.as_deref())?;
             let y = numeric_inputs(input, docs, run.vars)?;
-            let mut out = Vec::with_capacity(n);
+            let mut out = Column::new(n, sink.columns);
             for &(s, e) in &ends {
                 deadline::tick()?;
                 let v = if e - s < 2 {
@@ -1031,7 +1216,7 @@ fn compute(
                 };
                 let v = Some(v);
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             per(out)
         }
@@ -1047,7 +1232,7 @@ fn compute(
             // double.
             let one_minus = arith::sub(&arith::from_i64(1), alpha);
             let mut ema: Option<Raw> = None;
-            let mut out = Vec::with_capacity(n);
+            let mut out = Column::new(n, sink.columns);
             for doc in docs {
                 deadline::tick()?;
                 // A value that is not a number leaves the average where it is.
@@ -1065,13 +1250,13 @@ fn compute(
                         Bson::Double(f64::from_bits(arith::to_binary64(e)))
                     }));
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             per(out)
         }
         Func::Locf(expr) => {
             let mut last = Bson::Null;
-            let mut out = Vec::with_capacity(n);
+            let mut out = Column::new(n, sink.columns);
             for doc in docs {
                 deadline::tick()?;
                 let v = eval(expr, doc, run.vars)?;
@@ -1080,7 +1265,7 @@ fn compute(
                 }
                 let v = Some(last.clone());
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             per(out)
         }
@@ -1124,7 +1309,8 @@ impl Axis {
     /// The one sort field of `docs` read as an axis: a number or a date in every document,
     /// and not an array. A date takes `unit` (milliseconds when there is none).
     fn of(op: &str, docs: &[Document], path: &str, unit: Option<&str>) -> Result<Axis> {
-        let mut nums: Vec<f64> = Vec::with_capacity(docs.len());
+        // One of the two is filled, and that one is made to its length.
+        let mut nums: Vec<f64> = Vec::new();
         let mut dates: Vec<i64> = Vec::new();
         for doc in docs {
             deadline::tick()?;
@@ -1135,9 +1321,19 @@ impl Axis {
                         "{op} needs the sortBy field to be all numbers or all dates, found both"
                     ));
                 }
-                Some(Bson::DateTime(d)) => dates.push(d.timestamp_millis()),
+                Some(Bson::DateTime(d)) => {
+                    if dates.is_empty() {
+                        dates.reserve_exact(docs.len());
+                    }
+                    dates.push(d.timestamp_millis());
+                }
                 other if dates.is_empty() => match other.as_ref().and_then(accumulators::numeric) {
-                    Some(x) if !x.is_nan() => nums.push(x),
+                    Some(x) if !x.is_nan() => {
+                        if nums.is_empty() {
+                            nums.reserve_exact(docs.len());
+                        }
+                        nums.push(x);
+                    }
                     _ => {
                         return bad(format!(
                             "{op} needs the sortBy field to be a number or a date in every \
@@ -1211,14 +1407,17 @@ fn endpoints(
     let n = docs.len();
     match window {
         Window::Whole => Ok(vec![(0, n); n]),
-        Window::Documents(lo, hi) => Ok((0..n)
-            .map(|i| {
+        Window::Documents(lo, hi) => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                deadline::tick()?;
                 let clamp = |v: i128| v.clamp(0, n as i128) as usize;
                 let s = lo.map_or(0, |l| clamp(i as i128 + i128::from(l)));
                 let e = hi.map_or(n, |h| clamp(i as i128 + i128::from(h) + 1));
-                (s, e.max(s))
-            })
-            .collect()),
+                out.push((s, e.max(s)));
+            }
+            Ok(out)
+        }
         Window::Range { lo, hi, unit } => {
             let axis = range_axis(op, docs, &sort[0].path, unit.as_deref())?;
             let mut out = Vec::with_capacity(n);
@@ -1316,7 +1515,6 @@ fn accumulator(
     sink: &mut Sink<'_>,
     from_start: bool,
 ) -> Result<Cells> {
-    let n = docs.len();
     let vars = run.vars;
     let edge = |expr: &Expr, at: Option<usize>| -> Result<Option<Bson>> {
         match at {
@@ -1325,20 +1523,21 @@ fn accumulator(
             None => Ok(Some(Bson::Null)),
         }
     };
-    let mut out: Vec<Option<Bson>> = Vec::with_capacity(n);
     match acc {
         Accumulator::First(expr) | Accumulator::Last(expr) => {
             let first = matches!(acc, Accumulator::First(_));
+            let mut out = Column::new(docs.len(), sink.columns);
             for &(s, e) in ends {
                 deadline::tick()?;
                 let at = (s < e).then(|| if first { s } else { e - 1 });
                 let v = edge(expr, at)?;
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             return per(out);
         }
         Accumulator::Ext(spec) if spec.kind == Kind::Count => {
+            let mut out = Column::new(docs.len(), sink.columns);
             for &(s, e) in ends {
                 deadline::tick()?;
                 let count = e - s;
@@ -1347,7 +1546,7 @@ fn accumulator(
                     Err(_) => Bson::Int64(count as i64),
                 });
                 sink.charge(&v)?;
-                out.push(v);
+                out.push(v)?;
             }
             return per(out);
         }
@@ -1415,9 +1614,9 @@ fn slide(
         if let Some(b) = &v {
             sink.lease.charge(element_bytes(sink.name, b).saturating_mul(n))?;
         }
-        return Ok(Cells::Same(v));
+        return Ok(Cells::Same(v, n));
     }
-    let mut out: Vec<Option<Bson>> = Vec::with_capacity(n);
+    let mut out = Column::new(n, sink.columns);
     let mut at = (0usize, 0usize);
     let mut previous = None;
     for &(s, e) in ends {
@@ -1427,7 +1626,8 @@ fn slide(
         {
             // Charged before the copy is made.
             sink.lease.charge(element_bytes(sink.name, v))?;
-            out.push(Some(v.clone()));
+            let v = v.clone();
+            out.push(Some(v))?;
             continue;
         }
         if s >= at.1 {
@@ -1436,17 +1636,19 @@ fn slide(
             at = (s, s);
         }
         while at.1 < e {
+            deadline::tick()?;
             slider.add(at.1, docs, &mut kept)?;
             at.1 += 1;
         }
         while at.0 < s {
+            deadline::tick()?;
             slider.remove(at.0, docs, &mut kept)?;
             at.0 += 1;
         }
         let v = Some(slider.value(docs, s, e)?);
         previous = Some((s, e));
         sink.charge(&v)?;
-        out.push(v);
+        out.push(v)?;
     }
     per(out)
 }
@@ -1506,12 +1708,15 @@ fn integral(ends: &[(usize, usize)], x: &Axis, y: &Inputs, sink: &mut Sink<'_>) 
     let n = y.values.len();
     // Each area in milliseconds times the value for a date, and divided into the unit once at
     // the end, as the reference does: the epoch's milliseconds are never scaled and subtracted.
-    let areas: Vec<f64> =
-        (1..n).map(|k| x.raw_delta(k - 1, k) * (y.values[k - 1] + y.values[k]) / 2.0).collect();
+    let mut areas: Vec<f64> = Vec::with_capacity(n);
+    for k in 1..n {
+        deadline::tick()?;
+        areas.push(x.raw_delta(k - 1, k) * (y.values[k - 1] + y.values[k]) / 2.0);
+    }
     let unit_len = x.per();
     let mut sum = DoubleSum::default();
     let (mut a_lo, mut a_hi) = (0usize, 0usize);
-    let mut out = Vec::with_capacity(n);
+    let mut out = Column::new(n, sink.columns);
     for &(s, e) in ends {
         deadline::tick()?;
         let v = if e - s < 2 {
@@ -1538,7 +1743,7 @@ fn integral(ends: &[(usize, usize)], x: &Axis, y: &Inputs, sink: &mut Sink<'_>) 
         };
         let v = Some(v);
         sink.charge(&v)?;
-        out.push(v);
+        out.push(v)?;
     }
     per(out)
 }
@@ -1566,9 +1771,6 @@ fn linear_fill(
             return bad("$linearFill: there can be no repeated values in the sort field");
         }
     }
-    // Numbers, all of them.
-    let mut kept = Kept::on(sink.lease.beside(WINDOW_STATE));
-    kept.take(n.saturating_mul(std::mem::size_of::<Bson>()))?;
     let mut values = Vec::with_capacity(n);
     for doc in docs {
         deadline::tick()?;
@@ -1603,7 +1805,7 @@ fn linear_fill(
             other => decimal_of(&other),
         }
     };
-    let mut out = Vec::with_capacity(n);
+    let mut out = Column::new(n, sink.columns);
     for i in 0..n {
         deadline::tick()?;
         let v = if !matches!(values[i], Bson::Null) {
@@ -1639,7 +1841,7 @@ fn linear_fill(
         };
         let v = Some(v);
         sink.charge(&v)?;
-        out.push(v);
+        out.push(v)?;
     }
     per(out)
 }

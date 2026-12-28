@@ -1737,6 +1737,16 @@ fn size(doc: &Document) -> usize {
     crate::budget::held_bytes(doc)
 }
 
+/// The column of an output over `n` documents.
+fn column(n: usize) -> usize {
+    crate::budget::held_slots::<Option<Bson>>(n)
+}
+
+/// The ends of `n` windows and their places on the axis.
+fn ends(n: usize) -> usize {
+    n * (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<f64>())
+}
+
 /// What a cell `n`, an `Int32`, written into a document of the two fields `series` makes
 /// is charged: its key, and no growth of the table (three fields fit its capacity).
 fn n_cell() -> usize {
@@ -1760,16 +1770,18 @@ fn buffered_documents_are_held_to_the_byte_cap_with_an_early_refusal() {
 fn the_values_the_stage_adds_are_held_to_the_byte_cap_exactly() {
     let input = series(&[1, 2, 3]);
     let held: usize = input.iter().map(size).sum();
-    // `n` is an Int32 count: the heap of its key.
+    // `n` is an Int32 count: the heap of its key. Beside it there are the column of the counts
+    // and the ends of the windows they are counted over.
     let cell = n_cell();
+    let added = 3 * cell + column(3) + ends(3);
     let spec = spec_of(set(doc! {"output": {"n": {"$count": {}}}}));
-    // The cap is exactly what the documents and three cells come to: allowed.
-    let out = window::apply(&spec, input.clone(), &capped(held + 3 * cell), &[]).unwrap();
+    // The cap is exactly what the documents and what is added come to: allowed.
+    let out = window::apply(&spec, input.clone(), &capped(held + added), &[]).unwrap();
     assert_eq!(out.len(), 3);
     // One byte less: refused, with the total that passed.
-    let err = window::apply(&spec, input, &capped(held + 3 * cell - 1), &[]).unwrap_err();
+    let err = window::apply(&spec, input, &capped(held + added - 1), &[]).unwrap_err();
     assert!(
-        matches!(err, Error::ValueTooLarge { bytes, max, .. } if bytes == held + 3 * cell && max == held + 3 * cell - 1),
+        matches!(err, Error::ValueTooLarge { bytes, max, .. } if bytes == held + added && max == held + added - 1),
         "{err:?}"
     );
 }
@@ -2464,12 +2476,14 @@ fn the_refusal_names_the_stage_and_its_buffer_limit_not_one_document() {
 fn the_sort_keys_taken_are_charged() {
     let input = series(&[1, 2, 3]);
     let held: usize = input.iter().map(size).sum();
-    // Each Int32 key is a slot of its own; and the `$documentNumber` output is a cell, an
-    // Int32 named `n`.
+    // Each Int32 key is a slot of its own, in a list with a place for each document, which is
+    // there twice while it is sorted. They are given back when the documents are in order: the
+    // `$documentNumber` output, a cell for each and the column, is less than that.
     let key = crate::budget::held_bytes_bson(&Bson::Int32(0));
-    let cell = n_cell();
+    let list = crate::budget::held_slots::<(Vec<Bson>, usize)>(3);
+    assert!(3 * n_cell() + column(3) < 2 * list + 3 * key);
     let spec = spec_of(set(doc! {"sortBy": {"qty": 1}, "output": {"n": {"$documentNumber": {}}}}));
-    let exact = held + 3 * key + 3 * cell;
+    let exact = held + 2 * list + 3 * key;
     assert_eq!(window::apply(&spec, input.clone(), &capped(exact), &[]).unwrap().len(), 3);
     let err = window::apply(&spec, input, &capped(exact - 1), &[]).unwrap_err();
     assert!(matches!(err, Error::ValueTooLarge { bytes, .. } if bytes == exact), "{err:?}");
@@ -2480,11 +2494,11 @@ fn the_stages_of_one_pipeline_and_the_branches_of_a_facet_share_one_budget() {
     let input = series(&[1, 2, 3, 4, 5]);
     let held: usize = input.iter().map(size).sum();
     let cell = n_cell();
-    let one = held + 5 * cell;
+    let one = held + 5 * cell + column(5) + ends(5);
     let stage = set(doc! {"output": {"n": {"$count": {}}}});
     // One stage fits, and so do two in a row: the first gives its bytes back when it is done.
     // (The second reads documents that now hold the first one's field, and adds its own.)
-    let limits = capped(held + 10 * cell + 5);
+    let limits = capped(held + 10 * cell + column(5) + ends(5) + 5);
     let stages = aggregate::parse(&[stage.clone(), stage.clone()]).unwrap();
     let mut docs = input.clone();
     for s in &stages {

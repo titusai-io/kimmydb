@@ -611,8 +611,8 @@ fn sort_keyed(
         }
         keyed.push((sort, doc));
     }
-    sort_runs(keys, &mut keyed)?;
-    Ok(merge_runs(keys, keyed, SORT_RUN)?.into_iter().map(|(_, doc)| doc).collect())
+    let sorted = sort_by_until_deadline(keyed, |a, b| compare_keys(keys, &a.0, &b.0))?;
+    Ok(sorted.into_iter().map(|(_, doc)| doc).collect())
 }
 
 /// What the sort keys of one document are charged: the vector and the values in it.
@@ -621,27 +621,43 @@ fn keys_bytes(sort: &[Bson]) -> usize {
         .fold(std::mem::size_of::<Vec<Bson>>(), |sum, key| sum.saturating_add(held_bytes_bson(key)))
 }
 
-/// Sort `keyed` in runs of [`SORT_RUN`], a look at the clock before each.
-fn sort_runs(keys: &[SortKey], keyed: &mut [(Vec<Bson>, Document)]) -> Result<()> {
-    for run in keyed.chunks_mut(SORT_RUN) {
+/// Sort `items` by `order`, stably, as the standard sort does, and stop with
+/// `Err(DeadlineExceeded)` once this thread's deadline has passed: in runs of [`SORT_RUN`], a
+/// look at the clock before each, and then the runs merged ([`merge_runs`]). For whatever is as
+/// long as a stage's input.
+pub fn sort_by_until_deadline<T>(
+    mut items: Vec<T>,
+    order: impl Fn(&T, &T) -> Ordering,
+) -> Result<Vec<T>> {
+    sort_runs(&mut items, &order)?;
+    merge_runs(items, SORT_RUN, order)
+}
+
+/// Sort `items` in runs of [`SORT_RUN`], a look at the clock before each.
+fn sort_runs<T>(items: &mut [T], order: impl Fn(&T, &T) -> Ordering) -> Result<()> {
+    for run in items.chunks_mut(SORT_RUN) {
         kimmy_core::deadline::check()?;
-        run.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+        run.sort_by(&order);
     }
     Ok(())
 }
 
-/// Merge the sorted runs of `width` documents that `keyed` is made of, pairwise and
-/// stably, until it is one run; a tick per document merged.
-fn merge_runs(
-    keys: &[SortKey],
-    mut keyed: Vec<(Vec<Bson>, Document)>,
+/// Merge the sorted runs of `width` items that `items` is made of, pairwise and stably, until
+/// it is one run; a tick per item merged. Runs that follow one another in order already (an
+/// input that arrived sorted) are one run as they are.
+fn merge_runs<T>(
+    mut items: Vec<T>,
     mut width: usize,
-) -> Result<Vec<(Vec<Bson>, Document)>> {
+    order: impl Fn(&T, &T) -> Ordering,
+) -> Result<Vec<T>> {
     let mut ticker = kimmy_core::deadline::Ticker::new();
-    let total = keyed.len();
+    let total = items.len();
+    if (width..total).step_by(width).all(|at| order(&items[at - 1], &items[at]).is_le()) {
+        return Ok(items);
+    }
     while width < total {
         let mut merged = Vec::with_capacity(total);
-        let mut rest = keyed.into_iter();
+        let mut rest = items.into_iter();
         loop {
             let left: Vec<_> = rest.by_ref().take(width).collect();
             if left.is_empty() {
@@ -652,9 +668,9 @@ fn merge_runs(
             loop {
                 ticker.tick()?;
                 // The right side goes first only when strictly less: ties keep the
-                // left (earlier) document first, which is what makes the sort stable.
+                // left (earlier) item first, which is what makes the sort stable.
                 let take_right = match (left.peek(), right.peek()) {
-                    (Some(l), Some(r)) => compare_keys(keys, &r.0, &l.0) == Ordering::Less,
+                    (Some(l), Some(r)) => order(r, l) == Ordering::Less,
                     (None, Some(_)) => true,
                     (Some(_), None) => false,
                     (None, None) => break,
@@ -663,10 +679,10 @@ fn merge_runs(
                 merged.extend(next);
             }
         }
-        keyed = merged;
+        items = merged;
         width = width.saturating_mul(2);
     }
-    Ok(keyed)
+    Ok(items)
 }
 
 /// The first documents of a sort, taken as the documents arrive (ADR-270): a `$sort` followed
@@ -1415,8 +1431,30 @@ mod tests {
         (0..n).rev().map(|i| (vec![Bson::Int64(i)], doc! { "_id": i })).collect()
     }
 
-    fn by_v() -> Vec<SortKey> {
-        vec![SortKey::new("v", false)]
+    fn by_v(a: &(Vec<Bson>, Document), b: &(Vec<Bson>, Document)) -> Ordering {
+        compare_keys(&[SortKey::new("v", false)], &a.0, &b.0)
+    }
+
+    #[test]
+    fn a_sort_the_deadline_can_stop_is_the_stable_sort() {
+        // Lengths around the runs and the merges of them, of few values, so most items tie and
+        // only their places tell them apart; and inputs that are in order, or in reverse.
+        let order = |a: &(u64, usize), b: &(u64, usize)| a.0.cmp(&b.0);
+        let mut state = 7u64;
+        for len in [0, 1, SORT_RUN - 1, SORT_RUN, SORT_RUN + 1, 3 * SORT_RUN, 5 * SORT_RUN + 17] {
+            let mut random = || {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_041);
+                (state >> 33) % 50
+            };
+            let shuffled: Vec<(u64, usize)> = (0..len).map(|at| (random(), at)).collect();
+            let rising: Vec<(u64, usize)> = (0..len).map(|at| (at as u64 / 7, at)).collect();
+            let falling: Vec<(u64, usize)> = (0..len).map(|at| ((len - at) as u64, at)).collect();
+            for items in [shuffled, rising, falling] {
+                let mut expected = items.clone();
+                expected.sort_by(order);
+                assert!(sort_by_until_deadline(items, order).unwrap() == expected, "{len}");
+            }
+        }
     }
 
     /// Two keys go through one array together and one of them on into an array inside it. The
@@ -1437,12 +1475,12 @@ mod tests {
     #[test]
     fn the_runs_of_a_sort_are_sorted_with_a_look_at_the_deadline_before_each() {
         let mut rows = keyed(5);
-        sort_runs(&by_v(), &mut rows).unwrap();
+        sort_runs(&mut rows, by_v).unwrap();
         let ids: Vec<i64> = rows.iter().map(|(_, d)| d.get_i64("_id").unwrap()).collect();
         assert_eq!(ids, [0, 1, 2, 3, 4]);
         let _expired = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
         let mut rows = keyed(5);
-        assert!(matches!(sort_runs(&by_v(), &mut rows), Err(Error::DeadlineExceeded)));
+        assert!(matches!(sort_runs(&mut rows, by_v), Err(Error::DeadlineExceeded)));
     }
 
     #[test]
@@ -1454,11 +1492,11 @@ mod tests {
         };
         let mut rows = run(&[(1, 10), (3, 11)]);
         rows.extend(run(&[(1, 20), (2, 21)]));
-        let merged = merge_runs(&by_v(), rows.clone(), 2).unwrap();
+        let merged = merge_runs(rows.clone(), 2, by_v).unwrap();
         let ids: Vec<i64> = merged.iter().map(|(_, d)| d.get_i64("_id").unwrap()).collect();
         assert_eq!(ids, [10, 20, 21, 11]);
         let _expired = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
-        assert!(matches!(merge_runs(&by_v(), rows, 2), Err(Error::DeadlineExceeded)));
+        assert!(matches!(merge_runs(rows, 2, by_v), Err(Error::DeadlineExceeded)));
     }
 
     #[test]
