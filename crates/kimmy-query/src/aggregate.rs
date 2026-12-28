@@ -3819,14 +3819,8 @@ static NULL: Bson = Bson::Null;
 /// does not join a local `1`, and `a.0.0` gives 1: q7s4i 417). Every other value is a key with
 /// the elements of the array it is.
 pub fn foreign_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
-    let rule = path::Rule {
-        mode: path::Mode::Filter,
-        on_ambiguous: path::OnAmbiguous::Ignore,
-        positions: path::Positions::Read,
-    };
-    let walked = path::walk_document(doc, field, rule).map(|walk| walk.values).unwrap_or_default();
     let mut out = Vec::new();
-    for (value, by_position) in walked {
+    for (value, by_position) in path::read_document(doc, field).values {
         out.push(value);
         if let Bson::Array(items) = value
             && !by_position
@@ -3846,15 +3840,10 @@ pub fn foreign_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> 
 /// local `[]` joins 2, 3 and 6). A local `[[]]` still meets a foreign `[]` through its element
 /// and a foreign `[[]]` as itself.
 pub fn local_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
-    let segments: Vec<&str> = field.split('.').collect();
-    let mut found = Vec::new();
-    if let Some((head, rest)) = segments.split_first()
-        && let Some(value) = doc.get(*head)
-    {
-        local_descend(value, rest, &mut found);
-    }
+    let rule = path::Rule { mode: path::Mode::Join, ..path::FILTER };
+    let walked = path::walk_document(doc, field, rule).unwrap_or_default();
     let mut out = Vec::new();
-    for value in found {
+    for (value, _) in walked.values {
         match value {
             Bson::Array(items) if items.is_empty() => out.push(&NULL),
             Bson::Array(items) => {
@@ -3865,36 +3854,6 @@ pub fn local_join_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
         }
     }
     out
-}
-
-fn local_descend<'a>(value: &'a Bson, segments: &[&str], out: &mut Vec<&'a Bson>) {
-    let Some((head, rest)) = segments.split_first() else {
-        out.push(value);
-        return;
-    };
-    match value {
-        Bson::Document(doc) => {
-            if let Some(next) = doc.get(*head) {
-                local_descend(next, rest, out);
-            }
-        }
-        Bson::Array(items) => {
-            if let Some(index) = path::read_position(head)
-                && let Some(item) = items.get(index)
-                && matches!(item, Bson::Document(_))
-            {
-                local_descend(item, rest, out);
-            }
-            for item in items {
-                if let Bson::Document(doc) = item
-                    && let Some(next) = doc.get(*head)
-                {
-                    local_descend(next, rest, out);
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// [`join_values`] for the links of a `$graphLookup`: a position is a run of digits, leading

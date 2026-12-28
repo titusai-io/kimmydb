@@ -1,12 +1,15 @@
 //! A query cannot end the node by building a value too deep for a stack: over HTTP, on a server
 //! whose threads have the stack the server's have, every request that did is answered with a
-//! `400` that names the limit, and the server answers the next one.
+//! `400` that names the limit, and the server answers the next one. Nor can it by a path that
+//! was read once for each way through a value, whose number doubled with each level.
 //!
-//! A stack that overflows ends the process, so the server runs in a child of the test: its end
-//! is a failure of the test, and not of the ones beside it.
+//! A stack that overflows ends the process, and so does memory that runs out, so the server runs
+//! in a child of the test, with little memory to take: its end is a failure of the test, and not
+//! of the ones beside it.
 
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +20,13 @@ const PROBE: &str = "KIMMY_NESTED_PROBE";
 /// none, so it is the standard library's 2 MiB. The frames of a debug build are several times
 /// larger, and an answer of 256 levels takes nearly all of that there, so its stack is larger too.
 const THREAD_STACK: usize = if cfg!(debug_assertions) { 8 << 20 } else { 2 << 20 };
+
+/// The address space of a child in KiB, where a shell can set one: many times what a server with
+/// a few documents uses, and little of a machine.
+const CHILD_KIB: usize = 4 << 20;
+
+/// How long a request may take. Each is of a few kilobytes and answered in well under a second.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Server {
     addr: std::net::SocketAddr,
@@ -48,16 +58,24 @@ impl Server {
 
     /// The status and the text of the answer to `body` posted to `route` of the collection.
     async fn post(&self, route: &str, body: &Value) -> (u16, String) {
+        self.send("POST", &format!("coll/b/{route}"), body).await
+    }
+
+    /// The status and the text of the answer to `body` sent to `path` of the database.
+    async fn send(&self, method: &str, path: &str, body: &Value) -> (u16, String) {
         let body = body.to_string();
         let request = format!(
-            "POST /v1/db/lab/coll/b/{route} HTTP/1.1\r\nHost: kimmy\r\nConnection: close\r\n\
+            "{method} /v1/db/lab/{path} HTTP/1.1\r\nHost: kimmy\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).await.unwrap();
+        let answered = async {
+            let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.read_to_string(&mut answer).await.unwrap();
+        };
+        in_time(answered, method, path).await;
         let status = answer.split(' ').nth(1).and_then(|s| s.parse().ok());
         (status.unwrap_or_else(|| panic!("no status: {answer:?}")), answer)
     }
@@ -77,6 +95,18 @@ impl Server {
     }
 }
 
+/// `answer`, or the end of the child: a thread that does not come back would keep the runtime, and
+/// the test with it, from ending.
+async fn in_time<T>(answer: impl Future<Output = T>, method: &str, path: &str) -> T {
+    match tokio::time::timeout(PATIENCE, answer).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            eprintln!("{method} {path} was not answered in {PATIENCE:?}");
+            std::process::abort();
+        }
+    }
+}
+
 /// Run `test` again in a process of its own, where `body` runs on a runtime with threads of
 /// [`THREAD_STACK`].
 fn in_a_child<F: Future<Output = ()> + Send + 'static>(test: &str, body: F) {
@@ -91,7 +121,10 @@ fn in_a_child<F: Future<Output = ()> + Send + 'static>(test: &str, body: F) {
         println!("NESTED_PROBE_FINISHED");
         return;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
+    let limited = format!("ulimit -v {CHILD_KIB} 2>/dev/null; exec \"$0\" \"$@\"");
+    let output = Command::new("sh")
+        .args(["-c", &limited])
+        .arg(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(PROBE, "1")
         .output()
@@ -286,5 +319,109 @@ fn an_answer_of_256_levels_is_given_and_one_of_257_is_refused() {
         }
         let update = json!({"filter": {"_id": 1}, "update": stages_to(200)[1..]});
         server.refuses("an update pipeline", "update", update, "invalid update: ").await;
+    });
+}
+
+/// `leaf` inside `n` arrays, each of one object with the field `0`: two levels for each.
+fn tower(leaf: Value, n: usize) -> Value {
+    (0..n).fold(leaf, |inside, _| json!([{ "0": inside }]))
+}
+
+/// The path `a` and `n` names of `0`, each a position in an array of [`tower`] and a field of its
+/// member. The leaf of `n` towers is read by `n` to `2 n` of them.
+fn zeros(n: usize) -> String {
+    format!("a{}", ".0".repeat(n))
+}
+
+/// The number of documents an answer holds, by the `_id` each has.
+fn answered(answer: &str) -> usize {
+    answer.matches("\"_id\":").count()
+}
+
+#[test]
+fn a_path_of_digits_over_arrays_in_arrays_is_answered_at_once() {
+    in_a_child("a_path_of_digits_over_arrays_in_arrays_is_answered_at_once", async {
+        let server = Server::start().await;
+        // A reader alone, on a collection of two flat documents.
+        let built = json!({"$project": {"a": {"$literal": tower(json!(1), 48)}}});
+        // A search of an array in the body of another, `n` times.
+        let bodies = |n: usize, path: &str, value: i32| {
+            (0..n).fold(json!({"0": value}), |inside, _| json!({path: {"$elemMatch": inside}}))
+        };
+        let join = |from: String| {
+            json!({"$lookup": {
+                "from": "b", "localField": from, "foreignField": "_id", "as": "j",
+            }})
+        };
+        for (name, stages, found) in [
+            ("$match", vec![json!({"$match": {zeros(50): 1}})], 2),
+            ("$match on another value", vec![json!({"$match": {zeros(50): 7}})], 0),
+            ("$match past the leaf", vec![json!({"$match": {zeros(97): 1}})], 0),
+            ("$elemMatch", vec![json!({"$match": {zeros(60): {"$elemMatch": {"0": 1}}}})], 2),
+            (
+                "$elemMatch in itself",
+                vec![json!({"$match": {"a": {"$elemMatch": bodies(47, "0", 1)}}})],
+                2,
+            ),
+            (
+                "$elemMatch in itself, each by many ways",
+                vec![json!({"$match": {"a": {"$elemMatch": bodies(23, "0.0.0", 7)}}})],
+                0,
+            ),
+            ("$lookup", vec![join(zeros(50)), json!({"$match": {"j.q": 1}})], 4),
+        ] {
+            let mut pipeline = vec![built.clone()];
+            pipeline.extend(stages);
+            let (status, answer) = server.aggregate(json!(pipeline)).await;
+            assert_eq!((status, answered(&answer)), (200, found), "{name}: {answer}");
+        }
+
+        // A stored one, a write that finds it by such a path, and the write after that.
+        let tall = json!({"_id": "t", "a": tower(json!(1), 48)});
+        let (status, answer) = server.post("docs", &tall).await;
+        assert_eq!(status, 201, "{answer}");
+        for (value, matched) in [(7, 0), (1, 1)] {
+            let filter = json!({"_id": "t", zeros(95): value});
+            let update = json!({"filter": filter, "update": {"$set": {"z": 1}}});
+            let (status, answer) = server.post("update", &update).await;
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer.contains(&format!("\"matched\":{matched}")), "{answer}");
+        }
+        let (status, answer) = server.send("POST", "coll/other/docs", &json!({"_id": 1})).await;
+        assert_eq!(status, 201, "{answer}");
+    });
+}
+
+#[test]
+fn a_watch_filter_of_digits_over_arrays_in_arrays_is_answered_at_once() {
+    in_a_child("a_watch_filter_of_digits_over_arrays_in_arrays_is_answered_at_once", async {
+        let server = Server::start().await;
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        // `{"a.0.0...": 1}`, whose braces, quotes and colon a URL holds escaped.
+        let filter = format!("%7B%22{}%22%3A1%7D", zeros(50));
+        let request = format!(
+            "GET /v1/db/lab/coll/b/watch?filter={filter} HTTP/1.1\r\nHost: kimmy\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut said = Vec::new();
+        let mut until = async |text: &str| {
+            let read = async {
+                while !String::from_utf8_lossy(&said).contains(text) {
+                    assert_ne!(stream.read_buf(&mut said).await.unwrap(), 0, "closed: {said:?}");
+                }
+            };
+            in_time(read, "watch for", text).await;
+        };
+        until("101 Switching Protocols").await;
+        until("\r\n\r\n").await;
+        for (id, leaf) in [("other", 7), ("found", 1)] {
+            let tall = json!({"_id": id, "a": tower(json!(leaf), 48)});
+            let (status, answer) = server.post("docs", &tall).await;
+            assert_eq!(status, 201, "{answer}");
+        }
+        until("found").await;
+        assert!(!String::from_utf8_lossy(&said).contains("other"));
     });
 }
