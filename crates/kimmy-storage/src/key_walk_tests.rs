@@ -344,9 +344,8 @@ fn the_states_of_large_documents_are_built_within_the_walk() {
 #[test]
 fn a_row_whose_state_is_not_that_of_its_hash_ends_both_walks() {
     let (engine, _dir) = engine();
-    let rows: Vec<Row> =
-        (0..200u64).map(|i| Row { origin: 1, at: i % 40, violation: false }).collect();
-    write(&engine, &rows[..40]);
+    let rows: Vec<Row> = (0..40u64).map(|i| Row { origin: 1, at: i, violation: false }).collect();
+    write(&engine, &rows);
     let key = codec::oplog_key(&stamp_of(&rows[25]));
     let txn = engine.begin_write(WriterHolder::Write).unwrap();
     {
