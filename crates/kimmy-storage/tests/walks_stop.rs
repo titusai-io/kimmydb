@@ -157,6 +157,10 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code reading the index entries of one leaf at a time, in a store it wrote itself",
     ),
     (
+        "log_walk_ahead_tests::every_leaf_is_asked_for_before_the_walk_is_there_and_in_the_order_of_the_file",
+        "test code reading the oplog of a store it wrote itself, 6,000 rows, as the walk of a first start does",
+    ),
+    (
         "purge_order_tests::rows",
         "test code reading every document and index entry of a store it wrote itself, to compare it with another",
     ),

@@ -78,21 +78,20 @@ fn every_leaf_is_asked_for_before_the_walk_is_there_and_in_the_order_of_the_file
 
 #[test]
 fn the_walk_finds_the_same_whatever_the_file_says() {
-    let (e, ..) = a_store(3_000);
+    let (e, _, _, dir) = a_store(3_000);
     in_the_file(&e);
+    drop(e);
+    // As at a start: no engine is over the store yet.
+    let path = dir.path().join("kimmy.redb");
+    let store = redb::Database::open(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
     let walked = |file: &Copy| {
         let (raised, walk, differs) =
-            Engine::rebuild_version_vector_if_stale(e.db(), file).unwrap();
+            Engine::rebuild_version_vector_if_stale(&store, file).unwrap();
         (raised, walk.rows, walk.logical_bytes, differs)
     };
-    let sound = walked(&Copy::of(&e));
+    let sound = walked(&Copy::holding(bytes.clone()));
     assert!(!sound.0 && !sound.3 && sound.1 > 3_000, "premise: {sound:?}");
-    let bytes = {
-        let file = &**e.log.checkpoints().file();
-        let mut bytes = vec![0; Pages::len(file).unwrap() as usize];
-        Pages::read(file, 0, &mut bytes).unwrap();
-        bytes
-    };
     assert_eq!(walked(&Copy::holding(Vec::new())), sound, "no file");
     assert_eq!(walked(&Copy::holding(vec![0xff; bytes.len()])), sound, "a file of anything");
     let half = bytes[..bytes.len() / 2].to_vec();
