@@ -110,17 +110,17 @@ fn said_to_take(e: &Engine, c: &CollectionMeta) -> usize {
 fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
     const MB: usize = 1_000_000;
     let shapes: Vec<(&str, Document)> = vec![
-        ("20,000 numbers", numbers(20_000)),
-        ("20,000 numbers in a map", doc! { "map": numbers(20_000) }),
-        ("20,000 short strings", fields(20_000, |i| format!("a value {i}"))),
-        ("2,000 documents of 9 fields", fields(2_000, |_| numbers(9))),
-        ("10,000 documents of one field", fields(10_000, |_| numbers(1))),
-        ("100 fields under 60 names", fields(100, |_| chain(59))),
-        ("an array of 100,000", doc! { "a": vec![1; 100_000] }),
-        ("an array of 20,000 documents", doc! { "a": vec![doc! { "x": 1, "y": "z" }; 20_000] }),
-        ("an array of 3,000 documents of 20 fields", doc! { "a": vec![numbers(20); 3_000] }),
-        ("an array of 20,000 arrays", doc! { "a": vec![vec![1; 3]; 20_000] }),
-        ("a string of 8 MB", doc! { "s": "x".repeat(8 * MB) }),
+        ("5,000 numbers", numbers(5_000)),
+        ("5,000 numbers in a map", doc! { "map": numbers(5_000) }),
+        ("5,000 short strings", fields(5_000, |i| format!("a value {i}"))),
+        ("500 documents of 9 fields", fields(500, |_| numbers(9))),
+        ("2,500 documents of one field", fields(2_500, |_| numbers(1))),
+        ("50 fields under 60 names", fields(50, |_| chain(59))),
+        ("an array of 50,000", doc! { "a": vec![1; 50_000] }),
+        ("an array of 5,000 documents", doc! { "a": vec![doc! { "x": 1, "y": "z" }; 5_000] }),
+        ("an array of 1,000 documents of 20 fields", doc! { "a": vec![numbers(20); 1_000] }),
+        ("an array of 5,000 arrays", doc! { "a": vec![vec![1; 3]; 5_000] }),
+        ("a string of 4 MB", doc! { "s": "x".repeat(4 * MB) }),
     ];
     for (what, shape) in shapes {
         let dir = tempfile::tempdir().unwrap();

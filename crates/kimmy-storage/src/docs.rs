@@ -1212,12 +1212,14 @@ impl Engine {
     ) -> Result<(Document, CheckedInsert)> {
         let (doc, checked) = self.check_unfiled(tables, coll, doc, seen)?;
         let prior_meta = checked.prior_meta.as_deref();
-        // What is written builds the state again, so only a document that could be over the limit is measured here.
-        if coll.merge_policy == MergePolicy::Field
-            && !field_write::always_admitted(prior_meta.map_or(0, <[u8]>::len), checked.body.len())
-        {
+        if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
-            field_write::validate_insert(writer, prior_meta, &doc, checked.body.len())?;
+            let (state, body) = (prior_meta.unwrap_or_default(), checked.body.len());
+            writer.admit_memory(Before { state, document: None }, &doc, body)?;
+            // What is written builds the state again, so only a document that could be over the limit is measured here.
+            if !field_write::always_admitted(state.len(), body) {
+                field_write::validate_insert(writer, prior_meta, &doc, body)?;
+            }
         }
         // Same transaction as the document write, so the index cannot describe
         // a state that never existed. A unique violation returns here, before
