@@ -15808,7 +15808,7 @@ async fn set_window_fields_densify_and_fill_run_over_http_and_refuse_what_they_c
         assert_eq!(res.status, 400, "{stage}: {:?}", res.body);
         assert!(res.body["message"].as_str().unwrap().contains(needle), "{stage}: {:?}", res.body);
     }
-    // A range that would make more documents than the pipeline holds is refused before any are.
+    // A range that would make more documents than the request may hold is refused before any are.
     server
         .post(
             "/v1/db/shop/coll/w/docs",
@@ -15820,9 +15820,13 @@ async fn set_window_fields_densify_and_fill_run_over_http_and_refuse_what_they_c
         { "$densify": { "field": "day", "range": { "step": 1, "bounds": "full" } } }
     ]))
     .await;
-    assert_eq!(res.status, 400, "{:?}", res.body);
+    assert_eq!(res.status, 413, "{:?}", res.body);
+    assert_eq!(res.body["error"], "answer_too_large", "{:?}", res.body);
     assert!(
-        res.body["message"].as_str().unwrap().contains("$densify would produce"),
+        res.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("the documents $densify buffers and generates is"),
         "{:?}",
         res.body
     );
