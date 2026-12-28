@@ -15,8 +15,10 @@
 //!
 //! The cost is that the writer is held for the match as well as the commit. An
 //! indexed filter adds microseconds; an unindexed one adds the whole collection
-//! scan, and that blocks every other write on the node. [`MAX_CANDIDATES`] is
-//! the bound that keeps the worst case a refusal rather than a stall.
+//! scan, and that blocks every other write on the node, as a sort over many matches
+//! does. What bounds the worst case is the request's deadline, looked at per document,
+//! which ends the scan with nothing written (ADR-266). How many documents match does
+//! not: a sorted write holds the best match so far and no other (ADR-315).
 //!
 //! # Why the query language is not in this crate
 //!
@@ -55,15 +57,12 @@ use crate::field_write;
 use crate::meta::CollectionMeta;
 use crate::{Engine, codec, index, tables};
 
-/// How many matching documents may be held inside the write transaction.
+/// The most documents one transaction of a `multi: true` filtered write may be configured to
+/// change ([`Engine::set_multi_chunk_docs`]), and so the most a filtered write holds at once.
 ///
-/// Sorting to choose one means materialising every match, and that happens
-/// while the single writer is held. A full scan of 10,000 documents is ~8 ms
-/// ([Benchmarks](../../../docs/benchmarks.md)) and `find`'s own `MAX_LIMIT` is
-/// 10,000 for exactly that reason, so the same ceiling applies here — but as a
-/// **refusal** rather than a truncation, because silently choosing from a
-/// prefix of the matches would return the wrong document with no way to tell.
-pub const MAX_CANDIDATES: usize = 10_000;
+/// They are all held, each with its stored body, while the single writer is. It bounds a
+/// setting, and refuses no request.
+pub const MAX_CHUNK_DOCS: usize = 10_000;
 
 /// Documents a `multi: true` filtered write commits per transaction when
 /// nothing configured otherwise (ADR-086).
@@ -131,16 +130,29 @@ impl Candidates {
 
 /// How [`Engine::collect_matches`] looks through the candidates.
 struct Scan<'a> {
-    limit: Option<usize>,
+    keep: Keep,
     after: Option<&'a [u8]>,
     keep_bodies: bool,
     examine_at_most: Option<u64>,
+}
+
+/// Which of the documents that match [`Engine::collect_matches`] keeps.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// The first so many, in the order of the scan, which ends at the last of them.
+    First(usize),
+    /// The one that [`ModifySpec::compare`] puts before every other, and of those it does not
+    /// separate the first in the order of the scan: what a stable sort of all of them puts first.
+    /// Every candidate is looked at, and one match is held at a time.
+    Best,
 }
 
 /// What [`Engine::collect_matches`] found.
 struct Found {
     matches: Vec<Match>,
     examined: u64,
+    /// The refusal of the first match the sort cannot read ([`ModifySpec::check_sortable`]).
+    unsortable: Option<kimmy_core::Error>,
     /// The scan ended at [`Scan::examine_at_most`], so `matches` may lack some.
     gave_up: bool,
 }
@@ -164,13 +176,18 @@ pub trait ModifySpec {
     /// [`StorageError::PartiallyApplied`].
     fn matches(&self, doc: &Document) -> kimmy_core::Result<bool>;
 
-    /// Order for choosing among matches; the first after sorting wins.
-    ///
-    /// Returning `Ordering::Equal` for everything leaves the scan's own order,
-    /// which is `_id` order for an index scan and storage order otherwise.
+    /// Order for choosing among matches: the one before every other wins, and of those that
+    /// are equal the first in the order of the scan.
     fn compare(&self, a: &Document, b: &Document) -> Ordering;
 
-    /// Whether a match can be ordered, asked of **every** match before any two are compared. An
+    /// Whether [`Self::compare`] orders anything. `false` is a write of the first match in
+    /// the order of the scan, which is `_id` order for an index scan and storage order otherwise:
+    /// the scan ends there, and the writer is held for no more than that.
+    fn sorts(&self) -> bool {
+        true
+    }
+
+    /// Whether a match can be ordered, asked of **every** match, before it is compared. An
     /// `Err` is the caller's refusal of the sort for this document, which fails the write before
     /// anything is written (the reference's 16746, for a sort that reads a position beside a
     /// field of that name). The default orders everything.
@@ -245,9 +262,10 @@ pub trait ModifySpec {
     ///
     /// A chunk holds up to [`Engine::multi_chunk_docs`] matched documents, each with its
     /// stored body, from the moment it matches until the chunk is written; a
-    /// `find_and_modify` that sorts holds up to [`MAX_CANDIDATES`] of them. Each is
-    /// [`MatchHold::take`]n as it matches, so a refusal ends the chunk before anything is
-    /// written, and [`MatchHold::give_all`] is called when the chunk ends, on every path.
+    /// `find_and_modify` holds one, the best it has seen. Each is
+    /// [`MatchHold::take`]n as it is kept, so a refusal ends the chunk before anything is
+    /// written, and [`MatchHold::give_all`] is called when the chunk ends, on every path, and
+    /// when a better match takes the place of the one held.
     /// `None`, the default, charges nothing.
     fn match_hold(&self) -> Option<&dyn MatchHold> {
         None
@@ -259,7 +277,8 @@ pub trait MatchHold {
     /// One more document matched, and is held with `body` bytes of its stored image (none
     /// when the write does not keep it). A refusal ends the write's chunk with its error.
     fn take(&self, doc: &Document, body: usize) -> kimmy_core::Result<()>;
-    /// Every document held is let go: the chunk is written, or has ended.
+    /// Every document held is let go: the chunk is written, or has ended, or the one document
+    /// held is replaced by another.
     fn give_all(&self);
 }
 
@@ -487,7 +506,8 @@ impl Engine {
                 .map_err(none)?;
         // The matches are let go of when the chunk is, the write of them included.
         let _given_back = GivesBackMatches(spec.match_hold());
-        let scan = Scan { limit: Some(budget), after, keep_bodies: true, examine_at_most: None };
+        let scan =
+            Scan { keep: Keep::First(budget), after, keep_bodies: true, examine_at_most: None };
         let Found { matches, examined, .. } =
             match self.collect_matches(&txn, coll, candidates, spec, scan) {
                 Ok(found) => found,
@@ -583,7 +603,7 @@ impl Engine {
     ) -> Result<Option<(ModifyManyOutcome, Option<OplogEntry>)>> {
         let _given_back = GivesBackMatches(spec.match_hold());
         let scan = Scan {
-            limit: Some(1),
+            keep: Keep::First(1),
             after: None,
             keep_bodies: true,
             examine_at_most: Some(MAX_COMBINED_EXAMINED),
@@ -677,8 +697,8 @@ impl Engine {
         spec: &dyn ModifySpec,
         examine_at_most: Option<u64>,
     ) -> Result<Option<(ModifyOutcome, Option<OplogEntry>)>> {
-        // Every match is held to sort them, and the chosen one to write it: let go of
-        // together, when the write is over.
+        // The best match is held while the others are looked at, and to write it: let go of
+        // when the write is over.
         let _given_back = GivesBackMatches(spec.match_hold());
 
         let chosen = match self.choose(txn, coll, candidates, spec, examine_at_most)? {
@@ -828,7 +848,8 @@ impl Engine {
         Ok((next, entry))
     }
 
-    /// Collect matches inside the transaction and pick the first after sorting.
+    /// Find the match to write inside the transaction: the first of a stable sort of all of them,
+    /// or without a sort the first the scan finds. One is held at a time, however many match.
     fn choose(
         &self,
         txn: &crate::capture::Txn,
@@ -837,31 +858,22 @@ impl Engine {
         spec: &dyn ModifySpec,
         examine_at_most: Option<u64>,
     ) -> Result<Choice> {
-        // Every match, because the sort has to see them all to pick one —
-        // without their stored bodies, which only the chosen one needs: up
-        // to `MAX_CANDIDATES` of them would otherwise be held twice over
-        // under the writer.
-        let scan = Scan { limit: None, after: None, keep_bodies: false, examine_at_most };
-        let Found { mut matches, gave_up, .. } =
+        // Without its stored body, which only the one that is chosen needs.
+        let keep = if spec.sorts() { Keep::Best } else { Keep::First(1) };
+        let scan = Scan { keep, after: None, keep_bodies: false, examine_at_most };
+        let Found { mut matches, gave_up, unsortable, .. } =
             self.collect_matches(txn, coll, candidates, spec, scan)?;
 
         if gave_up {
             return Ok(Choice::GaveUp);
         }
-        if matches.is_empty() {
+        // A document the sort cannot read refuses it, whether or not it would have been chosen.
+        if let Some(refused) = unsortable {
+            return Err(StorageError::Core(refused));
+        }
+        let Some(mut chosen) = matches.pop() else {
             return Ok(Choice::Nothing);
-        }
-        // The keys of every match are taken before any two are compared, so a document the sort
-        // cannot read refuses it whether or not it would have been compared.
-        for found in &matches {
-            spec.check_sortable(&found.doc).map_err(StorageError::Core)?;
-        }
-        // `sort_by` rather than picking a minimum: the comparator is the
-        // caller's whole sort specification, and a stable sort keeps the
-        // scan's order for documents the sort does not separate.
-        matches.sort_by(|a, b| spec.compare(&a.doc, &b.doc));
-        let mut chosen = matches.swap_remove(0);
-        drop(matches);
+        };
 
         // The chosen one's stored body, for the comparison that decides
         // whether it is written (ADR-208): one more lookup, of a record this
@@ -875,14 +887,13 @@ impl Engine {
         Ok(Choice::One(chosen))
     }
 
-    /// Every live document among the candidates that the spec matches, in
+    /// The live documents among the candidates that the spec matches and `keep` keeps, in
     /// document-key order, with how many were examined to find them.
     ///
-    /// `limit` stops the scan once that many have matched — what a
+    /// [`Keep::First`] stops the scan once that many have matched — what a
     /// single-document `update` wants, and what a chunk of a `multi` one
-    /// wants. `None` collects them all, which is what a sort needs; only then
-    /// does the [`MAX_CANDIDATES`] refusal apply, because a bounded scan
-    /// cannot hold the writer for an unbounded time. `after` resumes strictly
+    /// wants. [`Keep::Best`] looks at every candidate, which is what a sort needs, and holds
+    /// one of them. `after` resumes strictly
     /// past an encoded document key, which is how one chunk follows another
     /// without revisiting anything — every candidate path delivers keys in
     /// order, so it is a bound, not a filter. `keep_bodies` keeps each
@@ -898,12 +909,13 @@ impl Engine {
         spec: &dyn ModifySpec,
         scan: Scan<'_>,
     ) -> Result<Found> {
-        let Scan { limit, after, keep_bodies, examine_at_most } = scan;
+        let Scan { keep, after, keep_bodies, examine_at_most } = scan;
         let mut matches: Vec<Match> = Vec::new();
         let mut examined = 0u64;
         let mut gave_up = false;
+        let mut unsortable: Option<kimmy_core::Error> = None;
 
-        // `Ok(false)` asks the scan to stop: the limit is reached.
+        // `Ok(false)` asks the scan to stop: as many as are kept have matched.
         let mut consider =
             |record: DocRecord, doc: Document, matches: &mut Vec<Match>| -> Result<bool> {
                 // Every candidate examined, whichever way it was found (ADR-266).
@@ -916,21 +928,36 @@ impl Engine {
                 if !spec.matches(&doc).map_err(StorageError::Core)? {
                     return Ok(true);
                 }
+                if let Keep::Best = keep {
+                    // Every match is asked, and the first refusal is the answer once the scan
+                    // is over: a filter that cannot be evaluated further on refuses first.
+                    if unsortable.is_none() {
+                        unsortable = spec.check_sortable(&doc).err();
+                    }
+                    if unsortable.is_some() {
+                        return Ok(true);
+                    }
+                    if let Some(held) = matches.first() {
+                        // Only one that goes strictly before takes the place of the one held,
+                        // which was found first: an equal one comes after it in a stable sort.
+                        if spec.compare(&doc, &held.doc).is_ge() {
+                            return Ok(true);
+                        }
+                        matches.clear();
+                        if let Some(hold) = spec.match_hold() {
+                            hold.give_all();
+                        }
+                    }
+                }
                 let body = if keep_bodies { record.body } else { Vec::new() };
                 if let Some(hold) = spec.match_hold() {
                     hold.take(&doc, body.len())?;
                 }
                 matches.push(Match { stamp: record.stamp, doc, body });
-                if limit.is_none() && matches.len() > MAX_CANDIDATES {
-                    // Refused, not truncated: choosing from a prefix would return
-                    // a document that is not the one the sort asked for, and no
-                    // caller could tell it happened.
-                    return Err(StorageError::Core(kimmy_core::Error::InvalidQuery(format!(
-                        "the filter matched more than {MAX_CANDIDATES} documents; \
-                     narrow the filter, or add an index and a tighter one"
-                    ))));
-                }
-                Ok(!limit.is_some_and(|n| matches.len() >= n))
+                Ok(match keep {
+                    Keep::First(n) => matches.len() < n,
+                    Keep::Best => true,
+                })
             };
 
         let docs = txn.open_table(tables::DOCS)?;
@@ -1010,7 +1037,12 @@ impl Engine {
                     lookup(keys, &mut matches)?;
                 } else if examine_at_most.is_some() {
                     // The whole collection would have to be walked.
-                    return Ok(Found { matches: Vec::new(), examined: 0, gave_up: true });
+                    return Ok(Found {
+                        matches: Vec::new(),
+                        examined: 0,
+                        unsortable: None,
+                        gave_up: true,
+                    });
                 } else {
                     scan_until(&docs, coll, after, &mut |record, doc| {
                         consider(record, doc, &mut matches)
@@ -1022,7 +1054,7 @@ impl Engine {
             })?,
         }
 
-        Ok(Found { matches, examined, gave_up })
+        Ok(Found { matches, examined, unsortable, gave_up })
     }
 
     fn index_usable_in_write(
@@ -1532,25 +1564,179 @@ mod tests {
         assert!(!out.matched, "stale index entries survived the modification");
     }
 
+    /// The pending job that `order` puts first.
+    fn claim_by(order: impl Fn(&Document, &Document) -> Ordering) -> impl ModifySpec {
+        TestSpec {
+            matches: |d: &Document| d.get_str("status").is_ok_and(|s| s == "pending"),
+            compare: order,
+            apply: |d: &Document| {
+                let mut next = d.clone();
+                next.insert("status", "claimed");
+                Ok(Some(next))
+            },
+            upsert: None,
+        }
+    }
+
     #[test]
-    fn too_many_matches_is_refused_rather_than_truncated() {
-        // Choosing from a prefix would return a document the sort did not
-        // pick, and no caller could tell it happened.
+    fn a_sort_chooses_among_every_match_however_many_there_are() {
+        // More matches than a chunk may hold, the one the sort asks for the last of the scan.
         let (engine, coll, _dir) = engine();
         // One transaction: 10,001 separate commits would make this test a
         // minute long on its own, which is how a suite stops being run.
-        let batch: Vec<Document> = (0..=MAX_CANDIDATES as i64)
-            .map(|id| doc! {"_id": id, "created": id, "status": "pending"})
+        let last = MAX_CHUNK_DOCS as i64;
+        let batch: Vec<Document> = (0..=last)
+            .map(|id| doc! {"_id": id, "created": last - id, "status": "pending"})
             .collect();
         engine.insert_many(&coll, batch).unwrap();
 
-        let err = engine.find_and_modify(&coll, &Candidates::Scan, &claim());
-        assert!(err.is_err(), "over the cap must refuse");
-        // And nothing was written by the attempt.
-        assert_eq!(
-            engine.get(&coll, &DocId::Int64(0)).unwrap().unwrap().get_str("status").unwrap(),
-            "pending"
-        );
+        let out = engine.find_and_modify(&coll, &Candidates::Scan, &claim()).unwrap();
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), last);
+        assert_eq!(out.after.unwrap().get_str("status").unwrap(), "claimed");
+        // One document was written, and no other.
+        assert_eq!(pending(&engine, &coll, last + 1), last as usize);
+    }
+
+    #[test]
+    fn the_match_chosen_is_the_first_of_a_stable_sort_of_all_of_them() {
+        // Few sort values over many documents, so most compare equal to others and the order of
+        // the scan decides between them, ascending and descending, over a scan and over keys.
+        let order: fn(&Document, &Document) -> Ordering =
+            |a, b| i64_of(a, "created").cmp(&i64_of(b, "created"));
+        let reverse: fn(&Document, &Document) -> Ordering =
+            |a, b| i64_of(b, "created").cmp(&i64_of(a, "created"));
+        let mut state = 0x9e37_79b9_u64;
+        let mut next = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888);
+            (state >> 33) % below
+        };
+        for round in 0..30 {
+            let (engine, coll, _dir) = engine();
+            let docs: Vec<Document> = (0..60i64)
+                .map(|id| {
+                    let status = if next(4) == 0 { "done" } else { "pending" };
+                    doc! {"_id": id, "created": next(5) as i64, "status": status}
+                })
+                .collect();
+            engine.insert_many(&coll, docs.clone()).unwrap();
+            let keys: Vec<Vec<u8>> = docs
+                .iter()
+                .rev()
+                .map(|d| crate::docs::doc_key(&extract_id(d).unwrap()).unwrap())
+                .collect();
+            for compare in [order, reverse] {
+                for candidates in [Candidates::Scan, Candidates::Keys(keys.clone())] {
+                    // What is stored now, in the order of the scan, sorted as the reference
+                    // implementation: every match held, and the first of a stable sort.
+                    let mut all: Vec<Document> = (0..60i64)
+                        .map(|id| engine.get(&coll, &DocId::Int64(id)).unwrap().unwrap())
+                        .filter(|d| d.get_str("status").unwrap() == "pending")
+                        .collect();
+                    all.sort_by(compare);
+                    let out =
+                        engine.find_and_modify(&coll, &candidates, &claim_by(compare)).unwrap();
+                    assert_eq!(out.before.as_ref(), all.first(), "round {round}");
+                }
+            }
+        }
+    }
+
+    /// A spec with an answer for each of the questions a choice asks, and a count of them.
+    struct Asked {
+        sorts: bool,
+        /// The `_id` of the document the filter cannot be evaluated against.
+        broken: Option<i64>,
+        /// The `_id` of the document the sort cannot read.
+        unsortable: Option<i64>,
+        matched: std::cell::Cell<usize>,
+        checked: std::cell::Cell<usize>,
+    }
+
+    impl Asked {
+        fn new(sorts: bool, broken: Option<i64>, unsortable: Option<i64>) -> Self {
+            let (matched, checked) = Default::default();
+            Asked { sorts, broken, unsortable, matched, checked }
+        }
+    }
+
+    impl ModifySpec for Asked {
+        fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+            self.matched.set(self.matched.get() + 1);
+            if self.broken == Some(i64_of(doc, "_id")) {
+                return Err(kimmy_core::Error::InvalidQuery("the filter".into()));
+            }
+            Ok(doc.get_str("status").unwrap() == "pending")
+        }
+        fn compare(&self, a: &Document, b: &Document) -> Ordering {
+            for doc in [a, b] {
+                assert_ne!(self.unsortable, Some(i64_of(doc, "_id")), "it was compared");
+            }
+            i64_of(a, "created").cmp(&i64_of(b, "created"))
+        }
+        fn sorts(&self) -> bool {
+            self.sorts
+        }
+        fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
+            self.checked.set(self.checked.get() + 1);
+            if self.unsortable == Some(i64_of(doc, "_id")) {
+                return Err(kimmy_core::Error::InvalidQuery("the sort".into()));
+            }
+            Ok(())
+        }
+        fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+            let mut next = doc.clone();
+            next.insert("status", "claimed");
+            Ok(Some(next))
+        }
+        fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_write_with_no_sort_takes_the_first_match_and_looks_at_nothing_past_it() {
+        // `_id` 3 is done and 1, 2 and 4 are pending: the first is chosen, and the scan ends
+        // there, so a document the filter fails on further on is never met.
+        let (engine, coll, _dir) = engine();
+        seed(&engine, &coll);
+        let spec = Asked::new(false, Some(4), None);
+        let out = engine.find_and_modify(&coll, &Candidates::Scan, &spec).unwrap();
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), 1);
+        assert_eq!((spec.matched.get(), spec.checked.get()), (1, 0));
+        // The next takes the one after it.
+        let spec = Asked::new(false, None, None);
+        let out = engine.find_and_modify(&coll, &Candidates::Scan, &spec).unwrap();
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), 2);
+        assert_eq!(spec.matched.get(), 2);
+    }
+
+    #[test]
+    fn a_match_the_sort_cannot_read_refuses_the_write_wherever_it_is() {
+        // Pending are 1 (created 30), 2 (10) and 4 (20): 2 is the one chosen, and the refusal of
+        // any of them is the answer, before, at or after it in the scan.
+        for unsortable in [1, 2, 4] {
+            let (engine, coll, _dir) = engine();
+            seed(&engine, &coll);
+            let spec = Asked::new(true, None, Some(unsortable));
+            let refused = engine.find_and_modify(&coll, &Candidates::Scan, &spec).unwrap_err();
+            assert!(refused.to_string().contains("the sort"), "{unsortable}: {refused}");
+            assert_eq!(spec.matched.get(), 4, "{unsortable}: every candidate is looked at");
+            assert_eq!(
+                engine.get(&coll, &DocId::Int64(2)).unwrap().unwrap().get_str("status").unwrap(),
+                "pending"
+            );
+        }
+        // One that does not match is not asked.
+        let (engine, coll, _dir) = engine();
+        seed(&engine, &coll);
+        let spec = Asked::new(true, None, Some(3));
+        let out = engine.find_and_modify(&coll, &Candidates::Scan, &spec).unwrap();
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), 2);
+        assert_eq!(spec.checked.get(), 3);
+        // And a filter that fails is the answer, though the sort refused an earlier match.
+        let spec = Asked::new(true, Some(4), Some(1));
+        let refused = engine.find_and_modify(&coll, &Candidates::Scan, &spec).unwrap_err();
+        assert!(refused.to_string().contains("the filter"), "{refused}");
     }
 
     #[test]
@@ -1892,17 +2078,14 @@ mod tests {
 
     #[test]
     fn a_filtered_write_past_the_cap_commits_in_chunks_rather_than_refusing() {
-        // What `find_and_modify` refuses, a `multi` write chunks (ADR-086):
+        // A `multi` write chunks what it matches (ADR-086):
         // 10,001 matches at the default chunk of 1,000 is eleven commits,
         // every document written, none visited twice.
         let (engine, coll, _dir) = engine();
-        let batch: Vec<Document> = (0..=MAX_CANDIDATES as i64)
+        let batch: Vec<Document> = (0..=MAX_CHUNK_DOCS as i64)
             .map(|id| doc! {"_id": id, "created": id, "status": "pending"})
             .collect();
         engine.insert_many(&coll, batch).unwrap();
-
-        // `find_and_modify` still refuses: it has to sort the whole set.
-        assert!(engine.find_and_modify(&coll, &Candidates::Scan, &claim()).is_err());
 
         let before = engine.commits();
         let out = engine.modify_where(&coll, &Candidates::Scan, &claim_all(), None).unwrap();
@@ -1948,7 +2131,7 @@ mod tests {
         engine.set_multi_chunk_docs(0);
         assert_eq!(engine.multi_chunk_docs(), 1);
         engine.set_multi_chunk_docs(usize::MAX);
-        assert_eq!(engine.multi_chunk_docs(), MAX_CANDIDATES);
+        assert_eq!(engine.multi_chunk_docs(), MAX_CHUNK_DOCS);
     }
 
     #[test]
@@ -2659,37 +2842,54 @@ mod tests {
     }
 
     #[test]
-    fn a_sort_holds_every_match_and_none_of_their_bodies() {
-        // `find_and_modify` has to see every match to choose one, and reads the chosen one's
-        // body again; it keeps none of the others.
+    fn a_sort_holds_the_best_match_alone_and_no_stored_body() {
+        // `find_and_modify` has to see every match to choose one, and holds one at a time: the
+        // best so far, which is let go when a better one is met. It reads the chosen one's
+        // stored body again.
+        let newest = |a: &Document, b: &Document| i64_of(b, "created").cmp(&i64_of(a, "created"));
+        let oldest = |a: &Document, b: &Document| i64_of(a, "created").cmp(&i64_of(b, "created"));
+        // The jobs are met oldest first: one is held when the oldest is asked for, and each
+        // takes the place of the one before when the newest is.
         let (engine, coll, candidates, _dir) = indexed_jobs(40, 1_000);
         let log = MatchLog::new(None);
-        let spec = Matched { inner: claim(), log: &log };
+        let spec = Matched { inner: claim_by(oldest), log: &log };
         let out = engine.find_and_modify(&coll, &candidates, &spec).unwrap();
-        assert!(out.matched);
-        assert_eq!((log.takes.get(), log.held.get(), log.give_alls.get()), (40, 0, 1));
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), 0);
+        assert_eq!((log.takes.get(), log.peak.get(), log.held.get()), (1, 1, 0));
+        assert_eq!(log.give_alls.get(), 1);
+
+        let log = MatchLog::new(None);
+        let spec = Matched { inner: claim_by(newest), log: &log };
+        let out = engine.find_and_modify(&coll, &candidates, &spec).unwrap();
+        assert_eq!(out.before.unwrap().get_i64("_id").unwrap(), 39);
+        assert_eq!((log.takes.get(), log.peak.get(), log.held.get()), (39, 1, 0));
+        assert_eq!(log.give_alls.get(), 39);
         assert!(log.bodies.borrow().iter().all(|body| *body == 0));
     }
 
     #[test]
     fn a_match_the_hold_refuses_writes_nothing() {
-        // The 7th of 40 matches is refused: the chunk ends there, before any of it is
-        // written, with the matches given back.
+        // The 7th of 40 matches to be held is refused: the chunk ends there, before any of it is
+        // written, with the matches given back. A write of one document that asks for the newest
+        // holds each in turn, and lets the one before go.
+        let newest = |a: &Document, b: &Document| i64_of(b, "created").cmp(&i64_of(a, "created"));
         let (engine, coll, candidates, _dir) = indexed_jobs(40, 1_000);
         let clock = engine.clock_last();
         for verb in ["modify_where", "find_and_modify"] {
             let log = MatchLog::new(Some(7));
-            let spec = Matched { inner: claim_all(), log: &log };
-            let refused = if verb == "modify_where" {
-                engine.modify_where(&coll, &candidates, &spec, None).map(drop)
+            let (refused, give_alls) = if verb == "modify_where" {
+                let spec = Matched { inner: claim_all(), log: &log };
+                (engine.modify_where(&coll, &candidates, &spec, None).map(drop), 1)
             } else {
-                engine.find_and_modify(&coll, &candidates, &spec).map(drop)
+                let spec = Matched { inner: claim_by(newest), log: &log };
+                (engine.find_and_modify(&coll, &candidates, &spec).map(drop), 7)
             };
             assert!(
                 matches!(&refused, Err(StorageError::Core(kimmy_core::Error::Limit(m))) if m == "the documents are full"),
                 "{verb}: {refused:?}"
             );
-            assert_eq!((log.takes.get(), log.held.get(), log.give_alls.get()), (7, 0, 1), "{verb}");
+            let seen = (log.takes.get(), log.held.get(), log.give_alls.get());
+            assert_eq!(seen, (7, 0, give_alls), "{verb}");
         }
         assert_eq!(pending(&engine, &coll, 40), 40, "nothing was written");
         assert_eq!(engine.clock_last(), clock);

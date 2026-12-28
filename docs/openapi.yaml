@@ -1916,9 +1916,8 @@ paths:
         `$documents`**, and any other first stage is `400`. `$documents` takes
         an array of documents, or an expression evaluated with no input
         document that gives one; a value that is not an array, or an element
-        that is not a document, is `400`. The documents count against
-        `aggregate.max_documents` and the pipeline's memory like a
-        collection's. See `docs/aggregation.md`.
+        that is not a document, is `400`. The documents are charged to
+        the pipeline's memory like a collection's. See `docs/aggregation.md`.
 
         Later stages are the ones the collection route takes. A `$lookup`
         reads its `from` collection in this database; a `$unionWith` with a
@@ -2227,9 +2226,13 @@ paths:
         else before the commit — atomic by construction, with no retry loop and
         no client-visible contention.
 
-        The candidate set is bounded. A filter matching more than 10,000
-        documents is **refused** rather than answered from a prefix, which
-        would return a document the sort did not pick.
+        With a `sort`, every document the filter matches is looked at and the
+        first of them in the sort is chosen, however many there are; among
+        equals, the first in the order of the scan. Without one, the first
+        match is chosen and the scan stops there. The member's single writer
+        is held while the scan runs, so a filter that an index serves, or that
+        matches few documents, keeps other writes from waiting. The request
+        deadline ends a scan that takes longer, with nothing written.
 
         The update follows the rules of `/update`, including that two writes
         to one path, or to a path and a path inside it, are refused `400`
@@ -2336,7 +2339,7 @@ paths:
             under the writer passed `aggregate.memory_limit_bytes` (ADR-269, ADR-270): the
             document key of every entry of the range it gathers before it reads a document
             (about 82 bytes a key; the first 10,000 are not charged), and the documents it
-            matches (every match, up to 10,000, when it sorts). The message names
+            matches (the best one so far, when it sorts). The message names
             `what the write holds`, the bytes held and the limit. Nothing was written. Narrow the filter on the indexed field so that its range is
             smaller, which can be done in several writes, each over part of the range, or
             raise the setting. A write whose filter is served by no index, or by `_id`, holds
@@ -5126,23 +5129,21 @@ components:
             and elides it from `stages`), plus `stages` (how
             many leading stages the source took), `streams` (whether the source is
             read a document at a time and none of it held, or whole),
-            `maxDocuments` (the pipeline's ceiling, unchanged: a source read
-            whole is held to it, and a source that streams has none of its own
-            but the ceiling still holds what a stage that blocks keeps and the
-            answer),
             `holds` (in words, what the read holds), `sourceBound` (when a `$skip`
             and `$limit` at the head of a streaming pipeline bound what it takes of
             the source: `skip + limit`), `indexRange` (only for an index range read
             whole to deliver its documents in `_id` order: what its keys are held
             as) and, for a range plan that can be overtaken at run time, a
             `note`. `streams`, `holds`, `sourceBound` and `indexRange` are new
-            (ADR-270); the other keys are unchanged. For `$vectorSearch`
+            (ADR-270); the other keys are unchanged. `maxDocuments` is gone: no
+            number of documents is a limit (ADR-315), and `memory.limitBytes` is the
+            one a run is held to. For `$vectorSearch`
             (`streams` is `false`, and `holds` says the hits are held whole): `strategy: vectorIndex`, the
             collection's vector configuration (`configured`, `dimension`,
             `metric`, `embedsServerSide`) and `queryUsable`, whether a run would
             accept the query as sent. It reads no stored vector, so whether any
             exist is not checked. For `$documents` (`POST /v1/db/{db}/aggregate`):
-            `strategy: documents`, `stages` (1), `maxDocuments` and `holds`; the
+            `strategy: documents`, `stages` (1) and `holds`; the
             expression is not evaluated.
           required: [strategy]
           properties:

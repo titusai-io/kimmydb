@@ -759,7 +759,7 @@ impl<'k> TopK<'k> {
     /// `keep` the heap holds (one that sorts equal to it arrived earlier, and so stays before
     /// it), and it then turns that one out; the bytes of the one kept are charged to `held`
     /// and the one turned out given back. The heap never holds more than `keep`, and is held
-    /// to the pipeline's document limit as it fills.
+    /// to `max_documents` as it fills, when the caller set one.
     pub fn offer(&mut self, doc: Document, held: &mut Lease, limits: &Limits) -> Result<()> {
         let at = self.arrived;
         self.arrived += 1;
@@ -794,9 +794,10 @@ impl<'k> TopK<'k> {
     }
 
     /// The documents held, least first: the first `keep` of the stable sort of every document
-    /// offered.
-    pub fn into_sorted(self) -> Vec<Document> {
-        self.heap.into_sorted_vec().into_iter().map(|ranked| ranked.doc).collect()
+    /// offered. As many as memory holds, so it is a sort the request's deadline can stop.
+    pub fn into_sorted(self) -> Result<Vec<Document>> {
+        let sorted = sort_by_until_deadline(self.heap.into_vec(), Ranked::cmp)?;
+        Ok(sorted.into_iter().map(|ranked| ranked.doc).collect())
     }
 }
 
@@ -1496,7 +1497,8 @@ mod tests {
     #[test]
     fn a_sort_the_deadline_can_stop_is_the_stable_sort() {
         // Lengths around the runs and the merges of them, of few values, so most items tie and
-        // only their places tell them apart; and inputs that are in order, or in reverse.
+        // only their places tell them apart; inputs that are in order, or in reverse; and one
+        // whose first two runs follow one another in order and whose third does not.
         let order = |a: &(u64, usize), b: &(u64, usize)| a.0.cmp(&b.0);
         let mut state = 7u64;
         for len in [0, 1, SORT_RUN - 1, SORT_RUN, SORT_RUN + 1, 3 * SORT_RUN, 5 * SORT_RUN + 17] {
@@ -1507,7 +1509,9 @@ mod tests {
             let shuffled: Vec<(u64, usize)> = (0..len).map(|at| (random(), at)).collect();
             let rising: Vec<(u64, usize)> = (0..len).map(|at| (at as u64 / 7, at)).collect();
             let falling: Vec<(u64, usize)> = (0..len).map(|at| ((len - at) as u64, at)).collect();
-            for items in [shuffled, rising, falling] {
+            let late: Vec<(u64, usize)> =
+                (0..len).map(|at| ((at % (2 * SORT_RUN)) as u64, at)).collect();
+            for items in [shuffled, rising, falling, late] {
                 let mut expected = items.clone();
                 expected.sort_by(order);
                 assert!(sort_by_until_deadline(items, order).unwrap() == expected, "{len}");

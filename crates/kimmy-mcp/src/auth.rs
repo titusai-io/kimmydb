@@ -17,7 +17,7 @@
 //! so an unauthenticated caller is rejected by the transport rather than by
 //! twelve separate tools that each have to remember to check.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -26,6 +26,7 @@ use axum::response::Response;
 use kimmy_api::state::Auth;
 use kimmy_api::{RequestLimits, SharedState};
 use kimmy_auth::Principal;
+use kimmy_query::budget::Lease;
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -93,6 +94,8 @@ async fn authenticate(
     let Auth(principal) = Auth::from_request_parts(&mut parts, &state).await?;
     parts.extensions.insert(principal);
     parts.extensions.insert(ArrivalStart(started));
+    let hold = AnswerHold::default();
+    parts.extensions.insert(hold.clone());
 
     // rmcp reads its own bodies, with no time bound of its own that this server can see
     // (it takes the stream and reads it in its service); a client that sends the headers
@@ -113,7 +116,43 @@ async fn authenticate(
     if fired.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(kimmy_api::ApiError::timeout(limits.request_timeout));
     }
-    Ok(response)
+    let Some(mut lease) = hold.take() else { return Ok(response) };
+    let (parts, body) = response.into_parts();
+    // The response has been written: the value and the text it was written from are gone, and what
+    // waits for the client is the body.
+    if let Some(left) = http_body::Body::size_hint(&body).exact() {
+        let left = usize::try_from(left).unwrap_or(usize::MAX);
+        lease.release(lease.bytes().saturating_sub(left));
+    }
+    let body = kimmy_api::hold_until_sent(body, lease).await.map_err(|e| {
+        kimmy_api::ApiError::new(
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            kimmy_api::error::ErrorCode::Internal,
+            e.to_string(),
+        )
+    })?;
+    Ok(Response::from_parts(parts, body))
+}
+
+/// The memory a tool's answer is charged to (ADR-269), put here by the tool and kept by the
+/// middleware until the response has been sent. rmcp turns the answer into text and sends it when
+/// the tool has returned, so a lease the tool dropped would leave an answer that a slow client
+/// does not read held by nothing.
+#[derive(Clone, Default)]
+pub(crate) struct AnswerHold(Arc<Mutex<Option<Lease>>>);
+
+impl AnswerHold {
+    fn take(&self) -> Option<Lease> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Keep `lease` until the response to the request of `ctx` has been sent.
+    pub(crate) fn keep(ctx: &RequestContext<RoleServer>, lease: Option<Lease>) {
+        let parts = ctx.extensions.get::<http::request::Parts>();
+        if let Some(hold) = parts.and_then(|parts| parts.extensions.get::<Self>()) {
+            *hold.0.lock().unwrap_or_else(PoisonError::into_inner) = lease;
+        }
+    }
 }
 
 /// When this request's time began, carried in its extensions to the tool call (rmcp copies

@@ -297,7 +297,7 @@ fn every_recorded_bound_of_the_two_key_sort_answers_as_recorded() {
             for d in &docs {
                 top.offer(d.clone(), &mut lease, &limits).unwrap();
             }
-            ids(&top.into_sorted()).into_iter().skip(case.skip).take(take).collect()
+            ids(&top.into_sorted().unwrap()).into_iter().skip(case.skip).take(take).collect()
         };
         if (by_sort != case.ids || by_heap != case.ids) && !exceptions.contains_key(case.label) {
             wrong.push(format!(
@@ -385,6 +385,7 @@ fn a_bounded_sort_refuses_as_the_whole_sort_does() {
                 (Outcome::Ids(want), Ok(_)) => {
                     let got: Vec<i32> = ids(&top
                         .into_sorted()
+                        .unwrap()
                         .into_iter()
                         .skip(skip)
                         .take(limit)

@@ -168,7 +168,7 @@ fn a_facet_cannot_hold_a_facet_or_a_vector_search() {
 
 #[test]
 fn the_outputs_together_may_not_pass_the_document_limit() {
-    let limits = Limits { max_documents: 5, ..Default::default() };
+    let limits = Limits { max_documents: Some(5), ..Default::default() };
     // Three and three: each is under the ceiling and together they are over.
     let err = run_with(
         &[doc! {"$facet": {"a": [{"$limit": 3}], "b": [{"$limit": 3}]}}],
@@ -186,6 +186,21 @@ fn the_outputs_together_may_not_pass_the_document_limit() {
     )
     .unwrap();
     assert_eq!(out[0].get_array("a").unwrap().len(), 3);
+}
+
+#[test]
+fn the_answer_of_a_finished_facet_is_charged_while_the_others_run() {
+    // Every facet here answers its whole input. What the first ones answered is held until the
+    // last is done, so each facet more takes at least the documents it answers.
+    let input: Vec<Document> = (0..20).map(|i| doc! {"_id": i, "pad": "x".repeat(500)}).collect();
+    let smallest = |facets: usize| {
+        let names = (0..facets).map(|i| (format!("f{i}"), Bson::Array(Vec::new())));
+        let stage = doc! {"$facet": names.collect::<Document>()};
+        crate::budget_tests::smallest_cap(&stage, &input, 1 << 24)
+    };
+    let more = smallest(4) - smallest(3);
+    let docs = crate::budget::held_docs_bytes(&input);
+    assert!(more >= docs, "{more} for a facet more, of {docs}");
 }
 
 #[test]

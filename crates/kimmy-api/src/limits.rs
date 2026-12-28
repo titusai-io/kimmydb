@@ -166,8 +166,8 @@ impl AggregateMemory {
         &self.expressions
     }
 
-    /// The limits of one aggregation: the default document ceiling and a fresh budget of
-    /// the request limit, reserving what it holds from the pool.
+    /// The limits of one aggregation: a fresh budget of the request limit, reserving what it
+    /// holds from the pool, and no ceiling on the number of documents (ADR-315).
     pub fn limits(&self) -> kimmy_query::aggregate::Limits {
         kimmy_query::aggregate::Limits { buffer: self.budget(), ..Default::default() }
     }
@@ -503,6 +503,22 @@ impl<H: Unpin> HttpBody for HeldBody<H> {
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact(self.left as u64)
     }
+}
+
+/// `body`, which is complete already, as one that keeps `hold` until it has been sent or is
+/// dropped ([`HeldBody`]): for a response that another crate has made out of what `hold` is
+/// charged for, as the MCP service does.
+pub async fn hold_until_sent<H: Send + Unpin + 'static>(
+    mut body: axum::body::Body,
+    hold: H,
+) -> Result<axum::body::Body, axum::Error> {
+    let mut chunks = Vec::new();
+    while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+        if let Ok(data) = frame?.into_data() {
+            chunks.push(data);
+        }
+    }
+    Ok(axum::body::Body::new(HeldBody::from_chunks(chunks, hold)))
 }
 
 /// An answer's body held as chunks of [`ANSWER_CHUNK_BYTES`], each allocated once at its full

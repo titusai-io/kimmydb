@@ -5,7 +5,7 @@
 //! every client write reaches `resolve_for_write`. This scans the non-test source of `exec.rs` for every call of an engine writer
 //! and requires its function to authorize for `Write` (or to be the sink writer, whose plan `plan_sink` resolves for a write), and
 //! requires `authorize` and `plan_sink` to reach `resolve_for_write`. The MCP's write tools call these functions (`exec::insert`,
-//! `insert_many`, `update`, `delete`, `aggregate`), which is asserted too. A new door added without the refusal fails here.
+//! `insert_many`, `update`, `delete`, `aggregate_value_held`), which is asserted too. A new door added without the refusal fails here.
 
 use std::path::Path;
 
@@ -156,11 +156,17 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
         "exec::insert_many(",
         "exec::update(",
         "exec::delete(",
-        "exec::aggregate(",
+        "exec::aggregate_value_held(",
     ] {
         assert!(
             mcp.contains(door),
             "the MCP write tool that calls {door} is gone or goes round it"
         );
     }
+    // and the aggregation it runs plans its sink where every aggregation does
+    assert!(
+        body_of(&exec, "aggregate_value_held").contains("aggregate_run_held(")
+            && body_of(&exec, "aggregate_run_held").contains("plan_sink("),
+        "the MCP's aggregation plans its sink with plan_sink"
+    );
 }

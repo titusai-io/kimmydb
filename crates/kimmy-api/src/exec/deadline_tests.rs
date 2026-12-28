@@ -459,20 +459,30 @@ fn aggregate_looks(state: &SharedState, pipeline: &Value) -> u64 {
 
 #[test]
 fn a_lookup_ticks_in_its_walk_its_attach_loop_its_copy_loop_and_the_answer() {
-    // Four looks for each input document: the source walk's row, the loop that finds what each
-    // document joins, the loop that attaches it, and the loop that builds the answer.
+    // Five looks for each input document: the source walk's row, the loop that gathers the keys
+    // to join on, the loop that attaches what each document joins, the sort of what it joins,
+    // and the loop that builds the answer. And one for each document attached, whose number
+    // nothing but memory bounds.
     let (small, big) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b) = (sized_state(&small, 10, 5), sized_state(&big, 50, 5));
     let equality = json!([{ "$lookup": { "from": "items", "localField": "k",
                                           "foreignField": "k", "as": "got" } }]);
     let diff = aggregate_looks(&b, &equality) - aggregate_looks(&a, &equality);
-    assert_eq!(diff, 4 * 40, "{diff} looks for forty more orders");
+    assert_eq!(diff, 5 * 40 + more_attached(), "{diff} looks for forty more orders");
+}
+
+/// How many more items fifty orders join than ten do, of five items: the orders with `k` of 0
+/// and of 1 join two each, those with 2 join one.
+fn more_attached() -> u64 {
+    let joined = |orders: u64| (0..orders).map(|i| if i % 3 < 2 { 2 } else { 1 }).sum::<u64>();
+    joined(50) - joined(10)
 }
 
 #[test]
 fn a_lookup_with_a_pipeline_ticks_for_each_input_document_it_runs_the_pipeline_for() {
     // Three looks for each input document: the source walk's row, the pass over the foreign
-    // side that the document costs, and the answer.
+    // side that the document costs, and the answer. And two for each document attached, which is
+    // two for each order: the table's answer for the document, and the copy into its array.
     //
     // The filter's looks are its own, one for every 64 documents and values it reads, counted
     // on from document to document. An order costs it three: the order, and the two items of
@@ -484,7 +494,7 @@ fn a_lookup_with_a_pipeline_ticks_for_each_input_document_it_runs_the_pipeline_f
     let piped = json!([{ "$lookup": { "from": "items", "let": { "k": "$k" },
         "pipeline": [{ "$match": { "$expr": { "$eq": ["$k", "$$k"] } } }], "as": "got" } }]);
     let diff = aggregate_looks(&b, &piped) - aggregate_looks(&a, &piped);
-    assert_eq!(diff, 3 * 64 + 3, "{diff} looks for sixty-four more orders");
+    assert_eq!(diff, (3 + 2 * 2) * 64 + 3, "{diff} looks for sixty-four more orders");
 }
 
 #[test]
@@ -510,10 +520,11 @@ fn a_graph_lookup_ticks_for_each_foreign_document_and_each_step_of_the_walk() {
     // whose entry in the table is ticked again.
     let diff = aggregate_looks(&b, &graph(0)) - aggregate_looks(&a, &graph(0));
     assert_eq!(diff, 2 * 40, "{diff} looks for forty more foreign documents");
-    // The same foreign side, a longer walk down a chain: each step is one look, and each
-    // document it reaches is another.
+    // The same foreign side, a longer walk down a chain of one document a step: the step, the
+    // key it looks up, the document filed under the key, the sort of the documents it found,
+    // the document it reaches and the copy of it that is attached are one look each.
     let diff = aggregate_looks(&b, &graph(40)) - aggregate_looks(&b, &graph(10));
-    assert_eq!(diff, 2 * 30, "{diff} looks for thirty more steps");
+    assert_eq!(diff, 6 * 30, "{diff} looks for thirty more steps");
 }
 
 #[test]

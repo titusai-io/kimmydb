@@ -412,7 +412,7 @@ async fn aggregate_index_ordered_sort_streams_and_stops_early_above_max_document
     // Limit max_documents far below collection size (500): an index-ordered `$sort` followed by
     // `$limit` streams without holding the source and stops as soon as `$limit` is full.
     let mut small = state.aggregate_limits();
-    small.max_documents = 20;
+    small.max_documents = Some(20);
 
     for (pipeline, expected_bound) in [
         (json!([{ "$sort": { "ts": -1 } }, { "$limit": 5 }]), 5_u64),

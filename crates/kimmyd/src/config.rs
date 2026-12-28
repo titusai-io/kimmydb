@@ -1988,14 +1988,14 @@ impl Config {
         }
 
         if self.storage.multi_chunk_docs == 0
-            || self.storage.multi_chunk_docs > kimmy_storage::MAX_CANDIDATES
+            || self.storage.multi_chunk_docs > kimmy_storage::MAX_CHUNK_DOCS
         {
             anyhow::bail!(
                 "storage.multi_chunk_docs ({}) must be between 1 and {}: zero would never \
                  advance, and more would hold the single writer for longer than any other \
                  request may",
                 self.storage.multi_chunk_docs,
-                kimmy_storage::MAX_CANDIDATES,
+                kimmy_storage::MAX_CHUNK_DOCS,
             );
         }
 
@@ -2966,9 +2966,9 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
         let mut cfg = valid();
         cfg.storage.multi_chunk_docs = 0;
         assert!(cfg.validate().unwrap_err().to_string().contains("multi_chunk_docs"));
-        cfg.storage.multi_chunk_docs = kimmy_storage::MAX_CANDIDATES + 1;
+        cfg.storage.multi_chunk_docs = kimmy_storage::MAX_CHUNK_DOCS + 1;
         assert!(cfg.validate().is_err());
-        cfg.storage.multi_chunk_docs = kimmy_storage::MAX_CANDIDATES;
+        cfg.storage.multi_chunk_docs = kimmy_storage::MAX_CHUNK_DOCS;
         cfg.validate().unwrap();
         cfg.storage.multi_chunk_docs = 1;
         cfg.validate().unwrap();

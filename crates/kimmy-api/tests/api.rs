@@ -2599,7 +2599,7 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .post(
             "/v1/db/shop/coll/orders/find_and_modify",
             Some(&token),
-            json!({"filter": bad, "update": {"$set": {"flag": true}}}),
+            json!({"filter": bad, "update": {"$set": {"flag": true}}, "sort": {"_id": 1}}),
         )
         .await;
     refused(&res, "find_and_modify");
@@ -2607,7 +2607,7 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .post(
             "/v1/db/shop/coll/orders/find_and_modify",
             Some(&token),
-            json!({"filter": bad, "remove": true}),
+            json!({"filter": bad, "remove": true, "sort": {"_id": 1}}),
         )
         .await;
     refused(&res, "find_and_modify remove");
@@ -2649,6 +2649,70 @@ async fn an_expr_that_cannot_be_evaluated_fails_the_request_everywhere_a_filter_
         .await;
     assert_eq!(res.status, 200, "{:?}", res.body);
     assert_eq!(res.body["documents"], json!([{"_id": 2}]));
+}
+
+/// A request that takes one document is refused by a document its filter cannot be
+/// evaluated for when the scan reaches that document before the first match, and writes
+/// nothing; one behind the first match is never looked at. A `sort` looks at every document,
+/// so it is refused by either (ADR-315), but for that of a `find` whose documents are read in
+/// its order.
+#[tokio::test]
+async fn a_request_for_one_document_is_refused_by_what_it_reaches_before_its_match() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    let good = |id: i32| json!({"_id": id, "qty": 12});
+    let odd = |id: i32| json!({"_id": id, "qty": "twelve"});
+    let flagged = json!({"_id": 1, "qty": 12, "flag": true});
+    let filter = json!({"$expr": {"$gt": [{"$add": ["$qty", 1]}, 10]}});
+    let set = json!({"$set": {"flag": true}});
+    // Each with what it leaves of a match and the odd document behind it, or `None` when it
+    // looks at every document.
+    let cases = [
+        ("find", json!({"limit": 1}), Some(vec![good(1), odd(2)])),
+        ("find", json!({"limit": 1, "sort": {"_id": 1}}), Some(vec![good(1), odd(2)])),
+        ("find", json!({"limit": 1, "sort": {"qty": 1}}), None),
+        ("update", json!({"update": set}), Some(vec![flagged.clone(), odd(2)])),
+        ("delete", json!({}), Some(vec![odd(2)])),
+        ("find_and_modify", json!({"update": set}), Some(vec![flagged, odd(2)])),
+        ("find_and_modify", json!({"remove": true}), Some(vec![odd(2)])),
+        ("find_and_modify", json!({"update": set, "sort": {"_id": 1}}), None),
+        ("find_and_modify", json!({"remove": true, "sort": {"_id": 1}}), None),
+    ];
+    for (n, (route, mut body, leaves)) in cases.into_iter().enumerate() {
+        body["filter"] = filter.clone();
+        let what = format!("{route} {body}");
+        // The odd document first, which every request is refused by, and then second.
+        let first = (vec![odd(1), good(2)], None);
+        let second = (vec![good(1), odd(2)], leaves);
+        for (place, (docs, leaves)) in [("first", first), ("second", second)] {
+            let coll = format!("{place}{n}");
+            server.post("/v1/db/shop/collections", Some(&token), json!({"name": coll})).await;
+            let path = format!("/v1/db/shop/coll/{coll}");
+            for doc in &docs {
+                let res = server.post(&format!("{path}/docs"), Some(&token), doc.clone()).await;
+                assert_eq!(res.status, 200, "{:?}", res.body);
+            }
+            let res = server.post(&format!("{path}/{route}"), Some(&token), body.clone()).await;
+            if leaves.is_some() {
+                assert_eq!(res.status, 200, "{what}, {place}: {:?}", res.body);
+            } else {
+                let id = if place == "first" { 1 } else { 2 };
+                assert_eq!(res.status, 400, "{what}, {place}: {:?}", res.body);
+                assert_eq!(
+                    res.body["message"],
+                    format!(
+                        "invalid query: $expr cannot be evaluated for the document with _id {id}: \
+                         $add needs numbers, found a string"
+                    ),
+                    "{what}, {place}"
+                );
+            }
+            let left = server
+                .post(&format!("{path}/find"), Some(&token), json!({"sort": {"_id": 1}}))
+                .await;
+            assert_eq!(left.body["documents"], json!(leaves.unwrap_or(docs)), "{what}, {place}");
+        }
+    }
 }
 
 /// An expression's `$and` is false when any argument is false, and its `$or`
@@ -8427,7 +8491,7 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     let auth = kimmy_api::state::Auth(kimmy_auth::Principal::superuser("test"));
     let pipeline = json!([{ "$vectorSearch": { "vector": [1.0, 0.0, 0.0], "k": 3 } }]);
 
-    let tight = kimmy_query::aggregate::Limits { max_documents: 2, ..Default::default() };
+    let tight = kimmy_query::aggregate::Limits { max_documents: Some(2), ..Default::default() };
     let err = kimmy_api::exec::aggregate_with_limits(
         &server.state,
         &auth,
@@ -8442,7 +8506,7 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     assert!(text.contains("$vectorSearch produced 3 documents"), "{text}");
     assert!(text.contains("pipeline limit of 2"), "{text}");
 
-    let roomy = kimmy_query::aggregate::Limits { max_documents: 3, ..Default::default() };
+    let roomy = kimmy_query::aggregate::Limits { max_documents: Some(3), ..Default::default() };
     let out = kimmy_api::exec::aggregate_with_limits(
         &server.state,
         &auth,
@@ -8454,6 +8518,79 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     .await
     .unwrap();
     assert_eq!(out["count"], 3, "{out:?}");
+}
+
+/// No number of documents is a limit (ADR-315): groups, a sort and an answer of a stage of more
+/// than 100,000 documents, where 100,000 was refused until 0.76.0. What stops a pipeline is the
+/// memory the request may hold, with its own refusal.
+#[tokio::test]
+async fn an_aggregation_is_limited_by_memory_and_not_by_a_number_of_documents() {
+    async fn with_one_document(memory: Option<kimmy_api::AggregateMemory>) -> (Server, String) {
+        let server = Server::start().await;
+        if let Some(memory) = memory {
+            server.state.set_aggregate_memory(memory);
+        }
+        let token = server.root().await;
+        server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "one" })).await;
+        server.post("/v1/db/shop/coll/one/docs", Some(&token), json!({ "_id": 1 })).await;
+        (server, token)
+    }
+    let (server, token) = with_one_document(None).await;
+    let agg = "/v1/db/shop/coll/one/aggregate";
+    let many = 100_001;
+    let made = json!([
+        { "$project": { "_id": { "$range": [0, many] } } },
+        { "$unwind": "$_id" },
+    ]);
+    let with = |stages: serde_json::Value| {
+        let all: Vec<_> =
+            made.as_array().unwrap().iter().chain(stages.as_array().unwrap()).cloned().collect();
+        json!({ "pipeline": all })
+    };
+    for stages in [
+        json!([{ "$group": { "_id": "$_id" } }, { "$count": "n" }]),
+        json!([{ "$sort": { "_id": -1 } }, { "$count": "n" }]),
+        json!([{ "$sortByCount": "$_id" }, { "$count": "n" }]),
+    ] {
+        let res = server.post(agg, Some(&token), with(stages.clone())).await;
+        assert_eq!(res.status, 200, "{stages}: {:?}", res.body);
+        assert_eq!(res.body["documents"][0]["n"], many, "{stages}");
+    }
+
+    let small = kimmy_api::AggregateMemory::new(4 << 20, 8 << 20);
+    let (server, token) = with_one_document(Some(small)).await;
+    for stages in [
+        json!([{ "$group": { "_id": "$_id" } }, { "$count": "n" }]),
+        json!([{ "$sort": { "_id": -1 } }, { "$count": "n" }]),
+        json!([]),
+    ] {
+        let res = server.post(agg, Some(&token), with(stages.clone())).await;
+        assert_eq!(res.status, 413, "{stages}: {:?}", res.body);
+        let message = res.body["message"].as_str().unwrap();
+        assert!(message.contains("aggregate.memory_limit_bytes"), "{message}");
+    }
+}
+
+/// `find_and_modify` with a `sort` chooses among any number of matches (ADR-315); more than
+/// 10,000 were refused until 0.76.0.
+#[tokio::test]
+async fn find_and_modify_sorts_any_number_of_matches() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "jobs" })).await;
+    let last = 10_500i64;
+    let meta = server.state.engine.get_collection("shop", "jobs").unwrap();
+    let docs = (0..=last).map(|i| bson::doc! { "_id": i, "at": last - i, "s": "new" }).collect();
+    server.state.engine.insert_many(&meta, docs).unwrap();
+    let claim = json!({
+        "filter": { "s": "new" }, "sort": { "at": 1 }, "update": { "$set": { "s": "taken" } },
+    });
+    for expected in [last, last - 1] {
+        let res =
+            server.post("/v1/db/shop/coll/jobs/find_and_modify", Some(&token), claim.clone()).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        assert_eq!(res.body["document"]["_id"], expected, "{:?}", res.body);
+    }
 }
 
 /// Three documents that separate the two halves of a hybrid search for the
@@ -15766,7 +15903,7 @@ async fn set_window_fields_densify_and_fill_run_over_http_and_refuse_what_they_c
         assert_eq!(res.status, 400, "{stage}: {:?}", res.body);
         assert!(res.body["message"].as_str().unwrap().contains(needle), "{stage}: {:?}", res.body);
     }
-    // A range that would make more documents than the pipeline holds is refused before any are.
+    // A range that would make more documents than the request may hold is refused before any are.
     server
         .post(
             "/v1/db/shop/coll/w/docs",
@@ -15778,9 +15915,13 @@ async fn set_window_fields_densify_and_fill_run_over_http_and_refuse_what_they_c
         { "$densify": { "field": "day", "range": { "step": 1, "bounds": "full" } } }
     ]))
     .await;
-    assert_eq!(res.status, 400, "{:?}", res.body);
+    assert_eq!(res.status, 413, "{:?}", res.body);
+    assert_eq!(res.body["error"], "answer_too_large", "{:?}", res.body);
     assert!(
-        res.body["message"].as_str().unwrap().contains("$densify would produce"),
+        res.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("the documents $densify buffers and generates is"),
         "{:?}",
         res.body
     );
@@ -22213,28 +22354,49 @@ async fn an_aggregation_over_its_memory_limit_is_a_413_at_a_bounded_size() {
 async fn a_count_over_documents_it_cannot_hold_is_answered_in_constant_memory() {
     // The pipeline Z1 was first aimed at: forty strings of 1 MiB, then `$count`. It held the
     // whole input and was refused at the limit; the counter holds nothing, so it is answered
-    // under a limit of 64 KiB, which one of the strings is sixteen times over.
-    let server = Server::start().await;
-    server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(64 << 10, 64 << 20));
-    let token = server.root().await;
-    zmem_collection(&server, &token, 40).await;
-    let big = json!({ "$addFields": { "big": { "$reduce": {
-        "input": { "$range": [0, 10] },
-        "initialValue": "x".repeat(1024),
-        "in": { "$concat": ["$$value", "$$value"] },
-    } } } });
-    let pipeline = json!({ "pipeline": [big.clone(), { "$count": "n" }] });
-    let ok = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), pipeline).await;
+    // under a limit of 1.5 MiB, which one of the strings fits and two do not.
+    async fn under(limit: usize) -> (Server, String) {
+        let server = Server::start().await;
+        server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(limit, 64 << 20));
+        let token = server.root().await;
+        zmem_collection(&server, &token, 40).await;
+        (server, token)
+    }
+    let made = |doublings: i64| {
+        json!({ "$addFields": { "big": { "$reduce": {
+            "input": { "$range": [0, doublings] },
+            "initialValue": "x".repeat(1024),
+            "in": { "$concat": ["$$value", "$$value"] },
+        } } } })
+    };
+    let counted = json!({ "pipeline": [made(10), { "$count": "n" }] });
+    let sorted = |doublings: i64| {
+        let sort = json!({ "$sort": { "_id": -1 } });
+        json!({ "pipeline": [made(doublings), sort, { "$count": "n" }] })
+    };
+    let (server, token) = under(3 << 19).await;
+    let ok = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), counted.clone()).await;
     assert_eq!(ok.status, 200, "{:?}", ok.body);
     assert_eq!(ok.body["documents"], json!([{ "n": 40 }]));
-    // Nothing was refused and nothing is held afterwards. A stage that keeps what it is given
-    // is still refused at the same limit.
+    // Nothing was refused and nothing is held afterwards.
     let pool = server.state.aggregate_memory().pool();
     assert_eq!((pool.used(), pool.limit_refusals(), pool.pool_refusals()), (0, 0, 0));
-    let sorted = json!({ "pipeline": [big, { "$sort": { "_id": -1 } }, { "$count": "n" }] });
-    let refused = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), sorted).await;
-    assert_eq!(refused.status, 413, "{:?}", refused.body);
-    assert!(refused.body["message"].as_str().unwrap().contains("the input of $sort is "));
+    // A stage that keeps what it is given is still refused at the same limit: at the second
+    // document, which is counted on its way to it (ADR-315), or when they are of 32 KiB, which
+    // are not, at the first the stage has no room for. Under a limit that one document of 1 MiB
+    // is over, that one is refused.
+    let (small, small_token) = under(64 << 10).await;
+    let on_its_way = "what the pipeline holds with the document it works on is ";
+    let refusals = [
+        (&server, &token, sorted(10), on_its_way),
+        (&small, &small_token, sorted(5), "the input of $sort is "),
+        (&small, &small_token, counted, on_its_way),
+    ];
+    for (server, token, pipeline, who) in refusals {
+        let refused = server.post("/v1/db/kx/coll/zmem/aggregate", Some(token), pipeline).await;
+        assert_eq!(refused.status, 413, "{:?}", refused.body);
+        assert!(refused.body["message"].as_str().unwrap().contains(who), "{:?}", refused.body);
+    }
 }
 
 /// A collection `name` of `n` documents `{_id, m: i % 3, k: i % 3, pad}` with `pad` bytes of

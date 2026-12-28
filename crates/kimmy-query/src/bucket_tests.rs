@@ -320,7 +320,7 @@ fn bucket_auto_refuses_granularity_and_a_malformed_spec() {
 
 #[test]
 fn the_bucket_count_is_held_to_the_pipeline_ceiling() {
-    let limits = Limits { max_documents: 3, ..Default::default() };
+    let limits = Limits { max_documents: Some(3), ..Default::default() };
     let stages =
         aggregate::parse(&[doc! {"$bucketAuto": {"groupBy": "$price", "buckets": 10}}]).unwrap();
     let err =
@@ -393,4 +393,23 @@ fn the_buckets_error_names_a_number_by_its_value_and_anything_else_by_its_type()
     assert!(message(Bson::Int32(-2)).contains("found -2"));
     assert!(message(Bson::String("3".into())).contains("found a string"));
     assert!(message(Bson::Double(1.5)).contains("found a double"));
+}
+
+#[test]
+fn bucket_auto_is_charged_for_the_keys_it_sorts_by_beside_its_documents() {
+    // The key of each document is a copy of its value, held in a list beside the documents: of
+    // numbers it is the list that takes memory, of texts it is the texts as well.
+    let numbers = |i: i32| doc! {"_id": i, "k": i};
+    let texts = |i: i32| doc! {"_id": i, "k": format!("{i:0500}")};
+    let stage = doc! {"$bucketAuto": {"groupBy": "$k", "buckets": 1}};
+    let place = std::mem::size_of::<(Bson, Document)>();
+    for (input, key) in [
+        ((0..1_000).map(numbers).collect::<Vec<Document>>(), place),
+        ((0..20).map(texts).collect(), place + 500),
+    ] {
+        let least = crate::budget_tests::smallest_cap(&stage, &input, 1 << 24);
+        let docs = crate::budget::held_docs_bytes(&input);
+        let keys = input.len() * key;
+        assert!(least >= docs + keys, "{least} for {docs} of documents and {keys} of keys");
+    }
 }

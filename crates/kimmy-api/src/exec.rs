@@ -2947,7 +2947,11 @@ impl kimmy_storage::ModifySpec for Modify {
         shape::compare(&self.sort, a, b)
     }
 
-    /// The keys of a match, taken before any two are compared: refused with the reference's
+    fn sorts(&self) -> bool {
+        !self.sort.is_empty()
+    }
+
+    /// The keys of a match, taken before it is compared: refused with the reference's
     /// 16746 when the sort reads a position beside a field of that name.
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
         let _writing = self.writing();
@@ -3050,6 +3054,10 @@ impl kimmy_storage::ModifySpec for Gathering<'_> {
 
     fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
         self.modify.compare(a, b)
+    }
+
+    fn sorts(&self) -> bool {
+        self.modify.sorts()
     }
 
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
@@ -3852,11 +3860,10 @@ pub async fn aggregate(
     aggregate_with_limits(state, auth, db, coll, pipeline, state.aggregate_limits()).await
 }
 
-/// [`aggregate`] under an explicit ceiling.
+/// [`aggregate`] under explicit limits.
 ///
-/// Split out so the source ceiling can be exercised without inserting a
-/// hundred thousand documents; every caller outside a test goes through
-/// [`aggregate`] and the default.
+/// Split out so a limit can be exercised with a few documents; every caller outside a test
+/// runs under the limits of the member.
 pub async fn aggregate_with_limits(
     state: &SharedState,
     auth: &Auth,
@@ -3911,11 +3918,41 @@ impl Answer {
 /// The shape an aggregation's answer is built in. A route that writes the answer as it is
 /// wants the bytes ([`Shape::Body`]): the documents are written once, as JSON, and counted
 /// as they are written, with no value of the whole answer built beside them. A caller that
-/// needs a value (the MCP tool, which renders it its own way) asks for [`Shape::Value`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// needs a value asks for [`Shape::Value`], and one that keeps the lease until it has sent what
+/// it writes from the value (the MCP tool, which renders it its own way) for
+/// [`Shape::ValueSent`].
+#[derive(Clone, Copy, Debug)]
 enum Shape {
+    /// The value, charged as the body it would make.
     Value,
+    /// The value, charged at what it holds as a value (every number is a value of its own, so
+    /// that is many times its text), and then at what the caller says each document of it takes
+    /// in what is written from it.
+    ValueSent(fn(&Value) -> usize),
     Body,
+}
+
+/// [`aggregate`], also handing back the lease that holds what the value takes, and what is written
+/// from it, in the request's memory budget and the node's pool (ADR-269). `None` for a pipeline
+/// that ends in a sink, whose answer is a few counts. For a caller that sends the value
+/// ([`crate::limits::hold_until_sent`]): dropped on return, the answers of slow clients would be
+/// held by nothing. `written` counts the bytes the caller will make of one document of the
+/// answer, all that are alive together: they are charged before the value is handed over.
+pub async fn aggregate_value_held(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    pipeline: &Value,
+    written: fn(&Value) -> usize,
+) -> Result<(Value, Option<kimmy_query::budget::Lease>), ApiError> {
+    use tracing::Instrument;
+    let limits = state.aggregate_limits();
+    let (answer, _, hold) =
+        aggregate_run_held(state, auth, db, coll, pipeline, limits, Shape::ValueSent(written))
+            .instrument(op_span("aggregate", db, Some(coll)))
+            .await?;
+    Ok((answer.into_value(), hold))
 }
 
 /// [`aggregate`], also handing back the lease that holds the answer's bytes in the request's
@@ -4055,10 +4092,6 @@ async fn aggregate_run_held(
         if let Some(aggregate::Stage::VectorSearch(spec)) = stages.first() {
             let docs =
                 crate::vectors::stage_documents(state, auth, db, coll, spec, &limits).await?;
-            // The hits are bounded by `k`, and are held like any source (ADR-269).
-            // The first stage charges what it is given as its own input, so the read gives its
-            // bytes back as the documents are handed over.
-            limits.buffer.lease("the source read").charge_docs(&docs)?;
             // This request's resolutions, from its source on (ADR-272, decision 11). Begun here, after the last await, and dropped with the
             // synchronous call below: the memo is the thread's, and a future may move threads at an await.
             let outcome = {
@@ -4249,8 +4282,8 @@ impl<'a> IndexKeys<'a> {
 
     /// Keys of an `update`, `delete` or `find_and_modify` whose filter an index serves. The
     /// engine gathers every key of the range under the writer before it reads a document,
-    /// and gathers it again for each chunk of a `multi` write. The first `MAX_CANDIDATES` keys
-    /// of a gather, what a write may match without a refusal, are not charged, so an ordinary
+    /// and gathers it again for each chunk of a `multi` write. The first `MAX_CHUNK_DOCS` keys
+    /// of a gather, as many as the documents a chunk may hold, are not charged, so an ordinary
     /// indexed write never touches the pool; the key past them makes the lease, charged for
     /// every key held then and every one after. The documents the write matches are charged
     /// on the same lease once it is made (see [`kimmy_storage::MatchHold`]).
@@ -4270,7 +4303,7 @@ impl<'a> IndexKeys<'a> {
         IndexKeys {
             account: std::cell::RefCell::new(Account::Later {
                 memory,
-                free: kimmy_storage::MAX_CANDIDATES,
+                free: kimmy_storage::MAX_CHUNK_DOCS,
                 lease,
             }),
             held: 0.into(),
@@ -4419,7 +4452,7 @@ const WRITE_RANGE_KEYS: kimmy_query::budget::Wording = kimmy_query::budget::Word
 /// stages as the scan reads it, and the scan ends when the chain is done with its input, so
 /// nothing holds the source and a full `$limit` leaves the rest of the collection unread. The
 /// ceiling on a source is then not a ceiling on the pipeline: what holds documents (a stage
-/// that blocks, the answer) holds them to the request's budget and to the pipeline limit.
+/// that blocks, the answer) holds them to the request's budget.
 /// Any other pipeline reads its source whole, as it always has.
 #[allow(clippy::too_many_arguments)]
 fn scan_pipeline(
@@ -4508,19 +4541,21 @@ fn scan_pipeline(
         let (docs, held) = chain.finish_held()?;
         (docs, held, stats)
     } else {
-        // One past the ceiling: the scan stops as soon as it is over, rather than
-        // materialising everything the filter admits in order to refuse it. The bytes
-        // are held to the request's memory limit the same way (ADR-269): each document
-        // is charged as it is read, and the read ends at the one that passes the limit.
+        // The first stage needs the whole of its input, so the source is read whole, and what
+        // ends the read is the request's memory limit (ADR-269, ADR-315): each document
+        // is charged as it is read, and the read ends at the one that passes the limit,
+        // rather than materialising everything the filter admits in order to refuse it. A
+        // caller that set a number of documents ends it one past that.
         let mut docs = Vec::new();
         let mut read = limits.buffer.lease("the source read");
         // The keys an inexact index range holds to deliver its documents in `_id` order are
-        // charged too: the `want` of one past the ceiling sizes the first pass, but a filter
-        // that rejects most candidates goes on to passes that double, up to the range.
+        // charged too.
         let keys = IndexKeys::new(limits.buffer.lease("the index range of $match"));
-        let ceiling = Some(limits.max_documents + 1);
-        let bounds =
-            ScanBounds { stop_after: ceiling, want: ceiling, hold: Some(&keys), asked: &[] };
+        let ceiling = limits.max_documents.map(|max| max.saturating_add(1));
+        // The keys are taken in passes, so that a range of which the filter leaves little is not
+        // refused for the keys of all of it.
+        let want = Some(ceiling.unwrap_or_else(|| keys_in_a_pass(limits)));
+        let bounds = ScanBounds { stop_after: ceiling, want, hold: Some(&keys), asked: &[] };
         // Under `blocking`, as the streaming read above is: `read` can wait for the pool.
         let stats = kimmy_storage::blocking(|| {
             visit_matching_bounded(
@@ -4539,18 +4574,25 @@ fn scan_pipeline(
         // The first stage charges what it is given as its own input, so the read gives
         // its bytes back as the documents are handed over.
         drop(read);
-        if docs.len() > limits.max_documents {
-            return Err(ApiError::bad_request(format!(
-                "{what} admits more than {} documents, the pipeline limit. Narrow it with a more \
-                 selective $match",
-                limits.max_documents
-            )));
-        }
+        check_source(what, docs.len(), limits)?;
         let (docs, held) =
             run_stages_held(state, auth, db, stages, docs, limits, &[], pipeline::OUTPUT)?;
         (docs, held, stats)
     };
     conclude(state, (docs, held), limits, sink, Some(stats), shape)
+}
+
+/// How many keys the first pass over an inexact index range takes for a stage that needs its whole
+/// input: 100,000, halved until an eighth of the request's memory limit holds them, a key being
+/// charged some 80 to 100 bytes. It refuses nothing: a later pass takes twice as many as the one
+/// before.
+fn keys_in_a_pass(limits: &aggregate::Limits) -> usize {
+    let held = limits.buffer.cap() / 800;
+    let mut keys = 100_000;
+    while keys > held.max(1) {
+        keys /= 2;
+    }
+    keys
 }
 
 /// Stream a pipeline whose leading `$sort` was satisfied by `plan` in `sort_order`, eliding
@@ -4644,7 +4686,7 @@ fn try_index_ordered_pipeline(
         let mut docs = Vec::new();
         let mut read = limits.buffer.lease("the source read");
         let mut failed: Option<ApiError> = None;
-        let ceiling = Some(limits.max_documents + 1);
+        let ceiling = limits.max_documents.map(|max| max.saturating_add(1));
         let mut recheck = Recheck {
             filter,
             stop_after: ceiling,
@@ -4678,13 +4720,7 @@ fn try_index_ordered_pipeline(
             return Err(e);
         }
         drop(read);
-        if docs.len() > limits.max_documents {
-            return Err(ApiError::bad_request(format!(
-                "{what} admits more than {} documents, the pipeline limit. Narrow it with a more \
-                 selective $match",
-                limits.max_documents
-            )));
-        }
+        check_source(what, docs.len(), limits)?;
         let (docs, held) =
             run_stages_held(state, auth, db, rest, docs, limits, &[], pipeline::OUTPUT)?;
         let stats = QueryStats {
@@ -4701,6 +4737,18 @@ fn try_index_ordered_pipeline(
             index_covered: false,
         };
         Ok(Some((docs, held, stats)))
+    }
+}
+
+/// Refuse a source that admitted more documents than [`aggregate::Limits::max_documents`], when
+/// the caller set it.
+fn check_source(what: &str, read: usize, limits: &aggregate::Limits) -> Result<(), ApiError> {
+    match limits.max_documents {
+        Some(max) if read > max => Err(ApiError::bad_request(format!(
+            "{what} admits more than {max} documents, the pipeline limit. Narrow it with a more \
+             selective $match"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -4744,7 +4792,7 @@ fn conclude(
     );
     if let Some((sink, last)) = sink {
         // The documents are held while the sink writes them, in the engine's chunks.
-        let _writing = match held {
+        let mut writing = match held {
             Some(lease) => lease.renamed("the documents the sink writes"),
             None => {
                 let mut lease = limits.buffer.lease("the documents the sink writes");
@@ -4752,6 +4800,13 @@ fn conclude(
                 lease
             }
         };
+        // And the `_id` of each beside them: the sink holds the ones it has seen, to refuse an
+        // output that names one twice before it writes any (ADR-315).
+        let mut ticker = deadline::Ticker::new();
+        for id in docs.iter().filter_map(|doc| doc.get(kimmy_storage::ID_FIELD)) {
+            ticker.tick()?;
+            writing.charge(kimmy_query::budget::held_bytes_bson(id))?;
+        }
         return Ok(match write_sink(state, sink, last, docs)? {
             SinkReady::Done(body) => PipelineOutcome::Ready {
                 answer: Answer::Json(body),
@@ -4777,18 +4832,26 @@ fn conclude(
             lease
         }
     };
-    let mut json_total = 0usize;
+    let mut built_bytes = 0usize;
     let mut ticker = deadline::Ticker::new();
     let count = docs.len();
+    // What will be written from the value, for a caller that sends it.
+    let mut to_write = 0usize;
     let built = match shape {
-        Shape::Value => {
+        Shape::Value | Shape::ValueSent(_) => {
             let mut documents: Vec<Value> = Vec::with_capacity(count);
             for doc in &docs {
                 ticker.tick()?;
                 let value = document_to_json(doc);
-                let len = json_len(&value);
+                let len = match shape {
+                    Shape::ValueSent(written) => {
+                        to_write = to_write.saturating_add(written(&value));
+                        json_held(&value)
+                    }
+                    _ => json_len(&value),
+                };
                 answer.charge(len)?;
-                json_total += len;
+                built_bytes += len;
                 documents.push(value);
             }
             Answer::Json(json!({ "documents": documents, "count": count }))
@@ -4813,7 +4876,7 @@ fn conclude(
                 let _ = serde_json::to_writer(&mut body, &document_to_json(doc));
                 let len = body.len() - start;
                 answer.charge(len)?;
-                json_total += len;
+                built_bytes += len;
             }
             let _ = write!(body, "],\"count\":{count}}}");
             Answer::Body(body.finish())
@@ -4821,9 +4884,12 @@ fn conclude(
     };
     drop(docs);
     // The documents are gone; what is left of the answer is its JSON, which is what a body
-    // written from it takes.
-    let doc_bytes = answer.bytes() - json_total;
+    // written from it takes, or the value.
+    let doc_bytes = answer.bytes() - built_bytes;
     answer.release(doc_bytes);
+    // What the caller makes of the value stands beside it, and is charged before any of it is
+    // made (ADR-315). Zero for the other shapes.
+    answer.charge(to_write)?;
     Ok(PipelineOutcome::Ready { answer: built, stats: source_stats, hold: Some(answer) })
 }
 
@@ -4844,6 +4910,25 @@ fn json_len(value: &Value) -> usize {
     // got.
     let _ = serde_json::to_writer(&mut count, value);
     count.0
+}
+
+/// The estimate of the memory `value` holds as a value, its own struct included: the slots of its
+/// arrays and the entries of its objects, which grow by doubling, and its texts.
+fn json_held(value: &Value) -> usize {
+    use kimmy_query::budget::{held_blob, held_entry, held_grown};
+    let heap = match value {
+        Value::String(s) => held_blob(s.len()),
+        Value::Array(items) => {
+            items.iter().fold(0usize, |sum, item| sum.saturating_add(json_held(item)))
+        }
+        Value::Object(fields) => fields.iter().fold(0usize, |sum, (name, value)| {
+            sum.saturating_add(held_blob(name.len()))
+                .saturating_add(held_entry::<usize>() + held_grown::<(u64, String)>())
+                .saturating_add(json_held(value))
+        }),
+        _ => 0,
+    };
+    heap.saturating_add(held_grown::<Value>())
 }
 
 /// How the end of a `$facet` branch's chain is named in a refusal for the bytes it holds.
@@ -5365,6 +5450,69 @@ fn foreign_collection(
     }
 }
 
+/// Documents filed in memory under the keys they join by, as their places in a list: the foreign
+/// side of a `$lookup` or a `$graphLookup`. A key and each place under it are charged before they
+/// are kept (ADR-315), since one document of a large array is filed under as many keys as it has
+/// elements.
+#[derive(Default)]
+struct Filed(std::collections::HashMap<Vec<u8>, Vec<usize>>);
+
+impl Filed {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// File the document at `at` under `key`, charged to `held`.
+    fn file(&mut self, key: Vec<u8>, at: usize, held: &mut Lease) -> kimmy_core::Result<()> {
+        use kimmy_query::budget::{held_blob, held_entry, held_grown, held_slots};
+        if let Some(places) = self.0.get_mut(&key) {
+            held.charge(held_grown::<usize>())?;
+            places.push(at);
+            return Ok(());
+        }
+        // A key of its own, whose list starts with room for four.
+        held.charge(
+            held_entry::<(Vec<u8>, Vec<usize>)>() + held_blob(key.len()) + held_slots::<usize>(4),
+        )?;
+        self.0.insert(key, vec![at]);
+        Ok(())
+    }
+
+    /// The places filed under `key`, in the order they were.
+    fn under(&self, key: &[u8]) -> &[usize] {
+        self.0.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// What the walk of a `$graphLookup` from one document holds, charged as it grows and let go when
+/// its documents are attached (ADR-315). Most walks are a few keys long, so a small charge is kept
+/// for the next document: the pool is not asked for each of them.
+struct WalkHold {
+    lease: Lease,
+    used: usize,
+}
+
+impl WalkHold {
+    /// The most that is kept between two documents.
+    const KEPT: usize = 64 * 1024;
+
+    fn new(lease: Lease) -> Self {
+        Self { lease, used: 0 }
+    }
+
+    fn take(&mut self, bytes: usize) -> kimmy_core::Result<()> {
+        self.used = self.used.saturating_add(bytes);
+        self.lease.charge(self.used.saturating_sub(self.lease.bytes()))
+    }
+
+    fn end(&mut self) {
+        self.used = 0;
+        if self.lease.bytes() > Self::KEPT {
+            self.lease.release(self.lease.bytes());
+        }
+    }
+}
+
 /// Join against another collection, in one pass over it.
 ///
 /// The foreign side is scanned **once** and indexed in memory by the join key,
@@ -5390,16 +5538,15 @@ fn lookup(
     // The foreign walk below ticks the request's deadline per row (ADR-266); the
     // loops over the input in memory take a `Ticker` each.
     deadline::check()?;
-    let wanted: std::collections::HashSet<Vec<u8>> =
-        aggregate::lookup_keys(&input, local_field).iter().filter_map(encode_key).collect();
+    let mut keys_held = limits.buffer.lease("the keys $lookup joins on");
+    let wanted = aggregate::lookup_keys(&input, local_field, &mut keys_held)?;
 
     // Each matching foreign document is held once, in scan order, and filed
     // under every wanted key its `foreignField` yields (ADR-210).
     let mut foreign_docs: Vec<bson::Document> = Vec::new();
     // The request's account of the documents held (ADR-269).
     let mut foreign_held = limits.buffer.lease("the foreign documents $lookup holds");
-    let mut buckets: std::collections::HashMap<Vec<u8>, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut buckets = Filed::new();
     // The whole foreign collection, so a walk (ADR-153); one that is not there is empty.
     if let Some(foreign) = &foreign {
         kimmy_storage::blocking(|| {
@@ -5416,51 +5563,49 @@ fn lookup(
                 foreign_held.charge(kimmy_query::budget::held_bytes(&doc))?;
                 let at = foreign_docs.len();
                 for key in keys {
-                    buckets.entry(key).or_default().push(at);
+                    buckets.file(key, at, &mut foreign_held)?;
                 }
                 foreign_docs.push(doc);
                 Ok(true)
             })
         })?;
     }
-    // The joined documents are held in memory alongside the input, so they are
-    // subject to the same ceiling. A document filed under several keys is held
-    // once, and counted once; what is attached is counted below.
     aggregate::check_limit("$lookup", foreign_docs.len(), limits)?;
 
-    // The union of the buckets of every key each input document yields, each
-    // foreign document once however many of its keys met, in scan order.
+    // Each attachment is a copy: a fan-out can attach one foreign document to every element of
+    // every input document, and held once is not attached once. So the places of the documents
+    // one input document takes are found, and each is charged before it is copied; the places are
+    // not kept for the next, or a few thousand documents on each side would hold a list as long
+    // as the one side times the other (ADR-315).
     let mut ticker = deadline::Ticker::new();
-    let mut attached: Vec<Vec<usize>> = Vec::with_capacity(input.len());
-    for doc in &input {
-        ticker.tick()?;
-        let mut at: Vec<usize> = local_join_keys(doc, local_field)
-            .iter()
-            .filter_map(|key| buckets.get(key))
-            .flatten()
-            .copied()
-            .collect();
-        at.sort_unstable();
-        at.dedup();
-        attached.push(at);
-    }
-    // Each attachment is a copy, so the ceiling counts them too, before any is
-    // made: a fan-out can attach one foreign document to every element of every
-    // input document, and held once is not attached once.
-    aggregate::check_attached("$lookup", attached.iter().map(Vec::len).sum(), limits)?;
-
+    let mut attached = 0usize;
+    // The list of them is one, used again for each document and charged at the most it held.
+    let mut places = limits.buffer.lease("the matches $lookup finds for one document");
+    let mut at: Vec<usize> = Vec::new();
     let mut out = Vec::with_capacity(input.len());
-    for (mut doc, at) in input.into_iter().zip(attached) {
+    for mut doc in input {
         ticker.tick()?;
+        // The union of the buckets of every key the document yields, each foreign document
+        // once however many of its keys met, in scan order.
+        at.clear();
+        for key in local_join_keys(&doc, local_field) {
+            let under = buckets.under(&key);
+            let room = kimmy_query::budget::held_grown::<usize>() * (at.len() + under.len());
+            places.charge(room.saturating_sub(places.bytes()))?;
+            at.extend_from_slice(under);
+        }
+        at = kimmy_query::shape::sort_by_until_deadline(at, usize::cmp)?;
+        at.dedup();
+        attached = attached.saturating_add(at.len());
+        aggregate::check_attached("$lookup", attached, limits)?;
         // Counted before each copy, so a join whose array would pass 16 MiB is
-        // refused at the document that takes it there (a `413`); the array, once built,
-        // is what this stage holds for the document, charged to the request's budget
-        // (ADR-269), so it is bounded by the value bound plus one array at a time.
-        let mut joined = aggregate::JoinedArray::new("the array $lookup builds");
-        for i in at {
+        // refused at the document that takes it there (a `413`), and charged to the
+        // request's budget (ADR-269) as it grows: it is part of what this stage holds.
+        let mut joined = aggregate::JoinedArray::new("the array $lookup builds", held);
+        for &i in &at {
+            ticker.tick()?;
             joined.push_copy(&foreign_docs[i], None)?;
         }
-        held.charge(joined.held_bytes())?;
         // Always an array, even when empty: a field whose type depends on
         // whether anything matched forces every caller to handle two shapes.
         doc.insert(as_field.to_string(), joined.finish());
@@ -5517,8 +5662,8 @@ fn lookup_pipeline(
         return Ok(input);
     }
 
-    // The whole foreign collection, held for the loop: refused at the first document past
-    // the ceiling, not after the collection has been read.
+    // The whole foreign collection, held for the loop: refused at the document that passes what
+    // the request may hold, not after the collection has been read.
     let mut foreign_held = limits.buffer.lease("the foreign documents $lookup holds");
     let foreign = match &foreign_meta {
         Some(meta) => read_foreign(
@@ -5554,16 +5699,10 @@ fn lookup_pipeline(
             aggregate::apply(first, foreign, limits)?
         }
         (Some(aggregate::Stage::Match(_)), Some(lead)) => {
-            // Once over the foreign side, which declines on any error (including a
-            // stop), so the deadline is looked at before it and by the loop after.
-            deadline::check()?;
-            match hoist_independent(&lead.independent, &foreign) {
-                Some(kept) => {
-                    plan.hoisted = true;
-                    kept.unwrap_or(foreign)
-                }
-                None => foreign,
-            }
+            // Once over the foreign side, which declines on any error the clauses raise.
+            let (hoisted, kept) = hoist_independent(&lead.independent, foreign)?;
+            plan.hoisted = hoisted;
+            kept
         }
         _ => foreign,
     };
@@ -5572,6 +5711,8 @@ fn lookup_pipeline(
     // `$match` kept.
     foreign_held.release(foreign_held.bytes());
     foreign_held.charge_docs(&base)?;
+    // And the keys they are filed under, if the loop makes a table of them.
+    let mut table_held = limits.buffer.lease("the keys $lookup joins on");
     let mut joined_count = 0usize;
     let mut out = Vec::with_capacity(input.len());
     let mut ticker = deadline::Ticker::new();
@@ -5585,7 +5726,17 @@ fn lookup_pipeline(
             outer.iter().copied().chain(bound.iter().map(|(n, v)| (n.as_str(), v))).collect();
         let joined = match (first, lead) {
             (Some(aggregate::Stage::Match(whole)), Some(lead)) => {
-                let matched = matched_for_input(&mut plan, n, whole, lead, &base, &vars)?;
+                let pre = limits.buffer.lease("a copy of the foreign documents $lookup reads");
+                let matched = matched_for_input(
+                    &mut plan,
+                    n,
+                    whole,
+                    lead,
+                    &base,
+                    &vars,
+                    &mut table_held,
+                    pre,
+                )?;
                 run_stages(state, auth, db, rest, matched, limits, &vars, SUB_OUTPUT)?
             }
             _ => {
@@ -5595,20 +5746,22 @@ fn lookup_pipeline(
                     let mut pre =
                         limits.buffer.lease("a copy of the foreign documents $lookup reads");
                     pre.charge_docs(&base)?;
-                    base.clone()
+                    let mut copy = Vec::with_capacity(base.len());
+                    for doc in &base {
+                        ticker.tick()?;
+                        copy.push(doc.clone());
+                    }
+                    copy
                 };
                 run_stages(state, auth, db, rest, copy, limits, &vars, SUB_OUTPUT)?
             }
         };
-        // Joined documents are held alongside the input, so the total across
-        // every input document is what the ceiling bounds.
         joined_count += joined.len();
         aggregate::check_limit("$lookup", joined_count, limits)?;
         // And what is attached is part of the output, in bytes: the array is held to
         // 16 MiB as a value, and charged to the request's budget as part of the output.
-        let mut array = aggregate::JoinedArray::new("the array $lookup builds");
+        let mut array = aggregate::JoinedArray::new("the array $lookup builds", held);
         array.push_all(joined)?;
-        held.charge(array.held_bytes())?;
         doc.insert(as_field.to_string(), array.finish());
         aggregate::check_built_document(&doc, limits.max_document_bytes)?;
         out.push(doc);
@@ -5624,11 +5777,9 @@ fn lookup_pipeline(
 /// reads as empty on a node with no peers, and on a node with peers is `$lookup`'s `404`
 /// with the retry hint (it may be about to arrive from another member). Unlike a join, the stage has something to answer when its input is
 /// empty, so it reads either way. The collection is walked once and refused at the first
-/// document past the pipeline's document limit (a leading `$match` of the sub-pipeline is
-/// applied as it is read, so what it declines is not held or counted); the bytes read are
-/// held to the cap `$facet`'s answer is, refused as soon as it is passed, and so are the
-/// bytes the sub-pipeline outputs. The input plus what is appended counts against the
-/// document limit.
+/// document past what the request may hold (a leading `$match` of the sub-pipeline is
+/// applied as it is read, so what it declines is not held); the documents appended are held to
+/// the cap `$facet`'s answer is, refused as soon as it is passed.
 #[allow(clippy::too_many_arguments)]
 fn union_with(
     state: &SharedState,
@@ -5654,8 +5805,7 @@ fn union_with(
                 Some((filter, consumed)) => (Some(filter), &spec.stages[consumed..]),
                 None => (None, &spec.stages[..]),
             };
-            // What is read is held to the document limit, as `$lookup`'s foreign read is, and to
-            // nothing in bytes: a scan is not what the pipeline holds.
+            // What is read is charged as `$lookup`'s foreign read is.
             let mut foreign_held = limits.buffer.lease("the foreign documents $unionWith reads");
             let foreign = match &meta {
                 None => Vec::new(),
@@ -5758,8 +5908,8 @@ fn graph_lookup(
         return Ok(input);
     }
     // The foreign side, narrowed by `restrictSearchWithMatch` as it is read, and refused
-    // at the first admitted document past the ceiling: a restriction that would raise
-    // further on is never reached.
+    // at the first admitted document past what the request may hold: a restriction that would
+    // raise further on is never reached.
     let mut foreign_held = limits.buffer.lease("the foreign documents $graphLookup holds");
     let foreign = match &foreign_meta {
         Some(meta) => read_foreign(
@@ -5781,16 +5931,23 @@ fn graph_lookup(
         )?,
         None => Vec::new(),
     };
-    let mut table: std::collections::HashMap<Vec<u8>, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut table = Filed::new();
     let mut ticker = deadline::Ticker::new();
     for (at, doc) in foreign.iter().enumerate() {
         ticker.tick()?;
         for key in link_keys(doc, &spec.connect_to) {
-            table.entry(key).or_default().push(at);
+            table.file(key, at, &mut foreign_held)?;
         }
     }
 
+    // What one key takes in the set of those searched, and copied into the next step; and what
+    // one document takes in the set of those visited, the list of those reached and the step.
+    let key_bytes = |key: &[u8]| {
+        2 * kimmy_query::budget::held_set_key(key.len()) + 2 * kimmy_query::budget::held_blob(0)
+    };
+    let place_bytes = kimmy_query::budget::held_entry::<usize>()
+        + kimmy_query::budget::held_grown::<(usize, usize)>();
+    let mut walk_held = WalkHold::new(limits.buffer.lease("the walk of $graphLookup"));
     let mut held = 0usize;
     let mut out = Vec::with_capacity(input.len());
     for mut doc in input {
@@ -5812,6 +5969,7 @@ fn graph_lookup(
             frontier.sort_unstable();
             frontier.dedup();
         }
+        walk_held.take(frontier.iter().map(|key| key_bytes(key)).sum())?;
         let mut searched: std::collections::HashSet<Vec<u8>> = frontier.iter().cloned().collect();
         let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut reached: Vec<(usize, usize)> = Vec::new();
@@ -5819,28 +5977,33 @@ fn graph_lookup(
         while !frontier.is_empty() {
             // A step of the walk, whose frontier may be the whole collection.
             ticker.tick()?;
-            let mut found: Vec<usize> = frontier
-                .iter()
-                .filter_map(|key| table.get(key))
-                .flatten()
-                .copied()
-                .filter(|at| !visited.contains(at))
-                .collect();
-            found.sort_unstable();
-            found.dedup();
+            // Each document once, at the first key of the step that finds it, and then in the
+            // order of the scan.
+            let mut found: Vec<usize> = Vec::new();
+            for key in &frontier {
+                ticker.tick()?;
+                for &at in table.under(key) {
+                    ticker.tick()?;
+                    if !visited.contains(&at) {
+                        walk_held.take(place_bytes)?;
+                        visited.insert(at);
+                        found.push(at);
+                    }
+                }
+            }
+            let found = kimmy_query::shape::sort_by_until_deadline(found, usize::cmp)?;
             let mut next: Vec<Vec<u8>> = Vec::new();
             for &at in &found {
                 ticker.tick()?;
-                visited.insert(at);
                 reached.push((at, depth));
                 for key in follow_keys(&foreign[at], &spec.connect_from) {
-                    if searched.insert(key.clone()) {
+                    if !searched.contains(&key) {
+                        walk_held.take(key_bytes(&key))?;
+                        searched.insert(key.clone());
                         next.push(key);
                     }
                 }
             }
-            // The whole walk of one document is held until it is attached, so the
-            // ceiling is checked as it grows, not after.
             aggregate::check_limit("$graphLookup", held + reached.len(), limits)?;
             if depth >= spec.max_depth {
                 break;
@@ -5849,15 +6012,16 @@ fn graph_lookup(
             frontier = next;
         }
         held += reached.len();
-        let mut joined = aggregate::JoinedArray::new("the array $graphLookup builds");
+        // What is attached is part of the output (ADR-269), charged as it is copied; the array
+        // itself is held to 16 MiB as a value while it is built.
+        let mut joined = aggregate::JoinedArray::new("the array $graphLookup builds", held_bytes);
         for (at, depth) in reached {
+            ticker.tick()?;
             // A name of one field (a path is refused when the stage is parsed).
             let depth_field = spec.depth_field.as_deref().map(|field| (field, depth as i64));
             joined.push_copy(&foreign[at], depth_field)?;
         }
-        // What is attached is part of the output (ADR-269); the array itself is held to
-        // 16 MiB as a value while it is built.
-        held_bytes.charge(joined.held_bytes())?;
+        walk_held.end();
         doc.insert(spec.as_field.clone(), joined.finish());
         aggregate::check_built_document(&doc, limits.max_document_bytes)?;
         out.push(doc);
@@ -5867,11 +6031,11 @@ fn graph_lookup(
 
 /// A foreign collection read whole, in one walk, for a join that holds it (ADR-153).
 ///
-/// `admit` narrows it as it is read (a document it declines is not held and does not
-/// count); the walk **stops at the first admitted document past the pipeline's
-/// ceiling** and the request is refused with `refused(max)`, so a collection far over it
+/// `admit` narrows it as it is read (a document it declines is not held); the walk **stops at
+/// the first admitted document past what the request may hold**, so a collection far over it
 /// is not read to its end first, and an `admit` that would raise further on is never
-/// reached. An error from `admit` is the request's.
+/// reached. A caller that set [`aggregate::Limits::max_documents`] is refused with
+/// `refused(max)` at the first past that. An error from `admit` is the request's.
 fn read_foreign(
     state: &SharedState,
     meta: &CollectionMeta,
@@ -5883,7 +6047,7 @@ fn read_foreign(
     let max = limits.max_documents;
     let mut foreign: Vec<bson::Document> = Vec::new();
     let mut failure = None;
-    let mut over = false;
+    let mut over = None;
     kimmy_storage::blocking(|| {
         state.engine.for_each_doc(meta, kimmy_storage::WalkScope::Request, |_id, doc| {
             match admit(&doc) {
@@ -5894,8 +6058,8 @@ fn read_foreign(
                     return Ok(false);
                 }
             }
-            if foreign.len() >= max {
-                over = true;
+            if let Some(max) = max.filter(|max| foreign.len() >= *max) {
+                over = Some(max);
                 return Ok(false);
             }
             // What is held is charged as it is read (ADR-269), so a collection that does
@@ -5908,7 +6072,7 @@ fn read_foreign(
     if let Some(e) = failure {
         return Err(e);
     }
-    if over {
+    if let Some(max) = over {
         return Err(kimmy_core::Error::Limit(refused(max)).into());
     }
     Ok(foreign)
@@ -5954,15 +6118,17 @@ struct LeadPlan {
 enum JoinTable {
     #[default]
     NotBuilt,
-    Built(std::collections::HashMap<Vec<u8>, Vec<usize>>),
+    Built(Filed),
     Declined,
 }
 
-/// The independent clauses of a mixed leading `$match`, applied once. `None` when
+/// The independent clauses of a mixed leading `$match`, applied once: whether they were, and
+/// the foreign documents that are left. They were not, and every document is, when
 /// applying them raised anything: the hoist is then abandoned, and the loop
 /// evaluates the whole conjunction for each pair as ADR-211 defines it (a false
-/// clause decides a pair before a later clause that cannot be evaluated). `Some(None)`
-/// when there is nothing to apply.
+/// clause decides a pair before a later clause that cannot be evaluated). They were, and every
+/// document is left, when there is nothing to apply. The documents are moved, not copied; an
+/// error answered here is the stop of the request.
 ///
 /// **Why declining is enough, and what would stop it being.** Splitting a conjunction
 /// and evaluating its independent part first can only hide or surface an error that
@@ -5979,26 +6145,28 @@ enum JoinTable {
 /// this split, not to edit the test.
 fn hoist_independent(
     independent: &filter::Filter,
-    foreign: &[bson::Document],
-) -> Option<Option<Vec<bson::Document>>> {
+    foreign: Vec<bson::Document>,
+) -> Result<(bool, Vec<bson::Document>), ApiError> {
     if matches!(independent, filter::Filter::AlwaysTrue) {
-        return Some(None);
+        return Ok((true, foreign));
     }
     #[cfg(test)]
     if join_counters::WHOLE.with(std::cell::Cell::get) {
-        return None;
+        return Ok((false, foreign));
     }
     #[cfg(test)]
     join_counters::hoists();
-    let mut kept = Vec::new();
-    for doc in foreign {
+    let mut ticker = deadline::Ticker::new();
+    let mut keep = Vec::with_capacity(foreign.len());
+    for doc in &foreign {
+        ticker.tick()?;
         match filter::matches(independent, doc) {
-            Ok(true) => kept.push(doc.clone()),
-            Ok(false) => {}
-            Err(_) => return None,
+            Ok(kept) => keep.push(kept),
+            Err(_) => return Ok((false, foreign)),
         }
     }
-    Some(Some(kept))
+    let kept = foreign.into_iter().zip(keep).filter_map(|(doc, kept)| kept.then_some(doc));
+    Ok((true, kept.collect()))
 }
 
 /// The foreign documents the leading `$match` keeps for input document `n`.
@@ -6007,6 +6175,10 @@ fn hoist_independent(
 /// never builds a table. From the second, a recognised `$eq` is answered from a
 /// hash table, **and anything that raises sends that input back to the loop**,
 /// which raises exactly what it always did, or nothing (ADR-222).
+///
+/// The table is charged to `table_held`, which lives as long as it does, and the copies of the
+/// documents kept to `held` until they are handed on, each before it is made (ADR-315).
+#[allow(clippy::too_many_arguments)]
 fn matched_for_input(
     plan: &mut LeadPlan,
     n: usize,
@@ -6014,6 +6186,8 @@ fn matched_for_input(
     lead: &aggregate::Lead,
     base: &[bson::Document],
     vars: &[Binding<'_>],
+    table_held: &mut Lease,
+    mut held: Lease,
 ) -> Result<Vec<bson::Document>, ApiError> {
     if n >= 1
         && plan.hoisted
@@ -6022,16 +6196,16 @@ fn matched_for_input(
         && !join_disabled_for_test()
     {
         if matches!(plan.table, JoinTable::NotBuilt) {
-            // Once over the foreign side, which declines on any error (including a
-            // stop): looked at before it, and by the loop below if it declines.
-            deadline::check()?;
-            plan.table = build_table(key, base);
+            // Once over the foreign side, which declines on any error the key raises.
+            plan.table = build_table(key, base, table_held)?;
         }
         if let JoinTable::Built(table) = &plan.table
-            && let Some(found) = probe(table, key, &lead.residual, base, vars)
+            && let Some(found) = probe(table, key, &lead.residual, base, vars, &mut held)?
         {
             return Ok(found);
         }
+        // What the table gave before it declined is dropped, and its charge with it.
+        held.release(held.bytes());
     }
     // The loop. With the independent part already applied, the rest of the
     // conjunction decides a pair; otherwise the whole filter does.
@@ -6041,6 +6215,7 @@ fn matched_for_input(
     for doc in base {
         ticker.tick()?;
         if filter::matches_with(deciding, doc, vars)? {
+            held.charge_doc(doc)?;
             kept.push(doc.clone());
         }
     }
@@ -6048,46 +6223,63 @@ fn matched_for_input(
 }
 
 /// The foreign side filed by `A(d)`, or `Declined` if evaluating or encoding it
-/// failed for any document (an error: every value has a key now).
-fn build_table(key: &aggregate::JoinKey, base: &[bson::Document]) -> JoinTable {
+/// failed for any document (an error: every value has a key now). A key is computed, so it may
+/// be larger than the document; what the table holds is charged to `held`, and a refusal for
+/// it is the request's, as is a stop.
+fn build_table(
+    key: &aggregate::JoinKey,
+    base: &[bson::Document],
+    held: &mut Lease,
+) -> Result<JoinTable, ApiError> {
     #[cfg(test)]
     join_counters::builds();
-    let mut table: std::collections::HashMap<Vec<u8>, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut ticker = deadline::Ticker::new();
+    let mut table = Filed::new();
     for (at, doc) in base.iter().enumerate() {
-        let Ok(value) = key.foreign.eval(doc) else { return JoinTable::Declined };
-        let Some(bytes) = encode_key(&value) else { return JoinTable::Declined };
-        table.entry(bytes).or_default().push(at);
+        ticker.tick()?;
+        let bytes = key.foreign.eval(doc).ok().and_then(|value| encode_key(&value));
+        let Some(bytes) = bytes else {
+            held.release(held.bytes());
+            return Ok(JoinTable::Declined);
+        };
+        table.file(bytes, at, held)?;
     }
-    JoinTable::Built(table)
+    Ok(JoinTable::Built(table))
 }
 
 /// The documents under `B(i)`, passed through the residual clauses in order; `None`
 /// when anything raised or `B(i)` cannot be encoded, and the input must take the loop.
 /// Declining on any error is what keeps this exact (see [`hoist_independent`] for the one
 /// thing that would break it): the loop then decides the input as the whole conjunction
-/// does.
+/// does. An error answered here is a refusal of the copies it charges to `held`, or a stop.
 fn probe(
-    table: &std::collections::HashMap<Vec<u8>, Vec<usize>>,
+    table: &Filed,
     key: &aggregate::JoinKey,
     residual: &filter::Filter,
     base: &[bson::Document],
     vars: &[Binding<'_>],
-) -> Option<Vec<bson::Document>> {
+    held: &mut Lease,
+) -> Result<Option<Vec<bson::Document>>, ApiError> {
     #[cfg(test)]
     join_counters::probes();
     let empty = bson::Document::new();
-    let value = key.local.eval_in(&kimmy_query::expr::Scope::with_bindings(&empty, vars)).ok()?;
-    let bytes = encode_key(&value)?;
+    let scope = kimmy_query::expr::Scope::with_bindings(&empty, vars);
+    let bytes = key.local.eval_in(&scope).ok().and_then(|value| encode_key(&value));
+    let Some(bytes) = bytes else { return Ok(None) };
+    let mut ticker = deadline::Ticker::new();
     let mut kept = Vec::new();
-    for &at in table.get(&bytes).map_or(&[][..], Vec::as_slice) {
+    for &at in table.under(&bytes) {
+        ticker.tick()?;
         match filter::matches_with(residual, &base[at], vars) {
-            Ok(true) => kept.push(base[at].clone()),
+            Ok(true) => {
+                held.charge_doc(&base[at])?;
+                kept.push(base[at].clone());
+            }
             Ok(false) => {}
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    Some(kept)
+    Ok(Some(kept))
 }
 
 #[cfg(test)]
@@ -6601,7 +6793,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = live_state(&dir);
         seed_pipeline_source(&state, "docs", 30, true);
-        let limits = aggregate::Limits { max_documents: 10, ..Default::default() };
+        let limits = aggregate::Limits { max_documents: Some(10), ..Default::default() };
         let auth = superuser();
 
         // An unindexed `$sort` first needs the source whole (an indexed `$sort` or a
@@ -6882,11 +7074,11 @@ mod tests {
         );
         let join = json!([{ "$lookup": { "from": "products", "localField": "items.sku",
                                         "foreignField": "_id", "as": "p" } }]);
-        let tight = aggregate::Limits { max_documents: 3, ..Default::default() };
+        let tight = aggregate::Limits { max_documents: Some(3), ..Default::default() };
         let err = agg_limits(&state, &superuser(), "app", "orders", &join, tight)
             .expect_err("four products held under a ceiling of three");
         assert!(format!("{err:?}").contains("$lookup produced 4 documents"), "{err:?}");
-        let roomy = aggregate::Limits { max_documents: 4, ..Default::default() };
+        let roomy = aggregate::Limits { max_documents: Some(4), ..Default::default() };
         let out = agg_limits(&state, &superuser(), "app", "orders", &join, roomy).unwrap();
         assert_eq!(out["documents"][0]["p"].as_array().unwrap().len(), 4);
 
@@ -6900,7 +7092,7 @@ mod tests {
         );
         let wide = json!([{ "$lookup": { "from": "wide", "localField": "items.sku",
                                         "foreignField": "covers.sku", "as": "p" } }]);
-        let one = aggregate::Limits { max_documents: 1, ..Default::default() };
+        let one = aggregate::Limits { max_documents: Some(1), ..Default::default() };
         let out = agg_limits(&state, &superuser(), "app", "orders", &wide, one).unwrap();
         assert_eq!(out["documents"][0]["p"].as_array().unwrap().len(), 1);
     }
@@ -7070,12 +7262,12 @@ mod tests {
                                     "connectToField": "_id", "as": "up", "maxDepth": max_depth } }])
         };
         // The foreign collection is held whole, six documents, like a `$lookup`'s.
-        let small = aggregate::Limits { max_documents: 5, ..Default::default() };
+        let small = aggregate::Limits { max_documents: Some(5), ..Default::default() };
         let err = agg_limits(&state, &superuser(), "app", "emp", &from(json!(["d"]), 10), small)
             .expect_err("six foreign documents under a ceiling of five");
         assert!(format!("{err:?}").contains("$graphLookup reads `emp` whole"), "{err:?}");
         // What the walks reach, in all, is held to it too: 3 + 2 + 1 is six, and `e` adds two more.
-        let six = aggregate::Limits { max_documents: 6, ..Default::default() };
+        let six = aggregate::Limits { max_documents: Some(6), ..Default::default() };
         let out = agg_limits(
             &state,
             &superuser(),
@@ -7187,7 +7379,7 @@ mod tests {
         docs.push(bson::doc! { "_id": 10, "n": "text" });
         seed_docs(&state, "big", docs);
         seed_docs(&state, "one", vec![bson::doc! { "_id": 1, "k": 1 }]);
-        let three = aggregate::Limits { max_documents: 3, ..Default::default() };
+        let three = aggregate::Limits { max_documents: Some(3), ..Default::default() };
         let graph = json!([{ "$graphLookup": { "from": "big", "startWith": "$k",
             "connectFromField": "n", "connectToField": "n", "as": "up", "maxDepth": 1,
             "restrictSearchWithMatch": { "$expr": { "$gt": [{ "$add": ["$n", 1] }, 0] } } } }]);
@@ -7211,7 +7403,7 @@ mod tests {
             "{text}"
         );
         // Under the ceiling both still run.
-        let roomy = aggregate::Limits { max_documents: 100, ..Default::default() };
+        let roomy = aggregate::Limits { max_documents: Some(100), ..Default::default() };
         assert!(agg_limits(&state, &superuser(), "app", "one", &lookup, roomy).is_ok());
     }
 
@@ -7232,10 +7424,10 @@ mod tests {
         );
         let join = json!([{ "$lookup": { "from": "products", "localField": "items.sku",
                                         "foreignField": "_id", "as": "p" } }]);
-        let nine = aggregate::Limits { max_documents: 9, ..Default::default() };
+        let nine = aggregate::Limits { max_documents: Some(9), ..Default::default() };
         let out = agg_limits(&state, &superuser(), "app", "orders", &join, nine).unwrap();
         assert_eq!(out["count"], 3);
-        let eight = aggregate::Limits { max_documents: 8, ..Default::default() };
+        let eight = aggregate::Limits { max_documents: Some(8), ..Default::default() };
         let err = agg_limits(&state, &superuser(), "app", "orders", &join, eight)
             .expect_err("nine attached under a ceiling of eight, three held");
         assert!(format!("{err:?}").contains("$lookup would attach 9 documents in all"), "{err:?}");
@@ -7255,7 +7447,7 @@ mod tests {
             (0..3).map(|i| bson::doc! { "_id": i, "k": bson::Bson::Null }).collect(),
         );
         let join = json!([{ "$lookup": { "from": "nulls", "localField": "k", "foreignField": "k", "as": "p" } }]);
-        let two = aggregate::Limits { max_documents: 2, ..Default::default() };
+        let two = aggregate::Limits { max_documents: Some(2), ..Default::default() };
         let out = agg_limits(&state, &superuser(), "app", "orders", &join, two).unwrap();
         assert_eq!(out["documents"][0]["p"], json!([]));
     }
@@ -7295,7 +7487,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = live_state(&dir);
         seed_pipeline_source(&state, "docs", 30, true);
-        let limits = aggregate::Limits { max_documents: 10, ..Default::default() };
+        let limits = aggregate::Limits { max_documents: Some(10), ..Default::default() };
 
         // After a stage that blocks, the source is the whole collection and is refused
         // under the ceiling exactly as before. The `$match` follows a `$project`, not the

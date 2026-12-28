@@ -37,7 +37,7 @@ fn run(
 
 /// The smallest cap under which the stage runs, found by halving; the stage must run
 /// under `hi`.
-fn smallest_cap(stage: &Document, input: &[Document], mut hi: usize) -> usize {
+pub(crate) fn smallest_cap(stage: &Document, input: &[Document], mut hi: usize) -> usize {
     let mut lo = 0usize;
     assert!(run(stage.clone(), input.to_vec(), &capped(hi)).is_ok(), "must run under {hi}");
     while lo + 1 < hi {

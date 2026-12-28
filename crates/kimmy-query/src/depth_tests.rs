@@ -13,6 +13,7 @@ use kimmy_core::limits::MAX_QUERY_LEVELS as MAX;
 use kimmy_core::{Error, Result, path};
 
 use crate::aggregate::{self, Limits};
+use crate::budget::BufferBudget;
 use crate::expr::Expr;
 use crate::filter;
 use crate::update_pipeline::UpdatePipeline;
@@ -255,7 +256,8 @@ fn what_a_lookup_joins_and_the_document_it_joins_to_are_held_to_the_levels() {
     };
     for by_copy in [true, false] {
         let join = |levels: usize| {
-            let mut joined = aggregate::JoinedArray::new("the array $lookup builds");
+            let mut held = BufferBudget::default().lease("the output of $lookup");
+            let mut joined = aggregate::JoinedArray::new("the array $lookup builds", &mut held);
             match by_copy {
                 true => joined.push_copy(&of(levels), None)?,
                 false => joined.push_all(vec![of(levels)])?,

@@ -15,9 +15,9 @@
 
 use super::common::{json, run};
 use bson::Document;
-use kimmy_core::cmp::canonical_cmp;
+use kimmy_core::keyenc::encode;
 use kimmy_query::aggregate::{foreign_join_values, lookup_keys};
-use std::cmp::Ordering;
+use kimmy_query::budget::BufferBudget;
 
 fn documents(text: &str) -> Vec<Document> {
     json(text).as_array().unwrap().iter().map(|d| d.as_document().unwrap().clone()).collect()
@@ -54,13 +54,14 @@ fn a_lookup_reads_its_two_sides_by_their_own_rules() {
     let mut failures = Vec::new();
     for (line, local_path, foreign_path, want) in lookup_rows() {
         for (local, want) in locals.iter().zip(want) {
-            let wanted = lookup_keys(std::slice::from_ref(local), local_path);
+            let mut held = BufferBudget::default().lease("the keys of $lookup");
+            let wanted = lookup_keys(std::slice::from_ref(local), local_path, &mut held).unwrap();
             let joined: Vec<i32> = foreign
                 .iter()
                 .filter(|doc| {
                     foreign_join_values(doc, foreign_path)
                         .iter()
-                        .any(|key| wanted.iter().any(|w| canonical_cmp(w, key) == Ordering::Equal))
+                        .any(|key| wanted.contains(&encode(key).unwrap()))
                 })
                 .map(|doc| doc.get_i32("_id").unwrap())
                 .collect();

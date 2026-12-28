@@ -20,7 +20,7 @@ use crate::error::{ErrorCode, Retry};
 use crate::limits::AggregateMemory;
 
 /// The keys a write may gather without asking the pool.
-const FREE: usize = kimmy_storage::MAX_CANDIDATES;
+const FREE: usize = kimmy_storage::MAX_CHUNK_DOCS;
 
 fn root() -> Auth {
     Auth(kimmy_auth::Principal::superuser("test"))
@@ -405,26 +405,39 @@ fn the_documents_a_chunk_matches_are_charged_on_the_lease_by_the_byte() {
 }
 
 #[test]
-fn a_sort_charges_every_match_it_holds_and_not_their_bodies() {
-    // A `find_and_modify` that sorts holds every match to choose one: 9,045 of the 10,051 entries
-    // of the range here, without their stored bodies. The keys of the gather are held beside
-    // them while they are read.
+fn a_sort_charges_the_one_match_it_holds_and_not_its_body() {
+    // A `find_and_modify` that sorts looks at every match and holds the best one so far: of the
+    // 9,045 matches among the 10,051 entries of the range here, one, without its stored body.
+    // The keys of the gather are held beside it while they are read. Under the descending sort
+    // each match is better than the one before and takes its place, and the peak is the same.
     let total = 10_051;
     let wanted = json!({ "t": { "$gte": 50 }, "u": { "$ne": 0 } });
-    let matches = (50..10_101).filter(|i| i % 10 != 0).count();
-    assert_eq!(matches, 9_045);
-    let peak = key_bytes(total) + matches * document_bytes(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = indexed(&dir, 10_101, peak, 64 << 20);
-    assert_eq!(modified(&state, wanted.clone(), true).unwrap()["matched"], 1);
-    assert_eq!(pool_of(&state).used(), 0);
+    let peak = key_bytes(total) + document_bytes(false);
+    for (sort, best) in [(json!({ "t": 1 }), 51), (json!({ "t": -1 }), 10_099)] {
+        let chosen = |limit: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let state = indexed(&dir, 10_101, limit, 64 << 20);
+            let spec = FindAndModifySpec {
+                filter: Some(wanted.clone()),
+                sort: Some(sort.clone()),
+                update: Some(set_x()),
+                ..Default::default()
+            };
+            let answer = find_and_modify(&state, &root(), "app", "orders", spec);
+            assert_eq!(pool_of(&state).used(), 0);
+            (answer, changed(&state))
+        };
+        let (answer, written) = chosen(peak);
+        let answer = answer.unwrap();
+        assert_eq!((&answer["matched"], &answer["document"]["_id"]), (&json!(1), &json!(best)));
+        assert_eq!(written, 1);
 
-    let dir = tempfile::tempdir().unwrap();
-    let state = indexed(&dir, 10_101, peak - 1, 64 << 20);
-    let err = modified(&state, wanted, true).unwrap_err();
-    assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{}", err.message);
-    assert_eq!(held_in(&err), peak, "refused at the last match");
-    assert_eq!(changed(&state), 0, "nothing was written");
+        let (refused, written) = chosen(peak - 1);
+        let err = refused.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{}", err.message);
+        assert_eq!(held_in(&err), peak, "refused at the first match");
+        assert_eq!(written, 0, "nothing was written");
+    }
 }
 
 #[test]

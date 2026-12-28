@@ -125,6 +125,102 @@ fn a_lookup_charges_the_foreign_documents_it_holds_and_the_arrays_it_attaches() 
     names(&err, "the output of $lookup");
 }
 
+/// What `pipeline`, which answers one document, is refused for as its limit rises by `step` until
+/// it is answered: each holder once, in turn.
+fn refusals_as_the_limit_rises(state: &SharedState, pipeline: &Value, step: usize) -> Vec<String> {
+    let mut refused_for = Vec::new();
+    for limit in (step..20_000_000).step_by(step) {
+        match run(state, pipeline.clone(), capped(limit)) {
+            Err(err) => refused_for.push(err.message.split(" is ").next().unwrap().to_string()),
+            Ok(ok) => {
+                assert_eq!(ok["count"], 1);
+                refused_for.dedup();
+                return refused_for;
+            }
+        }
+    }
+    panic!("never answered: {refused_for:?}");
+}
+
+#[test]
+fn the_copies_a_lookup_hands_its_sub_pipeline_are_charged_before_they_are_made() {
+    // The foreign documents are copied for each input document: all of them, those a loop over
+    // them keeps, and those a table of them gives. The table answers from the second input
+    // document on, so the first of two joins with nothing.
+    let foreign = || (0..2_000).map(|i| doc! {"_id": i, "k": 1}).collect::<Vec<_>>();
+    let one = vec![doc! {"_id": 0, "k": 1}];
+    let two = vec![doc! {"_id": 0, "k": 0}, doc! {"_id": 1, "k": 1}];
+    let joined = json!({"$match": {"$expr": {"$eq": ["$k", "$$k"]}}});
+    for (case, input, first) in [
+        ("all", one.clone(), json!({"$skip": 1})),
+        ("loop", one, joined.clone()),
+        ("table", two, joined),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with(&dir, input, foreign());
+        let pipeline = json!([
+            {"$lookup": {"from": "users", "let": {"k": "$k"}, "as": "got",
+                         "pipeline": [first, {"$count": "n"}]}},
+            {"$count": "n"},
+        ]);
+        let refused_for = refusals_as_the_limit_rises(&state, &pipeline, 20_000);
+        let at = |what: &str| refused_for.iter().position(|named| named.contains(what));
+        let held = at("the foreign documents $lookup holds").expect("the foreign side");
+        let copied = at("a copy of the foreign documents $lookup reads");
+        assert!(copied.is_some_and(|copied| held < copied), "{case}: {refused_for:?}");
+    }
+}
+
+#[test]
+fn a_graph_lookup_charges_the_documents_and_the_keys_its_walk_visits() {
+    // One document that reaches a thousand: all in one step, which is a thousand places and one
+    // key, and along a chain, which is a key a step as well. The walk is held beside the foreign
+    // side and before anything is attached.
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = (0..1_000).map(|i| doc! {"_id": i, "k": 1, "next": i + 1}).collect();
+    let state = state_with(&dir, vec![doc! {"_id": 0, "k": 1}], foreign);
+    let walk = |start: &str, from: &str, to: &str| {
+        json!([
+            {"$graphLookup": {"from": "users", "startWith": start, "connectFromField": from,
+                              "connectToField": to, "as": "got", "maxDepth": 1_000}},
+            {"$count": "n"},
+        ])
+    };
+    for pipeline in [walk("$k", "none", "k"), walk("$_id", "next", "_id")] {
+        let refused_for = refusals_as_the_limit_rises(&state, &pipeline, 10_000);
+        let at = |what: &str| refused_for.iter().position(|named| named.contains(what));
+        let (held, walked, attached) = (
+            at("the foreign documents $graphLookup holds").expect("the foreign side"),
+            at("the walk of $graphLookup").expect("the walk"),
+            at("the output of $graphLookup").expect("the output"),
+        );
+        assert!(held < walked && walked < attached, "{refused_for:?}");
+    }
+}
+
+#[test]
+fn a_lookup_charges_the_matches_it_finds_for_one_document() {
+    // One document whose array joins by 200 keys to 50 foreign documents that hold all of them:
+    // 10,000 matches are gathered to attach 50 documents. Under a limit that is raised step by
+    // step, the list of them is what is refused after the foreign side fits.
+    let keys = || (0..200).collect::<Vec<i32>>();
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = (0..50).map(|i| doc! {"_id": i, "k": keys()}).collect();
+    let state = state_with(&dir, vec![doc! {"_id": 1, "k": keys()}], foreign);
+    let lookup = json!([
+        {"$lookup": {"from": "users", "localField": "k", "foreignField": "k", "as": "u"}},
+        {"$count": "n"},
+    ]);
+    let refused_for = refusals_as_the_limit_rises(&state, &lookup, 50_000);
+    let at = |what: &str| refused_for.iter().position(|named| named.contains(what));
+    let (held, matches, attached) = (
+        at("the foreign documents $lookup holds").expect("the foreign side"),
+        at("the matches $lookup finds for one document").expect("the matches"),
+        at("the output of $lookup").expect("the output"),
+    );
+    assert!(held < matches && matches < attached, "{refused_for:?}");
+}
+
 #[test]
 fn a_lookup_with_a_pipeline_charges_its_foreign_read_its_copies_and_what_it_attaches() {
     let dir = tempfile::tempdir().unwrap();
@@ -189,13 +285,83 @@ fn a_graph_lookup_charges_the_copies_it_attaches() {
 }
 
 #[test]
+fn a_key_and_a_place_under_it_are_charged_before_they_are_kept() {
+    let limits = capped(1_000_000);
+    let mut held = limits.buffer.lease("the foreign documents $lookup holds");
+    let mut filed = Filed::new();
+    let (one, two) = (vec![1u8; 100], vec![2u8; 100]);
+    filed.file(one.clone(), 0, &mut held).unwrap();
+    let key = held.bytes();
+    assert!(key > 100 + 6 * std::mem::size_of::<usize>(), "{key} for a key of 100 bytes");
+    filed.file(one.clone(), 1, &mut held).unwrap();
+    // A place in a list that grows by doubling takes two.
+    assert_eq!(held.bytes(), key + 2 * std::mem::size_of::<usize>());
+    filed.file(two.clone(), 1, &mut held).unwrap();
+    assert_eq!(held.bytes(), 2 * key + 2 * std::mem::size_of::<usize>());
+
+    // Refused, neither is kept.
+    let tight = capped(1);
+    let mut held = tight.buffer.lease("the foreign documents $lookup holds");
+    assert!(filed.file(one.clone(), 2, &mut held).is_err());
+    assert!(filed.file(vec![3u8; 100], 2, &mut held).is_err());
+    assert_eq!((filed.under(&one), filed.under(&two)), (&[0, 1][..], &[1][..]));
+    assert!(filed.under(&[3u8; 100]).is_empty());
+}
+
+#[test]
+fn the_keys_a_lookup_wants_are_charged_once_each() {
+    let input = |docs: i32| -> Vec<Document> {
+        (0..docs).map(|i| doc! {"_id": i, "k": (0..100).collect::<Vec<i32>>()}).collect()
+    };
+    let charged = |docs: i32| {
+        let limits = capped(1_000_000);
+        let mut held = limits.buffer.lease("the keys $lookup joins on");
+        let keys = aggregate::lookup_keys(&input(docs), "k", &mut held).unwrap();
+        (keys.len(), held.bytes())
+    };
+    let (keys, bytes) = charged(1);
+    assert!(keys >= 100, "{keys}");
+    assert!(bytes > keys * 2 * std::mem::size_of::<Vec<u8>>(), "{bytes} for {keys} keys");
+    assert_eq!(charged(3), (keys, bytes), "the same keys again take nothing");
+    let tight = capped(bytes - 1);
+    let mut held = tight.buffer.lease("the keys $lookup joins on");
+    assert!(aggregate::lookup_keys(&input(1), "k", &mut held).is_err());
+}
+
+#[test]
+fn the_walk_of_a_graph_lookup_is_charged_to_the_byte_and_a_small_charge_is_kept() {
+    let limits = capped(1_000_000);
+    let mut walk = WalkHold::new(limits.buffer.lease("the walk of $graphLookup"));
+    walk.take(1_000).unwrap();
+    walk.take(500).unwrap();
+    assert_eq!(limits.buffer.used(), 1_500);
+    // The next document's walk asks for nothing until it has passed what is kept.
+    walk.end();
+    walk.take(1_400).unwrap();
+    assert_eq!(limits.buffer.used(), 1_500);
+    walk.take(200).unwrap();
+    assert_eq!(limits.buffer.used(), 1_600);
+    // A long walk is given back.
+    walk.take(WalkHold::KEPT).unwrap();
+    assert_eq!(limits.buffer.used(), 1_600 + WalkHold::KEPT);
+    walk.end();
+    assert_eq!(limits.buffer.used(), 0);
+    let err = ApiError::from(walk.take(1_000_001).unwrap_err());
+    names(&err, "the walk of $graphLookup");
+}
+
+#[test]
 fn a_sink_is_charged_for_the_documents_it_writes() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_with(&dir, padded(10, 10_000), vec![]);
-    let docs = held_docs_bytes(&padded(10, 10_000));
-    // The read holds ~100 KB and is handed on; the sink holds the output while writing.
-    let ok = run(&state, json!([{"$out": "copy"}]), capped(docs + 1_000)).unwrap();
+    // The read holds ~100 KB and is handed on; the sink holds the output while writing, and
+    // the `_id`s it has seen beside it.
+    let ids = 10 * kimmy_query::budget::held_bytes_bson(&bson::Bson::Int32(1));
+    let docs = held_docs_bytes(&padded(10, 10_000)) + ids;
+    let ok = run(&state, json!([{"$out": "copy"}]), capped(docs)).unwrap();
     assert_eq!(ok["out"]["inserted"], 10);
+    let err = refusal(run(&state, json!([{"$out": "copy1"}]), capped(docs - 1)));
+    names(&err, "the documents the sink writes");
     let err = refusal(run(
         &state,
         json!([{"$addFields": {"c": "$pad"}}, {"$out": "copy2"}]),
@@ -379,6 +545,83 @@ fn the_body_the_route_sends_is_the_bytes_serde_json_gives_for_the_value() {
             + format!(r#"],"count":{count}}}"#).len();
         assert_eq!(hold.bytes(), body.len() - framing, "{pipeline}");
     }
+}
+
+#[test]
+fn an_index_range_of_which_the_filter_leaves_little_is_read_in_passes_and_not_refused_whole() {
+    // 12,000 keys, of which the filter leaves six documents, before a stage that needs its whole
+    // input. A limit that all the keys at once would pass takes them a part at a time.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with(&dir, vec![], vec![]);
+    let by_t = vec![kimmy_storage::IndexField::ascending("t")];
+    state.engine.create_index("app", "orders", by_t, false, None).unwrap();
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    let rare = |i: &i32| i % 2_000 == 7;
+    let docs = (0..12_000).map(|i| doc! {"_id": i, "t": i, "rare": rare(&i)}).collect();
+    state.engine.insert_many(&meta, docs).unwrap();
+    let limit = 800_000;
+    assert!(12_000 * kimmy_query::budget::held_set_key(5) > limit, "all of them do not fit");
+    let few = json!({"$match": {"t": {"$gte": 0}, "rare": true}});
+    let pipeline = json!([few, {"$facet": {"ids": [{"$project": {"_id": 1}}]}}]);
+    let limits = capped(limit);
+    let (answer, stats) =
+        block_on(aggregate_run_stats(&state, &root(), "app", "orders", &pipeline, limits.clone()))
+            .unwrap();
+    let ids: Vec<Value> = (0..12_000).filter(rare).map(|i| json!({ "_id": i })).collect();
+    assert_eq!(answer["documents"][0]["ids"], json!(ids), "all, once each and in order");
+    let stats = stats.unwrap();
+    assert_eq!((stats.index.as_deref(), stats.matched), (Some("t_1"), 6));
+    assert!(stats.index_entries > Some(12_000), "in more passes than one");
+    assert_eq!(limits.buffer.used(), 0);
+}
+
+#[test]
+fn a_value_that_is_sent_is_charged_what_it_holds_and_then_what_is_written_from_it() {
+    // 20,000 documents of one number each: 10 bytes of JSON or so, and a value of many times
+    // that. What the lease holds once the documents are gone is the value, not its JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with(&dir, vec![], vec![]);
+    let small: Vec<Document> = (0..20_000).map(|i| doc! {"_id": i}).collect();
+    let held = |docs: Vec<Document>, shape: Shape| {
+        let limits = capped(64 << 20);
+        let (answer, _, hold) =
+            conclude(&state, (docs, None), &limits, None, None, shape).unwrap().into_ready();
+        (answer.into_value(), hold.unwrap().bytes())
+    };
+    let (value, sent) = held(small.clone(), Shape::ValueSent(|_| 0));
+    let (same, json) = held(small.clone(), Shape::Value);
+    assert_eq!(value, same);
+    let slot = std::mem::size_of::<Value>();
+    assert!(json < 20_000 * 20, "{json}");
+    assert!(sent > 20_000 * 3 * slot, "{sent}: a value for the document, one for its field");
+
+    // What the caller writes from each document is charged beside the value, to the byte.
+    let (_, written) = held(small, Shape::ValueSent(|doc| 100 + json_len(doc)));
+    assert_eq!(written, sent + 20_000 * 100 + json);
+
+    // A text is held once in the value.
+    let (_, sent) = held(padded(10, 100_000), Shape::ValueSent(|_| 0));
+    let texts = 10 * kimmy_query::budget::held_blob(100_000);
+    assert!((texts..texts + 20_000).contains(&sent), "{sent} for {texts}");
+}
+
+#[test]
+fn an_answer_that_is_sent_is_refused_for_what_would_be_written_from_it() {
+    // The value fits a limit that what is written from it does not: refused before the caller
+    // has the value to write it from.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with(&dir, padded(10, 1_000), vec![]);
+    state.set_aggregate_memory(AggregateMemory::new(200_000, 64 << 20));
+    let run = |written: fn(&Value) -> usize| {
+        block_on(aggregate_value_held(&state, &root(), "app", "orders", &json!([]), written))
+    };
+    let (value, lease) = run(|_| 1_000).unwrap();
+    assert_eq!(value["count"], 10);
+    assert!(lease.unwrap().bytes() > 10 * 2_000);
+    let err = run(|_| 20_000).unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{}", err.message);
+    names(&err, "the answer");
+    assert_eq!(state.aggregate_memory().pool().used(), 0);
 }
 
 #[test]

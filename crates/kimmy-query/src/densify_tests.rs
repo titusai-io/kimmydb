@@ -32,6 +32,18 @@ fn capped(cap: usize) -> Limits {
     Limits { buffer: crate::budget::BufferBudget::new(cap), ..Default::default() }
 }
 
+/// The least the stage can be given for `input`, to the byte.
+fn smallest_cap(spec: &densify::DensifySpec, input: &[Document]) -> usize {
+    let fits = |cap: usize| densify::apply(spec, input.to_vec(), &capped(cap)).is_ok();
+    let (mut under, mut over) = (0, 1 << 24);
+    assert!(fits(over) && !fits(under));
+    while over - under > 1 {
+        let middle = under + (over - under) / 2;
+        if fits(middle) { over = middle } else { under = middle }
+    }
+    over
+}
+
 fn d(text: &str) -> bson::DateTime {
     bson::DateTime::parse_rfc3339_str(text).unwrap()
 }
@@ -609,28 +621,34 @@ fn a_date_step_that_overflows_is_an_error() {
 #[test]
 fn the_documents_a_range_would_make_are_counted_against_the_limit_before_any_is_made() {
     let started = std::time::Instant::now();
-    let err = run(full(1), a(&[0, 2_000_000_000])).unwrap_err();
+    let max = 100_000;
+    let counted = Limits { max_documents: Some(max), ..Default::default() };
+    let err = run_with(full(1), a(&[0, 2_000_000_000]), &counted).unwrap_err();
     assert!(matches!(err, Error::Limit(_)), "{err:?}");
     assert!(err.to_string().contains("$densify would produce"), "{err}");
     // A step of nothing like the limit's reach.
-    let err = run(
-        doc! {"field": "a", "range": {"step": 0.000001, "bounds": "full"}},
-        vec![doc! {"a": 0}, doc! {"a": 1_000_000_000}],
-    )
-    .unwrap_err();
+    let tiny_step = doc! {"field": "a", "range": {"step": 0.000001, "bounds": "full"}};
+    let apart = vec![doc! {"a": 0}, doc! {"a": 1_000_000_000}];
+    let err = run_with(tiny_step.clone(), apart.clone(), &counted).unwrap_err();
     assert!(matches!(err, Error::Limit(_)), "{err:?}");
-    let err = run(
-        doc! {"field": "t", "range": {"step": 1, "unit": "millisecond", "bounds": "full"}},
-        t(&["1970-01-01T00:00:00Z", "2100-01-01T00:00:00Z"]),
-    )
-    .unwrap_err();
+    let by_time =
+        doc! {"field": "t", "range": {"step": 1, "unit": "millisecond", "bounds": "full"}};
+    let years = t(&["1970-01-01T00:00:00Z", "2100-01-01T00:00:00Z"]);
+    let err = run_with(by_time.clone(), years.clone(), &counted).unwrap_err();
     assert!(matches!(err, Error::Limit(_)), "{err:?}");
+    // With no number set, as in a member, it is the memory they would take (ADR-315).
+    for (spec, input) in [(full(1), a(&[0, 2_000_000_000])), (tiny_step, apart), (by_time, years)] {
+        let limits = capped(16 << 20);
+        let err = run_with(spec, input, &limits).unwrap_err();
+        assert!(matches!(err, Error::ValueTooLarge { .. }), "{err:?}");
+        assert!(err.to_string().contains("$densify"), "{err}");
+    }
     assert!(started.elapsed().as_secs() < 20, "counting must not build documents");
 }
 
 #[test]
 fn the_limit_is_on_the_input_and_the_generated_documents_together_and_exact() {
-    let limits = Limits { max_documents: 5, ..Default::default() };
+    let limits = Limits { max_documents: Some(5), ..Default::default() };
     // 1 and 5 make 2, 3, 4: five in all.
     assert_eq!(run_with(full(1), a(&[1, 5]), &limits).unwrap().len(), 5);
     // 1 and 6 make four: six in all.
@@ -640,7 +658,7 @@ fn the_limit_is_on_the_input_and_the_generated_documents_together_and_exact() {
     let err = run_with(
         doc! {"field": "a", "partitionByFields": ["v"], "range": {"step": 1, "bounds": "full"}},
         vec![doc! {"v": 1, "a": 1}, doc! {"v": 2, "a": 4}],
-        &Limits { max_documents: 7, ..Default::default() },
+        &Limits { max_documents: Some(7), ..Default::default() },
     )
     .unwrap_err();
     // Each partition makes the three it lacks: 2 + 6 = 8 documents.
@@ -656,11 +674,20 @@ fn the_bytes_buffered_and_generated_are_held_to_the_byte_budget() {
     let size = |d: &Document| crate::budget::held_bytes(d);
     let input = a(&[0, 10]);
     let held: usize = input.iter().map(size).sum();
-    // Room for the input and the nine documents it makes (each the size of an input).
-    let out = densify::apply(&spec, input.clone(), &capped(held + 9 * size(&input[0]))).unwrap();
+    // What two documents take that nothing lies between: the documents, and what the stage keeps
+    // of each and of their partition (ADR-315).
+    let alone = smallest_cap(&spec, &a(&[0, 1]));
+    assert!(alone > held, "{alone} for documents of {held}");
+    // One more document of the series is one more value in the list that is sorted, which grows by
+    // doubling, beside the document.
+    let more = smallest_cap(&spec, &a(&[0, 1, 2])) - alone;
+    let least = size(&input[0]) + 2 * std::mem::size_of::<Bson>();
+    assert!(more >= least, "{more} for a document of {}", size(&input[0]));
+    // Room for that and the nine documents it makes (each the size of an input), to the byte.
+    let room = alone + 9 * size(&input[0]);
+    let out = densify::apply(&spec, input.clone(), &capped(room)).unwrap();
     assert_eq!(out.len(), 11);
-    let err =
-        densify::apply(&spec, input.clone(), &capped(held + 9 * size(&input[0]) - 1)).unwrap_err();
+    let err = densify::apply(&spec, input.clone(), &capped(room - 1)).unwrap_err();
     assert!(
         matches!(
             err,
@@ -859,21 +886,26 @@ fn the_stage_runs_inside_a_facet_and_a_lookup_sub_pipeline_parses() {
 #[test]
 fn the_count_over_all_gaps_and_partitions_is_decided_before_any_document_is_generated() {
     // Each partition's gap alone (3 documents) is inside the limit of 7 with its two inputs;
-    // together they are not. The byte cap would stop the first generated document, so a
-    // `Limit` and not an `AnswerTooLarge` shows that nothing was generated first.
-    let spec = match aggregate::parse(&[doc! {"$densify": {
-    "field": "a", "partitionByFields": ["v"], "range": {"step": 1, "bounds": "full"}}}])
-    .unwrap()
-    .remove(0)
-    {
-        Stage::Densify(spec) => *spec,
-        other => panic!("{other:?}"),
+    // together they are not. That none is made before the last is counted is in
+    // `tests/pipeline_memory.rs`, where a range of a billion takes no memory.
+    let spec = |bounds: &str| {
+        let range = doc! {"step": 1, "bounds": bounds};
+        let stage = doc! {"field": "a", "partitionByFields": ["v"], "range": range};
+        match aggregate::parse(&[doc! {"$densify": stage}]).unwrap().remove(0) {
+            Stage::Densify(spec) => *spec,
+            other => panic!("{other:?}"),
+        }
     };
     let input = vec![doc! {"v": 1, "a": 1}, doc! {"v": 2, "a": 4}];
-    let held: usize = input.iter().map(crate::budget::held_bytes).sum();
-    let err =
-        densify::apply(&spec, input, &Limits { max_documents: 7, ..capped(held + 1) }).unwrap_err();
+    // Within its own partition neither document has a gap to fill.
+    let alone = smallest_cap(&spec("partition"), &input);
+    let each = crate::budget::held_bytes(&input[0]);
+    // With room for five generated documents the sixth, over the limit of 7, is a `Limit`.
+    let counted = Limits { max_documents: Some(7), ..capped(alone + 5 * each) };
+    let err = densify::apply(&spec("full"), input.clone(), &counted).unwrap_err();
     assert!(matches!(err, Error::Limit(_)), "{err:?}");
+    // And with no number set it is the bytes of all six, to the byte.
+    assert_eq!(smallest_cap(&spec("full"), &input), alone + 6 * each);
 }
 
 // ---------------------------------------------------------------------------

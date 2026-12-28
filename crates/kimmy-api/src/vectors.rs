@@ -1297,7 +1297,8 @@ async fn search_hits(
 
 /// The documents a `$vectorSearch` stage feeds into the rest of a pipeline
 /// (ADR-216): each hit's source document with `_score` and `_chunk` added, in
-/// rank order. `k` bounds what enters; the pipeline ceiling is checked too.
+/// rank order. `k` bounds how many enter, and each is charged to the request's memory as it is
+/// read; the charge is given back with the documents, which the first stage charges as its input.
 pub(crate) async fn stage_documents(
     state: &SharedState,
     auth: &Auth,
@@ -1319,12 +1320,14 @@ pub(crate) async fn stage_documents(
     };
     let (source, hits) = search_hits(state, auth, db, coll, &body, Some(&limits.buffer)).await?;
     kimmy_query::aggregate::check_limit("$vectorSearch", hits.len(), limits)?;
+    let mut held = limits.buffer.lease("the source read");
     let mut docs = Vec::with_capacity(hits.len());
     for hit in hits {
         // A document deleted since `only_live` looked is dropped, as there.
         let Some(mut doc) = state.engine.get(&source, &hit.id)? else { continue };
         doc.insert("_score", f64::from(hit.score));
         doc.insert("_chunk", i64::from(hit.chunk));
+        held.charge_doc(&doc)?;
         docs.push(doc);
     }
     Ok(docs)

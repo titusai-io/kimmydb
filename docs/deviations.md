@@ -223,7 +223,7 @@ The reference streams documents through a pipeline into 16 MB cursor batches, ho
 
 **What streams (closed by ADR-270, P1 and P2).** The stages that hold one document (`$match` after the first, `$project`, `$addFields`/`$set`, `$replaceRoot`/`$replaceWith`, `$unset`, `$redact`, `$unwind`, `$skip`, `$limit`) pass it on and hold nothing, and the stages that keep a state hold the state and not their input: `$count` a counter, `$group`, `$bucket` and `$sortByCount` their groups, a `$sort` with a `$limit` after it (and an optional `$skip` between them) the first `skip + limit` documents, `$sample` its sample. So `[{$count: "n"}]`, `[{$limit: 5}]`, `[{$sort: ..}, {$limit: 10}]`, `[{$group: {_id: "$k", n: {$sum: 1}}}]` and `[{$sample: {size: 5}}]` over a collection above the per-request limit (about 102 MiB of BSON in a 2 GiB container) are answered, as the reference answers them, and `[{$addFields: ..}, {$match: ..}]` over documents it cannot hold at once likewise. A `$skip` and a `$limit` are moved ahead of the stages that neither filter nor change the count, so `[{$sort: ..}, {$project: ..}, {$limit: 10}]` is a heap of ten.
 
-**What is left.** (1) A **stage that blocks** holds its input, charged as it arrives and refused past the limit: a `$sort` with no `$limit` right after it, `$bucketAuto` (it cuts the sorted run of every value), `$setWindowFields`, `$densify`, `$fill`, `$facet`, `$lookup`, `$graphLookup` and `$unionWith`. A pipeline that begins with one of them reads its source whole (`the source read`, with the 100,000-document ceiling and its `400`). (2) A state that grows with the input: a `$group` over keys that never repeat holds a bucket for each document, and `$push` and `$addToSet` hold every value, the same as in the reference but where it spills; they are held to the 100,000-document ceiling by the number of groups and to the byte limit. (3) The **answer**, one body, is held until it is sent: an answer of more than about half the limit is refused, where the reference sends it in batches. Everyday figures and the remedies: `docs/operations.md#what-the-limit-refuses-today`.
+**What is left.** (1) A **stage that blocks** holds its input, charged as it arrives and refused past the limit: a `$sort` with no `$limit` right after it, `$bucketAuto` (it cuts the sorted run of every value), `$setWindowFields`, `$densify`, `$fill`, `$facet`, `$lookup`, `$graphLookup` and `$unionWith`. A pipeline that begins with one of them reads its source whole (`the source read`). (2) A state that grows with the input: a `$group` over keys that never repeat holds a bucket for each document, and `$push` and `$addToSet` hold every value, the same as in the reference but where it spills; they are held to the byte limit. (3) The **answer**, one body, is held until it is sent: an answer of more than about half the limit is refused, where the reference sends it in batches. Everyday figures and the remedies: `docs/operations.md#what-the-limit-refuses-today`.
 
 **To close:** a spill to disk for the stages that block, and the answer in cursor batches (a contract of its own, since a status cannot change once a batch is sent; ADR-270 item 4). Neither is planned.
 
@@ -251,7 +251,7 @@ The reference streams documents through a pipeline into 16 MB cursor batches, ho
 
 **Now** (closed 2026-11-02, ADR-270 P2). The parse does the reference's reordering (`aggregate::move_windows`): a run of `$skip` and `$limit` is one window (`$skip: 2, $skip: 3` is `$skip: 5`, `$limit: 10, $limit: 3` is `$limit: 3`, `$limit: 8, $skip: 5` is `$skip: 5, $limit: 3`, a `$skip` of 0 is no stage), and the window moves ahead of `$project` (and `$unset`), `$addFields`/`$set`, `$replaceRoot`/`$replaceWith` and `$lookup`, repeatedly, and ahead of a `$match` of nothing that is not the filter of the source. Measured on the reference (`q8-probes/adr270-reorder.js` and `adr270-reorder2.js`, outputs `q8-probes/reference-6.0.5/phaseB-q8d/20261102T1809Z/adr270-reorder.out` and `adr270-reorder2.out`), 20 documents with `d: 0` in the fourth: `[$addFields (divide), $skip 5, $limit 2]` answers `[5,6]`, and so do `$project`, `$set`, `$replaceRoot`, `$replaceWith` and a `$lookup` whose sub-pipeline fails on that document; `[$addFields, $limit 8, $skip 5]` answers `[5,6,7]`, `[$addFields, $limit 10, $limit 3, $skip 5]` answers `[]`, `[$addFields, $skip 2, $skip 3, $limit 4]` answers `[5,6,7,8]`; the window stays behind `$match`, `$redact`, `$group`, `$sort`, `$unwind`, `$sample`, `$sortByCount`, `$setWindowFields` and `$graphLookup`, so that an error in a stage before one of them is raised (`[$addFields (divide), $sort, $skip 5, $limit 2]` and the same with `$unwind` are `400` in the reference), and both agree. An error inside the window is raised by both. The same rows are tests (`aggregate::reorder_tests`, `exec::stream_tests`, `tests/pipeline_differential.rs`).
 
-**An empty `$match`, a `$skip: 0`, and a window that takes nothing.** A `$skip: 0` is no stage, as the reference drops it (`q8-probes/reference-6.0.5/phaseB-q8d/20261102T1809Z/adr270-skip0.out`: neither it nor an empty `$match` is in the optimized plan of `[$addFields, $skip 0]`, `[$skip 0, $sort]`, `[$skip 0]`, `[$sort, $skip 0]` or `[$match {}, $sort]`); `[$skip: 0, $sort]` therefore begins with the `$sort` and reads its source whole, with the 100,000-document ceiling. An empty `$match: {}` is passed by the window as well, unless it belongs to the pipeline's leading `$match` run (those stages are the filter of the source and stay first). The reference drops an empty `$match`: its recorded row `movable, then $match, then skip => [5,6]` (`[$addFields (divide), $match: {}, $skip 5, $limit 2]` over the same documents) answers, where a `$match` that filters raises the error (`q8-probes/reference-6.0.5/phaseB-q8d/20261102T1809Z/adr270-reorder.out`). The rewrite can also produce a `Stage::Limit(0)` that no request can write (`$limit: 0` is a `400`): `[$limit 3, $skip 5]` becomes a `$limit 0` alone, a window that takes nothing (a `$skip` before it would only be documents for a `$sort` to keep). The chain treats it as a limit that is full before any document, so the pipeline reads nothing from the source (no index walk, no document examined, behind a `$sort` as well) and answers an empty set, as the reference answers `[]` for `[$addFields, $limit 10, $limit 3, $skip 5]`.
+**An empty `$match`, a `$skip: 0`, and a window that takes nothing.** A `$skip: 0` is no stage, as the reference drops it (`q8-probes/reference-6.0.5/phaseB-q8d/20261102T1809Z/adr270-skip0.out`: neither it nor an empty `$match` is in the optimized plan of `[$addFields, $skip 0]`, `[$skip 0, $sort]`, `[$skip 0]`, `[$sort, $skip 0]` or `[$match {}, $sort]`); `[$skip: 0, $sort]` therefore begins with the `$sort` and reads its source whole, held to the memory limit of the aggregation. An empty `$match: {}` is passed by the window as well, unless it belongs to the pipeline's leading `$match` run (those stages are the filter of the source and stay first). The reference drops an empty `$match`: its recorded row `movable, then $match, then skip => [5,6]` (`[$addFields (divide), $match: {}, $skip 5, $limit 2]` over the same documents) answers, where a `$match` that filters raises the error (`q8-probes/reference-6.0.5/phaseB-q8d/20261102T1809Z/adr270-reorder.out`). The rewrite can also produce a `Stage::Limit(0)` that no request can write (`$limit: 0` is a `400`): `[$limit 3, $skip 5]` becomes a `$limit 0` alone, a window that takes nothing (a `$skip` before it would only be documents for a `$sort` to keep). The chain treats it as a limit that is full before any document, so the pipeline reads nothing from the source (no index walk, no document examined, behind a `$sort` as well) and answers an empty set, as the reference answers `[]` for `[$addFields, $limit 10, $limit 3, $skip 5]`.
 
 **What could differ.** The reference's optimizer is a cost choice, and the rules above are the ones measured: a stage the probes did not cover (`$unionWith` is not moved, though a window after it answers in the reference where the union's sub-pipeline would fail; `$facet`, `$merge`, `$out`) keeps the window behind it here. Where the reference moves a window and this build does not, an error that the reference never raises is raised here.
 
@@ -270,7 +270,7 @@ The reference streams documents through a pipeline into 16 MB cursor batches, ho
 - **A deviation of one value.** `$stdDevPop` of one value is a **double** `0.0` over the whole partition (no `window`, or a lower bound of `"unbounded"`) and an **integer** `0` in a window that can lose a document (`[-1, 0]`, `[0, 0]`), as the reference answers each; a window with an `"unbounded"` lower bound and an upper bound at the current document (a cumulative deviation) is answered as the whole partition is, which is the reference's accumulator for it by its source and was not probed.
 - **Integer sums are as wide as their total needs, as in the reference** (ADR-268). `$sum` of integers in a window is an `Int32` while ints are added and the total fits, and an `Int64` once a long is added or the total leaves `Int32`. Only a sliding window differs, in the bullet below.
 - **`$addToSet` answers in the order its members first appear in the window.** The reference answers in sorted order once the window has dropped a document (and in the order of appearance before that); the order is unspecified in both.
-- **`$densify` after a `"full"` range** ends each partition's grid in ascending order of the partition values; the reference ends in a hash order. The generated count is held to the pipeline's 100,000 documents in all, with the input, where the reference holds the generated documents to 500,000; the bytes are held to the request's memory budget (`aggregate.memory_limit_bytes`, ADR-269), `413` past it, where the reference has its own memory limit.
+- **`$densify` after a `"full"` range** ends each partition's grid in ascending order of the partition values; the reference ends in a hash order. The number of generated documents has no limit, where the reference refuses more than 500,000; what they would take is worked out before any is made and held, with the input, to the request's memory budget (`aggregate.memory_limit_bytes`, ADR-269), `413` past it, where the reference has its own memory limit.
 - **A sliding window `$sum` is typed by what the window holds now, not by its history** (ADR-268). The reference's `RemovableSum` remembers: `$sum` of the longs `[LMAX, 1, 2]` over `[-1, 0]` is the long `LMAX`, then a **double** `9223372036854775808.0`, then the int `3`, so integer inputs can turn into a double and an int. Here the third window holds the longs `1` and `2` and the answer is the long `3`; any long in the window makes a long, any double a double, ints alone the narrowest width that holds the total, and a total past `Int64` is a double. A cumulative or whole-partition window is typed as a `$group` sum is, as the reference types it.
 - **The byte budget.** `$setWindowFields`, `$densify` and a `$fill` method hold what they buffer to the request's memory budget (`aggregate.memory_limit_bytes`, derived from the memory the member runs under: about 100 MiB of BSON in a 2 GiB container, ADR-269), shared with everything else the request holds, refused `413` as the total passes it. The reference spills to disk.
 - **Strictness.** A `documents` bound, a `$shift` `by` and a `range` bound with a `unit` must be whole numbers that fit 32 bits, as in the reference; a `range` bound of a date `unit` is refused for a fraction.
@@ -623,8 +623,8 @@ Also recorded here, so they are not read as bugs:
 **Raised 2026-10-31, with ADR-263; revised 2026-11-01 after the reference's answers.** `$sortByCount`, `$replaceWith`, `$unset`, `$sample`, `$redact` and `$unionWith` are built ([aggregation.md](aggregation.md#sortbycount)). Where they differ from, or rest on a reading of, the reference:
 
 - **`$unionWith` of the `$merge`/`$out` target (self-read refusal) is refused here at parse; the reference runs it to completion** (`$merge` merges the union into the target, `$out` replaces it; the `Cursor is exhausted` an earlier probe showed was the shell's message after the server had finished). A pipeline that reads what it writes has no answer here (each stage reads storage when it runs), so the `$lookup` and `$graphLookup` self-read rule is applied: `400` before anything is read or written, at any depth of sub-pipeline. This is a pure deviation, not a difference in when the same failure happens.
-- **`$unionWith` is held to the pipeline's document limit on what it reads** (100,000, `400` at the first document over, as `$lookup`'s foreign read is; a leading `$match` of the sub-pipeline is applied as it is read), and **the documents it appends are held to 16 MiB** (`413`), a cap the reference does not have; what is scanned is never charged in bytes. The sub-pipeline refuses `$out`, `$merge` and `$vectorSearch`, as the reference does (it accepts a `$facet`, and so does this). The pipeline-only form (`coll` left out) is accepted when its pipeline begins with `$documents`, as there.
-- **`$sample` samples what the pipeline already holds.** The input of every pipeline is held to the document limit (100,000 documents; a leading `$match` is applied first), so a collection over that cannot be sampled (`400`, `the source collection admits more than 100000 documents`); the reference serves it with a random cursor. This is the general pipeline limit and applies to every pipeline's input, `$sample` included. A `size` over the input is the whole input, in a random order (the reference's answer too). `size` is truncated toward zero for a double, rounded half to even for a decimal, `0` and `NaN` answer nothing, and a negative is `400`, as there. The order of the sample is random, as there; it has no byte cap of its own.
+- **`$unionWith` is held to the request's memory on what it reads** (`413` at the first document over, as `$lookup`'s foreign read is; a leading `$match` of the sub-pipeline is applied as it is read), and **the documents it appends are held to 16 MiB** (`413`), a cap the reference does not have. The sub-pipeline refuses `$out`, `$merge` and `$vectorSearch`, as the reference does (it accepts a `$facet`, and so does this). The pipeline-only form (`coll` left out) is accepted when its pipeline begins with `$documents`, as there.
+- **`$sample` reads its whole input.** It takes the source a document at a time and keeps `size` of them, so a collection of any size can be sampled, in the time of a scan; the reference serves a small sample of a large collection with a random cursor. What it keeps is charged to the request's memory. A `size` over the input is the whole input, in a random order (the reference's answer too). `size` is truncated toward zero for a double, rounded half to even for a decimal, `0` and `NaN` answer nothing, and a negative is `400`, as there. The order of the sample is random, as there.
 - **`$sortByCount` orders ties by first appearance** of the value; the reference's order of equal counts is unspecified (two of its runs differ), and so is this build's. Its `count` is an int, as the reference's, and as `$group`'s `{$sum: 1}` is since ADR-268.
 - **Refusal wording differs** from the reference's in the stages' errors (`$replaceWith` of a non-document says `$replaceRoot needs a document`, the reference `'replacement document' must evaluate to an object ...`; `$unset`'s path collisions and bad paths are named in this build's words). The set of refusals is the reference's, including `$$DESCEND`, `$$PRUNE` and `$$KEEP` outside `$redact` (`Use of undefined variable: PRUNE`, which this build's message begins with) and `$$CLUSTER_TIME`, `$$USER_ROLES` and `$$SEARCH_META` on a single server. Inside `$redact` the three are the strings `"descend"`, `"prune"` and `"keep"`, so a string of that spelling has the effect of the variable, as there.
 - **`$unset` refuses the same path twice and a path inside another** (`["a", "a.b"]`), and a path part that starts with `$` or is empty, `400`, as the reference does (`Path collision at a`).
@@ -664,17 +664,17 @@ Also recorded here, so they are not read as bugs:
 
 ---
 
-## 🟡 `$graphLookup` requires `maxDepth`, caps it at 1000, holds its collection against the document limit and orders its result
+## 🟡 `$graphLookup` requires `maxDepth`, caps it at 1000, holds its collection in memory and orders its result
 
 **Raised 2026-10-26, with ADR-254.** `$graphLookup` is built
 ([aggregation.md](aggregation.md#graphlookup)). Where it differs from other systems':
 
 - **`maxDepth` is required** and at most 1000 (`400` without or over). Elsewhere it is
   optional and a walk runs to exhaustion.
-- **The foreign collection is held whole against the pipeline's document limit**
-  (100,000), `400` over, and so is what the walks reach in all. Elsewhere a walk is
-  bounded by a memory budget in bytes, spilling or failing; here nothing is cut off and
-  a larger hierarchy takes `restrictSearchWithMatch`, an earlier `$match` or a lower
+- **The foreign collection is held whole, charged to the request's memory**
+  (`aggregate.memory_limit_bytes`), `413` over, and so is what the walks reach in all.
+  Elsewhere a walk is bounded by a memory budget too, and may spill; here nothing is cut
+  off and a larger hierarchy takes `restrictSearchWithMatch`, an earlier `$match` or a lower
   `maxDepth`.
 - **The result is ordered** (step by step, each step in scan order); elsewhere it is
   unspecified.
@@ -713,7 +713,7 @@ systems' versions:
 
 ---
 
-## 🟡 `$facet` refuses a nested `$facet` and a `$vectorSearch`, takes at most 64 facets, and counts its outputs against the document limit
+## 🟡 `$facet` refuses a nested `$facet` and a `$vectorSearch`, takes at most 64 facets, and holds its outputs in memory
 
 **Raised 2026-10-26, with ADR-254.** `$facet` is built: several sub-pipelines over one
 input, answered as one document ([aggregation.md](aggregation.md#facet)). Where it differs
@@ -725,7 +725,8 @@ from other systems' version of the stage:
   as well; the list here is the two stages this server has that fit the description.
 - **At most 64 facets** (`400` over it): each is a pipeline over the whole input, run in
   turn, and the number is the bound on the work one stage can ask for.
-- **The facets' outputs together count against the pipeline's document limit** (100,000),
+- **The facets' outputs are together charged to the request's memory**
+  (`aggregate.memory_limit_bytes`),
   and the answer may not exceed 16 MiB (`413`), both refused rather than truncated. A
   system with a larger memory budget answers a pipeline that holds more than that in
   facets; here it is two requests, or `$limit` and `$project` inside the facets.
@@ -1249,8 +1250,8 @@ operator; the entry below records how the conversion differs from MongoDB's.
 truncates doubles toward zero, refuses a zero divisor, and refuses a `NaN` or
 unrepresentable operand at parse as MongoDB 5.1 and later do; `$pullAll` on a
 non-array field is an error, as it is there. **The leading `$match` pushdown is not a deviation either**: it changes
-what a pipeline costs and what the 100,000-document ceiling is measured
-against, not what it returns, and the rule — only a *leading* `$match` may be
+what a pipeline costs and what the request's memory is spent
+on, not what it returns, and the rule — only a *leading* `$match` may be
 planned — is the one MongoDB's own optimizer follows.
 
 **Closing the first would mean refusing something harmless**, so it is
@@ -1602,8 +1603,8 @@ and this is the one rule it states without an exception.
 **`$lookup`'s combined form.** The refusal stays. The equivalent is the
 equality join followed by `{$addFields: {unpaid: {$filter: {input: "$unpaid",
 as: "i", cond: …}}}}`, which attaches every joined document before it drops
-any, so the 100,000-document ceiling counts what the join attached. Revisit
-only if a caller meets that ceiling.
+any, so the request's memory is charged what the join attached. Revisit
+only if a caller meets that limit.
 
 **Closing the null leniency** would mean a per-operator strictness flag in the
 evaluator for the sake of matching an error, at the cost of the one rule the
@@ -2743,12 +2744,11 @@ cost is that the writer is held for the match; an unindexed filter over a large
 collection blocks every other write for the length of the scan.
 
 **Sort is supported**, so FIFO job queues work — which is most of why the
-operation exists. It materialises every match inside the transaction to do it.
-
-**`MAX_CANDIDATES` bounds the damage those two combine into.** Ten thousand,
-matching `find`'s `MAX_LIMIT` and the ~8 ms scan it was chosen from — as a
-**refusal**, not a truncation, because choosing from a prefix would return a
-document the sort did not pick and no caller could tell.
+operation exists. Every match is looked at inside the transaction and the best
+one so far is kept, so any number of them may match.
+([ADR-315](decisions.md); until 0.76.0 every match was held, and more than 10,000
+were a refusal.) What bounds the hold on the writer is the request's deadline,
+which ends the scan with nothing written.
 
 **The crate boundary held.** `kimmy-query` is a dev-only dependency of
 `kimmy-storage` on purpose, so filtering, ordering and update operators could

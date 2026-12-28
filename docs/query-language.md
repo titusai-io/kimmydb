@@ -262,20 +262,19 @@ condition it cannot evaluate fails it, even when both branches are equal.
 
 Which documents the answer depends on is the request's own business:
 
-- **`count`, a `sort`, and `find_and_modify`** read every document the filter
-  admits, so a document whose expression cannot be evaluated, among those
-  the other clauses admit, fails them. `find_and_modify` reads every
-  candidate even without a `sort`, as it does to refuse a filter matching
-  more than 10,000 documents, so it fails the same way.
-- **A `find` with a `limit` and no `sort`, a page, and a single-document
-  `update` or `delete`** stop once they have what they return, and a document
-  after that point is not part of the answer and is not evaluated.
+- **`count`, and a `sort`** (`find_and_modify`'s included), read every document the
+  filter admits, so a document whose expression cannot be evaluated, among those
+  the other clauses admit, fails them.
+- **A `find` with a `limit` and no `sort`, a page, a single-document
+  `update` or `delete`, and a `find_and_modify` with no `sort`** stop once they
+  have what they return, and a document after that point is not part of the
+  answer and is not evaluated.
 - **An aggregation** evaluates each `$match` over what reaches it; a
   `$lookup` with no input documents runs nothing of its pipeline. A
-  `$limit` does not stop the read of the source: a leading `$match` is read
-  up to the pipeline's document ceiling before any later stage runs, so
-  `[{"$match": {"$expr": <bad>}}, {"$limit": 1}]` fails over a collection
-  holding such a document even when the first document matches.
+  `$limit` that is full ends the read of the source, so
+  `[{"$match": {"$expr": <bad>}}, {"$limit": 1}]` answers the first document
+  when that one matches; with a `$sort`, or another stage that needs its whole
+  input, before the `$limit`, every document is read and the request fails.
 
 ### `$mod`
 
@@ -1468,21 +1467,25 @@ queue never hands out the same job twice.
 
 ### The cost, stated plainly
 
-The writer is held for the *match* as well as the commit, and matches are
-materialised so they can be sorted. That is the price of atomicity on a single
-writer:
+The writer is held for the *match* as well as the commit: that is the price of
+atomicity on a single writer. With a `sort`, every document the filter matches is
+looked at and the best one so far is kept, one document however many match. Without
+one, the first match is taken and the scan stops there:
 
 | Filter | Writer held |
 |---|---|
 | Index-backed | ~0.003 ms + commit |
 | Collection scan, 10,000 documents | ~8 ms + commit |
 
-**More than 10,000 matches is refused**, not truncated — choosing from a prefix
-would return a document the sort did not pick, with no way for a caller to tell.
-Narrow the filter, or add an index.
+**Any number of matches is allowed** (until 0.76.0 more than 10,000 were refused).
+The time grows with them, about half a second for 100,000 small documents and four
+seconds for a million on a busy machine, and every other write on the member waits
+for it, so narrow the filter or add an index when a sort chooses among very many.
+The [request timeout](operations.md) ends a scan that takes longer, with nothing
+written.
 
 `update` and `delete` go through the same in-transaction path since ADR-083,
-so the same table applies to each chunk of them. The ceiling does not: a
+so the same table applies to each chunk of them. A
 `multi: true` request commits in chunks of `storage.multi_chunk_docs`
 documents, releasing the writer between chunks, so any number of matches is
 allowed and the response reports `commits` (ADR-086). A failure after the

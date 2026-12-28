@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::auth::principal;
+use crate::auth::{AnswerHold, principal};
 
 #[derive(Clone)]
 pub struct KimmyMcp {
@@ -646,8 +646,9 @@ impl KimmyMcp {
                        instead of documents; it may not write a collection it reads. \
                        Field references are written \"$field\"; computed expressions \
                        ($add, $concat, $cond, $size, $filter, $map and the rest) work \
-                       anywhere a value is derived. A pipeline that would hold too many \
-                       documents is refused, naming the stage — add an earlier $match. \
+                       anywhere a value is derived. A pipeline that would hold more \
+                       memory than a request may is refused, naming the stage: add an \
+                       earlier $match. \
                        Pass explain: true to see the plan instead: how the leading $match \
                        will be read (index or scan) and what each later stage does, with \
                        no documents and nothing run.")]
@@ -669,10 +670,21 @@ impl KimmyMcp {
                 ),
             );
         }
+        let answer = exec::aggregate_value_held(
+            &self.state,
+            &auth,
+            &args.database,
+            &args.collection,
+            &args.pipeline,
+            written,
+        )
+        .await;
         render(
             &self.state,
-            exec::aggregate(&self.state, &auth, &args.database, &args.collection, &args.pipeline)
-                .await,
+            answer.map(|(value, lease)| {
+                AnswerHold::keep(&ctx, lease);
+                value
+            }),
         )
     }
 
@@ -1066,6 +1078,61 @@ pub(crate) fn ok(value: Value) -> CallToolResult {
     result
 }
 
+/// The bytes that are made of `doc`, a document of the answer of `aggregate`, to send it: its part
+/// of the text [`ok`] makes, and of the response, which holds the answer as structured content and
+/// that text once more, as JSON inside of JSON. All three are alive when the response has been
+/// written. What stands around the documents, some two hundred bytes, is not counted.
+///
+/// Counted by writing it, so that a character is as long as it gets: a control character of one
+/// byte is six in the text and in the content, and seven in the text once that is JSON.
+fn written(doc: &Value) -> usize {
+    let content = Written::of(|count| serde_json::to_writer(count, doc));
+    // The document is in the array of a field of the answer, two levels down, where [`ok`] begins
+    // each of its lines with four spaces more than it has alone.
+    let text = if deeper_than(doc, PRETTY_LEVELS - 2) {
+        content
+    } else {
+        let alone = Written::of(|count| serde_json::to_writer_pretty(count, doc));
+        // The first of its lines is a new one too.
+        let lines = alone.lines + 1;
+        Written { bytes: alone.bytes + 1 + 4 * lines, lines, ..alone }
+    };
+    // And the comma after it, in each of the three.
+    3 + content.bytes + 2 * text.bytes + text.lines + text.escaped
+}
+
+/// A writer that keeps nothing of a JSON text but its length, and how many of its characters take
+/// a second byte when the text is a string in another.
+#[derive(Clone, Copy, Default)]
+struct Written {
+    bytes: usize,
+    lines: usize,
+    escaped: usize,
+}
+
+impl Written {
+    fn of(write: impl FnOnce(&mut Self) -> serde_json::Result<()>) -> Self {
+        let mut count = Self::default();
+        // Writing to a counter cannot fail; a value that cannot be written is counted as it got.
+        let _ = write(&mut count);
+        count
+    }
+}
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let count = |of: fn(&u8) -> bool| buf.iter().filter(|byte| of(byte)).count();
+        self.bytes += buf.len();
+        self.lines += count(|byte| *byte == b'\n');
+        self.escaped += count(|byte| matches!(byte, b'"' | b'\\'));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Count an API failure that a resource read refused with, and map it onto an MCP error: the exit of a refusal that
 /// is not a tool call (`kimmy_api_refused_total{code}`).
 pub(crate) fn refused(state: &SharedState, e: ApiError) -> ErrorData {
@@ -1096,6 +1163,50 @@ pub(crate) fn error(e: ApiError) -> ErrorData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_answer_is_charged_for_is_what_is_written_of_it() {
+        let nested = |levels: usize| {
+            (0..levels).fold(serde_json::json!([1, {"a": "\""}]), |inner, at| {
+                if at % 2 == 0 {
+                    serde_json::json!({ "in": inner })
+                } else {
+                    Value::from(vec![inner])
+                }
+            })
+        };
+        let one_of_each: String = (0..0x80u8).map(char::from).collect();
+        let docs = [
+            serde_json::json!({}),
+            serde_json::json!({"_id": 1, "a": 1.5, "b": -3, "c": null, "d": true, "e": [], "f": {}}),
+            serde_json::json!({"_id": "x", "text": "x".repeat(1_000)}),
+            serde_json::json!({"_id": "quotes", "text": "\"".repeat(1_000)}),
+            serde_json::json!({"_id": "control", "text": "\u{1}\n\t\r\u{1f}".repeat(1_000)}),
+            serde_json::json!({"_id": "each", "text": one_of_each, "\"\\\n\u{2}": "\u{e9}\u{1f980}"}),
+            serde_json::json!({"rows": [[1, 2], [], [{"a": [1]}, {}]], "n": {"o": {"p": "\\\\"}}}),
+            // The last that is printed with a line for each value, and the first that is not.
+            nested(28),
+            nested(29),
+            nested(60),
+        ];
+        // The three texts as the transport is given them and makes them.
+        let made = |documents: &[Value]| {
+            let count = documents.len();
+            let result = ok(serde_json::json!({ "documents": documents, "count": count }));
+            let text = result.content[0].as_text().expect("a text").text.len();
+            text + serde_json::to_vec(&result).expect("a result is JSON").len()
+        };
+        for doc in &docs {
+            let one = made(std::slice::from_ref(doc));
+            assert_eq!(made(&vec![doc.clone(); 3]) - one, 2 * written(doc), "{doc}");
+            // What stands around the documents is all that is not counted.
+            assert!(
+                (150..250).contains(&(one - written(doc))),
+                "{one} for {}: {doc}",
+                written(doc)
+            );
+        }
+    }
 
     #[test]
     fn an_unknown_outcome_is_a_tool_result_the_model_reads() {
