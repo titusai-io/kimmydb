@@ -214,7 +214,15 @@ pub fn apply(
                 continue;
             }
             match expr.eval_field(&Scope::with_bindings(doc, vars))? {
-                Some(value) => fills.push((name, Some(value))),
+                Some(value) => {
+                    // Charged before the next is read, so values that pass the limit stop the
+                    // stage at this document. The whole element is counted, which over-counts
+                    // by the few bytes of a null it replaces.
+                    lease.charge(
+                        element_bytes(name, &value).saturating_add(held_frame_growth(doc.len(), 1)),
+                    )?;
+                    fills.push((name, Some(value)));
+                }
                 // A value that reaches nothing fills nothing: a missing field stays
                 // missing, and a field that holds an explicit null is removed, as the
                 // reference does (`$$REMOVE`, or a path that finds no field).
@@ -225,15 +233,7 @@ pub fn apply(
         let wrote = fills.iter().any(|(_, value)| value.is_some());
         for (name, value) in fills {
             match value {
-                Some(value) => {
-                    // Charged before it is written, so a value that passes the limit stops
-                    // the stage at this document. The whole element is counted, which
-                    // over-counts by the few bytes of a null it replaces.
-                    lease.charge(
-                        element_bytes(name, &value).saturating_add(held_frame_growth(doc.len(), 1)),
-                    )?;
-                    set_path(doc, name, value)?;
-                }
+                Some(value) => set_path(doc, name, value)?,
                 None => {
                     path::unset(doc, name);
                 }

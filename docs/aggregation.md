@@ -1816,7 +1816,9 @@ its cells (1,000,000), a `400`.
 `$mergeObjects` (also the accumulator), `$setField` and `$arrayToObject` count the
 document as they build it and answer `413` at the field that takes it past 16 MiB
 (`the document an object literal builds is 18874393 bytes, over the 16 MiB
-document limit`), and so do the fields `$addFields`, `$set` and `$project` write.
+document limit`), and so do the fields `$addFields`, `$set` and `$project` write. A
+computed name that goes through an array (`items.total`) writes its value to every element,
+and it is counted at each, before the first is written.
 A `$reduce` that doubles an object (`{l: "$$value", r: "$$value"}`) therefore
 stops at the step that would pass the limit. The reference shares the copies and
 refuses a document only when it is written out; here the copies are real, so the
@@ -1827,6 +1829,13 @@ limit is earlier (see [Deviations](deviations.md)).
 16 MiB on its own; two together can make a document no collection could hold. The document is checked
 as it is completed and refused `413` at the one that passes the limit, as `$addFields` refuses it:
 `the document the stage builds is N bytes, over the 16 MiB document limit`.
+
+**No expression holds more than 64 MiB while it is evaluated.** An operator has all its operands
+before it begins, so `{$sum: ["$items", "$items", ...]}` holds a copy of the field for each. The
+operands of an operator before its last, the variables of a `$let` and of a `$lookup`, what
+`$map`, `$filter`, `$reduce` and `$zip` walk and what has been built so far are counted together,
+over all the expressions that stand in each other, and refused with a `413`: `what the expression
+holds at once is N bytes, over the 64 MiB limit of an expression`.
 
 **No value a query builds is deeper than 256 levels** of documents and arrays within each other.
 A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass

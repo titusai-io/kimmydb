@@ -244,7 +244,7 @@ mod tests {
             let of_names = |names| vec![name; names].join(".");
             assert_eq!(check_path_names(&of_names(MAX_QUERY_LEVELS)), Ok(()));
             let why = check_path_names(&of_names(MAX_QUERY_LEVELS + 1)).unwrap_err();
-            assert!(why.contains("257 names") && why.contains("256 levels"), "{why}");
+            assert_eq!(why, "a dotted path may have at most 256 names, this one has 257");
         }
         assert_eq!(check_path_names(""), Ok(()));
         assert_eq!(check_path_names(&"a".repeat(100_000)), Ok(()));

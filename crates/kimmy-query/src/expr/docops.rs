@@ -18,7 +18,7 @@ use bson::{Bson, Document};
 use kimmy_core::{Error, Result};
 
 use super::{
-    Declared, DocBudget, Expr, MAX_ARRAY_BYTES, Op, Scope, bson_bytes, field_path, truthy,
+    Declared, DocBudget, Expr, Holding, MAX_ARRAY_BYTES, Op, Scope, bson_bytes, field_path, truthy,
     value_path,
 };
 
@@ -172,7 +172,13 @@ impl DocExpr {
                     }
                 };
                 let value = match value {
-                    Some(v) => eval_opt(v, scope)?,
+                    Some(v) => {
+                        let mut held = Holding::default();
+                        if !matches!(v, Expr::Literal(_)) {
+                            held.hold_to(super::document_bytes(&doc))?;
+                        }
+                        eval_opt(v, scope)?
+                    }
                     None => None,
                 };
                 set_field_within(&mut doc, field, value, MAX_ARRAY_BYTES)?;
