@@ -700,6 +700,64 @@ fn the_bytes_buffered_and_generated_are_held_to_the_byte_budget() {
     assert!(matches!(err, Error::ValueTooLarge { .. }), "{err:?}");
 }
 
+fn parsed(spec: Document) -> densify::DensifySpec {
+    match aggregate::parse(&[doc! {"$densify": spec}]).unwrap().remove(0) {
+        Stage::Densify(spec) => *spec,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Each partition over its own range, by the field `partition`.
+fn by_partition(partition: &str) -> densify::DensifySpec {
+    let range = doc! {"step": 1, "bounds": "partition"};
+    parsed(doc! {"field": "a", "partitionByFields": [partition], "range": range})
+}
+
+#[test]
+fn the_values_of_a_partition_are_charged_beside_its_key() {
+    // Twenty documents without a gap, each with a text of its own.
+    let text = |i: i32| format!("{i:02}{}", "p".repeat(9_998));
+    let input: Vec<Document> = (0..20).map(|i| doc! {"a": i, "p": text(i)}).collect();
+    // All in one partition, and each in one of its own: then its text is held twice more, in the
+    // key the partition is found by and in the values it is sorted by.
+    let together = smallest_cap(&by_partition("missing"), &input);
+    let apart = smallest_cap(&by_partition("p"), &input);
+    let texts = 20 * 10_000;
+    assert!(apart - together >= 2 * texts, "{apart} and {together} for texts of {texts}");
+}
+
+#[test]
+fn a_document_without_a_value_is_charged_for_its_places_in_the_lists() {
+    let input = |n: usize| vec![doc! {"a": Bson::Null}; n];
+    let spec = by_partition("p");
+    let more = smallest_cap(&spec, &input(200)) - smallest_cap(&spec, &input(100));
+    // The document and its place in the output, in the list of those without a value, and in that
+    // of its partition.
+    let of_output =
+        crate::budget::held_slots::<Document>(200) - crate::budget::held_slots::<Document>(100);
+    let places = std::mem::size_of::<(usize, Option<usize>)>() + std::mem::size_of::<usize>();
+    let least = 100 * (crate::budget::held_bytes(&input(1)[0]) + places) + of_output;
+    assert!(more >= least, "{more} for a hundred documents that take {least}");
+}
+
+#[test]
+fn the_last_documents_of_a_range_are_charged_to_the_pool() {
+    use crate::budget::{BufferBudget, MemoryPool, held_bytes};
+    // Nine documents are far less than is charged in one go, so all but the first are charged when
+    // the last has been counted. The limit of the request cannot tell whether they are: what is
+    // not charged yet is never more than the room under it. A pool with less room can.
+    let spec = parsed(full(1));
+    let input = a(&[0, 10]);
+    let room = smallest_cap(&spec, &a(&[0, 1])) + 9 * held_bytes(&input[0]);
+    let run = |pool: usize| {
+        let buffer = BufferBudget::pooled(1 << 20, &MemoryPool::new(pool));
+        densify::apply(&spec, input.clone(), &Limits { buffer, ..Default::default() })
+    };
+    assert_eq!(run(room).unwrap().len(), 11);
+    let err = run(room - 1).unwrap_err();
+    assert!(matches!(err, Error::MemoryBusy { .. }), "{err:?}");
+}
+
 #[test]
 fn the_stage_refuses_what_it_does_not_know() {
     let range = |r: Document| doc! {"field": "a", "range": r};
