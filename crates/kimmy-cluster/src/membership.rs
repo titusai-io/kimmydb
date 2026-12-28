@@ -813,7 +813,8 @@ impl Members {
     }
 
     pub(crate) fn local_facts_at(&self, now: Instant) -> Option<(std::sync::Arc<Facts>, u64)> {
-        self.0.local.get()?.current(now)
+        let catching_up = self.catch_up().map(|catch_up| catch_up.is_set());
+        self.0.local.get()?.current_with(now, catching_up)
     }
 
     /// This member's own block with `yielding` masked to the **effective** bits

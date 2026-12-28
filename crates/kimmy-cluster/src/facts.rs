@@ -71,7 +71,9 @@ impl CatchUpReason {
     }
 
     /// How few clear rules apply: `restored` clears only by dominance or the
-    /// operator, `snapshot` by dominance, `seeded_empty` also by the mutual clear.
+    /// operator, the others also by the mutual clear, a `snapshot` one never
+    /// beside a member that is `restored` and a `seeded_empty` one only among
+    /// its like.
     pub(crate) const fn strength(self) -> u8 {
         match self {
             Self::SeededEmpty => 0,
@@ -169,7 +171,7 @@ pub struct Facts {
     #[serde(default)]
     pub catching_up: bool,
     /// Why, when `catching_up`: the mutual clear needs every reached peer to be
-    /// `seeded_empty`.
+    /// `seeded_empty`, or for a `snapshot` member not `restored`.
     #[serde(default)]
     pub catching_up_reason: Option<CatchUpReason>,
     #[serde(default)]
@@ -506,11 +508,22 @@ impl LocalFacts {
     /// embedding worker's), all on the runtime, and a rebuild is a read of the
     /// whole collection registry. A reuse of the cached block reads nothing.
     pub(crate) fn current(&self, now: Instant) -> Option<(Arc<Facts>, u64)> {
+        self.current_with(now, None)
+    }
+
+    /// [`Self::current`], and never one that differs from `catching_up` in what it says of that: a peer sends a member to
+    /// a snapshot, or not, by it ([`crate::turn`]).
+    pub(crate) fn current_with(
+        &self,
+        now: Instant,
+        catching_up: Option<bool>,
+    ) -> Option<(Arc<Facts>, u64)> {
         let source = self.source.as_ref()?;
         let ticket = {
             let mut state = self.state.lock();
             let stale =
-                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER);
+                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER)
+                    || catching_up.is_some_and(|is| is != state.current.catching_up);
             stale.then(|| {
                 let ticket = state.next_ticket;
                 state.next_ticket += 1;

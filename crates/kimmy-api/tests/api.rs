@@ -12235,6 +12235,7 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_replay_total",
         "kimmy_sync_ddl_relogged_total",
         "kimmy_sync_horizon_state_held_total",
+        "kimmy_sync_unsendable_total",
         "kimmy_sync_divergent_collections",
         "kimmy_sync_divergence_checks_total",
         "kimmy_sync_divergence_checks_total",
@@ -18679,6 +18680,177 @@ async fn a_write_that_would_store_a_document_over_the_cap_is_refused_413() {
     let under = "x".repeat(16 * 1024 * 1024 - 64);
     let res = server.post(docs, Some(&token), json!({"_id": 6, "pad": under})).await;
     assert_eq!(res.status, 200, "{:?}", res.body.get("message"));
+}
+
+#[tokio::test]
+async fn a_new_document_whose_state_could_not_be_sent_is_refused_413_at_every_door() {
+    the_doors_refuse_what_could_not_be_sent(false).await;
+}
+
+#[tokio::test]
+async fn a_change_that_leaves_a_state_that_could_not_be_sent_is_refused_413_at_every_door() {
+    the_doors_refuse_what_could_not_be_sent(true).await;
+}
+
+/// Every door that stores a document in a collection with the merge policy `field` holds it, with its merge state, to
+/// 40 MiB (ADR-311): one character over is `413 document_too_large` and stores nothing, and up to it is stored. A
+/// collection with the policy `document` takes the same documents. `there` picks the doors to a document that is there
+/// before, or the ones that make it.
+async fn the_doors_refuse_what_could_not_be_sent(there: bool) {
+    // Numbers under a name of 200,000 bytes, and a string. The state has the name three times for each number, or twice
+    // if an update made the field, and each character of the string is two bytes: one in the state, one in the
+    // document. So 68 numbers, or 102, are 40.8 MB in a document of 201 KB.
+    type Size = (usize, usize);
+    let name = "n".repeat(200_000);
+    let wide = |(fields, pad): Size| {
+        let numbers: serde_json::Map<_, _> =
+            (0..fields).map(|i| (format!("f{i}"), json!(1))).collect();
+        json!({ &name: numbers, "pad": "x".repeat(pad) })
+    };
+    let with_id = |id: i64, size: Size| {
+        let mut document = wide(size);
+        document["_id"] = json!(id);
+        document
+    };
+    let coll = "/v1/db/shop/coll/c";
+    // The door, whether the document 1 is there before, and its request with a document of a size: its path, with
+    // `PUT` for a replace, and its body.
+    type Request<'a> = Box<dyn Fn(Size) -> (String, serde_json::Value) + 'a>;
+    let post = |path: &str, body| (format!("{coll}/{path}"), body);
+    let doors: Vec<(&str, bool, Request<'_>)> = vec![
+        ("insert", false, Box::new(|size| post("docs", with_id(1, size)))),
+        ("bulk", false, Box::new(|size| post("bulk", json!([{ "_id": 2 }, with_id(1, size)])))),
+        ("replace", true, Box::new(|size| ("PUT".to_string() + coll + "/docs/1", wide(size)))),
+        (
+            "replace that creates",
+            false,
+            Box::new(|size| ("PUT".to_string() + coll + "/docs/1?upsert=true", wide(size))),
+        ),
+        (
+            "update",
+            true,
+            Box::new(|size| {
+                post("update", json!({ "filter": { "_id": 1 }, "update": { "$set": wide(size) } }))
+            }),
+        ),
+        (
+            "update of many",
+            true,
+            Box::new(|size| {
+                let update = json!({ "$set": wide(size) });
+                post("update", json!({ "filter": {}, "update": update, "multi": true }))
+            }),
+        ),
+        (
+            "update by a pipeline",
+            true,
+            Box::new(|size| {
+                let update = json!([{ "$set": wide(size) }]);
+                post("update", json!({ "filter": { "_id": 1 }, "update": update }))
+            }),
+        ),
+        (
+            "find and modify",
+            true,
+            Box::new(|size| {
+                let update = json!({ "$set": wide(size) });
+                post("find_and_modify", json!({ "filter": { "_id": 1 }, "update": update }))
+            }),
+        ),
+        (
+            "find and modify that creates",
+            false,
+            Box::new(|size| {
+                let update = json!({ "$set": wide(size) });
+                let body = json!({ "filter": { "_id": 1 }, "update": update, "upsert": true });
+                post("find_and_modify", body)
+            }),
+        ),
+        (
+            "$merge",
+            false,
+            Box::new(|size| {
+                let made = json!({ "$set": wide(size) });
+                let body = json!({ "pipeline": [made, { "$merge": { "into": "c" } }] });
+                ("/v1/db/shop/coll/one/aggregate".into(), body)
+            }),
+        ),
+        (
+            "$out",
+            false,
+            Box::new(|size| {
+                let made = json!({ "$set": wide(size) });
+                let body = json!({ "pipeline": [made, { "$out": "c" }] });
+                ("/v1/db/shop/coll/one/aggregate".into(), body)
+            }),
+        ),
+    ];
+    for (door, stands, request) in doors.iter().filter(|(_, stands, _)| *stands == there) {
+        // The same request with nothing to hold it back says what the write takes.
+        let measured = 20_000;
+        let twice = *stands || *door == "find and modify that creates";
+        let fields = if twice { 102 } else { 68 };
+        let lifted = Server::start().await;
+        lifted.state.engine.lift_admission_caps_for_test();
+        let server = Server::start().await;
+        for server in [&lifted, &server] {
+            let token = server.root().await;
+            for (name, has_one) in [("c", *stands), ("one", true)] {
+                let made = json!({ "name": name, "mergePolicy": "field" });
+                server.post("/v1/db/shop/collections", Some(&token), made).await;
+                if has_one {
+                    let docs = format!("/v1/db/shop/coll/{name}/docs");
+                    let res = server.post(&docs, Some(&token), json!({ "_id": 1 })).await;
+                    assert_eq!(res.status, 200, "{:?}", res.body);
+                }
+            }
+        }
+        let send = async |server: &Server, pad: usize| {
+            let token = server.root().await;
+            let (path, body) = request((fields, pad));
+            match path.strip_prefix("PUT") {
+                Some(path) => server.put(path, Some(&token), body).await,
+                None => server.post(&path, Some(&token), body).await,
+            }
+        };
+        let sent = |server: &Server| {
+            let scope = kimmy_storage::WalkScope::Request;
+            let entries = server.state.engine.entries_for_peer(kimmy_core::Hlc::ZERO, 1_000, scope);
+            let entries = entries.unwrap().entries;
+            let sizes = entries.iter().map(|entry| {
+                entry.body.as_ref().map_or(0, Vec::len) + entry.meta.as_ref().map_or(0, Vec::len)
+            });
+            sizes.max().unwrap()
+        };
+        let res = send(&lifted, measured).await;
+        assert_eq!(res.status, 200, "{door}: {:?}", res.body.get("message"));
+        let most = kimmy_core::limits::MAX_SENT_BYTES;
+        let pad = measured + (most - sent(&lifted)) / 2;
+
+        let vector = server.state.engine.version_vector().unwrap();
+        let res = send(&server, pad + 1).await;
+        assert_eq!(res.status, 413, "{door}: {:?}", res.body.get("message"));
+        assert_eq!(res.body["error"], "document_too_large", "{door}");
+        assert_eq!(res.body["retry"], "no", "{door}");
+        let message = res.body["message"].as_str().unwrap();
+        assert!(message.contains("merge state") && message.len() < 1_000, "{door}: {message}");
+        assert!(sent(&server) < 10_000, "{door}: nothing was stored");
+        if *door != "$out" {
+            // An output that replaces its collection has made one to write into.
+            assert_eq!(server.state.engine.version_vector().unwrap(), vector, "{door}: no stamp");
+        }
+        let res = send(&server, pad).await;
+        assert_eq!(res.status, 200, "{door}: {:?}", res.body.get("message"));
+        assert!((most - 1..=most).contains(&sent(&server)), "{door}: {}", sent(&server));
+
+        let token = server.root().await;
+        let made = json!({ "name": "d", "mergePolicy": "document" });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+        let res = server
+            .post("/v1/db/shop/coll/d/docs", Some(&token), with_id(1, (fields, pad + 1)))
+            .await;
+        assert_eq!(res.status, 200, "{door}: {:?}", res.body.get("message"));
+    }
 }
 
 /// An update whose result is over the cap is refused though its body is small: a

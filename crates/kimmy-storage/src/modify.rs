@@ -1077,6 +1077,10 @@ impl Engine {
             (Some(state), Some(doc)) => {
                 let writer = writer.expect("a field document has a writer");
                 let probe = field_write::provisional(writer.writer, state);
+                // The stored document again changes nothing, so it is held to no cap.
+                if body.as_deref() != Some(found.body.as_slice()) {
+                    writer.admit_paths(doc)?;
+                }
                 let image = match effects {
                     Some(effects) => {
                         field_write::update(writer, state.clone(), effects, &mut || probe)?

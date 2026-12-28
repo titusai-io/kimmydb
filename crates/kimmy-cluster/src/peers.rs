@@ -2254,7 +2254,14 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             // bounded cadence, not once and never again: a peer
                             // that never recovers has to stay visible, or a
                             // half-converged cluster looks like a healthy one.
-                            let due = health.failed(peer, now);
+                            let due = health.failed_with(peer, now, &e);
+                            #[cfg(test)]
+                            if let Some(until) = health.next_attempt(peer) {
+                                crate::loop_seam::note(
+                                    engine.node_id(),
+                                    crate::loop_seam::Seen::BacksOff { from: now, until },
+                                );
+                            }
                             let failures = health.failures(peer);
                             report.failed += 1;
                             // A failed round did not run the check, whatever

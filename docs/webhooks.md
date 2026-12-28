@@ -538,7 +538,8 @@ curl -X POST https://node:7878/v1/db/shop/coll/orders/webhooks \
   `document` is `null` for deletes and other events without a document;
   `lastStatus` is `null` for transport, timeout, or egress failures. If
   embedding the source document would exceed the 16 MiB maximum document size,
-  `document` is stored as `null` alongside `"documentOmitted": true` and
+  or in a collection with the merge policy `field` the 40 MiB for a document
+  with its merge state, `document` is stored as `null` alongside `"documentOmitted": true` and
   `"omittedReason": "documentTooLarge"`. A dead letter is also one level deeper
   than its document. Where the collection does not take that (128 levels, or 100
   with the merge policy `field`), the reason is `"documentTooDeep"`. So neither a large

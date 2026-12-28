@@ -693,6 +693,13 @@ mod tests {
             for i in 0..4i32 {
                 engine.insert(&stage, bson::doc! { "_id": format!("s{i}"), "n": i }).unwrap();
             }
+            // Documents with a merge state, which are measured where an entry of one was too large to be sent.
+            let field = kimmy_core::MergePolicy::Field;
+            let states =
+                engine.create_collection_with_policy("shop", "states", field, None).unwrap();
+            for i in 0..4i32 {
+                engine.insert(&states, bson::doc! { "_id": i }).unwrap();
+            }
             (engine, coll, dir)
         };
         // Each order of a candidate scan, by the plan the planner makes.
@@ -803,6 +810,12 @@ mod tests {
                     crate::digest_probe::ScanBudget::default(),
                 )
                 .map(drop)
+            }),
+            // covers: unsendable::Engine::measure_documents, unsendable::Engine::collections_with_state
+            ("in_place_of_entries", |e, _| {
+                // Forget what an earlier ask measured.
+                e.measured_documents.forget();
+                e.in_place_of_entries(&[], std::time::Duration::from_secs(3_600)).map(drop)
             }),
             // covers: digest_probe::Engine::walk_headers
             ("verify_digest_row", |e, c| {
