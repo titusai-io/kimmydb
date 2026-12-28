@@ -194,23 +194,33 @@ async fn the_sort_keys_of_a_document_are_counted_at_every_door() {
     }
 }
 
+/// `each` numbers in a variable, and a loop over them that ends at the deadline of the request.
+fn holds_until_the_deadline(each: i32) -> Value {
+    let turns = json!({"$reduce": {"input": range(1_000), "initialValue": 0, "in": {"$reduce": {
+        "input": range(1_000), "initialValue": 0, "in": {"$reduce": {
+            "input": range(1_000), "initialValue": 0,
+            "in": {"$add": ["$$value", {"$arrayElemAt": ["$$x", 0]}]}}}}}}});
+    json!({"$let": {"vars": {"x": range(each)}, "in": {"$add": [{"$size": "$$x"}, turns]}}})
+}
+
 /// While a request has most of the memory, a read waits for it and a write that has the writer
 /// does not: each is then told to come again, and not that it is too large.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_that_others_leave_too_little_is_told_to_come_again() {
     let server = Server::start().await;
-    // Two thirds of the memory in a variable, and a loop that ends at the deadline.
-    let turns = json!({"$reduce": {"input": range(1_000), "initialValue": 0, "in": {"$reduce": {
-        "input": range(1_000), "initialValue": 0, "in": {"$reduce": {
-            "input": range(1_000), "initialValue": 0,
-            "in": {"$add": ["$$value", {"$arrayElemAt": ["$$x", 0]}]}}}}}}});
-    let slow = json!({"filter": {"_id": 1, "$expr": {"$gt": [
-        {"$let": {"vars": {"x": range(50_000)}, "in": {"$add": [{"$size": "$$x"}, turns]}}}, 1]}}});
+    // Two thirds of the memory.
+    let slow = json!({"filter": {
+        "_id": 1, "$expr": {"$gt": [holds_until_the_deadline(50_000), 1]},
+    }});
     let addr = server.addr;
     let holding = tokio::spawn(async move { post(addr, "find", &slow).await });
     let started = Instant::now();
     while server.in_use() < EXPRESSIONS / 2 {
-        assert!(started.elapsed() < Duration::from_secs(10), "{} in use", server.in_use());
+        let took = started.elapsed();
+        if holding.is_finished() {
+            panic!("the request that was to hold it ended after {took:?}: {:?}", holding.await);
+        }
+        assert!(took < Duration::from_secs(10), "{} in use after {took:?}", server.in_use());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let busy = |route: &'static str, body: Value| {
@@ -241,6 +251,44 @@ async fn a_request_that_others_leave_too_little_is_told_to_come_again() {
     }
     let (status, answer) = server.post("update", &update).await;
     assert_eq!(status, 200, "{answer}");
+}
+
+/// The server has one thread that reads the requests, and none of them is evaluated on it: a small
+/// request is answered while others go on until their deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_request_that_is_long_in_the_making_leaves_the_server_answering() {
+    let server = Server::start().await;
+    let by_id = json!({"filter": {
+        "_id": 1, "$expr": {"$gt": [holds_until_the_deadline(15_000), 1]},
+    }});
+    let after_a_group = json!({"pipeline": [
+        {"$group": {"_id": null, "n": {"$sum": 1}}},
+        {"$project": {"n": holds_until_the_deadline(15_000)}},
+    ]});
+    let mut running = Vec::new();
+    // Each holds more than a MiB while it runs, and so do both of them together.
+    for (name, route, body, held) in [
+        ("a find by _id", "find", by_id, 1 << 20),
+        ("a stage after a $group", "aggregate", after_a_group, 5 << 19),
+    ] {
+        let addr = server.addr;
+        running.push(tokio::spawn(async move { post(addr, route, &body).await }));
+        let started = Instant::now();
+        while server.in_use() < held {
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(10), "{name}: {} in use", server.in_use());
+            // This thread is none of the server's, and a timer would be the server's.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
+        assert_eq!(status, 200, "{answer}");
+        // They have not ended yet.
+        assert!(server.in_use() >= held, "{name} kept the server from answering");
+    }
+    for request in running {
+        let (status, answer) = request.await.unwrap();
+        assert_eq!(status, 503, "{answer}");
+    }
 }
 
 /// Requests that each take more than half of the memory are answered when they come at one time: the

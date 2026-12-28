@@ -5390,16 +5390,19 @@ async fn dispatch_round_owned(
                         shadow_meta,
                         emitted_before: backoff.semantic_cache(&job.id),
                     });
-                let mut assembled = match assemble(
-                    &state.engine,
-                    &job,
-                    &batch,
-                    limits.max_payload_bytes,
-                    frame.as_ref(),
-                    first,
-                    semantic_ctx,
-                    state.aggregate_memory().expressions(),
-                ) {
+                // Off the worker: a filter has two seconds for the events of a batch.
+                let mut assembled = match kimmy_storage::blocking(|| {
+                    assemble(
+                        &state.engine,
+                        &job,
+                        &batch,
+                        limits.max_payload_bytes,
+                        frame.as_ref(),
+                        first,
+                        semantic_ctx,
+                        state.aggregate_memory().expressions(),
+                    )
+                }) {
                     Ok(assembled) => assembled,
                     Err(kimmy_storage::StorageError::Stopping(reason)) => {
                         debug!(%reason, "webhook dispatch ended: this node is shutting down");

@@ -916,18 +916,22 @@ fn execute_find(
                 let mut top = TopK::new(window, &order, projection.as_ref(), filter);
                 // A sort key that reads a position beside a field of that name is refused, with the
                 // keys of every match taken before any is compared (the reference's 16746).
-                let stats = visit_matching_versions_until(
-                    state,
-                    meta,
-                    filter,
-                    Order::Any,
-                    None,
-                    asked,
-                    |seen, doc| {
-                        top.offer(seen, doc)?;
-                        Ok(true)
-                    },
-                )?;
+                // Under `blocking` also where the documents are read by `_id`: the keys that are
+                // held can wait for memory.
+                let stats = kimmy_storage::blocking(|| {
+                    visit_matching_versions_until(
+                        state,
+                        meta,
+                        filter,
+                        Order::Any,
+                        None,
+                        asked,
+                        |seen, doc| {
+                            top.offer(seen, doc)?;
+                            Ok(true)
+                        },
+                    )
+                })?;
                 // The window shaped `skip + limit` documents and `skip` of them
                 // are dropped here, with any refusal they hold. Nothing cheaper
                 // is available: which matches the offset steps over is not known
@@ -2134,6 +2138,23 @@ where
     visit_matching_bounded(state, meta, filter, order, bounds, visit)
 }
 
+/// Whether all that `filter` asks of a document is its `_id`: an equality or an `$in`, which is a
+/// comparison of keys and no work on the document.
+fn names_ids_only(filter: &filter::Filter) -> bool {
+    use filter::{Condition, Filter};
+    match filter {
+        Filter::AlwaysTrue => true,
+        Filter::And(branches) => branches.iter().all(names_ids_only),
+        Filter::Field { path, conditions } => {
+            path == kimmy_storage::ID_FIELD
+                && conditions
+                    .iter()
+                    .all(|asked| matches!(asked, Condition::Eq(_) | Condition::In(_)))
+        }
+        _ => false,
+    }
+}
+
 /// What a read of the source is bounded by.
 #[derive(Clone, Copy)]
 pub(crate) struct ScanBounds<'a> {
@@ -2181,22 +2202,31 @@ where
     // each exactly as it is there.
     let access = plan_access(filter, &meta.indexes);
     if let Access::IdLookup(pk) = &access {
-        let mut ticker = deadline::Ticker::new();
-        for key in &pk.keys {
-            ticker.tick()?;
-            if after.is_some_and(|bound| key.as_slice() <= bound) {
-                continue;
+        let mut read = || -> Result<(), ApiError> {
+            let mut ticker = deadline::Ticker::new();
+            for key in &pk.keys {
+                ticker.tick()?;
+                if after.is_some_and(|bound| key.as_slice() <= bound) {
+                    continue;
+                }
+                // A key naming no document is an ordinary miss, not an error: the
+                // filter asked for an `_id` nothing was stored under.
+                let Some((version, doc)) =
+                    state.engine.get_version_by_encoded_key(meta, key, asked)?
+                else {
+                    continue;
+                };
+                if !recheck.take(version, doc)? {
+                    break;
+                }
             }
-            // A key naming no document is an ordinary miss, not an error: the
-            // filter asked for an `_id` nothing was stored under.
-            let Some((version, doc)) = state.engine.get_version_by_encoded_key(meta, key, asked)?
-            else {
-                continue;
-            };
-            if !recheck.take(version, doc)? {
-                break;
-            }
-        }
+            Ok(())
+        };
+        // What else a filter asks of the document can take as long as a walk, up to the deadline.
+        // One worker waits for the sockets and the timers of the whole runtime. If it is this one,
+        // the node answers nobody until the filter is done.
+        let done = if names_ids_only(filter) { read() } else { kimmy_storage::blocking(read) };
+        done?;
         return Ok(QueryStats {
             index: None,
             fields_used: 0,
@@ -2221,8 +2251,9 @@ where
     // past a 5 s timeout; the scan was the only thing running. Under
     // `block_in_place` the runtime hands the worker's queue to another thread
     // and the walk keeps the thread it is on. The primary-key probes above
-    // stay inline: each is one page read, and the cost of giving up a worker
-    // for it would be paid on the fastest path there is.
+    // stay inline where the `_id` is all that is asked: each is one page read,
+    // and the cost of giving up a worker for it would be paid on the fastest
+    // path there is.
     let mut plan = match access {
         Access::Index(index) => Some(index),
         _ => None,
@@ -3948,19 +3979,22 @@ pub async fn aggregate_database_held(
             let body = all_stages.len() - usize::from(sink.is_some());
             let sink = sink
                 .map(|sink| (sink, all_stages.last().expect("a sink is a stage of the pipeline")));
+            // The stages are off the worker, as they are for a collection ([`aggregate_run_held`]).
             let outcome = {
                 let _memo = resolve_memo::Scope::begin_bare();
-                finish_pipeline(
-                    state,
-                    auth,
-                    db,
-                    &all_stages[..body],
-                    Vec::new(),
-                    &limits,
-                    sink,
-                    None,
-                    Shape::Body,
-                )?
+                kimmy_storage::blocking(|| {
+                    finish_pipeline(
+                        state,
+                        auth,
+                        db,
+                        &all_stages[..body],
+                        Vec::new(),
+                        &limits,
+                        sink,
+                        None,
+                        Shape::Body,
+                    )
+                })?
             };
             finish_outcome(state, outcome).await
         }
@@ -4026,7 +4060,9 @@ async fn aggregate_run_held(
                 // The rest is synchronous: its own function, so that the guard of the request's
                 // deadline (ADR-266) cannot be alive across the `$vectorSearch` await above, which
                 // a future may leave on one thread and resume on another.
-                finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape)?
+                kimmy_storage::blocking(|| {
+                    finish_pipeline(state, auth, db, &stages[1..], docs, &limits, sink, None, shape)
+                })?
             };
             return finish_outcome(state, outcome).await;
         }
@@ -4045,18 +4081,22 @@ async fn aggregate_run_held(
         };
         // The scan is in the synchronous function with the rest, under the one guard of the
         // request's deadline, and under the request's resolutions (ADR-272, decision 11): no await from here on.
+        // All of it is off the worker, and not only the read: the stages that come after a `$group` or a `$sort` run when the
+        // read is over, and take as long as they take.
         let outcome = {
             let _memo = resolve_memo::Scope::begin(db, coll, &meta);
-            scan_pipeline(
-                state,
-                auth,
-                db,
-                (&meta, &filter, what),
-                &stages[consumed..],
-                &limits,
-                sink,
-                shape,
-            )?
+            kimmy_storage::blocking(|| {
+                scan_pipeline(
+                    state,
+                    auth,
+                    db,
+                    (&meta, &filter, what),
+                    &stages[consumed..],
+                    &limits,
+                    sink,
+                    shape,
+                )
+            })?
         };
         finish_outcome(state, outcome).await
     }
