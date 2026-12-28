@@ -1,5 +1,9 @@
 //! Identity, stamp and value types of the merge state.
 
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use crate::hlc::Hlc;
 
 pub use crate::origin::{Epoch, Origin};
@@ -30,8 +34,58 @@ pub struct InvalidPath(pub &'static str);
 /// A path below another (`a.b` below `a`) is a field of the sub-document: the state's type rule
 /// gives that meaning (see [`MergeState::visible`](super::MergeState::visible)). A flat field is
 /// the path of one segment.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Path(Vec<String>);
+///
+/// The segments are shared by a path, its clones and the paths above it that were made from it. A
+/// read of a state asks for the parent of every field and clones its path, some of them several
+/// times, and at a hundred levels each would be a hundred strings.
+#[derive(Clone)]
+pub struct Path {
+    names: Arc<Names>,
+    depth: usize,
+    /// The bytes of [`Names::joined`] that are this path's.
+    joined: usize,
+}
+
+/// The segments of a path, or of the longer one it was made from.
+struct Names {
+    segments: Box<[String]>,
+    /// The segments with a NUL byte between each two. No segment holds one and it is the least
+    /// byte, so these strings are equal, ordered and one the start of the other as the lists of
+    /// segments are, and comparing them is one comparison and not one for each level.
+    joined: Box<str>,
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        self.joined() == other.joined()
+    }
+}
+
+impl Eq for Path {}
+
+impl PartialOrd for Path {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Path {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.joined().cmp(other.joined())
+    }
+}
+
+impl Hash for Path {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.joined().hash(state);
+    }
+}
+
+impl std::fmt::Debug for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Path").field(&self.segments()).finish()
+    }
+}
 
 impl Path {
     /// A path of the given segments.
@@ -52,13 +106,36 @@ impl Path {
         if segments.len() > super::codec::MAX_VALUE_DEPTH {
             return Err(InvalidPath("deeper than the depth limit of 100 segments"));
         }
-        Ok(Self(segments))
+        Ok(Self::of(segments))
+    }
+
+    fn of(segments: Vec<String>) -> Self {
+        let joined = segments.join("\0").into_boxed_str();
+        let (depth, bytes) = (segments.len(), joined.len());
+        let names = Names { segments: segments.into_boxed_slice(), joined };
+        Self { names: Arc::new(names), depth, joined: bytes }
+    }
+
+    /// The first `depth` segments of this path, at least one.
+    fn above(&self, depth: usize) -> Self {
+        let names: usize = self.names.segments[..depth].iter().map(String::len).sum();
+        Self { names: Arc::clone(&self.names), depth, joined: names + depth - 1 }
+    }
+
+    /// The segments, with a NUL byte between each two: a key with the order of the paths.
+    pub(super) fn joined(&self) -> &[u8] {
+        &self.names.joined.as_bytes()[..self.joined]
+    }
+
+    /// [`Self::joined`] of the path above this one, `None` for a top-level field.
+    pub(super) fn joined_above(&self) -> Option<&[u8]> {
+        (self.depth > 1).then(|| &self.joined()[..self.joined - self.name().len() - 1])
     }
 
     /// A path of any depth, for the tests that hand the decoders a path they must refuse.
     #[cfg(test)]
     pub(super) fn unchecked(segments: Vec<String>) -> Self {
-        Self(segments)
+        Self::of(segments)
     }
 
     /// The path of one segment: a top-level field.
@@ -67,32 +144,32 @@ impl Path {
     }
 
     pub fn segments(&self) -> &[String] {
-        &self.0
+        &self.names.segments[..self.depth]
     }
 
     /// The path one level down: this path and `name` as the last segment.
     pub fn child(&self, name: &str) -> Result<Self, InvalidPath> {
-        Self::new(self.0.iter().map(String::as_str).chain([name]))
+        Self::new(self.segments().iter().map(String::as_str).chain([name]))
     }
 
     /// The path above this one, `None` for a top-level field.
     pub fn parent(&self) -> Option<Path> {
-        (self.0.len() > 1).then(|| Path(self.0[..self.0.len() - 1].to_vec()))
+        (self.depth > 1).then(|| self.above(self.depth - 1))
     }
 
     /// The last segment: the field's own name.
     pub fn name(&self) -> &str {
-        self.0.last().map_or("", String::as_str)
+        self.segments().last().map_or("", String::as_str)
     }
 
     /// The paths above this one, outermost first (`a.b.c` gives `a` and `a.b`).
     pub fn ancestors(&self) -> impl Iterator<Item = Path> + '_ {
-        (1..self.0.len()).map(|n| Path(self.0[..n].to_vec()))
+        (1..self.depth).map(|depth| self.above(depth))
     }
 
     /// Is this path strictly below `other` (a descendant, not the path itself)?
     pub fn is_below(&self, other: &Path) -> bool {
-        self.0.len() > other.0.len() && self.0[..other.0.len()] == other.0[..]
+        self.joined().strip_prefix(other.joined()).is_some_and(|rest| rest.first() == Some(&0))
     }
 }
 
@@ -100,7 +177,7 @@ impl Path {
 /// Not a key: two different paths can print alike.
 impl std::fmt::Display for Path {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.join("."))
+        f.write_str(&self.segments().join("."))
     }
 }
 
@@ -392,7 +469,7 @@ impl LossAt {
     #[cfg(any(test, feature = "merge-mutants"))]
     pub(super) fn v1_path(&self) -> Path {
         match self {
-            LossAt::Document => Path(vec!["_".to_string()]),
+            LossAt::Document => Path::of(vec!["_".to_string()]),
             LossAt::Field(p) => p.clone(),
         }
     }
