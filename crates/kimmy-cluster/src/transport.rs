@@ -15398,6 +15398,43 @@ mod tests {
         assert_eq!(warned, 1, "the refusal of the row is said once for two rounds");
     }
 
+    /// A member that takes a snapshot answers no client until it has it, so it is told to only once every document of the
+    /// peer was measured. What the asks have no time for, the listener does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_is_told_to_take_a_snapshot_only_once_every_document_is_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        b.lift_admission_caps_for_test();
+        let policy = kimmy_core::MergePolicy::Field;
+        let wide = b.create_collection_with_policy("shop", "wide", policy, None).unwrap();
+        let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+        b.insert(&wide, bson::doc! { "_id": 7i64, "n".repeat(240_000): numbers }).unwrap();
+        let entries = b.entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Request);
+        let entry = entries.unwrap().entries.split_off(1);
+        b.delete(&wide, &kimmy_core::DocId::Int64(7)).unwrap();
+        let many = b.create_collection_with_policy("shop", "many", policy, None).unwrap();
+        b.insert_many(&many, (0..500i64).map(|i| bson::doc! { "_id": i }).collect()).unwrap();
+
+        // Each ask has time for one document.
+        let told = || {
+            let peer = NodeId::from_bytes([9; 16]);
+            a_snapshot_stands_in_within(&b, &entry, peer, Duration::ZERO).unwrap()
+        };
+        for asked in 0..5 {
+            assert!(!told(), "{asked}");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // UNSUPERVISED: the member's listener in a test, aborted below
+        let serving = tokio::spawn(serve(Arc::clone(&b), listener, "a-measuring-secret".into()));
+        let mut asked = 5;
+        while !told() {
+            asked += 1;
+            assert!(asked < 400, "nobody measures the rest");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        serving.abort();
+    }
+
     /// The listener names the document of an entry no frame holds, and its collection, at `ERROR` once per interval for
     /// what there is in place of the entry, and counts every ask (ADR-311).
     #[tokio::test]

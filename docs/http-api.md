@@ -179,8 +179,10 @@ it: one with 10,000 fields under names of 20 bytes takes less than 2 MiB. These 
 numbers in a map under a name of 200 characters, a map of a million numbers, or a name of 200 KB
 over 70 fields. Shorter or fewer names help, and so does an array in place of a map, because an
 array is one value, or the policy `document`. **An update does not make a state smaller by
-removing fields**: their names stay in it until retention has passed (`storage.tombstone_retention_secs`),
-as those of a deleted document do. A delete is never refused.
+removing fields**: their names stay in it for as long as the document lives. What ends that is to delete
+the document, which is never refused, and to insert it again. The delete leaves up to a third of the old state,
+and retention (`storage.tombstone_retention_secs`) removes that. So the insert is accepted at once if its own state
+fits beside that third, and else after retention.
 
 A stored document is also **at most 128 levels deep**, itself
 included, and at most 100 in a collection with the merge policy `field`, the default.

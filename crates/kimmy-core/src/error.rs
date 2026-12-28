@@ -91,7 +91,8 @@ pub enum Error {
         "the document takes {body} bytes and the merge state its collection's `field` policy keeps \
          with it at least {state} bytes, together over the {max} bytes that one write may send to the other \
          members; the state repeats the names of all parents for each field, so fewer or shorter names, \
-         or an array in place of a map, make it smaller; a delete is never refused"
+         or an array in place of a map, make it smaller; an update keeps the names of the fields it removes, \
+         and only a delete and a new insert drop them; a delete is never refused"
     )]
     MergeStateTooLarge { state: usize, body: usize, max: usize },
 
