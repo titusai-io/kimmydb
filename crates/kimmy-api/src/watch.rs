@@ -1128,6 +1128,8 @@ impl StreamFilter {
         let (filter, time, state) = (self.filter.clone(), self.time, Arc::clone(state));
         let operation = target.operation.to_string();
         let (doc_id, document) = (target.doc_id.cloned(), target.document.cloned());
+        // UNSUPERVISED: one event's evaluation, awaited by its stream -- a panic in it is an event that
+        // was not evaluated, which the stream says.
         let evaluation = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _deadline = Deadline::scope(Some(time));

@@ -560,6 +560,7 @@ async fn a_change_stream_that_passed_the_check_as_the_gate_closed_is_closed_at_o
     let member = member(Some(CatchUpReason::SeededEmpty), Duration::from_secs(120)).await;
     let app = axum::Router::new()
         .route("/w/{db}/coll/{coll}/watch", axum::routing::get(kimmy_api::watch::watch_collection))
+        .layer(axum::Extension(kimmy_api::RequestLimits::default()))
         .with_state(Arc::clone(&member.state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
