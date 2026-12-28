@@ -1667,7 +1667,14 @@ mod tests {
         // they told of to the disk with it.
         const REQUESTS: &[&str] = &["create_collection", "removal_time", "version_vector"];
         // Of the process and not of the store.
-        const NO_STATE: &[&str] = &["as_ref", "halt_watch", "node_id", "origin", "rewind_origin"];
+        const NO_STATE: &[&str] = &[
+            "as_ref",
+            "halt_watch",
+            "node_id",
+            "origin",
+            "rewind_origin",
+            "too_large_with_its_state",
+        ];
 
         for (file, source) in [
             ("watch.rs", include_str!("watch.rs")),

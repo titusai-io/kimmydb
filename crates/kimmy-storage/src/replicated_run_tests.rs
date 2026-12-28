@@ -674,7 +674,7 @@ fn a_fresh_insert_is_what_a_join_of_it_into_nothing_stores() {
         let (body, state) = (entry.body.clone().unwrap(), entry.meta.clone().unwrap());
         let joined_as = |state: &[u8]| {
             let state = crate::field_write::load(Some(state)).unwrap();
-            crate::field_write::join(writer_of(&stamp), None, &state).unwrap()
+            crate::field_write::join(writer_of(&stamp), None, None, state).unwrap()
         };
         let fresh = FreshInsert::of(&entry).unwrap_or_else(|| panic!("no proof of {doc}"));
         assert_eq!(bson::serialize_to_vec(&fresh.document).unwrap(), body);

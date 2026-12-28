@@ -62,24 +62,25 @@ impl Engine {
         let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else { return Ok((None, None)) };
         let record = codec::decode_doc_record_with_meta(raw.value())?;
         let Some(meta) = record.meta.as_deref() else { return Ok((None, None)) };
-        let state = crate::field_write::load(Some(meta))?;
-        let vector: kimmy_core::VersionVector =
-            state.vv.iter().map(|(writer, hlc)| (*writer, *hlc)).collect();
         let options = self.field_writer(coll)?.options();
-        let winner = match at {
-            LossAt::Document => {
-                state.standing_life(&options).map(|stamp| ConflictWinner { stamp, value: None })
-            }
-            LossAt::Field(path) => state.winner(path, &options).map(|cell| {
-                // A counter's value is its total, which the register under it does not hold.
-                let value = state
-                    .visible(&options)
-                    .and_then(|read| read.get(path).cloned())
-                    .unwrap_or_else(|| cell.value.clone());
-                ConflictWinner { stamp: cell.stamp, value: Some(value) }
-            }),
-        };
-        Ok((winner, Some(vector)))
+        self.read_state(Some(meta), |state| {
+            let vector: kimmy_core::VersionVector =
+                state.vv.iter().map(|(writer, hlc)| (*writer, *hlc)).collect();
+            let winner = match at {
+                LossAt::Document => {
+                    state.standing_life(&options).map(|stamp| ConflictWinner { stamp, value: None })
+                }
+                LossAt::Field(path) => state.winner(path, &options).map(|cell| {
+                    // A counter's value is its total, which the register under it does not hold.
+                    let value = state
+                        .visible(&options)
+                        .and_then(|read| read.get(path).cloned())
+                        .unwrap_or_else(|| cell.value.clone());
+                    ConflictWinner { stamp: cell.stamp, value: Some(value) }
+                }),
+            };
+            (winner, Some(vector))
+        })
     }
 
     /// What a `conflictResolved` event of `entry`, a loss entry, reports now ([`ConflictReport`]), in a read of its own: what

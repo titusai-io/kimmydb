@@ -74,6 +74,7 @@ mod late;
 pub mod loss_cut;
 mod loss_event;
 mod ord;
+mod restamp;
 mod stamps;
 mod state;
 mod state_at;
@@ -119,6 +120,8 @@ mod ord_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
+mod spared_tests;
+#[cfg(test)]
 mod state_at_tests;
 #[cfg(test)]
 mod suppression_tests;
@@ -137,13 +140,14 @@ mod upsert_tests;
 mod work_tests;
 
 pub use codec::{DecodeError, V1CannotHold};
-pub use compact::{PreparedFreshInsert, PreparedFreshTemplate, paths_len};
+pub use compact::{Extent, PreparedFreshInsert, PreparedFreshTemplate, paths_len};
 pub use counter::Num;
 pub use join::{InvalidIntBound, InvalidLossLimits, JoinOptions, LossCounts, join, join_counted};
 pub use late::{LateCell, late_cells, window_keeps};
 pub use ord::{
     Cand, FieldOrd, Firsts, Floor, OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events, ord_join,
 };
+pub use restamp::StampPlaces;
 pub use state::{
     Excess, Gen, Life, LifeKind, LossReceive, MAX_CONTRIBUTORS, MAX_TOTAL, MAX_WRITERS, MergeState,
     ObsKey, OverCaps, Pair, Reg, Slot, Vv,

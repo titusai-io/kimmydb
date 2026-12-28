@@ -53,10 +53,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+use super::bridge;
 use super::codec::DecodeError;
 use super::join::JoinOptions;
 use super::state::MergeState;
-use super::types::{Epoch, InvalidPath, MStamp, Path, Value, WriterId};
+use super::types::{Epoch, InvalidPath, InvalidValue, MStamp, Path, Value, WriterId};
 use crate::hlc::Hlc;
 use crate::ids::NodeId;
 
@@ -472,13 +473,13 @@ impl MergeState {
         let others = !o.ord_bit_unpacked()
             && events.iter().any(|e| !matches!(e.mode, OrdMode::Unset | OrdMode::Level));
         for e in events {
-            let key = (life, e.at.clone());
-            let mut ord = self.ords.get(&key).cloned().unwrap_or_default();
+            if e.mode == OrdMode::Level && o.ord_no_level_floor() {
+                continue;
+            }
+            // an entry that says nothing is no entry: each of the events below says something
+            let ord = self.ords.entry((life, e.at.clone())).or_default();
             match e.mode {
                 OrdMode::Level => {
-                    if o.ord_no_level_floor() {
-                        continue;
-                    }
                     ord.lvl = ord.lvl.max(Some(stamp));
                 }
                 OrdMode::Unset => {
@@ -496,19 +497,16 @@ impl MergeState {
                     ord.last = Some((stamp, e.pos));
                 }
             }
-            // an entry that says nothing is no entry (the events above always say something)
-            if !ord.is_empty() {
-                self.ords.insert(key, ord);
-            }
         }
     }
 }
 
 // ---- the read ---------------------------------------------------------------------------
 
-/// The present children of each map (`None` is the root) as `(has no position, position, path)`:
-/// sorted, that is the field order of the level.
-type Kids<'a> = BTreeMap<Option<Path>, Vec<(bool, Option<Born>, &'a Path)>>;
+/// The present children of each map (`None` is the root) as `(has no position, position, path)`,
+/// sorted by that, which is the field order of the level, and beside it the value of each, for
+/// whoever builds the document to take.
+type Kids<'a> = BTreeMap<Option<Path>, Vec<(bool, Option<Born>, &'a Path, &'a mut Value)>>;
 
 /// A field of the ordered document: a value, or a sub-document whose fields are in order. The
 /// document of a state is at most 100 levels deep (a path has at most 100 segments), so the DERIVED
@@ -565,6 +563,11 @@ impl BornMemo {
         Self { memoise, memo: RefCell::new(BTreeMap::new()), evaluations: Cell::new(0) }
     }
 
+    /// What is known of `p`, if anything is.
+    fn known(&self, p: &Path) -> Option<Option<Born>> {
+        self.memo.borrow().get(p).cloned()
+    }
+
     #[cfg(test)]
     pub(crate) fn evaluations(&self) -> usize {
         self.evaluations.get()
@@ -588,12 +591,9 @@ impl MergeState {
         o: &JoinOptions,
         memo: &BornMemo,
     ) -> Option<Born> {
-        if memo.memoise
-            && let Some(b) = memo.memo.borrow().get(p)
-        {
-            return b.clone();
+        if let Some(b) = memo.known(p) {
+            return b;
         }
-        memo.evaluations.set(memo.evaluations.get() + 1);
         let b = self.born_eval(p, al, o, memo);
         if memo.memoise {
             memo.memo.borrow_mut().insert(p.clone(), b.clone());
@@ -608,6 +608,7 @@ impl MergeState {
         o: &JoinOptions,
         memo: &BornMemo,
     ) -> Option<Born> {
+        memo.evaluations.set(memo.evaluations.get() + 1);
         let at = OrdAt::Field(p.clone());
         let joined = al
             .iter()
@@ -764,33 +765,66 @@ impl MergeState {
         o: &JoinOptions,
         memo: &BornMemo,
     ) -> Option<Vec<(String, OrderedValue)>> {
-        let vis = self.visible(o)?;
+        fn build(at: Option<Path>, kids: &mut Kids) -> Vec<(String, OrderedValue)> {
+            let level = kids.remove(&at).unwrap_or_default();
+            let field = |(_, _, p, v): (_, _, &Path, &mut Value)| {
+                let v = match std::mem::replace(v, Value::Unset) {
+                    Value::Map => OrderedValue::Doc(build(Some(p.clone()), kids)),
+                    v => OrderedValue::Leaf(v),
+                };
+                (p.name().to_string(), v)
+            };
+            level.into_iter().map(field).collect()
+        }
+        self.with_levels(o, memo, |kids| build(None, kids))
+    }
+
+    /// [`MergeState::ordered_document`] as BSON. It is written while the levels are walked: a
+    /// document of a million fields is not built a second time to be encoded.
+    pub fn ordered_body(&self, o: &JoinOptions) -> Option<Result<Vec<u8>, InvalidValue>> {
+        fn write(at: Option<Path>, kids: &mut Kids, out: &mut Vec<u8>) -> Result<(), InvalidValue> {
+            let start = bridge::begin_document(out);
+            for (_, _, p, v) in kids.remove(&at).unwrap_or_default() {
+                match std::mem::replace(v, Value::Unset) {
+                    Value::Map => {
+                        bridge::put_document_name(p.name(), out);
+                        write(Some(p.clone()), kids, out)?;
+                    }
+                    v => bridge::put_element(p.name(), &v, out)?,
+                }
+            }
+            bridge::end_document(start, out);
+            Ok(())
+        }
+        self.with_levels(o, &BornMemo::new(true), |kids| {
+            let mut out = Vec::new();
+            write(None, kids, &mut out).map(|()| out)
+        })
+    }
+
+    /// Give `read` the levels of the visible document, each in its order.
+    fn with_levels<T>(
+        &self,
+        o: &JoinOptions,
+        memo: &BornMemo,
+        read: impl FnOnce(&mut Kids) -> T,
+    ) -> Option<T> {
+        let mut vis = self.visible(o)?;
         let al = self.alive_set(o.retention);
         let mut kids: Kids = BTreeMap::new();
-        for p in vis.keys() {
-            let b = if o.ord_by_name() { None } else { self.born_in(p, &al, o, memo) };
-            kids.entry(p.parent()).or_default().push((b.is_none(), b, p));
+        for (p, v) in &mut vis {
+            // Only the paths above `p` ask for its position besides this walk, and it has passed
+            // them: what is found here is not kept.
+            let b = if o.ord_by_name() {
+                None
+            } else {
+                memo.known(p).unwrap_or_else(|| self.born_eval(p, &al, o, memo))
+            };
+            kids.entry(p.parent()).or_default().push((b.is_none(), b, p, v));
         }
         for list in kids.values_mut() {
-            list.sort();
+            list.sort_by(|x, y| (x.0, &x.1, x.2).cmp(&(y.0, &y.1, y.2)));
         }
-        fn build(
-            at: Option<Path>,
-            kids: &Kids,
-            vis: &BTreeMap<Path, Value>,
-        ) -> Vec<(String, OrderedValue)> {
-            kids.get(&at)
-                .into_iter()
-                .flatten()
-                .map(|(_, _, p)| {
-                    let v = match &vis[*p] {
-                        Value::Map => OrderedValue::Doc(build(Some((*p).clone()), kids, vis)),
-                        v => OrderedValue::Leaf(v.clone()),
-                    };
-                    (p.name().to_string(), v)
-                })
-                .collect()
-        }
-        Some(build(None, &kids, &vis))
+        Some(read(&mut kids))
     }
 }

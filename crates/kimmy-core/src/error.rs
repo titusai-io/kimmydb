@@ -96,6 +96,18 @@ pub enum Error {
     )]
     MergeStateTooLarge { state: usize, body: usize, max: usize },
 
+    /// A client write to a collection with the merge policy `field` would take about `memory` bytes of
+    /// this member's memory, for a document whose merge state has that many fields, over the `max` that
+    /// one write may take (ADR-318).
+    #[error(
+        "to write the document would take about {memory} bytes of this member's memory for the merge state \
+         that its collection's `field` policy keeps with it, over the {max} bytes that one write may take \
+         here, which follow the memory the member has; the state holds each field by itself, so fewer \
+         fields, or an array in place of a map, make it smaller; a write that adds no field may take twice \
+         as much, and a delete is never refused"
+    )]
+    MergeStateMemory { memory: usize, max: usize },
+
     /// A client write would store a document that fails the collection's
     /// validator under `validationAction: "error"` (ADR-257). `reason` is the
     /// schema's own account of the first failure, naming the keyword path.
@@ -263,6 +275,7 @@ impl Error {
             | Error::InvalidUpdate(_)
             | Error::DocumentTooLarge { .. }
             | Error::MergeStateTooLarge { .. }
+            | Error::MergeStateMemory { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }
@@ -327,6 +340,7 @@ impl Error {
             | Error::InvalidUpdate(_)
             | Error::DocumentTooLarge { .. }
             | Error::MergeStateTooLarge { .. }
+            | Error::MergeStateMemory { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }

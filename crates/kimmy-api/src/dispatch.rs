@@ -5837,14 +5837,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Whether an insert of `doc`, `body` bytes of it, into a collection with the merge policy `field` would be refused
-/// because the document takes too much with its merge state to be sent (ADR-311).
-fn too_large_with_its_state(doc: &Document, body: usize) -> bool {
-    use kimmy_core::merge_state::{MergeState, paths_len};
-    kimmy_core::limits::check_sent(paths_len(doc), body).is_err()
-        || MergeState::prepare_fresh_insert(doc).is_ok_and(|state| state.check_sent(body).is_err())
-}
-
 /// Write dead-letter documents for a poisoned batch under deterministic `_id`s.
 ///
 /// Deduplicates on `_id` (`dlq:{subscription_id}:{event_id}`) so concurrent owners during
@@ -5921,7 +5913,7 @@ fn write_dead_letter_batch(
                     }
                     Ok(bytes)
                         if meta.merge_policy == kimmy_core::MergePolicy::Field
-                            && too_large_with_its_state(&dlq_doc, bytes.len()) =>
+                            && state.engine.too_large_with_its_state(&dlq_doc, bytes.len()) =>
                     {
                         Some("documentTooLarge")
                     }

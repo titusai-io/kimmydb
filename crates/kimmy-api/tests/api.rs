@@ -18836,6 +18836,95 @@ async fn a_change_that_leaves_a_state_that_could_not_be_sent_is_refused_413_at_e
     the_doors_refuse_what_could_not_be_sent(true).await;
 }
 
+/// A request with a document of a size: its path, with `PUT` before it for a replace, and its body.
+type Request<'a, Size> = Box<dyn Fn(Size) -> (String, serde_json::Value) + 'a>;
+
+/// Every door that stores a document in the collection `c`, whether the document 1 is there before, and the request that
+/// leaves `wide(size)` in it. The collection `one` has one document.
+fn doors_that_store<'a, Size: 'a>(
+    wide: &'a dyn Fn(Size) -> serde_json::Value,
+) -> Vec<(&'static str, bool, Request<'a, Size>)> {
+    let with_id = move |id: i64, size: Size| {
+        let mut document = wide(size);
+        document["_id"] = json!(id);
+        document
+    };
+    let coll = "/v1/db/shop/coll/c";
+    let post = move |path: &str, body| (format!("{coll}/{path}"), body);
+    vec![
+        ("insert", false, Box::new(move |size| post("docs", with_id(1, size)))),
+        (
+            "bulk",
+            false,
+            Box::new(move |size| post("bulk", json!([{ "_id": 2 }, with_id(1, size)]))),
+        ),
+        ("replace", true, Box::new(move |size| ("PUT".to_string() + coll + "/docs/1", wide(size)))),
+        (
+            "replace that creates",
+            false,
+            Box::new(move |size| ("PUT".to_string() + coll + "/docs/1?upsert=true", wide(size))),
+        ),
+        (
+            "update",
+            true,
+            Box::new(move |size| {
+                post("update", json!({ "filter": { "_id": 1 }, "update": { "$set": wide(size) } }))
+            }),
+        ),
+        (
+            "update of many",
+            true,
+            Box::new(move |size| {
+                let update = json!({ "$set": wide(size) });
+                post("update", json!({ "filter": {}, "update": update, "multi": true }))
+            }),
+        ),
+        (
+            "update by a pipeline",
+            true,
+            Box::new(move |size| {
+                let update = json!([{ "$set": wide(size) }]);
+                post("update", json!({ "filter": { "_id": 1 }, "update": update }))
+            }),
+        ),
+        (
+            "find and modify",
+            true,
+            Box::new(move |size| {
+                let update = json!({ "$set": wide(size) });
+                post("find_and_modify", json!({ "filter": { "_id": 1 }, "update": update }))
+            }),
+        ),
+        (
+            "find and modify that creates",
+            false,
+            Box::new(move |size| {
+                let update = json!({ "$set": wide(size) });
+                let body = json!({ "filter": { "_id": 1 }, "update": update, "upsert": true });
+                post("find_and_modify", body)
+            }),
+        ),
+        (
+            "$merge",
+            false,
+            Box::new(move |size| {
+                let made = json!({ "$set": wide(size) });
+                let body = json!({ "pipeline": [made, { "$merge": { "into": "c" } }] });
+                ("/v1/db/shop/coll/one/aggregate".into(), body)
+            }),
+        ),
+        (
+            "$out",
+            false,
+            Box::new(move |size| {
+                let made = json!({ "$set": wide(size) });
+                let body = json!({ "pipeline": [made, { "$out": "c" }] });
+                ("/v1/db/shop/coll/one/aggregate".into(), body)
+            }),
+        ),
+    ]
+}
+
 /// Every door that stores a document in a collection with the merge policy `field` holds it, with its merge state, to
 /// 40 MiB (ADR-311): one character over is `413 document_too_large` and stores nothing, and up to it is stored. A
 /// collection with the policy `document` takes the same documents. `there` picks the doors to a document that is there
@@ -18856,79 +18945,7 @@ async fn the_doors_refuse_what_could_not_be_sent(there: bool) {
         document["_id"] = json!(id);
         document
     };
-    let coll = "/v1/db/shop/coll/c";
-    // The door, whether the document 1 is there before, and its request with a document of a size: its path, with
-    // `PUT` for a replace, and its body.
-    type Request<'a> = Box<dyn Fn(Size) -> (String, serde_json::Value) + 'a>;
-    let post = |path: &str, body| (format!("{coll}/{path}"), body);
-    let doors: Vec<(&str, bool, Request<'_>)> = vec![
-        ("insert", false, Box::new(|size| post("docs", with_id(1, size)))),
-        ("bulk", false, Box::new(|size| post("bulk", json!([{ "_id": 2 }, with_id(1, size)])))),
-        ("replace", true, Box::new(|size| ("PUT".to_string() + coll + "/docs/1", wide(size)))),
-        (
-            "replace that creates",
-            false,
-            Box::new(|size| ("PUT".to_string() + coll + "/docs/1?upsert=true", wide(size))),
-        ),
-        (
-            "update",
-            true,
-            Box::new(|size| {
-                post("update", json!({ "filter": { "_id": 1 }, "update": { "$set": wide(size) } }))
-            }),
-        ),
-        (
-            "update of many",
-            true,
-            Box::new(|size| {
-                let update = json!({ "$set": wide(size) });
-                post("update", json!({ "filter": {}, "update": update, "multi": true }))
-            }),
-        ),
-        (
-            "update by a pipeline",
-            true,
-            Box::new(|size| {
-                let update = json!([{ "$set": wide(size) }]);
-                post("update", json!({ "filter": { "_id": 1 }, "update": update }))
-            }),
-        ),
-        (
-            "find and modify",
-            true,
-            Box::new(|size| {
-                let update = json!({ "$set": wide(size) });
-                post("find_and_modify", json!({ "filter": { "_id": 1 }, "update": update }))
-            }),
-        ),
-        (
-            "find and modify that creates",
-            false,
-            Box::new(|size| {
-                let update = json!({ "$set": wide(size) });
-                let body = json!({ "filter": { "_id": 1 }, "update": update, "upsert": true });
-                post("find_and_modify", body)
-            }),
-        ),
-        (
-            "$merge",
-            false,
-            Box::new(|size| {
-                let made = json!({ "$set": wide(size) });
-                let body = json!({ "pipeline": [made, { "$merge": { "into": "c" } }] });
-                ("/v1/db/shop/coll/one/aggregate".into(), body)
-            }),
-        ),
-        (
-            "$out",
-            false,
-            Box::new(|size| {
-                let made = json!({ "$set": wide(size) });
-                let body = json!({ "pipeline": [made, { "$out": "c" }] });
-                ("/v1/db/shop/coll/one/aggregate".into(), body)
-            }),
-        ),
-    ];
+    let doors = doors_that_store(&wide);
     for (door, stands, request) in doors.iter().filter(|(_, stands, _)| *stands == there) {
         // The same request with nothing to hold it back says what the write takes.
         let measured = 20_000;
@@ -18994,6 +19011,67 @@ async fn the_doors_refuse_what_could_not_be_sent(there: bool) {
             .post("/v1/db/shop/coll/d/docs", Some(&token), with_id(1, (fields, pad + 1)))
             .await;
         assert_eq!(res.status, 200, "{door}: {:?}", res.body.get("message"));
+    }
+}
+
+/// Every door that stores a document in a collection with the merge policy `field` holds the memory that its merge state
+/// takes to the member's figure (ADR-318). Over it is `413 document_too_large`, and nothing is stored or stamped. The
+/// same request is taken by a member that has the memory, and by a collection with the policy `document`.
+#[tokio::test]
+async fn every_door_refuses_a_document_whose_merge_state_would_take_too_much_memory() {
+    let wide = |fields: usize| {
+        let numbers: serde_json::Map<_, _> =
+            (0..fields).map(|i| (format!("f{i}"), json!(1))).collect();
+        json!({ "map": numbers })
+    };
+    for (door, stands, request) in doors_that_store(&wide) {
+        let server = Server::start().await;
+        let engine = &server.state.engine;
+        let token = server.root().await;
+        for (name, policy) in [("c", "field"), ("one", "field"), ("d", "document")] {
+            let made = json!({ "name": name, "mergePolicy": policy });
+            server.post("/v1/db/shop/collections", Some(&token), made).await;
+            if stands || name == "one" {
+                let docs = format!("/v1/db/shop/coll/{name}/docs");
+                let res = server.post(&docs, Some(&token), json!({ "_id": 1 })).await;
+                assert_eq!(res.status, 200, "{:?}", res.body);
+            }
+        }
+        let send = async |fields: usize, into: &str| {
+            let (path, body) = request(fields);
+            let path = path.replace("/coll/c/", &format!("/coll/{into}/"));
+            match path.strip_prefix("PUT") {
+                Some(path) => server.put(path, Some(&token), body).await,
+                None => server.post(&path, Some(&token), body).await,
+            }
+        };
+        engine.set_merge_state_memory(1_000_000);
+        let res = send(20, "c").await;
+        assert_eq!(res.status, 200, "{door}: {:?}", res.body);
+        // The doors that make a document find its place free again.
+        let c = engine.get_collection("shop", "c").unwrap();
+        for id in [1i64, 2] {
+            if !stands {
+                engine.delete(&c, &kimmy_core::DocId::Int64(id)).unwrap();
+            }
+        }
+        let vector = engine.version_vector().unwrap();
+        let res = send(2_000, "c").await;
+        assert_eq!(res.status, 413, "{door}: {:?}", res.body);
+        assert_eq!(res.body["error"], "document_too_large", "{door}");
+        assert_eq!(res.body["retry"], "no", "{door}");
+        let message = res.body["message"].as_str().unwrap();
+        assert!(message.contains("bytes of this member's memory"), "{door}: {message}");
+        if door != "$out" {
+            assert_eq!(engine.version_vector().unwrap(), vector, "{door}: no stamp");
+        }
+        if door != "$merge" && door != "$out" {
+            let res = send(2_000, "d").await;
+            assert_eq!(res.status, 200, "{door}: {:?}", res.body);
+        }
+        engine.set_merge_state_memory(100_000_000);
+        let res = send(2_000, "c").await;
+        assert_eq!(res.status, 200, "{door}: {:?}", res.body);
     }
 }
 

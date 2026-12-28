@@ -1256,13 +1256,13 @@ impl From<CoreError> for ApiError {
             }
             // The same 413 as a body over the ceiling, for the same reason: what was
             // sent is too big, and sending it again changes nothing.
-            CoreError::DocumentTooLarge { .. } | CoreError::MergeStateTooLarge { .. } => {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::DocumentTooLarge,
-                    e.to_string(),
-                )
-            }
+            CoreError::DocumentTooLarge { .. }
+            | CoreError::MergeStateTooLarge { .. }
+            | CoreError::MergeStateMemory { .. } => ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::DocumentTooLarge,
+                e.to_string(),
+            ),
             // A query that builds more than a cap allows: its own code, since the document the
             // client sent is not too large.
             CoreError::AnswerTooLarge { .. } | CoreError::ValueTooLarge { .. } => ApiError::new(

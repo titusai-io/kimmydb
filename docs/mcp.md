@@ -355,8 +355,8 @@ a REST client does:
 [HTTP API](http-api.md), and a class a client does not know reads as `no`.
 `retry_after_secs` is present where REST would send a `Retry-After` header.
 The size caps hold here too: a write that would store a document over 16 MiB, or over
-40 MiB with its merge state in a collection with the merge policy `field`, or
-name an `_id` over 4096 bytes, is `invalid_params` with `document_too_large` or
+40 MiB with its merge state in a collection with the merge policy `field`, or one whose merge
+state takes more memory than the member has for it, or name an `_id` over 4096 bytes, is `invalid_params` with `document_too_large` or
 `id_too_large` in `data`, retry `no` ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)). A query
 that would build more than a cap allows is `answer_too_large` there and in REST.
 A write to a collection whose validator it fails is `invalid_params` with `validation_failed`
