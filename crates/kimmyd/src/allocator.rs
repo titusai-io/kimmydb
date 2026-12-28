@@ -35,6 +35,16 @@ pub(crate) fn give_back() {
     unsafe { mi_collect(true) }
 }
 
+/// [`give_back`], if this process holds more than half of the `memory` bytes that it may have. With less there is room for
+/// a write beside what is kept, and to give it back takes a thousand times as long as to ask. Whether it did.
+pub(crate) fn give_back_if_half_full(memory: u64) -> bool {
+    let full = kimmy_api::metrics::ProcessMemory::read().resident_bytes > memory / 2;
+    if full {
+        give_back();
+    }
+    full
+}
+
 /// Runs `work` on a thread that ends with it, for what allocates much that outlives it.
 ///
 /// A page of the allocator belongs to a thread, and what others free in it is free for others only when that thread
@@ -120,7 +130,8 @@ mod tests {
         let blocks: Vec<Vec<u8>> = (0..192 * 1024).map(|_| vec![1; 1024]).collect();
         let full = held();
         drop(blocks);
-        give_back();
+        assert!(!give_back_if_half_full(u64::MAX), "it holds less than half of that");
+        assert!(give_back_if_half_full(64 << 10));
         let after = held();
         assert!(after + 128 * MIB < full, "{after} bytes of {full} after 192 MiB were freed");
     }
