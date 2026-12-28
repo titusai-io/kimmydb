@@ -202,6 +202,31 @@ fn new_fields_are_sorted_like_the_reference() {
     );
 }
 
+/// The same for more fields of one level than are looked for one by one, at the top and in a
+/// document, by several operators, beside fields that are there already.
+#[test]
+fn many_new_fields_are_listed_in_the_order_of_the_document() {
+    for many in [4, 15, 16, 17, 18, 60] {
+        // Not in the order of their names, and no two operators take turns the same way.
+        let turned = |i: usize| (i * 37) % many;
+        let mut d = doc! { "_id": 1, "k059": "there", "in": { "k041": 1, "k058": 1 } };
+        let (mut set, mut inc) = (Document::new(), Document::new());
+        for i in (0..many).map(turned) {
+            let to = if i % 3 == 0 { &mut inc } else { &mut set };
+            to.insert(format!("k{i:03}"), i as i32);
+            to.insert(format!("in.k{i:03}"), i as i32);
+        }
+        set.insert("k059", "written");
+        d.insert("last", 1);
+        let (effects, _) = parity_doc(doc! { "$set": set, "$inc": inc }, &d);
+        let whole = (0..many).filter(|i| *i != 58 && *i != 59).count();
+        assert!(
+            format!("{effects:?}").matches("Path(").count() >= 2 * whole,
+            "{many}: {effects:?}"
+        );
+    }
+}
+
 /// q7s2.out o7: a `$set` over existing fields keeps their place, the new field goes after them.
 #[test]
 fn existing_fields_keep_their_place_and_new_ones_follow() {

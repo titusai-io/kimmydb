@@ -314,6 +314,25 @@ fn a_name_after_one_that_is_left_out_is_written_without_it() {
     assert_eq!(run(doc! { "a.x.y": gone, "a.x": gone }), doc! { "_id": 1, "a": {} });
 }
 
+/// The fields that `$project` computes below one field of the input each have a place there: at
+/// every parent of one, what is no document is made one. Of a field that the projection leaves out,
+/// what lies on the way to the first of them is kept.
+#[test]
+fn every_parent_of_the_computed_fields_of_a_field_is_made_a_document() {
+    let run = |spec: Document| {
+        let stage = crate::aggregate::parse(&[doc! { "$project": spec }]).unwrap().remove(0);
+        let input = vec![doc! { "_id": 1, "a": { "c": [5, { "k": 1 }], "b": 4 }, "q": 7 }];
+        // As text: `==` of documents does not look at the order of their fields.
+        crate::aggregate::apply(&stage, input, &Default::default()).unwrap().remove(0).to_string()
+    };
+    let named = doc! { "_id": 0, "a.b.k": 1, "a.c.k": 1, "a.b.x": "$q", "a.c.y": "$q" };
+    let want = doc! { "a": { "c": [{ "y": 7 }, { "k": 1, "y": 7 }], "b": { "x": 7 } } };
+    assert_eq!(run(named), want.to_string());
+    let left_out = doc! { "_id": 0, "a.b.x": "$q", "a.c.y": "$q" };
+    let want = doc! { "a": { "b": { "x": 7 }, "c": { "y": 7 } } };
+    assert_eq!(run(left_out), want.to_string());
+}
+
 fn a_name() -> impl Strategy<Value = String> {
     let part = prop::sample::select(vec!["a", "b", "c", "a-", "a.b", "0"]);
     prop::collection::vec(part, 1..4).prop_map(|parts| parts.join("."))
