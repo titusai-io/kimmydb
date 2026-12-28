@@ -8,32 +8,46 @@
 //! of an operator before the last, the variables of a `$let` and of a `$lookup`, what an
 //! iteration walks and has built so far, and what a literal has built.
 //!
-//! An operator with one operand holds nothing while it evaluates it, and a value that is neither
-//! a string nor made of others is not counted: what an expression over plain fields pays is a
-//! look at the kind of each value.
+//! **Ordinary expressions measure nothing.** An operator with one operand holds nothing while it
+//! evaluates it, a value that is neither a string nor made of others is not looked at, and the
+//! first [`FREE_VALUES`] that are in hand are not measured: each is at most the largest document,
+//! and to measure a value is to walk it, which a `$reduce` that builds an array would do for
+//! each of its steps.
 
 use std::cell::Cell;
 
-use bson::Bson;
+use bson::{Bson, Document};
 use kimmy_core::limits::MAX_DOCUMENT_BYTES;
 use kimmy_core::{Error, Result};
 
 use super::sizes::Extent;
 use super::{Expr, Scope, bson_bytes};
 
-/// The most bytes, as BSON, that the expressions a thread is evaluating may hold in all: four
-/// times the largest document, and the largest value.
-pub(crate) const MAX_HELD_BYTES: usize = 4 * MAX_DOCUMENT_BYTES;
+/// How many values may be in hand that are not measured: what a loop walks, what it has built so
+/// far, and an operand beside it.
+const FREE_VALUES: usize = 3;
+
+/// The most bytes, as BSON, that the expressions a thread is evaluating may hold beside those: two
+/// of the largest documents, so that five of the largest values can be in hand, and one more has
+/// been made when it is refused.
+pub(crate) const MAX_HELD_BYTES: usize = 2 * MAX_DOCUMENT_BYTES;
+
+/// What every [`Holding`] of a thread holds. An expression is evaluated on one thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The values that were not measured, [`FREE_VALUES`] at most.
+    pub(crate) free: usize,
+    pub(crate) bytes: usize,
+}
 
 thread_local! {
-    /// What every [`Holding`] of this thread holds. An expression is evaluated on one thread.
-    static HELD: Cell<usize> = const { Cell::new(0) };
+    static HELD: Cell<Held> = const { Cell::new(Held { free: 0, bytes: 0 }) };
 }
 
 /// What one place in an evaluation holds, counted until this is dropped.
 #[derive(Debug, Default)]
 pub(crate) struct Holding {
-    bytes: usize,
+    held: Held,
     /// It is given back to the thread that counted it.
     here: std::marker::PhantomData<*const ()>,
 }
@@ -41,33 +55,56 @@ pub(crate) struct Holding {
 impl Holding {
     /// Count `value`, which stays in hand while something else is evaluated.
     pub(crate) fn hold(&mut self, value: &Bson) -> Result<()> {
-        if is_flat(value) {
+        if is_flat(value) || self.hold_free() {
             return Ok(());
         }
-        self.hold_to(self.bytes.saturating_add(bson_bytes(value)))
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + 1);
+        self.hold_to(self.held.bytes.saturating_add(bson_bytes(value)))
     }
 
-    /// Count `bytes` in all, for a builder that has them counted already.
-    pub(crate) fn hold_to(&mut self, bytes: usize) -> Result<()> {
-        let all = HELD.get().saturating_sub(self.bytes).saturating_add(bytes);
-        if all > MAX_HELD_BYTES {
-            return Err(Error::ValueTooLarge {
-                what: "what the expression holds at once",
-                bytes: all,
-                max: MAX_HELD_BYTES,
-                limit: "64 MiB limit of an expression".into(),
-                remedy: "read a large field fewer times, or a smaller part of it",
-            });
+    /// Count a value without measuring it, if one more may be.
+    fn hold_free(&mut self) -> bool {
+        let all = HELD.get();
+        let free = all.free < FREE_VALUES;
+        if free {
+            HELD.set(Held { free: all.free + 1, ..all });
+            self.held.free += 1;
         }
-        HELD.set(all);
-        self.bytes = bytes;
+        free
+    }
+
+    /// Count `bytes` in all, for a builder that has them measured already.
+    pub(crate) fn hold_to(&mut self, bytes: usize) -> Result<()> {
+        let all = HELD.get();
+        let held = all.bytes.saturating_sub(self.held.bytes).saturating_add(bytes);
+        if held > MAX_HELD_BYTES {
+            return Err(too_much(held));
+        }
+        HELD.set(Held { bytes: held, ..all });
+        self.held.bytes = bytes;
         Ok(())
     }
 
     /// Count the elements of an array that is walked while each is asked something.
-    pub(super) fn hold_all(&mut self, items: &[Bson]) -> Result<()> {
+    pub(crate) fn hold_all(&mut self, items: &[Bson]) -> Result<()> {
+        if items.is_empty() || self.hold_free() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + 1);
         // Numbers alone are counted too: there can be a million of them.
-        self.hold_to(self.bytes.saturating_add(Extent::of_array(items.iter()).bytes))
+        self.hold_to(self.held.bytes.saturating_add(Extent::of_array(items.iter()).bytes))
+    }
+
+    /// Count a document that something is put into.
+    pub(super) fn hold_document(&mut self, doc: &Document) -> Result<()> {
+        if self.hold_free() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + 1);
+        self.hold_to(self.held.bytes.saturating_add(Extent::of_document(doc).bytes))
     }
 
     /// The values of `exprs`, in order, each counted.
@@ -84,9 +121,24 @@ impl Holding {
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            HELD.set(HELD.get().saturating_sub(self.bytes));
+        if self.held != Held::default() {
+            let all = HELD.get();
+            HELD.set(Held {
+                free: all.free.saturating_sub(self.held.free),
+                bytes: all.bytes.saturating_sub(self.held.bytes),
+            });
         }
+    }
+}
+
+#[cold]
+fn too_much(bytes: usize) -> Error {
+    Error::ValueTooLarge {
+        what: "what the expression holds beside its first three values",
+        bytes,
+        max: MAX_HELD_BYTES,
+        limit: "32 MiB limit of an expression".into(),
+        remedy: "read a large field fewer times, or a smaller part of it",
     }
 }
 
@@ -121,8 +173,19 @@ pub(super) fn operands(exprs: &[Expr], scope: &Scope<'_>) -> Result<Vec<Bson>> {
     Ok(values)
 }
 
+/// How many values this thread has measured to hold them.
+#[cfg(test)]
+pub(crate) fn measured() -> usize {
+    MEASURED.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// What this thread holds, for the tests that ask that nothing is left.
 #[cfg(test)]
-pub(crate) fn held() -> usize {
+pub(crate) fn held() -> Held {
     HELD.get()
 }

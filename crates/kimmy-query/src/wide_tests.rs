@@ -10,7 +10,7 @@ use kimmy_core::{Error, Result};
 use proptest::prelude::*;
 
 use crate::aggregate::{self, Limits, Writing, write_stage_path};
-use crate::expr::held::{MAX_HELD_BYTES, held};
+use crate::expr::held::{Held, MAX_HELD_BYTES, held};
 use crate::expr::{Expr, Holding, document_bytes, extent};
 use crate::shape::{self, SortKey};
 use crate::update_pipeline::UpdatePipeline;
@@ -194,7 +194,7 @@ fn the_values_a_document_sorts_by_are_counted_together() {
 
 // ---- what an expression holds while it is evaluated ----
 
-/// The fields are 4 MiB each, so sixteen of them are over what may be held and ten are not.
+/// The fields are 4 MiB each. Three are not measured, and eight more are over what may be held.
 fn large() -> Document {
     let text = "x".repeat(4 << 20);
     doc! { "_id": 1, "s": &text, "v": [&text], "d": { "x": &text } }
@@ -204,8 +204,8 @@ fn large() -> Document {
 fn held_too_much(expr: impl Into<Bson>, input: &Document) -> bool {
     let expr = expr.into();
     let got = Expr::parse(&expr).unwrap().eval(input);
-    assert_eq!(held(), 0, "{expr}");
-    matches!(got, Err(Error::ValueTooLarge { what: "what the expression holds at once", bytes, max, .. })
+    assert_eq!(held(), Held::default(), "{expr}");
+    matches!(got, Err(Error::ValueTooLarge { what: "what the expression holds beside its first three values", bytes, max, .. })
         if max == MAX_HELD_BYTES && bytes > max)
 }
 
@@ -244,7 +244,7 @@ fn the_operands_of_an_expression_are_counted_together() {
     ];
     for (name, of) in cases {
         assert!(held_too_much(of(40), &doc), "{name}");
-        assert!(!held_too_much(of(10), &doc), "{name}");
+        assert!(!held_too_much(of(7), &doc), "{name}");
     }
     // A variable that is not read is not evaluated, and one is evaluated once.
     let read_one = doc! { "$let": { "vars": vars(400), "in": { "$add": vec![doc! { "$size": "$$x7" }; 400] } } };
@@ -304,7 +304,7 @@ fn hold_inside_each_other() {
     ];
     for (name, leaf, around) in cases {
         assert!(held_too_much(nested(&around, leaf.clone(), 30), &doc), "{name}");
-        assert!(!held_too_much(nested(&around, leaf, 10), &doc), "{name}");
+        assert!(!held_too_much(nested(&around, leaf, 7), &doc), "{name}");
     }
     // One that has done with a value before it goes on holds none.
     let around: Around = |x| doc! { "$convert": { "input": "$v", "to": "int", "onError": x } };
@@ -324,36 +324,63 @@ fn the_variables_of_a_lookup_are_counted_with_what_reads_them() {
     };
     let refused = aggregate::bind_let(&vars(40), &doc, &[]).unwrap_err();
     assert!(matches!(refused, Error::ValueTooLarge { .. }), "{refused:?}");
-    assert_eq!(held(), 0);
+    assert_eq!(held(), Held::default());
     let bound = aggregate::bind_let(&vars(10), &doc, &[]).unwrap();
-    assert!(held() > 40 << 20);
+    assert_eq!((held().free, held().bytes >> 20), (3, 28));
     let sum = |n: usize| Expr::parse(&doc! { "$sum": vec!["$v"; n] }.into()).unwrap().eval(&doc);
     assert!(sum(10).is_err());
     drop(bound);
-    assert_eq!(held(), 0);
+    assert_eq!(held(), Held::default());
     sum(10).unwrap();
 }
 
 #[test]
 fn what_is_held_is_given_back() {
+    let text = |n: usize| Bson::from("x".repeat(n - 5));
     let mut a = Holding::default();
     a.hold_to(MAX_HELD_BYTES - 10).unwrap();
     {
+        // Three are not measured, however large, and a number is none.
+        let mut free = Holding::default();
+        for _ in 0..3 {
+            free.hold(&text(1 << 20)).unwrap();
+            free.hold(&1.into()).unwrap();
+        }
         let mut b = Holding::default();
-        b.hold(&"x".repeat(5).into()).unwrap();
-        assert_eq!(held(), MAX_HELD_BYTES);
+        b.hold(&text(10)).unwrap();
+        assert_eq!(held(), Held { free: 3, bytes: MAX_HELD_BYTES });
         // Refused, and nothing is counted for it.
-        b.hold(&"".into()).unwrap_err();
-        assert_eq!(held(), MAX_HELD_BYTES);
+        b.hold(&text(5)).unwrap_err();
+        b.hold_all(&[1.into()]).unwrap_err();
+        b.hold_all(&[]).unwrap();
+        assert_eq!(held(), Held { free: 3, bytes: MAX_HELD_BYTES });
         // What is counted already is not counted again.
         a.hold_to(MAX_HELD_BYTES - 10).unwrap();
         a.hold_to(100).unwrap();
-        assert_eq!(held(), 110);
+        assert_eq!(held(), Held { free: 3, bytes: 110 });
+        drop(free);
+        assert_eq!(held(), Held { free: 0, bytes: 110 });
+        // What was measured stays so, and the next is not.
+        b.hold(&text(1 << 20)).unwrap();
+        assert_eq!(held(), Held { free: 1, bytes: 110 });
     }
-    assert_eq!(held(), 100);
-    // A number is not worth the count.
-    a.hold(&1.into()).unwrap();
-    assert_eq!(held(), 100);
+    assert_eq!(held(), Held { free: 0, bytes: 100 });
     drop(a);
-    assert_eq!(held(), 0);
+    assert_eq!(held(), Held::default());
+}
+
+/// A loop that builds a value measures nothing it has in hand, at any of its steps.
+#[test]
+fn an_ordinary_loop_measures_nothing() {
+    let doc = doc! { "v": (0..50).collect::<Vec<i32>>() };
+    let into = |body: Document, seed: Bson| {
+        doc! { "$reduce": { "input": "$v", "initialValue": seed, "in": body } }
+    };
+    let array = into(doc! { "$concatArrays": ["$$value", ["$$this"]] }, Bson::Array(vec![]));
+    let text = into(doc! { "$concat": ["$$value", { "$toString": "$$this" }] }, "".into());
+    let measured = crate::expr::held::measured();
+    for expr in [array, text] {
+        Expr::parse(&expr.into()).unwrap().eval(&doc).unwrap();
+    }
+    assert_eq!(crate::expr::held::measured(), measured);
 }

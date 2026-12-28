@@ -622,7 +622,7 @@ fn a_value_read_by_hundreds_of_operands_is_refused_before_it_is() {
         for (route, body) in [("find", find), ("update", update)] {
             let (status, answer) = server.post(route, &body).await;
             assert_eq!(status, 413, "{route}: {answer}");
-            assert!(answer.contains("64 MiB limit of an expression"), "{route}: {answer}");
+            assert!(answer.contains("32 MiB limit of an expression"), "{route}: {answer}");
         }
         let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
         assert_eq!(status, 200, "{answer}");
