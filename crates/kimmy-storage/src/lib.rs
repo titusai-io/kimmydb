@@ -779,6 +779,8 @@ mod st_s2_tests;
 #[cfg(test)]
 mod st_v1_tests;
 #[cfg(test)]
+mod unsendable_tests;
+#[cfg(test)]
 mod vector_aside_tests;
 #[cfg(test)]
 mod vector_cutoff_tests;
