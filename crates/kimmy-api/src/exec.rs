@@ -2138,6 +2138,9 @@ where
     visit_matching_bounded(state, meta, filter, order, bounds, visit)
 }
 
+/// The most documents that a read by `_id` takes on the runtime's own worker: a few page reads.
+const IDS_READ_INLINE: usize = 16;
+
 /// Whether all that `filter` asks of a document is its `_id`: an equality or an `$in`, which is a
 /// comparison of keys and no work on the document.
 fn names_ids_only(filter: &filter::Filter) -> bool {
@@ -2225,7 +2228,9 @@ where
         // What else a filter asks of the document can take as long as a walk, up to the deadline.
         // One worker waits for the sockets and the timers of the whole runtime. If it is this one,
         // the node answers nobody until the filter is done.
-        let done = if names_ids_only(filter) { read() } else { kimmy_storage::blocking(read) };
+        // Many ids are as many reads, each compared with the list again.
+        let short = pk.keys.len() <= IDS_READ_INLINE && names_ids_only(filter);
+        let done = if short { read() } else { kimmy_storage::blocking(read) };
         done?;
         return Ok(QueryStats {
             index: None,
