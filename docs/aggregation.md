@@ -2417,8 +2417,11 @@ shape holds, written out apart from that function. The field names that were the
     the range, and what its keys are held as: charged to the request's memory as `the index range
     of $match`. With a `sourceBound` the range is read in passes of that many keys, and in larger
     ones while the filter rejects what they find, up to the whole range; with none, every key of
-    the range is held while it is read. A range too large is refused `413`. A `find` over the same
-    range holds its keys as `the index range of the filter`.
+    the range is held while it is read. When the source is read whole (`streams` is `false`) the
+    range is read in passes too: the first holds 100,000 keys, or fewer where the memory limit is
+    small, and each of the others twice as many as the one before, so a range of which the filter
+    leaves little can be larger than what may be held at once. A range too large is refused
+    `413`. A `find` over the same range holds its keys as `the index range of the filter`.
 
   A range plan that used both ends carries a `note`: the scan re-checks the index
   when it runs and falls back to a collection scan if it has become multikey since.
@@ -2516,12 +2519,12 @@ as it grows, and the request is refused `413 answer_too_large` at the first byte
 |---|---|---|
 | **The source read** | for a pipeline whose first stage after the leading `$match` blocks (or that has none): each document the leading `$match` or the scan admits, as it is read; the read stops at the one that passes the limit. A pipeline whose first stage streams or keeps a state holds none of its source | the first stage takes the documents (which charges them as its input) |
 | **A stage's input** | a stage that blocks: the documents it is given, as they arrive | the stage returns |
-| **A stage's output** | a stage that streams holds one document and charges nothing that lasts (a fan of `$unwind` charges the document and the elements it has still to hand on); a stage that blocks charges what it builds, as it builds it; a `$sort` with no `$limit` after it also charges the sort keys it reads from each document (the vector of them and each value, at the price a `$sort` followed by a `$limit` charges them for the documents it keeps), as `the sort keys of $sort` | the stage returns |
+| **A stage's output** | a stage that streams holds one document, which is charged as `what the pipeline holds with the document it works on` while the stage has it if it takes more than 64 KiB, and with it the one that is made of it (a fan of `$unwind` charges the document and the elements it has still to hand on); a stage that blocks charges what it builds, as it builds it; a `$sort` with no `$limit` after it also charges the sort keys it reads from each document (the vector of them and each value, at the price a `$sort` followed by a `$limit` charges them for the documents it keeps), as `the sort keys of $sort` | the stage returns |
 | **`$group`, `$bucket`, `$sortByCount`; a `$sort` with a `$limit`; `$sample`** | the state: each bucket when it is made, and what `$push`, `$addToSet`, `$firstN`, `$lastN`, `$top*`, `$bottom*`, `$maxN`, `$minN`, `$mergeObjects`, `$min`, `$max`, `$first` and `$last` keep, as it is kept (a `$top` that drops a row gives its bytes back), the first `skip + limit` documents with their keys, the documents of the sample | the stage returns |
 | **`$lookup`, `$graphLookup`, `$unionWith`** | the foreign documents read (the read stops at the one that passes the limit) and the keys they are filed under, the keys the input joins by, the values a walk has reached, a copy of the foreign documents for each run of a `$lookup` sub-pipeline (charged before it is made), the arrays attached (each document before it is copied) and the documents appended | the stage returns |
 | **`$facet`** | its input, a copy of it for each branch but the last (charged before the copy is made), and what each branch answered; the stages inside a branch charge as any stage does, and each run of a sub-pipeline gives its bytes back when it ends | the stage returns |
 | **`$setWindowFields`, `$densify`, `$fill`** | the documents they buffer, the sort keys they take and the values they add; `$densify` charges the documents it would generate before it makes the first | the stage returns |
-| **The answer** | the output documents and the JSON each becomes (an estimate of what it takes in memory, and its serialised length), document by document, so an answer that would pass the limit is refused before the rest is built; once built, the documents' bytes are given back and the JSON's are kept | the response body has been written or dropped (the client went away) |
+| **The answer** | the output documents and the JSON each becomes (an estimate of what it takes in memory, and its serialised length), document by document, so an answer that would pass the limit is refused before the rest is built; once built, the documents' bytes are given back and the JSON's are kept. Over MCP the answer is charged as the value it is, and then as all that is written from it: the text for the model, and the response, in which that text and the answer both are, escaped as JSON needs it | the response body has been written or dropped (the client went away) |
 
 A stage's input stays charged until it returns, so `$addFields` over 100,000 documents of 4 KB
 peaks at about 1.07 GB charged (input and output, each at the estimate of the parsed size: 1.3 times
