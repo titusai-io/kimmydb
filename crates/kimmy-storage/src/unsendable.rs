@@ -11,6 +11,7 @@
 //! offered until a document is found that is too large, also while they are measured again: a peer that has begun one
 //! is on its way, and could not go on without it.
 
+use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,10 @@ use crate::{codec, tables};
 /// How long after a measure of all documents an ask has them measured again. Only a join makes a document too large in the
 /// meantime, since a write that does is refused.
 const MEASURED_FOR: Duration = Duration::from_secs(600);
+
+/// How long the measure reads at once. A write of a client can wait for a second behind one long read, and for a few
+/// milliseconds behind many short ones. It is no limit: the next read goes on after the last row, however many there are.
+const READ_FOR: Duration = Duration::from_millis(50);
 
 /// More than a row takes on a page beside its document and its state, with the largest `_id` a client can write.
 const ROW_MARGIN: usize = 64 * 1024;
@@ -141,34 +146,38 @@ impl Engine {
     }
 
     /// Go on for `time` with the measure of all documents, and for the time of one more. Whether there is more to do.
+    ///
+    /// `time` counts from the first document, so that each call comes further, however long what precedes it takes.
     pub fn measure_more(&self, time: Duration) -> Result<bool> {
         let measured = &self.measured_documents;
         let Some(_measuring) = measured.measuring.try_lock() else { return Ok(true) };
-        let after = {
-            let known = measured.known.lock();
-            if !known.is_due() {
-                return Ok(false);
-            }
-            known.after.clone()
-        };
+        if !measured.known.lock().is_due() {
+            return Ok(false);
+        }
         let room = self.later_page_room()?;
-        let stretch = self.measure_documents(after, room, Instant::now() + time)?;
-        let mut known = measured.known.lock();
-        Ok(match stretch {
-            Stretch::End => {
-                known.after = None;
-                known.all_fit = Some(Instant::now());
-                false
+        let collections = self.collections_with_state()?;
+        let until = Instant::now() + time;
+        loop {
+            let after = measured.known.lock().after.clone();
+            let next = until.min(Instant::now() + READ_FOR);
+            let stretch = self.measure_documents(&collections, after, room, next)?;
+            let mut known = measured.known.lock();
+            match stretch {
+                Stretch::End => {
+                    known.after = None;
+                    known.all_fit = Some(Instant::now());
+                    return Ok(false);
+                }
+                Stretch::Paused(row) => known.after = Some(row),
+                Stretch::Over(row) => {
+                    *known = Known { after: Some(row.clone()), all_fit: None, over: Some(row) };
+                    return Ok(false);
+                }
             }
-            Stretch::Paused(row) => {
-                known.after = Some(row);
-                true
+            if Instant::now() >= until {
+                return Ok(true);
             }
-            Stretch::Over(row) => {
-                *known = Known { after: Some(row.clone()), all_fit: None, over: Some(row) };
-                false
-            }
-        })
+        }
     }
 
     /// Wait until an ask leaves something for [`Self::measure_more`].
@@ -257,19 +266,12 @@ impl Engine {
         }))
     }
 
-    /// Measure the documents after `after` until `until`, or up to the first that fits on no page. Only those of
-    /// collections with the merge policy `field` can be too large: another has no state beside it.
-    fn measure_documents(
-        &self,
-        after: Option<Row>,
-        room: usize,
-        until: Instant,
-    ) -> Result<Stretch> {
+    /// The collections with the merge policy `field`. No document of another can be too large: it has no state beside it.
+    fn collections_with_state(&self) -> Result<BTreeSet<u64>> {
         let txn = self.db().begin_read()?;
-        let walk = self.walk(WalkScope::Background);
-        let docs = open_walk_table(&txn, tables::DOCS, walk)?;
-        let collections = open_walk_table(&txn, tables::COLLECTIONS, walk)?;
-        let mut ids = std::collections::BTreeSet::new();
+        let collections =
+            open_walk_table(&txn, tables::COLLECTIONS, self.walk(WalkScope::Background))?;
+        let mut ids = BTreeSet::new();
         for collection in collections.iter()? {
             let (_, value) = collection?;
             let meta: CollectionMeta = serde_json::from_slice(value.value())?;
@@ -277,8 +279,21 @@ impl Engine {
                 ids.insert(meta.id.0);
             }
         }
+        Ok(ids)
+    }
+
+    /// Measure the documents of `collections` after `after` until `until`, or up to the first that fits on no page.
+    fn measure_documents(
+        &self,
+        collections: &BTreeSet<u64>,
+        after: Option<Row>,
+        room: usize,
+        until: Instant,
+    ) -> Result<Stretch> {
+        let txn = self.db().begin_read()?;
+        let docs = open_walk_table(&txn, tables::DOCS, self.walk(WalkScope::Background))?;
         let from = after.as_ref().map_or(0, |(id, _)| *id);
-        for id in ids.split_off(&from) {
+        for &id in collections.range(from..) {
             let start = match &after {
                 Some((at, key)) if *at == id => Bound::Excluded((id, key.as_slice())),
                 _ => Bound::Included((id, [].as_slice())),

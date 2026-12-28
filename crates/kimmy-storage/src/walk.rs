@@ -811,7 +811,7 @@ mod tests {
                 )
                 .map(drop)
             }),
-            // covers: unsendable::Engine::measure_documents
+            // covers: unsendable::Engine::measure_documents, unsendable::Engine::collections_with_state
             ("in_place_of_entries", |e, _| {
                 // Forget what an earlier ask measured.
                 e.measured_documents.forget();

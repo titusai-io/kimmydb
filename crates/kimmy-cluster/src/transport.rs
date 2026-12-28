@@ -92,15 +92,16 @@ const NOT_NOW: &str = "what comes next can be given only by a snapshot of the wh
 /// entry that no frame holds. A part of [`REQUEST_TIMEOUT`]; [`measure_documents`] does the rest.
 const MEASURE_TIME: Duration = Duration::from_secs(5);
 
-/// How long [`measure_documents`] measures at once, and rests between. It takes half of one thread, and a store keeps
-/// the pages of its read for no longer than this.
+/// How long [`measure_documents`] measures before it rests for as long as it took, which is half of one thread. It goes
+/// on to the last document, so on a large member it takes longer and ends as well.
 const MEASURE_STEP: Duration = Duration::from_millis(500);
 
 /// Measure the documents that the asks had no time for, to the last.
 async fn measure_documents(engine: Arc<Engine>) {
     loop {
+        let begun = Instant::now();
         match kimmy_storage::blocking(|| engine.measure_more(MEASURE_STEP)) {
-            Ok(true) => tokio::time::sleep(MEASURE_STEP).await,
+            Ok(true) => tokio::time::sleep(begun.elapsed().max(MEASURE_STEP)).await,
             Ok(false) => return,
             Err(e) => {
                 debug!(error = %e, "the measure of the documents ended; the next ask begins it again");
