@@ -661,7 +661,7 @@ pub use meta::{
     CollectionMark, CollectionMeta, DatabaseMeta, Enforcement, IndexField, IndexMeta, VectorConfig,
 };
 pub use modify::{
-    Candidates, MAX_CANDIDATES, MatchHold, ModifyManyOutcome, ModifyOutcome, ModifySpec,
+    Candidates, MAX_CHUNK_DOCS, MatchHold, ModifyManyOutcome, ModifyOutcome, ModifySpec,
 };
 pub use open_progress::{
     OpenPhase, OpenSnapshot, open_snapshot, open_stop_requested, request_open_stop, set_open_phase,

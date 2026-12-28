@@ -2894,7 +2894,11 @@ impl kimmy_storage::ModifySpec for Modify {
         shape::compare(&self.sort, a, b)
     }
 
-    /// The keys of a match, taken before any two are compared: refused with the reference's
+    fn sorts(&self) -> bool {
+        !self.sort.is_empty()
+    }
+
+    /// The keys of a match, taken before it is compared: refused with the reference's
     /// 16746 when the sort reads a position beside a field of that name.
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
         shape::sort_keys(&self.sort, doc).map(|_| ())
@@ -2993,6 +2997,10 @@ impl kimmy_storage::ModifySpec for Gathering<'_> {
 
     fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
         self.modify.compare(a, b)
+    }
+
+    fn sorts(&self) -> bool {
+        self.modify.sorts()
     }
 
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
@@ -4181,8 +4189,8 @@ impl<'a> IndexKeys<'a> {
 
     /// Keys of an `update`, `delete` or `find_and_modify` whose filter an index serves. The
     /// engine gathers every key of the range under the writer before it reads a document,
-    /// and gathers it again for each chunk of a `multi` write. The first `MAX_CANDIDATES` keys
-    /// of a gather, what a write may match without a refusal, are not charged, so an ordinary
+    /// and gathers it again for each chunk of a `multi` write. The first `MAX_CHUNK_DOCS` keys
+    /// of a gather, as many as the documents a chunk may hold, are not charged, so an ordinary
     /// indexed write never touches the pool; the key past them makes the lease, charged for
     /// every key held then and every one after. The documents the write matches are charged
     /// on the same lease once it is made (see [`kimmy_storage::MatchHold`]).
@@ -4202,7 +4210,7 @@ impl<'a> IndexKeys<'a> {
         IndexKeys {
             account: std::cell::RefCell::new(Account::Later {
                 memory,
-                free: kimmy_storage::MAX_CANDIDATES,
+                free: kimmy_storage::MAX_CHUNK_DOCS,
                 lease,
             }),
             held: 0.into(),

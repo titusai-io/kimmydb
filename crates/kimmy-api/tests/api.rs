@@ -28386,3 +28386,25 @@ async fn get_doc_raw_bson_fast_path_matches_legacy_get_doc_covering_parity() {
     let unpriv = unpriv_login.body["token"].as_str().unwrap();
     assert_eq!(server.get("/v1/db/shop/coll/missing_coll/docs/1", Some(unpriv)).await.status, 403);
 }
+
+/// `find_and_modify` with a `sort` chooses among any number of matches (ADR-315); more than
+/// 10,000 were refused until 0.76.0.
+#[tokio::test]
+async fn find_and_modify_sorts_any_number_of_matches() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "jobs" })).await;
+    let last = 10_500i64;
+    let meta = server.state.engine.get_collection("shop", "jobs").unwrap();
+    let docs = (0..=last).map(|i| bson::doc! { "_id": i, "at": last - i, "s": "new" }).collect();
+    server.state.engine.insert_many(&meta, docs).unwrap();
+    let claim = json!({
+        "filter": { "s": "new" }, "sort": { "at": 1 }, "update": { "$set": { "s": "taken" } },
+    });
+    for expected in [last, last - 1] {
+        let res =
+            server.post("/v1/db/shop/coll/jobs/find_and_modify", Some(&token), claim.clone()).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        assert_eq!(res.body["document"]["_id"], expected, "{:?}", res.body);
+    }
+}

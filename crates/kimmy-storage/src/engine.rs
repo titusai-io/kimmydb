@@ -4136,11 +4136,11 @@ impl Engine {
         self.multi_chunk_docs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Set the chunk size. Clamped to `1..=MAX_CANDIDATES`: zero would never
+    /// Set the chunk size. Clamped to `1..=MAX_CHUNK_DOCS`: zero would never
     /// advance, and more than the cap would hold the writer for longer than
     /// `find_and_modify` is allowed to.
     pub fn set_multi_chunk_docs(&self, docs: usize) {
-        let docs = docs.clamp(1, crate::modify::MAX_CANDIDATES);
+        let docs = docs.clamp(1, crate::modify::MAX_CHUNK_DOCS);
         self.multi_chunk_docs.store(docs, std::sync::atomic::Ordering::Relaxed);
     }
 
