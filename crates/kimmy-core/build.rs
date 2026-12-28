@@ -53,8 +53,17 @@ fn main() {
     // the ref file it points at covers a commit landing on the same branch.
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={dir}/HEAD");
-        if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            println!("cargo:rerun-if-changed={dir}/{head}");
+        // Only files that exist: a path that does not is always taken as changed, and the whole
+        // workspace is compiled again on every call. In a linked worktree a branch is a file of the
+        // main checkout, which `--git-path` knows, and a packed branch is no file of its own.
+        let branch = git(&["symbolic-ref", "-q", "HEAD"])
+            .and_then(|head| git(&["rev-parse", "--path-format=absolute", "--git-path", &head]));
+        // The log of HEAD has a line for each commit, also for the first after a packed branch.
+        let log = git(&["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]);
+        for file in branch.into_iter().chain(log) {
+            if std::path::Path::new(&file).exists() {
+                println!("cargo:rerun-if-changed={file}");
+            }
         }
     }
     println!("cargo:rerun-if-env-changed=KIMMY_BUILD_COMMIT");
