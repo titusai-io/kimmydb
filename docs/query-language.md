@@ -1726,8 +1726,11 @@ compiled form is what every document is matched against.
 | ✅ Supported | Character classes, anchors, quantifiers, groups, alternation; flags `i` `m` `s` `x` `u` |
 | ⛔ Not supported | Backreferences (`\1`), lookahead/lookbehind (`(?=)`, `(?<=)`), atomic groups (`(?>)`), possessive quantifiers (`a*+`, `a++`), `\Q…\E`, and the PCRE escapes `\Z`, `\G`, `\h`, `\R` and `\X` |
 
-The tradeoff is deliberate: `regex` guarantees linear-time matching, so a
-pathological pattern cannot become a denial of service against the database.
+The tradeoff is deliberate: `regex` guarantees matching in a time that grows with
+the text and not with its square or worse, so a pathological pattern cannot become a
+denial of service against the database. The time also grows with the pattern: one with
+large counted repetitions (`a{3000}`) can take minutes over a text of megabytes. Such a
+search ends at the request's deadline with `503 timeout`, like any other work.
 
 **`\d`, `\w`, `\s` and the word boundaries `\b` and `\B` are ASCII.** `\d` is
 `[0-9]`, `\w` is `[0-9A-Za-z_]`, `\s` is space, tab, line feed, vertical tab,

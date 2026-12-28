@@ -2602,10 +2602,12 @@ points it makes before it makes any included), and `$fill` for each document. A 
 stages for each document, until the update's first commit. Past the deadline the pipeline stops and the
 request is answered `503 timeout`, the answer the server gives a request it
 abandons while waiting, over REST and `/mcp`; its worker is free at once. A
-single operation that cannot be split, such as one regular expression over a
-16 MiB string, is charged by its size before it runs and then runs to its end,
-so a request is late by that one operation, never by the number of nodes in an
-expression or the size of its body. When the node is stopping, a request still
+single operation that cannot be split, such as the sort of an array, is charged
+by its size before it runs and then runs to its end, so a request is late by that
+one operation, never by the number of nodes in an expression or the size of its
+body. A regular expression whose size times that of its text is large is run in
+steps, with a look between them, and answers the same
+([ADR-317](decisions.md#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline)). When the node is stopping, a request still
 running ends at the drain deadline's next look, answered `503 node_stopping`.
 
 A trailing `$merge` or `$out` follows ADR-192's rule for a write that commits

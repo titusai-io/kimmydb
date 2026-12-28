@@ -37,6 +37,14 @@ One request could end a node, some of them from a user who may only read. These 
 - An expression whose operands, variables and loops hold more than five values of 16 MiB at one time, or more than 32 MiB beside the first three: `413`.
 - A sort by five fields or more whose values in one document take more than 64 MiB together: `413`.
 
+One small update could stop every write of a node for minutes, past its own time limit of 30 s. That is closed too ([ADR-317](docs/decisions.md#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline)).
+
+- **`$rename` and `$unset` of many fields take as long as one pass over the document.** A `$rename` of 5,000 fields took two minutes and takes 0.4 seconds, an `$unset` of 40,000 fields 78 seconds and 1.4. The same goes for `$$REMOVE` in a stage and for a projection that leaves out many fields. The fields that stay keep their order, and what the update writes is the same.
+- **`$in`, `$nin`, `$all` and `$pullAll` with a long list over a long array** no longer compare every value of the list with every element. A list of 1,000 values over an array of a million numbers took 36 seconds and more, and takes 0.6 seconds with `$in` and 1.6 with `$pullAll`. The answers are the same.
+- **One field set in a document that is wide at a deep level** took 51 seconds with 20,000 fields 97 levels deep, a document of 311 KB. It takes 2.7. Updates of ordinary documents under the merge policy `field` use a little less time too.
+- **A filter ends at the request's time limit** (`server.request_timeout_secs`), also in the middle of one document, and so do `$jsonSchema`, the validator an update is checked with and a regular expression over a long text. An update that ends there answers `503 timeout` and has written nothing, and the write that waited goes on. Before, a filter of a thousand conditions over an array of a million numbers, or a pattern such as `(a|b)*a(a|b){3000}[^ab]` over 16 MB of text, was let run to its end.
+- **An insert of a document of 101 to 128 levels into a collection with the merge policy `field` is refused with `400`** and a message that names the limit of 100. It answered `500`, a storage failure, and logged a corrupt record that was not there.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

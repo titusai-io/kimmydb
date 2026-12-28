@@ -32069,7 +32069,7 @@ decimal `_id` and a decimal-bound definition.
 
 ## ADR-266 — The request deadline ends synchronous work at its next check
 
-**Status:** accepted. Supersedes the deferral in [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit) ("cooperative cancellation inside the engine is a separate decision"); ADR-099's text is unchanged.
+**Status:** accepted. Supersedes the deferral in [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit) ("cooperative cancellation inside the engine is a separate decision"); ADR-099's text is unchanged. Amended by [ADR-317](#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline): a filter is counted within a document, and a regular expression over a long text is run in steps.
 
 **The case.** `server.request_timeout_secs` fires when a request's future is still *pending* at the deadline. A pipeline, a scan or a bulk commit runs on the worker thread without yielding, so a future that never yields is never seen to be pending and the timeout never fires inside it. A reviewer ran an aggregation for 135 s with the 30 s deadline in force: it held a worker to its end and was answered `200`. A handful of such requests pins every worker (ADR-153), and a pipeline of a few lines can cost ten million expression evaluations a document, within every cap there is (`$reduce` over `$range` over `$range`), so the document ceiling is no bound on the time.
 
@@ -34287,3 +34287,50 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 - A path that has gone both ways pays for a lookup at each array after that.
 - An update with positional paths over more than 65,536 places copies the document once more and applies its array filters twice.
 - A definition of 125 levels from a member of an earlier release stands in the metadata here until someone replaces it. A backup of it can be restored by this release and later ones only.
+
+---
+
+## ADR-317 — The work of one small update is not the product of its parts, and ends at the deadline
+
+**Status:** accepted, for 0.76.0. Amends [ADR-266](#adr-266--the-request-deadline-ends-synchronous-work-at-its-next-check) in what it says about filters and regular expressions. The storage schema, the protocol, the error codes, what an update writes and the merge state it leaves do not change.
+
+**The problem.** An update holds the one writer of the node from its first read of a document to its commit. Two kinds of small update held it for minutes, past their own deadline of 30 s, and every other write of the node was refused meanwhile. In the first kind, each name of an operator cost a pass over the whole document: `$rename` asked the merge state of the document again for each source, and `$unset` moved every field that stood after the one it took out. In the second, the filter asked every element of a long array about every value of a list or every condition of an `$or`, or ran a pattern with large repetitions over a long text, and none of that looked at the deadline.
+
+**Decision.**
+
+1. **What every operator of an update needs of a document is made once.** The visible document that a `$rename` is checked against, the order of the fields that a `$set` of a document is compared with, the places of the fields that the effects are sorted by and the cells of an upsert are read or indexed once for the update and not for each path. Names that may not conflict, those of a stage and those an upsert starts from, are looked up among the others and not compared with each.
+2. **Fields are taken out together.** Up to 32 of them are taken out one by one, as before; more are noted and then left out in one pass over each document they are in, which keeps the order of those that stay. That is `$unset`, `$rename`, `$$REMOVE` in a stage and an excluding projection. The noted fields are gone before an operator of another kind is applied, so nothing reads them.
+3. **A path of the merge state shares its segments** with its clones and with the paths above it. Reading a state asks for the parent of every field and copies its path several times, and in a document of a hundred levels each was a hundred strings. The order and the bytes of a state are those of the segments, as before.
+4. **A list is searched and not gone through.** The values of `$in`, `$nin`, `$all` and `$pullAll` are sorted once by the canonical order, and a value is looked up in them. That order puts values that are equal next to each other and only those, across the types of number and inside documents and arrays, and it is the comparison that the filter has always made. So the answer is the same. `null` is kept apart, because it also stands for a missing field, and so are the regular expressions in a list.
+5. **A filter counts toward the deadline** the clauses it reads and the values it compares, some tens at a time. So do `$jsonSchema`, `$pull`, `$pullAll` and each path of an update. A filter of a few conditions on a few values does not look at the clock.
+6. **A regular expression over a long text is run in steps.** The engine cannot be interrupted, and the bound on one search is the size of the compiled pattern times the length of the text. Up to 8 GiB of that product, which takes it a second or two at the worst, it is asked as before. Past it the same automaton is taken through the text by our own loop, some bytes at a time, with a look at the deadline between them. Its state is carried from one step to the next, so nothing is cut and the answer is the same. Where every match has to start with one of a few texts, the search starts at the first of them, as the engine's does. Where the groups of a match are asked for, their number counts in the bound, because their places are carried along every way through the pattern.
+7. **Nothing is left half done.** The deadline is set aside at an update's first commit (ADR-192), and with it every look above. Before that an update works on a copy of the document, so an update that ends there leaves the store as it was.
+
+**Measured** over HTTP on a workstation with the data in memory, one request each, the time the update took and with it the writer:
+
+| One update | Before | Now |
+|---|---|---|
+| `$rename` of 5,000 fields | 122 s | 0.4 s |
+| `$unset` of 40,000 fields | 78 s | 1.4 s |
+| `$in` with 1,000 values, over an array of 1,000,000 | 36 s | 0.6 s |
+| `$pullAll` of 1,000 values from the same array | 54 s | 1.6 s |
+| `$nor` of 1,000 conditions on the same array | 37 s | `503` after 30 s |
+| `(a\|b)*a(a\|b){3000}[^ab]` over 16 MB of text | over 60 s | 0.3 s, or `503` after 30 s over a text without repetition |
+| `$set` of one field, 20,000 others 97 levels deep | 51 s | 2.7 s |
+
+An ordinary update of a small document takes the same time over HTTP. The part that applies it and writes the merge state takes 13 to 36 % less.
+
+**Alternatives rejected.**
+- *A limit on the names of an operator, the values of a list or the size of a pattern.* It would refuse requests that are fast now.
+- *To evaluate the filter before the writer is taken.* The document can change in between, so it would have to be read and compared again, and a filter that takes minutes would still take a thread for that long.
+- *To cut the text of a search into pieces that overlap.* A match can be as long as the text, so no overlap is enough.
+- *Smaller limits for the engine's automaton.* It then falls back to a slower search and not to an error.
+- *A limit on the depth of a document below 100 levels, for the cost of its paths.* The paths are what cost, and they can be made cheap.
+- *To keep `$or` and `$nor` from being the product of their conditions and an array.* It would need an index of the conditions by their operators. They end at the deadline.
+
+**Costs, and what is left.**
+- A list is sorted when a filter is parsed, also where it is only compared once.
+- The search in steps is some 400 lines that follow the engine's automaton. It is held to the engine by random patterns and texts.
+- To find the groups of one long match takes memory in proportion to the groups times the size of the pattern, in the engine and in the steps: 600 MB for 4,000 groups in a loop. It has no bound of its own, as before.
+- An update that fails at its deadline has done its work for nothing. The writer was held for up to 30 s, which is `server.request_timeout_secs`.
+- An update still reads and writes the merge state of the whole document, and that part does not look at the deadline. It is in proportion to the document: one field set in a document of 1.6 MB with 100,000 fields 97 levels deep takes 11 s and 2 GB of memory.
