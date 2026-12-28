@@ -2825,6 +2825,12 @@ impl Writing {
         out
     }
 
+    /// The value is written into a document at `level`.
+    fn place(&mut self, level: usize) {
+        self.places += 1;
+        self.above = self.above.max(level);
+    }
+
     /// The type and the end of a field's name are a byte each.
     fn name(&mut self, name: &str) {
         self.framing = self.framing.saturating_add(2 + name.len());
@@ -2833,7 +2839,6 @@ impl Writing {
     /// `level` is that of `doc`.
     fn in_document(&mut self, doc: &Document, segments: &[&str], level: usize) {
         let Some((head, rest)) = segments.split_first() else { return };
-        self.above = self.above.max(level);
         let held = doc.get(*head);
         if held.is_none() {
             self.name(head);
@@ -2841,10 +2846,10 @@ impl Writing {
         match held {
             Some(old) if rest.is_empty() => {
                 self.replaced = self.replaced.saturating_add(crate::expr::bson_bytes(old));
-                self.places += 1;
+                self.place(level);
             }
             Some(child) => self.in_value(child, rest, level + 1),
-            None if rest.is_empty() => self.places += 1,
+            None if rest.is_empty() => self.place(level),
             None => self.in_new_document(rest, level + 1),
         }
     }
@@ -2853,8 +2858,6 @@ impl Writing {
         match value {
             Bson::Document(doc) => self.in_document(doc, segments, level),
             Bson::Array(items) => {
-                // An empty one is a level too, and stays as it is.
-                self.above = self.above.max(level);
                 for item in items {
                     self.in_value(item, segments, level + 1);
                 }
@@ -2873,8 +2876,7 @@ impl Writing {
             self.framing = self.framing.saturating_add(5);
             self.name(name);
         }
-        self.above = self.above.max(level + segments.len() - 1);
-        self.places += 1;
+        self.place(level + segments.len() - 1);
     }
 
     /// The size of the document of `size` bytes once a value of `of` is written, or the refusal
