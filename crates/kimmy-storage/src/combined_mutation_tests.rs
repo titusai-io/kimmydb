@@ -184,7 +184,7 @@ impl Op {
                 let crate::index::DocumentKeys::Keyed { keys, .. } = key else { unreachable!() };
                 let candidates = Arc::new(Candidates::Index {
                     index_id: index.id,
-                    ranges: keys.into_iter().map(|k| (k.clone(), k)).collect(),
+                    ranges: keys.into_iter().map(|k| (k.clone(), k)).collect::<Vec<_>>().into(),
                     both_bounds: false,
                     exact: true,
                 });
@@ -522,7 +522,7 @@ fn a_write_that_would_examine_many_documents_runs_alone() {
     let range = |exact| {
         Arc::new(Candidates::Index {
             index_id: index.id,
-            ranges: keys.iter().map(|k| (k.clone(), k.clone())).collect(),
+            ranges: keys.iter().map(|k| (k.clone(), k.clone())).collect::<Vec<_>>().into(),
             both_bounds: false,
             exact,
         })
@@ -543,7 +543,7 @@ fn a_write_that_would_examine_many_documents_runs_alone() {
 fn a_write_that_would_look_up_many_keys_runs_alone() {
     let most = crate::modify::MAX_COMBINED_EXAMINED as usize;
     let of = |keys: usize| {
-        let ranges = vec![(vec![1u8], vec![1u8]); keys];
+        let ranges = vec![(vec![1u8], vec![1u8]); keys].into();
         Candidates::Index { index_id: 1, ranges, both_bounds: false, exact: true }
     };
     assert!(of(most).may_combine());

@@ -162,7 +162,7 @@ fn gather(
     let key = |i: i64| kimmy_core::keyenc::encode_compound_ordered(&[(Bson::Int64(i), false)]);
     let candidates = Candidates::Index {
         index_id,
-        ranges: vec![(key(0).unwrap(), key(range - 1).unwrap())],
+        ranges: vec![(key(0).unwrap(), key(range - 1).unwrap())].into(),
         both_bounds: false,
         exact: false,
     };

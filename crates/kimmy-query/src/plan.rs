@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use bson::Bson;
+use kimmy_core::key_ranges::KeyRanges;
 use kimmy_core::{IndexMeta, PartialOp, canonical_cmp, keyenc, matching, same_type_group};
 
 use crate::filter::{Condition, Filter};
@@ -45,8 +46,9 @@ pub struct IndexPlan {
     /// of equality probes**: one entry per distinct value, in key order. The
     /// executor scans each and unions the candidates, deduplicating by
     /// document key — one document can appear under several probes when an
-    /// array holds two of the listed values.
-    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// array holds two of the listed values. The probes all begin with the
+    /// equalities before the `$in`, which are held once (ADR-320).
+    pub ranges: KeyRanges,
     /// How many index fields the filter constrained. Reported by `explain`.
     pub fields_used: usize,
     /// Whether both ends of a range were intersected into the bounds.
@@ -214,7 +216,7 @@ pub fn choose_for_sort(
             None if sort_order.is_some() => IndexPlan {
                 index_id: index.id,
                 index_name: index.name.clone(),
-                ranges: vec![(Vec::new(), vec![ABOVE_ANY_CONTINUATION])],
+                ranges: vec![(Vec::new(), vec![ABOVE_ANY_CONTINUATION])].into(),
                 fields_used: 0,
                 both_bounds: false,
                 exact: false,
@@ -606,6 +608,26 @@ fn reads_a_position(path: &str) -> bool {
         .any(|s| kimmy_core::path::read_position(s).is_some())
 }
 
+/// The probes of a `$in` on the field behind the equalities of `prefix`: one for each distinct
+/// value, in key order, so that the union scans the index monotonically. Deduplicated on the
+/// *encoded* value, so `[5, 5.0]` — one value in two numeric spellings — probes once, the same
+/// way the index itself collapses them. `None` if a value has no key.
+///
+/// No encoding is a prefix of another, so the order of the values' encodings is that of the
+/// whole keys, and the prefix is encoded and held once however many values there are (ADR-320).
+fn probes(prefix: &[(Bson, bool)], values: &[Bson], descending: bool) -> Option<KeyRanges> {
+    if values.is_empty() {
+        return Some(KeyRanges::default());
+    }
+    let shared = keyenc::encode_compound_ordered(prefix).ok()?;
+    let mut distinct = std::collections::BTreeSet::new();
+    for value in values {
+        distinct.insert(keyenc::encode_compound_ordered(&[(value, descending)]).ok()?);
+    }
+    let ends = distinct.into_iter().map(|key| (key.clone(), past_prefix(key))).collect();
+    Some(KeyRanges::after(shared, ends))
+}
+
 /// Build a plan for one index, if the predicates cover its leading fields.
 fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<IndexPlan> {
     // How many leading fields have an equality predicate. An equality with null on a field whose
@@ -631,25 +653,9 @@ fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<I
             !(reads_a_position(&field.path) && values.iter().any(|v| matches!(v, Bson::Null)))
         })
     {
-        // One probe per distinct value. Deduplicated on the *encoded* key, so
-        // `[5, 5.0]` — one value in two numeric spellings — probes once, the
-        // same way the index itself collapses them.
-        let mut seen = std::collections::BTreeSet::new();
-        let mut ranges = Vec::new();
-        for value in values {
-            let mut components = prefix.clone();
-            components.push((value.clone(), field.descending));
-            let encoded = keyenc::encode_compound_ordered(&components).ok()?;
-            if seen.insert(encoded.clone()) {
-                let mut upper = encoded.clone();
-                upper.push(ABOVE_ANY_CONTINUATION);
-                ranges.push((encoded, upper));
-            }
-        }
-        // Key order, so the union scans the index monotonically. An empty
-        // `$in` yields an empty union — zero probes, zero candidates — which
+        // An empty `$in` yields an empty union — zero probes, zero candidates — which
         // is the right answer to a filter nothing can match.
-        ranges.sort();
+        let ranges = probes(&prefix, values, field.descending)?;
         return Some(IndexPlan {
             index_id: index.id,
             index_name: index.name.clone(),
@@ -745,7 +751,7 @@ fn plan_for(index: &IndexMeta, predicates: &HashMap<String, Bounds>) -> Option<I
     Some(IndexPlan {
         index_id: index.id,
         index_name: index.name.clone(),
-        ranges: vec![(lower_bytes, upper_bytes)],
+        ranges: vec![(lower_bytes, upper_bytes)].into(),
         fields_used: used,
         both_bounds,
         // Only an equality on every field pins one key; a range component,
@@ -769,7 +775,7 @@ pub struct CoveredCountPlan {
     /// Disjoint, sorted half-open `[lower, upper)` encoded index key ranges
     /// (`lower <= k < upper`). Empty when the filter is provably unsatisfiable
     /// (such as an empty `$in` or contradictory range bounds).
-    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    pub ranges: KeyRanges,
     /// Number of leading index fields constrained by the filter.
     pub fields_used: usize,
 }
@@ -1170,7 +1176,7 @@ fn covered_plan_for(
         return Some(CoveredCountPlan {
             index_id: index.id,
             index_name: index.name.clone(),
-            ranges: vec![(encoded, upper)],
+            ranges: vec![(encoded, upper)].into(),
             fields_used: prefix.len(),
         });
     }
@@ -1185,18 +1191,7 @@ fn covered_plan_for(
     match next_pred {
         // Shape 1b: equality prefix `0..k` + `$in` on field `k`.
         CoveredPredicate::In(values) => {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut ranges = Vec::new();
-            for value in values {
-                let mut components = prefix.clone();
-                components.push((value.clone(), next_field.descending));
-                let encoded = keyenc::encode_compound_ordered(&components).ok()?;
-                if seen.insert(encoded.clone()) {
-                    let upper = past_prefix(encoded.clone());
-                    ranges.push((encoded, upper));
-                }
-            }
-            ranges.sort();
+            let ranges = probes(&prefix, values, next_field.descending)?;
             Some(CoveredCountPlan {
                 index_id: index.id,
                 index_name: index.name.clone(),
@@ -1212,7 +1207,7 @@ fn covered_plan_for(
                 lower.as_ref(),
                 upper.as_ref(),
             )?;
-            let ranges = range.into_iter().collect();
+            let ranges = range.into_iter().collect::<Vec<_>>().into();
             Some(CoveredCountPlan {
                 index_id: index.id,
                 index_name: index.name.clone(),
@@ -1379,9 +1374,10 @@ mod tests {
     }
 
     /// The single contiguous range of a non-union plan.
-    fn bounds(p: &IndexPlan) -> (&Vec<u8>, &Vec<u8>) {
+    fn bounds(p: &IndexPlan) -> (Vec<u8>, Vec<u8>) {
         assert_eq!(p.ranges.len(), 1, "expected one contiguous range, got {:?}", p.ranges);
-        (&p.ranges[0].0, &p.ranges[0].1)
+        let (lower, upper) = p.ranges.at(0);
+        (lower.into_owned(), upper.into_owned())
     }
 
     fn plan(query: bson::Document, indexes: &[IndexMeta]) -> Option<IndexPlan> {
@@ -1766,7 +1762,7 @@ mod tests {
         let p = plan(doc! { "n": { "$gte": 5 } }, &idx).unwrap();
         assert_eq!(p.fields_used, 1, "the range must be planned, not dropped");
         let (lower, upper) = bounds(&p);
-        let in_range = |k: &Vec<u8>| k >= lower && k <= upper;
+        let in_range = |k: &Vec<u8>| k >= &lower && k <= &upper;
         assert!(in_range(&key_of(7)), "7 satisfies n >= 5");
         assert!(in_range(&key_of(5)), "the bound itself is inclusive");
         assert!(!in_range(&key_of(3)), "3 does not satisfy n >= 5");
@@ -1774,7 +1770,7 @@ mod tests {
         // And the mirror: `n <= 5` keeps 3, excludes 7.
         let p = plan(doc! { "n": { "$lte": 5 } }, &idx).unwrap();
         let (lower, upper) = bounds(&p);
-        let in_range = |k: &Vec<u8>| k >= lower && k <= upper;
+        let in_range = |k: &Vec<u8>| k >= &lower && k <= &upper;
         assert!(in_range(&key_of(3)));
         assert!(!in_range(&key_of(7)));
     }
@@ -1787,7 +1783,7 @@ mod tests {
         let p = plan(doc! { "n": { "$gte": 5, "$lte": 9 } }, &idx).unwrap();
         assert!(p.both_bounds, "a scalar-only descending index must intersect");
         let (lower, upper) = bounds(&p);
-        let in_range = |k: &Vec<u8>| k >= lower && k <= upper;
+        let in_range = |k: &Vec<u8>| k >= &lower && k <= &upper;
         for n in 5..=9 {
             assert!(in_range(&key_of(n)), "{n} is inside [5, 9]");
         }
@@ -1844,7 +1840,7 @@ mod tests {
         ])
         .unwrap();
         let (lower, upper) = bounds(&p);
-        assert!(longer >= *lower && longer <= *upper, "a longer key must fall in range");
+        assert!(longer >= lower && longer <= upper, "a longer key must fall in range");
     }
 
     #[test]
@@ -1897,7 +1893,7 @@ mod tests {
         assert_eq!(p.fields_used, 1);
         assert!(!p.both_bounds, "equality probes intersect nothing");
         // In key order, so the union scans the index monotonically.
-        let probe_lowers: Vec<_> = p.ranges.iter().map(|(lo, _)| lo.clone()).collect();
+        let probe_lowers: Vec<_> = p.ranges.iter().map(|(lo, _)| lo.into_owned()).collect();
         let mut sorted = probe_lowers.clone();
         sorted.sort();
         assert_eq!(probe_lowers, sorted);
@@ -1905,7 +1901,7 @@ mod tests {
         // Each probe must cover exactly its value: the key for 5 falls in one
         // probe's range and the key for 4 in none.
         let key_of = |n: i32| keyenc::encode_compound_ordered(&[(Bson::Int32(n), false)]).unwrap();
-        let hit = |k: &Vec<u8>| p.ranges.iter().any(|(lo, hi)| k >= lo && k <= hi);
+        let hit = |k: &Vec<u8>| p.ranges.iter().any(|(lo, hi)| **k >= *lo && **k <= *hi);
         assert!(hit(&key_of(5)));
         assert!(!hit(&key_of(4)));
     }
@@ -1942,11 +1938,86 @@ mod tests {
             keyenc::encode_compound_ordered(&[(Bson::Int32(a), false), (Bson::Int32(b), false)])
                 .unwrap()
         };
-        let hit = |k: &Vec<u8>| p.ranges.iter().any(|(lo, hi)| k >= lo && k <= hi);
+        let hit = |k: &Vec<u8>| p.ranges.iter().any(|(lo, hi)| **k >= *lo && **k <= *hi);
         assert!(hit(&key(1, 2)));
         assert!(hit(&key(1, 3)));
         assert!(!hit(&key(2, 2)), "a different prefix value must fall outside every probe");
         assert!(!hit(&key(1, 4)), "a value not listed must fall outside every probe");
+    }
+
+    /// The ranges of a `$in` behind equalities, as they are when each whole key is encoded on its
+    /// own, sorted and held once: whatever the directions, the types and the order of the list,
+    /// for the plan of a read and for that of a count.
+    #[test]
+    fn the_probes_behind_a_prefix_are_the_whole_keys_in_order() {
+        let mixed = [
+            Bson::String("b".into()),
+            Bson::Int32(7),
+            Bson::String(String::new()),
+            Bson::Double(7.0),
+            Bson::Boolean(true),
+            Bson::Int64(-3),
+            Bson::String("b\0".into()),
+            Bson::String("ba".into()),
+            Bson::Double(0.5),
+            Bson::Int32(7),
+        ];
+        let prefixes: [Vec<Bson>; 4] = [
+            vec![],
+            vec![Bson::String("x\0y".into())],
+            vec![Bson::Int32(1), Bson::String("t".into())],
+            vec![Bson::String(String::new()), Bson::Boolean(false)],
+        ];
+        let mut compared = 0;
+        for prefix in &prefixes {
+            for directions in 0..1u32 << (prefix.len() + 1) {
+                let descending = |at: usize| directions >> at & 1 == 1;
+                let name = |at: usize| format!("f{at}");
+                let field = |at: usize| match descending(at) {
+                    true => IndexField::descending(name(at)),
+                    false => IndexField::ascending(name(at)),
+                };
+                // A field after the `$in`, so that a probe is a range of keys as well.
+                for more in [0, 1] {
+                    let idx = [index(0, (0..=prefix.len() + more).map(field).collect())];
+                    let mut query: bson::Document =
+                        prefix.iter().enumerate().map(|(at, v)| (name(at), v.clone())).collect();
+                    query.insert(name(prefix.len()), doc! { "$in": mixed.to_vec() });
+
+                    let mut whole: Vec<(Vec<u8>, Vec<u8>)> = mixed
+                        .iter()
+                        .map(|value| {
+                            let components: Vec<(Bson, bool)> = prefix
+                                .iter()
+                                .chain([value])
+                                .enumerate()
+                                .map(|(at, v)| (v.clone(), descending(at)))
+                                .collect();
+                            let lower = keyenc::encode_compound_ordered(&components).unwrap();
+                            (lower.clone(), [&lower[..], &[0xFF]].concat())
+                        })
+                        .collect();
+                    whole.sort();
+                    whole.dedup();
+                    assert_eq!(whole.len(), 8, "7 is listed three times");
+
+                    let filter = crate::filter::parse(&query).unwrap();
+                    let read = choose(&filter, &idx).unwrap();
+                    assert_eq!(read.exact, more == 0);
+                    assert_eq!(read.fields_used, prefix.len() + 1);
+                    let count = plan_covered_count(&filter, &idx).unwrap();
+                    for ranges in [&read.ranges, &count.ranges] {
+                        let told: Vec<_> = ranges
+                            .iter()
+                            .map(|(lower, upper)| (lower.into_owned(), upper.into_owned()))
+                            .collect();
+                        assert_eq!(told, whole, "{query} over {:?}", idx[0].fields);
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 4 * (2 + 4 + 8 + 8));
     }
 
     #[test]
@@ -2132,7 +2203,7 @@ mod tests {
             assert!(lower > upper, "an empty intersection must be an empty range");
             for v in [0, 5, 7, 10, 11] {
                 let key = keyenc::encode(&Bson::Int32(v)).unwrap();
-                assert!(!(&key >= lower && &key <= upper), "{v} lies in an empty range");
+                assert!(!(key >= lower && key <= upper), "{v} lies in an empty range");
             }
         }
         // A multikey index cannot conclude that: `{a: [11, 0]}` matches both.
@@ -2702,7 +2773,7 @@ mod sort_plan_tests {
             .expect("compound desc range");
         assert_eq!(p.fields_used, 2);
         assert_eq!(p.ranges.len(), 1);
-        assert!(p.ranges[0].0 < p.ranges[0].1);
+        assert!(p.ranges.at(0).0 < p.ranges.at(0).1);
     }
 
     #[test]
@@ -2778,7 +2849,7 @@ mod sort_plan_tests {
                 };
                 let in_range = |plan: &CoveredCountPlan, v: Bson, tail: Bson| {
                     let k = encode_key(v, tail);
-                    plan.ranges.iter().any(|(lo, hi)| k >= *lo && k < *hi)
+                    plan.ranges.iter().any(|(lo, hi)| *k >= *lo && *k < *hi)
                 };
                 // A descending `MinKey` tail starts with `!TAG_MIN_KEY == 0xFE`,
                 // exercising the tightest possible byte below `ABOVE_ANY_CONTINUATION (0xFF)`.

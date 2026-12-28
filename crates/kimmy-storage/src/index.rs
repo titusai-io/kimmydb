@@ -9,7 +9,10 @@
 //! The one exception is a unique index, which additionally enforces a
 //! constraint.
 
+use std::borrow::Cow;
+
 use bson::{Bson, Document};
+use kimmy_core::key_ranges::KeyRanges;
 use kimmy_core::{CollectionId, DocId, Error as CoreError, Stamp, keyenc, path};
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -1478,7 +1481,7 @@ pub(crate) fn visit_exact_keys_in_write<F>(
     txn: &crate::capture::Txn,
     coll: CollectionId,
     index_id: u32,
-    ranges: &[(Vec<u8>, Vec<u8>)],
+    ranges: &KeyRanges,
     after: Option<&[u8]>,
     visit: F,
 ) -> Result<()>
@@ -1489,23 +1492,70 @@ where
         return Ok(());
     }
     let table = open_walk_table_in(txn, tables::INDEX_ENTRIES, engine.walk(WalkScope::Request))?;
-    let mut effective: Vec<Vec<u8>> = Vec::with_capacity(ranges.len() + SENTINELS.len());
+    let mut held = Vec::with_capacity(SENTINELS.len());
     for sentinel in SENTINELS {
         if has_entries_at(&table, coll, index_id, sentinel)? {
-            effective.push(sentinel.to_vec());
+            held.push(sentinel);
         }
     }
-    effective.extend(
-        ranges.iter().map(
-            |(lower, _)| {
-                if lower.is_empty() { ABOVE_SENTINELS.to_vec() } else { lower.clone() }
-            },
-        ),
-    );
-    if effective.len() == 1 {
-        exact_one_run_in_write(&table, coll, index_id, &effective[0], after, visit)
+    let runs = Runs { sentinels: &held, ranges };
+    if runs.len() == 1 {
+        exact_one_run_in_write(&table, coll, index_id, &runs.at(0).0, after, visit)
     } else {
-        exact_merged_runs_in_write(&table, coll, index_id, &effective, after, visit)
+        exact_merged_runs_in_write(&table, coll, index_id, runs, after, visit)
+    }
+}
+
+/// The ranges a scan reads, in key order: the sentinel runs that hold anything, and then the
+/// planner's, whose lower ends are raised to [`ABOVE_SENTINELS`] where they are unbounded.
+///
+/// **A sentinel run is walked once, by its own range, and by no other.** A query range with an
+/// unbounded lower end arrives with an empty lower bound, which is the unkeyed key itself, so it
+/// used to walk that run again — and the multikey de-duplication skips empty keys, so nothing
+/// caught the repeat. Raising every query range fixes each walk at once rather than each walk
+/// separately, and it fixes the case that predates ADR-185 too: a document no index can key was
+/// already being counted twice.
+#[derive(Clone, Copy)]
+struct Runs<'t> {
+    sentinels: &'t [&'static [u8]],
+    ranges: &'t KeyRanges,
+}
+
+impl<'t> Runs<'t> {
+    fn len(self) -> usize {
+        self.sentinels.len() + self.ranges.len()
+    }
+
+    /// The bounds of the run at `i`, both inclusive.
+    fn at(self, i: usize) -> (Cow<'t, [u8]>, Cow<'t, [u8]>) {
+        match self.sentinels.get(i) {
+            Some(sentinel) => (Cow::Borrowed(*sentinel), Cow::Borrowed(*sentinel)),
+            None => {
+                let (lower, upper) = self.ranges.at(i - self.sentinels.len());
+                let lower = if lower.is_empty() { Cow::Borrowed(ABOVE_SENTINELS) } else { lower };
+                (lower, upper)
+            }
+        }
+    }
+
+    fn iter(self) -> impl DoubleEndedIterator<Item = (Cow<'t, [u8]>, Cow<'t, [u8]>)> {
+        (0..self.len()).map(move |i| self.at(i))
+    }
+
+    /// Whether `key` is the lower end of the run at `i`, which is not written out for it.
+    fn begins_at(self, i: usize, key: &[u8]) -> bool {
+        match self.sentinels.get(i) {
+            Some(sentinel) => key == *sentinel,
+            None => self.ranges.compare_lower(i - self.sentinels.len(), key).is_eq(),
+        }
+    }
+
+    /// Whether `key` is above the run at `i`, which is not written out for it.
+    fn ends_below(self, i: usize, key: &[u8]) -> bool {
+        match self.sentinels.get(i) {
+            Some(sentinel) => key > *sentinel,
+            None => self.ranges.compare_upper(i - self.sentinels.len(), key).is_gt(),
+        }
     }
 }
 
@@ -1547,7 +1597,7 @@ fn exact_merged_runs_in_write<F>(
     table: &WalkTable<'_, crate::capture::Table<'_, tables::IndexKey<'static>, ()>>,
     coll: CollectionId,
     index_id: u32,
-    keys: &[Vec<u8>],
+    probes: Runs<'_>,
     after: Option<&[u8]>,
     mut visit: F,
 ) -> Result<()>
@@ -1558,21 +1608,20 @@ where
     use std::collections::BinaryHeap;
     use std::ops::Bound;
 
-    let mut runs = Vec::with_capacity(keys.len());
-    for lower in keys {
+    let mut runs = Vec::with_capacity(probes.len());
+    for (lower, _) in probes.iter() {
         let start = match after {
-            Some(bound) => Bound::Excluded((coll.0, index_id, lower.as_slice(), bound)),
-            None => Bound::Included((coll.0, index_id, lower.as_slice(), [].as_slice())),
+            Some(bound) => Bound::Excluded((coll.0, index_id, &*lower, bound)),
+            None => Bound::Included((coll.0, index_id, &*lower, [].as_slice())),
         };
         runs.push(table.range((start, Bound::Unbounded))?);
     }
 
     let mut next = |i: usize| -> Result<Option<Vec<u8>>> {
-        let lower = keys[i].as_slice();
         match runs[i].next().transpose()? {
             Some((found, _)) => {
                 let (c, ix, k, doc_key) = found.value();
-                if c != coll.0 || ix != index_id || k != lower {
+                if c != coll.0 || ix != index_id || !probes.begins_at(i, k) {
                     return Ok(None);
                 }
                 Ok(Some(doc_key.to_vec()))
@@ -1582,7 +1631,7 @@ where
     };
 
     let mut heads = BinaryHeap::new();
-    for i in 0..keys.len() {
+    for i in 0..probes.len() {
         if let Some(key) = next(i)? {
             heads.push(Reverse((key, i)));
         }
@@ -3044,7 +3093,7 @@ pub struct IndexScan<'a> {
     pub index_id: u32,
     /// Inclusive `(lower, upper)` key ranges, in key order and disjoint: one
     /// for a plain plan, one per probe for a `$in` union.
-    pub ranges: &'a [(Vec<u8>, Vec<u8>)],
+    pub ranges: &'a KeyRanges,
     /// Whether the ranges intersect both ends of a range — sound only while
     /// the index is not multikey, so the flag is re-read in the scanning
     /// snapshot and the scan refused if it has flipped.
@@ -3065,7 +3114,7 @@ pub struct IndexScan<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct CoveredIndexScan<'a> {
     pub index_id: u32,
-    pub ranges: &'a [(Vec<u8>, Vec<u8>)],
+    pub ranges: &'a KeyRanges,
 }
 
 /// Hard cap on `skip + limit` for the inline covered exact-key `find` fast path
@@ -3239,7 +3288,7 @@ struct Walk<'t, F> {
     /// document-key order and hold each document once, exactly the shape of an
     /// exact probe — so every delivery below merges it as it would one more
     /// probe, and reads nothing extra when the run is empty.
-    ranges: &'t [(Vec<u8>, Vec<u8>)],
+    runs: Runs<'t>,
     outcome: IndexScanOutcome,
     /// Where the keys an inexact range holds are charged, if the caller budgets them (an
     /// aggregation's streamed source, which has no count to bound the set by).
@@ -3310,11 +3359,7 @@ where
         let DocumentKeys::Keyed { keys, .. } = document_keys(self.index, doc)? else {
             return Ok(false);
         };
-        let first = keys.iter().find(|k| {
-            self.ranges.iter().any(|(lower, upper)| {
-                k.as_slice() >= lower.as_slice() && k.as_slice() <= upper.as_slice()
-            })
-        });
+        let first = keys.iter().find(|k| self.runs.ranges.hold(k));
         Ok(first.is_some_and(|k| k.as_slice() == key))
     }
 
@@ -3324,18 +3369,18 @@ where
         use std::ops::Bound;
         self.outcome.passes = 1;
         let multikey = self.index.multikey;
-        for (lower, upper) in self.ranges {
+        for (lower, upper) in self.runs.iter() {
             let start = match after {
-                Some((ak, _)) if upper.as_slice() < ak => continue,
-                Some((ak, ad)) if lower.as_slice() <= ak => {
+                Some((ak, _)) if *upper < *ak => continue,
+                Some((ak, ad)) if *lower <= *ak => {
                     Bound::Excluded((self.coll.0, self.index.id, ak, ad))
                 }
-                _ => Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice())),
+                _ => Bound::Included((self.coll.0, self.index.id, &*lower, [].as_slice())),
             };
             for entry in self.entries.range((start, Bound::Unbounded))? {
                 let (found, _) = entry?;
                 let (c, i, k, doc_key) = found.value();
-                if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
+                if c != self.coll.0 || i != self.index.id || *k > *upper {
                     break;
                 }
                 self.read(k);
@@ -3361,18 +3406,18 @@ where
     fn in_reverse_index_order(&mut self, after: Option<(&[u8], &[u8])>) -> Result<()> {
         use std::ops::Bound;
         self.outcome.passes = 1;
-        for (lower, upper) in self.ranges.iter().rev() {
+        for (lower, upper) in self.runs.iter().rev() {
             let after_upper;
             let end = match after {
-                Some((ak, _)) if lower.as_slice() > ak => continue,
-                Some((ak, ad)) if upper.as_slice() >= ak => {
-                    if lower.as_slice() == ak && ad.is_empty() {
+                Some((ak, _)) if *lower > *ak => continue,
+                Some((ak, ad)) if *upper >= *ak => {
+                    if *lower == *ak && ad.is_empty() {
                         continue;
                     }
                     Bound::Excluded((self.coll.0, self.index.id, ak, ad))
                 }
                 _ => {
-                    after_upper = key_after(upper);
+                    after_upper = key_after(&upper);
                     Bound::Excluded((
                         self.coll.0,
                         self.index.id,
@@ -3381,8 +3426,7 @@ where
                     ))
                 }
             };
-            let start =
-                Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice()));
+            let start = Bound::Included((self.coll.0, self.index.id, &*lower, [].as_slice()));
             for entry in self.entries.range((start, end))?.rev() {
                 let (found, _) = entry?;
                 let (_, _, k, doc_key) = found.value();
@@ -3415,13 +3459,13 @@ where
         use std::ops::Bound;
         self.outcome.passes = 1;
         if reverse {
-            for (lower, upper) in self.ranges.iter().rev() {
-                let mut end_key = key_after(upper);
+            for (lower, upper) in self.runs.iter().rev() {
+                let mut end_key = key_after(&upper);
                 if let Some((ak, ad)) = after {
-                    if lower.as_slice() > ak {
+                    if *lower > *ak {
                         continue;
                     }
-                    if upper.as_slice() >= ak {
+                    if *upper >= *ak {
                         let after_ak = key_after(ak);
                         let tie_start = Bound::Excluded((self.coll.0, self.index.id, ak, ad));
                         let tie_end = Bound::Excluded((
@@ -3445,15 +3489,11 @@ where
                     }
                 }
                 loop {
-                    if lower.as_slice() >= end_key.as_slice() {
+                    if *lower >= *end_key {
                         break;
                     }
-                    let start = Bound::Included((
-                        self.coll.0,
-                        self.index.id,
-                        lower.as_slice(),
-                        [].as_slice(),
-                    ));
+                    let start =
+                        Bound::Included((self.coll.0, self.index.id, &*lower, [].as_slice()));
                     let end = Bound::Excluded((
                         self.coll.0,
                         self.index.id,
@@ -3492,14 +3532,14 @@ where
                 }
             }
         } else {
-            for (lower, upper) in self.ranges {
-                let mut start_key = lower.clone();
-                let after_upper = key_after(upper);
+            for (lower, upper) in self.runs.iter() {
+                let after_upper = key_after(&upper);
+                let mut start_key = lower.to_vec();
                 if let Some((ak, ad)) = after {
-                    if upper.as_slice() < ak {
+                    if *upper < *ak {
                         continue;
                     }
-                    if lower.as_slice() <= ak {
+                    if *lower <= *ak {
                         if !ad.is_empty() {
                             let tie_start =
                                 Bound::Included((self.coll.0, self.index.id, ak, [].as_slice()));
@@ -3574,15 +3614,15 @@ where
     fn one_run(&mut self, after: Option<&[u8]>) -> Result<()> {
         use std::ops::Bound;
         self.outcome.passes = 1;
-        let (lower, upper) = &self.ranges[0];
+        let (lower, upper) = self.runs.at(0);
         let start = match after {
-            Some(bound) => Bound::Excluded((self.coll.0, self.index.id, lower.as_slice(), bound)),
-            None => Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice())),
+            Some(bound) => Bound::Excluded((self.coll.0, self.index.id, &*lower, bound)),
+            None => Bound::Included((self.coll.0, self.index.id, &*lower, [].as_slice())),
         };
         for entry in self.entries.range((start, Bound::Unbounded))? {
             let (found, _) = entry?;
             let (c, i, k, doc_key) = found.value();
-            if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
+            if c != self.coll.0 || i != self.index.id || *k > *upper {
                 break;
             }
             self.read(k);
@@ -3607,24 +3647,23 @@ where
 
         self.outcome.passes = 1;
         let (coll, index_id) = (self.coll.0, self.index.id);
-        let mut runs = Vec::with_capacity(self.ranges.len());
-        for (lower, _) in self.ranges {
+        let probes = self.runs;
+        let mut runs = Vec::with_capacity(probes.len());
+        for (lower, _) in probes.iter() {
             let start = match after {
-                Some(bound) => Bound::Excluded((coll, index_id, lower.as_slice(), bound)),
-                None => Bound::Included((coll, index_id, lower.as_slice(), [].as_slice())),
+                Some(bound) => Bound::Excluded((coll, index_id, &*lower, bound)),
+                None => Bound::Included((coll, index_id, &*lower, [].as_slice())),
             };
             runs.push(self.entries.range((start, Bound::Unbounded))?);
         }
 
         // The next document key of run `i`, or `None` once it has left its
         // probe's range. Counted here, since this is where entries are read.
-        let ranges = self.ranges;
         let mut next = |i: usize, outcome: &mut IndexScanOutcome| -> Result<Option<Vec<u8>>> {
-            let upper = ranges[i].1.as_slice();
             match runs[i].next().transpose()? {
                 Some((found, _)) => {
                     let (c, ix, k, doc_key) = found.value();
-                    if c != coll || ix != index_id || k > upper {
+                    if c != coll || ix != index_id || probes.ends_below(i, k) {
                         return Ok(None);
                     }
                     outcome.entries += 1;
@@ -3638,7 +3677,7 @@ where
         };
 
         let mut heads = BinaryHeap::new();
-        for i in 0..ranges.len() {
+        for i in 0..probes.len() {
             if let Some(key) = next(i, &mut self.outcome)? {
                 heads.push(Reverse((key, i)));
             }
@@ -3691,13 +3730,12 @@ where
         loop {
             self.outcome.passes += 1;
             let mut best: BTreeSet<Vec<u8>> = BTreeSet::new();
-            for (lower, upper) in self.ranges {
-                let start =
-                    Bound::Included((self.coll.0, self.index.id, lower.as_slice(), [].as_slice()));
+            for (lower, upper) in self.runs.iter() {
+                let start = Bound::Included((self.coll.0, self.index.id, &*lower, [].as_slice()));
                 for entry in self.entries.range((start, Bound::Unbounded))? {
                     let (found, _) = entry?;
                     let (c, i, k, doc_key) = found.value();
-                    if c != self.coll.0 || i != self.index.id || k > upper.as_slice() {
+                    if c != self.coll.0 || i != self.index.id || *k > *upper {
                         break;
                     }
                     self.read(k);
@@ -3895,38 +3933,26 @@ impl crate::Engine {
         if scan.ranges.is_empty() {
             return Ok(Some(IndexScanOutcome::default()));
         }
-        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> =
-            Vec::with_capacity(scan.ranges.len() + SENTINELS.len());
         // **Each sentinel run is walked once, and only if it holds anything.**
         // An unkeyable document is a candidate for every query, because the
         // index has no key for it, and is rechecked against the full filter like
         // any other candidate. (Schema 4's undecidable run is not read: no
         // schema 5 store holds an entry in it, see `UNDECIDABLE`.)
+        let mut held = Vec::with_capacity(SENTINELS.len());
         if !is_index_order {
             for sentinel in SENTINELS {
                 if has_entries_at(&entries, coll.id, scan.index_id, sentinel)? {
-                    ranges.push((sentinel.to_vec(), sentinel.to_vec()));
+                    held.push(sentinel);
                 }
             }
         }
-        // **The unkeyed run is walked once, by the range above, and by no
-        // other.** A query range with an unbounded lower end arrives here with
-        // an empty lower bound, which is the unkeyed key itself, so it used to
-        // walk that run again — and the multikey de-duplication skips empty
-        // keys, so nothing caught the repeat. Raising every query range to
-        // `ABOVE_SENTINELS` fixes each walk at once rather than each walk
-        // separately, and it fixes the case that predates ADR-185 too: a
-        // document no index can key was already being counted twice.
-        ranges.extend(scan.ranges.iter().map(|(lower, upper)| {
-            let lower = if lower.is_empty() { ABOVE_SENTINELS.to_vec() } else { lower.clone() };
-            (lower, upper.clone())
-        }));
+        let runs = Runs { sentinels: &held, ranges: scan.ranges };
         let mut walk = Walk {
             coll: coll.id,
             index: &index,
             entries: &entries,
             docs: &docs,
-            ranges: &ranges,
+            runs,
             outcome: IndexScanOutcome::default(),
             hold,
             asked,
@@ -3943,7 +3969,7 @@ impl crate::Engine {
             CandidateOrder::IndexOrder { reverse, after, .. } => {
                 walk.in_index_order_flip_ties(reverse, after)?;
             }
-            CandidateOrder::ById { after, .. } if scan.exact && ranges.len() == 1 => {
+            CandidateOrder::ById { after, .. } if scan.exact && runs.len() == 1 => {
                 walk.one_run(after)?;
             }
             CandidateOrder::ById { after, .. } if scan.exact => walk.merged_runs(after)?,
@@ -4010,13 +4036,12 @@ impl crate::Engine {
             }
         }
         let mut total = 0usize;
-        for (lower, upper) in scan.ranges {
+        for (lower, upper) in scan.ranges.iter() {
             if lower >= upper {
                 continue;
             }
-            let start =
-                Bound::Included((coll.id.0, scan.index_id, lower.as_slice(), [].as_slice()));
-            let end = Bound::Excluded((coll.id.0, scan.index_id, upper.as_slice(), [].as_slice()));
+            let start = Bound::Included((coll.id.0, scan.index_id, &*lower, [].as_slice()));
+            let end = Bound::Excluded((coll.id.0, scan.index_id, &*upper, [].as_slice()));
             for entry in entries.range((start, end))? {
                 let _ = entry?;
                 total += 1;
@@ -5513,8 +5538,9 @@ mod tests {
         assert_eq!(plan.ranges.len(), 2);
 
         let mut candidates = std::collections::BTreeSet::new();
-        for (lower, upper) in &plan.ranges {
-            candidates.extend(engine.index_candidates(&coll, plan.index_id, lower, upper).unwrap());
+        for (lower, upper) in plan.ranges.iter() {
+            candidates
+                .extend(engine.index_candidates(&coll, plan.index_id, &lower, &upper).unwrap());
         }
         assert_eq!(candidates.len(), 2, "two probes, two candidates, eighteen never touched");
     }
@@ -5540,8 +5566,8 @@ mod tests {
             .index_candidates_unless_multikey(
                 &coll,
                 plan.index_id,
-                &plan.ranges[0].0,
-                &plan.ranges[0].1,
+                &plan.ranges.at(0).0,
+                &plan.ranges.at(0).1,
             )
             .unwrap()
             .expect("the index is not multikey");
@@ -5610,8 +5636,8 @@ mod tests {
             .index_candidates_unless_multikey(
                 &stale,
                 plan.index_id,
-                &plan.ranges[0].0,
-                &plan.ranges[0].1,
+                &plan.ranges.at(0).0,
+                &plan.ranges.at(0).1,
             )
             .unwrap();
         assert_eq!(checked, None, "a flipped flag must force a re-plan, not a narrow scan");
@@ -6099,8 +6125,9 @@ mod tests {
         // The union over the plan's ranges, exactly as `exec` performs it —
         // one range for a plain plan, several for a `$in`.
         let mut candidates = std::collections::BTreeSet::new();
-        for (lower, upper) in &plan.ranges {
-            candidates.extend(engine.index_candidates(coll, plan.index_id, lower, upper).unwrap());
+        for (lower, upper) in plan.ranges.iter() {
+            candidates
+                .extend(engine.index_candidates(coll, plan.index_id, &lower, &upper).unwrap());
         }
 
         let mut ids = Vec::new();
@@ -6253,8 +6280,8 @@ mod tests {
             .index_candidates_unless_multikey(
                 &coll,
                 plan.index_id,
-                &plan.ranges[0].0,
-                &plan.ranges[0].1,
+                &plan.ranges.at(0).0,
+                &plan.ranges.at(0).1,
             )
             .unwrap()
             .expect("not multikey");
@@ -6600,6 +6627,183 @@ mod tests {
             assert_eq!(engine.unkeyed_count(&coll, id).unwrap(), 0);
             assert!(entries_for(&engine, &coll, id).is_empty(), "a delete leaves no entry");
             assert_eq!(by_index(&engine, &coll, &doc! { "a": 1 }).unwrap(), Vec::<i64>::new());
+        }
+
+        /// A plan whose ranges share the equality before a `$in`, and the same plan with each
+        /// range written out: every delivery visits the same documents in the same order and
+        /// reads the same entries, from the start and past every position, and a count and a
+        /// write see the same.
+        #[test]
+        fn ranges_that_share_a_prefix_are_read_as_the_written_out_ones() {
+            let written = |plan: &kimmy_query::plan::IndexPlan| {
+                let ranges: Vec<_> = plan
+                    .ranges
+                    .iter()
+                    .map(|(lower, upper)| (lower.into_owned(), upper.into_owned()))
+                    .collect();
+                kimmy_query::plan::IndexPlan { ranges: ranges.into(), ..plan.clone() }
+            };
+            let all = |_: i64| true;
+            fn by_id(after: Option<&[u8]>, want: Option<usize>) -> CandidateOrder<'_> {
+                CandidateOrder::ById { after, want }
+            }
+            let mut visited = 0;
+            // With arrays and documents the index cannot key, and with neither: an index in
+            // order, and a count from the index alone, are for the second only.
+            for arrays in [true, false] {
+                let (engine, _, _dir) = engine();
+                for (name, fields) in [("ab", vec!["a", "b"]), ("abc", vec!["a", "b", "c"])] {
+                    let fields = fields
+                        .into_iter()
+                        .map(|f| match f {
+                            "b" => IndexField::descending(f),
+                            _ => IndexField::ascending(f),
+                        })
+                        .collect();
+                    engine.create_index("app", "docs", fields, false, Some(name.into())).unwrap();
+                }
+                let coll = engine.get_collection("app", "docs").unwrap();
+                for i in 0..60i64 {
+                    let b = match arrays && i % 4 == 0 {
+                        true => Bson::Array(vec![Bson::Int64(i % 5), Bson::Int64(i % 7)]),
+                        false => Bson::Int64(i % 5),
+                    };
+                    let a = ["x", "xx", "y"][i as usize % 3];
+                    engine.insert(&coll, doc! { "_id": i, "a": a, "b": b, "c": i % 2 }).unwrap();
+                }
+                if arrays {
+                    for i in 1..=3i64 {
+                        replicate(
+                            &engine,
+                            &coll,
+                            doc! { "_id": -i, "a": ["xx", "z"], "b": [2, i], "c": 1 },
+                        );
+                    }
+                }
+                let coll = engine.get_collection("app", "docs").unwrap();
+                for index in ["ab", "abc"] {
+                    let only = std::slice::from_ref(coll.index(index).unwrap());
+                    let query = doc! { "a": "xx", "b": { "$in": [4, 0, 2, 9, 2.0] } };
+                    let filter = kimmy_query::filter::parse(&query).unwrap();
+                    let shared = kimmy_query::plan::choose(&filter, only).unwrap();
+                    let whole = written(&shared);
+                    assert_eq!((shared.ranges.len(), shared.exact), (4, index == "ab"));
+                    assert_ne!(shared.ranges, whole.ranges, "the premise: held in another way");
+
+                    let same = |order: CandidateOrder<'_>, stop: usize| {
+                        let told = walk(&engine, &coll, &shared, order, all, stop);
+                        assert_eq!(told, walk(&engine, &coll, &whole, order, all, stop));
+                        told.0
+                    };
+                    let any = same(CandidateOrder::Any, usize::MAX);
+                    let ordered = same(by_id(None, None), usize::MAX);
+                    let mut sorted = any.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(sorted, ordered);
+                    let hits = by_scan(&engine, &coll, &query);
+                    assert!(hits.iter().all(|id| ordered.contains(id)), "{hits:?} in {ordered:?}");
+                    visited += ordered.len();
+                    for id in -4..61i64 {
+                        let after = keyenc::encode(&Bson::Int64(id)).unwrap();
+                        let rest = same(by_id(Some(&after), Some(3)), usize::MAX);
+                        assert_eq!(
+                            rest,
+                            ordered.iter().copied().filter(|i| *i > id).collect::<Vec<_>>()
+                        );
+                        same(by_id(Some(&after), Some(2)), 2);
+                    }
+
+                    // A write looks at the documents through the same ranges.
+                    let gathered = |plan: &kimmy_query::plan::IndexPlan| {
+                        struct Looks(std::cell::RefCell<Vec<i64>>);
+                        impl crate::ModifySpec for Looks {
+                            fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+                                self.0.borrow_mut().push(doc.get_i64("_id").unwrap());
+                                Ok(false)
+                            }
+                            fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+                                std::cmp::Ordering::Equal
+                            }
+                            fn apply(
+                                &self,
+                                _: &Document,
+                            ) -> std::result::Result<Option<Document>, String>
+                            {
+                                Ok(None)
+                            }
+                            fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+                                None
+                            }
+                        }
+                        let looks = Looks(Vec::new().into());
+                        let candidates = crate::Candidates::Index {
+                            index_id: plan.index_id,
+                            ranges: plan.ranges.clone(),
+                            both_bounds: false,
+                            exact: plan.exact,
+                        };
+                        engine.modify_where(&coll, &candidates, &looks, None).unwrap();
+                        looks.0.into_inner()
+                    };
+                    assert_eq!(gathered(&shared), ordered);
+                    assert_eq!(gathered(&whole), ordered);
+
+                    if arrays {
+                        continue;
+                    }
+                    let count = |ranges: &KeyRanges| {
+                        let scan = CoveredIndexScan { index_id: shared.index_id, ranges };
+                        engine.count_index_covered(&coll, &scan, crate::WalkScope::Request).unwrap()
+                    };
+                    assert_eq!(count(&shared.ranges), Some(hits.len()));
+                    assert_eq!(count(&whole.ranges), Some(hits.len()));
+
+                    let in_order = |plan: &kimmy_query::plan::IndexPlan,
+                                    order: CandidateOrder<'_>| {
+                        let scan = IndexScan {
+                            index_id: plan.index_id,
+                            ranges: &plan.ranges,
+                            both_bounds: false,
+                            exact: plan.exact,
+                        };
+                        let mut seen = Vec::new();
+                        engine
+                            .visit_index_candidates_keyed_versioned_held(
+                                &coll,
+                                &scan,
+                                order,
+                                crate::WalkScope::Request,
+                                ScanExtras::default(),
+                                |key, doc_key, _, _| {
+                                    seen.push((key.to_vec(), doc_key.to_vec()));
+                                    Ok(true)
+                                },
+                            )
+                            .unwrap()
+                            .expect("neither an array nor an unkeyed document");
+                        seen
+                    };
+                    for (reverse, tie_descending) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let whole_walk = in_order(
+                            &whole,
+                            CandidateOrder::IndexOrder { reverse, tie_descending, after: None },
+                        );
+                        assert_eq!(whole_walk.len(), hits.len());
+                        let past = |after: Option<(&[u8], &[u8])>| {
+                            let order =
+                                CandidateOrder::IndexOrder { reverse, tie_descending, after };
+                            in_order(&shared, order)
+                        };
+                        assert_eq!(past(None), whole_walk);
+                        for (at, (key, doc_key)) in whole_walk.iter().enumerate() {
+                            assert_eq!(past(Some((key, doc_key))), whole_walk[at + 1..]);
+                        }
+                    }
+                }
+            }
+            assert!(visited > 50, "the ranges hold documents: {visited}");
         }
 
         #[test]
@@ -7665,7 +7869,7 @@ mod clearing {
         // Exact inclusive bounds: [10..=30] must include score=30 (id 4) and exclude score=40 (id 6).
         let lo = keyenc::encode(&Bson::Int64(10)).unwrap();
         let hi = keyenc::encode(&Bson::Int64(30)).unwrap();
-        let ranges = vec![(lo, hi)];
+        let ranges = vec![(lo, hi)].into();
         let scan = IndexScan { index_id: idx.id, ranges: &ranges, both_bounds: true, exact: false };
 
         let run = |reverse: bool, tie_descending: bool, limit: usize| {
@@ -7715,7 +7919,7 @@ mod clearing {
 
         // Concurrent write makes `idx_a` multikey while caller still holds `stale`.
         engine.insert(&stale, doc! { "_id": 2i64, "a": [1i64, 2i64], "b": 3i64 }).unwrap();
-        let full = vec![(Vec::new(), vec![0xFF])];
+        let full = vec![(Vec::new(), vec![0xFF])].into();
         let scan_a =
             IndexScan { index_id: idx_a.id, ranges: &full, both_bounds: false, exact: false };
         let res = engine
@@ -7788,8 +7992,8 @@ mod clearing {
         let k40 = keyenc::encode(&Bson::Int64(40)).unwrap();
 
         // Test both a single contiguous range and a multi-range ($in-style) union.
-        let single_range = vec![(k10.clone(), k40.clone())];
-        let multi_range = vec![
+        let single_range = KeyRanges::from(vec![(k10.clone(), k40.clone())]);
+        let multi_range = KeyRanges::from(vec![
             (k10.clone(), {
                 let mut u = k10.clone();
                 u.push(0xFF);
@@ -7800,7 +8004,7 @@ mod clearing {
                 u.push(0xFF);
                 u
             }),
-        ];
+        ]);
 
         for ranges in [&single_range, &multi_range] {
             let scan = IndexScan { index_id: idx.id, ranges, both_bounds: false, exact: false };
@@ -7936,12 +8140,12 @@ mod clearing {
         k1_end.push(0xFF);
 
         // Single exact key probe: qty == 0 -> ids 0, 3, 6, 9 (4 docs).
-        let ranges = vec![(k0.clone(), k0_end.clone())];
+        let ranges = vec![(k0.clone(), k0_end.clone())].into();
         let scan = CoveredIndexScan { index_id: idx.id, ranges: &ranges };
         assert_eq!(engine.count_index_covered(&coll, &scan, WalkScope::Request).unwrap(), Some(4));
 
         // Disjoint multi-probe: qty in [0, 1] -> 4 + 3 = 7 docs.
-        let union = vec![(k0.clone(), k0_end.clone()), (k1.clone(), k1_end.clone())];
+        let union = vec![(k0.clone(), k0_end.clone()), (k1.clone(), k1_end.clone())].into();
         let scan_union = CoveredIndexScan { index_id: idx.id, ranges: &union };
         assert_eq!(
             engine.count_index_covered(&coll, &scan_union, WalkScope::Request).unwrap(),
@@ -7949,7 +8153,7 @@ mod clearing {
         );
 
         // Empty ranges -> 0.
-        let empty: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let empty = KeyRanges::default();
         let scan_empty = CoveredIndexScan { index_id: idx.id, ranges: &empty };
         assert_eq!(
             engine.count_index_covered(&coll, &scan_empty, WalkScope::Request).unwrap(),
@@ -7980,7 +8184,7 @@ mod clearing {
         let ka = keyenc::encode(&Bson::Int64(1)).unwrap();
         let mut ka_end = ka.clone();
         ka_end.push(0xFF);
-        let r2 = vec![(ka, ka_end)];
+        let r2 = vec![(ka, ka_end)].into();
         let scan2 = CoveredIndexScan { index_id: idx2.id, ranges: &r2 };
         assert_eq!(
             engine.count_index_covered(&coll2, &scan2, WalkScope::Request).unwrap(),

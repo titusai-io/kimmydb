@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 use bson::Document;
 use kimmy_core::effects::Effects;
+use kimmy_core::key_ranges::KeyRanges;
 use kimmy_core::{DocId, DocRecord, MergePolicy, OpKind, OplogEntry, Stamp};
 use redb::ReadableTable;
 
@@ -90,7 +91,7 @@ pub enum Candidates {
     /// The union of one index's key ranges, both bounds inclusive.
     Index {
         index_id: u32,
-        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        ranges: KeyRanges,
         /// Whether the ranges intersect *both* ends, which is only sound while
         /// the index is not multikey. Re-checked inside this transaction; a
         /// multikey index falls back to a collection scan rather than silently
@@ -1023,14 +1024,14 @@ impl Engine {
                     let hold = spec.key_hold();
                     let _given_back = GivesBack(hold);
                     let mut keys = Vec::new();
-                    for (lower, upper) in ranges {
+                    for (lower, upper) in ranges.iter() {
                         keys.extend(index::scan_range_in_write(
                             self,
                             txn,
                             coll.id,
                             *index_id,
-                            lower,
-                            Some(upper),
+                            &lower,
+                            Some(&upper),
                             index::Unkeyed::Include,
                             hold,
                         )?);
@@ -1510,7 +1511,7 @@ mod tests {
         .unwrap();
         let candidates = Candidates::Index {
             index_id: index.id,
-            ranges: vec![(probe.clone(), probe)],
+            ranges: vec![(probe.clone(), probe)].into(),
             both_bounds: false,
             exact: true,
         };
@@ -1546,7 +1547,7 @@ mod tests {
         .unwrap();
         let candidates = Candidates::Index {
             index_id: index.id,
-            ranges: vec![(probe.clone(), probe.clone())],
+            ranges: vec![(probe.clone(), probe.clone())].into(),
             both_bounds: false,
             exact: true,
         };
@@ -2739,7 +2740,7 @@ mod tests {
         };
         let candidates = Candidates::Index {
             index_id: coll.index("created_1").unwrap().id,
-            ranges: vec![(key(0), key(n.max(1) - 1))],
+            ranges: vec![(key(0), key(n.max(1) - 1))].into(),
             both_bounds: false,
             exact: false,
         };
@@ -3006,7 +3007,7 @@ mod tests {
         };
         let candidates = Candidates::Index {
             index_id: coll.index("ab").unwrap().id,
-            ranges: vec![(key(0), key(keyed.max(1) - 1))],
+            ranges: vec![(key(0), key(keyed.max(1) - 1))].into(),
             both_bounds: false,
             exact: false,
         };
@@ -3686,7 +3687,7 @@ mod tests {
         .unwrap();
         let candidates = Candidates::Index {
             index_id: index.id,
-            ranges: vec![(probe.clone(), probe)],
+            ranges: vec![(probe.clone(), probe)].into(),
             both_bounds: false,
             exact: true,
         };
@@ -3736,7 +3737,7 @@ mod tests {
         // across multiple chunks, seeking strictly past `after`, taking zero keys from KeyHold).
         let one = Candidates::Index {
             index_id: index.id,
-            ranges: vec![encode("open")],
+            ranges: vec![encode("open")].into(),
             both_bounds: false,
             exact: true,
         };
@@ -3755,8 +3756,12 @@ mod tests {
         let coll = engine.get_collection("app", "jobs").unwrap();
         let mut ranges = vec![encode("open"), encode("retry")];
         ranges.sort();
-        let union =
-            Candidates::Index { index_id: index.id, ranges, both_bounds: false, exact: true };
+        let union = Candidates::Index {
+            index_id: index.id,
+            ranges: ranges.into(),
+            both_bounds: false,
+            exact: true,
+        };
         let hold_union = KeyLog::new();
         let spec_union =
             Held { inner: Operators::new(doc! { "$inc": { "v": 10_i64 } }), hold: &hold_union };
@@ -3871,7 +3876,7 @@ mod tests {
         upper.push(0xFF);
         let candidates = Candidates::Index {
             index_id: index.id,
-            ranges: vec![(lower, upper)],
+            ranges: vec![(lower, upper)].into(),
             both_bounds: false,
             exact: true,
         };
@@ -3947,7 +3952,7 @@ mod tests {
         upper.push(0xFF);
         let candidates = Candidates::Index {
             index_id: index.id,
-            ranges: vec![(lower, upper)],
+            ranges: vec![(lower, upper)].into(),
             both_bounds: false,
             exact: true,
         };
@@ -4065,7 +4070,7 @@ mod tests {
             &txn,
             compound_coll.id,
             compound_idx.id,
-            &[(prefix.clone(), prefix_hi.clone())],
+            &vec![(prefix.clone(), prefix_hi.clone())].into(),
             None,
             |_| {
                 visited_single += 1;
@@ -4080,7 +4085,7 @@ mod tests {
             &txn,
             compound_coll.id,
             compound_idx.id,
-            &[(other_prefix, other_hi), (prefix, prefix_hi)],
+            &vec![(other_prefix, other_hi), (prefix, prefix_hi)].into(),
             None,
             |_| {
                 visited_merged += 1;
@@ -4126,7 +4131,7 @@ mod tests {
         // Single exact probe mutating the indexed field ("open" -> "closed") across chunks.
         let one = Candidates::Index {
             index_id: index.id,
-            ranges: vec![encode("open")],
+            ranges: vec![encode("open")].into(),
             both_bounds: false,
             exact: true,
         };
@@ -4159,8 +4164,12 @@ mod tests {
         let coll = engine.get_collection("app", "jobs").unwrap();
         let mut ranges = vec![encode("open"), encode("retry")];
         ranges.sort();
-        let union =
-            Candidates::Index { index_id: index.id, ranges, both_bounds: false, exact: true };
+        let union = Candidates::Index {
+            index_id: index.id,
+            ranges: ranges.into(),
+            both_bounds: false,
+            exact: true,
+        };
         let hold_union = KeyLog::new();
         let spec_union = Held {
             inner: Operators::new(doc! { "$set": { "status": "retry" }, "$inc": { "v": 1_i64 } }),

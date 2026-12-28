@@ -19,6 +19,7 @@ pub mod hlc;
 pub mod ids;
 pub mod index_meta;
 pub mod json_schema;
+pub mod key_ranges;
 pub mod keyenc;
 pub mod limits;
 pub mod matching;

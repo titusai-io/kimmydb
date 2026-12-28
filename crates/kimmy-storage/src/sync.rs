@@ -7724,8 +7724,8 @@ mod tests {
         let filter = kimmy_query::filter::parse(&doc! { "tags": "x", "cats": "q" }).unwrap();
         let plan = kimmy_query::plan::choose(&filter, &coll.indexes).expect("the index applies");
         let mut found = Vec::new();
-        for (lower, upper) in &plan.ranges {
-            for key in a.index_candidates(&coll, plan.index_id, lower, upper).unwrap() {
+        for (lower, upper) in plan.ranges.iter() {
+            for key in a.index_candidates(&coll, plan.index_id, &lower, &upper).unwrap() {
                 if let Some(d) = a.get_by_encoded_key(&coll, &key).unwrap()
                     && kimmy_query::filter::matches(&filter, &d).unwrap()
                 {

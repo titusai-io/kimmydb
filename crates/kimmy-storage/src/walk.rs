@@ -865,7 +865,7 @@ mod tests {
                 let index = c.index("by_n").unwrap();
                 let candidates = crate::Candidates::Index {
                     index_id: index.id,
-                    ranges: vec![(Vec::new(), vec![0xFF; 8])],
+                    ranges: vec![(Vec::new(), vec![0xFF; 8])].into(),
                     both_bounds: false,
                     exact: false,
                 };
@@ -879,7 +879,7 @@ mod tests {
                 hi.push(0xFF);
                 let candidates = crate::Candidates::Index {
                     index_id: index.id,
-                    ranges: vec![(k, hi)],
+                    ranges: vec![(k, hi)].into(),
                     both_bounds: false,
                     exact: true,
                 };
@@ -896,7 +896,7 @@ mod tests {
                 };
                 let candidates = crate::Candidates::Index {
                     index_id: index.id,
-                    ranges: vec![probe(2), probe(5), probe(8)],
+                    ranges: vec![probe(2), probe(5), probe(8)].into(),
                     both_bounds: false,
                     exact: true,
                 };
@@ -920,7 +920,7 @@ mod tests {
                 let index = c.index("by_n").unwrap();
                 let lo = kimmy_core::keyenc::encode(&bson::Bson::Int64(0)).unwrap();
                 let hi = kimmy_core::keyenc::encode(&bson::Bson::Int64(200)).unwrap();
-                let ranges = vec![(lo, hi)];
+                let ranges = vec![(lo, hi)].into();
                 let scan = crate::CoveredIndexScan { index_id: index.id, ranges: &ranges };
                 e.count_index_covered(c, &scan, WalkScope::Request).map(drop)
             }),
