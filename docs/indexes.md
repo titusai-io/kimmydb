@@ -262,7 +262,8 @@ Three shapes give an index no finite, exact set of keys for a document:
   compound index has a key for each element of an array, and each holds the document's other
   indexed fields whole. A document that a peer sends, or that is stored already, is keyed
   whatever its keys take. All the entries that one commit adds are limited as well, to 256 MiB for
-  what cannot be divided ([the HTTP reference](http-api.md));
+  what cannot be divided, and less on a member with less than 4 GiB of memory
+  ([the HTTP reference](http-api.md));
 - **a position beside a field of that name** (`ambiguous_position`) — an index path
   with a position (`a.0`) over an array that is that long or longer, one of whose
   direct elements is a document holding a field of that name (`{a: [{"0": 9}]}`): the

@@ -64,8 +64,15 @@ fn entry_bytes(keys: &[Vec<u8>], doc_key: &[u8]) -> usize {
     keys.iter().map(|key| key.len() + doc_key.len() + ENTRY_IDS_BYTES).sum()
 }
 
+/// What a client's request may add on this member in one commit: [`MAX_ENTRY_BYTES_OF_A_REQUEST`], and no
+/// more than a quarter of the memory that one write may take there (ADR-318). Until the commit is made
+/// the entries are in memory as keys, as pages and for the commit log.
+fn most_entry_bytes(engine: &crate::Engine) -> usize {
+    MAX_ENTRY_BYTES_OF_A_REQUEST.min(engine.memory_of_a_write() / 4)
+}
+
 /// The bytes of index entries that a client's request has asked for in one commit, held to
-/// [`MAX_ENTRY_BYTES_OF_A_REQUEST`]. A replicated write and a rewind are not counted: what a member has
+/// [`most_entry_bytes`]. A replicated write and a rewind are not counted: what a member has
 /// accepted is stored.
 #[derive(Default)]
 pub(crate) struct RequestEntries(usize);
@@ -75,18 +82,19 @@ impl RequestEntries {
         self.0
     }
 
-    fn add(&mut self, keys: &[Vec<u8>], doc_key: &[u8]) -> Result<()> {
+    fn add(&mut self, engine: &crate::Engine, keys: &[Vec<u8>], doc_key: &[u8]) -> Result<()> {
         self.0 = self.0.saturating_add(entry_bytes(keys, doc_key));
-        if self.0 <= MAX_ENTRY_BYTES_OF_A_REQUEST {
+        let max = most_entry_bytes(engine);
+        if self.0 <= max {
             return Ok(());
         }
         Err(StorageError::Core(CoreError::ValueTooLarge {
             what: "what this write would add to the indexes",
             bytes: self.0,
-            max: MAX_ENTRY_BYTES_OF_A_REQUEST,
+            max,
             limit: format!(
                 "{} MiB limit of index entries that one commit may add",
-                MAX_ENTRY_BYTES_OF_A_REQUEST / (1024 * 1024)
+                max / (1024 * 1024)
             ),
             remedy: "a compound index has an entry for each element of an array, and each holds \
                      the other fields whole: insert fewer documents in one request, or index fewer \
@@ -499,7 +507,7 @@ pub(crate) fn check_keyable(
             refuse_unkeyed(engine, index, doc)?
         };
         // The document's own key is not known for one that has no `_id` yet: the write counts it.
-        entries.add(&keys, &[])?;
+        entries.add(engine, &keys, &[])?;
     }
     Ok(())
 }
@@ -643,13 +651,13 @@ fn maintain_local(
         for index in &indexes {
             if !index.unique {
                 if refuse {
-                    entries.add(&refuse_unkeyed(engine, index, new)?, doc_key)?;
+                    entries.add(engine, &refuse_unkeyed(engine, index, new)?, doc_key)?;
                 }
                 continue;
             }
             let keys = unique_keys(refuse.then_some(engine), index, new)?;
             if refuse {
-                entries.add(&keys, doc_key)?;
+                entries.add(engine, &keys, doc_key)?;
             }
             for key in keys {
                 for holder in holders_of(&table, coll.id, index.id, &key, None)? {
@@ -797,7 +805,7 @@ pub(crate) fn plan_insert_indexes_with_wave(
                 ))));
             }
             DocumentKeys::Keyed { keys, multikey } => {
-                entries.add(&keys, doc_key)?;
+                entries.add(engine, &keys, doc_key)?;
                 if index.unique {
                     for key in &keys {
                         if let Some(wave) = wave_unique

@@ -103,8 +103,8 @@ pub enum Error {
         "to write the document would take about {memory} bytes of this member's memory for the merge state \
          that its collection's `field` policy keeps with it, over the {max} bytes that one write may take \
          here, which follow the memory the member has; the state holds each field by itself, so fewer \
-         fields, or an array in place of a map, make it smaller; a write that adds no field may take twice \
-         as much, and a delete is never refused"
+         fields, or an array in place of a map, make it smaller; a write that adds no field and no element \
+         of an array may take twice as much, and a delete is never refused"
     )]
     MergeStateMemory { memory: usize, max: usize },
 

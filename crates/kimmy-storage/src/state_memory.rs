@@ -10,8 +10,9 @@
 //! refused. The share follows the member's memory (`kimmyd` sets it to a quarter), because no one figure fits a member of
 //! 1 GB and one of 1 TB. One write has the writer at a time, so one share is all that writes take.
 //!
-//! A write that adds no field may take twice as much. The join of what two members wrote apart can be larger than either
-//! let a client make it, and a document that is over the share must not be closed to the writes that make it smaller. A
+//! A write that adds no field and no element of an array may take twice as much. The join of what two members wrote apart
+//! can be larger than either let a client make it, and a document that is over the share must not be closed to the writes
+//! that make it smaller. A
 //! delete decodes no field, and is held to nothing.
 //!
 //! What a peer sends is not held to this: no join may be refused.
@@ -68,10 +69,14 @@ impl crate::Engine {
         self.merge_state_memory.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// [`Self::set_merge_state_memory`], as it was set.
+    pub(crate) fn memory_of_a_write(&self) -> usize {
+        self.merge_state_memory.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// What a client's write to a `field` collection is held to, or `None` where no cap applies.
     pub(crate) fn held_to(&self) -> Option<StateMemory> {
-        let bytes = self.merge_state_memory.load(std::sync::atomic::Ordering::Relaxed);
-        self.caps_apply().then_some(StateMemory(bytes))
+        self.caps_apply().then_some(StateMemory(self.memory_of_a_write()))
     }
 
     /// Whether an insert of `doc`, `body` bytes of it, into a collection with the merge policy `field` would be refused
@@ -109,8 +114,8 @@ impl StateMemory {
         if at_most(before.state.len(), body) <= self.0 {
             return Ok(());
         }
-        let (memory, adds) = takes(before, next, body)?;
-        let may = if adds { self.0 } else { self.0.saturating_mul(2) };
+        let (memory, grows) = takes(before, next, body)?;
+        let may = if grows { self.0 } else { self.0.saturating_mul(2) };
         if memory > may {
             return Err(StorageError::Core(CoreError::MergeStateMemory { memory, max: self.0 }));
         }
@@ -123,7 +128,8 @@ pub(crate) fn at_most(state: usize, body: usize) -> usize {
     state.saturating_mul(ANY_STATE_BYTE).saturating_add(body.saturating_mul(ANY_BODY_BYTE))
 }
 
-/// What a write takes that is to leave `next`, `body` bytes of it, over `before`, and whether it adds a field.
+/// What a write takes that is to leave `next`, `body` bytes of it, over `before`, and whether it makes the document
+/// larger: by a field, or by an element of an array.
 pub(crate) fn takes(before: Before<'_>, next: &Document, body: usize) -> Result<(usize, bool)> {
     let mut extent = if before.state.is_empty() {
         Extent::default()
@@ -131,15 +137,21 @@ pub(crate) fn takes(before: Before<'_>, next: &Document, body: usize) -> Result<
         MergeState::extent_of(before.state)
             .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?
     };
-    let had = extent.cells;
+    let had = extent;
     add_fields(next, before.document, 1, &mut extent);
+    // The arrays of the document as it is; it has every field that it has.
+    let mut was = Extent::default();
+    if let Some(document) = before.document {
+        add_fields(document, Some(document), 1, &mut was);
+    }
+    let grows = extent.cells > had.cells || extent.items - had.items > was.items;
     let memory = CELL * extent.cells
         + NAME * extent.names
         + ITEM * extent.items
         + DOCUMENT * extent.documents
         + STATE_BYTE * before.state.len()
         + BODY_BYTE * body;
-    Ok((memory, extent.cells > had))
+    Ok((memory, grows))
 }
 
 /// Add to `extent` the fields of `doc` that `before` does not have, `depth` names deep, and the elements of its arrays.

@@ -137,6 +137,23 @@ fn a_document_over_its_share_takes_no_field_more_and_can_be_made_smaller_and_del
     }
 }
 
+/// An array over its share grows no more, and can be changed and made shorter.
+#[test]
+fn an_array_over_its_share_takes_no_element_more() {
+    let list = |f1: i32, elements: usize| {
+        doc! { "_id": 1i64, "f1": f1, "list": vec![doc! { "x": 1 }; elements] }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (e, c) = open(&dir);
+    e.insert(&c, list(1, 2_000)).unwrap();
+    let share = counted(&e, &c) * 2 / 3;
+    e.set_merge_state_memory(share);
+    assert_refused(e.replace(&c, &ID, list(1, 2_001), false), share);
+    for smaller in [list(2, 2_000), list(2, 1_999), list(3, 10)] {
+        assert!(e.replace(&c, &ID, smaller, false).unwrap().modified);
+    }
+}
+
 /// A document that is new to the member, alone and in a bulk, in both classes of durability.
 #[test]
 fn a_new_document_is_held_to_its_share() {
@@ -204,8 +221,8 @@ fn the_quick_look_is_never_under_the_count() {
         let mut document = shape;
         document.insert("_id", id);
         let body = bson::serialize_to_vec(&document).unwrap().len();
-        let (fresh, adds) = takes(Before::NONE, &document, body).unwrap();
-        assert!(adds && fresh <= at_most(0, body), "{n}: {fresh}");
+        let (fresh, grows) = takes(Before::NONE, &document, body).unwrap();
+        assert!(grows && fresh <= at_most(0, body), "{n}: {fresh}");
         e.insert(&c, document.clone()).unwrap();
         // Written again by a second write, so that each field has a stamp and a place of its own.
         document.insert("more", 1);
@@ -214,8 +231,8 @@ fn the_quick_look_is_never_under_the_count() {
         let state = entries.unwrap().entries.pop().unwrap().meta.unwrap();
         let before = Before { state: &state, document: Some(&document) };
         let body = bson::serialize_to_vec(&document).unwrap().len();
-        let (again, adds) = takes(before, &document, body).unwrap();
-        assert!(!adds && again <= at_most(state.len(), body), "{n}: {again}");
+        let (again, grows) = takes(before, &document, body).unwrap();
+        assert!(!grows && again <= at_most(state.len(), body), "{n}: {again}");
         let over = Before { state: &state, document: None };
         let (over, _) = takes(over, &document, body).unwrap();
         assert!(over <= at_most(state.len(), body), "{n}: {over}");
