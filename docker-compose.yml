@@ -48,11 +48,11 @@ x-kimmy-common: &kimmy-common
     KIMMY_SEEDS: dns:kimmy:7900
     KIMMY_LOG_LEVEL: ${KIMMY_LOG_LEVEL:-info}
   stop_grace_period: 30s
-  # A node takes the memory it may use from its container, and without a limit
-  # that is the whole machine: each of the three may then fill an eighth of the
-  # RAM with pages and an eighth with vector graphs (docs/operations.md, "The two
-  # caches"). Give them a limit on a machine that has other work to do.
-  # mem_limit: 2g
+  # A node works out its caches and the memory for aggregations from the limit of
+  # its container. Without one it would take the whole machine for its own, and so
+  # would the other two (docs/operations.md, "The two caches"). Raise it with
+  # KIMMY_MEM_LIMIT for more data; 2g gives the least sizes there are by default.
+  mem_limit: ${KIMMY_MEM_LIMIT:-2g}
 
 services:
   kimmy1:

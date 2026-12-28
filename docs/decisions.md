@@ -34251,7 +34251,7 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 
 **Status:** accepted, for 0.76.0. Amends [ADR-294](#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest) and [ADR-298](#adr-298--calibrated-exact-vs-hnsw-crossover-min_vectors_for-snapshot-compatible-simd-hnsw-distances-and-search-path-tuning) (the threads of a graph build), [ADR-241](#adr-241--the-hnsw-graph-is-built-by-hnsw_rs-035-and-linked-at-layer-0-a-snapshots-dump-is-checked-before-the-library-reads-it-and-a-filtered-walk-widens-with-its-filter) (where the linking starts) and [ADR-103](#adr-103--hnsw-graphs-are-built-off-the-lock-and-live-under-a-budget) (the default budget of the graph cache). Nothing changes in the store or the protocol.
 
-**Decision.** Three numbers were the same on every machine, and small because the machines were small that KimmyDB is built on. They now follow the machine:
+**Decision.** Three numbers were the same on every machine, and right only for small ones. They now follow the machine:
 
 1. **A graph build takes half of the processors.** Up to eight processors it is what it was, all but one and at most four threads. Below 500 vectors a build stays on one thread, so that its graph is the same each time.
 2. **`storage.cache_bytes` and `vector.index_cache.max_bytes`, unset, are an eighth each of the memory the process may use**, found as for the aggregation pool: the tightest limit of its cgroup and that one's parents, else the RAM. They are never less than before, 256 and 512 MiB. A value that is set always wins, also one that equals the old default. The startup log and `kimmyd check-config` say the values and where they came from.
