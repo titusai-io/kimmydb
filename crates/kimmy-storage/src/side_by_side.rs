@@ -3,17 +3,24 @@
 //! For what depends on one entry alone and touches no table: proving a peer's entry a fresh insert, and building again the
 //! merge state that a row leaves out. Nothing here waits for anything but the processor, and the threads end with the call.
 
-/// The most threads one call takes, its own among them: enough that a window's calculation is no longer what a pull waits
-/// for, and few enough to leave a node's processors to its clients.
-const THREADS: usize = 4;
+/// What one call takes at least, its own thread among them, where the processors are there: with fewer, a window's
+/// calculation is what a pull waits for.
+const THREADS_AT_LEAST: usize = 4;
 /// What makes a thread worth its start: at some 5 us an item, ten times what the start costs.
 const ITEMS_EACH: usize = 64;
 
 /// `one` of each of `items`, in their order.
 pub(crate) fn each<T: Sync, R: Send>(items: &[T], one: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    static PROCESSORS: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
-    on(items, one, THREADS.min(*PROCESSORS).min(items.len() / ITEMS_EACH))
+    static THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        threads(std::thread::available_parallelism().map_or(1, usize::from))
+    });
+    on(items, one, THREADS.min(items.len() / ITEMS_EACH))
+}
+
+/// The most threads one call takes on a node with so many processors: half of them, which leaves the others to its
+/// clients. It grows with the node, so that no size of machine is built in; what ends it is the length of a window.
+fn threads(processors: usize) -> usize {
+    (processors / 2).max(THREADS_AT_LEAST.min(processors))
 }
 
 fn on<T: Sync, R: Send>(items: &[T], one: impl Fn(&T) -> R + Sync, threads: usize) -> Vec<R> {
@@ -68,6 +75,14 @@ mod tests {
                 assert_eq!(calls.into_inner(), n);
             }
             assert_eq!(each(&items, |i| i * 3), expected);
+        }
+    }
+
+    #[test]
+    fn a_larger_node_uses_more_of_its_processors() {
+        let of = [(1, 1), (2, 2), (3, 3), (4, 4), (8, 4), (10, 5), (16, 8), (64, 32), (192, 96)];
+        for (processors, expected) in of {
+            assert_eq!(threads(processors), expected, "of {processors}");
         }
     }
 

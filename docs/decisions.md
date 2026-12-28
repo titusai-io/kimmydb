@@ -34179,7 +34179,7 @@ Everything else goes through the join as before. What follows the record is the 
 
 **Why it is the same.** The state of a fresh insert has one life, born at the entry's stamp, with every cell and the version vector at that stamp, and no delete, no counter and no loss record. The join of such a state into nothing is that state, and what it renders is the document. A floor below the stamp removes nothing of it. The clock bound asks for the newest write the state has seen, and that is the entry's own.
 
-**What depends on one entry alone is calculated side by side.** Two things are: the proof above, and on the member that serves a window the merge state that ADR-308 leaves out of a row. Each is shared by up to four threads, and by no more than there are processors, 64 entries or more for each. The proofs are made before the writer is taken, for at most 1 MiB of bodies ahead; the others are made as their entry's turn comes. The states are built as the rows of the window are read, whenever 1 MiB of bodies has come together, so that the window still ends at its time budget ([ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress)) however large its documents are. A window that is surely smaller than a frame is no longer serialized a first time only to find out how long it is.
+**What depends on one entry alone is calculated side by side.** Two things are: the proof above, and on the member that serves a window the merge state that ADR-308 leaves out of a row. Each is shared by up to half of the node's processors, or by four where that is more and they are there, with 64 entries or more for each thread. So a larger node does it faster, up to the 16 threads that a window of 1,024 entries has work for. The proofs are made before the writer is taken, for at most 1 MiB of bodies ahead; the others are made as their entry's turn comes. The states are built as the rows of the window are read, whenever 1 MiB of bodies has come together, so that the window still ends at its time budget ([ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress)) however large its documents are. A window that is surely smaller than a frame is no longer serialized a first time only to find out how long it is.
 
 **Why.** Under a bulk load the peers fell behind. One member took about 100,000 documents a second from its clients, and its peers applied about 9,000. Most of that time went into decoding the same state three times, joining it into nothing, rendering the document that had come with it, and proving twice that the outcome was the fresh insert it had been at the start.
 
@@ -34210,7 +34210,7 @@ After such loads the digests of all three members were equal, also where members
 
 **Costs.**
 - An entry whose state looks like a fresh insert's and that finds the document here pays for the proof and then for the join.
-- A window takes up to four processors for a few milliseconds, on the member that serves it and on the one that applies it.
+- A window takes half of the processors for a few milliseconds, or up to four on a node with fewer than eight, on the member that serves it and on the one that applies it.
 - The documents that are read ahead of the apply are held in memory until their turn: some 30 MB for 1 MiB of documents of many small values.
 
 ---
