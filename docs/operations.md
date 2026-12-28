@@ -497,7 +497,7 @@ to for a document of short fields in one map:
 Where 40 MiB is given, the limit of [ADR-311](decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused) on
 what a member can send is met first. Longer names and deeper paths make a field take more, and arrays make it less.
 
-- **A write that adds no field may take twice as much.** So a document that is over the quarter can still be changed. This
+- **A write that adds no field and no element of an array may take twice as much.** So a document that is over the quarter can still be changed. This
   happens when the members of a cluster do not have the same memory, or when a member is given less than before. Fields that
   are removed stay in the state. To let the document grow again, delete it and insert it anew.
 - **A delete is never refused.**

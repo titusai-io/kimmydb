@@ -99,6 +99,25 @@ fn a_document_is_held_to_the_entries_of_all_its_indexes_together() {
     }
 }
 
+/// A member with little memory has a lower limit: a quarter of what one write may take there.
+#[test]
+fn the_entries_of_one_commit_follow_the_memory_of_the_member() {
+    let elements = (MAX_ENTRY_BYTES_OF_A_REQUEST / TEXT / 4) as i32;
+    for combined in [true, false] {
+        let (engine, coll, _dir) = with_indexes(1);
+        set_combined(&engine, combined);
+        engine.set_merge_state_memory(MAX_ENTRY_BYTES_OF_A_REQUEST / 2);
+        let refused = engine.insert(&coll, wide(1, elements)).unwrap_err();
+        let StorageError::Core(CoreError::ValueTooLarge { max, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(max, MAX_ENTRY_BYTES_OF_A_REQUEST / 8);
+        engine.insert(&coll, wide(1, elements / 4)).unwrap();
+        engine.set_merge_state_memory(usize::MAX);
+        engine.insert(&coll, wide(2, elements)).unwrap();
+    }
+}
+
 struct Each(fn(&Document) -> Option<Document>);
 
 impl ModifySpec for Each {
