@@ -9,6 +9,7 @@
 //! places it leaves.
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use bson::{Bson, Document};
 use kimmy_core::{Error, Result, deadline};
@@ -150,7 +151,7 @@ impl Filled<'_> {
 struct Selection<'a> {
     path: &'a str,
     segments: Vec<&'a str>,
-    filters: &'a [ArrayFilter],
+    filters: &'a [Arc<ArrayFilter>],
     /// The element the filter matched, for a `$` segment.
     at: Option<&'a ArrayPosition>,
 }
@@ -272,7 +273,7 @@ fn step<'d>(value: Option<&'d Bson>, segment: &str) -> Option<&'d Bson> {
 }
 
 /// The filter that a `$[<identifier>]` segment names, and none for `$[]`.
-fn selector<'a>(segment: &str, filters: &'a [ArrayFilter]) -> Result<Option<&'a ArrayFilter>> {
+fn selector<'a>(segment: &str, filters: &'a [Arc<ArrayFilter>]) -> Result<Option<&'a ArrayFilter>> {
     let named = segment.strip_prefix("$[").and_then(|s| s.strip_suffix(']')).unwrap_or_default();
     if named.is_empty() {
         return Ok(None);
@@ -280,7 +281,7 @@ fn selector<'a>(segment: &str, filters: &'a [ArrayFilter]) -> Result<Option<&'a 
     filters
         .iter()
         .find(|f| f.identifier == named)
-        .map(Some)
+        .map(|f| Some(&**f))
         .ok_or_else(|| Error::InvalidUpdate(format!("no array filter for identifier {named:?}")))
 }
 

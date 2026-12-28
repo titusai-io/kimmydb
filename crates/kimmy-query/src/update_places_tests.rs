@@ -6,6 +6,7 @@
 //! here and asked beside the new one, over random documents and updates.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bson::{Bson, Document, doc};
 use kimmy_core::{Error, Result};
@@ -144,7 +145,7 @@ fn claim_concrete(
 
 fn expand_positional(
     path: &str,
-    filters: &[ArrayFilter],
+    filters: &[Arc<ArrayFilter>],
     doc: &Document,
     at: Option<&ArrayPosition>,
 ) -> Result<Vec<String>> {
@@ -157,7 +158,7 @@ fn expand_positional(
     Ok(out)
 }
 struct Expansion<'a> {
-    filters: &'a [ArrayFilter],
+    filters: &'a [Arc<ArrayFilter>],
     path: &'a str,
     at: Option<&'a ArrayPosition>,
     id: Option<&'a Bson>,
@@ -262,7 +263,7 @@ fn expand_into(
 // ---- the comparison ----
 
 /// The filters `x` and `y` of every operation, whether its path names them or not.
-fn array_filters() -> Vec<ArrayFilter> {
+fn array_filters() -> Vec<Arc<ArrayFilter>> {
     let update = parse_with_filters(
         &doc! { "$set": { "q.$[x].r.$[y]": 1 } },
         &[doc! { "x.a": { "$exists": true } }, doc! { "y": { "$ne": 1 } }],

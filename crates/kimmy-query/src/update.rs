@@ -12,7 +12,8 @@ use kimmy_core::limits::MAX_DOCUMENT_BYTES;
 use kimmy_core::matching::Listed;
 use kimmy_core::{DocId, Error, Result, deadline};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::aggregate::group_key;
 use crate::expr::{Expr, Holding};
@@ -39,8 +40,9 @@ pub struct Operation {
     pub kind: OpKind,
     /// The `arrayFilters` entries this path's `$[<identifier>]` segments name,
     /// resolved at parse time so that applying the operation needs nothing
-    /// but the document. Empty for a path with no named positional segment.
-    pub array_filters: Vec<ArrayFilter>,
+    /// but the document. Empty for a path with no named positional segment. Each is shared
+    /// with the other paths that name it: thousands of paths can name one long filter (ADR-320).
+    pub array_filters: Vec<Arc<ArrayFilter>>,
 }
 
 /// One entry of a request's `arrayFilters`: the identifier that `$[<identifier>]`
@@ -249,6 +251,8 @@ pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<
     }
 
     let filters = parse_array_filters(array_filters)?;
+    let named: HashMap<&str, &Arc<ArrayFilter>> =
+        filters.iter().map(|f| (f.identifier.as_str(), f)).collect();
     let mut used = BTreeSet::new();
 
     let mut operations = Vec::new();
@@ -286,14 +290,14 @@ pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<
             }
             let mut op_filters = Vec::new();
             for identifier in identifiers {
-                let Some(found) = filters.iter().find(|f| f.identifier == identifier) else {
+                let Some(found) = named.get(identifier.as_str()) else {
                     return Err(Error::InvalidUpdate(format!(
                         "the update path {target_path:?} uses identifier {identifier:?}, but \
                          arrayFilters has no filter for it"
                     )));
                 };
                 used.insert(identifier);
-                op_filters.push(found.clone());
+                op_filters.push(Arc::clone(found));
             }
             operations.push(Operation {
                 path: target_path.clone(),
@@ -463,9 +467,10 @@ fn check_identifier(identifier: &str) -> Result<()> {
 ///
 /// Their `$regex` conditions share one budget, the one a single filter has:
 /// every entry is held for the whole update.
-fn parse_array_filters(docs: &[Document]) -> Result<Vec<ArrayFilter>> {
+fn parse_array_filters(docs: &[Document]) -> Result<Vec<Arc<ArrayFilter>>> {
     let _budget = filter::RegexBudget::open();
-    let mut out: Vec<ArrayFilter> = Vec::new();
+    let mut out: Vec<Arc<ArrayFilter>> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
     for doc in docs {
         let mut identifier = None;
         let mut expressions = Vec::new();
@@ -502,13 +507,13 @@ fn parse_array_filters(docs: &[Document]) -> Result<Vec<ArrayFilter>> {
             )));
         };
         check_identifier(&identifier)?;
-        if out.iter().any(|f| f.identifier == identifier) {
+        if !named.insert(identifier.clone()) {
             return Err(Error::InvalidUpdate(format!(
                 "arrayFilters has more than one filter for identifier {identifier:?}"
             )));
         }
         let filter = filter::parse_with_vars(&stripped, std::slice::from_ref(&identifier))?;
-        out.push(ArrayFilter { identifier, filter });
+        out.push(Arc::new(ArrayFilter { identifier, filter }));
     }
     Ok(out)
 }
