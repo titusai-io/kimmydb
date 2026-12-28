@@ -181,9 +181,17 @@ would build a deeper value is refused with `400 bad_request`, whose message name
 would be too deep and the limit. A value can be built deeper than a document may be
 stored, so a stage can put a stored document inside another one; what is written is still
 held to the limits above. **A dotted path has at most 256 names** for the same reason,
-wherever a query or an update projects, computes, sorts or writes by one, and in the
-equality of a filter that an upsert makes its document from. One with more is refused with
-`400`, and so is a value that a path puts deeper than 256 levels.
+wherever a query or an update projects, computes, sorts or writes by one, where an
+expression or a stage reads one (`"$a.b"`, `$unwind`, `$unset`, `partitionByFields`), and in
+the equality of a filter that an upsert makes its document from. One with more is refused with
+`400`, and so is a value that a path puts deeper than 256 levels. The paths of a filter, of an
+index and of a join's `localField` and `foreignField` are not limited: nothing is made along
+them. So an index can be made on a path of 300 names, and a sort by that path is refused.
+
+**One value written to many places is counted at each.** A `$set` through `items.$[]`, and an
+`$addFields` or `$set` stage whose dotted name goes through an array, write their value to every
+element. What that makes of the document is counted before it is written, so a value that fits
+once and not a thousand times is refused with the same `413` as any document over the cap.
 
 **Login may be restricted to the host.** Under `auth.local.login =
 "loopback_only"`, `/v1/auth/login` and `/v1/auth/refresh` answer `403
