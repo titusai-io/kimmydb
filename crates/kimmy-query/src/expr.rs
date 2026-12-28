@@ -71,6 +71,7 @@
 mod arrayacc;
 mod dates;
 mod docops;
+pub(crate) mod held;
 mod math;
 pub(crate) mod random;
 pub(crate) mod sizes;
@@ -87,6 +88,7 @@ pub(crate) use sizes::{
 };
 
 pub(crate) use docops::{merge_budget, merge_into};
+pub(crate) use held::Holding;
 pub(crate) use random::unit as random_draw;
 
 use std::cmp::Ordering;
@@ -705,7 +707,7 @@ enum Frame<'a> {
 struct Needed<'a> {
     name: &'a str,
     expr: &'a Expr,
-    value: std::cell::OnceCell<Bson>,
+    value: std::cell::OnceCell<(Bson, Holding)>,
 }
 
 /// The size of a frame past which its names are kept in order and bisected, so
@@ -812,7 +814,7 @@ impl<'a> Scope<'a> {
     /// A variable bound by need: its value, evaluated on the first read in the
     /// scope around the `$let` (this frame's parent) and kept.
     fn need(&self, variable: &'a Needed<'a>) -> Result<&'a Bson> {
-        if let Some(value) = variable.value.get() {
+        if let Some((value, _)) = variable.value.get() {
             return Ok(value);
         }
         let enclosing = self.parent.expect("a `$let` frame has the scope around it");
@@ -827,7 +829,9 @@ impl<'a> Scope<'a> {
         let value = stacker::maybe_grow(NEEDED_RED_ZONE, NEEDED_STACK_SEGMENT, || {
             variable.expr.eval_in(enclosing)
         })?;
-        Ok(variable.value.get_or_init(|| value))
+        let mut held = Holding::default();
+        held.hold(&value)?;
+        Ok(&variable.value.get_or_init(|| (value, held)).0)
     }
 }
 
@@ -2149,10 +2153,14 @@ impl Expr {
             // value error like any other and may be held by `$and`/`$or`.
             Expr::Array(items) => {
                 let mut budget = ArrayBudget::new("the array literal", MAX_ARRAY_BYTES);
+                let mut held = Holding::default();
                 let mut out = Vec::with_capacity(items.len());
                 for e in items {
                     let value = e.eval_in(scope)?;
                     budget.add(&value)?;
+                    if !held::is_flat(&value) {
+                        held.hold_to(budget.bytes())?;
+                    }
                     out.push(value);
                 }
                 Ok(Bson::Array(out))
@@ -2188,7 +2196,10 @@ impl Expr {
                 match convert(&value, *to) {
                     Ok(converted) => Ok(converted),
                     Err(e) => match on_error {
-                        Some(fallback) => fallback.eval_in(scope),
+                        Some(fallback) => {
+                            drop(value);
+                            fallback.eval_in(scope)
+                        }
                         None => Err(e),
                     },
                 }
@@ -2213,10 +2224,7 @@ impl Expr {
                 eval_zip(inputs, *longest, defaults.as_deref(), scope)
             }
             Expr::Op(op, args) if op.is_lazy() => eval_lazy(*op, args, scope),
-            Expr::Op(op, args) => {
-                let values = args.iter().map(|a| a.eval_in(scope)).collect::<Result<Vec<_>>>()?;
-                eval_op(*op, &values)
-            }
+            Expr::Op(op, args) => eval_op(*op, &held::operands(args, scope)?),
         }
     }
 }
@@ -2486,6 +2494,8 @@ fn eval_filter(
     let Some(items) = iteration_input("$filter", input.eval_in(scope)?)? else {
         return Ok(Bson::Null);
     };
+    let mut held = Holding::default();
+    held.hold_all(&items)?;
     // A null limit means no limit, as in MongoDB. Zero or a negative number is
     // refused: neither can be what a caller meant, and an empty result would
     // look exactly like a condition nothing satisfied.
@@ -2525,6 +2535,8 @@ fn eval_map(input: &Expr, as_name: &str, body: &Expr, scope: &Scope<'_>) -> Resu
     let Some(items) = iteration_input("$map", input.eval_in(scope)?)? else {
         return Ok(Bson::Null);
     };
+    let (mut held, mut built) = (Holding::default(), Holding::default());
+    held.hold_all(&items)?;
     let mut out = Vec::with_capacity(items.len());
     let mut budget = ArrayBudget::new("the array $map builds", MAX_ARRAY_BYTES);
     for item in &items {
@@ -2532,6 +2544,9 @@ fn eval_map(input: &Expr, as_name: &str, body: &Expr, scope: &Scope<'_>) -> Resu
         let frame = [(as_name, item)];
         let mapped = body.eval_in(&scope.nested(&frame))?;
         budget.add(&mapped)?;
+        if !held::is_flat(&mapped) {
+            built.hold_to(budget.bytes())?;
+        }
         out.push(mapped);
     }
     Ok(Bson::Array(out))
@@ -2541,11 +2556,15 @@ fn eval_reduce(input: &Expr, initial: &Expr, body: &Expr, scope: &Scope<'_>) -> 
     let Some(items) = iteration_input("$reduce", input.eval_in(scope)?)? else {
         return Ok(Bson::Null);
     };
+    let mut held = Holding::default();
+    held.hold_all(&items)?;
     // The initial value is evaluated in the enclosing scope, once: it may not
     // refer to `$$this`, and there is no element for it to refer to.
     let mut acc = initial.eval_in(scope)?;
     for item in &items {
         deadline::tick()?;
+        let mut so_far = Holding::default();
+        so_far.hold(&acc)?;
         let frame = [("value", &acc), ("this", item)];
         let next = body.eval_in(&scope.nested(&frame))?;
         acc = next;
@@ -2606,7 +2625,8 @@ fn eval_zip(
 ) -> Result<Bson> {
     // Every input's type is checked before a null is honoured, so a non-array
     // is refused wherever it stands.
-    let values = inputs.iter().map(|e| e.eval_in(scope)).collect::<Result<Vec<_>>>()?;
+    let mut held = Holding::default();
+    let values = held.values(inputs, scope)?;
     // The rows are made from copies of every element of every input.
     charge_values(&values)?;
     let mut arrays = Vec::with_capacity(values.len());
@@ -2641,27 +2661,24 @@ fn eval_zip(
     // A shorter input's padding: its default, or null. Defaults are read in
     // the scope the `$zip` sits in, and only when `useLongestLength` is set.
     let padding = match defaults {
-        Some(exprs) if longest => exprs
-            .iter()
-            .map(|e| match e.eval_in(scope)? {
-                Bson::Undefined => Ok(Bson::Null),
-                v => Ok(v),
-            })
-            .collect::<Result<Vec<_>>>()?,
+        Some(exprs) if longest => {
+            let mut padding = held.values(exprs, scope)?;
+            for pad in &mut padding {
+                if matches!(pad, Bson::Undefined) {
+                    *pad = Bson::Null;
+                }
+            }
+            padding
+        }
         _ => vec![Bson::Null; arrays.len()],
     };
     let mut budget = ArrayBudget::new("the array $zip builds", MAX_ARRAY_BYTES);
     let mut out = Vec::with_capacity(rows);
     for i in 0..rows {
-        let row = Bson::Array(
-            arrays
-                .iter()
-                .zip(&padding)
-                .map(|(array, pad)| array.get(i).unwrap_or(pad).clone())
-                .collect(),
-        );
-        budget.add(&row)?;
-        out.push(row);
+        // Counted before it is made: every row past the end of an input holds its default.
+        let cells = || arrays.iter().zip(&padding).map(|(array, pad)| array.get(i).unwrap_or(pad));
+        budget.add_extent(sizes::Extent::of_array(cells()))?;
+        out.push(Bson::Array(cells().cloned().collect()));
     }
     Ok(Bson::Array(out))
 }
@@ -4065,10 +4082,14 @@ fn element_truth(op: Op, value: &Bson) -> Result<Bson> {
 /// (a `$reduce` whose body is `{v: "$$value"}`) at the level that is one too many.
 fn eval_object(fields: &[(String, Expr)], scope: &Scope<'_>, max: usize) -> Result<Bson> {
     let mut budget = DocBudget::new("the document an object literal builds", max);
+    let mut held = Holding::default();
     let mut out = Document::new();
     for (key, expr) in fields {
         if let Some(value) = expr.eval_field(scope)? {
             budget.set(key, None, &value)?;
+            if !held::is_flat(&value) {
+                held.hold_to(budget.bytes())?;
+            }
             out.insert(key.clone(), value);
         }
     }

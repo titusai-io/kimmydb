@@ -175,7 +175,7 @@ fn operand_values(operands: &[Expr], scope: &Scope<'_>) -> Result<Vec<Bson>> {
             Bson::Array(items) => items,
             other => vec![other],
         }),
-        many => many.iter().map(|e| e.eval_in(scope)).collect(),
+        many => super::held::operands(many, scope),
     }
 }
 

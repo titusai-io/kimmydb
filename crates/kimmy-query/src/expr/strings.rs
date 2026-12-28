@@ -22,7 +22,9 @@ use kimmy_core::deadline;
 use kimmy_core::regex::{RegexMatch, RegexPattern};
 use kimmy_core::{Error, Result};
 
-use super::{Declared, Expr, MAX_STRING_BYTES, Op, Scope, check_string_len_within, type_name};
+use super::{
+    Declared, Expr, Holding, MAX_STRING_BYTES, Op, Scope, check_string_len_within, type_name,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -149,6 +151,8 @@ impl StrExpr {
                 if nullish(&input) {
                     return Ok(Bson::Null);
                 }
+                let mut held = Holding::default();
+                held.hold(&input)?;
                 let Bson::String(input) = &input else {
                     return Err(Error::InvalidQuery(format!(
                         "{name} requires its input to be a string, got {} instead",
@@ -177,11 +181,12 @@ impl StrExpr {
             }
             StrExpr::Replace { all, input, find, replacement } => {
                 let name = if *all { "$replaceAll" } else { "$replaceOne" };
-                let values = [
-                    ("input", input.eval_in(scope)?),
-                    ("find", find.eval_in(scope)?),
-                    ("replacement", replacement.eval_in(scope)?),
-                ];
+                let mut held = Holding::default();
+                let mut values = ["input", "find", "replacement"].map(|what| (what, Bson::Null));
+                for (value, expr) in values.iter_mut().zip([input, find, replacement]) {
+                    value.1 = expr.eval_in(scope)?;
+                    held.hold(&value.1)?;
+                }
                 // Type errors come before the null answer, as the reference's do.
                 for (what, v) in &values {
                     if !nullish(v) && !matches!(v, Bson::String(_)) {
@@ -369,8 +374,11 @@ fn eval_regex(
         RegexKind::Find => Bson::Null,
         RegexKind::FindAll => Bson::Array(Vec::new()),
     };
+    let mut held = Holding::default();
     let input = input.eval_in(scope)?;
+    held.hold(&input)?;
     let regex = regex.eval_in(scope)?;
+    held.hold(&regex)?;
     let options = match options {
         Some(o) => o.eval_in(scope)?,
         None => Bson::Null,

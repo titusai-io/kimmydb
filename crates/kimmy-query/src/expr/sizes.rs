@@ -81,6 +81,11 @@ impl Extent {
         Extent { bytes, levels: inside + 1 }
     }
 
+    /// The array of `items`.
+    pub(crate) fn of_array<'a>(items: impl Iterator<Item = &'a Bson>) -> Self {
+        Self::of_container(items.enumerate().map(|(i, v)| (2 + digits(i), v)))
+    }
+
     /// The document `d`.
     pub(crate) fn of_document(d: &Document) -> Self {
         Self::of_container(d.iter().map(|(k, v)| (2usize.saturating_add(k.len()), v)))
@@ -156,7 +161,7 @@ pub(crate) fn extent(value: &Bson) -> Extent {
         }
         Bson::Document(d) => return Extent::of_document(d),
         Bson::Array(items) => {
-            return Extent::of_container(items.iter().enumerate().map(|(i, v)| (2 + digits(i), v)));
+            return Extent::of_array(items.iter());
         }
     })
 }

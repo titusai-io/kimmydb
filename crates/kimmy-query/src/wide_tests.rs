@@ -2,14 +2,16 @@
 //! elements, or copied beside each of them, took all the memory of the node before the document
 //! it was written into was measured. It is counted as often as it is written, before it is.
 //!
-//! What is refused here in a moment took from 7 to 100 GB.
+//! What is refused here in a moment took from 7 to 100 GB. The last part is about reading: one
+//! value of a document, copied for each operand that names it.
 
 use bson::{Bson, Document, doc};
 use kimmy_core::{Error, Result};
 use proptest::prelude::*;
 
 use crate::aggregate::{self, Limits, Writing, write_stage_path};
-use crate::expr::{document_bytes, extent};
+use crate::expr::held::{MAX_HELD_BYTES, held};
+use crate::expr::{Expr, Holding, document_bytes, extent};
 use crate::shape::{self, SortKey};
 use crate::update_pipeline::UpdatePipeline;
 
@@ -172,4 +174,170 @@ fn the_values_a_document_sorts_by_are_counted_together() {
     let sort: Document = (1..=70).map(|n| (vec!["n"; n].join("."), Bson::Int32(1))).collect();
     let err = run(&[doc! { "$sort": sort }], vec![doc.clone()]).unwrap_err();
     assert!(matches!(err, Error::ValueTooLarge { .. }), "{err:?}");
+}
+
+// ---- what an expression holds while it is evaluated ----
+
+/// The fields are 4 MiB each, so sixteen of them are over what may be held and ten are not.
+fn large() -> Document {
+    let text = "x".repeat(4 << 20);
+    doc! { "_id": 1, "s": &text, "v": [&text], "d": { "x": &text } }
+}
+
+/// Whether `expr` was refused for what it held. It holds nothing once it has ended.
+fn held_too_much(expr: impl Into<Bson>, input: &Document) -> bool {
+    let expr = expr.into();
+    let got = Expr::parse(&expr).unwrap().eval(input);
+    assert_eq!(held(), 0, "{expr}");
+    matches!(got, Err(Error::ValueTooLarge { what: "what the expression holds at once", bytes, max, .. })
+        if max == MAX_HELD_BYTES && bytes > max)
+}
+
+/// One request can name a field of a document as often as it has room for, and each name is a
+/// copy that is in hand until the operator has all of them.
+#[test]
+fn the_operands_of_an_expression_are_counted_together() {
+    let doc = large();
+    let vars = |n: usize| (0..n).map(|i| (format!("x{i}"), "$v".into())).collect::<Document>();
+    type Of<'a> = Box<dyn Fn(usize) -> Document + 'a>;
+    let cases: Vec<(&str, Of<'_>)> = vec![
+        ("$setUnion", Box::new(|n| doc! { "$size": { "$setUnion": vec!["$v"; n] } })),
+        ("$sum", Box::new(|n| doc! { "$sum": vec!["$v"; n] })),
+        ("$max", Box::new(|n| doc! { "$max": vec!["$d"; n] })),
+        ("$stdDevPop", Box::new(|n| doc! { "$stdDevPop": vec!["$s"; n] })),
+        ("$add", Box::new(|n| doc! { "$add": vec!["$v"; n] })),
+        ("$concat", Box::new(|n| doc! { "$concat": vec!["$s"; n] })),
+        ("$concatArrays", Box::new(|n| doc! { "$concatArrays": vec!["$v"; n] })),
+        ("$mergeObjects", Box::new(|n| doc! { "$mergeObjects": vec!["$$ROOT.d"; n] })),
+        ("$zip", Box::new(|n| doc! { "$zip": { "inputs": vec!["$v"; n] } })),
+        (
+            "the defaults of $zip",
+            Box::new(|n| {
+                let inputs = vec![Bson::Array(vec![]); n];
+                doc! { "$zip": { "inputs": inputs, "useLongestLength": true, "defaults": vec!["$v"; n] } }
+            }),
+        ),
+        (
+            "$let",
+            Box::new(|n| {
+                let read: Vec<Bson> =
+                    (0..n).map(|i| doc! { "$size": format!("$$x{i}") }.into()).collect();
+                doc! { "$let": { "vars": vars(n), "in": { "$add": read } } }
+            }),
+        ),
+    ];
+    for (name, of) in cases {
+        assert!(held_too_much(of(40), &doc), "{name}");
+        assert!(!held_too_much(of(10), &doc), "{name}");
+    }
+    // A variable that is not read is not evaluated, and one is evaluated once.
+    let read_one = doc! { "$let": { "vars": vars(400), "in": { "$add": vec![doc! { "$size": "$$x7" }; 400] } } };
+    assert!(!held_too_much(read_one, &doc));
+}
+
+/// Each expression holds one value while it evaluates the one inside it. The frames of a debug
+/// build are large, and this is about the values.
+#[test]
+fn what_expressions_inside_each_other_hold_is_counted_together() {
+    let stack = std::thread::Builder::new().stack_size(64 << 20);
+    stack.spawn(hold_inside_each_other).unwrap().join().unwrap();
+}
+
+fn hold_inside_each_other() {
+    let doc = large();
+    let nested = |of: &dyn Fn(Bson) -> Document, leaf: Bson, n: usize| {
+        (0..n).fold(leaf, |inside, _| of(inside).into())
+    };
+    let one = Bson::Int32(1);
+    type Around = fn(Bson) -> Document;
+    let cases: [(&str, Bson, Around); 15] = [
+        ("an operand", one.clone(), |x| doc! { "$max": ["$s", x] }),
+        ("an accumulator's", one.clone(), |x| doc! { "$sum": ["$v", x] }),
+        ("an array", one.clone(), |x| doc! { "$size": [["$s", x]] }),
+        ("a document", one.clone(), |x| doc! { "$type": { "a": "$s", "b": x } }),
+        ("$let", one.clone(), |x| {
+            doc! { "$let": { "vars": { "y": "$v" }, "in": { "$add": [{ "$size": "$$y" }, x] } } }
+        }),
+        ("$map", one.clone(), |x| doc! { "$size": { "$map": { "input": "$v", "in": x } } }),
+        ("what $map has built", one.clone(), |x| {
+            let either = doc! { "$cond": [{ "$eq": ["$$this", 1] }, "$s", x] };
+            doc! { "$size": { "$map": { "input": [1, 2], "in": either } } }
+        }),
+        ("$filter", one.clone(), |x| doc! { "$size": { "$filter": { "input": "$v", "cond": x } } }),
+        ("$reduce", one.clone(), |x| {
+            doc! { "$reduce": { "input": "$v", "initialValue": 0, "in": x } }
+        }),
+        ("the value of $reduce", one.clone(), |x| {
+            doc! { "$reduce": { "input": [1], "initialValue": "$s", "in": x } }
+        }),
+        ("$setField", one.clone(), |x| {
+            doc! { "$type": { "$setField": { "field": "q", "input": "$d", "value": x } } }
+        }),
+        ("$replaceAll", "z".into(), |x| {
+            doc! { "$replaceAll": { "input": "$s", "find": "y", "replacement": x } }
+        }),
+        ("$regexMatch", one.clone(), |x| {
+            doc! { "$regexMatch": { "input": "$s", "regex": { "$cond": [x, "a", "b"] } } }
+        }),
+        ("$dateToString", "UTC".into(), |x| {
+            doc! { "$dateToString": { "date": "$v", "timezone": x } }
+        }),
+        ("$dateFromString", one.clone(), |x| {
+            doc! { "$dateFromString": { "dateString": "$s", "onError": x } }
+        }),
+    ];
+    for (name, leaf, around) in cases {
+        assert!(held_too_much(nested(&around, leaf.clone(), 30), &doc), "{name}");
+        assert!(!held_too_much(nested(&around, leaf, 10), &doc), "{name}");
+    }
+    // One that has done with a value before it goes on holds none.
+    let around: Around = |x| doc! { "$convert": { "input": "$v", "to": "int", "onError": x } };
+    assert!(!held_too_much(nested(&around, one.clone(), 30), &doc));
+    let around: Around =
+        |x| doc! { "$ifNull": [{ "$cond": [{ "$size": "$v" }, Bson::Null, 1] }, x] };
+    assert!(!held_too_much(nested(&around, one, 30), &doc));
+}
+
+/// The variables of a `$lookup` are held for its whole sub-pipeline, and what its expressions
+/// hold is counted with them.
+#[test]
+fn the_variables_of_a_lookup_are_counted_with_what_reads_them() {
+    let doc = large();
+    let vars = |n: usize| -> Vec<(String, Expr)> {
+        (0..n).map(|i| (format!("x{i}"), Expr::parse(&"$v".into()).unwrap())).collect()
+    };
+    let refused = aggregate::bind_let(&vars(40), &doc, &[]).unwrap_err();
+    assert!(matches!(refused, Error::ValueTooLarge { .. }), "{refused:?}");
+    assert_eq!(held(), 0);
+    let bound = aggregate::bind_let(&vars(10), &doc, &[]).unwrap();
+    assert!(held() > 40 << 20);
+    let sum = |n: usize| Expr::parse(&doc! { "$sum": vec!["$v"; n] }.into()).unwrap().eval(&doc);
+    assert!(sum(10).is_err());
+    drop(bound);
+    assert_eq!(held(), 0);
+    sum(10).unwrap();
+}
+
+#[test]
+fn what_is_held_is_given_back() {
+    let mut a = Holding::default();
+    a.hold_to(MAX_HELD_BYTES - 10).unwrap();
+    {
+        let mut b = Holding::default();
+        b.hold(&"x".repeat(5).into()).unwrap();
+        assert_eq!(held(), MAX_HELD_BYTES);
+        // Refused, and nothing is counted for it.
+        b.hold(&"".into()).unwrap_err();
+        assert_eq!(held(), MAX_HELD_BYTES);
+        // What is counted already is not counted again.
+        a.hold_to(MAX_HELD_BYTES - 10).unwrap();
+        a.hold_to(100).unwrap();
+        assert_eq!(held(), 110);
+    }
+    assert_eq!(held(), 100);
+    // A number is not worth the count.
+    a.hold(&1.into()).unwrap();
+    assert_eq!(held(), 100);
+    drop(a);
+    assert_eq!(held(), 0);
 }

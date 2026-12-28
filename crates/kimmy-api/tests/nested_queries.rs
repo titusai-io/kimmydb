@@ -380,7 +380,7 @@ fn a_path_of_digits_over_arrays_in_arrays_is_answered_at_once() {
         // A stored one, a write that finds it by such a path, and the write after that.
         let tall = json!({"_id": "t", "a": tower(json!(1), 48)});
         let (status, answer) = server.post("docs", &tall).await;
-        assert_eq!(status, 201, "{answer}");
+        assert_eq!(status, 200, "{answer}");
         for (value, matched) in [(7, 0), (1, 1)] {
             let filter = json!({"_id": "t", zeros(95): value});
             let update = json!({"filter": filter, "update": {"$set": {"z": 1}}});
@@ -388,8 +388,11 @@ fn a_path_of_digits_over_arrays_in_arrays_is_answered_at_once() {
             assert_eq!(status, 200, "{answer}");
             assert!(answer.contains(&format!("\"matched\":{matched}")), "{answer}");
         }
+        // It held the writer of the node, whatever the collection.
+        let (status, answer) = server.send("POST", "collections", &json!({"name": "other"})).await;
+        assert!((200..300).contains(&status), "{answer}");
         let (status, answer) = server.send("POST", "coll/other/docs", &json!({"_id": 1})).await;
-        assert_eq!(status, 201, "{answer}");
+        assert_eq!(status, 200, "{answer}");
     });
 }
 
@@ -420,7 +423,7 @@ fn a_watch_filter_of_digits_over_arrays_in_arrays_is_answered_at_once() {
         for (id, leaf) in [("other", 7), ("found", 1)] {
             let tall = json!({"_id": id, "a": tower(json!(leaf), 48)});
             let (status, answer) = server.post("docs", &tall).await;
-            assert_eq!(status, 201, "{answer}");
+            assert_eq!(status, 200, "{answer}");
         }
         until("found").await;
         assert!(!String::from_utf8_lossy(&said).contains("other"));
@@ -517,7 +520,7 @@ fn a_value_written_to_every_element_of_an_array_is_refused_before_it_is() {
             let at = |route: &str| format!("coll/{policy}/{route}");
             for doc in [&json!({"_id": "l", "l": objects}), &arrays] {
                 let (status, answer) = server.send("POST", &at("docs"), doc).await;
-                assert_eq!(status, 201, "{answer}");
+                assert_eq!(status, 200, "{answer}");
             }
             for (name, id, update) in [
                 ("$[]", "l", json!({"$set": {"l.$[].x": big}})),
@@ -546,21 +549,82 @@ fn a_value_written_to_every_element_of_an_array_is_refused_before_it_is() {
         }
 
         // A field beside an array: in the order of a sort, and in the keys of an index.
+        for name in ["s", "w"] {
+            let (status, answer) = server.send("POST", "collections", &json!({"name": name})).await;
+            assert!((200..300).contains(&status), "{answer}");
+        }
         let rows: Vec<Value> = (0..20_000).map(|n| json!({"x": n % 7, "y": n})).collect();
         let sorted = json!({"_id": "s", "a": rows, "b": big});
         let (status, answer) = server.send("POST", "coll/s/docs", &sorted).await;
-        assert_eq!(status, 201, "{answer}");
+        assert_eq!(status, 200, "{answer}");
         let find =
             json!({"filter": {}, "sort": {"a.x": 1, "a.y": 1, "b": 1}, "projection": {"_id": 1}});
         let (status, answer) = server.send("POST", "coll/s/find", &find).await;
         assert_eq!(status, 200, "{answer}");
         let wide = json!({"_id": "w", "a": (0..900).collect::<Vec<i32>>(), "b": big});
         let (status, answer) = server.send("POST", "coll/w/docs", &wide).await;
-        assert_eq!(status, 201, "{answer}");
+        assert_eq!(status, 200, "{answer}");
         let index = json!({"fields": [{"path": "b"}, {"path": "a"}]});
         let (status, answer) = server.send("POST", "coll/w/indexes", &index).await;
         assert_eq!(status, 400, "{answer}");
         assert!(answer.contains("901 entries would take"), "{answer}");
         alive("an index").await;
+    });
+}
+
+/// One value read as often as a request names it: each time is a copy, and an operator has all of
+/// its operands before it begins. These are 5 GB, from requests of 6 KB and less.
+#[test]
+fn a_value_read_by_hundreds_of_operands_is_refused_before_it_is() {
+    in_a_child("a_value_read_by_hundreds_of_operands_is_refused_before_it_is", async {
+        let server = Server::start().await;
+        let ten_times = json!({"$set": {"s": {"$concat": vec!["$s"; 10]}}});
+        let mut large = vec![json!({"$set": {"s": "x".repeat(1000)}})];
+        large.extend(vec![ten_times; 4]);
+        let after = |stages: &[Value]| Value::from([&large[..], stages].concat());
+        let named = |value: Value| -> Value {
+            (0..500)
+                .map(|n| (format!("x{n}"), value.clone()))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let read: Vec<Value> =
+            (0..500).map(|n| json!({"$strLenBytes": format!("$$x{n}")})).collect();
+        let one = json!({"$project": {"n": 1}});
+        for (name, stage) in [
+            ("$max", json!({"$project": {"n": {"$max": vec!["$s"; 500]}}})),
+            (
+                "$eq in $match",
+                json!({"$match": {"$expr": {"$eq": [1, {"$sum": vec!["$s"; 500]}]}}}),
+            ),
+            (
+                "$let",
+                json!({"$project": {"n": {"$let": {"vars": named("$s".into()), "in": {"$add": read}}}}}),
+            ),
+            (
+                "the let of a $lookup",
+                json!({"$lookup": {"from": "b", "let": named("$s".into()), "pipeline": [], "as": "j"}}),
+            ),
+            ("$fill", json!({"$fill": {"output": named(json!({"value": "$s"}))}})),
+        ] {
+            let (status, answer) = server.aggregate(after(&[stage, one.clone()])).await;
+            let answer = &answer[..answer.len().min(500)];
+            assert_eq!(status, 413, "{name}: {answer}");
+            assert!(answer.contains("\"error\":\"answer_too_large\""), "{name}: {answer}");
+            let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
+            assert_eq!(status, 200, "after {name}: {answer}");
+        }
+        // Outside an aggregation the value is made for each operand.
+        let range = json!({"$range": [0, 1_000_000]});
+        let sum = json!({"$sum": vec![range; 200]});
+        let find = json!({"filter": {"$expr": {"$gt": [sum, 1]}}});
+        let update = json!({"filter": {"_id": 1}, "update": [{"$set": {"n": sum}}]});
+        for (route, body) in [("find", find), ("update", update)] {
+            let (status, answer) = server.post(route, &body).await;
+            assert_eq!(status, 413, "{route}: {answer}");
+            assert!(answer.contains("64 MiB limit of an expression"), "{route}: {answer}");
+        }
+        let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
+        assert_eq!(status, 200, "{answer}");
     });
 }

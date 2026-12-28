@@ -69,7 +69,7 @@ use kimmy_core::{Error, Result, path};
 
 use crate::budget::{Lease, input_of, output_of};
 use crate::deadline::{self, Ticker};
-use crate::expr::{Binding, Expr, Mean, Scope, Total, type_name};
+use crate::expr::{Binding, Expr, Holding, Mean, Scope, Total, type_name};
 use crate::filter::{self, Filter};
 use crate::shape::{self, ID_FIELD, Projection, SortKey};
 use crate::stages;
@@ -2338,9 +2338,32 @@ pub fn bind_let(
     vars: &[(String, Expr)],
     doc: &Document,
     outer: &[Binding<'_>],
-) -> Result<Vec<(String, Bson)>> {
+) -> Result<LetValues> {
     let scope = Scope::with_bindings(doc, outer);
-    vars.iter().map(|(name, expr)| Ok((name.clone(), expr.eval_in(&scope)?))).collect()
+    let mut held = Holding::default();
+    let mut values = Vec::with_capacity(vars.len());
+    for (name, expr) in vars {
+        let value = expr.eval_in(&scope)?;
+        held.hold(&value)?;
+        values.push((name.clone(), value));
+    }
+    Ok(LetValues { values, _held: held })
+}
+
+/// The values of a `$lookup`'s `let` for one input document ([`bind_let`]), with their names.
+/// They count to what the expressions of the sub-pipeline hold until this is dropped.
+#[derive(Debug)]
+pub struct LetValues {
+    values: Vec<(String, Bson)>,
+    _held: Holding,
+}
+
+impl std::ops::Deref for LetValues {
+    type Target = [(String, Bson)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
 }
 
 /// The single value at a **field path** — a stage option that names a field,
