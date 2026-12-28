@@ -28,7 +28,7 @@ use regex_automata::util::primitives::StateID;
 use regex_automata::{Anchored, Input, MatchKind, Span};
 use regex_syntax::hir::Hir;
 
-use super::REGEX_CACHE_LIMIT_BYTES;
+use super::{REGEX_CACHE_LIMIT_BYTES, program};
 use crate::deadline;
 use crate::error::{Error, Result};
 
@@ -56,17 +56,20 @@ fn broken(what: impl std::fmt::Display) -> Error {
 }
 
 impl Stepped {
-    /// Compile the programs of `hir`, which the engine has compiled within its limits.
-    pub(super) fn new(hir: &Hir) -> Result<Self> {
+    /// Compile the programs of `hir`, which the engine has compiled within its limits, with what
+    /// [`Self::groups`] needs if the pattern is `grouped`.
+    pub(super) fn new(hir: &Hir, grouped: bool) -> Result<Self> {
         let compile = |back: bool| {
-            let captures = if back { WhichCaptures::None } else { WhichCaptures::All };
             Compiler::new()
-                .configure(NFA::config().utf8(true).reverse(back).which_captures(captures))
+                .configure(
+                    NFA::config().utf8(true).reverse(back).which_captures(WhichCaptures::None),
+                )
                 .build_from_hir(hir)
                 .map_err(broken)
         };
         let starts = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, hir);
-        Ok(Self { forward: compile(false)?, back: compile(true)?, starts })
+        let forward = if grouped { program(hir)? } else { compile(false)? };
+        Ok(Self { forward, back: compile(true)?, starts })
     }
 
     /// A place at or after `from` that no match starts before, or none if there is no match.

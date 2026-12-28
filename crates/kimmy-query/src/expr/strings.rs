@@ -337,8 +337,16 @@ fn resolve(kind: RegexKind, regex: &Bson, options: &Bson) -> Result<Option<(Stri
 
 fn constant_pattern(kind: RegexKind, regex: &Bson, options: &Bson) -> Result<Option<RegexPattern>> {
     resolve(kind, regex, options)?
-        .map(|(pattern, flags)| RegexPattern::new(&pattern, &flags))
+        .map(|(pattern, flags)| compile_pattern(kind, &pattern, &flags))
         .transpose()
+}
+
+/// `$regexMatch` asks for no groups.
+fn compile_pattern(kind: RegexKind, pattern: &str, flags: &str) -> Result<RegexPattern> {
+    match kind {
+        RegexKind::Match => RegexPattern::new(pattern, flags),
+        RegexKind::Find | RegexKind::FindAll => RegexPattern::with_groups(pattern, flags),
+    }
 }
 
 thread_local! {
@@ -348,13 +356,17 @@ thread_local! {
     static LAST_PATTERN: RefCell<Option<RegexPattern>> = const { RefCell::new(None) };
 }
 
-fn dynamic_pattern(pattern: &str, flags: &str) -> Result<RegexPattern> {
+fn dynamic_pattern(kind: RegexKind, pattern: &str, flags: &str) -> Result<RegexPattern> {
+    let grouped = kind != RegexKind::Match;
     LAST_PATTERN.with(|last| {
         let mut last = last.borrow_mut();
-        if let Some(p) = last.as_ref().filter(|p| p.pattern() == pattern && p.options() == flags) {
+        let same = |p: &&RegexPattern| {
+            p.pattern() == pattern && p.options() == flags && p.has_groups() == grouped
+        };
+        if let Some(p) = last.as_ref().filter(same) {
             return Ok(p.clone());
         }
-        let compiled = RegexPattern::new(pattern, flags)?;
+        let compiled = compile_pattern(kind, pattern, flags)?;
         *last = Some(compiled.clone());
         Ok(compiled)
     })
@@ -398,27 +410,56 @@ fn eval_regex(
     let pattern = match compiled {
         Some(p) => p,
         None => {
-            owned = dynamic_pattern(&pattern, &flags)?;
+            owned = dynamic_pattern(kind, &pattern, &flags)?;
             &owned
         }
     };
+    let _tables = hold_tables(pattern)?;
     // The text the pattern is about to scan counts toward the deadline (ADR-266), by sixteens
     // of bytes, before the scan. A long scan looks at it from inside too.
     deadline::tick_n(text.len() / 16)?;
     Ok(match kind {
         RegexKind::Match => Bson::Boolean(pattern.is_match(text)?),
         RegexKind::Find => match pattern.first_match(text)? {
-            Some(m) => match_document(text, &m, text[..m.start].chars().count()),
+            Some(m) => {
+                // A group can match all of the text, and a pattern has room for many.
+                check_found("the $regexFind output", match_bytes(text, &m, 0), FIND_ALL_MAX_BYTES)?;
+                match_document(text, &m, text[..m.start].chars().count())
+            }
             None => Bson::Null,
         },
         RegexKind::FindAll => find_all_documents(pattern, text, FIND_ALL_MAX_BYTES)?,
     })
 }
 
+/// Count the tables that a search for the groups of `pattern` makes, before it makes them and until
+/// it is over ([`RegexPattern::search_bytes`]).
+fn hold_tables(pattern: &RegexPattern) -> Result<Holding> {
+    let mut held = Holding::default();
+    held.hold_to(pattern.search_bytes())?;
+    Ok(held)
+}
+
 /// The most a `$regexFindAll` answer may hold, as BSON: 64 MiB, the reference's
 /// limit on its output buffer. A pattern that matches everywhere over a long
-/// string would otherwise build one document per code point.
+/// string would otherwise build one document per code point. The one match of a
+/// `$regexFind` is held to it too.
 const FIND_ALL_MAX_BYTES: usize = 64 << 20;
+
+/// Refuse what a search has found if it is more than `max` bytes, before it is copied out of the
+/// text.
+fn check_found(what: &'static str, bytes: usize, max: usize) -> Result<()> {
+    if bytes <= max {
+        return Ok(());
+    }
+    Err(Error::ValueTooLarge {
+        what,
+        bytes,
+        max,
+        limit: "64 MiB limit".into(),
+        remedy: "match a narrower pattern, or $limit or $substrBytes the input",
+    })
+}
 
 /// Every match of `pattern` in `text` as `{match, idx, captures}` documents, in an
 /// array, refused (`ValueTooLarge`) as soon as the documents so far, counted as
@@ -441,15 +482,7 @@ pub(super) fn find_all_documents(
         at_cp += text[at_byte..m.start].chars().count();
         at_byte = m.start;
         bytes = bytes.saturating_add(match_bytes(text, m, found.len()));
-        if bytes > max_bytes {
-            return Err(Error::ValueTooLarge {
-                what: "the $regexFindAll output",
-                bytes,
-                max: max_bytes,
-                limit: "64 MiB limit".into(),
-                remedy: "match a narrower pattern, or $limit or $substrBytes the input",
-            });
-        }
+        check_found("the $regexFindAll output", bytes, max_bytes)?;
         found.push(match_document(text, m, at_cp));
         Ok(())
     })?;

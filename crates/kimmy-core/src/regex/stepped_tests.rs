@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
-use super::{ALWAYS_IN_STEPS, RegexMatch, RegexPattern};
+use super::{ENGINE_LIMIT, RegexMatch, RegexPattern, TEST_LIMIT};
 use crate::deadline::{Deadline, looks_of};
 use crate::error::Error;
 
@@ -19,13 +19,17 @@ fn answers(pattern: &RegexPattern, text: &str) -> Answers {
 }
 
 fn in_steps(pattern: &RegexPattern, text: &str) -> Answers {
-    ALWAYS_IN_STEPS.set(true);
-    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (pattern.is_match(text).unwrap(), answers(pattern, text))
-    }));
-    ALWAYS_IN_STEPS.set(false);
-    let (matches, (_, first, all)) = found.expect("a search in steps");
+    let (matches, (_, first, all)) =
+        with_limit(0, || (pattern.is_match(text).unwrap(), answers(pattern, text)));
     (matches, first, all)
+}
+
+/// `work` with another bound of what is left to the engine.
+fn with_limit<T>(limit: u64, work: impl FnOnce() -> T) -> T {
+    TEST_LIMIT.set(limit);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    TEST_LIMIT.set(ENGINE_LIMIT);
+    done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Every pattern over every text, those whose matches have no width among them: such a match counts
@@ -105,12 +109,46 @@ fn a_search_in_steps_answers_as_the_engine_over_every_pair() {
         "aa\n\naa",
     ];
     for pattern in patterns {
-        let compiled = RegexPattern::new(pattern, "").unwrap();
+        let each = each_way(pattern, "").unwrap();
         for text in texts {
-            let (one, other) = (answers(&compiled, text), in_steps(&compiled, text));
-            assert_eq!(one, other, "{pattern:?} over {text:?}");
+            let answers = all_the_same(&each, text);
+            assert!(answers.is_ok(), "{pattern:?} over {text:?}: {}", answers.unwrap_err());
         }
     }
+}
+
+/// A pattern built to test with, with its groups, and with so many more groups that what a search
+/// needs for them is given back after it. The last are not in any text here.
+fn each_way(pattern: &str, options: &str) -> crate::Result<[RegexPattern; 3]> {
+    let more = "(q)".repeat(130);
+    let many = RegexPattern::with_groups(&format!("(?:{pattern})|{more}"), options)?;
+    assert!(many.search_bytes() > super::REGEX_CACHE_LIMIT_BYTES);
+    let grouped = RegexPattern::with_groups(pattern, options)?;
+    Ok([RegexPattern::new(pattern, options)?, grouped, many])
+}
+
+/// The three give one answer, by the engine and in steps: the first has no groups to tell.
+fn all_the_same([tested, grouped, many]: &[RegexPattern; 3], text: &str) -> Result<(), String> {
+    let same = |what: &str, one: Answers, other: Answers| {
+        if one == other { Ok(()) } else { Err(format!("{what}: {one:?} and {other:?}")) }
+    };
+    let cut = |(is, first, all): Answers, groups: usize| {
+        let cut = |mut m: RegexMatch| {
+            assert!(m.groups.len() >= groups, "{} groups", m.groups.len());
+            assert!(m.groups[groups..].iter().all(Option::is_none) || groups == 0);
+            m.groups.truncate(groups);
+            m
+        };
+        (is, first.map(cut), all.into_iter().map(cut).collect())
+    };
+    let want = answers(grouped, text);
+    let groups = grouped.groups - 1;
+    assert!(tested.search_bytes() == 0 && tested.groups == 1);
+    same("in steps", want.clone(), in_steps(grouped, text))?;
+    same("with many groups", want.clone(), cut(answers(many, text), groups))?;
+    same("with many groups, in steps", want.clone(), cut(in_steps(many, text), groups))?;
+    same("without groups", cut(want.clone(), 0), answers(tested, text))?;
+    same("without groups, in steps", cut(want, 0), in_steps(tested, text))
 }
 
 fn a_pattern() -> impl Strategy<Value = String> {
@@ -153,10 +191,10 @@ proptest! {
         texts in prop::collection::vec(a_text(), 1..6),
         options in prop::sample::select(vec!["", "", "i", "m", "s", "ims"]),
     ) {
-        let Ok(compiled) = RegexPattern::new(&pattern, options) else { return Ok(()) };
+        let Ok(each) = each_way(&pattern, options) else { return Ok(()) };
         for text in &texts {
-            let (one, other) = (answers(&compiled, text), in_steps(&compiled, text));
-            prop_assert_eq!(one, other, "{:?} {:?} over {:?}", pattern, options, text);
+            let answers = all_the_same(&each, text);
+            prop_assert!(answers.is_ok(), "{:?} {:?} {:?}: {:?}", pattern, options, text, answers);
         }
     }
 }
@@ -194,7 +232,7 @@ fn a_long_search_ends_at_the_deadline() {
 #[test]
 fn a_search_for_many_groups_ends_at_the_deadline() {
     let groups = vec!["(a)|(b)"; 500].join("|");
-    let pattern = RegexPattern::new(&format!("(?:{groups})*"), "").unwrap();
+    let pattern = RegexPattern::with_groups(&format!("(?:{groups})*"), "").unwrap();
     let text = mixed(80_000);
     assert!(pattern.is_match(&text).unwrap());
     for search in [
@@ -217,14 +255,46 @@ fn a_search_for_many_groups_ends_at_the_deadline() {
 fn a_long_search_looks_at_the_deadline_all_along_the_text() {
     let text = mixed(64 << 10);
     for (pattern, times) in [("(a|b)*a(a|b){30}[^ab]", 1), ("((a|b)*)a(a|b){30}$", 3)] {
-        let pattern = RegexPattern::new(pattern, "").unwrap();
-        ALWAYS_IN_STEPS.set(true);
-        let (found, looks) = looks_of(|| pattern.first_match(&text));
-        ALWAYS_IN_STEPS.set(false);
+        let pattern = RegexPattern::with_groups(pattern, "").unwrap();
+        let (found, looks) = with_limit(0, || looks_of(|| pattern.first_match(&text)));
         found.unwrap();
         let least = times * (text.len() / 4096) as u64;
         assert!(looks >= least, "{looks} of {least}");
     }
+}
+
+/// The search back from the end of a match, for where it starts, looks at the deadline too: it is
+/// what a search for the match does more than a test, here over a match of the whole text.
+#[test]
+fn the_search_for_the_start_of_a_match_looks_at_the_deadline() {
+    let text = "a".repeat(64 << 10);
+    let pattern = RegexPattern::new("a+$", "").unwrap();
+    let (tested, there) = with_limit(0, || looks_of(|| pattern.is_match(&text)));
+    let (found, all) = with_limit(0, || looks_of(|| pattern.first_match(&text)));
+    assert!(tested.unwrap());
+    assert_eq!(found.unwrap().map(|m| (m.start, m.end)), Some((0, text.len())));
+    let least = (text.len() / 4096) as u64;
+    assert!(there >= least && all - there >= least, "{there} and {all} of {least}");
+}
+
+/// The engine carries the places of the groups along, so they count in what is left to it: here the
+/// match is still the engine's to find, and its groups are not.
+#[test]
+fn the_groups_count_in_what_is_left_to_the_engine() {
+    let text = mixed(1_000);
+    let groups = vec!["(a)|(b)"; 20].join("|");
+    let grouped = RegexPattern::with_groups(&format!("(?:{groups})*"), "").unwrap();
+    let tested = RegexPattern::new(&format!("(?:{groups})*"), "").unwrap();
+    let again = if grouped.again { text.len() } else { 0 };
+    let (limit, looked) = ((text.len() * (grouped.size + again)) as u64, answers(&grouped, &text));
+    assert!(grouped.stepped.get().is_none(), "the engine's, by its own bound");
+    let bounded = with_limit(limit, || {
+        assert!(tested.is_match(&text).unwrap() && grouped.is_match(&text).unwrap());
+        assert!(tested.stepped.get().is_none() && grouped.stepped.get().is_none());
+        answers(&grouped, &text)
+    });
+    assert!(grouped.stepped.get().is_some(), "the groups are looked for in steps");
+    assert_eq!(bounded, looked);
 }
 
 /// A short text, or an ordinary pattern over a long one, is given to the engine.
