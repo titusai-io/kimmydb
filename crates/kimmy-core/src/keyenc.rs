@@ -241,11 +241,13 @@ pub fn encode_compound(values: &[Bson]) -> Result<Vec<u8>> {
 /// encodings share a length, variable-width ones are terminated, and composites
 /// end with a terminator that cannot appear where an element starts, so the
 /// property holds throughout.
-pub fn encode_compound_ordered(components: &[(Bson, bool)]) -> Result<Vec<u8>> {
+pub fn encode_compound_ordered<V: std::borrow::Borrow<Bson>>(
+    components: &[(V, bool)],
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(16 * components.len());
     for (value, descending) in components {
         let start = out.len();
-        encode_into(value, &mut out)?;
+        encode_into(value.borrow(), &mut out)?;
         if *descending {
             for byte in &mut out[start..] {
                 *byte = !*byte;

@@ -311,18 +311,19 @@ fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<Documen
         on_ambiguous: path::OnAmbiguous::Unkeyed,
         positions: INDEX_POSITIONS,
     };
-    let mut per_field: Vec<Vec<Bson>> = Vec::with_capacity(index.fields.len());
+    static NULL: Bson = Bson::Null;
+    let mut per_field: Vec<Vec<&Bson>> = Vec::with_capacity(index.fields.len());
     let mut multikey = false;
     let mut ambiguous = false;
 
     for field in &index.fields {
-        let mut values: Vec<Bson> = Vec::new();
+        let mut values: Vec<&Bson> = Vec::new();
         let walked = match path::walk_document(doc, &field.path, rule) {
             Ok(walked) => walked,
             // Not reachable with `Unkeyed`; filed as the same cause rather than a panic.
             Err(path::Ambiguous16746) => {
                 ambiguous = true;
-                per_field.push(vec![Bson::Null]);
+                per_field.push(vec![&NULL]);
                 continue;
             }
         };
@@ -331,11 +332,11 @@ fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<Documen
         for (value, _by_position) in &walked.values {
             if let Bson::Array(items) = value {
                 multikey = true;
-                values.extend(items.iter().cloned());
+                values.extend(items);
                 // ...and the array itself, for whole-array equality.
-                values.push((*value).clone());
+                values.push(value);
             } else {
-                values.push((*value).clone());
+                values.push(value);
             }
         }
         // A path that reaches several values, or a value and a null, has fanned out through an
@@ -344,7 +345,7 @@ fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<Documen
         // A missing field indexes as null, so `{a: null}` and `{a: {$exists: false}}` remain
         // answerable, and so does an element lacking the field beside one that has it.
         if walked.lacked || values.is_empty() {
-            values.push(Bson::Null);
+            values.push(&NULL);
         }
 
         // Duplicate elements would produce identical keys; drop them early.
