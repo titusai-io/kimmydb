@@ -210,6 +210,8 @@ pub struct Engine {
     /// Where the database file lives, kept so that size can be reported
     /// without the caller having to remember what it opened.
     path: std::path::PathBuf,
+    /// The size the page cache was opened with.
+    cache_max_bytes: usize,
     /// Unique constraints broken by merging replicated writes, since start.
     ///
     /// A counter rather than only a log line so the condition is visible on the
@@ -2101,6 +2103,9 @@ pub(crate) mod definition_hooks {
     }
 }
 
+/// redb's own default for the page cache, for an open that names no size.
+const REDB_CACHE_BYTES: usize = 1 << 30;
+
 /// What an open is asked beyond a path: a builder, so that the opens that need
 /// nothing extra (a hundred test call sites among them) are untouched.
 #[derive(Clone, Debug, Default)]
@@ -2263,9 +2268,8 @@ impl Engine {
             None => false,
         };
         let mut builder = Database::builder();
-        if let Some(bytes) = cache_bytes {
-            builder.set_cache_size(bytes);
-        }
+        let cache_max_bytes = cache_bytes.unwrap_or(REDB_CACHE_BYTES);
+        builder.set_cache_size(cache_max_bytes);
         // redb repairs a file the last process did not close cleanly, before
         // the open returns, and says nothing: the start just looks slow. About
         // 0.4 s per GiB of file, measured (ADR-188), so on a large store it is
@@ -2592,6 +2596,7 @@ impl Engine {
             #[cfg(any(test, feature = "test-hooks"))]
             staged_version_chunks_for_test: Mutex::new(Vec::new()),
             path: path.to_path_buf(),
+            cache_max_bytes,
             unique_violations: std::sync::atomic::AtomicU64::new(0),
             unkeyed_writes: std::sync::atomic::AtomicU64::new(0),
             unkeyed_refusals: std::sync::atomic::AtomicU64::new(0),
@@ -3567,6 +3572,11 @@ impl Engine {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The size this store's page cache was opened with: what `storage.cache_bytes` came to.
+    pub fn cache_max_bytes(&self) -> u64 {
+        self.cache_max_bytes as u64
     }
 
     /// What the storage engine's page cache holds and how it is doing, from

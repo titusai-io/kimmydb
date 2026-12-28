@@ -294,7 +294,8 @@ debug = true
 [profile.dist]
 inherits = "release"
 
-# hnsw_rs 0.3.5 from crates.io plus one additive function, `add_layer0_edges`,
+# hnsw_rs 0.3.5 from crates.io plus two additive functions: `get_entry_point_id`,
+# the point that searches start from (ADR-316), and `add_layer0_edges`,
 # which the build uses to link every point the graph's layer 0 leaves without
 # an edge into it (ADR-241). The pristine source and the patch are separate
 # commits; `vendor/hnsw_rs/README.kimmydb.md` says how to re-vendor, and

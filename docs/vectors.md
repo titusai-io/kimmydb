@@ -1004,7 +1004,10 @@ contiguous generation-pinned `f32` buffer with precomputed L2 norms under the
 same `vector.index_cache.max_bytes` budget (capped at half the budget and
 evicted LRU before any HNSW graph), so repeated exact searches score directly
 in RAM with zero staleness and hydrate only the winning `<= k` rows
-([ADR-294](decisions.md)). The lexical half of hybrid search is ranked the same
+([ADR-294](decisions.md)). One search at a time packs a collection, and only
+when the budget has room for the whole buffer, which it takes before the first
+vector is read; the other searches scan as they would without it, and none
+waits ([ADR-316](decisions.md)). The lexical half of hybrid search is ranked the same
 way. Ties on score are broken by the chunk's key, so equal scores come back in
 a stable order.
 
@@ -1031,7 +1034,7 @@ every request rather than being rebuilt per query.
 | Staleness detection | a per-collection generation counter | Counting vectors would be O(n) per query, and a count cannot see a delete-then-add that leaves the total unchanged. A counter is exact and free |
 | Rebuild interval | 30 s | Rebuilding per write would rebuild continuously under load, and each rebuild is O(n log n) |
 | Build failure | fall back to exact | An optimisation that cannot be built must not fail a query |
-| Memory budget | 512 MiB across collections | `vector.index_cache.max_bytes`. Least recently searched graphs are evicted first when a new one would exceed it; a graph larger than the whole budget is held anyway, once, with a warning |
+| Memory budget | an eighth of the member's memory, at least 512 MiB, across collections | `vector.index_cache.max_bytes`. Packed vectors and then the least recently searched graphs are evicted when a new one would exceed it; a graph larger than the whole budget is held anyway, once, with a warning |
 
 The "too small" verdict is cached under the same rule as the graph. The count
 behind it is O(n), so recomputing it per query would make the check that exists
@@ -1069,8 +1072,8 @@ every other search of that collection, past the request's timeout; before
 that, the build held the cache lock, and a rebuild of one collection stalled
 vector and hybrid search on every collection the node serves.
 
-The graph is built by `hnsw_rs` 0.3.5, kimmydb's copy of it with one function
-added ([ADR-241](decisions.md)). After the inserts the build reads layer 0 and
+The graph is built by `hnsw_rs` 0.3.5, kimmydb's copy of it with two functions
+added and one changed ([ADR-241](decisions.md), [ADR-316](decisions.md)). After the inserts the build reads layer 0 and
 links every point the library's insertion left with no edge into it, or
 outside the entry point's component, from its nearest linked points: such a
 point is one no search returns. A component whose searches return only one
@@ -1079,15 +1082,19 @@ the nearest linked points found by reading them all. Then it asks a sample of 12
 to find themselves, and warns when 8 or more do not. A build is retried, in
 another insertion order, only if the linking leaves a point cut off, which no
 measured build has. Each attempt's order is a shuffle of the chunk keys seeded
-by the attempt, so a collection's graph is the same on every member and every
-run.
+by the attempt, so below 500 vectors a collection's graph is the same on every
+member and every run. From 500 on several threads insert at once, and two graphs
+of the same vectors differ in some of their links, as two orders would.
 
 For collections of at least 500 vectors, insertion seeds the first 64 points
-sequentially to build a clean upper-layer skeleton and then fans out across a
-bounded `std::thread::scope` pool (`available_parallelism - 1`, clamped to
-`1..=4` threads) pulling 16-point chunks with stop checks on every chunk, using
-snapshot-compatible 8-lane SIMD `DistCosine`/`DistL2` distance kernels without
-adding a `rayon` dependency ([ADR-294](decisions.md), [ADR-298](decisions.md)).
+sequentially to build a clean upper-layer skeleton and then fans out across the
+threads of a `std::thread::scope` pulling 16-point chunks with stop checks on
+every chunk, using snapshot-compatible 8-lane SIMD `DistCosine`/`DistL2` distance
+kernels without adding a `rayon` dependency ([ADR-294](decisions.md),
+[ADR-298](decisions.md)). **The threads follow the processors of the member**: all
+but one up to four threads, and half of the processors where there are more than
+eight ([ADR-316](decisions.md#adr-316--vector-builds-and-the-two-caches-follow-the-machine)), and a build goes on without the
+threads that the system refuses.
 Below 500 vectors, insertion stays sequential so small graphs remain completely
 deterministic.
 
@@ -1106,7 +1113,8 @@ with width), and the key table that names each node. That is **6.5 KB per
 chunk at 384 dimensions and 11 KB at 1,536** — roughly twice what the vector
 alone suggests, which is why a budget was needed at all.
 
-`vector.index_cache.max_bytes` (default 512 MiB; `0` lifts the bound) bounds
+`vector.index_cache.max_bytes` (unset, an eighth of the memory the process may
+use and at least 512 MiB; `0` lifts the bound; [Operations](operations.md#the-two-caches)) bounds
 the total across collections, covering both resident HNSW graphs and
 generation-pinned packed `f32` exact-scan caches. When installing a graph would
 exceed it, least recently used packed caches are evicted first, then least
@@ -1118,8 +1126,12 @@ is still installed, once every other graph has gone, and warned about once —
 **a search is never refused over a memory policy**, and refusing would only
 turn that collection's searches into exact scans. An evicted collection's next
 search comes back through its snapshot when there is one, and rebuilds
-otherwise. `kimmy_vector_index_cache_bytes` reports the resident total by the
-same estimate ([ADR-103](decisions.md)).
+otherwise. The searches of many collections at once after a start read their
+graphs from the snapshots only as far as the budget has room for those being
+read together; the others are answered by a scan, and a later search reads the
+graph ([ADR-316](decisions.md)). `kimmy_vector_index_cache_bytes` reports the
+total by the same estimate, and `kimmy_vector_index_cache_max_bytes` the bound
+([ADR-103](decisions.md)).
 
 ### What a page over the shadow collection costs
 

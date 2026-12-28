@@ -1098,8 +1098,10 @@ const IN_WRITE_SITES: &[&str] = &[
 /// Loops that do not iterate a table, each of which must call `check_walk(`,
 /// as `(file under crates/, function)`.
 const CHECKED_LOOPS: &[(&str, &str)] = &[
-    // The HNSW insert loop, over vectors already read.
-    ("kimmy-vector/src/index.rs", "HnswIndex::build_once"),
+    // The three passes of an HNSW build, over vectors already read.
+    ("kimmy-vector/src/index.rs", "insert"),
+    ("kimmy-vector/src/index.rs", "link_cut_off"),
+    ("kimmy-vector/src/index.rs", "bridges"),
     // A local model's embedding, which holds the worker's engine while it runs.
     ("kimmy-vector/src/worker.rs", "EmbeddingWorker::call_provider"),
 ];

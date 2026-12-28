@@ -2,6 +2,7 @@
 
 mod aggmem;
 mod allocator;
+mod cachemem;
 mod cli;
 mod config;
 mod facts;
@@ -53,6 +54,12 @@ fn main() -> Result<()> {
         Command::CheckConfig => {
             println!("{}", toml::to_string_pretty(&config)?);
             eprintln!("configuration is valid");
+
+            // What is unset above and derived from the memory, as the start would find it on this machine: the TOML
+            // cannot show it, because pasted back it would be a setting.
+            let memory = crate::aggmem::detect_system();
+            eprintln!("{}", config.caches(&memory).describe());
+            eprintln!("{}", config.aggregate.resolve(memory).describe());
 
             // Said in words as well as printed as TOML above, because this is
             // the setting whose effect — a 403 or 404 from the login route —

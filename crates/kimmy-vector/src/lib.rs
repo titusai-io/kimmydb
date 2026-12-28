@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+mod budget;
 pub mod cache;
 mod dump;
 pub mod error;

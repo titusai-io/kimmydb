@@ -305,6 +305,10 @@ impl AppState {
             // An estimate from node count and width, not a heap measurement;
             // what the budget evicts against, so the two agree by construction.
             vector_index_cache_bytes: self.vectors.resident_bytes(),
+            // How large the two may grow, read from the store and the cache themselves and not from the configuration, so
+            // that they say what is in force (ADR-316).
+            storage_cache_max_bytes: self.engine.cache_max_bytes(),
+            vector_index_cache_max_bytes: self.vectors.max_bytes(),
             vector_graphs_stale: self.vectors.stale_graphs(),
             vector_graph_builds_pending: self.vectors.builds_pending(),
             vector_graph_unreached_sample: self.vectors.unreached_sample(),

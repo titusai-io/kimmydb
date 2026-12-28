@@ -873,13 +873,24 @@ async fn start_and_serve(
             }
         }
     }
+    // How large the page cache and the graph cache may grow, unset from the memory the process
+    // runs under (ADR-316), and the line says from what. Neither is taken at once.
+    let caches = config.caches(&crate::aggmem::detect_system());
+    info!(
+        page_cache_bytes = caches.pages.bytes,
+        graph_cache_bytes = caches.graphs.bytes,
+        page_cache_source = %caches.pages.source,
+        graph_cache_source = %caches.graphs.source,
+        "{}",
+        caches.describe()
+    );
+    let page_cache = usize::try_from(caches.pages.bytes).unwrap_or(usize::MAX);
     // The live counts and the digests are rebuilt, whatever their marks say,
     // unless the previous run is shown to have kept them current (B3 design
     // 2.1): the marker cannot be trusted alone, so this only asks the open to
     // delete the marks as its very first write, and the store carries the
     // decision from there.
-    let mut options =
-        kimmy_storage::OpenOptions::new().cache_bytes(config.storage.cache_bytes as usize);
+    let mut options = kimmy_storage::OpenOptions::new().cache_bytes(page_cache);
     if lifecycle::digest_rebuild_forced(&previous) {
         options =
             options.force_rebuild("the previous run cannot be shown to have kept the digests");
@@ -1316,9 +1327,8 @@ async fn start_and_serve(
 
     // How much memory resident HNSW graphs may take between them. Set on the
     // built state rather than passed into the constructor every test shares:
-    // like the audit mode above it is a property of the deployment, and the
-    // cache's default is the same value the config's default carries.
-    state.vectors.set_max_bytes(config.vector.index_cache.max_bytes);
+    // like the audit mode above it is a property of the deployment.
+    state.vectors.set_max_bytes(caches.graphs.bytes);
     // How many graphs build at once, off the request path (ADR-245).
     state.vectors.set_build_concurrency(config.vector.index_cache.build_concurrency);
     if let Some(min) = vector_min_index {

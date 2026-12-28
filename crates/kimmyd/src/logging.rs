@@ -813,10 +813,24 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_gauge,
+            "kimmy.storage.cache.max_bytes",
+            "By",
+            "The size of the page cache this store was opened with.",
+            storage_cache_max_bytes
+        );
+        observe!(
+            u64_observable_gauge,
             "kimmy.vector.index_cache.bytes",
             "By",
-            "Estimated bytes of HNSW graphs held in memory across vector collections.",
+            "Estimated bytes of HNSW graphs and packed vectors held in memory across vector collections.",
             vector_index_cache_bytes
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.vector.index_cache.max_bytes",
+            "By",
+            "The bound of those graphs and packed vectors; 0 is no bound.",
+            vector_index_cache_max_bytes
         );
         observe!(
             u64_observable_gauge,

@@ -11,11 +11,14 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use kimmy_core::{DocId, Hlc, Metric, VectorRecord, cosine_with_norms, similarity, vector_norm};
 use kimmy_storage::{CollectionMeta, Engine};
 
+use crate::budget::Room;
+use crate::cache::Packing;
 use crate::error::{Result, VectorError};
 
 /// One search result.
@@ -70,9 +73,15 @@ pub fn vector_search(
 const DEADLINE_STRIDE: usize = 256;
 
 #[cfg(test)]
+type ScanHook = Box<dyn Fn(usize)>;
+
+#[cfg(test)]
 thread_local! {
     /// Rows the exact scans on this thread have read.
     pub(crate) static SCAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Called by the exact scans on this thread with each row's number, from 1, before the row is scored.
+    pub(crate) static SCAN_HOOK: std::cell::RefCell<Option<ScanHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Compact candidate held during an exact scan so full `VectorRecord`s
@@ -112,10 +121,16 @@ pub(crate) struct PackedVectors {
     pub(crate) dim: usize,
     pub(crate) generation: u64,
     pub(crate) created: Hlc,
-    pub(crate) bytes: usize,
+    /// What the above takes, given back when the last search that reads it is done. Declared last, so dropped last.
+    room: Room,
 }
 
 impl PackedVectors {
+    /// What the copy takes of the budget.
+    pub(crate) fn bytes(&self) -> usize {
+        self.room.bytes()
+    }
+
     fn key_at(&self, row: usize) -> &[u8] {
         let start = self.key_offsets[row] as usize;
         let end = self.key_offsets[row + 1] as usize;
@@ -289,66 +304,128 @@ impl Rankable for PackedCandidate<'_> {
     }
 }
 
-/// Incremental builder that piggybacks on a cold unfiltered exact scan,
-/// abandoning itself cleanly if resident bytes exceed `max_bytes`.
-struct PackedBuilder {
+const NUMBER_BYTES: usize = std::mem::size_of::<f32>();
+const BASE_BYTES: usize = std::mem::size_of::<PackedVectors>() + std::mem::size_of::<u32>();
+
+/// What a packed vector takes, but for its `dim` numbers, its key and the bytes of its `_id`: the norm, the offset of the
+/// key, the document, the chunk, and while it is being packed the document's hash.
+const ROW_BYTES: usize =
+    3 * std::mem::size_of::<u32>() + std::mem::size_of::<DocId>() + std::mem::size_of::<u64>();
+
+/// Taken beforehand for the key and the `_id` of each vector. More is asked for when they are longer.
+const ID_BYTES: usize = 64;
+
+/// Packs the vectors that an unfiltered exact scan reads anyway (ADR-294).
+///
+/// **Everything it allocates has room in the budget first** (ADR-316). The number of records and the width say what the copy
+/// takes, so that room is taken before the first vector is read, in one piece, and the buffers are made that long once and
+/// never grow. Without room there is no builder, and the scan answers without one.
+struct PackedBuilder<'a> {
     data: Vec<f32>,
     norms: Vec<f32>,
     key_bytes: Vec<u8>,
     key_offsets: Vec<u32>,
     sources: Vec<DocId>,
     chunks: Vec<u32>,
-    seen_sources: HashSet<DocId>,
+    /// One hash for each vector's document, while each document seen has the one chunk 0: two that are equal may be two
+    /// chunks of one document.
+    hashes: Vec<u64>,
     has_multi_chunk: bool,
     dim: usize,
-    bytes: usize,
-    max_bytes: usize,
+    rows: usize,
+    /// Room taken and not used yet.
+    spare: usize,
+    /// The heap of the `_id`s.
+    id_heap: usize,
+    packing: &'a Packing<'a>,
+    /// Declared last, so given back after the buffers are gone.
+    room: Room,
 }
 
-impl PackedBuilder {
-    fn new(dim: usize, max_bytes: usize) -> Self {
-        let base = std::mem::size_of::<PackedVectors>() + std::mem::size_of::<u32>();
-        Self {
-            data: Vec::new(),
-            norms: Vec::new(),
+impl<'a> PackedBuilder<'a> {
+    /// A builder for `rows` vectors of `dim` numbers, or `None` where the budget has no room for them.
+    fn new(packing: &'a Packing<'a>, rows: u64, dim: usize) -> Option<Self> {
+        let rows = usize::try_from(rows).ok().filter(|rows| *rows > 0)?;
+        let row = dim.checked_mul(NUMBER_BYTES)?.checked_add(ROW_BYTES + ID_BYTES)?;
+        let mut room = packing.room();
+        if !packing.take(&mut room, rows.checked_mul(row)?.checked_add(BASE_BYTES)?) {
+            return None;
+        }
+        /// An empty buffer for `len`, or `None` where the system has no memory for it.
+        fn exactly<T>(len: usize) -> Option<Vec<T>> {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(len).ok()?;
+            Some(buffer)
+        }
+        let mut key_offsets = exactly(rows + 1)?;
+        key_offsets.push(0);
+        Some(Self {
+            data: exactly(rows * dim)?,
+            norms: exactly(rows)?,
             key_bytes: Vec::new(),
-            key_offsets: vec![0],
-            sources: Vec::new(),
-            chunks: Vec::new(),
-            seen_sources: HashSet::new(),
+            key_offsets,
+            sources: exactly(rows)?,
+            chunks: exactly(rows)?,
+            hashes: exactly(rows)?,
             has_multi_chunk: false,
             dim,
-            bytes: base,
-            max_bytes,
-        }
+            rows,
+            spare: rows * ID_BYTES,
+            id_heap: 0,
+            packing,
+            room,
+        })
     }
 
+    /// Room for `bytes` more of keys and `_id`s.
+    fn spend(&mut self, bytes: usize) -> bool {
+        if bytes > self.spare {
+            if !self.packing.take(&mut self.room, bytes - self.spare) {
+                return false;
+            }
+            self.spare = bytes;
+        }
+        self.spare -= bytes;
+        true
+    }
+
+    /// Add a vector. `false` where it cannot be: the copy is then given up.
     fn push(&mut self, key: &[u8], source: DocId, chunk: u32, vector: &[f32], norm: f32) -> bool {
-        let source_heap = match &source {
-            DocId::String(s) => s.len(),
-            DocId::Binary { bytes, .. } => bytes.len(),
-            DocId::ObjectId(_) | DocId::Int64(_) | DocId::Decimal128(_) => 0,
-        };
-        let row_bytes = std::mem::size_of_val(vector)
-            + std::mem::size_of::<f32>()
-            + key.len()
-            + std::mem::size_of::<u32>()
-            + std::mem::size_of::<DocId>()
-            + source_heap
-            + std::mem::size_of::<u32>();
-        let next_bytes = self.bytes.saturating_add(row_bytes);
-        if next_bytes > self.max_bytes {
+        // More records than were counted: some were written since, and the copy would not be served.
+        if self.norms.len() == self.rows || self.packing.gives_way() {
             return false;
         }
-        let next_key_len = self.key_bytes.len().saturating_add(key.len());
-        let Ok(offset) = u32::try_from(next_key_len) else {
+        let id_heap = match &source {
+            DocId::String(s) => s.capacity(),
+            DocId::Binary { bytes, .. } => bytes.capacity(),
+            DocId::ObjectId(_) | DocId::Int64(_) | DocId::Decimal128(_) => 0,
+        };
+        let key_len = self.key_bytes.len() + key.len();
+        let Ok(offset) = u32::try_from(key_len) else {
             return false;
         };
-        if !self.has_multi_chunk && (chunk > 0 || !self.seen_sources.insert(source.clone())) {
-            self.has_multi_chunk = true;
-            // No longer need the dedup set once multi-chunk is detected.
-            self.seen_sources.clear();
-            self.seen_sources.shrink_to_fit();
+        let keys = self.key_bytes.capacity();
+        if key_len > keys {
+            // The keys are the one buffer that grows. The old one is there until the new one is filled.
+            let longer = key_len.max(2 * keys);
+            if !self.spend(longer) {
+                return false;
+            }
+            self.key_bytes.reserve_exact(longer - self.key_bytes.len());
+            self.spare += keys;
+        }
+        if !self.spend(id_heap) {
+            return false;
+        }
+        self.id_heap += id_heap;
+        if !self.has_multi_chunk {
+            if chunk > 0 {
+                self.has_multi_chunk = true;
+            } else {
+                let mut hasher = DefaultHasher::new();
+                source.hash(&mut hasher);
+                self.hashes.push(hasher.finish());
+            }
         }
         self.data.extend_from_slice(vector);
         self.norms.push(norm);
@@ -356,7 +433,6 @@ impl PackedBuilder {
         self.key_offsets.push(offset);
         self.sources.push(source);
         self.chunks.push(chunk);
-        self.bytes = next_bytes;
         true
     }
 
@@ -364,12 +440,24 @@ impl PackedBuilder {
         if self.norms.is_empty() {
             return None;
         }
-        self.data.shrink_to_fit();
-        self.norms.shrink_to_fit();
-        self.key_bytes.shrink_to_fit();
-        self.key_offsets.shrink_to_fit();
-        self.sources.shrink_to_fit();
-        self.chunks.shrink_to_fit();
+        // Two documents of one hash would only send the search the way that caps the chunks of a document.
+        self.hashes.sort_unstable();
+        let has_multi_chunk =
+            self.has_multi_chunk || self.hashes.windows(2).any(|two| two[0] == two[1]);
+        drop(self.hashes);
+        // What was asked for stays counted: some 70 bytes a vector are not used at the end. Not so where fewer vectors are of
+        // this width than there are records. A shorter copy of each buffer needs room beside it, which there is while no more
+        // than half of it is used.
+        let used = self.norms.len();
+        if used <= self.rows / 2 {
+            self.data.shrink_to_fit();
+            self.norms.shrink_to_fit();
+            self.key_offsets.shrink_to_fit();
+            self.sources.shrink_to_fit();
+            self.chunks.shrink_to_fit();
+            let ids = (self.key_bytes.capacity() + self.id_heap).max(used * ID_BYTES);
+            self.room.keep(BASE_BYTES + used * (self.dim * NUMBER_BYTES + ROW_BYTES) + ids);
+        }
         Some(PackedVectors {
             data: self.data,
             norms: self.norms,
@@ -377,11 +465,11 @@ impl PackedBuilder {
             key_offsets: self.key_offsets,
             sources: self.sources,
             chunks: self.chunks,
-            has_multi_chunk: self.has_multi_chunk,
+            has_multi_chunk,
             dim: self.dim,
             generation,
             created,
-            bytes: self.bytes,
+            room: self.room,
         })
     }
 }
@@ -401,12 +489,12 @@ pub fn vector_search_until(
     deadline: Option<Instant>,
 ) -> Result<Vec<Hit>> {
     let (hits, _) =
-        vector_search_and_pack_until(engine, shadow, query, options, allowed, deadline, 0)?;
+        vector_search_and_pack_until(engine, shadow, query, options, allowed, deadline, None)?;
     Ok(hits)
 }
 
-/// [`vector_search_until`], optionally piggybacking [`PackedVectors`]
-/// population on an unfiltered cold scan up to `max_packed_bytes`.
+/// [`vector_search_until`], which also packs what it reads where `packing` is given and the budget has room for all of it.
+/// The answer is the same either way.
 pub(crate) fn vector_search_and_pack_until(
     engine: &Engine,
     shadow: &CollectionMeta,
@@ -414,14 +502,14 @@ pub(crate) fn vector_search_and_pack_until(
     options: &SearchOptions,
     allowed: Option<&HashSet<DocId>>,
     deadline: Option<Instant>,
-    max_packed_bytes: usize,
+    packing: Option<&Packing<'_>>,
 ) -> Result<(Vec<Hit>, Option<PackedVectors>)> {
-    struct ScanState {
+    struct ScanState<'a> {
         top: TopK<ExactCandidate>,
         scratch: Vec<f32>,
         read: usize,
         late: bool,
-        packed: Option<PackedBuilder>,
+        packed: Option<PackedBuilder<'a>>,
         query_norm: f32,
     }
 
@@ -429,16 +517,25 @@ pub(crate) fn vector_search_and_pack_until(
     // write whose generation bump already happened before this read is
     // guaranteed to be visible in the scan's read transaction.
     let gen_before = engine.vector_generation(shadow.id);
-    let packing = allowed.is_none() && max_packed_bytes > 0 && !query.is_empty();
-    let query_norm =
-        if packing && matches!(options.metric, Metric::Cosine) { vector_norm(query) } else { 0.0 };
+    // Counted after the generation was read: a record that comes in later moves the generation, and the copy is not kept.
+    let packed = match packing {
+        Some(packing) if allowed.is_none() && !query.is_empty() => {
+            PackedBuilder::new(packing, engine.live_count(shadow)?, query.len())
+        }
+        _ => None,
+    };
+    let query_norm = if packed.is_some() && matches!(options.metric, Metric::Cosine) {
+        vector_norm(query)
+    } else {
+        0.0
+    };
 
     let state = ScanState {
         top: TopK::new(options),
         scratch: Vec::with_capacity(query.len()),
         read: 0,
         late: false,
-        packed: packing.then(|| PackedBuilder::new(query.len(), max_packed_bytes)),
+        packed,
         query_norm,
     };
 
@@ -449,7 +546,10 @@ pub(crate) fn vector_search_and_pack_until(
         |state, raw| {
             state.read += 1;
             #[cfg(test)]
-            SCAN_ROWS.with(|n| n.set(n.get() + 1));
+            {
+                SCAN_ROWS.with(|n| n.set(n.get() + 1));
+                SCAN_HOOK.with(|hook| hook.borrow().iter().for_each(|hook| hook(state.read)));
+            }
             if state.read.is_multiple_of(DEADLINE_STRIDE)
                 && deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
@@ -487,7 +587,7 @@ pub(crate) fn vector_search_and_pack_until(
                 };
                 if !builder.push(raw.stored_key(), raw.source(), raw.chunk(), &state.scratch, norm)
                 {
-                    // Exceeded budget cap; drop builder buffers immediately.
+                    // No room any more: the copy goes now, and the scan goes on without it.
                     state.packed = None;
                 }
                 score
@@ -2481,6 +2581,24 @@ mod tests {
             7,
             "hydration loop must tick once per winner ({looks_k8} vs {looks_ten})"
         );
+    }
+
+    /// A copy takes no more rows than were counted for it, and knows two chunks of one document by the document.
+    #[test]
+    fn a_copy_holds_the_rows_it_was_planned_for_and_knows_two_chunks_of_a_document() {
+        let (_engine, shadow, _dir) = setup(&[]);
+        let cache = crate::IndexCache::new();
+        let two_chunks_of_one = |sources: [i64; 2]| {
+            let packing = cache.turn_to_pack(&shadow, 2).unwrap();
+            let mut builder = PackedBuilder::new(&packing, 2, 2).unwrap();
+            for id in sources {
+                assert!(builder.push(&id.to_be_bytes(), DocId::Int64(id), 0, &[1.0, 2.0], 1.0));
+            }
+            assert!(!builder.push(b"9", DocId::Int64(9), 0, &[1.0, 2.0], 1.0), "none was counted");
+            builder.finish(0, shadow.created).unwrap().has_multi_chunk
+        };
+        assert!(!two_chunks_of_one([1, 2]) && two_chunks_of_one([3, 3]));
+        assert_eq!(cache.resident_bytes(), 0);
     }
 
     #[test]

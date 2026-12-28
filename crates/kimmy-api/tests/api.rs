@@ -12108,6 +12108,7 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         Vec::new()
     })
     .chain([
+        "kimmy_storage_cache_max_bytes",
         "kimmy_store_repairs_total",
         "kimmy_store_repairs_total",
         "kimmy_oplog_entries",
@@ -12116,6 +12117,7 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_oplog_verified_logical_bytes",
         "kimmy_oplog_verified_walk_seconds",
         "kimmy_vector_index_cache_bytes",
+        "kimmy_vector_index_cache_max_bytes",
         "kimmy_vector_graphs_stale",
         "kimmy_vector_graph_builds_pending",
         "kimmy_vector_graph_unreached_sample",
@@ -13945,7 +13947,8 @@ async fn metrics_text(server: &Server) -> String {
 async fn without_the_feature_the_storage_cache_series_are_absent() {
     let server = Server::start().await;
     let text = metrics_text(&server).await;
-    assert!(!text.contains("kimmy_storage_cache"), "{text}");
+    let rest = text.replace("kimmy_storage_cache_max_bytes", "");
+    assert!(!rest.contains("kimmy_storage_cache"), "{text}");
 }
 
 /// The page-cache series read the node's own engine: after writes and a read

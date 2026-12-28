@@ -1,9 +1,43 @@
 --- a/src/hnsw.rs
 +++ b/src/hnsw.rs
-@@ -1289,6 +1289,45 @@
+@@ -433,7 +433,23 @@
+         for l in 0..=nb_level {
+             trace!("clearing layer {}", l);
+             let layer = &mut self.points_by_layer.write()[l as usize];
+-            layer.into_par_iter().for_each(|p| clear_neighborhoods(p));
++            // kimmydb: on threads of its own, and here for those that the system refuses. The pool of rayon panics then, and
++            // a panic in a drop can end the process.
++            fn clear_all<T: Clone + Send + Sync>(points: &[Arc<Point<T>>]) {
++                points.iter().for_each(|p| clear_neighborhoods(p));
++            }
++            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
++            let part = layer.len().div_ceil(threads).max(1024);
++            let (here, others) = layer.split_at(part.min(layer.len()));
++            std::thread::scope(|scope| {
++                for points in others.chunks(part) {
++                    let thread = std::thread::Builder::new();
++                    if thread.spawn_scoped(scope, move || clear_all(points)).is_err() {
++                        clear_all(points);
++                    }
++                }
++                clear_all(here);
++            });
+             layer.clear();
+         }
+         //
+@@ -1289,6 +1305,54 @@
          &self.layer_indexed_points
      }
  
++    /// kimmydb: the data id of the point that every search and insertion starts
++    /// from, `None` in an empty graph. After insertions from several threads it
++    /// cannot be told from the points' ids: of two that were placed on a new top
++    /// layer at the same time, it is the one whose insertion ended first.
++    pub fn get_entry_point_id(&self) -> Option<DataId> {
++        let entry_point = self.layer_indexed_points.entry_point.read();
++        entry_point.as_ref().map(|point| point.get_origin_id())
++    }
++
 +    /// kimmydb: add each `(from, to)` pair of data ids as an edge from `from`
 +    /// to `to` in layer 0, keeping `from`'s neighbour list sorted by distance.
 +    ///

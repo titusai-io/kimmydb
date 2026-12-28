@@ -45,7 +45,7 @@ pub struct Config {
 /// memory a request really takes is a little more than that estimate (the copies of an
 /// answer being built), so **neither has a fixed default**: unset, they are worked out from
 /// the memory the process runs under (`crate::aggmem`): the pool is a tenth of the
-/// memory limit of the cgroup it runs in (the tightest cgroup v2 `memory.max` from its own
+/// memory limit of the cgroup it runs in (the tightest cgroup v2 `memory.max` or `memory.high` from its own
 /// cgroup up to the root, else v1 `memory.limit_in_bytes`) or,
 /// with none, of the machine's RAM, and one request may hold half the pool. A 2 GiB
 /// container gets a pool of about 200 MiB and 100 MiB a request. An explicit value
@@ -422,13 +422,15 @@ pub struct IndexCacheConfig {
     /// larger than the whole bound is still loaded, with a warning, because
     /// a search is never refused over memory.
     ///
-    /// 512 MiB by default: twice `storage.cache_bytes`, because an eviction
-    /// here costs seconds of rebuild where a page-cache miss costs
-    /// microseconds, and it is a ceiling rather than an allocation. Size it
+    /// Unset, it is an eighth of the memory the process may use and at least
+    /// 512 MiB (ADR-316, [`crate::cachemem`]). It is a ceiling rather than an
+    /// allocation, and an eviction here costs seconds of rebuild where a
+    /// page-cache miss costs microseconds. Size it
     /// so the chunks of every collection that is searched routinely fit:
     /// `Σ chunks × per-chunk bytes`. Zero lifts the bound, which is the
     /// behaviour before it existed (ADR-103).
-    pub max_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
     /// How many HNSW graphs are built at once, on the node's builder threads.
     ///
     /// Every build and save runs off the request path (ADR-245): a search of
@@ -443,10 +445,7 @@ pub struct IndexCacheConfig {
 
 impl Default for IndexCacheConfig {
     fn default() -> Self {
-        Self {
-            max_bytes: kimmy_vector::DEFAULT_INDEX_CACHE_BYTES,
-            build_concurrency: kimmy_vector::DEFAULT_BUILD_CONCURRENCY,
-        }
+        Self { max_bytes: None, build_concurrency: kimmy_vector::DEFAULT_BUILD_CONCURRENCY }
     }
 }
 
@@ -700,11 +699,11 @@ pub struct StorageConfig {
     /// This is most of a node's resident memory. redb keeps up to this many
     /// bytes of database pages and evicts only when it needs the room — never
     /// on a timer — so a node settles at whatever its busiest period filled
-    /// and stays there. 256 MiB by default: comfortably more than the working
-    /// set of the deployments this project serves today, a quarter of redb's
-    /// own 1 GiB default, and the number to raise on a node whose database
-    /// file is much larger than that and whose reads are latency-sensitive.
-    pub cache_bytes: u64,
+    /// and stays there. Unset, it is an eighth of the memory the process may
+    /// use and at least 256 MiB (ADR-316, [`crate::cachemem`]). An explicit
+    /// value always wins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
     /// How often to collect records that are past their retention.
     ///
     /// Separate from the retention windows themselves: retention says what is
@@ -1523,7 +1522,7 @@ impl Default for StorageConfig {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             loss_records_per_document: u32::from(kimmy_core::LossLimits::DEFAULT.cap),
             loss_value_cut_bytes: kimmy_core::LossLimits::DEFAULT.cut_bytes,
-            cache_bytes: 256 * 1024 * 1024,
+            cache_bytes: None,
             // Frequent enough that disk use tracks retention rather than
             // sawtoothing, rare enough that the scan is not a background load.
             gc_interval_secs: 10 * 60,
@@ -1866,7 +1865,7 @@ impl Config {
         // log that silently records nothing.
         kimmy_api::AuditMode::parse(&self.audit.mode).map_err(|e| anyhow::anyhow!("audit.{e}"))?;
 
-        if self.storage.cache_bytes < 8 * 1024 * 1024 {
+        if self.storage.cache_bytes.is_some_and(|bytes| bytes < 8 * 1024 * 1024) {
             anyhow::bail!("storage.cache_bytes must be at least 8 MiB (8388608)");
         }
         // The same floor as the page cache, for a related reason: a budget
@@ -1874,7 +1873,7 @@ impl Config {
         // rebuild on the next, which is worse than either bound. Zero is the
         // explicit way to say "no bound", and is allowed.
         let budget = self.vector.index_cache.max_bytes;
-        if budget != 0 && budget < 8 * 1024 * 1024 {
+        if budget.is_some_and(|bytes| bytes != 0 && bytes < 8 * 1024 * 1024) {
             anyhow::bail!(
                 "vector.index_cache.max_bytes must be 0 (unbounded) or at least 8 MiB \
                  (8388608); a smaller budget holds no graph worth building and would \
@@ -2006,14 +2005,24 @@ impl Config {
         Ok(())
     }
 
+    /// The sizes of the page cache and of the graph cache for a process that may use `memory` (ADR-316).
+    pub fn caches(&self, memory: &crate::aggmem::Memory) -> crate::cachemem::Caches {
+        crate::cachemem::Caches::resolve(
+            self.storage.cache_bytes,
+            self.vector.index_cache.max_bytes,
+            memory,
+        )
+    }
+
     /// Redacted form, safe to log at startup.
     pub fn summary(&self) -> String {
         self.summary_for(crate::aggmem::detect_system())
     }
 
-    /// [`Self::summary`] for a process that may use `memory`, which is what the aggregate
+    /// [`Self::summary`] for a process that may use `memory`, which is what the caches and the aggregate
     /// limits unset in the configuration are worked out from.
     pub fn summary_for(&self, memory: crate::aggmem::Memory) -> String {
+        let caches = self.caches(&memory);
         let aggregate = self.aggregate.resolve(memory);
         let seeds = if self.cluster.seeds.is_empty() {
             "none".to_string()
@@ -2028,7 +2037,7 @@ impl Config {
         format!(
             "bind={} scheme={} data_dir={} auth={} local_login={} jwt_previous_secret={} \
              oidc={} mcp={} gc={} ratelimit=[{}] limits=[timeout={}s body={}B] \
-             aggregate=[limit={}B pool={}B] audit={} \
+             caches=[pages={}B graphs={}B] aggregate=[limit={}B pool={}B] audit={} \
              cluster={} seeds=[{}] log={}/{:?} otel={}",
             self.server.bind,
             if self.server.tls.is_enabled() { "https" } else { "http" },
@@ -2049,6 +2058,8 @@ impl Config {
             self.server.rate_limit.describe(),
             self.server.request_timeout_secs,
             self.server.max_body_bytes,
+            caches.pages.bytes,
+            caches.graphs.bytes,
             aggregate.limit,
             aggregate.pool,
             self.audit.mode,
@@ -2703,25 +2714,23 @@ mod tests {
     fn the_index_cache_budget_is_zero_or_at_least_eight_mebibytes() {
         let mut cfg = valid();
         // Zero is the documented way to lift the bound, not a mistake.
-        cfg.vector.index_cache.max_bytes = 0;
+        cfg.vector.index_cache.max_bytes = Some(0);
         cfg.validate().unwrap();
-        cfg.vector.index_cache.max_bytes = 1024 * 1024;
+        cfg.vector.index_cache.max_bytes = Some(1024 * 1024);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("vector.index_cache.max_bytes"), "{err}");
         assert!(err.contains("unbounded"), "the error should say how to lift the bound: {err}");
-        cfg.vector.index_cache.max_bytes = 8 * 1024 * 1024;
+        cfg.vector.index_cache.max_bytes = Some(8 * 1024 * 1024);
         cfg.validate().unwrap();
 
-        // The default is the cache's own default, so a node with no setting
-        // and a test that never sees the config agree on the budget.
-        assert_eq!(
-            Config::default().vector.index_cache.max_bytes,
-            kimmy_vector::DEFAULT_INDEX_CACHE_BYTES
-        );
+        // A small node with no setting and a test that never sees the config
+        // agree on the budget.
+        let small = Config::default().caches(&fake_memory(2 << 30));
+        assert_eq!(small.graphs.bytes, kimmy_vector::DEFAULT_INDEX_CACHE_BYTES);
         assert_eq!(kimmy_vector::DEFAULT_INDEX_CACHE_BYTES, 512 * 1024 * 1024);
 
         let parsed: Config = toml::from_str("[vector.index_cache]\nmax_bytes = 0\n").unwrap();
-        assert_eq!(parsed.vector.index_cache.max_bytes, 0);
+        assert_eq!(parsed.vector.index_cache.max_bytes, Some(0));
         assert!(parsed.vector.worker_enabled, "a sibling table must not disturb the defaults");
     }
 
@@ -2738,7 +2747,7 @@ mod tests {
         let parsed: Config =
             toml::from_str("[vector.index_cache]\nbuild_concurrency = 3\n").unwrap();
         assert_eq!(parsed.vector.index_cache.build_concurrency, 3);
-        assert_eq!(parsed.vector.index_cache.max_bytes, kimmy_vector::DEFAULT_INDEX_CACHE_BYTES);
+        assert_eq!(parsed.vector.index_cache.max_bytes, None);
     }
 
     #[test]
@@ -3821,10 +3830,48 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
     }
 
     #[test]
+    fn the_caches_unset_follow_the_memory_and_set_are_what_was_set() {
+        // Unset is not a number that a printed configuration would set when it is read back.
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("cache_bytes") && !text.contains("max_bytes ="), "{text}");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!((cfg.storage.cache_bytes, cfg.vector.index_cache.max_bytes), (None, None));
+        let caches = cfg.caches(&fake_memory(64 << 30));
+        assert_eq!((caches.pages.bytes, caches.graphs.bytes), (8 << 30, 8 << 30));
+        let summary = cfg.summary_for(fake_memory(64 << 30));
+        assert!(summary.contains("caches=[pages=8589934592B graphs=8589934592B]"), "{summary}");
+
+        // The old defaults, set, are a setting like any other.
+        let cfg: Config = toml::from_str(
+            "[storage]\ncache_bytes = 268435456\n[vector.index_cache]\nmax_bytes = 536870912\n",
+        )
+        .unwrap();
+        let caches = cfg.caches(&fake_memory(64 << 30));
+        assert_eq!((caches.pages.bytes, caches.graphs.bytes), (256 << 20, 512 << 20));
+        assert_eq!(caches.pages.source, crate::cachemem::Source::Explicit);
+        assert_eq!(caches.graphs.source, crate::cachemem::Source::Explicit);
+    }
+
+    #[test]
+    fn the_page_cache_is_at_least_eight_mebibytes_where_it_is_set() {
+        let mut cfg = valid();
+        cfg.storage.cache_bytes = Some(8 * 1024 * 1024 - 1);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.cache_bytes"), "{err}");
+        for good in [Some(8 * 1024 * 1024), None] {
+            cfg.storage.cache_bytes = good;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn the_example_file_leaves_the_aggregate_memory_to_be_derived() {
         let example = include_str!("../../../kimmy.example.toml");
         let cfg: Config = toml::from_str(example).expect("the example parses");
         assert_eq!(cfg.aggregate, AggregateConfig::default());
+        // And the caches.
+        assert_eq!((cfg.storage.cache_bytes, cfg.vector.index_cache.max_bytes), (None, None));
+        assert!(example.contains("# cache_bytes =") && example.contains("# max_bytes ="));
         assert!(example.contains("# memory_limit_bytes ="));
         assert!(example.contains("# memory_pool_bytes ="));
     }

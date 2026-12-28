@@ -11,8 +11,10 @@
 //! unit or scope with `MemoryMax=`) and under a host cgroup namespace, the process's limit is
 //! at `/sys/fs/cgroup/<path in /proc/self/cgroup>/memory.max`, and a limit further up the
 //! tree binds the process as well, so the tightest one from the process's cgroup to the root
-//! is taken. In a private cgroup namespace (the usual container) `/proc/self/cgroup` shows
-//! `/` and the root file is the container's own limit, which is the walk's only step.
+//! is taken. `memory.high` (`MemoryHigh=`) counts as one too: past it the kernel does not end
+//! the process but slows it down, so nothing should be planned to grow past it. In a private
+//! cgroup namespace (the usual container) `/proc/self/cgroup` shows `/` and the root file is
+//! the container's own limit, which is the walk's only step.
 //! cgroup v1 is read the same way under the `memory` controller's mount, and a hybrid layout
 //! (v1 controllers with a v2 `unified` tree that carries no memory controller) falls to v1.
 
@@ -22,12 +24,12 @@ use std::path::{Path, PathBuf};
 /// The root the files below are read under: the machine's own.
 pub const SYSTEM_ROOT: &str = "/";
 
-/// The cgroup v2 mount, and the limit file in each cgroup directory of it.
+/// The cgroup v2 mount, and the limit files in each cgroup directory of it.
 pub const CGROUP_V2_DIR: &str = "sys/fs/cgroup";
-pub const CGROUP_V2_FILE: &str = "memory.max";
+pub const CGROUP_V2_FILES: &[&str] = &["memory.max", "memory.high"];
 /// The cgroup v1 `memory` controller's mount, and the limit file in each directory of it.
 pub const CGROUP_V1_DIR: &str = "sys/fs/cgroup/memory";
-pub const CGROUP_V1_FILE: &str = "memory.limit_in_bytes";
+pub const CGROUP_V1_FILES: &[&str] = &["memory.limit_in_bytes"];
 /// The process's own cgroups, one line each (`0::/path` for v2, `N:controllers:/path`).
 pub const SELF_CGROUP: &str = "proc/self/cgroup";
 pub const MEMINFO: &str = "proc/meminfo";
@@ -127,16 +129,18 @@ fn parse_self_cgroup(text: &str) -> SelfCgroup {
 /// The tightest limit on the way from the cgroup `components` of `mount` up to its root,
 /// and the file it was in. `read` reads a path under the root being looked at. A level with
 /// no file, `max`, nonsense, zero or a limit at or above `ram` binds nothing. The deepest
-/// level wins a tie.
+/// level wins a tie, and there the first of `files`.
 fn tightest(
     root: &Path,
     mount: &str,
-    file: &str,
+    files: &[&str],
     components: &[String],
     ram: Option<u64>,
 ) -> Option<(u64, String)> {
     let mut best: Option<(u64, String)> = None;
-    for depth in (0..=components.len()).rev() {
+    for (depth, file) in
+        (0..=components.len()).rev().flat_map(|depth| files.iter().map(move |file| (depth, file)))
+    {
         let mut dir = PathBuf::from(mount);
         dir.extend(&components[..depth]);
         let relative = dir.join(file);
@@ -165,8 +169,8 @@ pub fn detect_in(root: &Path) -> Memory {
     // With no readable `/proc/self/cgroup` the walk is the root alone: the file a container
     // with a private cgroup namespace has, as before.
     let own = read(SELF_CGROUP).as_deref().map(parse_self_cgroup).unwrap_or_default();
-    let cgroup = tightest(root, CGROUP_V2_DIR, CGROUP_V2_FILE, &own.v2, ram)
-        .or_else(|| tightest(root, CGROUP_V1_DIR, CGROUP_V1_FILE, &own.v1_memory, ram));
+    let cgroup = tightest(root, CGROUP_V2_DIR, CGROUP_V2_FILES, &own.v2, ram)
+        .or_else(|| tightest(root, CGROUP_V1_DIR, CGROUP_V1_FILES, &own.v1_memory, ram));
     match (cgroup, ram) {
         (Some((bytes, path)), _) => Memory { bytes, origin: Origin::Cgroup(path) },
         (None, Some(bytes)) => Memory { bytes, origin: Origin::Ram },
@@ -349,6 +353,28 @@ mod tests {
         machine.file("sys/fs/cgroup/memory.max", "536870912\n");
         assert_eq!(machine.detect().bytes, GIB / 2);
         assert_eq!(machine.detect().origin, cgroup_origin("/sys/fs/cgroup/memory.max"));
+    }
+
+    #[test]
+    fn what_the_kernel_slows_the_process_down_at_is_a_limit_too() {
+        // A unit with `MemoryHigh=2G` alone, then with `MemoryMax=1G` beside it, then the other way about.
+        let machine = Machine::with_ram(32);
+        machine
+            .file(SELF_CGROUP, "0::/s.slice/svc\n")
+            .file("sys/fs/cgroup/s.slice/svc/memory.max", "max\n")
+            .file("sys/fs/cgroup/s.slice/svc/memory.high", "2147483648\n");
+        let high = "/sys/fs/cgroup/s.slice/svc/memory.high";
+        assert_eq!(machine.detect(), Memory { bytes: 2 * GIB, origin: cgroup_origin(high) });
+        machine.file("sys/fs/cgroup/s.slice/svc/memory.max", "1073741824\n");
+        let max = "/sys/fs/cgroup/s.slice/svc/memory.max";
+        assert_eq!(machine.detect(), Memory { bytes: GIB, origin: cgroup_origin(max) });
+        machine.file("sys/fs/cgroup/s.slice/svc/memory.max", "3221225472\n");
+        assert_eq!(machine.detect().origin, cgroup_origin(high));
+        // `max`, as every cgroup has it that was given none, binds nothing, and a parent's counts.
+        machine
+            .file("sys/fs/cgroup/s.slice/svc/memory.high", "max\n")
+            .file("sys/fs/cgroup/s.slice/memory.high", "1073741824\n");
+        assert_eq!(machine.detect().origin, cgroup_origin("/sys/fs/cgroup/s.slice/memory.high"));
     }
 
     #[test]

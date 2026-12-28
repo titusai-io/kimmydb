@@ -100,7 +100,11 @@ pub struct StorageReadings {
     /// buffer together), evictions, and page reads hit and missed, since the
     /// database was opened (`Engine::cache_reading`).
     pub storage_cache: kimmy_storage::CacheReading,
+    /// How large the page cache may grow (`Engine::cache_max_bytes`, ADR-316).
+    pub storage_cache_max_bytes: u64,
     pub vector_index_cache_bytes: u64,
+    /// How large the cache of the vector graphs may grow, zero for no bound (`IndexCache::max_bytes`, ADR-316).
+    pub vector_index_cache_max_bytes: u64,
     /// Resident HNSW graphs served while their rebuild, or the judging of the
     /// snapshot they came from, is due (`IndexCache::stale_graphs`, ADR-245).
     pub vector_graphs_stale: u64,
@@ -537,7 +541,11 @@ pub struct MetricsSnapshot {
     pub store_repairs: kimmy_storage::RepairsAtOpen,
     /// The storage engine's page cache, as [`StorageReadings::storage_cache`].
     pub storage_cache: kimmy_storage::CacheReading,
+    /// As [`StorageReadings::storage_cache_max_bytes`].
+    pub storage_cache_max_bytes: u64,
     pub vector_index_cache_bytes: u64,
+    /// As [`StorageReadings::vector_index_cache_max_bytes`].
+    pub vector_index_cache_max_bytes: u64,
     /// As [`StorageReadings::vector_graphs_stale`].
     pub vector_graphs_stale: u64,
     /// As [`StorageReadings::vector_graph_builds_pending`].
@@ -1849,7 +1857,9 @@ impl Metrics {
             oplog_verified: readings.oplog_verified,
             store_repairs: readings.store_repairs,
             storage_cache: readings.storage_cache,
+            storage_cache_max_bytes: readings.storage_cache_max_bytes,
             vector_index_cache_bytes: readings.vector_index_cache_bytes,
+            vector_index_cache_max_bytes: readings.vector_index_cache_max_bytes,
             vector_graphs_stale: readings.vector_graphs_stale,
             vector_graph_builds_pending: readings.vector_graph_builds_pending,
             vector_graph_unreached_sample: readings.vector_graph_unreached_sample,
@@ -2281,6 +2291,9 @@ impl Metrics {
              # TYPE kimmy_storage_bytes gauge\n\
              kimmy_storage_bytes {storage}\n\
              {storage_cache}\
+             # HELP kimmy_storage_cache_max_bytes The size of the page cache this store was opened with, in bytes: storage.cache_bytes where it is set, else an eighth of the memory the process may use and at least 256 MiB.\n\
+             # TYPE kimmy_storage_cache_max_bytes gauge\n\
+             kimmy_storage_cache_max_bytes {page_cache_max}\n\
              # HELP kimmy_store_repairs_total What this process had to repair when it opened a store that was not closed: rolled_back=\"false\" kept every commit, and applied from the commit log those that only the log had; rolled_back=\"true\" found a last commit that was not whole, which nobody was told had succeeded unless the disk lost or damaged it, and discarded it. At most one per process. A repair after a clean shutdown means a damaged store.\n\
              # TYPE kimmy_store_repairs_total counter\n\
              kimmy_store_repairs_total{{rolled_back=\"false\"}} {repairs_kept}\n\
@@ -2300,9 +2313,12 @@ impl Metrics {
              # HELP kimmy_oplog_verified_walk_seconds How long that walk took. 0 with no record.\n\
              # TYPE kimmy_oplog_verified_walk_seconds gauge\n\
              kimmy_oplog_verified_walk_seconds {oplog_verified_secs}\n\
-             # HELP kimmy_vector_index_cache_bytes Estimated bytes of HNSW graphs held in memory across vector collections. Bounded by vector.index_cache.max_bytes; a graph larger than the whole budget is held anyway.\n\
+             # HELP kimmy_vector_index_cache_bytes Estimated bytes of HNSW graphs and packed vectors held in memory across vector collections, those being read or packed now among them. Bounded by vector.index_cache.max_bytes; a graph larger than the whole budget is held anyway.\n\
              # TYPE kimmy_vector_index_cache_bytes gauge\n\
              kimmy_vector_index_cache_bytes {index_cache}\n\
+             # HELP kimmy_vector_index_cache_max_bytes The bound of the HNSW graphs and packed vectors held in memory, in bytes: vector.index_cache.max_bytes where it is set, else an eighth of the memory the process may use and at least 512 MiB. 0 is no bound.\n\
+             # TYPE kimmy_vector_index_cache_max_bytes gauge\n\
+             kimmy_vector_index_cache_max_bytes {index_cache_max}\n\
              # HELP kimmy_vector_graphs_stale HNSW graphs served while they are rebuilt: adopted from a snapshot that was behind the store, or from one a previous process saved and a builder has not yet judged. Rises at the first start of 0.52.0 with the collections searched and falls as the rebuilds land; a graph evicted meanwhile is counted by kimmy_vector_graph_builds_pending.\n\
              # TYPE kimmy_vector_graphs_stale gauge\n\
              kimmy_vector_graphs_stale {graphs_stale}\n\
@@ -2746,6 +2762,8 @@ impl Metrics {
             oplog_verified_secs = readings.oplog_verified.elapsed_ms as f64 / 1e3,
             storage_cache = storage_cache,
             index_cache = readings.vector_index_cache_bytes,
+            index_cache_max = readings.vector_index_cache_max_bytes,
+            page_cache_max = readings.storage_cache_max_bytes,
             graphs_stale = readings.vector_graphs_stale,
             builds_pending = readings.vector_graph_builds_pending,
             unreached_sample = readings.vector_graph_unreached_sample,
@@ -4236,7 +4254,9 @@ mod tests {
                 read_hits: 9_103,
                 read_misses: 9_104,
             },
+            storage_cache_max_bytes: 9_105,
             vector_index_cache_bytes: 48,
+            vector_index_cache_max_bytes: 9_106,
             vector_graphs_stale: 1_501,
             vector_graph_builds_pending: 1_503,
             vector_graph_unreached_sample: 1_502,
@@ -4844,6 +4864,9 @@ kimmy_write_lock_held_cpu_unmeasured_total 99
 # HELP kimmy_storage_bytes Size of the database file on disk. The commit log beside it (kimmy_commit_log_size_bytes) is not in it.
 # TYPE kimmy_storage_bytes gauge
 kimmy_storage_bytes 47
+# HELP kimmy_storage_cache_max_bytes The size of the page cache this store was opened with, in bytes: storage.cache_bytes where it is set, else an eighth of the memory the process may use and at least 256 MiB.
+# TYPE kimmy_storage_cache_max_bytes gauge
+kimmy_storage_cache_max_bytes 9105
 # HELP kimmy_store_repairs_total What this process had to repair when it opened a store that was not closed: rolled_back=\"false\" kept every commit, and applied from the commit log those that only the log had; rolled_back=\"true\" found a last commit that was not whole, which nobody was told had succeeded unless the disk lost or damaged it, and discarded it. At most one per process. A repair after a clean shutdown means a damaged store.
 # TYPE kimmy_store_repairs_total counter
 kimmy_store_repairs_total{rolled_back=\"false\"} 1401
@@ -4863,9 +4886,12 @@ kimmy_oplog_verified_logical_bytes 1303
 # HELP kimmy_oplog_verified_walk_seconds How long that walk took. 0 with no record.
 # TYPE kimmy_oplog_verified_walk_seconds gauge
 kimmy_oplog_verified_walk_seconds 1.304
-# HELP kimmy_vector_index_cache_bytes Estimated bytes of HNSW graphs held in memory across vector collections. Bounded by vector.index_cache.max_bytes; a graph larger than the whole budget is held anyway.
+# HELP kimmy_vector_index_cache_bytes Estimated bytes of HNSW graphs and packed vectors held in memory across vector collections, those being read or packed now among them. Bounded by vector.index_cache.max_bytes; a graph larger than the whole budget is held anyway.
 # TYPE kimmy_vector_index_cache_bytes gauge
 kimmy_vector_index_cache_bytes 48
+# HELP kimmy_vector_index_cache_max_bytes The bound of the HNSW graphs and packed vectors held in memory, in bytes: vector.index_cache.max_bytes where it is set, else an eighth of the memory the process may use and at least 512 MiB. 0 is no bound.
+# TYPE kimmy_vector_index_cache_max_bytes gauge
+kimmy_vector_index_cache_max_bytes 9106
 # HELP kimmy_vector_graphs_stale HNSW graphs served while they are rebuilt: adopted from a snapshot that was behind the store, or from one a previous process saved and a builder has not yet judged. Rises at the first start of 0.52.0 with the collections searched and falls as the rebuilds land; a graph evicted meanwhile is counted by kimmy_vector_graph_builds_pending.
 # TYPE kimmy_vector_graphs_stale gauge
 kimmy_vector_graphs_stale 1501
@@ -5891,9 +5917,12 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 s.storage_cache.read_misses
             ));
         } else {
-            assert!(!out.contains("kimmy_storage_cache"), "absent without the feature: {out}");
+            let rest = out.replace("kimmy_storage_cache_max_bytes", "");
+            assert!(!rest.contains("kimmy_storage_cache"), "absent without the feature: {out}");
         }
+        expect(&format!("kimmy_storage_cache_max_bytes {}\n", s.storage_cache_max_bytes));
         expect(&format!("kimmy_vector_index_cache_bytes {}\n", s.vector_index_cache_bytes));
+        expect(&format!("kimmy_vector_index_cache_max_bytes {}\n", s.vector_index_cache_max_bytes));
         expect(&format!("kimmy_vector_graphs_stale {}\n", s.vector_graphs_stale));
         expect(&format!("kimmy_vector_graph_builds_pending {}\n", s.vector_graph_builds_pending));
         expect(&format!(
@@ -6813,6 +6842,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
                 + kimmy_cluster::ConfirmOutcome::COUNT
                 // The restored-member replay, by way and result (ADR-212).
                 + 2 * kimmy_cluster::ReplayResult::ALL.len()
+                // The most that the page cache and the cache of the vector graphs may take (ADR-316).
+                + 2
                 // The storage engine's page cache: its fill, its evictions,
                 // and its reads hit and missed; only with its statistics.
                 + if cfg!(feature = "storage-cache-metrics") { 4 } else { 0 }

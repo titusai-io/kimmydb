@@ -72,9 +72,9 @@ fails fast on a bad volume mount.
 | `server.max_body_bytes` | `KIMMY_MAX_BODY_BYTES` | `2097152` | Largest request body; `413 payload_too_large` over it. The default is what every release has enforced. Decided first, while the body is read: a document that a small body would grow past 16 MiB is refused after it, `413 document_too_large` ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)) |
 | `aggregate.memory_limit_bytes` | `KIMMY_AGGREGATE_MEMORY_LIMIT_BYTES` | half the pool | The most bytes (an estimate of what the documents take parsed, [below](#what-the-limit-refuses-today)) one aggregation may hold at once: the documents it reads, each stage's input and output while the stage runs, the groups and joined arrays it builds, and its answer ([Aggregation](aggregation.md#what-one-request-may-hold-in-bytes)); also what one `find`, one indexed write or one filtered vector search holds of the keys of an index range, the documents a write matches and the ids a filter admits ([below](#aggregation-memory)). Over it, `413 answer_too_large` naming what held the memory, at the first byte over. At least 1 MiB. **Unset, it is derived** (see [Aggregation memory](#aggregation-memory)); an explicit value wins. **Breaking in 0.59.0**: a pipeline whose held bytes pass the limit ran before and is refused now |
 | `aggregate.memory_pool_bytes` | `KIMMY_AGGREGATE_MEMORY_POOL_BYTES` | a tenth of the memory | The most bytes (the same estimate) all aggregations on this node, and the finds, writes and filtered vector searches that hold the keys of an index range or the ids a filter admits, may hold together. A request reserves from it as its own total grows and returns it when it ends; one the pool cannot cover is answered `503 timeout` with `retry: wait` and `Retry-After: 1`. At least `aggregate.memory_limit_bytes`. **Unset, it is a tenth of the memory limit of the process's cgroup** (the tightest cgroup v2 `memory.max`, else v1 `memory.limit_in_bytes`, from its own cgroup up to the root) **or, with none, of the machine's RAM**; the startup log names the file or says which. See [Aggregation memory](#aggregation-memory) |
-| `storage.cache_bytes` | — | `268435456` | Bound on redb's page cache — most of the node's resident memory. Filled by reads and never released on a timer, so RSS settles at the busiest period's level; raise it for a large, latency-sensitive database, lower it for a small footprint. Budget ~1.25× this value in resident memory when full: each cached page is held in an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class (so the default 256 MiB cache occupies ~320 MiB resident when full) |
-| `vector.index_cache.max_bytes` | — | `536870912` | Bound on the HNSW graphs kept in memory across vector collections, least recently searched evicted first. About `dim × 4 + 5,000` bytes per chunk (6.5 KB at 384 dimensions, 11 KB at 1,536); size it so the routinely searched collections fit, or their searches pay a rebuild. A single graph over the whole bound is held anyway. `0` lifts the bound (ADR-103) |
-| `vector.index_cache.build_concurrency` | — | `1` | How many HNSW graphs are built at once, on builder threads off the request path (ADR-245). A search of a collection whose graph is being built is answered by the graph it had, or by an exact scan under `server.request_timeout_secs`. A build is CPU and memory bound (a 100,000 × 384 graph peaks at about 1.3 GiB), and the first start of 0.52.0 asks for every collection's, so they queue. At least `1`. 0.51.x refuses a configuration that names it: remove it before rolling back |
+| `storage.cache_bytes` | — | an eighth of the memory, at least `268435456` | Bound on redb's page cache — most of the node's resident memory. Unset, it follows the memory the process may use ([The two caches](#the-two-caches)). Filled by reads and never released on a timer, so RSS settles at the busiest period's level; lower it on a machine shared with other programs or members. Budget ~1.25× this value in resident memory when full: each cached page is held in an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class (so a 256 MiB cache occupies ~320 MiB resident when full) |
+| `vector.index_cache.max_bytes` | — | an eighth of the memory, at least `536870912` | Bound on the HNSW graphs and the packed vectors kept in memory across vector collections, those being read or packed by a search among them; the least recently searched are evicted first, packed vectors before graphs. Unset, it follows the memory the process may use ([The two caches](#the-two-caches)). About `dim × 4 + 5,000` bytes per chunk (6.5 KB at 384 dimensions, 11 KB at 1,536); size it so the routinely searched collections fit, or their searches pay a rebuild. A single graph over the whole bound is held anyway. `0` lifts the bound (ADR-103) |
+| `vector.index_cache.build_concurrency` | — | `1` | How many HNSW graphs are built at once, on builder threads off the request path (ADR-245). A search of a collection whose graph is being built is answered by the graph it had, or by an exact scan under `server.request_timeout_secs`. A build is CPU and memory bound (a 100,000 × 384 graph peaks at about 1.3 GiB, and one build takes half of the processors, or up to 4 where there are 8 or fewer, so **a value above 1 multiplies that**: 4 builds on 64 processors are 128 threads, where 0.75.0 took 16), and the first start of 0.52.0 asks for every collection's, so they queue. At least `1`. 0.51.x refuses a configuration that names it: remove it before rolling back |
 | `auth.root_user` | `KIMMY_ROOT_USER` | `root` | First start only |
 | `auth.root_password` | `KIMMY_ROOT_PASSWORD` | — | Required unless `--insecure-no-auth`. Off loopback, an example's value (`changeme`, `hunter2`, …) is refused |
 | `auth.jwt_secret` | `KIMMY_JWT_SECRET` | — | **Required whenever auth is on**, single node or cluster — without it the node refuses to start rather than sign tokens with a built-in constant. ≥32 bytes (was 16 up to 0.16.x), and **identical on every node** of a cluster |
@@ -262,9 +262,9 @@ held documents take parsed (a document of many small fields is charged many time
 and a request takes a little more than that while it builds its answer, so a
 fixed 1 GiB a request would end a member in a 2 GiB container. Unset, the settings are worked out at
 startup from the memory the process may use: **the memory limit of the cgroup it runs in**, which
-is the tightest `memory.max` from the process's own cgroup (the path in `/proc/self/cgroup`, as under
-systemd with `MemoryMax=` or in a host cgroup namespace) up through its parents to
-`/sys/fs/cgroup/memory.max` (cgroup v2), else the same walk over `memory.limit_in_bytes` under
+is the tightest `memory.max` or `memory.high` from the process's own cgroup (the path in `/proc/self/cgroup`, as under
+systemd with `MemoryMax=` or `MemoryHigh=`, or in a host cgroup namespace) up through its parents to
+`/sys/fs/cgroup` (cgroup v2; `memory.high`, past which the kernel slows a process down, counts since 0.76.0), else the same walk over `memory.limit_in_bytes` under
 `/sys/fs/cgroup/memory` (cgroup v1, the `memory` controller's path); at any level, `max`, a missing
 file, an unreadable value, `0` and a limit above the machine's RAM are no limit. In a private cgroup
 namespace (the usual container) the process's path is `/` and the root file is the container's own
@@ -281,8 +281,8 @@ pool under an explicit limit is refused at startup.
 **Sizing.** Raise them only knowing what a request costs: take the memory you can give
 aggregations, divide by about 4 for the parsed overhead and by the two copies a stage holds, and that
 is the pool; the request limit is the share of it you are willing to give one caller, usually a half
-or a quarter. `storage.cache_bytes` (256 MiB) and `vector.index_cache.max_bytes` (512 MiB) are
-separate. `kimmy_aggregate_memory_pool_used_bytes` is the pool in use now, and a rise in
+or a quarter. `storage.cache_bytes` and `vector.index_cache.max_bytes` are
+separate ([The two caches](#the-two-caches)). `kimmy_aggregate_memory_pool_used_bytes` is the pool in use now, and a rise in
 `kimmy_aggregate_memory_pool_refusals_total` is more concurrent large requests (aggregations,
 finds, writes and filtered vector searches) than the pool holds;
 `kimmy_aggregate_memory_limit_refusals_total` is pipelines that need more than a request may
@@ -363,6 +363,82 @@ What to do about a `413` from the limit:
 The stages that stream hold a source of any size, as the executor takes it one document at a time
 ([Deviations](deviations.md#memory-limit-adr-269)
 keeps what is left: the stages that block, and the answer as one body).
+
+### The two caches
+
+A member keeps pages of the database file in one cache (`storage.cache_bytes`) and in another (`vector.index_cache.max_bytes`)
+the graphs of its vector collections, and the packed vectors of those that are searched without a graph. **Unset, each may grow to an eighth of the memory the process may use, and to no less
+than 256 and 512 MiB** ([ADR-316](decisions.md#adr-316--vector-builds-and-the-two-caches-follow-the-machine)). That memory is
+found as for [aggregations](#aggregation-memory): the tightest limit of the process's cgroup and its parents, `MemoryMax=` or
+`MemoryHigh=`, else the machine's RAM. A value that is set always wins. Up to 0.75.0 the defaults were 256 and 512 MiB on every machine.
+
+The startup log has both sizes in its summary (`caches=[pages=..B graphs=..B]`) and an `INFO` line, `caches:
+storage.cache_bytes .. (an eighth of the cgroup memory limit in ..), vector.index_cache.max_bytes .. (..)`, that says where
+each came from: an eighth of what, the least by default, or set explicitly. `kimmyd check-config` prints the same line for the
+machine it runs on. On a running member `kimmy_storage_cache_max_bytes` and `kimmy_vector_index_cache_max_bytes` are the sizes
+that its caches have.
+
+**The sizes are ceilings, not allocations.** A member with a page cache of 256 MiB, 4 GiB or 8 GiB takes the same 50 to 100 MiB
+when it is ready, a tenth of a second after its start. The cache then fills with what is read and written, up to 1.25 to
+1.3 times the setting, and stays there: 5.2 GiB of resident memory at 4 GiB. What the page
+cache does not hold can still be in the kernel's file cache, which has what is left of the memory.
+
+**The second one counts what is still being made.** A search of a collection without a graph packs the vectors it scans, so that
+the next search has them in memory. It takes room for all of them first, one search at a time for each collection, and scans
+without packing where there is none. A graph takes its room before it is read from its snapshot. So however many searches come
+at once, they do not pass the bound. Up to 0.75.0 each of them could hold up to half of it for itself, uncounted. Only a graph
+that is being built is not in it: see [the setting](#configuration) `vector.index_cache.build_concurrency`.
+
+What the defaults add up to, with everything full: the page cache at 1.25 times its size, the graphs, the aggregation pool
+(a tenth), and the 256 MiB that can be held for the database file on a disk that is slow:
+
+| Memory of the member | `storage.cache_bytes` | `vector.index_cache.max_bytes` | All together |
+|---|---|---|---|
+| 1 GiB | 256 MiB | 512 MiB | **1,190 MiB, 116 %** |
+| 1.5 GiB | 256 MiB | 512 MiB | **1,242 MiB, 81 %** |
+| 2 GiB | 256 MiB | 512 MiB | 1,293 MiB, 63 % |
+| 3 GiB | 384 MiB | 512 MiB | 1,555 MiB, 51 % |
+| 4 GiB | 512 MiB | 512 MiB | 1,818 MiB, 44 % |
+| 8 GiB | 1 GiB | 1 GiB | 3.3 GiB, 41 % |
+| 64 GiB | 8 GiB | 8 GiB | 24.6 GiB, 38 % |
+| 512 GiB | 64 GiB | 64 GiB | 195.5 GiB, 38 % |
+
+The rest is for requests, for what the allocator keeps, and for the rebuild of a graph, which needs the new graph and a copy
+of its vectors beside the old one.
+
+**A member of 1 GiB cannot fill everything at once.** The least sizes are those of 0.75.0 and earlier, so nothing changes
+there, and a member only gets to them after it has read that many pages and searched that many vectors. One of 1 GiB, with
+600 MB of documents read and 80,000 vectors of 384 dimensions searched in four collections, held 800 MiB with both caches full,
+and ran. When clients then loaded as many documents again, one grouped them all, and the four graphs were built again, all at
+the same time, the kernel ended it for lack of memory. A member of 2 GiB went through the same with a peak of 1.3 GiB. So on a
+member of less than 2 GiB that has vector collections, set the caches:
+
+| Memory of the member | `storage.cache_bytes` | `vector.index_cache.max_bytes` | All together |
+|---|---|---|---|
+| 1 GiB | `134217728` (128 MiB) | `100663296` (96 MiB) | 614 MiB, 60 % |
+| 1.5 GiB | leave it unset (256 MiB) | `201326592` (192 MiB) | 922 MiB, 60 % |
+
+```toml
+# A member of 1 GiB
+[storage]
+cache_bytes = 134217728
+[vector.index_cache]
+max_bytes = 100663296
+```
+
+With these the member of 1 GiB went through the same load with a peak of 820 MiB. It keeps the graphs of some 15,000 vectors of
+384 dimensions in memory, or one larger graph alone, and loads the others from their snapshots when they are searched.
+
+**Several members on one host, or a member beside other programs.** A member without a memory limit of its own sees the RAM of
+the whole machine and takes an eighth of it for each cache, and so does every other member there. Three of them on one host can
+grow to more than the host has. Give each a limit (`docker run --memory`, `MemoryMax=` in a systemd unit, `resources.limits.memory`
+in Kubernetes), which all these defaults then follow, or set both values yourself in `[storage]` and `[vector.index_cache]`,
+and `aggregate.memory_pool_bytes` with them. The limit is the better way, because it also holds what no setting bounds.
+
+**The processors are shared in the same way.** A graph build takes half of the processors that the process may use, or up to 4
+where there are 8 or fewer, and without a limit each member on the host counts all of them. To give a member fewer, limit them: `docker run --cpus` or `--cpuset-cpus`, `CPUQuota=` in a systemd
+unit, `resources.limits.cpu` in Kubernetes. A member under a limit of 4 processors builds with 3 threads. A weight does not do it
+(`--cpu-shares`, `CPUWeight=`, `resources.requests.cpu`): the member then still counts all of them.
 
 ### Refused at startup
 
@@ -952,7 +1028,11 @@ member stopped while its peers pull from it exits at once, where before
 **Give a stop 30 s or more, measured from the signal.** The phases above come
 to about 27 s at most: 22 s to the runtime's shutdown, 3 s for the store's
 close where less than that is left of the 22 s, and 2 s for telemetry. (The
-close's time is the `elapsed_ms` on `engine closed`.) Kubernetes' `terminationGracePeriodSeconds` (30 s by
+close's time is the `elapsed_ms` on `engine closed`. It grows with the pages in memory, by 0.1 to 0.2 s for each GiB: from
+a page cache of some 16 GiB on, the default with 128 GiB of memory, it can be more than the 3 s that are left after requests
+that used up the drain. The stop is then an unclean one, loses nothing, and the next start applies the commit log. After the last
+line of the log the kernel takes the memory back, some 0.3 s for each GiB resident, and a grace period counts that too: add 5 s
+for a member of 16 GiB resident.) Kubernetes' `terminationGracePeriodSeconds` (30 s by
 default) includes any `preStop` hook, so a hook's time comes out of it: raise
 the grace by as much. Docker's and Compose's default is 10 s, which is too
 short: use `docker stop --time 30` or `--stop-timeout 30`, or
@@ -1547,10 +1627,12 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_oplog_verified_entries` | Oplog entries read by the walk that last verified the version vector, at a start or a rewind. It describes that walk, not the oplog now. **0 means no record: the next start walks** |
 | `kimmy_oplog_verified_logical_bytes` | Key and value bytes that walk read: **logical bytes, not bytes of the file**, which redb's pages and free space make larger. The figure to divide a cold start's time by. 0 with no record |
 | `kimmy_oplog_verified_walk_seconds` | How long that walk took, warm or cold as it happened to be. 0 with no record |
+| `kimmy_storage_cache_max_bytes` | How large the page cache may grow: the size this store was opened with, `storage.cache_bytes` or [what is derived](#the-two-caches) where that is unset. Unlike the three below, every `kimmyd` has it. OTLP: `kimmy.storage.cache.max_bytes`, unit `By` |
 | `kimmy_storage_cache_bytes` | **Only in a build with the `storage-cache-metrics` feature** ([the page cache's statistics](#the-page-caches-statistics)); absent otherwise. Bytes the storage engine's page cache holds now, from redb's own count: the **read cache and the write buffer together**, filled by reads **and by commits**. Bounded by `storage.cache_bytes`, but **softly**: it can briefly exceed the bound, and can count a page twice after a non-durable commit. Never released on a timer, so it climbs to the busiest period's working set and stays there. **Read it against `storage.cache_bytes` and `kimmy_process_resident_bytes`.** A step in resident memory **matched** by a step here is the cache filling, which is bounded and expected. **A rise in resident memory with this gauge flat is outside redb's page cache**: the rest of the heap — vector graphs, which `kimmy_vector_index_cache_bytes` estimates; requests in flight; memory the allocator keeps after a burst; evicted pages still held by an open reader. **The cache is heap too**, not a mapping of the file, so the kernel's anonymous and file-backed split cannot separate the two; this gauge can |
 | `kimmy_storage_cache_evictions_total` | **Only in a build with the `storage-cache-metrics` feature** ([the page cache's statistics](#the-page-caches-statistics)); absent otherwise. Pages the page cache gave up, since the database was opened: **read-cache pages dropped to make room**, and **write-buffer pages written out early** once a transaction's writes pass half of `storage.cache_bytes`. Rising with reads while `kimmy_storage_cache_bytes` sits at the bound means the working set is larger than the cache, so reads that miss go to the file: the miss count below shows it, and so does `kimmy_write_lock_held_component_seconds_total{component="read"}` for the reads made under the writer. Rising with one large bulk write is the write buffer spilling |
 | `kimmy_storage_cache_reads_total{result}` | **Only in a build with the `storage-cache-metrics` feature** ([the page cache's statistics](#the-page-caches-statistics)); absent otherwise. Page reads served from the cache (**`hit`**) or from the file (**`miss`**), since the database was opened. `rate(…{result="miss"}) / rate(…)` is the miss ratio: near 0 once a working set that fits is warm, and the first number to read when `storage.cache_bytes` is being sized |
-| `kimmy_vector_index_cache_bytes` | Estimated bytes of HNSW graphs resident in memory — the figure `vector.index_cache.max_bytes` bounds, by the same estimate. Pinned at the bound while vector searches are slow is eviction churn: collections are rebuilding graphs on each other's behalf, and the bound wants raising |
+| `kimmy_vector_index_cache_max_bytes` | The bound of the gauge below as the cache has it: `vector.index_cache.max_bytes`, or [what is derived](#the-two-caches) where that is unset; 0 where the bound is lifted. OTLP: `kimmy.vector.index_cache.max_bytes`, unit `By` |
+| `kimmy_vector_index_cache_bytes` | Estimated bytes of HNSW graphs and packed vectors held in memory, those being read or packed by a search among them — the figure `vector.index_cache.max_bytes` bounds, by the same estimate. The graph just being built is not in it. Pinned at the bound while vector searches are slow is eviction churn: collections are rebuilding graphs on each other's behalf, and the bound wants raising |
 | `kimmy_vector_graphs_stale` | HNSW graphs served while they are rebuilt (ADR-245): adopted from a snapshot that was behind the store, or from one a previous process saved and a builder has not yet judged. At the first start of 0.52.0 it rises to the vector collections a member has searched and falls as their rebuilds land, one at a time by default (`vector.index_cache.build_concurrency`). It counts only graphs resident: a collection with no graph, and an adopted graph evicted while its rebuild waits, are in `kimmy_vector_graph_builds_pending`. One that does not fall is a builder that cannot keep up |
 | `kimmy_vector_graph_builds_pending` | HNSW builds queued or running, one per collection (ADR-245), whether or not the collection has a graph meanwhile: what `kimmy_vector_graphs_stale` counts, and also a collection with no graph at all, whose searches are exact scans until its build lands, and an adopted graph the budget evicted while its rebuild waited. After a roll, the next member is rolled once this and `kimmy_vector_graphs_stale` both read 0 |
 | `kimmy_vector_graph_unreached_sample` | The highest score among the HNSW graphs this process built and holds: of the 128 stored vectors each build asks to find themselves, how many did not at the build check's search effort (ADR-241). 8 or more is also logged at `WARN`, naming the collection. Every vector is linked into the graph, so a high score is a collection that is hard to search approximately, which recall pays for, not one that lost data; a graph loaded from a snapshot counts 0 |
@@ -2634,7 +2716,8 @@ for those the two surfaces genuinely cannot disagree.
 **The engine's block is bridged too** — `kimmy.databases`, `kimmy.collections`,
 `kimmy.unique_violations`, `kimmy.commits`, `kimmy.fsyncs`,
 `kimmy.commits.grouped`, `kimmy.storage.bytes`, `kimmy.storage.blocks_missing`, the
-`kimmy.commit_log.*` and `kimmy.checkpoint*` ones, `kimmy.vector.index_cache.bytes`,
+`kimmy.commit_log.*` and `kimmy.checkpoint*` ones, `kimmy.storage.cache.max_bytes`,
+`kimmy.vector.index_cache.bytes`, `kimmy.vector.index_cache.max_bytes`,
 `kimmy.vector.graphs.stale`, `kimmy.vector.graph.builds_pending`,
 `kimmy.vector.graph.unreached_sample`,
 `kimmy.process.resident.bytes`, `kimmy.process.resident.peak.bytes` and
@@ -2737,7 +2820,7 @@ space comes back when the transfer ends ([ADR-170](decisions.md)).
 - **Memory**: redb's page cache, filled to its cap. The walk reads every page of
   the store through redb's read cache, so on a store larger than
   `storage.cache_bytes` the member's anonymous memory rises to the cache cap
-  (256 MiB by default) during the walk and stays there under the allocator
+  ([an eighth of the memory](#the-two-caches) by default) during the walk and stays there under the allocator
   afterwards, as any full read does. The spilled backup itself is file-backed
   and not resident; the handler adds one read chunk. Measured on 0.29.0: a
   531 MB backup on a partly warm cache raised resident memory by 91 MiB. Until
@@ -3068,7 +3151,7 @@ partially read.
 | Embedding throughput | **One node embeds a given collection** — its rendezvous owner ([ADR-077](decisions.md)), the same assignment as TTL and webhooks. Adding members does not raise the rate at which *one* collection is embedded; it raises how many collections embed at once, because ownership spreads them across members. Size the provider for the busiest collection's arrival rate, and see [Vectors](vectors.md#throughput-and-why-more-nodes-do-not-embed-one-collection-faster). Within one owner, `[vector.batch]` decides how many documents share a provider call |
 | Change-stream buffer | 1024 events per subscriber; lag recovers from disk |
 | `find` result cap | 100 default, 10,000 maximum |
-| Resident memory | Roughly **~1.25× `storage.cache_bytes`** (each cached storage page is an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class, so the default `storage.cache_bytes = 256 MiB` occupies ~320 MiB resident when full), plus up to `vector.index_cache.max_bytes` of HNSW graphs (see below), plus the allocator's retained peak — mimalloc's ([ADR-117](decisions.md)), which under a burst of concurrent writes measured about twice what glibc's malloc retained and four times musl's; [Benchmarks](benchmarks.md#the-allocator-musl-glibc-and-mimalloc) has the figures, **plus up to 256 MiB of the database file held until a checkpoint is durable** (`kimmy_checkpoint_held_bytes`): a few MiB on a disk that keeps up, and the whole of it only on one that does not ([ADR-306](decisions.md)). **`kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default at startup** ([ADR-288](decisions.md)) to prevent Linux's `khugepaged` from refilling purged allocator holes and inflating idle RSS; operators can opt back in with `MIMALLOC_ALLOW_THP=1`. **`kimmy_process_resident_bytes` is the whole of it**, as the kernel counts it; size a container limit from that gauge, not from the two byte gauges, which each bound one part. It does not come down promptly by itself: redb's cache evicts only for room, graphs go only when the budget needs the room, and the allocator hands freed heap back to the kernel in whole segments on its own schedule — a 0.24.0 member sat at its limit for eleven minutes after the load on it ended, came down to a third, and went back up with nothing running (see below). A restart is the certain reset; `kimmy_process_resident_peak_bytes` says what the last run climbed to. A backup adds no more than a full read does: it walks every page through redb's read cache, so on a store larger than `storage.cache_bytes` it fills the cache to its cap (256 MiB by default, ~320 MiB resident), which then stays under the allocator — a 531 MB backup on a partly warm cache measured +91 MiB on 0.29.0. The backup image itself is spilled to a file and is not resident ([ADR-170](decisions.md)) |
+| Resident memory | Roughly **~1.25× `storage.cache_bytes`** (each cached storage page is an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class, so a `storage.cache_bytes` of 256 MiB occupies ~320 MiB resident when full; [unset](#the-two-caches), it is an eighth of the memory and at least 256 MiB), plus up to `vector.index_cache.max_bytes` of HNSW graphs (see below), plus the allocator's retained peak — mimalloc's ([ADR-117](decisions.md)), which under a burst of concurrent writes measured about twice what glibc's malloc retained and four times musl's; [Benchmarks](benchmarks.md#the-allocator-musl-glibc-and-mimalloc) has the figures, **plus up to 256 MiB of the database file held until a checkpoint is durable** (`kimmy_checkpoint_held_bytes`): a few MiB on a disk that keeps up, and the whole of it only on one that does not ([ADR-306](decisions.md)). **`kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default at startup** ([ADR-288](decisions.md)) to prevent Linux's `khugepaged` from refilling purged allocator holes and inflating idle RSS; operators can opt back in with `MIMALLOC_ALLOW_THP=1`. **`kimmy_process_resident_bytes` is the whole of it**, as the kernel counts it; size a container limit from that gauge, not from the two byte gauges, which each bound one part. It does not come down promptly by itself: redb's cache evicts only for room, graphs go only when the budget needs the room, and the allocator hands freed heap back to the kernel in whole segments on its own schedule — a 0.24.0 member sat at its limit for eleven minutes after the load on it ended, came down to a third, and went back up with nothing running (see below). A restart is the certain reset; `kimmy_process_resident_peak_bytes` says what the last run climbed to. A backup adds no more than a full read does: it walks every page through redb's read cache, so on a store larger than `storage.cache_bytes` it fills the cache to its cap (1.25 times `storage.cache_bytes` resident), which then stays under the allocator — a 531 MB backup on a partly warm cache measured +91 MiB on 0.29.0. The backup image itself is spilled to a file and is not resident ([ADR-170](decisions.md)) |
 
 Oplog entries carry full post-images, so update-heavy workloads on large
 documents grow the log quickly: 10 KB documents updated once a second is roughly
@@ -3147,7 +3230,8 @@ is the number a cgroup limit is enforced against and the only series that
 measures it. Budget at least `~1.25 × storage.cache_bytes` for a full page cache
 (each cached page is an `Arc<[u8]>` whose 16-byte header lands power-of-two
 pages in mimalloc's 1.25× size class: `256 MiB` of configured cache occupies
-~320 MiB resident when full), plus `vector.index_cache.max_bytes`, plus 256 MiB
+~320 MiB resident when full; [The two caches](#the-two-caches) says what the
+defaults are), plus `vector.index_cache.max_bytes`, plus 256 MiB
 for what is held for the database file while a checkpoint is written, plus
 headroom for concurrent requests and allocator retention. To stop Linux's
 `khugepaged` from refilling purged allocator holes and inflating idle RSS after
