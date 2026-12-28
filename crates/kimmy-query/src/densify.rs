@@ -294,10 +294,10 @@ struct Row {
     part: usize,
 }
 
-/// One partition: the fields a generated document carries, and the values that order it.
+/// One partition: the value of each of the partition fields, which a generated document carries and
+/// which order the partitions. `None` for a field the partition does not have.
 struct Part {
-    fields: Document,
-    rep: Vec<Option<Bson>>,
+    values: Vec<Option<Bson>>,
 }
 
 /// Where a grid has got to in one partition.
@@ -360,6 +360,7 @@ impl Grid<'_> {
 }
 
 /// The range of one partition: its start, its end, and whether the end is a grid point.
+#[derive(Clone)]
 struct Span {
     lo: Bson,
     hi: Bson,
@@ -422,44 +423,45 @@ fn pass(grid: &Grid<'_>, cursor: &mut Cursor, value: &Bson) -> Result<()> {
     Ok(())
 }
 
-/// What one partition holds besides its [`Part`] and its key: the lowest and highest value it was
-/// seen at, its span, its cursor, its place in the order, what a document generated in it holds,
-/// and the lists of its documents.
-const PART_WORK: usize = std::mem::size_of::<Option<(Bson, Bson)>>()
-    + std::mem::size_of::<Option<Span>>()
+/// What one partition holds besides its [`Part`] once every document has been read: its span, its
+/// cursor, its place in the order, what a document generated in it holds, and the lists of its
+/// documents.
+const PART_WORK: usize = std::mem::size_of::<Option<Span>>()
     + std::mem::size_of::<Option<Cursor>>()
     + 3 * std::mem::size_of::<usize>()
     + 2 * std::mem::size_of::<Vec<usize>>();
+
+/// The partitions by the key of their values, which is needed while the documents are read and no
+/// longer: it is let go, and its charge with it, before the partitions are worked through.
+struct Index {
+    parts: std::collections::HashMap<Vec<u8>, usize>,
+    lease: Lease,
+}
 
 /// The partition a document is in, made when it is the first of it, and charged before it is kept.
 fn part_of(
     spec: &DensifySpec,
     doc: &Document,
-    index: &mut std::collections::HashMap<Vec<u8>, usize>,
+    index: &mut Index,
     parts: &mut Vec<Part>,
     lease: &mut Lease,
 ) -> Result<usize> {
     let held = fields_of(doc, &spec.partition_fields);
-    let key = group_key(&Bson::Document(held.clone()));
-    if let Some(&part) = index.get(&key) {
-        return Ok(part);
-    }
-    let rep: Vec<Option<Bson>> = spec
+    let values: Vec<Option<Bson>> = spec
         .partition_fields
         .iter()
         .map(|f| path::resolve(&held, f).into_iter().next().cloned())
         .collect();
-    lease.charge(
-        budget::held_bytes(&held)
-            .saturating_add(budget::held_grown::<Part>())
-            .saturating_add(budget::held_options(&rep))
-            .saturating_add(budget::held_entry::<(Vec<u8>, usize)>())
-            .saturating_add(budget::held_blob(key.len()))
-            // The lists of the documents of the partition start with room for four each.
-            .saturating_add(PART_WORK + 2 * budget::held_slots::<usize>(4)),
+    let key = group_key(&Bson::Document(held));
+    if let Some(&part) = index.parts.get(&key) {
+        return Ok(part);
+    }
+    index.lease.charge(
+        budget::held_entry::<(Vec<u8>, usize)>().saturating_add(budget::held_blob(key.len())),
     )?;
-    index.insert(key, parts.len());
-    parts.push(Part { fields: held, rep });
+    lease.charge(budget::held_grown::<Part>().saturating_add(budget::held_options(&values)))?;
+    index.parts.insert(key, parts.len());
+    parts.push(Part { values });
     Ok(parts.len() - 1)
 }
 
@@ -476,7 +478,10 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
     let mut passthrough: Vec<(usize, Option<usize>)> = Vec::new();
     let mut rows: Vec<Row> = Vec::new();
     let mut parts: Vec<Part> = Vec::new();
-    let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut index = Index {
+        parts: std::collections::HashMap::new(),
+        lease: limits.buffer.lease(buffer_name("$densify")),
+    };
     let mut dates: Option<bool> = None;
     for doc in input {
         deadline::tick()?;
@@ -550,10 +555,15 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
         }
     }
 
+    drop(index);
+    // The lists of the documents of a partition start with room for four each.
+    let work = PART_WORK + 2 * budget::held_slots::<usize>(4);
+    lease.charge(parts.len().saturating_mul(work))?;
+
     // Partitions in ascending order of their values, by value within.
     let order: Vec<usize> = (0..parts.len()).collect();
     let order = sort_by_until_deadline(order, |&a, &b| {
-        compare_fields(&parts[a].rep, &parts[b].rep, false)
+        compare_fields(&parts[a].values, &parts[b].values, false)
     })?;
     let rows = sort_by_until_deadline(rows, |a, b| canonical_cmp(&a.value, &b.value))?;
 
@@ -604,12 +614,12 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
 
 /// The span of every partition, by partition index.
 fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Result<Vec<Option<Span>>> {
-    // The lowest and highest value of each partition, and of all of them.
-    let mut own: Vec<Option<(Bson, Bson)>> = vec![None; parts.len()];
-    let mut all: Option<(Bson, Bson)> = None;
-    let widen = |found: &mut Option<(Bson, Bson)>, v: &Bson| match found {
-        None => *found = Some((v.clone(), v.clone())),
-        Some((lo, hi)) => {
+    // From the lowest to the highest value of each partition, and of all of them.
+    let mut own: Vec<Option<Span>> = vec![None; parts.len()];
+    let mut all: Option<Span> = None;
+    let widen = |found: &mut Option<Span>, v: &Bson| match found {
+        None => *found = Some(Span { lo: v.clone(), hi: v.clone(), inclusive: true }),
+        Some(Span { lo, hi, .. }) => {
             if canonical_cmp(v, lo).is_lt() {
                 *lo = v.clone();
             }
@@ -623,16 +633,17 @@ fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Result<Vec<Option<
         widen(&mut own[r.part], &r.value);
         widen(&mut all, &r.value);
     }
-    let inclusive = |(lo, hi): (Bson, Bson)| Span { lo, hi, inclusive: true };
     Ok(match &spec.bounds {
         Bounds::Explicit(bounds) => {
             let inclusive = canonical_cmp(&bounds.0, &bounds.1).is_eq();
-            (0..parts.len())
-                .map(|_| Some(Span { lo: bounds.0.clone(), hi: bounds.1.clone(), inclusive }))
-                .collect()
+            own.fill(Some(Span { lo: bounds.0.clone(), hi: bounds.1.clone(), inclusive }));
+            own
         }
-        Bounds::Full => (0..parts.len()).map(|_| all.clone().map(inclusive)).collect(),
-        Bounds::Partition => own.into_iter().map(|e| e.map(inclusive)).collect(),
+        Bounds::Full => {
+            own.fill(all);
+            own
+        }
+        Bounds::Partition => own,
     })
 }
 
@@ -781,8 +792,8 @@ impl Sink for Count<'_> {
 /// field.
 fn generate(spec: &DensifySpec, part: &Part, value: Bson) -> Result<Document> {
     let mut doc = Document::new();
-    for f in &spec.partition_fields {
-        if let Some(v) = path::resolve(&part.fields, f).into_iter().next() {
+    for (f, value) in spec.partition_fields.iter().zip(&part.values) {
+        if let Some(v) = value {
             path::set(&mut doc, f, v.clone())
                 .map_err(|e| Error::InvalidQuery(format!("cannot set {f:?}: {e}")))?;
         }
