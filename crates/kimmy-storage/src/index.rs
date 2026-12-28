@@ -760,7 +760,7 @@ pub(crate) fn current_indexes(
 ) -> Result<Vec<IndexMeta>> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     Ok(match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-        Some(raw) => serde_json::from_slice::<crate::CollectionMeta>(raw.value())?.indexes,
+        Some(raw) => crate::codec::from_row::<crate::CollectionMeta>(raw.value())?.indexes,
         // Not stored: the collection is being created or restored in this very
         // transaction, and the caller's copy is the only truth there is.
         None => coll.indexes.clone(),
@@ -1183,7 +1183,7 @@ pub(crate) fn mark_multikey(
     }
     let mut collections = txn.open_table(tables::COLLECTIONS)?;
     let mut meta: crate::CollectionMeta = match collections.get((db, collection))? {
-        Some(raw) => serde_json::from_slice(raw.value())?,
+        Some(raw) => crate::codec::from_row(raw.value())?,
         // Gone mid-transaction cannot happen — writes are serialized — but a
         // missing definition is not worth failing the document write over.
         None => return Ok(()),
@@ -1588,7 +1588,7 @@ pub(crate) enum CreateOrigin<'e> {
 /// member that took the definition from a snapshot page built something else
 /// again.
 pub(crate) fn as_stored(index: IndexMeta) -> Result<IndexMeta> {
-    Ok(serde_json::from_slice(&serde_json::to_vec(&index)?)?)
+    Ok(crate::codec::from_row(&serde_json::to_vec(&index)?)?)
 }
 
 /// The body of the `CreateIndex` entry for `index`: the definition, and
@@ -1736,6 +1736,21 @@ impl crate::Engine {
     ) -> Result<IndexMeta> {
         kimmy_core::Error::refuse_stage_name(collection)?; // ADR-272, decision 15: first, on the name alone, before any lookup or state-dependent refusal
         self.refuse_ddl_if_own_stamps_would_be_refused()?; // U1 (b): a schema change fails closed when this member's stamps will be refused
+        if let Some(filter) = &partial_filter {
+            crate::meta::check_definition("the partial filter of the index", |meta| {
+                meta.indexes.push(IndexMeta {
+                    id: 0,
+                    name: String::new(),
+                    fields: Vec::new(),
+                    unique: false,
+                    enforcement: Enforcement::Local,
+                    multikey: false,
+                    expire_after_secs: None,
+                    partial_filter: Some(filter.clone()),
+                    created: None,
+                });
+            })?;
+        }
         let (created, violations) = self.create_index_inner(
             db,
             collection,
@@ -2773,7 +2788,7 @@ impl crate::Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     // Dropped since the plan was built. This same snapshot
                     // holds no documents either, so empty is the truth.
                     None => return Ok(Some(Vec::new())),
@@ -3673,7 +3688,7 @@ impl crate::Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     None => return Ok(Some(IndexScanOutcome::default())),
                 };
             let refuses_multikey = scan.both_bounds || is_index_order;
@@ -3795,7 +3810,7 @@ impl crate::Engine {
             let collections = open_walk_table(&txn, tables::COLLECTIONS, self.walk(scope))?;
             let fresh: crate::CollectionMeta =
                 match collections.get((coll.db.as_str(), coll.name.as_str()))? {
-                    Some(raw) => serde_json::from_slice(raw.value())?,
+                    Some(raw) => crate::codec::from_row(raw.value())?,
                     None => return Ok(Some(0)),
                 };
             if fresh.id != coll.id {

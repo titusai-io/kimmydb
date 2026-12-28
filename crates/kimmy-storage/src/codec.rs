@@ -9,7 +9,7 @@
 //!
 //! Cold metadata (collection definitions) uses JSON instead; see
 //! [`crate::meta`]. It is read rarely and being human-inspectable during
-//! debugging is worth more than the bytes.
+//! debugging is worth more than the bytes. [`from_row`] reads it.
 
 use std::borrow::Cow;
 
@@ -30,6 +30,70 @@ const NONE_LEN: u32 = u32::MAX;
 
 fn corrupt(what: &str) -> StorageError {
     StorageError::Corrupt(what.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// JSON rows
+// ---------------------------------------------------------------------------
+
+/// The most levels of nesting (an array or an object is one) that a JSON reader takes unless it
+/// is told otherwise, and so the most a definition may have when it is set
+/// ([`crate::meta::check_definition`]).
+pub(crate) const MAX_JSON_LEVELS: usize = 127;
+
+/// The most levels [`from_row`] reads. A definition arrives in JSON of at most
+/// [`MAX_JSON_LEVELS`], and its row puts at most three levels around it and three in the place
+/// of one value, so no release has stored a row near this. A row is read by recursion, and
+/// this many levels take a small part of the stack of a server's thread.
+pub(crate) const MAX_ROW_LEVELS: usize = 256;
+
+/// How deep the brackets of `json` are nested. Of JSON that this process wrote: nothing else about
+/// it is checked.
+pub(crate) fn json_levels(json: &[u8]) -> usize {
+    let (mut open, mut most) = (0_usize, 0);
+    let mut bytes = json.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'[' | b'{' => {
+                open += 1;
+                most = most.max(open);
+            }
+            b']' | b'}' => open = open.saturating_sub(1),
+            // A string to its end, over the character after each backslash.
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    match byte {
+                        b'\\' => _ = bytes.next(),
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    most
+}
+
+/// Read a row stored as JSON: **every such row is read here**, whatever it holds.
+///
+/// Up to 0.75.0 a definition (a validator, a partial index filter, the schema of a summary) was
+/// stored without a look at how deep its row became, and the reader's own limit then refused the
+/// row: the collection could not be read, listed or dropped, and the node did not start again. A
+/// definition that deep is refused when it is set now, and the rows that hold one are read here.
+pub(crate) fn from_row<T: serde::de::DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    let limited = match serde_json::from_slice(json) {
+        Ok(row) => return Ok(row),
+        Err(e) => e,
+    };
+    if !(MAX_JSON_LEVELS + 1..=MAX_ROW_LEVELS).contains(&json_levels(json)) {
+        return Err(limited);
+    }
+    let mut reader = serde_json::Deserializer::from_slice(json);
+    reader.disable_recursion_limit();
+    let row = T::deserialize(&mut reader)?;
+    reader.end()?;
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------

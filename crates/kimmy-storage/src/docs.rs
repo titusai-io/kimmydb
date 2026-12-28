@@ -187,7 +187,7 @@ impl WriteScope<'_> {
         let Some(row) = collections.get((shadow.db.as_str(), base))? else {
             return Ok(None);
         };
-        Ok(Some(serde_json::from_slice::<CollectionMeta>(row.value())?))
+        Ok(Some(crate::codec::from_row::<CollectionMeta>(row.value())?))
     }
 
     /// [`Engine::replace`], into this scope's transaction.
@@ -2008,7 +2008,7 @@ impl Engine {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         Ok(match collections.get((coll.db.as_str(), coll.name.as_str()))? {
             Some(raw) => {
-                let standing: CollectionMeta = serde_json::from_slice(raw.value())?;
+                let standing: CollectionMeta = crate::codec::from_row(raw.value())?;
                 // The id alone does not name an incarnation: a plain collection's id is
                 // derived from its name, so a drop, purge and recreation within one pass
                 // hands the same id to a new collection whose documents are not this

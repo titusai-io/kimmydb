@@ -166,7 +166,7 @@ pub(crate) fn parent_in_txn(
     };
     let collections = txn.open_table(tables::COLLECTIONS)?;
     match collections.get((shadow.db.as_str(), base))? {
-        Some(raw) => Ok(Some(serde_json::from_slice::<CollectionMeta>(raw.value())?)),
+        Some(raw) => Ok(Some(crate::codec::from_row::<CollectionMeta>(raw.value())?)),
         None => Ok(None),
     }
 }

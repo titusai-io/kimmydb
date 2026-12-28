@@ -94,8 +94,10 @@ impl Compiled {
 }
 
 /// Parse a validator's schema, as setting it does: an `Err` is the `400` a bad
-/// schema is, naming the keyword and where in the schema it stands.
+/// schema is, naming the keyword and where in the schema it stands. One nested too deeply to
+/// be read back from the metadata is refused too ([`crate::meta::check_definition`]).
 pub fn check_validator_spec(spec: &ValidatorSpec) -> Result<()> {
+    crate::meta::check_definition("the validator", |meta| meta.validator = Some(spec.clone()))?;
     parse(&spec.schema).map(|_| ()).map_err(StorageError::Core)
 }
 

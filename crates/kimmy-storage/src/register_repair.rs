@@ -162,7 +162,7 @@ pub(crate) fn evaluate_register_repair_grant_in_txn(
         let mut out = Vec::new();
         for row in table.iter()? {
             let (_, value) = row?;
-            let rec: PendingRegisterRepairRecord = serde_json::from_slice(value.value())?;
+            let rec: PendingRegisterRepairRecord = crate::codec::from_row(value.value())?;
             out.push(rec);
         }
         out
@@ -238,7 +238,7 @@ pub(crate) fn restore_repair_record_row(
     let id_bytes: [u8; 8] =
         key.try_into().map_err(|_| damaged("a register repair record key of the wrong length"))?;
     let id = u64::from_be_bytes(id_bytes);
-    let rec: PendingRegisterRepairRecord = serde_json::from_slice(value)
+    let rec: PendingRegisterRepairRecord = crate::codec::from_row(value)
         .map_err(|_| damaged("a register repair record that does not decode"))?;
     if rec.id != id {
         return Err(damaged("a register repair record whose id disagrees with its key"));
@@ -342,7 +342,7 @@ impl Engine {
                     if id > max_id {
                         max_id = id;
                     }
-                    let rec: PendingRegisterRepairRecord = serde_json::from_slice(value.value())?;
+                    let rec: PendingRegisterRepairRecord = crate::codec::from_row(value.value())?;
                     if rec.peer == peer {
                         sets.push(rec.facts);
                     }
@@ -387,7 +387,7 @@ impl Engine {
         let mut out = Vec::new();
         for row in table.iter()? {
             let (_, value) = row?;
-            out.push(serde_json::from_slice(value.value())?);
+            out.push(crate::codec::from_row(value.value())?);
         }
         Ok(out)
     }
@@ -404,7 +404,7 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         match table.get(id)? {
-            Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
+            Some(value) => Ok(Some(crate::codec::from_row(value.value())?)),
             None => Ok(None),
         }
     }

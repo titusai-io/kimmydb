@@ -68,7 +68,7 @@ pub(crate) fn mark_in(
 ) -> Result<Option<crate::meta::CollectionMark>> {
     let rows = txn.open_table(tables::COLLECTIONS)?;
     match rows.get((db, name))? {
-        Some(raw) => Ok(Some(serde_json::from_slice::<CollectionMeta>(raw.value())?.mark)),
+        Some(raw) => Ok(Some(crate::codec::from_row::<CollectionMeta>(raw.value())?.mark)),
         None => Ok(None),
     }
 }
@@ -92,7 +92,7 @@ pub(crate) fn raise(
         let row: Option<CollectionMeta> = {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match rows.get((db.as_str(), name.as_str()))? {
-                Some(raw) => Some(serde_json::from_slice(raw.value())?),
+                Some(raw) => Some(crate::codec::from_row(raw.value())?),
                 None => None,
             }
         };
