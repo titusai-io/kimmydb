@@ -50,7 +50,8 @@ curl -XDELETE localhost:7878/v1/db/shop/coll/orders/validator -H "$A"
   unknown keyword, a `$ref`, a bad pattern, too many patterns) is `400` with the
   parser's message and changes nothing. A schema holds at most 32 `pattern`s and
   2 MiB of compiled pattern; see [Query Language](query-language.md) for the
-  keywords. It is nested at most 124 levels deep, itself included, and a deeper one is
+  keywords. It is nested at most 124 levels deep, itself included, where its deepest value is a number
+  (125 for a string, a boolean or a null, 123 for a date or binary data), and a deeper one is
   `400`: the metadata of a collection is read back to 127 levels
   ([ADR-314](decisions.md#adr-314--what-one-request-may-nest-name-and-repeat)).
 - **`pattern` reads `\d`, `\w` and `\s` as ASCII** (from 0.59.0; they were Unicode

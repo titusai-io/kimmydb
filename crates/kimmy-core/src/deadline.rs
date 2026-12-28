@@ -96,8 +96,9 @@
 //! the looks of a piece of work (the ticks and checks of every loop in it, a [`Ticker`]'s
 //! included) are counted exactly whatever the stride.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -125,11 +126,33 @@ pub fn requests_are_stopped() -> bool {
     STOPPING.load(Ordering::Relaxed)
 }
 
-/// Whether the work that looked at the clock at `now` must end: its deadline has come, or
-/// the node is stopping.
+/// Whether the work that looked at the clock at `now` must end: its deadline has come, the
+/// node is stopping, or nobody waits for it any more ([`end_when`]).
 #[inline]
 fn over(now: Instant, deadline: Instant) -> bool {
-    now >= deadline || STOPPING.load(Ordering::Relaxed)
+    now >= deadline
+        || STOPPING.load(Ordering::Relaxed)
+        || UNWANTED.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+
+/// Until the guard drops, work on this thread that has a deadline also ends, with the same
+/// error, once `unwanted` is set: for work that one thread does and another waits for, when the
+/// one that waits has gone.
+pub fn end_when(unwanted: Arc<AtomicBool>) -> EndWhen {
+    EndWhen { previous: UNWANTED.replace(Some(unwanted)), _thread_bound: PhantomData }
+}
+
+/// The guard of [`end_when`].
+#[must_use = "the work is not ended by the flag once the guard drops"]
+pub struct EndWhen {
+    previous: Option<Arc<AtomicBool>>,
+    _thread_bound: PhantomData<*const ()>,
+}
+
+impl Drop for EndWhen {
+    fn drop(&mut self) {
+        UNWANTED.replace(self.previous.take());
+    }
 }
 
 /// The most ticks between two reads of the clock.
@@ -188,6 +211,8 @@ impl Cadence {
 thread_local! {
     /// When the synchronous call this thread is in must be done by, if it has one.
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Set once the work this thread does is wanted by nobody: see [`end_when`].
+    static UNWANTED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// The cadence [`tick`] shares: ticks left, the stride, the last read. Restarted by a
     /// scope and by [`check`].
     static SHARED_LEFT: Cell<u32> = const { Cell::new(1) };
@@ -804,6 +829,27 @@ mod tests {
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
         assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
         u128::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u128::try_from(now.tv_nsec).unwrap()
+    }
+
+    #[test]
+    fn work_nobody_waits_for_ends_at_its_next_look_at_the_clock() {
+        let _scope = Deadline::scope(Some(Duration::from_secs(3600)));
+        let (outer, inner) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let _outer = end_when(Arc::clone(&outer));
+        {
+            let _inner = end_when(Arc::clone(&inner));
+            check().unwrap();
+            inner.store(true, Ordering::Relaxed);
+            assert!(matches!(check(), Err(Error::DeadlineExceeded)));
+            let mut ticker = Ticker::new();
+            assert!((0..=u64::from(MAX_STRIDE)).any(|_| ticker.tick().is_err()));
+            // A step that must run to its end does.
+            let _suspended = Deadline::suspend();
+            check().unwrap();
+        }
+        check().unwrap();
+        outer.store(true, Ordering::Relaxed);
+        assert!(check().is_err(), "the flag before it is back");
     }
 
     /// The cost of a check, measured and bounded generously (the unit tests run

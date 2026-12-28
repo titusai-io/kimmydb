@@ -3,13 +3,14 @@
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
-use kimmy_core::limits::{MAX_DOCUMENT_BYTES, check_path_names};
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::aggregate::{self, Limits};
 use crate::budget::{Lease, held_bytes, held_bytes_bson};
+use crate::expr::Holding;
 use crate::filter::{self, ArrayPosition, Filter};
 use crate::path;
 use crate::update::Update;
@@ -20,10 +21,6 @@ pub(crate) const ID_FIELD: &str = "_id";
 // ---------------------------------------------------------------------------
 // Sort
 // ---------------------------------------------------------------------------
-
-/// The most bytes the values one document sorts by may take together: four times the largest
-/// document, so no sort by four fields or fewer is near it.
-const MAX_SORT_KEY_BYTES: usize = 4 * MAX_DOCUMENT_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SortKey {
@@ -95,10 +92,11 @@ pub fn direction_of(direction: &Bson) -> Option<bool> {
 /// keys eagerly with [`sort_keys`], and this is for the ones that do not (and for the tests'
 /// oracle).
 pub fn compare(keys: &[SortKey], a: &Document, b: &Document) -> Ordering {
-    let va = sort_vector(keys, a, path::OnAmbiguous::Ignore, false)
-        .unwrap_or_else(|_| vec![Bson::Null; keys.len()]);
-    let vb = sort_vector(keys, b, path::OnAmbiguous::Ignore, false)
-        .unwrap_or_else(|_| vec![Bson::Null; keys.len()]);
+    let vector = |doc| {
+        sort_vector(keys, doc, path::OnAmbiguous::Ignore, false, None)
+            .unwrap_or_else(|_| vec![Bson::Null; keys.len()])
+    };
+    let (va, vb) = (vector(a), vector(b));
     compare_keys(keys, &va, &vb)
 }
 
@@ -118,7 +116,16 @@ pub fn compare(keys: &[SortKey], a: &Document, b: &Document) -> Ordering {
 /// refuses whenever the reference does. A position past the end of the array never refuses
 /// (q7s3j 157-186).
 pub fn sort_keys(keys: &[SortKey], doc: &Document) -> Result<Vec<Bson>> {
-    sort_vector(keys, doc, path::OnAmbiguous::Error, true)
+    sort_vector(keys, doc, path::OnAmbiguous::Error, true, Some(&mut Holding::default()))
+}
+
+/// [`sort_keys`] of a document that will be compared by [`compare`], which takes the keys of two
+/// documents again each time and cannot be refused: there has to be the memory for both now.
+pub fn check_comparable(keys: &[SortKey], doc: &Document) -> Result<()> {
+    let mut held = Holding::default();
+    let sort = sort_vector(keys, doc, path::OnAmbiguous::Error, true, Some(&mut held))?;
+    held.hold_read(&sort)?;
+    held.hold_read(&sort)
 }
 
 /// The values a document sorts by, one per key: each key's own value ([`key_value`]) unless two
@@ -136,24 +143,17 @@ fn sort_vector(
     doc: &Document,
     on_ambiguous: path::OnAmbiguous,
     refuse: bool,
+    mut held: Option<&mut Holding>,
 ) -> Result<Vec<Bson>> {
     let mut own: Vec<Bson> = Vec::with_capacity(keys.len());
     // Each key holds a copy of its value, and a document of documents has a field at each level
     // that holds most of it: a key for each would be a hundred copies of the document.
-    let mut held = 0usize;
-    for key in keys {
+    for (n, key) in keys.iter().enumerate() {
         let value = key_value(doc, key, on_ambiguous)?;
-        if keys.len() > MAX_SORT_KEY_BYTES / MAX_DOCUMENT_BYTES {
-            held = held.saturating_add(crate::expr::bson_bytes(&value));
-            if held > MAX_SORT_KEY_BYTES {
-                return Err(Error::ValueTooLarge {
-                    what: "the sort key of a document",
-                    bytes: held,
-                    max: MAX_SORT_KEY_BYTES,
-                    limit: "64 MiB limit of a sort key".into(),
-                    remedy: "sort by fewer fields, or by fields that hold less",
-                });
-            }
+        if n + 1 < keys.len()
+            && let Some(held) = held.as_deref_mut()
+        {
+            held.hold_read(std::slice::from_ref(&value))?;
         }
         own.push(value);
     }
@@ -605,7 +605,7 @@ fn sort_keyed(
     for doc in docs {
         ticker.tick()?;
         let refuse = matches!(on_ambiguous, path::OnAmbiguous::Error);
-        let sort = sort_vector(keys, &doc, on_ambiguous, refuse)?;
+        let sort = sort_vector(keys, &doc, on_ambiguous, refuse, Some(&mut Holding::default()))?;
         if let Some(held) = held.as_deref_mut() {
             held.charge(keys_bytes(&sort))?;
         }

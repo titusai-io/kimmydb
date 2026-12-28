@@ -72,6 +72,7 @@ fails fast on a bad volume mount.
 | `server.max_body_bytes` | `KIMMY_MAX_BODY_BYTES` | `2097152` | Largest request body; `413 payload_too_large` over it. The default is what every release has enforced. Decided first, while the body is read: a document that a small body would grow past 16 MiB is refused after it, `413 document_too_large` ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)) |
 | `aggregate.memory_limit_bytes` | `KIMMY_AGGREGATE_MEMORY_LIMIT_BYTES` | half the pool | The most bytes (an estimate of what the documents take parsed, [below](#what-the-limit-refuses-today)) one aggregation may hold at once: the documents it reads, each stage's input and output while the stage runs, the groups and joined arrays it builds, and its answer ([Aggregation](aggregation.md#what-one-request-may-hold-in-bytes)); also what one `find`, one indexed write or one filtered vector search holds of the keys of an index range, the documents a write matches and the ids a filter admits ([below](#aggregation-memory)). Over it, `413 answer_too_large` naming what held the memory, at the first byte over. At least 1 MiB. **Unset, it is derived** (see [Aggregation memory](#aggregation-memory)); an explicit value wins. **Breaking in 0.59.0**: a pipeline whose held bytes pass the limit ran before and is refused now |
 | `aggregate.memory_pool_bytes` | `KIMMY_AGGREGATE_MEMORY_POOL_BYTES` | a tenth of the memory | The most bytes (the same estimate) all aggregations on this node, and the finds, writes and filtered vector searches that hold the keys of an index range or the ids a filter admits, may hold together. A request reserves from it as its own total grows and returns it when it ends; one the pool cannot cover is answered `503 timeout` with `retry: wait` and `Retry-After: 1`. At least `aggregate.memory_limit_bytes`. **Unset, it is a tenth of the memory limit of the process's cgroup** (the tightest cgroup v2 `memory.max`, else v1 `memory.limit_in_bytes`, from its own cgroup up to the root) **or, with none, of the machine's RAM**; the startup log names the file or says which. See [Aggregation memory](#aggregation-memory) |
+| `aggregate.expression_memory_bytes` | `KIMMY_AGGREGATE_EXPRESSION_MEMORY_BYTES` | a quarter of the memory | The most bytes (the same estimate) that the values in hand of expressions, filters and sort keys may take on this member, of all requests together: in a stage, a `find`, a write, `arrayFilters`, the filter of a watch or a webhook ([Memory of expressions](#memory-of-expressions)). It is an account beside the pool. One request may take all of it; over it, `413 answer_too_large`; what other requests have is waited for, up to five seconds, and then answered `503 timeout` with `retry: wait`. At least 1 MiB. Unset, it is worked out from the memory that `aggregate.memory_pool_bytes` is worked out from. New in 0.76.0 |
 | `storage.cache_bytes` | — | `268435456` | Bound on redb's page cache — most of the node's resident memory. Filled by reads and never released on a timer, so RSS settles at the busiest period's level; raise it for a large, latency-sensitive database, lower it for a small footprint. Budget ~1.25× this value in resident memory when full: each cached page is held in an `Arc<[u8]>` whose 16-byte header places power-of-two pages into mimalloc's 1.25× size class (so the default 256 MiB cache occupies ~320 MiB resident when full) |
 | `vector.index_cache.max_bytes` | — | `536870912` | Bound on the HNSW graphs kept in memory across vector collections, least recently searched evicted first. About `dim × 4 + 5,000` bytes per chunk (6.5 KB at 384 dimensions, 11 KB at 1,536); size it so the routinely searched collections fit, or their searches pay a rebuild. A single graph over the whole bound is held anyway. `0` lifts the bound (ADR-103) |
 | `vector.index_cache.build_concurrency` | — | `1` | How many HNSW graphs are built at once, on builder threads off the request path (ADR-245). A search of a collection whose graph is being built is answered by the graph it had, or by an exact scan under `server.request_timeout_secs`. A build is CPU and memory bound (a 100,000 × 384 graph peaks at about 1.3 GiB), and the first start of 0.52.0 asks for every collection's, so they queue. At least `1`. 0.51.x refuses a configuration that names it: remove it before rolling back |
@@ -364,6 +365,37 @@ The stages that stream hold a source of any size, as the executor takes it one d
 ([Deviations](deviations.md#memory-limit-adr-269)
 keeps what is left: the stages that block, and the answer as one body).
 
+#### Memory of expressions
+
+An expression holds copies while it is evaluated: the operands of an operator that makes something
+out of them, a variable of a `$let` that is read in two places, what a `$map` has made so far.
+Each is at most 16 MiB as BSON, and an array of small documents takes up to eighty times that in
+memory, so a few of them are more than a small member has. `aggregate.expression_memory_bytes` is
+what all of them may take together on the member, wherever an expression, a filter or a sort key
+is evaluated, reads and writes alike. It is a quarter of the memory where it is not set:
+
+| Container memory | Memory of expressions |
+|---|---|
+| 1 GiB | 268,435,456 (256 MiB) |
+| 2 GiB | 536,870,912 (512 MiB) |
+| 8 GiB | 2,147,483,648 (2 GiB) |
+
+It is an account beside the pool above, and the startup log says what it is and where it comes
+from. The documents that are read are not counted, nor is one copy of a part of each. So a request
+can take more than the setting: with documents near 16 MiB that hold a million small values,
+several hundred MB more for each.
+
+- **`413 answer_too_large`** is for a request that needs more than all of it. Keep fewer large
+  values in hand at one time: name the parts that are needed (`"$items.price"` and not
+  `"$items"`), or `$project` or `$unwind` the document first. Or raise the setting, if the member
+  has the memory.
+- **`503 timeout`, `retry: wait`** is for a request that other requests left too little to. It has
+  waited up to five seconds. A write that already has the storage writer does not wait, because
+  every other write would wait with it.
+
+An ordinary expression has a few hundred bytes in hand, and the first MiB of each thread is not
+drawn from the account.
+
 ### Refused at startup
 
 These are configuration errors, caught before serving rather than surfacing as
@@ -394,6 +426,7 @@ runtime confusion:
 | `request_timeout_secs = 0` | A deadline of zero would abandon every request that has to wait for its own body |
 | `max_body_bytes = 0` | A ceiling of zero refuses every request that carries a body, login included |
 | `aggregate.memory_limit_bytes` or `aggregate.memory_pool_bytes` under 1 MiB | A request that may hold less than a megabyte, or a pool that cannot hold one, refuses every aggregation that reads a document |
+| `aggregate.expression_memory_bytes` under 1 MiB | Expressions over ordinary documents would be refused |
 | `aggregate.memory_pool_bytes` under an explicitly set `aggregate.memory_limit_bytes` | A request could be within its limit and never fit the pool |
 | Exactly one of `server.tls.cert_file` / `key_file` | The node would start and serve plaintext on a port an operator believes is encrypted |
 | A TLS certificate or key that is missing or unreadable | The failure would otherwise land on the first client to connect, not on the operator watching the boot |

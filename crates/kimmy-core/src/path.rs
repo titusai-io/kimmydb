@@ -602,6 +602,8 @@ pub struct Created {
     /// The keys added, each with its level.
     keys: Vec<(usize, Box<str>)>,
     bytes: usize,
+    /// The nulls written before a position past the end of an array.
+    nulls: usize,
 }
 
 impl Created {
@@ -614,6 +616,13 @@ impl Created {
     /// values themselves are the caller's to count.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// How many keys were added, each to a document that may have been made for it, and how many
+    /// nulls before a position past the end of an array: what they take in memory is the
+    /// caller's to say.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.keys.len(), self.nulls)
     }
 
     fn add(&mut self, trail: &mut Trail<'_>, name: &str, bytes: usize) {
@@ -778,6 +787,7 @@ fn write_in_array<'a>(
     let existed = index < items.len();
     if !existed {
         created.bytes = created.bytes.saturating_add(null_bytes(items.len(), index + 1));
+        created.nulls = created.nulls.saturating_add(index + 1 - items.len());
         items.resize(index + 1, Bson::Null);
     }
     if tail.is_empty() {

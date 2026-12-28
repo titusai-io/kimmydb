@@ -10,7 +10,8 @@ use kimmy_core::{Error, Result};
 use proptest::prelude::*;
 
 use crate::aggregate::{self, Limits, Writing, write_stage_path};
-use crate::expr::held::{Held, MAX_HELD_BYTES, held};
+use crate::budget::{ExpressionMemory, in_hand_bytes};
+use crate::expr::held::held;
 use crate::expr::{Expr, Holding, document_bytes, extent};
 use crate::shape::{self, SortKey};
 use crate::update_pipeline::UpdatePipeline;
@@ -176,6 +177,8 @@ fn a_field_beside_the_array_a_document_sorts_by_is_not_copied_for_each_element()
 #[test]
 fn the_values_a_document_sorts_by_are_counted_together() {
     let doc = (0..100).fold(doc! { "s": "x".repeat(1 << 20) }, |inside, _| doc! { "n": inside });
+    let memory = ExpressionMemory::new(75 << 20);
+    let _memory = memory.scope();
     let by = |fields: usize| {
         let keys: Vec<SortKey> =
             (1..=fields).map(|n| SortKey::new(vec!["n"; n].join("."), false)).collect();
@@ -183,10 +186,7 @@ fn the_values_a_document_sorts_by_are_counted_together() {
     };
     assert_eq!(by(60).unwrap().len(), 60);
     let refused = by(70).unwrap_err();
-    assert!(
-        matches!(refused, Error::ValueTooLarge { what: "the sort key of a document", .. }),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, Error::ValueTooLarge { max, .. } if max == 75 << 20), "{refused:?}");
     let sort: Document = (1..=70).map(|n| (vec!["n"; n].join("."), Bson::Int32(1))).collect();
     let err = run(&[doc! { "$sort": sort }], vec![doc.clone()]).unwrap_err();
     assert!(matches!(err, Error::ValueTooLarge { .. }), "{err:?}");
@@ -194,7 +194,10 @@ fn the_values_a_document_sorts_by_are_counted_together() {
 
 // ---- what an expression holds while it is evaluated ----
 
-/// The fields are 4 MiB each. Three are not measured, and eight more are over what may be held.
+/// The memory these tests give to expressions, and what a member of 400 MiB does.
+const MEMORY: usize = 100 << 20;
+
+/// The fields are 4 MiB each: seven, and a copy of each, are within [`MEMORY`], and thirty are not.
 fn large() -> Document {
     let text = "x".repeat(4 << 20);
     doc! { "_id": 1, "s": &text, "v": [&text], "d": { "x": &text } }
@@ -203,14 +206,23 @@ fn large() -> Document {
 /// Whether `expr` was refused for what it held. It holds nothing once it has ended.
 fn held_too_much(expr: impl Into<Bson>, input: &Document) -> bool {
     let expr = expr.into();
+    let memory = ExpressionMemory::new(MEMORY);
+    let scope = memory.scope();
     let got = Expr::parse(&expr).unwrap().eval(input);
-    assert_eq!(held(), Held::default(), "{expr}");
-    matches!(got, Err(Error::ValueTooLarge { what: "what the expression holds beside its first three values", bytes, max, .. })
-        if max == MAX_HELD_BYTES && bytes > max)
+    assert_eq!(held(), 0, "{expr}");
+    drop(scope);
+    assert_eq!(memory.used(), 0, "{expr}");
+    matches!(got, Err(Error::ValueTooLarge { what: "the values in hand", bytes, max, .. })
+        if max == MEMORY && bytes > max)
 }
 
-/// One request can name a field of a document as often as it has room for, and each name is a
-/// copy that is in hand until the operator has all of them.
+/// A copy of a value that an operator would read where it is.
+fn made(of: &str) -> Bson {
+    doc! { "$cond": [true, of, 1] }.into()
+}
+
+/// One request can name a field of a document as often as it has room for, and each copy
+/// is in hand until the operator has all of them.
 #[test]
 fn the_operands_of_an_expression_are_counted_together() {
     let doc = large();
@@ -218,14 +230,14 @@ fn the_operands_of_an_expression_are_counted_together() {
     type Of<'a> = Box<dyn Fn(usize) -> Document + 'a>;
     let cases: Vec<(&str, Of<'_>)> = vec![
         ("$setUnion", Box::new(|n| doc! { "$size": { "$setUnion": vec!["$v"; n] } })),
-        ("$sum", Box::new(|n| doc! { "$sum": vec!["$v"; n] })),
-        ("$max", Box::new(|n| doc! { "$max": vec!["$d"; n] })),
-        ("$stdDevPop", Box::new(|n| doc! { "$stdDevPop": vec!["$s"; n] })),
+        ("$sum", Box::new(|n| doc! { "$sum": vec![made("$v"); n] })),
+        ("$max", Box::new(|n| doc! { "$max": vec![made("$d"); n] })),
+        ("$stdDevPop", Box::new(|n| doc! { "$stdDevPop": vec![made("$s"); n] })),
         ("$add", Box::new(|n| doc! { "$add": vec!["$v"; n] })),
         ("$concat", Box::new(|n| doc! { "$concat": vec!["$s"; n] })),
         ("$concatArrays", Box::new(|n| doc! { "$concatArrays": vec!["$v"; n] })),
         ("$mergeObjects", Box::new(|n| doc! { "$mergeObjects": vec!["$$ROOT.d"; n] })),
-        ("$zip", Box::new(|n| doc! { "$zip": { "inputs": vec!["$v"; n] } })),
+        ("$zip", Box::new(|n| doc! { "$zip": { "inputs": vec![made("$v"); n] } })),
         (
             "the defaults of $zip",
             Box::new(|n| {
@@ -236,8 +248,9 @@ fn the_operands_of_an_expression_are_counted_together() {
         (
             "$let",
             Box::new(|n| {
+                // Each twice, or its value would go to the one place that reads it.
                 let read: Vec<Bson> =
-                    (0..n).map(|i| doc! { "$size": format!("$$x{i}") }.into()).collect();
+                    (0..2 * n).map(|i| doc! { "$size": format!("$$x{}", i / 2) }.into()).collect();
                 doc! { "$let": { "vars": vars(n), "in": { "$add": read } } }
             }),
         ),
@@ -249,6 +262,40 @@ fn the_operands_of_an_expression_are_counted_together() {
     // A variable that is not read is not evaluated, and one is evaluated once.
     let read_one = doc! { "$let": { "vars": vars(400), "in": { "$add": vec![doc! { "$size": "$$x7" }; 400] } } };
     assert!(!held_too_much(read_one, &doc));
+}
+
+/// What is only looked at is in the document or in a variable, and nowhere else.
+#[test]
+fn a_field_that_is_only_read_is_not_in_hand() {
+    let doc = large();
+    let of = |name: &str| vec![Bson::from(name); 400];
+    let mut zipped = of("$v");
+    zipped.push(Bson::Array(vec![]));
+    let mut nested = Bson::Int32(1);
+    for _ in 0..15 {
+        nested =
+            doc! { "$max": ["$s", { "$size": { "$filter": { "input": "$v", "cond": nested } } }] }
+                .into();
+    }
+    for expr in [
+        doc! { "$setEquals": of("$v") },
+        doc! { "$sum": of("$v") },
+        doc! { "$min": of("$d") },
+        doc! { "$stdDevPop": of("$s") },
+        doc! { "$zip": { "inputs": zipped } },
+        doc! { "$let": { "vars": { "x": "$v" }, "in": { "$max": of("$$x") } } },
+        doc! { "$strLenCP": nested },
+    ] {
+        let before = crate::expr::held::measured();
+        assert!(!held_too_much(expr.clone(), &doc));
+        // The variable that is kept, and nothing else.
+        let kept = usize::from(expr.contains_key("$let"));
+        assert_eq!(crate::expr::held::measured() - before, kept, "{expr}");
+    }
+    // A variable that one place reads goes there: the next is made when it is gone.
+    let vars: Document = (0..400).map(|i| (format!("x{i}"), "$v".into())).collect();
+    let read: Vec<Bson> = (0..400).map(|i| doc! { "$size": format!("$$x{i}") }.into()).collect();
+    assert!(!held_too_much(doc! { "$let": { "vars": vars, "in": { "$add": read } } }, &doc));
 }
 
 /// Each expression holds one value while it evaluates the one inside it. The frames of a debug
@@ -267,21 +314,24 @@ fn hold_inside_each_other() {
     let one = Bson::Int32(1);
     type Around = fn(Bson) -> Document;
     let cases: [(&str, Bson, Around); 15] = [
-        ("an operand", one.clone(), |x| doc! { "$max": ["$s", x] }),
-        ("an accumulator's", one.clone(), |x| doc! { "$sum": ["$v", x] }),
+        ("an operand", one.clone(), |x| doc! { "$max": [made("$s"), x] }),
+        ("an accumulator's", one.clone(), |x| doc! { "$sum": [made("$v"), x] }),
         ("an array", one.clone(), |x| doc! { "$size": [["$s", x]] }),
         ("a document", one.clone(), |x| doc! { "$type": { "a": "$s", "b": x } }),
         ("$let", one.clone(), |x| {
-            doc! { "$let": { "vars": { "y": "$v" }, "in": { "$add": [{ "$size": "$$y" }, x] } } }
+            let body = doc! { "$add": [{ "$size": "$$y" }, { "$size": "$$y" }, x] };
+            doc! { "$let": { "vars": { "y": "$v" }, "in": body } }
         }),
-        ("$map", one.clone(), |x| doc! { "$size": { "$map": { "input": "$v", "in": x } } }),
+        ("$map", one.clone(), |x| doc! { "$size": { "$map": { "input": made("$v"), "in": x } } }),
         ("what $map has built", one.clone(), |x| {
             let either = doc! { "$cond": [{ "$eq": ["$$this", 1] }, "$s", x] };
             doc! { "$size": { "$map": { "input": [1, 2], "in": either } } }
         }),
-        ("$filter", one.clone(), |x| doc! { "$size": { "$filter": { "input": "$v", "cond": x } } }),
+        ("$filter", one.clone(), |x| {
+            doc! { "$size": { "$filter": { "input": made("$v"), "cond": x } } }
+        }),
         ("$reduce", one.clone(), |x| {
-            doc! { "$reduce": { "input": "$v", "initialValue": 0, "in": x } }
+            doc! { "$reduce": { "input": made("$v"), "initialValue": 0, "in": x } }
         }),
         ("the value of $reduce", one.clone(), |x| {
             doc! { "$reduce": { "input": [1], "initialValue": "$s", "in": x } }
@@ -322,54 +372,87 @@ fn the_variables_of_a_lookup_are_counted_with_what_reads_them() {
     let vars = |n: usize| -> Vec<(String, Expr)> {
         (0..n).map(|i| (format!("x{i}"), Expr::parse(&"$v".into()).unwrap())).collect()
     };
+    let memory = ExpressionMemory::new(MEMORY);
+    let _memory = memory.scope();
     let refused = aggregate::bind_let(&vars(40), &doc, &[]).unwrap_err();
     assert!(matches!(refused, Error::ValueTooLarge { .. }), "{refused:?}");
-    assert_eq!(held(), Held::default());
-    let bound = aggregate::bind_let(&vars(10), &doc, &[]).unwrap();
-    assert_eq!((held().free, held().bytes >> 20), (3, 28));
-    let sum = |n: usize| Expr::parse(&doc! { "$sum": vec!["$v"; n] }.into()).unwrap().eval(&doc);
-    assert!(sum(10).is_err());
+    assert_eq!(held(), 0);
+    let bound = aggregate::bind_let(&vars(12), &doc, &[]).unwrap();
+    assert_eq!(held(), 12 * in_hand_bytes(doc.get("v").unwrap()));
+    let sum =
+        |n: usize| Expr::parse(&doc! { "$sum": vec![made("$v"); n] }.into()).unwrap().eval(&doc);
+    assert!(sum(12).is_err());
     drop(bound);
-    assert_eq!(held(), Held::default());
-    sum(10).unwrap();
+    assert_eq!(held(), 0);
+    sum(12).unwrap();
 }
 
 #[test]
 fn what_is_held_is_given_back() {
-    let text = |n: usize| Bson::from("x".repeat(n - 5));
+    let text = |n: usize| Bson::from("x".repeat(n));
+    let memory = ExpressionMemory::new(MEMORY);
+    let _memory = memory.scope();
     let mut a = Holding::default();
-    a.hold_to(MAX_HELD_BYTES - 10).unwrap();
+    // The first of it is the thread's own, and is not drawn.
+    a.hold_to(1 << 20).unwrap();
+    assert_eq!((held(), memory.used()), (1 << 20, 0));
+    a.hold_to(MEMORY).unwrap();
+    assert_eq!((held(), memory.used()), (MEMORY, MEMORY - (1 << 20)));
     {
-        // Three are not measured, however large, and a number is none.
-        let mut free = Holding::default();
-        for _ in 0..3 {
-            free.hold(&text(1 << 20)).unwrap();
-            free.hold(&1.into()).unwrap();
-        }
+        // A number is not counted, and what is refused is not either.
         let mut b = Holding::default();
-        b.hold(&text(10)).unwrap();
-        assert_eq!(held(), Held { free: 3, bytes: MAX_HELD_BYTES });
-        // Refused, and nothing is counted for it.
-        b.hold(&text(5)).unwrap_err();
-        b.hold_all(&[1.into()]).unwrap_err();
+        b.hold(&1.into()).unwrap();
+        b.hold(&text(2 << 20)).unwrap_err();
+        b.hold_all(&[text(2 << 20)]).unwrap_err();
         b.hold_all(&[]).unwrap();
-        assert_eq!(held(), Held { free: 3, bytes: MAX_HELD_BYTES });
+        assert_eq!((b.bytes(), held()), (0, MEMORY));
+        // Nor is it left drawn: another request finds what there is.
+        assert_eq!(memory.used(), MEMORY - (1 << 20));
         // What is counted already is not counted again.
-        a.hold_to(MAX_HELD_BYTES - 10).unwrap();
+        a.hold_to(MEMORY).unwrap();
         a.hold_to(100).unwrap();
-        assert_eq!(held(), Held { free: 3, bytes: 110 });
-        drop(free);
-        assert_eq!(held(), Held { free: 0, bytes: 110 });
-        // What was measured stays so, and the next is not.
-        b.hold(&text(1 << 20)).unwrap();
-        assert_eq!(held(), Held { free: 1, bytes: 110 });
+        assert_eq!(held(), 100);
+        assert!(memory.used() <= 4 << 20, "{}", memory.used());
+        b.hold(&text(2 << 20)).unwrap();
+        assert_eq!(held(), 100 + in_hand_bytes(&text(2 << 20)));
     }
-    assert_eq!(held(), Held { free: 0, bytes: 100 });
+    assert_eq!(held(), 100);
     drop(a);
-    assert_eq!(held(), Held::default());
+    assert_eq!(held(), 0);
 }
 
-/// A loop that builds a value measures nothing it has in hand, at any of its steps.
+/// Two requests share the memory: what one has the other does not.
+#[test]
+fn the_memory_is_shared_by_the_threads_of_a_node() {
+    let memory = ExpressionMemory::new(MEMORY);
+    let (held_up, has_it) = std::sync::mpsc::channel();
+    let (done, may_go) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|threads| {
+        let other = memory.clone();
+        threads.spawn(move || {
+            let _memory = other.scope();
+            let mut held = Holding::default();
+            held.hold_to(MEMORY * 3 / 4).unwrap();
+            held_up.send(()).unwrap();
+            may_go.recv().unwrap();
+        });
+        has_it.recv().unwrap();
+        {
+            let _memory = memory.scope();
+            let mut held = Holding::default();
+            held.hold_to(MEMORY / 8).unwrap();
+            let refused = held.hold_to(MEMORY / 2).unwrap_err();
+            let Error::MemoryBusy { setting, .. } = refused else { panic!("{refused:?}") };
+            assert_eq!(setting, "aggregate.expression_memory_bytes");
+        }
+        done.send(()).unwrap();
+    });
+    assert_eq!(memory.used(), 0);
+    let _memory = memory.scope();
+    Holding::default().hold_to(MEMORY / 2).unwrap();
+}
+
+/// A loop that builds a value walks neither its input nor anything it has in hand at any step.
 #[test]
 fn an_ordinary_loop_measures_nothing() {
     let doc = doc! { "v": (0..50).collect::<Vec<i32>>() };
@@ -377,10 +460,11 @@ fn an_ordinary_loop_measures_nothing() {
         doc! { "$reduce": { "input": "$v", "initialValue": seed, "in": body } }
     };
     let array = into(doc! { "$concatArrays": ["$$value", ["$$this"]] }, Bson::Array(vec![]));
+    let fields = into(doc! { "$mergeObjects": ["$$value", { "a": "$$this" }] }, doc! {}.into());
     let text = into(doc! { "$concat": ["$$value", { "$toString": "$$this" }] }, "".into());
-    let measured = crate::expr::held::measured();
-    for expr in [array, text] {
-        Expr::parse(&expr.into()).unwrap().eval(&doc).unwrap();
+    for expr in [array, fields, text] {
+        let before = crate::expr::held::measured();
+        Expr::parse(&expr.clone().into()).unwrap().eval(&doc).unwrap();
+        assert_eq!(crate::expr::held::measured() - before, 0, "{expr}");
     }
-    assert_eq!(crate::expr::held::measured(), measured);
 }

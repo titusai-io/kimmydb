@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use crate::aggregate::group_key;
-use crate::expr::Expr;
+use crate::expr::{Expr, Holding};
 use crate::filter::{self, ArrayPosition, Filter, type_name_of as type_name};
 use crate::path;
 use crate::shape::{self, SortKey};
@@ -1159,14 +1159,26 @@ struct Made {
     /// request is written to every element such a path reaches. A value written once is no
     /// larger than the request or the document it came from, and is not counted.
     values: usize,
+    /// What those values take in memory, which for one of small fields is many times its bytes.
+    values_held: usize,
+    /// The memory of all of it, counted to what the request's expressions hold.
+    held: Holding,
     /// Whether the operation being applied has a positional path.
     repeated: bool,
+}
+
+/// What a key that an update created takes at the most, its name aside: a document made for it,
+/// and its place in the list of what was created.
+fn created_key_bytes() -> usize {
+    crate::budget::doc_frame(1) + 4 * std::mem::size_of::<(usize, Box<str>)>()
 }
 
 impl Made {
     fn set(&mut self, doc: &mut Document, path: &str, value: Bson) -> Result<()> {
         if self.repeated {
-            self.values = self.values.saturating_add(crate::expr::bson_bytes(&value));
+            let of = crate::expr::extent(&value);
+            self.values = self.values.saturating_add(of.bytes);
+            self.values_held = self.values_held.saturating_add(of.held());
         }
         self.check()?;
         path::set_checked(doc, path, value, &mut self.created).map_err(Error::InvalidUpdate)?;
@@ -1174,10 +1186,19 @@ impl Made {
         self.check()
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
         let (bytes, max) = (self.values.saturating_add(self.created.bytes()), MAX_DOCUMENT_BYTES);
         if bytes > max {
             return Err(Error::DocumentTooLarge { bytes, max });
+        }
+        let (keys, nulls) = self.created.counts();
+        let held = self
+            .values_held
+            .saturating_add(self.created.bytes())
+            .saturating_add(keys.saturating_mul(created_key_bytes()))
+            .saturating_add(crate::budget::slots(nulls));
+        if held > self.held.bytes() {
+            self.held.hold_to(held)?;
         }
         Ok(())
     }

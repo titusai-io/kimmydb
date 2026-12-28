@@ -1830,13 +1830,20 @@ limit is earlier (see [Deviations](deviations.md)).
 as it is completed and refused `413` at the one that passes the limit, as `$addFields` refuses it:
 `the document the stage builds is N bytes, over the 16 MiB document limit`.
 
-**No expression holds more than 32 MiB beside its first three values while it is evaluated.** An operator has all its operands
-before it begins, so `{$sum: ["$items", "$items", ...]}` holds a copy of the field for each. The
-operands of an operator before its last, the variables of a `$let` and of a `$lookup`, what
-`$map`, `$filter`, `$reduce` and `$zip` walk and what has been built so far are counted together,
-over all the expressions that stand in each other, and refused with a `413`: `what the expression
-holds beside its first three values is N bytes, over the 32 MiB limit of an expression`. A value
-is at most 16 MiB, so five of the largest may be in hand.
+**What expressions have in hand is counted, for the whole member.** An operator has all its
+operands before it begins, so `{$concatArrays: ["$items", "$items", ...]}` holds a copy of the
+field for each. An operator that only looks at its operands (a comparison, `$size`, `$in`, `$sum`,
+`$setEquals` and the like), or takes a part of one, reads a field or a variable where it is and
+has no copy of it, and neither have `$map`, `$filter`, `$reduce` and `$zip` of what they walk. The
+other operands of an operator before its last, what is made to be walked, the variables of a
+`$lookup`, those of a `$let` that are read in more than one place, what has been built so far and
+the values a document is sorted by are counted together, as an estimate of the memory they take (a
+document of many small fields takes many times its BSON). They are drawn from
+`aggregate.expression_memory_bytes`, a quarter of the member's memory by default. A request that
+needs more is refused with a `413` that names the setting; one that other requests leave too
+little to waits up to five seconds for it, and is then refused with `503 timeout`, `retry: wait`.
+This holds wherever an expression is evaluated, also in the filter of a `find` or a write. See
+[Operations](operations.md#memory-of-expressions).
 
 **No value a query builds is deeper than 256 levels** of documents and arrays within each other.
 A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass

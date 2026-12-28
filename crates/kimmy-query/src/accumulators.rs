@@ -457,9 +457,12 @@ pub(crate) fn numeric(value: &Bson) -> Option<f64> {
 
 /// The standard deviation of the numbers among `values`, as `$stdDevPop` /
 /// `$stdDevSamp` answer it for a group; the array form of the operators uses it.
-pub(crate) fn std_dev_of<'a>(values: impl IntoIterator<Item = &'a Bson>, sample: bool) -> Bson {
+pub(crate) fn std_dev_of<T: std::borrow::Borrow<Bson>>(
+    values: impl IntoIterator<Item = T>,
+    sample: bool,
+) -> Bson {
     let mut w = Welford::default();
-    for x in values.into_iter().filter_map(numeric) {
+    for x in values.into_iter().filter_map(|value| numeric(value.borrow())) {
         w.add(x);
     }
     w.finish(sample)

@@ -13,6 +13,7 @@ use super::{
     Expr, MAX_ARRAY_BYTES, Scope, array_to_object_within, concat_arrays_within, eval_object,
     merge_budget, merge_into, object_to_array_within, range_bytes, range_within, split_within,
 };
+use crate::budget::ExpressionMemory;
 
 fn ev(expr: Document, d: &Document) -> Result<Bson> {
     Expr::parse(&Bson::Document(expr))?.eval(d)
@@ -353,6 +354,16 @@ fn doubling(body: Document, steps: i32) -> Result<Bson> {
 /// not gigabytes (the reference shares the copies; this server cannot).
 fn doubling_is_refused_at_16_mib(body: Document) {
     assert!(matches!(doubling(body.clone(), 12).unwrap(), Bson::Document(_)));
+    // Two fields to a document make some seventy bytes in memory of each of BSON: with half a
+    // gigabyte that is what ends it, long before the 16 MiB.
+    {
+        let _memory = ExpressionMemory::new(512 << 20).scope();
+        let (bytes, max, text) = refusal(doubling(body.clone(), 30));
+        assert_eq!(max, 512 << 20);
+        assert!(bytes > max && bytes < 2 * max, "{bytes}");
+        assert!(text.contains("aggregate.expression_memory_bytes"), "{text}");
+    }
+    let _memory = ExpressionMemory::new(16 << 30).scope();
     let (bytes, max, text) = refusal(doubling(body, 30));
     assert_eq!(max, MAX_ARRAY_BYTES);
     assert!(bytes > MAX_ARRAY_BYTES && bytes < 2 * MAX_ARRAY_BYTES + 1024, "{bytes}");
@@ -406,31 +417,23 @@ fn merge_objects_counts_a_replaced_key_once() {
 fn set_field_counts_the_document_it_leaves() {
     let input = doc! {"a": "x".repeat(50), "b": 1};
     let size = bson_bytes(&Bson::Document(input.clone()));
+    let set = |field: &str, value: Option<Bson>, max: usize| {
+        set_field_within(input.clone(), field, || Ok(value), max)
+    };
     // Replacing a field with one of the same size leaves the size as it was.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", Some(text_of(50)), size).unwrap();
-    assert_eq!(doc, input);
+    assert_eq!(set("a", Some(text_of(50)), size).unwrap(), Bson::Document(input.clone()));
     // A new field is counted on top.
     let extra = 2 + 1 + 4;
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "c", Some(Bson::Int32(1)), size + extra).unwrap();
-    assert_eq!(doc.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
-    let mut doc = input.clone();
-    let err = set_field_within(&mut doc, "c", Some(Bson::Int32(1)), size + extra - 1);
-    let (bytes, max, text) = refusal(err.map(|()| Bson::Null));
+    let made = set("c", Some(Bson::Int32(1)), size + extra).unwrap();
+    assert_eq!(made.as_document().unwrap().keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+    let (bytes, max, text) = refusal(set("c", Some(Bson::Int32(1)), size + extra - 1));
     assert_eq!((bytes, max), (size + extra, size + extra - 1));
     assert!(text.starts_with("the document $setField builds is "), "{text}");
-    // The refusal came before the store.
-    assert_eq!(doc, input);
     // A value that grows an existing field is counted for the difference.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", Some(text_of(60)), size + 10).unwrap();
-    let mut doc = input.clone();
-    assert!(set_field_within(&mut doc, "a", Some(text_of(61)), size + 10).is_err());
+    set("a", Some(text_of(60)), size + 10).unwrap();
+    assert!(set("a", Some(text_of(61)), size + 10).is_err());
     // A missing value removes the field, whatever the limit.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", None, 5).unwrap();
-    assert_eq!(doc, doc! {"b": 1});
+    assert_eq!(set("a", None, 5).unwrap(), Bson::Document(doc! {"b": 1}));
 }
 
 #[test]

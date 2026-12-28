@@ -2757,6 +2757,7 @@ fn set_computed_within(
     }
     let what = "the document the stage builds";
     let mut size = crate::expr::document_bytes(target);
+    let mut held = Holding::default();
     for (name, expr) in computed {
         // The input as a whole is counted without copying it.
         let known = match expr {
@@ -2768,6 +2769,7 @@ fn set_computed_within(
         let writing = Writing::at(target, name);
         if let Some(whole) = known {
             writing.admit(what, size, whole, max)?;
+            held.hold_more(writing.places.saturating_mul(whole.held()))?;
         }
         // `$$REMOVE` leaves the field out: not written, and removed if the stage
         // would otherwise carry it (ADR-253).
@@ -2775,6 +2777,10 @@ fn set_computed_within(
             Some(value) => {
                 let of = known.unwrap_or_else(|| crate::expr::extent(&value));
                 let after = writing.admit(what, size, of, max)?;
+                // A copy for each place, counted until the stage charges the document.
+                if known.is_none() && (writing.places > 1 || of.heap > 0) {
+                    held.hold_more(writing.places.saturating_mul(of.held()))?;
+                }
                 write_stage_path(target, name, Some(value));
                 size = after;
             }
@@ -3745,12 +3751,17 @@ pub(crate) enum Ties {
 /// `$min` (or, with `max`, `$max`) taking one value: a null is skipped, and a value replaces
 /// the current one when it orders before (after) it, or equal to it under [`Ties::Last`]. The
 /// `$group` accumulators and the expression forms of the operators share it.
-pub(crate) fn keep_extreme(current: &mut Option<Bson>, value: Bson, max: bool, ties: Ties) {
-    if matches!(value, Bson::Null) {
+pub(crate) fn keep_extreme<T: std::borrow::Borrow<Bson>>(
+    current: &mut Option<T>,
+    value: T,
+    max: bool,
+    ties: Ties,
+) {
+    if matches!(value.borrow(), Bson::Null) {
         return;
     }
-    let ahead = |c: &Bson| {
-        let order = kimmy_core::cmp::canonical_cmp(&value, c);
+    let ahead = |c: &T| {
+        let order = kimmy_core::cmp::canonical_cmp(value.borrow(), c.borrow());
         match (max, ties) {
             (true, Ties::First) => order.is_gt(),
             (true, Ties::Last) => order.is_ge(),

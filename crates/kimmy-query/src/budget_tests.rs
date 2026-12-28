@@ -9,8 +9,8 @@ use kimmy_core::Error;
 
 use crate::aggregate::{self, Limits};
 use crate::budget::{
-    BufferBudget, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MEMORY_POOL_BYTES, MemoryPool, Wording,
-    doc_bytes, docs_bytes, held_bytes, held_bytes_bson, held_docs_bytes,
+    AGGREGATION, BufferBudget, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MEMORY_POOL_BYTES, MemoryPool,
+    Wording, doc_bytes, docs_bytes, held_bytes, held_bytes_bson, held_docs_bytes,
 };
 
 fn capped(cap: usize) -> Limits {
@@ -188,14 +188,15 @@ fn the_pool_total_in_a_refusal_includes_what_the_refused_request_holds() {
 
 #[test]
 fn a_lease_words_its_refusals_by_its_holder_and_an_aggregations_keep_the_text_they_had() {
-    let find = Wording {
+    const FIND: Wording = Wording {
         holder: "one find",
         over_limit: "narrow the filter",
         pool_busy: "narrow it, or sort",
+        ..AGGREGATION
     };
     // Over the limit, `413`: the holder, the bytes, the limit and the remedy are the lease's.
     let budget = BufferBudget::new(10);
-    let err = budget.lease_worded("the index range", find).charge(11).unwrap_err();
+    let err = budget.lease_worded("the index range", &FIND).charge(11).unwrap_err();
     assert_eq!(
         err.to_string(),
         "the index range is 11 bytes, over the limit of 10 bytes one find may hold at once \
@@ -216,7 +217,7 @@ fn a_lease_words_its_refusals_by_its_holder_and_an_aggregations_keep_the_text_th
     let mut held = first.lease("first");
     held.charge(60).unwrap();
     let second = BufferBudget::pooled(100, &pool);
-    let err = second.lease_worded("the index range", find).charge(50).unwrap_err();
+    let err = second.lease_worded("the index range", &FIND).charge(50).unwrap_err();
     assert!(err.to_string().ends_with("retry later, or hold less: narrow it, or sort"), "{err}");
     let err = second.lease("the source read").charge(50).unwrap_err();
     assert!(

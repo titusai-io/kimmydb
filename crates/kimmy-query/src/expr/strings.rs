@@ -22,8 +22,11 @@ use kimmy_core::deadline;
 use kimmy_core::regex::{RegexMatch, RegexPattern};
 use kimmy_core::{Error, Result};
 
+use crate::budget::{doc_frame, heap_block, slots};
+
 use super::{
-    Declared, Expr, Holding, MAX_STRING_BYTES, Op, Scope, check_string_len_within, type_name,
+    ArrayInHand, Declared, Expr, Extent, Holding, MAX_STRING_BYTES, Op, Scope,
+    check_string_len_within, type_name,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,7 +411,10 @@ fn eval_regex(
     Ok(match kind {
         RegexKind::Match => Bson::Boolean(pattern.is_match(text)),
         RegexKind::Find => match pattern.first_match(text) {
-            Some(m) => match_document(text, &m, text[..m.start].chars().count()),
+            // A group can match all of the text, and a pattern has room for many.
+            Some(m) => super::held::made(match_extent(text, &m).held(), || {
+                match_document(text, &m, text[..m.start].chars().count())
+            })?,
             None => Bson::Null,
         },
         RegexKind::FindAll => find_all_documents(pattern, text, FIND_ALL_MAX_BYTES)?,
@@ -432,6 +438,7 @@ pub(super) fn find_all_documents(
 ) -> Result<Bson> {
     let mut found = Vec::new();
     let mut bytes = 0usize;
+    let mut budget = ArrayInHand::new("the $regexFindAll output", usize::MAX);
     // The match last seen: its byte offset and its code point index.
     let (mut at_byte, mut at_cp) = (0usize, 0usize);
     pattern.try_for_each_match(text, |m| {
@@ -450,10 +457,25 @@ pub(super) fn find_all_documents(
                 remedy: "match a narrower pattern, or $limit or $substrBytes the input",
             });
         }
+        budget.add_extent(match_extent(text, m))?;
         found.push(match_document(text, m, at_cp));
         Ok(())
     })?;
-    Ok(Bson::Array(found))
+    budget.done(found)
+}
+
+/// What the document `{match, idx, captures}` of a match takes, before it is made.
+fn match_extent(text: &str, m: &RegexMatch) -> Extent {
+    let captured = |(a, b): (usize, usize)| heap_block(b - a);
+    let groups = m.groups.iter().flatten().map(|&g| captured(g)).fold(0, usize::saturating_add);
+    let names = heap_block("match".len()) + heap_block("idx".len()) + heap_block("captures".len());
+    Extent {
+        bytes: match_bytes(text, m, 0),
+        levels: 2,
+        heap: groups
+            .saturating_add(heap_block(m.end - m.start))
+            .saturating_add(doc_frame(3) + names + slots(m.groups.len())),
+    }
 }
 
 /// What the match is as an element of the answer's array, in BSON bytes: the

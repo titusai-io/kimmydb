@@ -572,8 +572,8 @@ fn a_value_written_to_every_element_of_an_array_is_refused_before_it_is() {
     });
 }
 
-/// One value read as often as a request names it: each time is a copy, and an operator has all of
-/// its operands before it begins. These are 5 GB, from requests of 6 KB and less.
+/// One value copied as often as a request names it: an operator has all of its operands before it
+/// begins. These are 5 GB, from requests of 12 KB and less. What is only looked at is not copied.
 #[test]
 fn a_value_read_by_hundreds_of_operands_is_refused_before_it_is() {
     in_a_child("a_value_read_by_hundreds_of_operands_is_refused_before_it_is", async {
@@ -588,19 +588,34 @@ fn a_value_read_by_hundreds_of_operands_is_refused_before_it_is() {
                 .collect::<serde_json::Map<_, _>>()
                 .into()
         };
-        let read: Vec<Value> =
-            (0..500).map(|n| json!({"$strLenBytes": format!("$$x{n}")})).collect();
+        // Each of the variables is read in `times` places.
+        let read = |times: usize| -> Vec<Value> {
+            (0..500 * times).map(|n| json!({"$strLenBytes": format!("$$x{}", n / times)})).collect()
+        };
         let one = json!({"$project": {"n": 1}});
+        let max = |of: Value| json!({"$project": {"n": {"$strLenBytes": {"$max": vec![of; 500]}}}});
+        let matching =
+            |of: Value| json!({"$match": {"$expr": {"$eq": [0, {"$sum": vec![of; 500]}]}}});
+        let bound = |times: usize| {
+            json!({"$project": {"n": {
+                "$let": {"vars": named("$s".into()), "in": {"$add": read(times)}}
+            }}})
+        };
+        for (name, stage, n) in [
+            ("$max", max("$s".into()), "10000000"),
+            ("$eq in $match", matching("$s".into()), "\"_id\":1"),
+            ("$let", bound(1), "5000000000"),
+        ] {
+            let (status, answer) = server.aggregate(after(&[stage, one.clone()])).await;
+            let answer = &answer[..answer.len().min(500)];
+            assert_eq!(status, 200, "{name}: {answer}");
+            assert!(answer.contains(n), "{name}: {answer}");
+        }
+        let copy = json!({"$concat": ["$s"]});
         for (name, stage) in [
-            ("$max", json!({"$project": {"n": {"$max": vec!["$s"; 500]}}})),
-            (
-                "$eq in $match",
-                json!({"$match": {"$expr": {"$eq": [1, {"$sum": vec!["$s"; 500]}]}}}),
-            ),
-            (
-                "$let",
-                json!({"$project": {"n": {"$let": {"vars": named("$s".into()), "in": {"$add": read}}}}}),
-            ),
+            ("$max", max(copy.clone())),
+            ("$eq in $match", matching(copy)),
+            ("$let", bound(2)),
             (
                 "the let of a $lookup",
                 json!({"$lookup": {"from": "b", "let": named("$s".into()), "pipeline": [], "as": "j"}}),
@@ -622,7 +637,7 @@ fn a_value_read_by_hundreds_of_operands_is_refused_before_it_is() {
         for (route, body) in [("find", find), ("update", update)] {
             let (status, answer) = server.post(route, &body).await;
             assert_eq!(status, 413, "{route}: {answer}");
-            assert!(answer.contains("32 MiB limit of an expression"), "{route}: {answer}");
+            assert!(answer.contains("aggregate.expression_memory_bytes"), "{route}: {answer}");
         }
         let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
         assert_eq!(status, 200, "{answer}");

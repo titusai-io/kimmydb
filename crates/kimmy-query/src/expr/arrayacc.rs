@@ -18,10 +18,13 @@
 //! An `input` that is not an array is refused, `null` and missing included, as
 //! the reference refuses it (error 5788200); `n` is read before `input`.
 
+use std::borrow::Cow;
+
 use bson::Bson;
 use kimmy_core::{Error, Result};
 
-use super::{Declared, Expr, Mean, Scope, Total, type_name};
+use super::held::read_operands;
+use super::{ArrayInHand, Declared, Expr, Mean, Scope, Total, type_name};
 use crate::accumulators::{self, Kind};
 use crate::aggregate::{Ties, keep_extreme};
 
@@ -109,16 +112,24 @@ impl ArrayAcc {
 
     pub(super) fn eval(&self, scope: &Scope<'_>) -> Result<Bson> {
         match self {
-            ArrayAcc::StdDev { sample, operands } => {
-                let values = operand_values(operands, scope)?;
-                super::charge_elements(&values)?;
-                Ok(accumulators::std_dev_of(&values, *sample))
-            }
-            ArrayAcc::Fold { fold, operands } => {
-                let values = operand_values(operands, scope)?;
-                // A pass over the values, and a comparison of them for `$min` and `$max`.
-                super::charge_elements(&values)?;
-                Ok(fold_of(*fold, values))
+            ArrayAcc::StdDev { operands, .. } | ArrayAcc::Fold { operands, .. } => {
+                let (mut values, _held) = read_operands(operands, scope, false)?;
+                // One operand that is an array is its elements; any other is itself. A pass over
+                // them, and a comparison of them for `$min` and `$max`.
+                match values.as_mut_slice() {
+                    [Cow::Borrowed(Bson::Array(items))] => {
+                        super::charge_elements(items)?;
+                        Ok(self.over(items.iter().map(Cow::Borrowed)))
+                    }
+                    [Cow::Owned(Bson::Array(items))] => {
+                        super::charge_elements(items)?;
+                        Ok(self.over(std::mem::take(items).into_iter().map(Cow::Owned)))
+                    }
+                    _ => {
+                        super::charge_elements(&values)?;
+                        Ok(self.over(values.into_iter()))
+                    }
+                }
             }
             ArrayAcc::N { kind, input, n } => {
                 let name = match kind {
@@ -129,28 +140,58 @@ impl ArrayAcc {
                 };
                 // `n` is read first: a bad `n` is the error beside a bad `input`.
                 let n = accumulators::read_n(name, &n.eval_in(scope)?)?;
-                let items = match input.eval_in(scope)? {
+                let (input, _held) = read_operands(std::slice::from_ref(input), scope, true)?;
+                let items = match &*input[0] {
                     Bson::Array(items) => items,
                     other => {
                         return Err(Error::InvalidQuery(format!(
                             "{name} requires `input` to be an array, found {}",
-                            type_name(&other)
+                            type_name(other)
                         )));
                     }
                 };
                 // A pass over the input, and a comparison of its elements for `$maxN` and `$minN`.
-                super::charge_elements(&items)?;
-                let picked = accumulators::n_of_array(*kind, &items, n);
+                super::charge_elements(items)?;
                 // At most the input's elements, and the input is itself bounded; the
                 // check is one pass over the result, for the array limit to hold here too.
-                if let Bson::Array(picked) = &picked {
-                    super::check_array_within(
-                        "the array the N accumulator form builds",
-                        picked,
-                        super::MAX_ARRAY_BYTES,
-                    )?;
+                match accumulators::n_of_array(*kind, items, n) {
+                    Bson::Array(picked) => {
+                        let mut budget = ArrayInHand::new(
+                            "the array the N accumulator form builds",
+                            super::MAX_ARRAY_BYTES,
+                        );
+                        picked.iter().try_for_each(|item| budget.add(item))?;
+                        budget.done(picked)
+                    }
+                    other => Ok(other),
                 }
-                Ok(picked)
+            }
+        }
+    }
+
+    /// The deviation, total, mean, least or greatest of `values`, as the group accumulator answers
+    /// it.
+    fn over<'v>(&self, values: impl Iterator<Item = Cow<'v, Bson>>) -> Bson {
+        let fold = match self {
+            ArrayAcc::StdDev { sample, .. } => return accumulators::std_dev_of(values, *sample),
+            ArrayAcc::Fold { fold, .. } => *fold,
+            ArrayAcc::N { .. } => unreachable!("it has an input, and no operands"),
+        };
+        match fold {
+            Fold::Sum => {
+                let mut total = Total::default();
+                values.for_each(|v| total.add(&v));
+                total.to_bson()
+            }
+            Fold::Avg => {
+                let mut mean = Mean::default();
+                values.for_each(|v| mean.add(&v));
+                mean.to_bson()
+            }
+            Fold::Min | Fold::Max => {
+                let mut current = None;
+                values.for_each(|v| keep_extreme(&mut current, v, fold == Fold::Max, Ties::First));
+                current.map_or(Bson::Null, Cow::into_owned)
             }
         }
     }
@@ -164,40 +205,5 @@ fn parse_operands(raw: &Bson, declared: &mut Declared) -> Result<Vec<Expr>> {
             items.iter().map(|item| Expr::parse_in(item, declared)).collect::<Result<Vec<_>>>()
         }
         single => Ok(vec![Expr::parse_in(single, declared)?]),
-    }
-}
-
-/// The values the operands stand for. One operand that is an array is its elements; any other
-/// single operand is itself; several are each themselves.
-fn operand_values(operands: &[Expr], scope: &Scope<'_>) -> Result<Vec<Bson>> {
-    match operands {
-        [one] => Ok(match one.eval_in(scope)? {
-            Bson::Array(items) => items,
-            other => vec![other],
-        }),
-        many => super::held::operands(many, scope),
-    }
-}
-
-/// The total, mean, least or greatest of `values`, as the group accumulator answers it.
-fn fold_of(fold: Fold, values: Vec<Bson>) -> Bson {
-    match fold {
-        Fold::Sum => {
-            let mut total = Total::default();
-            values.iter().for_each(|v| total.add(v));
-            total.to_bson()
-        }
-        Fold::Avg => {
-            let mut mean = Mean::default();
-            values.iter().for_each(|v| mean.add(v));
-            mean.to_bson()
-        }
-        Fold::Min | Fold::Max => {
-            let mut current = None;
-            for v in values {
-                keep_extreme(&mut current, v, fold == Fold::Max, Ties::First);
-            }
-            current.unwrap_or(Bson::Null)
-        }
     }
 }

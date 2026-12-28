@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 use bson::{Bson, Document};
 use kimmy_core::{Error, Result};
 
+pub use crate::expr::held::{ExpressionScope, NoWait};
+
 /// What a `Default` budget may hold at once: 1 GiB. A fallback for tests and for code that
 /// embeds the library; **a member does not run on it**: `kimmyd` derives
 /// `aggregate.memory_limit_bytes` and `aggregate.memory_pool_bytes` from the memory it runs
@@ -59,6 +61,11 @@ pub struct Wording {
     pub over_limit: &'static str,
     /// What to do about a request the pool cannot cover.
     pub pool_busy: &'static str,
+    /// The setting the limit of one request is.
+    pub limit_setting: &'static str,
+    /// What the node keeps in the pool, and the setting its size is.
+    pub pool: &'static str,
+    pub pool_setting: &'static str,
 }
 
 /// The wording of an aggregation's refusals.
@@ -72,7 +79,77 @@ pub const AGGREGATION: Wording = Wording {
                  reduce what later stages hold; or raise aggregate.memory_limit_bytes",
     pool_busy: "a leading $match narrows what is read, and $project, $limit or $match after it \
                 reduce what later stages hold",
+    limit_setting: "aggregate.memory_limit_bytes",
+    pool: "aggregation memory",
+    pool_setting: "aggregate.memory_pool_bytes",
 };
+
+/// The wording of what expressions hold ([`ExpressionMemory`]).
+pub const EXPRESSIONS: Wording = Wording {
+    holder: "the expressions of a node",
+    over_limit: "read a large field fewer times, or a smaller part of it; or raise \
+                 aggregate.expression_memory_bytes",
+    pool_busy: "read a large field fewer times, or a smaller part of it",
+    limit_setting: "aggregate.expression_memory_bytes",
+    pool: "memory for expressions",
+    pool_setting: "aggregate.expression_memory_bytes",
+};
+
+/// What expressions hold in a process nobody has told otherwise: 1 GiB for each thread that
+/// evaluates one. A fallback for tests and for code that embeds the library, as
+/// [`DEFAULT_MEMORY_LIMIT_BYTES`] is; `kimmyd` derives `aggregate.expression_memory_bytes`.
+pub const DEFAULT_EXPRESSION_MEMORY_BYTES: usize = DEFAULT_MEMORY_LIMIT_BYTES;
+
+/// The memory all the expressions a node evaluates may hold together
+/// (`aggregate.expression_memory_bytes`): in the filter of a `find`, an update or a change stream,
+/// in an update pipeline and in the stages of an aggregation, whose documents and results have a
+/// pool of their own.
+///
+/// One request may have all of it while no other needs any: what an expression holds is a few
+/// copies of parts of one document, and the largest documents need most of what a small member
+/// has. Over it alone is `413`, and `503` when the others have it.
+///
+/// It is ambient, as the deadline is ([`kimmy_core::deadline`]): the handler puts it in force on
+/// its thread with [`Self::scope`] for the synchronous work, and the evaluation finds it there.
+#[derive(Clone, Debug, Default)]
+pub struct ExpressionMemory(Option<MemoryPool>);
+
+impl ExpressionMemory {
+    /// `bytes` in all.
+    pub fn new(bytes: usize) -> Self {
+        ExpressionMemory(Some(MemoryPool::new(bytes)))
+    }
+
+    /// What is drawn from now on by an expression on this thread is drawn from this, until the
+    /// guard drops.
+    pub fn scope(&self) -> ExpressionScope {
+        ExpressionScope::enter(self)
+    }
+
+    /// The bytes in all.
+    pub fn limit(&self) -> usize {
+        self.0.as_ref().map_or(DEFAULT_EXPRESSION_MEMORY_BYTES, MemoryPool::cap)
+    }
+
+    /// The bytes drawn now.
+    pub fn used(&self) -> usize {
+        self.0.as_ref().map_or(0, MemoryPool::used)
+    }
+
+    /// Whether this is the fallback of a thread that was given none.
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The account of one request.
+    pub(crate) fn budget(&self) -> BufferBudget {
+        let budget = match &self.0 {
+            Some(pool) => BufferBudget::pooled(pool.cap(), pool),
+            None => BufferBudget::new(DEFAULT_EXPRESSION_MEMORY_BYTES),
+        };
+        BufferBudget { wording: &EXPRESSIONS, ..budget }
+    }
+}
 
 /// The BSON size of `doc`, worked out without encoding it. What the 16 MiB per-value bounds
 /// are held in; the budget charges [`held_bytes`].
@@ -96,7 +173,7 @@ pub fn doc_bytes(doc: &Document) -> usize {
 
 /// What the allocator really takes for a request of `n` bytes (glibc's rule: an 8-byte
 /// header and 16-byte rounding, 32 bytes at least; a large block is mapped in whole pages).
-fn heap_block(n: usize) -> usize {
+pub(crate) fn heap_block(n: usize) -> usize {
     match n {
         0 => 0,
         1..=131_071 => ((n + 8 + 15) & !15).max(32),
@@ -122,7 +199,7 @@ fn table_capacity(buckets: usize) -> usize {
 /// The heap a document of `n` fields takes for its table and its entries, whatever the
 /// fields hold: `indices` (a `usize` and a control byte for each bucket, and a group of
 /// control bytes) and the entries, reserved up to the table's capacity.
-fn doc_frame(n: usize) -> usize {
+pub(crate) fn doc_frame(n: usize) -> usize {
     let buckets = table_buckets(n);
     if buckets == 0 {
         return 0;
@@ -185,6 +262,46 @@ pub fn held_bytes(doc: &Document) -> usize {
 /// accumulator value): its slot and what it holds.
 pub fn held_bytes_bson(value: &Bson) -> usize {
     with_margin(std::mem::size_of::<Bson>().saturating_add(value_heap(value)))
+}
+
+/// The block of an array of `len` elements that was copied or built to its length: what an
+/// expression holds is counted so, where [`held_bytes_bson`] is for an array that grew by doubling.
+pub(crate) fn slots(len: usize) -> usize {
+    heap_block(len.saturating_mul(std::mem::size_of::<Bson>()))
+}
+
+/// The estimate for a value an expression has in hand: its slot and what it holds, its arrays as
+/// long as they are ([`slots`]).
+pub(crate) fn in_hand_bytes(value: &Bson) -> usize {
+    in_hand_of_heap(in_hand_heap(value))
+}
+
+/// The estimate for the elements of an array an expression walks.
+pub(crate) fn in_hand_array_bytes(items: &[Bson]) -> usize {
+    in_hand_of_heap(in_hand_items(items))
+}
+
+/// [`in_hand_bytes`] of a value whose heap is known.
+pub(crate) fn in_hand_of_heap(heap: usize) -> usize {
+    with_margin(std::mem::size_of::<Bson>().saturating_add(heap))
+}
+
+fn in_hand_heap(value: &Bson) -> usize {
+    match value {
+        Bson::Array(items) => in_hand_items(items),
+        Bson::Document(d) => d.iter().fold(doc_frame(d.len()), |sum, (key, value)| {
+            sum.saturating_add(heap_block(key.len())).saturating_add(in_hand_heap(value))
+        }),
+        other => value_heap(other),
+    }
+}
+
+fn in_hand_items(items: &[Bson]) -> usize {
+    items.iter().fold(slots(items.len()), |sum, v| match v {
+        // Most elements hold nothing.
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Null => sum,
+        v => sum.saturating_add(in_hand_heap(v)),
+    })
 }
 
 /// The estimate of the heap a field `name` holding `value` adds to a document: its key and
@@ -464,7 +581,11 @@ impl Drop for Inner {
 
 /// A byte total shared by everything one aggregation holds. Cloning shares it.
 #[derive(Clone, Debug)]
-pub struct BufferBudget(Arc<Mutex<Inner>>);
+pub struct BufferBudget {
+    inner: Arc<Mutex<Inner>>,
+    /// How its leases word their refusals.
+    wording: &'static Wording,
+}
 
 impl Default for BufferBudget {
     fn default() -> Self {
@@ -475,26 +596,17 @@ impl Default for BufferBudget {
 impl BufferBudget {
     /// A budget of `cap` bytes, not yet charged, drawing on no pool.
     pub fn new(cap: usize) -> Self {
-        BufferBudget(Arc::new(Mutex::new(Inner {
-            cap,
-            used: 0,
-            pool: None,
-            reserved: 0,
-            seq: None,
-            wait_until: None,
-        })))
+        Self::made(cap, None)
+    }
+
+    fn made(cap: usize, pool: Option<MemoryPool>) -> Self {
+        let inner = Inner { cap, used: 0, pool, reserved: 0, seq: None, wait_until: None };
+        BufferBudget { inner: Arc::new(Mutex::new(inner)), wording: &AGGREGATION }
     }
 
     /// A budget of `cap` bytes that reserves what it holds from `pool`.
     pub fn pooled(cap: usize, pool: &MemoryPool) -> Self {
-        BufferBudget(Arc::new(Mutex::new(Inner {
-            cap,
-            used: 0,
-            pool: Some(pool.clone()),
-            reserved: 0,
-            seq: None,
-            wait_until: None,
-        })))
+        Self::made(cap, Some(pool.clone()))
     }
 
     /// Where a request of this budget that finds the pool full and is not the youngest holder
@@ -505,7 +617,7 @@ impl BufferBudget {
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The cap in bytes.
@@ -525,11 +637,11 @@ impl BufferBudget {
 
     /// An account on this budget, named `what` in a refusal.
     pub fn lease(&self, what: &'static str) -> Lease {
-        self.lease_worded(what, AGGREGATION)
+        self.lease_worded(what, self.wording)
     }
 
     /// [`Self::lease`], whose refusals are worded by `wording` rather than an aggregation's.
-    pub fn lease_worded(&self, what: &'static str, wording: Wording) -> Lease {
+    pub fn lease_worded(&self, what: &'static str, wording: &'static Wording) -> Lease {
         Lease { budget: self.clone(), what, own: 0, wording }
     }
 }
@@ -540,7 +652,7 @@ pub struct Lease {
     budget: BufferBudget,
     what: &'static str,
     own: usize,
-    wording: Wording,
+    wording: &'static Wording,
 }
 
 impl Lease {
@@ -563,8 +675,8 @@ impl Lease {
                 bytes: inner.used,
                 max: inner.cap,
                 limit: format!(
-                    "limit of {} bytes {} may hold at once (aggregate.memory_limit_bytes)",
-                    inner.cap, self.wording.holder
+                    "limit of {} bytes {} may hold at once ({})",
+                    inner.cap, self.wording.holder, self.wording.limit_setting
                 ),
                 remedy: self.wording.over_limit,
             });
@@ -605,6 +717,8 @@ impl Lease {
                         bytes: want,
                         pool: pool.cap(),
                         in_use: pool.used(),
+                        memory: self.wording.pool,
+                        setting: self.wording.pool_setting,
                         remedy: self.wording.pool_busy,
                     });
                 }
@@ -648,6 +762,17 @@ impl Lease {
     pub fn renamed(mut self, what: &'static str) -> Lease {
         self.what = what;
         self
+    }
+
+    /// Another account on the same budget, named `what` in a refusal.
+    pub(crate) fn beside(&self, what: &'static str) -> Lease {
+        self.budget.lease_worded(what, self.wording)
+    }
+
+    /// What the budget has left before its limit.
+    pub(crate) fn room(&self) -> usize {
+        let inner = self.budget.inner();
+        inner.cap.saturating_sub(inner.used)
     }
 
     /// The bytes this lease holds.

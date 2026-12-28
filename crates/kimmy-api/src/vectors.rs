@@ -1245,6 +1245,7 @@ const VECTOR_FILTER: kimmy_query::budget::Wording = kimmy_query::budget::Wording
     over_limit: "narrow the filter so that it admits fewer documents, or raise \
                  aggregate.memory_limit_bytes",
     pool_busy: "narrow the filter so that it admits fewer documents",
+    ..kimmy_query::budget::AGGREGATION
 };
 
 pub async fn vector_search(
@@ -1441,7 +1442,7 @@ async fn knn_joined_live(
         // Uses the generation-pinned PackedVectors cache when warm (ADR-294).
         // The walk's rows tick the request's deadline (ADR-266), which this scope sets.
         Access::Exact => kimmy_storage::blocking(|| {
-            let _deadline = crate::limits::deadline_scope();
+            let _work = crate::limits::work_scope(state);
             state.vectors.exact_search_live_until(
                 &state.engine,
                 shadow,
@@ -1523,7 +1524,7 @@ pub async fn run_hybrid_search(
     let set = allowed.as_ref().map(|a| &a.set);
     // The rows of the walk tick the request's deadline (ADR-266), which this scope sets.
     let lexical = kimmy_storage::blocking(|| {
-        let _deadline = crate::limits::deadline_scope();
+        let _work = crate::limits::work_scope(state);
         search::keyword_search(&state.engine, &shadow, &text, &wide, min_overlap, set)
     })
     .map_err(vector_error)?;
@@ -1865,7 +1866,7 @@ fn filter_ids(
                     let account =
                         budget.cloned().unwrap_or_else(|| state.aggregate_memory().budget());
                     let mut made =
-                        account.lease_worded("the documents the filter admits", VECTOR_FILTER);
+                        account.lease_worded("the documents the filter admits", &VECTOR_FILTER);
                     made.charge(held)?;
                     lease = Some(made);
                 }

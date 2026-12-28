@@ -66,6 +66,14 @@ pub struct AggregateConfig {
     /// reach its own limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_pool_bytes: Option<usize>,
+    /// The most bytes that the values in hand of expressions, and the sort keys of documents, may
+    /// take on this node, of all requests together: in a stage, in the filter of a `find`, a write,
+    /// a change stream or a webhook, in a pipeline update and in `arrayFilters`. The document that
+    /// is read is not counted. One request may take all of it: over it, `413 answer_too_large`; what
+    /// others hold is waited for, and then answered `503` with `retry: wait`. Unset: a quarter
+    /// of the memory the process may use. At least 1 MiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression_memory_bytes: Option<usize>,
 }
 
 impl AggregateConfig {
@@ -74,10 +82,24 @@ impl AggregateConfig {
         crate::aggmem::resolve(self.memory_limit_bytes, self.memory_pool_bytes, memory)
     }
 
+    /// What expressions may have in hand, worked out from `memory` when it is unset.
+    pub fn resolve_expressions(
+        &self,
+        memory: &crate::aggmem::Memory,
+    ) -> crate::aggmem::ExpressionBytes {
+        crate::aggmem::resolve_expressions(self.expression_memory_bytes, memory)
+    }
+
     /// What the shared state is handed, for the memory this machine has.
-    pub fn memory(&self) -> (kimmy_api::AggregateMemory, crate::aggmem::Resolved) {
-        let resolved = self.resolve(crate::aggmem::detect_system());
-        (kimmy_api::AggregateMemory::new(resolved.limit, resolved.pool), resolved)
+    pub fn memory(
+        &self,
+    ) -> (kimmy_api::AggregateMemory, crate::aggmem::Resolved, crate::aggmem::ExpressionBytes) {
+        let memory = crate::aggmem::detect_system();
+        let expressions = self.resolve_expressions(&memory);
+        let resolved = self.resolve(memory);
+        let handed = kimmy_api::AggregateMemory::new(resolved.limit, resolved.pool)
+            .with_expressions(expressions.bytes);
+        (handed, resolved, expressions)
     }
 
     fn validate(&self) -> Result<()> {
@@ -87,6 +109,15 @@ impl AggregateConfig {
             anyhow::bail!(
                 "aggregate.memory_limit_bytes must be at least 1 MiB (1048576): a smaller \
                  limit refuses pipelines over a few documents. Unset, it is half the pool"
+            );
+        }
+        if let Some(bytes) = self.expression_memory_bytes
+            && bytes < crate::aggmem::MIN_LIMIT_BYTES
+        {
+            anyhow::bail!(
+                "aggregate.expression_memory_bytes must be at least 1 MiB (1048576): a smaller \
+                 one refuses expressions over ordinary documents. Unset, it is a quarter of the \
+                 memory the process may use"
             );
         }
         if let Some(pool) = self.memory_pool_bytes {
@@ -2014,6 +2045,7 @@ impl Config {
     /// [`Self::summary`] for a process that may use `memory`, which is what the aggregate
     /// limits unset in the configuration are worked out from.
     pub fn summary_for(&self, memory: crate::aggmem::Memory) -> String {
+        let expressions = self.aggregate.resolve_expressions(&memory);
         let aggregate = self.aggregate.resolve(memory);
         let seeds = if self.cluster.seeds.is_empty() {
             "none".to_string()
@@ -2028,7 +2060,7 @@ impl Config {
         format!(
             "bind={} scheme={} data_dir={} auth={} local_login={} jwt_previous_secret={} \
              oidc={} mcp={} gc={} ratelimit=[{}] limits=[timeout={}s body={}B] \
-             aggregate=[limit={}B pool={}B] audit={} \
+             aggregate=[limit={}B pool={}B] expressions={}B audit={} \
              cluster={} seeds=[{}] log={}/{:?} otel={}",
             self.server.bind,
             if self.server.tls.is_enabled() { "https" } else { "http" },
@@ -2051,6 +2083,7 @@ impl Config {
             self.server.max_body_bytes,
             aggregate.limit,
             aggregate.pool,
+            expressions.bytes,
             self.audit.mode,
             if self.cluster.enabled { "enabled" } else { "single-node" },
             seeds,
@@ -3827,6 +3860,7 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
         assert_eq!(cfg.aggregate, AggregateConfig::default());
         assert!(example.contains("# memory_limit_bytes ="));
         assert!(example.contains("# memory_pool_bytes ="));
+        assert!(example.contains("# expression_memory_bytes ="));
     }
 
     #[test]
@@ -3843,6 +3877,31 @@ api_key_env = "KIMMY_PROVIDER_HOSTED"
         cfg.aggregate.memory_pool_bytes = Some(64 << 20);
         let summary = cfg.summary_for(fake_memory(2 << 30));
         assert!(summary.contains("aggregate=[limit=33554432B pool=67108864B]"), "{summary}");
+    }
+
+    #[test]
+    fn the_memory_of_expressions_is_read_derived_validated_and_shown() {
+        let cfg = Config::default();
+        assert_eq!(cfg.aggregate.expression_memory_bytes, None);
+        let summary = cfg.summary_for(fake_memory(2 << 30));
+        assert!(summary.contains("expressions=536870912B"), "a quarter of 2 GiB: {summary}");
+
+        let mut cfg: Config =
+            toml::from_str("[aggregate]\nexpression_memory_bytes = 67108864\n").unwrap();
+        assert_eq!(cfg.aggregate.expression_memory_bytes, Some(64 << 20));
+        let summary = cfg.summary_for(fake_memory(2 << 30));
+        assert!(summary.contains("expressions=67108864B"), "{summary}");
+        // It is an account of its own: the pool and the limit are derived as they were.
+        assert!(summary.contains("aggregate=[limit=107374182B pool=214748364B]"), "{summary}");
+        assert!(cfg.aggregate.validate().is_ok());
+        cfg.aggregate.expression_memory_bytes = Some(1024 * 1024 - 1);
+        let err = cfg.aggregate.validate().unwrap_err().to_string();
+        assert!(err.contains("aggregate.expression_memory_bytes"), "{err}");
+
+        // What the state is handed is what was set.
+        cfg.aggregate.expression_memory_bytes = Some(5 << 20);
+        let (memory, _, expressions) = cfg.aggregate.memory();
+        assert_eq!((memory.expressions().limit(), expressions.bytes), (5 << 20, 5 << 20));
     }
 
     #[test]

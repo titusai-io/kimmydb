@@ -1327,7 +1327,7 @@ async fn start_and_serve(
     // What one aggregation may hold, and the pool they draw on together (ADR-269).
     // Unset, they are worked out from the memory the process runs under, and the line says
     // from what.
-    let (aggregate_memory, resolved) = config.aggregate.memory();
+    let (aggregate_memory, resolved, expressions) = config.aggregate.memory();
     info!(
         pool_bytes = resolved.pool,
         limit_bytes = resolved.limit,
@@ -1336,6 +1336,8 @@ async fn start_and_serve(
         "{}",
         resolved.describe()
     );
+    // What the values in hand of expressions may take, an account of its own (ADR-314).
+    info!(bytes = expressions.bytes, source = %expressions.source, "{}", expressions.describe());
     state.set_aggregate_memory(aggregate_memory);
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
