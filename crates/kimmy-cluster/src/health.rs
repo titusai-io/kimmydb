@@ -43,6 +43,13 @@ pub const WARN_INTERVAL: Duration = Duration::from_secs(300);
 /// long it was away.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// The longest a peer is left alone that is up and has nothing for this member yet
+/// ([`crate::protocol::ProtocolError::NotYet`]).
+///
+/// What it waits for is an operator's delete, or another member's snapshot. Such an ask costs the peer the read of one
+/// window, and the members of a cluster may have to take their turns (ADR-311), each of which begins with one.
+pub const NOT_YET: Duration = Duration::from_secs(30);
+
 /// What is known about one peer, from this node's own attempts.
 #[derive(Clone, Copy, Debug)]
 struct PeerState {
@@ -178,6 +185,11 @@ impl PeerHealth {
     /// first one, and then no more often than [`WARN_INTERVAL`] for as long as
     /// the peer keeps failing.
     pub fn failed(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        self.failed_within(peer, now, MAX_BACKOFF)
+    }
+
+    /// [`Self::failed`] with `longest` for [`MAX_BACKOFF`].
+    pub fn failed_within(&mut self, peer: SocketAddr, now: Instant, longest: Duration) -> bool {
         let entry = self.state.entry(peer).or_insert(PeerState {
             failures: 0,
             next_attempt: now,
@@ -185,7 +197,7 @@ impl PeerHealth {
             last_warned: now - WARN_INTERVAL,
         });
         entry.failures = entry.failures.saturating_add(1);
-        entry.next_attempt = now + backoff(self.base, entry.failures);
+        entry.next_attempt = now + backoff(self.base, entry.failures).min(longest);
 
         let due = now.duration_since(entry.last_warned) >= WARN_INTERVAL;
         if due {

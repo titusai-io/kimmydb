@@ -814,7 +814,7 @@ mod tests {
             // covers: unsendable::Engine::measure_documents
             ("in_place_of_entries", |e, _| {
                 // Forget what an earlier ask measured.
-                *e.measured_documents.lock() = crate::unsendable::Measured::default();
+                e.measured_documents.forget();
                 e.in_place_of_entries(&[], std::time::Duration::from_secs(3_600)).map(drop)
             }),
             // covers: digest_probe::Engine::walk_headers

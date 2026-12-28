@@ -891,6 +891,10 @@ pub enum ProtocolError {
     Unauthenticated,
     #[error("peer reported: {0}")]
     Fault(String),
+    /// The peer is up and holds what this member lacks, but has nothing it can give it now. It is asked again before long
+    /// ([`crate::health::NOT_YET`]).
+    #[error("nothing for this member yet: {0}")]
+    NotYet(String),
     #[error("peer closed the connection")]
     Closed,
     /// This node's own storage failed while answering the peer: a read to

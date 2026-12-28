@@ -242,7 +242,7 @@ pub struct Engine {
     /// with its merge state is larger than a frame (ADR-311), since start.
     unsendable: std::sync::atomic::AtomicU64,
     /// Whether every document fits on a page of a snapshot, as far as that was measured (`unsendable.rs`).
-    pub(crate) measured_documents: Mutex<crate::unsendable::Measured>,
+    pub(crate) measured_documents: crate::unsendable::Measured,
     /// Vector chunks refused because they were made from what their parent
     /// collection's bound had ended (ADR-231).
     vector_source_refusals: std::sync::atomic::AtomicU64,
@@ -2603,7 +2603,7 @@ impl Engine {
             ddl_relogged: std::sync::atomic::AtomicU64::new(0),
             state_held_refusals: std::sync::atomic::AtomicU64::new(0),
             unsendable: std::sync::atomic::AtomicU64::new(0),
-            measured_documents: Mutex::default(),
+            measured_documents: Default::default(),
             vector_source_refusals: std::sync::atomic::AtomicU64::new(0),
             client_vectors_removed: std::sync::atomic::AtomicU64::new(0),
             digest_probe_busy: std::sync::atomic::AtomicBool::new(false),

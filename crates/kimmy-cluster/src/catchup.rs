@@ -400,6 +400,8 @@ pub struct CatchUp {
     /// What each peer's replay has read behind a parked write of this member's own, and the pages
     /// kept from where they stopped.
     pub(crate) behind: BehindPark,
+    /// Which of this member and its peers may send the other to a snapshot.
+    pub(crate) turn: crate::turn::Turn,
 }
 
 /// Where the replay of this member's own origin stands in this run.
@@ -720,6 +722,7 @@ impl CatchUp {
             page_moving: AtomicBool::new(false),
             own_flag: AtomicBool::new(false),
             behind: BehindPark::default(),
+            turn: crate::turn::Turn::default(),
         });
         if let Some(marker) = marker {
             info!(

@@ -506,11 +506,22 @@ impl LocalFacts {
     /// embedding worker's), all on the runtime, and a rebuild is a read of the
     /// whole collection registry. A reuse of the cached block reads nothing.
     pub(crate) fn current(&self, now: Instant) -> Option<(Arc<Facts>, u64)> {
+        self.current_with(now, None)
+    }
+
+    /// [`Self::current`], and never one that differs from `catching_up` in what it says of that: a peer sends a member to
+    /// a snapshot, or not, by it ([`crate::turn`]).
+    pub(crate) fn current_with(
+        &self,
+        now: Instant,
+        catching_up: Option<bool>,
+    ) -> Option<(Arc<Facts>, u64)> {
         let source = self.source.as_ref()?;
         let ticket = {
             let mut state = self.state.lock();
             let stale =
-                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER);
+                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER)
+                    || catching_up.is_some_and(|is| is != state.current.catching_up);
             stale.then(|| {
                 let ticket = state.next_ticket;
                 state.next_ticket += 1;
