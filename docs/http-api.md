@@ -185,9 +185,9 @@ and retention (`storage.tombstone_retention_secs`) removes that. So the insert i
 fits beside that third, and else after retention.
 
 **The state is also held to the memory of the member that writes it** ([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)).
-To write a document, a member of a `field` collection has every field of its state in memory by itself, about 2 KB for
-each, and one write may take a quarter of the memory the member has. That is met before the 40 MiB only on a small
-member: at about 130,000 fields with 1 GB, and 260,000 with 2 GB. Over it is `413 document_too_large` too, before
+To write a document, a member of a `field` collection has every field of its state in memory by itself, about 2.5 KB for
+each, and one write may take a quarter of the memory that the store leaves. That is met before the 40 MiB only on a small
+member: at about 46,000 fields with 1 GB, and 150,000 with 2 GB. Over it is `413 document_too_large` too, before
 anything is built, and the message gives what the write would take and what it may. A write that adds no field and no element of an array may take twice as much, so a
 document that is over it can still be changed. To let it grow again, delete it, which is never refused, and insert it
 anew: fields that are removed stay in the state, as said above. The elements of an array take far less than as many
@@ -224,8 +224,8 @@ expressions have in hand counts to `aggregate.expression_memory_bytes`, a quarte
 memory by default, and a request that needs more is refused with a `413`
 ([Operations](operations.md#memory-of-expressions)).
 
-**One commit adds at most 256 MiB of index entries**, and on a member with less than 4 GiB of memory
-a sixteenth of it: 128 MiB with 2 GiB, 64 MiB with 1 GiB. An entry of a compound index over an array
+**One commit adds at most 256 MiB of index entries**, and on a member with less than about 5 GiB of
+memory less: 92 MiB with 2 GiB, 28 MiB with 1 GiB, a quarter of what [one write may take](operations.md#memory-of-the-merge-state-of-a-wide-document). An entry of a compound index over an array
 holds the other indexed fields whole, so a few documents can make gigabytes of them. An insert, a
 bulk insert or an update of one document that would add more is refused with a `413`, and nothing
 is written. A request over many documents that is made in several commits (an update or a delete

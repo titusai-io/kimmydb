@@ -25,6 +25,14 @@ pub(crate) const MI_OPTION_ALLOW_THP: c_int = 43;
 
 unsafe extern "C" {
     fn mi_option_set_default(option: c_int, value: c_long);
+    fn mi_collect(force: bool);
+}
+
+/// Gives the memory that is freed back to the system now. mimalloc keeps it for a second and gives it back when the
+/// thread that freed it allocates again, which on a small member is too late for a write of a wide document (ADR-318).
+pub(crate) fn give_back() {
+    // SAFETY: it frees what no one holds, and may be called at any time from any thread.
+    unsafe { mi_collect(true) }
 }
 
 /// Sets mimalloc's default for `mi_option_allow_thp` to `0` (disabled).
@@ -73,6 +81,26 @@ mod tests {
 
     unsafe extern "C" {
         fn mi_option_get(option: c_int) -> c_long;
+    }
+
+    /// The anonymous memory of this process, in bytes.
+    #[cfg(target_os = "linux")]
+    fn held() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("RssAnon:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_freed_is_given_back_at_once() {
+        const MIB: usize = 1 << 20;
+        let blocks: Vec<Vec<u8>> = (0..192 * 1024).map(|_| vec![1; 1024]).collect();
+        let full = held();
+        drop(blocks);
+        give_back();
+        let after = held();
+        assert!(after + 128 * MIB < full, "{after} bytes of {full} after 192 MiB were freed");
     }
 
     #[test]

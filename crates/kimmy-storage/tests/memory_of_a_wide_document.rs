@@ -78,8 +78,10 @@ impl ModifySpec for SetOne {
     }
 }
 
+/// A store with next to no page cache: what that may take is no part of the figure, because it is taken off the memory of
+/// the member before a write is given its share of the rest.
 fn open(dir: &std::path::Path, name: &str) -> Engine {
-    Engine::open(&dir.join(name)).unwrap()
+    Engine::open_with_cache(&dir.join(name), Some(1 << 16)).unwrap()
 }
 
 fn fields<T: Into<Bson>>(n: usize, value: impl Fn(usize) -> T) -> Document {
@@ -93,6 +95,26 @@ fn numbers(n: usize) -> Document {
 /// A field under `levels` names.
 fn chain(levels: usize) -> Document {
     (0..levels).fold(doc! { "v": 1 }, |inner, _| doc! { "level": inner })
+}
+
+/// An element that is `levels` times a document in an array of one.
+fn nest(levels: usize) -> Bson {
+    (0..levels).fold(Bson::Int32(1), |inner, _| Bson::Array(vec![doc! { "k": inner }.into()]))
+}
+
+/// A field under `levels` names of `length` bytes that no other has.
+fn named(levels: usize, length: usize, i: usize) -> Document {
+    (0..levels).fold(doc! { "v": 1 }, |inner, _| doc! { format!("{i:0length$}"): inner })
+}
+
+fn regex() -> Bson {
+    let (pattern, options) = ("x".try_into().unwrap(), "i".try_into().unwrap());
+    Bson::RegularExpression(bson::Regex { pattern, options })
+}
+
+/// The document as it is read from a request or from the store: its arrays have grown to what they hold.
+fn read(document: &Document) -> Document {
+    kimmy_core::document_of_body(&bson::serialize_to_vec(document).unwrap()).unwrap()
 }
 
 /// What a write of the document 1 is said to take: the figure of the refusal where it may take next to nothing.
@@ -120,6 +142,11 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
         ("an array of 5,000 documents", doc! { "a": vec![doc! { "x": 1, "y": "z" }; 5_000] }),
         ("an array of 1,000 documents of 20 fields", doc! { "a": vec![numbers(20); 1_000] }),
         ("an array of 5,000 arrays", doc! { "a": vec![vec![1; 3]; 5_000] }),
+        ("an array of 10,000 arrays of one", doc! { "a": vec![vec![1]; 10_000] }),
+        ("1,000 arrays and documents in each other", doc! { "a": vec![nest(8); 1_000] }),
+        ("300 documents 40 deep in an array", doc! { "a": vec![chain(40); 300] }),
+        ("200 fields under 9 names of 100 bytes", fields(200, |i| named(9, 100, i))),
+        ("5,000 regular expressions", fields(5_000, |_| regex())),
         ("a string of 4 MB", doc! { "s": "x".repeat(4 * MB) }),
     ];
     for (what, shape) in shapes {
@@ -137,8 +164,7 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
         assert_eq!(out.modified, 1);
         document.insert("one", 3);
         let id = DocId::Int64(1);
-        let next = document.clone();
-        let (replace, out) = peak_of(|| e.replace(&c, &id, next, false).unwrap());
+        let (replace, out) = peak_of(|| e.replace(&c, &id, read(&document), false).unwrap());
         assert!(out.modified);
 
         // A peer that takes the document in, one that joins a write into it, and a look at it.
@@ -153,24 +179,24 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
             peak_of(|| e.get_versioned_covering(&c, &id, &[last.stamp]).unwrap().unwrap());
         let (delete, gone) = peak_of(|| e.delete(&c, &id).unwrap());
         assert!(gone);
+        // Over the deleted one the state is built twice.
+        let (insert, ()) = peak_of(|| drop(e.insert(&c, read(&document)).unwrap()));
 
         eprintln!(
-            "{what}: said {:.1} MB, $set {:.1}, replace {:.1}, refusal {:.1}, join {:.1}, covers {:.1}, delete {:.1}",
+            "{what}: said {:.2} MB, $set {:.2}, replace {:.2}, insert {:.2}, refusal {:.1}, join {:.1}, covers {:.1}, delete {:.1}",
             said as f64 / 1e6,
             update as f64 / 1e6,
             replace as f64 / 1e6,
+            insert as f64 / 1e6,
             refusal as f64 / 1e6,
             join as f64 / 1e6,
             covers as f64 / 1e6,
             delete as f64 / 1e6,
         );
-        for (write, took) in [("$set", update), ("replace", replace)] {
-            assert!(
-                2 * took <= 3 * said,
-                "{what}: a {write} took {took}, and was said to take {said}"
-            );
+        for (write, took) in [("$set", update), ("replace", replace), ("insert", insert)] {
+            assert!(took <= said, "{what}: a {write} took {took}, and was said to take {said}");
         }
-        assert!(2 * said <= 3 * update.max(replace), "{what}: {said} for {update} and {replace}");
+        assert!(2 * said <= 5 * update.max(replace), "{what}: {said} for {update} and {replace}");
         // A join has two states. Of a long string the store has the most, in pages that differ from run to run.
         let states = if what.starts_with("a string") { 4 } else { 2 };
         assert!(join <= states * said, "{what}: a join took {join}, a write {said}");

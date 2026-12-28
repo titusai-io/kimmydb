@@ -6,7 +6,7 @@ use kimmy_core::merge_state::Path;
 use kimmy_core::{DocId, Error as CoreError, MergePolicy};
 
 use crate::error::StorageError;
-use crate::state_memory::{Before, at_most, takes};
+use crate::state_memory::{Before, at_most, before_a_large_write, takes};
 use crate::{Candidates, CollectionMeta, DurabilityClass, Engine, ModifySpec};
 
 const ID: DocId = DocId::Int64(1);
@@ -195,9 +195,10 @@ fn what_a_peer_sends_is_not_held_to_a_share() {
     assert!(b.delete(&c, &ID).unwrap());
 }
 
-/// The quick look passes nothing that the count would refuse.
+/// The quick look passes nothing that the count would refuse. And a write over a document that is there is within twice
+/// what a write that brings it is counted for, so nothing is let in that cannot be changed after.
 #[test]
-fn the_quick_look_is_never_under_the_count() {
+fn the_quick_look_is_never_under_the_count_and_what_is_let_in_can_be_written() {
     let deep = |levels: usize, value: Bson| {
         (0..levels).fold(value, |inner, _| Bson::Document(doc! { "": inner }))
     };
@@ -212,6 +213,10 @@ fn the_quick_look_is_never_under_the_count() {
         doc! { "a": deep(97, nulls.clone()) },
         doc! { "a": nulls },
         doc! { "a": vec![Bson::Document(short(75)); 50] },
+        doc! { "a": vec![vec![1]; 2_000] },
+        doc! { "a": vec![deep(20, Bson::Array(vec![Bson::Null])); 100] },
+        doc! { "a": "x".repeat(1_000_000) },
+        doc! { "n".repeat(100_000): short(75) },
         numbers(3_000),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -222,20 +227,22 @@ fn the_quick_look_is_never_under_the_count() {
         document.insert("_id", id);
         let body = bson::serialize_to_vec(&document).unwrap().len();
         let (fresh, grows) = takes(Before::NONE, &document, body).unwrap();
-        assert!(grows && fresh <= at_most(0, body), "{n}: {fresh}");
+        assert!(grows && fresh <= at_most(Before::NONE, body), "{n}: {fresh}");
         e.insert(&c, document.clone()).unwrap();
         // Written again by a second write, so that each field has a stamp and a place of its own.
         document.insert("more", 1);
         e.replace(&c, &DocId::Int64(id), document.clone(), false).unwrap();
         let entries = e.entries_for_peer(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
         let state = entries.unwrap().entries.pop().unwrap().meta.unwrap();
-        let before = Before { state: &state, document: Some(&document) };
         let body = bson::serialize_to_vec(&document).unwrap().len();
+        let before = Before { state: &state, document: Some(&document), body };
         let (again, grows) = takes(before, &document, body).unwrap();
-        assert!(!grows && again <= at_most(state.len(), body), "{n}: {again}");
-        let over = Before { state: &state, document: None };
-        let (over, _) = takes(over, &document, body).unwrap();
-        assert!(over <= at_most(state.len(), body), "{n}: {over}");
+        assert!(!grows && again <= at_most(before, body), "{n}: {again}");
+        let (brought, _) = takes(Before::NONE, &document, body).unwrap();
+        assert!(again <= 2 * brought, "{n}: {again} over what was {brought}");
+        let over = Before { state: &state, ..Before::NONE };
+        let (memory, _) = takes(over, &document, body).unwrap();
+        assert!(memory <= at_most(over, body), "{n}: {memory}");
     }
 }
 
@@ -261,4 +268,27 @@ fn a_wide_state_is_read_by_one_at_a_time() {
         drop(turn);
         assert!(wide.join().unwrap());
     });
+}
+
+/// What the last large write freed is given back before the next one, and an ordinary write asks for nothing.
+#[test]
+fn freed_memory_is_given_back_before_a_large_write_only() {
+    thread_local!(static GIVEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    before_a_large_write(|| GIVEN.set(GIVEN.get() + 1));
+    let dir = tempfile::tempdir().unwrap();
+    let (e, c) = open(&dir);
+    e.set_merge_state_memory(80 << 20);
+    let given = |fields: usize| {
+        let id = fields as i64;
+        let mut document = numbers(fields);
+        document.insert("_id", id);
+        e.insert(&c, document.clone()).unwrap();
+        document.insert("more", 1);
+        let before = GIVEN.get();
+        e.replace(&c, &DocId::Int64(id), document, false).unwrap();
+        GIVEN.get() - before
+    };
+    assert_eq!(given(20), 0);
+    assert_eq!(given(2_000), 0, "counted, and small");
+    assert_eq!(given(8_000), 1);
 }

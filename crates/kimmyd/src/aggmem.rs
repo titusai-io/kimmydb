@@ -21,6 +21,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::cachemem::HELD_FOR_THE_FILE;
+
 /// The root the files below are read under: the machine's own.
 pub const SYSTEM_ROOT: &str = "/";
 
@@ -293,10 +295,15 @@ pub fn resolve(limit: Option<usize>, pool: Option<usize>, memory: Memory) -> Res
     }
 }
 
-/// What one write of a document of a `field` collection may take of `memory` for its merge state (ADR-318): a quarter.
-/// One write has the writer at a time, so it is a quarter for all of them.
-pub fn merge_state_share(memory: &Memory) -> usize {
-    usize::try_from(memory.bytes / 4).unwrap_or(usize::MAX)
+/// What one write of a document of a `field` collection may take of `memory` for its merge state (ADR-318): a quarter of
+/// what the store leaves of it, with the page cache full, a page of which takes 1.25 times its size, and with all held
+/// that may be held for the database file until a checkpoint is durable. One write has the writer at a time, so it is a
+/// quarter for all of them, and half for one that adds nothing. Where the operator gave nearly all of the memory to the
+/// page cache it is a sixteenth of the memory, so that a member is not closed to ordinary documents.
+pub fn merge_state_share(memory: &Memory, page_cache: u64) -> usize {
+    let store = (page_cache.saturating_mul(5) / 4).saturating_add(HELD_FOR_THE_FILE);
+    let left = memory.bytes.saturating_sub(store);
+    usize::try_from((left / 4).max(memory.bytes / 16)).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -339,13 +346,23 @@ mod tests {
         Origin::Cgroup(path.to_string())
     }
 
-    /// The share of a write follows the memory, however much there is of it.
+    /// The share of a write follows the memory, however much there is of it, and what the store takes of that.
     #[test]
-    fn a_write_may_take_a_quarter_of_the_memory_for_its_merge_state() {
+    fn a_write_may_take_a_quarter_of_what_the_store_leaves_for_its_merge_state() {
+        const MIB: u64 = 1 << 20;
+        let share = |memory: &Memory, set: Option<u64>| {
+            let pages = crate::cachemem::Caches::resolve(set, None, memory).pages.bytes;
+            merge_state_share(memory, pages) as u64
+        };
         let machine = Machine::with_ram(1024);
-        assert_eq!(merge_state_share(&machine.detect()) as u64, 256 * GIB);
+        assert_eq!(share(&machine.detect(), None), 216 * GIB - 64 * MIB);
         machine.file(SELF_CGROUP, "0::/\n").file("sys/fs/cgroup/memory.max", "2147483648\n");
-        assert_eq!(merge_state_share(&machine.detect()) as u64, GIB / 2);
+        let two = machine.detect();
+        assert_eq!(share(&two, None), 368 * MIB);
+        assert_eq!(share(&two, Some(768 * MIB)), 208 * MIB);
+        assert_eq!(share(&two, Some(2048 * MIB)), 128 * MIB, "a page cache as large as the member");
+        machine.file("sys/fs/cgroup/memory.max", "1073741824\n");
+        assert_eq!(share(&machine.detect(), None), 112 * MIB);
     }
 
     #[test]

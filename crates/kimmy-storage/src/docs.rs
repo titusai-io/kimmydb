@@ -1171,7 +1171,7 @@ impl Engine {
             let prior_meta = checked.prior_meta.as_deref();
             match creation {
                 Some(effects) => {
-                    let before = Before { state: prior_meta.unwrap_or_default(), document: None };
+                    let before = Before { state: prior_meta.unwrap_or_default(), ..Before::NONE };
                     writer.admit_memory(before, &doc, checked.body.len())?;
                     let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
                     let mut probe = field_write::provisional(writer.writer, prior.as_ref());
@@ -1215,7 +1215,7 @@ impl Engine {
         if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
             let (state, body) = (prior_meta.unwrap_or_default(), checked.body.len());
-            writer.admit_memory(Before { state, document: None }, &doc, body)?;
+            writer.admit_memory(Before { state, ..Before::NONE }, &doc, body)?;
             // What is written builds the state again, so only a document that could be over the limit is measured here.
             if !field_write::always_admitted(state.len(), body) {
                 field_write::validate_insert(writer, prior_meta, &doc, body)?;
@@ -1737,7 +1737,8 @@ impl Engine {
                     writer.admit_paths(&doc)?;
                 }
                 let state = prior_meta.unwrap_or_default();
-                let before = Before { state, document: previous.as_ref() };
+                let stored = existing.as_ref().map_or(0, |record| record.body.len());
+                let before = Before { state, document: previous.as_ref(), body: stored };
                 writer.admit_memory(before, &doc, body.len())?;
                 let how = field_write::Change::Replace(&doc);
                 match field_write::dry_run(writer, prior_meta, how, &body)? {

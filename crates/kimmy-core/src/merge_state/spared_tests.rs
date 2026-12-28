@@ -132,9 +132,17 @@ fn documents(v: &Value) -> usize {
     }
 }
 
+fn arrays(v: &Value) -> usize {
+    match v {
+        Value::Array(vs) => 1 + vs.iter().map(arrays).sum::<usize>(),
+        Value::Document(fs) => fs.iter().map(|(_, v)| arrays(v)).sum(),
+        _ => 0,
+    }
+}
+
 #[test]
 fn what_is_read_of_an_encoded_state_is_what_decoding_it_gives() {
-    let (mut cells, mut inner) = (0, 0);
+    let (mut cells, mut inner, mut nested) = (0, 0, 0);
     histories(1..80, |rng, w| {
         let s = &w.state;
         let bytes = s.encode_compact();
@@ -154,10 +162,12 @@ fn what_is_read_of_an_encoded_state_is_what_decoding_it_gives() {
                 + s.lives.values().flat_map(|l| &l.order).map(depth).sum::<usize>(),
             items: s.regs.values().map(|r| items(&r.value)).sum(),
             documents: s.regs.values().map(|r| documents(&r.value)).sum(),
+            arrays: s.regs.values().map(|r| arrays(&r.value)).sum(),
         };
         assert_eq!(MergeState::extent_of(&bytes).unwrap(), extent);
         cells += extent.cells;
         inner += extent.documents;
+        nested += extent.arrays;
         // Damage is refused or read, and never more: whatever decodes has the version vector that is told.
         let mut bad = bytes;
         let at = rng.below(bad.len());
@@ -172,7 +182,7 @@ fn what_is_read_of_an_encoded_state_is_what_decoding_it_gives() {
             assert_eq!(vv.unwrap(), s.vv);
         }
     });
-    assert!(cells > 10_000 && inner > 100, "premise: {cells}, {inner}");
+    assert!(cells > 10_000 && inner > 100 && nested > 100, "premise: {cells}, {inner}, {nested}");
 }
 
 #[test]

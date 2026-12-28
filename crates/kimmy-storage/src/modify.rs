@@ -1134,7 +1134,7 @@ impl Engine {
                     writer.admit_paths(doc)?;
                 }
                 let state = stored.as_deref().unwrap_or_default();
-                let before = Before { state, document: Some(&found.doc) };
+                let before = Before { state, document: Some(&found.doc), body: found.body.len() };
                 writer.admit_memory(before, doc, body.len())?;
                 let Some(dry) = field_write::dry_run(writer, stored.as_deref(), how(doc), body)?
                 else {

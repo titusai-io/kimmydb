@@ -22,6 +22,8 @@ pub struct Extent {
     pub items: usize,
     /// The documents that are values: elements of arrays, or empty.
     pub documents: usize,
+    /// Its arrays, in arrays too.
+    pub arrays: usize,
 }
 
 impl MergeState {
@@ -188,6 +190,7 @@ impl R<'_> {
                     return Err(DecodeError::TooDeep);
                 }
                 found.documents += usize::from(tag == 16);
+                found.arrays += usize::from(tag == 4);
                 for _ in 0..self.count(&mut found.items)? {
                     if tag == 16 {
                         self.skip_str()?;

@@ -478,32 +478,34 @@ unit, `resources.limits.cpu` in Kubernetes. A member under a limit of 4 processo
 
 A write of a document in a collection with the merge policy `field` (the default) decodes the merge state of the document,
 and decoded a state takes more than 20 times what it takes stored. For an ordinary document that is nothing. For one of 200,000
-fields it is some 500 MB, for as long as the write lasts. So **a client's write may take a quarter of the member's memory for it
-and no more** ([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)). What the write will
-take is worked out before the state is decoded. Over the quarter it is refused with `413 document_too_large`, with nothing
+fields it is some 500 MB, for as long as the write lasts. So **a client's write may take a quarter of the memory that the
+store leaves and no more** ([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)). What the write will
+take is worked out before the state is decoded. Over that it is refused with `413 document_too_large`, with nothing
 stored.
 
 The memory is found as for [aggregations](#aggregation-memory): the limit of the cgroup, or the RAM. The startup log says
-the figure: `merge state memory: one write may take .. bytes (a quarter of .., .. bytes)`. There is no setting. What it comes
-to for a document of short fields in one map:
+the figure: `merge state memory: one write may take .. bytes (a quarter of what the store leaves of .., .. bytes)`. The store
+counts with 1.25 times `storage.cache_bytes`, a full page cache, and with the 256 MiB that can be held for the database file.
+There is no setting for it, but a larger page cache makes it less. It is never less than a sixteenth of the memory. What it
+comes to with the default page cache, for a document of short fields in one map:
 
 | Container memory | One write | Fields that a document can grow to |
 |---|---|---|
-| 1 GiB | 268,435,456 | about 130,000 |
-| 2 GiB | 536,870,912 | about 260,000 |
-| 4 GiB | 1,073,741,824 | about 520,000 |
-| 8 GiB | 2,147,483,648 | about 600,000 (40 MiB) |
+| 1 GiB | 117,440,512 | about 46,000 |
+| 2 GiB | 385,875,968 | about 150,000 |
+| 4 GiB | 838,860,800 | about 330,000 |
+| 8 GiB | 1,744,830,464 | about 600,000 (40 MiB) |
 
 Where 40 MiB is given, the limit of [ADR-311](decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused) on
 what a member can send is met first. Longer names and deeper paths make a field take more, and arrays make it less.
 
-- **A write that adds no field and no element of an array may take twice as much.** So a document that is over the quarter can still be changed. This
+- **A write that adds no field and no element of an array may take twice as much.** So a document that is over the figure can still be changed. This
   happens when the members of a cluster do not have the same memory, or when a member is given less than before. Fields that
   are removed stay in the state. To let the document grow again, delete it and insert it anew.
 - **A delete is never refused.**
 - **What a peer sends is never refused**, whatever it takes: a refused entry would be a write lost. So **give the members of a
   cluster the same memory**. The largest member decides how wide a document can become, and a much smaller one can run out of
-  memory when it takes the document over. A member of 2 GB took 1.5 GB to join a write into a document of 400,000 fields.
+  memory when it takes the document over. A member of 2 GB took 1.3 GB to join a write into a document of 400,000 fields.
 - Writes and joins take this memory one at a time. A `find`, an aggregation, a backup and a start do not decode the state.
 
 ### Refused at startup

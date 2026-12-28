@@ -22,6 +22,9 @@ pub const LEAST_PAGES: u64 = 256 * 1024 * 1024;
 /// The least the cache of the vector graphs is where nothing is set.
 pub const LEAST_GRAPHS: u64 = kimmy_vector::DEFAULT_INDEX_CACHE_BYTES;
 
+/// The most of the database file that is held in memory until a checkpoint is durable, beside the page cache.
+pub const HELD_FOR_THE_FILE: u64 = 256 * 1024 * 1024;
+
 /// Where the size of a cache came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {

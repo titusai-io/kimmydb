@@ -7,8 +7,8 @@
 //!
 //! So what the state will take is worked out before it is decoded, from how much there is of it
 //! ([`MergeState::extent_of`]) and of the fields that the write adds, and a write that would take more than its share is
-//! refused. The share follows the member's memory (`kimmyd` sets it to a quarter), because no one figure fits a member of
-//! 1 GB and one of 1 TB. One write has the writer at a time, so one share is all that writes take.
+//! refused. The share follows the member's memory (`kimmyd` sets it to a quarter of what the store leaves of it), because
+//! no one figure fits a member of 1 GB and one of 1 TB. One write has the writer at a time, so one share is all that writes take.
 //!
 //! A write that adds no field and no element of an array may take twice as much. The join of what two members wrote apart
 //! can be larger than either let a client make it, and a document that is over the share must not be closed to the writes
@@ -16,37 +16,56 @@
 //!
 //! What a peer sends is not held to this: no join may be refused.
 
+use std::sync::OnceLock;
+
 use bson::{Bson, Document};
 use kimmy_core::Error as CoreError;
 use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
 use kimmy_core::merge_state::{Extent, MergeState};
 
 use crate::error::{Result, StorageError};
+use crate::field_write::state_of_any_insert;
 
-/// What a write takes for each register, counter slot and order entry of the state, for each name in their paths, for each
-/// element of an array and each field of a document in one, for each such document, and for each byte of the stored state
-/// and of the document. Measured, the documents of the write counted in, on 64 bits
+/// What a write takes for each register, counter slot and order entry of the state, and for each name in their paths; for
+/// each element of an array and each field of a document in one, each such document and each array, in the state and in
+/// the document before and after; and for each byte of the stored state and of the document. Together they are at or
+/// above what was measured, for every shape of document, with the documents of the write counted in, on 64 bits
 /// (`tests/memory_of_a_wide_document.rs`).
-const CELL: usize = 700;
-const NAME: usize = 20;
+const CELL: usize = 820;
+const NAME: usize = 25;
 const ITEM: usize = 300;
-const DOCUMENT: usize = 700;
-const STATE_BYTE: usize = 6;
-const BODY_BYTE: usize = 12;
+const DOCUMENT: usize = 400;
+const ARRAY: usize = 260;
+const STATE_BYTE: usize = 9;
+const BODY_BYTE: usize = 13;
+
+/// The bytes that a field takes in a stored state beside its value and its path, which is in there three times
+/// ([`kimmy_core::merge_state::PreparedFreshInsert::encoded_len_at_most`]).
+const STATE_OF_A_FIELD: usize = 46;
+
+const LARGER: usize = if DOCUMENT > ARRAY { DOCUMENT } else { ARRAY };
 
 /// At least what a write takes for one byte of a stored state, whatever it is part of: a cell has 4 bytes there beside its
-/// names, a name and an element one each, and a document in an array two.
-const ANY_STATE_BYTE: usize = (ITEM + DOCUMENT) / 2 + STATE_BYTE;
-const _: () = assert!(ANY_STATE_BYTE >= CELL / 4 + STATE_BYTE);
-const _: () = assert!(ANY_STATE_BYTE >= NAME + STATE_BYTE && ANY_STATE_BYTE >= ITEM + STATE_BYTE);
+/// names, a name and an element one each, and a document or an array two. What is in an array is in the document as well.
+const ANY_STATE_BYTE: usize = CELL / 4 + NAME + 2 * ITEM + LARGER + STATE_BYTE;
 
 /// At least what it takes for one byte of a document, whatever it is part of: a field has 3 bytes, and up to as many names
-/// in its path as a document has levels.
-const ANY_BODY_BYTE: usize = (2 * CELL + 3 * MAX_FIELD_POLICY_LEVELS * NAME) / 3 + BODY_BYTE;
+/// in its path as a document has levels, and a document and an array have 8.
+const ANY_BODY_BYTE: usize =
+    (2 * CELL + 3 * MAX_FIELD_POLICY_LEVELS * NAME) / 3 + ITEM + 3 * LARGER / 8 + BODY_BYTE;
 
 /// Up to this many bytes a stored state is an ordinary one. Of the longer ones two are not held at once where one will do:
 /// a write that has to be made twice decodes its state again and does not copy it, and reads take turns.
 pub(crate) const ORDINARY_STATE_BYTES: usize = 64 * 1024;
+
+/// What gives freed memory back to the system, where the allocator keeps it. It is the process's, as the allocator is.
+static GIVE_BACK: OnceLock<fn()> = OnceLock::new();
+
+/// Have `give_back` called before a write that takes much of what one write may take. What the last such write freed is
+/// not in the figure, and an allocator that keeps it for a while would have the member hold both.
+pub fn before_a_large_write(give_back: fn()) {
+    let _ = GIVE_BACK.set(give_back);
+}
 
 /// The memory that one write may take, in bytes.
 #[derive(Clone, Copy, Debug)]
@@ -57,8 +76,9 @@ pub(crate) struct StateMemory(pub usize);
 pub(crate) struct Before<'a> {
     /// Its merge state as it is stored.
     pub state: &'a [u8],
-    /// The document, if one stands.
+    /// The document, if one stands, and the length of its body.
     pub document: Option<&'a Document>,
+    pub body: usize,
 }
 
 impl crate::Engine {
@@ -100,7 +120,7 @@ impl crate::Engine {
 
 impl Before<'_> {
     /// No record.
-    pub(crate) const NONE: Self = Self { state: &[], document: None };
+    pub(crate) const NONE: Self = Self { state: &[], document: None, body: 0 };
 }
 
 impl StateMemory {
@@ -110,7 +130,7 @@ impl StateMemory {
     /// Refuse a write that is to leave `next`, `body` bytes of it, over `before`, if it would take more than it may.
     pub(crate) fn admit(self, before: Before<'_>, next: &Document, body: usize) -> Result<()> {
         // Nothing is counted for an ordinary document.
-        if at_most(before.state.len(), body) <= self.0 {
+        if at_most(before, body) <= self.0 {
             return Ok(());
         }
         let (memory, grows) = takes(before, next, body)?;
@@ -118,74 +138,96 @@ impl StateMemory {
         if memory > may {
             return Err(StorageError::Core(CoreError::MergeStateMemory { memory, max: self.0 }));
         }
+        if memory > self.0 / 8
+            && let Some(give_back) = GIVE_BACK.get()
+        {
+            give_back();
+        }
         Ok(())
     }
 }
 
-/// At least what any write takes that leaves a document of `body` bytes over a state of `state` bytes.
-pub(crate) fn at_most(state: usize, body: usize) -> usize {
-    state.saturating_mul(ANY_STATE_BYTE).saturating_add(body.saturating_mul(ANY_BODY_BYTE))
+/// At least what any write takes that leaves a document of `body` bytes over `before`.
+pub(crate) fn at_most(before: Before<'_>, body: usize) -> usize {
+    (before.state.len().saturating_mul(ANY_STATE_BYTE))
+        .saturating_add(body.max(before.body).saturating_mul(ANY_BODY_BYTE))
+        .saturating_add(state_of_any_insert(body).saturating_mul(STATE_BYTE))
 }
 
 /// What a write takes that is to leave `next`, `body` bytes of it, over `before`, and whether it makes the document
 /// larger: by a field, or by an element of an array.
+///
+/// It is counted for the larger of the state that is there and the one that the write leaves, and for the larger of the two
+/// documents in the place of the one before. So an insert, which builds no state, is counted for what the next write of
+/// the document takes, and what was let in can be written again.
 pub(crate) fn takes(before: Before<'_>, next: &Document, body: usize) -> Result<(usize, bool)> {
-    let mut extent = if before.state.is_empty() {
+    let found = if before.state.is_empty() {
         Extent::default()
     } else {
         MergeState::extent_of(before.state)
             .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?
     };
-    let had = extent;
-    add_fields(next, before.document, 1, &mut extent);
-    // The arrays of the document as it is; it has every field that it has.
-    let mut was = Extent::default();
-    if let Some(document) = before.document {
-        add_fields(document, Some(document), 1, &mut was);
-    }
-    let grows = extent.cells > had.cells || extent.items - had.items > was.items;
-    let memory = CELL * extent.cells
-        + NAME * extent.names
-        + ITEM * extent.items
-        + DOCUMENT * extent.documents
-        + STATE_BYTE * before.state.len()
-        + BODY_BYTE * body;
+    let mut left = found;
+    let mut state = before.state.len() + body.saturating_sub(before.body);
+    add_fields(next, before.document, 1, 1, &mut left, &mut state);
+    let (mut was, mut is) = (Extent::default(), Extent::default());
+    before.document.into_iter().flat_map(Document::values).for_each(|v| count(v, false, &mut was));
+    next.values().for_each(|value| count(value, false, &mut is));
+    let grows = left.cells > found.cells || is.items > was.items;
+    let all = |of: fn(&Extent) -> usize| {
+        let (found, was, is) = (of(&found), of(&was), of(&is));
+        found.max(found.saturating_sub(was) + is) + was.max(is) + is
+    };
+    let memory = CELL * left.cells
+        + NAME * left.names
+        + ITEM * all(|extent| extent.items)
+        + DOCUMENT * all(|extent| extent.documents)
+        + ARRAY * all(|extent| extent.arrays)
+        + STATE_BYTE * state
+        + BODY_BYTE * body.max(before.body);
     Ok((memory, grows))
 }
 
-/// Add to `extent` the fields of `doc` that `before` does not have, `depth` names deep, and the elements of its arrays.
-fn add_fields(doc: &Document, before: Option<&Document>, depth: usize, extent: &mut Extent) {
+/// Add to `extent` and to the bytes of the `state` the fields of `doc` that `before` does not have, `depth` names deep and
+/// under `above` bytes of a path.
+fn add_fields(
+    doc: &Document,
+    before: Option<&Document>,
+    depth: usize,
+    above: usize,
+    extent: &mut Extent,
+    state: &mut usize,
+) {
     for (name, value) in doc {
         let held = before.and_then(|before| before.get(name));
+        // With the length of the name.
+        let path = above + name.len() + if name.len() < 128 { 1 } else { 4 };
         if held.is_none() {
             // A register and an order entry, and the path again in the order of its life.
             extent.cells += 2;
             extent.names += 3 * depth;
+            *state += 3 * path + STATE_OF_A_FIELD;
         }
-        match value {
-            Bson::Document(inner) => {
-                add_fields(inner, held.and_then(Bson::as_document), depth + 1, extent);
-            }
-            Bson::Array(items) => count_items(items, extent),
-            _ => {}
+        if let Bson::Document(inner) = value {
+            add_fields(inner, held.and_then(Bson::as_document), depth + 1, path, extent, state);
         }
     }
 }
 
-fn count_items(items: &[Bson], extent: &mut Extent) {
-    extent.items += items.len();
-    for item in items {
-        count_item(item, extent);
-    }
-}
-
-fn count_item(item: &Bson, extent: &mut Extent) {
-    match item {
-        Bson::Array(items) => count_items(items, extent),
+/// Add to `extent` what there is of arrays in `value`, which is in one or in none.
+fn count(value: &Bson, in_array: bool, extent: &mut Extent) {
+    match value {
+        Bson::Array(items) => {
+            extent.arrays += 1;
+            extent.items += items.len();
+            items.iter().for_each(|item| count(item, true, extent));
+        }
         Bson::Document(doc) => {
-            extent.documents += 1;
-            extent.items += doc.len();
-            doc.values().for_each(|value| count_item(value, extent));
+            if in_array {
+                extent.documents += 1;
+                extent.items += doc.len();
+            }
+            doc.values().for_each(|value| count(value, in_array, extent));
         }
         _ => {}
     }

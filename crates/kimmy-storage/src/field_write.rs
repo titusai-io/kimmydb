@@ -411,7 +411,7 @@ pub(crate) fn validate_insert<'a>(
             }
         },
         Some(meta) => {
-            writer.admit_memory(Before { state: meta, document: None }, doc, body)?;
+            writer.admit_memory(Before { state: meta, ..Before::NONE }, doc, body)?;
             let prior = load(Some(meta))?;
             let probe = provisional(writer.writer, Some(&prior));
             let _ = insert(writer, Some(prior), doc, &mut || probe)?.ok_or_else(|| {
