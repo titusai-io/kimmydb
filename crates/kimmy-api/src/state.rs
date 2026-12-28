@@ -12,6 +12,7 @@ use tracing::warn;
 
 use crate::error::ApiError;
 use crate::ratelimit::RateLimits;
+use crate::request_memory::LoggedIn;
 
 /// What confirming a schema change on the cluster's live members found
 /// (ADR-140): who applied it or already held it, who could not apply it and
@@ -174,6 +175,9 @@ pub struct AppState {
     /// (ADR-269). Set once at startup from `aggregate.memory_limit_bytes` and
     /// `aggregate.memory_pool_bytes`; unset reads as the defaults.
     pub(crate) aggregate_memory: std::sync::OnceLock<crate::limits::AggregateMemory>,
+    /// What the bodies of requests may take together once they are parsed (ADR-319). Set once at
+    /// startup from the memory the process runs under; unset reads as the default.
+    pub(crate) request_memory: std::sync::OnceLock<Arc<crate::request_memory::RequestMemory>>,
     /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a
     /// request whose time is short or long next to the bind's own look at the clock. Unset in a running node.
     pub(crate) out_stage_budget: parking_lot::Mutex<Option<std::time::Duration>>,
@@ -348,6 +352,9 @@ impl AppState {
             aggregate_limit_refusals: self.aggregate_memory().pool().limit_refusals(),
             aggregate_pool_refusals: self.aggregate_memory().pool().pool_refusals(),
             aggregate_pool_used_bytes: self.aggregate_memory().pool().used() as u64,
+            // What the bodies of requests hold, and those that were refused (ADR-319).
+            request_body_refusals: self.request_memory().refusals(),
+            request_body_held_bytes: self.request_memory().held() as u64,
             // Entries held as state that a window released (ADR-169's
             // addendum), counted by the engine on commit so a pulled and a
             // pushed window land on the same series.
@@ -513,6 +520,17 @@ impl AppState {
         self.aggregate_memory.get_or_init(Default::default)
     }
 
+    /// Choose what the bodies of requests may take together (ADR-319). Called once, at startup; a
+    /// second call is ignored.
+    pub fn set_request_memory(&self, bytes: usize) {
+        let _ = self.request_memory.set(Arc::new(crate::request_memory::RequestMemory::new(bytes)));
+    }
+
+    /// The account the bodies of requests are taken from.
+    pub fn request_memory(&self) -> &Arc<crate::request_memory::RequestMemory> {
+        self.request_memory.get_or_init(Default::default)
+    }
+
     /// The limits of one aggregation request, with a fresh memory budget that draws on
     /// the node's pool (ADR-269).
     pub fn aggregate_limits(&self) -> kimmy_query::aggregate::Limits {
@@ -602,6 +620,7 @@ impl FromRequestParts<SharedState> for Auth {
         state: &SharedState,
     ) -> Result<Self, Self::Rejection> {
         if state.insecure_no_auth {
+            parts.extensions.insert(LoggedIn);
             return Ok(Auth(Principal::insecure_root()));
         }
 
@@ -715,6 +734,7 @@ impl FromRequestParts<SharedState> for Auth {
                 return Err(crate::ratelimit::too_many_requests(retry_after));
             }
         }
+        parts.extensions.insert(LoggedIn);
         Ok(Auth(principal))
     }
 }

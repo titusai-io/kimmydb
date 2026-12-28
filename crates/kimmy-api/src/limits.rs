@@ -299,7 +299,10 @@ pub async fn enforce_timeout(
     // ends — a write that could not get the writer hung for as long as it
     // was held, and the client saw a transport timeout rather than the
     // documented refusal.
-    match within_request_deadline(limits.request_timeout, next.run(request)).await {
+    //
+    // What the body of the request holds goes back when this ends, whichever way it does (ADR-319).
+    let work = crate::request_memory::give_back_after(next.run(request));
+    match within_request_deadline(limits.request_timeout, work).await {
         Ok(response) => response,
         Err(_elapsed) => ApiError::timeout(limits.request_timeout).into_response(),
     }

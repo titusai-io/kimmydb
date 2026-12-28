@@ -1388,6 +1388,20 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.request.body_memory_refusals",
+            "{request}",
+            "Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes, for five seconds.",
+            request_body_refusals
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.request.body_memory_held_bytes",
+            "By",
+            "The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them.",
+            request_body_held_bytes
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.sync.serve_walk_path.serve.keys",
             "{window}",
             "Windows served by a peer pull that were read by the `keys` path.",

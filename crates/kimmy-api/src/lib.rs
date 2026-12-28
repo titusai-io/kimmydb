@@ -37,6 +37,7 @@ pub mod metrics;
 pub mod out_replaced_event;
 pub mod ownership;
 pub mod ratelimit;
+pub mod request_memory;
 pub mod roles;
 pub mod routes;
 pub mod schema;
@@ -71,6 +72,7 @@ pub use limits::{AggregateMemory, RequestLimits, hold_until_sent};
 pub use local_login::LocalLogin;
 pub use metrics::Metrics;
 pub use ratelimit::{Limiter, RateLimit, RateLimits};
+pub use request_memory::RequestMemory;
 pub use sessions::Sessions;
 pub use state::{AppState, DdlConfirmation, DdlConfirmer, SharedState};
 pub use token_cache::VerifiedTokenCache;
@@ -188,6 +190,7 @@ pub fn state_with_all_policies(
         expected_members: std::sync::OnceLock::new(),
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
+        request_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),
         semantic_watches: Default::default(),

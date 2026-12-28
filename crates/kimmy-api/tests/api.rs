@@ -12752,6 +12752,8 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_aggregate_memory_limit_refusals_total",
         "kimmy_aggregate_memory_pool_refusals_total",
         "kimmy_aggregate_memory_pool_used_bytes",
+        "kimmy_request_body_memory_refusals_total",
+        "kimmy_request_body_memory_held_bytes",
         "kimmy_commit_log_uncovered_bytes",
         "kimmy_commit_log_size_bytes",
         "kimmy_commit_log_applied_at_start",

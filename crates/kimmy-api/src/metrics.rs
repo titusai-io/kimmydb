@@ -171,6 +171,10 @@ pub struct StorageReadings {
     pub aggregate_limit_refusals: u64,
     pub aggregate_pool_refusals: u64,
     pub aggregate_pool_used_bytes: u64,
+    /// Requests refused because the bodies of others had the memory theirs takes once parsed, since
+    /// start, and what is held for bodies now (ADR-319).
+    pub request_body_refusals: u64,
+    pub request_body_held_bytes: u64,
     /// Entries held as state that a sync window released, since start
     /// (`Engine::held_marks_released`, ADR-169's addendum).
     pub held_marks_released: u64,
@@ -607,6 +611,9 @@ pub struct MetricsSnapshot {
     pub aggregate_limit_refusals: u64,
     pub aggregate_pool_refusals: u64,
     pub aggregate_pool_used_bytes: u64,
+    /// As [`StorageReadings::request_body_refusals`] and its neighbour (ADR-319).
+    pub request_body_refusals: u64,
+    pub request_body_held_bytes: u64,
     pub webhook_delivered: u64,
     pub webhook_failed: u64,
     pub webhook_events: u64,
@@ -1883,6 +1890,8 @@ impl Metrics {
             aggregate_limit_refusals: readings.aggregate_limit_refusals,
             aggregate_pool_refusals: readings.aggregate_pool_refusals,
             aggregate_pool_used_bytes: readings.aggregate_pool_used_bytes,
+            request_body_refusals: readings.request_body_refusals,
+            request_body_held_bytes: readings.request_body_held_bytes,
             uptime_secs: self.uptime_secs(),
             requests: self.get(&self.requests),
             responses_2xx: self.get(&self.responses_2xx),
@@ -3142,6 +3151,7 @@ impl Metrics {
         render_violations(&mut out, &readings.violations);
         render_validation(&mut out, readings);
         render_aggregate_memory(&mut out, readings);
+        render_request_memory(&mut out, readings);
         render_commit_log(&mut out, &readings.commit_log);
         render_ownership(&mut out, &readings.ownership);
         out
@@ -3555,6 +3565,22 @@ fn render_aggregate_memory(out: &mut String, readings: &StorageReadings) {
         readings.aggregate_limit_refusals,
         readings.aggregate_pool_refusals,
         readings.aggregate_pool_used_bytes,
+    );
+}
+
+/// What the bodies of requests hold (ADR-319), and the requests refused because others held it.
+fn render_request_memory(out: &mut String, readings: &StorageReadings) {
+    use std::fmt::Write;
+
+    let _ = write!(
+        out,
+        "# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes, for five seconds. Counted on the member that refused, since start.\n\
+         # TYPE kimmy_request_body_memory_refusals_total counter\n\
+         kimmy_request_body_memory_refusals_total {}\n\
+         # HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them: at most the figure in the startup log. A small body holds nothing.\n\
+         # TYPE kimmy_request_body_memory_held_bytes gauge\n\
+         kimmy_request_body_memory_held_bytes {}\n",
+        readings.request_body_refusals, readings.request_body_held_bytes,
     );
 }
 
@@ -4392,6 +4418,8 @@ mod tests {
             aggregate_limit_refusals: 1_611,
             aggregate_pool_refusals: 1_612,
             aggregate_pool_used_bytes: 1_613,
+            request_body_refusals: 1_614,
+            request_body_held_bytes: 1_615,
         }
     }
 
@@ -5617,6 +5645,12 @@ kimmy_aggregate_memory_pool_refusals_total 1612
 # HELP kimmy_aggregate_memory_pool_used_bytes The BSON bytes of the pool of aggregation memory reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits.
 # TYPE kimmy_aggregate_memory_pool_used_bytes gauge
 kimmy_aggregate_memory_pool_used_bytes 1613
+# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes, for five seconds. Counted on the member that refused, since start.
+# TYPE kimmy_request_body_memory_refusals_total counter
+kimmy_request_body_memory_refusals_total 1614
+# HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them: at most the figure in the startup log. A small body holds nothing.
+# TYPE kimmy_request_body_memory_held_bytes gauge
+kimmy_request_body_memory_held_bytes 1615
 # HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three eighths of kimmy_commit_log_size_bytes on, writes are held back, and from three quarters on they wait for room.
 # TYPE kimmy_commit_log_uncovered_bytes gauge
 kimmy_commit_log_uncovered_bytes 1701
@@ -6315,6 +6349,8 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             "kimmy_aggregate_memory_pool_used_bytes {}\n",
             s.aggregate_pool_used_bytes
         ));
+        expect(&format!("kimmy_request_body_memory_refusals_total {}\n", s.request_body_refusals));
+        expect(&format!("kimmy_request_body_memory_held_bytes {}\n", s.request_body_held_bytes));
         let log = s.commit_log;
         expect(&format!("kimmy_commit_log_uncovered_bytes {}\n", log.uncovered_bytes));
         expect(&format!("kimmy_commit_log_size_bytes {}\n", log.size_bytes));
@@ -6753,6 +6789,9 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             + 2
             // `kimmy_sync_unsendable_total` (ADR-311).
             + 1
+            // `kimmy_request_body_memory_refusals_total` and
+            // `kimmy_request_body_memory_held_bytes` (ADR-319).
+            + 2
             // `kimmy_sync_register_holes`, `kimmy_sync_register_stops`,
             // `kimmy_sync_register_answer_above_vector_total`, and
             // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.
