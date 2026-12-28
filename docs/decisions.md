@@ -34594,3 +34594,34 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 - A `multi` update holds up to `storage.multi_chunk_docs` matched documents at once, whatever the merge policy. The figure is for the state of one document and does not bound that.
 - What is left of the time goes into comparing and copying the paths of the fields.
 - The digest reads less of a stored state, so it no longer notices one whose fields do not decode. A write and a join do.
+
+## ADR-320 — One request does not hold one of its parts times another
+
+**Status:** accepted, for 0.76.0. Follows [ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat), and for the answers to `covers` [ADR-269](#adr-269--one-memory-budget-for-an-aggregation-and-a-pool-for-the-node). Plans, orders and answers are the same as before. Nothing changes in the store or the protocol.
+
+**The problem.** In five places something of a request was copied once for every other thing in it, so that the memory went with the one times the other. A request of 0.2 to 2 MB took all the memory of a member of 2 or 4 GB, and for four of the five the grant to read was enough:
+
+1. a `$in` behind an equality is one range of index keys for each value, and each range held the value of the equality three times. 10,000 numbers behind a text of 100,000 characters came to 5 GB;
+2. the paths of an update that name an identifier each held a copy of its `arrayFilters` entry;
+3. `$not`, and an `$elemMatch` of operators, copied what is inside them, and so did each one outside of those: a list 90 levels deep was held 90 times. A `$all` of `$elemMatch` did the same, and so did a `$graphLookup`, whose `restrictSearchWithMatch` is a filter;
+4. a `$lookup`, a `$unionWith` and a `$facet` copied the stages inside them in the same way, and a `$lookup` also the names of every `let` around it;
+5. a `find` with `covers` answers for each document of its page and each stamp asked. 30,000 stamps are 1.8 MB of a request, and with a page of 10,000 documents 1.8 GB of an answer.
+
+**Decision.**
+
+1. **The ranges of a plan hold what they all begin with once** (`KeyRanges`), and each range only what is its own. An encoded value is never the beginning of another, so the order of the values is the order of the whole keys, and the ranges are the same ones in the same order. A scan writes one range out at a time, and compares the keys it reads without writing any out. A read, a count, an update, a delete and a `$lookup` have the plan from one place.
+2. **An `arrayFilters` entry is shared** by the operations that name it, and is found by its name and not by a walk of all entries for every path.
+3. **What is nested is borrowed from the request** while it is parsed. What is kept of it is made once, where it stands. The names in scope are one list, to which a `$lookup` adds its own and takes them off again.
+4. **The answers to `covers` are charged** to the request's memory limit and the node's pool before the answer is written from them: a byte for each that is held, and the six that it can take in the answer. The rest is as for an aggregation: `413` over the limit, `503` while others have the pool, and the bytes are given back when the answer has been sent. Up to 64 KiB of them are not charged, which is 90 stamps against a page of 100, so an ordinary read does not depend on the pool.
+
+**Why no limit on a number.** The first four need none, because nothing is held twice any more. For `covers` a number of stamps that is right for a page of 10,000 documents would be wrong for one document, and one that suits a small member would be wrong for a large one.
+
+**What was considered for the ranges.** A plan whose ranges come to more than 16 MiB could have used the equality alone and left the `$in` to the filter. That reads more documents, loses the order that the index gives to a sort, and is a second way to be right. It is not needed.
+
+**Tests.** `crates/kimmy-query/tests/parts_of_a_request_memory.rs` parses and plans under a counting allocator, one level and many, one path and many. The ranges of a plan are compared with those made from whole keys, for every mixture of directions; a scan, a count and a write over them with the same ranges written out, in every order and from every position. The charges of `covers` are held to the byte on each way that a page is made.
+
+**Costs.**
+- A `find` whose answers to `covers` pass the memory limit of an aggregation is refused, where a member with enough memory sent it. Fewer stamps at a time or a smaller `limit` answer it.
+- A `find` with `covers` still answers for each document that it reads, before the filter is asked, so the time goes with the stamps times the documents read. It ends with the time of the request, as any read does.
+- **The documents of a page are not counted**, with `covers` or without. A page of 10,000 large documents takes what they take.
+- An expression that stands inside a `$lookup` goes through the names in scope once when it is parsed, so the time to parse many expressions under many names goes with both.
