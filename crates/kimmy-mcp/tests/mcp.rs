@@ -1797,6 +1797,52 @@ async fn the_aggregate_tool_runs_a_pipeline_as_the_calling_principal() {
     assert_eq!(docs[1]["n"], 2);
 }
 
+/// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
+/// it has been sent, as it does over REST (ADR-315): the answers of clients that do not read them
+/// would otherwise be held by nothing, and thirty of them ended a node of 2 GiB.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_an_aggregation_is_charged_until_it_has_been_sent() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    let token = server.root();
+    let app = kimmy_mcp::mcp_router(Arc::clone(&server.state), Vec::new(), unhurried());
+    let text = "x".repeat(1_000);
+    let pipeline = json!([
+        { "$limit": 1 }, { "$project": { "n": { "$range": [0, 500] }, "text": text } },
+        { "$unwind": "$n" },
+    ]);
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "aggregate",
+        "arguments": { "database": "sales", "collection": "orders", "pipeline": pipeline },
+    }});
+    let call = async || {
+        let request = http::Request::post("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let pool = server.state.aggregate_memory().pool();
+
+    // Answered and not yet read: charged for no less than what is waiting to be sent.
+    let answer = call().await;
+    assert_eq!(answer.status(), 200);
+    let held = pool.used();
+    let sent = answer.into_body().collect().await.unwrap().to_bytes();
+    assert!(sent.len() > 1_000_000, "the text twice, as text and structured: {}", sent.len());
+    assert!(held >= sent.len(), "{held} bytes charged for an answer of {}", sent.len());
+    // Sent, and then dropped unread: given back both times.
+    assert_eq!((pool.used(), pool.holders()), (0, 0));
+    drop(call().await);
+    assert_eq!((pool.used(), pool.holders()), (0, 0));
+}
+
 /// `$sum` over a `Decimal128` is exact through the tool as over REST (ADR-252):
 /// it used to skip the decimal, and then to refuse it.
 #[tokio::test]

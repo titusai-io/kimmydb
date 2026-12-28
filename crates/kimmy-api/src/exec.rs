@@ -3859,11 +3859,38 @@ impl Answer {
 /// The shape an aggregation's answer is built in. A route that writes the answer as it is
 /// wants the bytes ([`Shape::Body`]): the documents are written once, as JSON, and counted
 /// as they are written, with no value of the whole answer built beside them. A caller that
-/// needs a value (the MCP tool, which renders it its own way) asks for [`Shape::Value`].
+/// needs a value asks for [`Shape::Value`], and one that keeps the lease until it has sent what
+/// it writes from the value (the MCP tool, which renders it its own way) for
+/// [`Shape::ValueSent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
+    /// The value, charged as the body it would make.
     Value,
+    /// The value, charged at what it holds as a value (every number is a value of its own, so
+    /// that is many times its text), and then at the texts it is sent as.
+    ValueSent,
     Body,
+}
+
+/// [`aggregate`], also handing back the lease that holds what the value takes, and what it takes
+/// written as text, in the request's memory budget and the node's pool (ADR-269). `None` for a
+/// pipeline that ends in a sink, whose answer is a few counts. For a caller that sends the value
+/// ([`crate::limits::hold_until_sent`]): dropped on return, the answers of slow clients would be
+/// held by nothing.
+pub async fn aggregate_value_held(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    pipeline: &Value,
+) -> Result<(Value, Option<kimmy_query::budget::Lease>), ApiError> {
+    use tracing::Instrument;
+    let limits = state.aggregate_limits();
+    let (answer, _, hold) =
+        aggregate_run_held(state, auth, db, coll, pipeline, limits, Shape::ValueSent)
+            .instrument(op_span("aggregate", db, Some(coll)))
+            .await?;
+    Ok((answer.into_value(), hold))
 }
 
 /// [`aggregate`], also handing back the lease that holds the answer's bytes in the request's
@@ -4722,13 +4749,18 @@ fn conclude(
     let mut built_bytes = 0usize;
     let mut ticker = deadline::Ticker::new();
     let count = docs.len();
+    // The texts of an answer that is sent from its value.
+    let mut text = 0usize;
     let built = match shape {
-        Shape::Value => {
+        Shape::Value | Shape::ValueSent => {
             let mut documents: Vec<Value> = Vec::with_capacity(count);
             for doc in &docs {
                 ticker.tick()?;
                 let value = document_to_json(doc);
-                let len = json_len(&value);
+                let len = match shape {
+                    Shape::ValueSent => json_held(&value, &mut text),
+                    _ => json_len(&value),
+                };
                 answer.charge(len)?;
                 built_bytes += len;
                 documents.push(value);
@@ -4763,9 +4795,13 @@ fn conclude(
     };
     drop(docs);
     // The documents are gone; what is left of the answer is its JSON, which is what a body
-    // written from it takes.
+    // written from it takes, or the value.
     let doc_bytes = answer.bytes() - built_bytes;
     answer.release(doc_bytes);
+    // The MCP tool writes the texts of the value into its response twice, as text and as
+    // structured content, and that is sent while the lease is held (ADR-315). The text of a
+    // number is within what its slot is charged. Zero for the other shapes.
+    answer.charge(text.saturating_mul(2))?;
     Ok(PipelineOutcome::Ready { answer: built, stats: source_stats, hold: Some(answer) })
 }
 
@@ -4786,6 +4822,30 @@ fn json_len(value: &Value) -> usize {
     // got.
     let _ = serde_json::to_writer(&mut count, value);
     count.0
+}
+
+/// The estimate of the memory `value` holds as a value, its own struct included: the slots of its
+/// arrays and the entries of its objects, which grow by doubling, and its texts, whose length is
+/// added to `text`.
+fn json_held(value: &Value, text: &mut usize) -> usize {
+    use kimmy_query::budget::{held_blob, held_entry, held_grown};
+    let heap = match value {
+        Value::String(s) => {
+            *text = text.saturating_add(s.len());
+            held_blob(s.len())
+        }
+        Value::Array(items) => {
+            items.iter().fold(0usize, |sum, item| sum.saturating_add(json_held(item, text)))
+        }
+        Value::Object(fields) => fields.iter().fold(0usize, |sum, (name, value)| {
+            *text = text.saturating_add(name.len());
+            sum.saturating_add(held_blob(name.len()))
+                .saturating_add(held_entry::<usize>() + held_grown::<(u64, String)>())
+                .saturating_add(json_held(value, text))
+        }),
+        _ => 0,
+    };
+    heap.saturating_add(held_grown::<Value>())
 }
 
 /// How the end of a `$facet` branch's chain is named in a refusal for the bytes it holds.

@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::auth::principal;
+use crate::auth::{AnswerHold, principal};
 
 #[derive(Clone)]
 pub struct KimmyMcp {
@@ -646,8 +646,9 @@ impl KimmyMcp {
                        instead of documents; it may not write a collection it reads. \
                        Field references are written \"$field\"; computed expressions \
                        ($add, $concat, $cond, $size, $filter, $map and the rest) work \
-                       anywhere a value is derived. A pipeline that would hold too many \
-                       documents is refused, naming the stage — add an earlier $match. \
+                       anywhere a value is derived. A pipeline that would hold more \
+                       memory than a request may is refused, naming the stage: add an \
+                       earlier $match. \
                        Pass explain: true to see the plan instead: how the leading $match \
                        will be read (index or scan) and what each later stage does, with \
                        no documents and nothing run.")]
@@ -669,10 +670,20 @@ impl KimmyMcp {
                 ),
             );
         }
+        let answer = exec::aggregate_value_held(
+            &self.state,
+            &auth,
+            &args.database,
+            &args.collection,
+            &args.pipeline,
+        )
+        .await;
         render(
             &self.state,
-            exec::aggregate(&self.state, &auth, &args.database, &args.collection, &args.pipeline)
-                .await,
+            answer.map(|(value, lease)| {
+                AnswerHold::keep(&ctx, lease);
+                value
+            }),
         )
     }
 

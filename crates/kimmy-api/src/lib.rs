@@ -67,7 +67,7 @@ use kimmy_vector::IndexCache;
 pub use audit::AuditMode;
 pub use error::ApiError;
 pub use federation::Federation;
-pub use limits::{AggregateMemory, RequestLimits};
+pub use limits::{AggregateMemory, RequestLimits, hold_until_sent};
 pub use local_login::LocalLogin;
 pub use metrics::Metrics;
 pub use ratelimit::{Limiter, RateLimit, RateLimits};
