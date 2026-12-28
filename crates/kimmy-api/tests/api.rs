@@ -5182,6 +5182,48 @@ async fn deleting_one_member_of_a_three_way_collision_leaves_the_other_two_stand
     assert_eq!(res.body, json!({ "count": 0, "indexes": [] }));
 }
 
+/// A document of 101 to 128 levels, more than a `field` collection holds, is a request that is
+/// refused with the limit, by an insert of one, of several, over a removed one, and by a replace.
+/// The insert answered `500`, a storage failure.
+#[tokio::test]
+async fn a_document_too_deep_for_a_field_collection_is_refused_with_the_limit() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for (name, policy) in [("f", "field"), ("d", "document")] {
+        let made = json!({ "name": name, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+    }
+    let nested = |id: &str, levels: usize| {
+        let inner = (1..levels).fold(json!(1), |inner, _| json!({ "v": inner }));
+        json!({ "_id": id, "v": inner })
+    };
+    let (docs, bulk) = ("/v1/db/shop/coll/f/docs", "/v1/db/shop/coll/f/bulk");
+    for id in ["there", "removed"] {
+        server.post(docs, Some(&token), json!({ "_id": id })).await;
+    }
+    server.delete(&format!("{docs}/removed"), Some(&token)).await;
+    for levels in [101, 120] {
+        let answers = [
+            server.post(docs, Some(&token), nested("a", levels)).await,
+            server.post(bulk, Some(&token), json!([{ "_id": "b" }, nested("a", levels)])).await,
+            server.post(docs, Some(&token), nested("removed", levels)).await,
+            server.put(&format!("{docs}/there"), Some(&token), nested("there", levels)).await,
+        ];
+        for (at, res) in answers.iter().enumerate() {
+            assert_eq!(res.status, 400, "{at}: {:?}", res.body);
+            assert_eq!(res.body["error"], "bad_request", "{at}: {:?}", res.body);
+            let text = res.body["message"].as_str().unwrap();
+            assert!(text.contains("deeper than 100 levels"), "{at}: {text}");
+        }
+        let other = "/v1/db/shop/coll/d/docs";
+        let id = format!("d{levels}");
+        let res = server.post(other, Some(&token), nested(&id, levels)).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+    }
+    let res = server.post(docs, Some(&token), nested("a", 100)).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+}
+
 /// `describe` of a `field` collection names what it keeps of the conflicts its merge settled (Step 4): `R`, `K` and the cut,
 /// the creator's, fixed at creation; a `document` collection names none.
 #[tokio::test]
