@@ -240,6 +240,9 @@ pub struct Engine {
     /// holds only as a snapshot's state (ADR-224), since start. Counted by the
     /// listener when it answers, not by the check, which push and replay also ask.
     state_held_refusals: std::sync::atomic::AtomicU64,
+    /// Asks of a peer that this node could not answer with what it asked for, because an oplog entry or a document
+    /// with its merge state is larger than a frame (ADR-311), since start.
+    unsendable: std::sync::atomic::AtomicU64,
     /// Vector chunks refused because they were made from what their parent
     /// collection's bound had ended (ADR-231).
     vector_source_refusals: std::sync::atomic::AtomicU64,
@@ -2619,6 +2622,7 @@ impl Engine {
             unkeyed_refusals: std::sync::atomic::AtomicU64::new(0),
             ddl_relogged: std::sync::atomic::AtomicU64::new(0),
             state_held_refusals: std::sync::atomic::AtomicU64::new(0),
+            unsendable: std::sync::atomic::AtomicU64::new(0),
             vector_source_refusals: std::sync::atomic::AtomicU64::new(0),
             client_vectors_removed: std::sync::atomic::AtomicU64::new(0),
             digest_probe_busy: std::sync::atomic::AtomicBool::new(false),
@@ -4102,6 +4106,33 @@ impl Engine {
     /// (ADR-224). A refusal for retention is not counted here.
     pub fn state_held_refusals(&self) -> u64 {
         self.state_held_refusals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many asks of a peer this node could not answer with what it asked for since start, because an oplog entry,
+    /// or a document with its merge state on a page of a snapshot, is larger than a frame (ADR-311).
+    pub fn unsendable(&self) -> u64 {
+        self.unsendable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count one ask [`Self::unsendable`] counts.
+    pub fn note_unsendable(&self) {
+        self.unsendable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The name of the collection that `entry` wrote to, and of the document, for the log.
+    pub fn name_of_entry(&self, entry: &OplogEntry) -> Result<(String, String)> {
+        let id = entry.doc_id.as_ref().map_or_else(|| "none".to_string(), crate::snapshot::id_name);
+        if let Some(meta) = self.collection_by_id(entry.collection)? {
+            return Ok((format!("{}.{}", meta.db, meta.name), id));
+        }
+        let txn = self.db().begin_read()?;
+        let rows = crate::register::rows_of(&txn, entry.collection)?;
+        let rows = rows.iter().map(|(tag, key, value)| (*tag, key.as_slice(), value.as_slice()));
+        let name = match crate::register::database_and_name_of(rows) {
+            Some((db, name)) => format!("{db}.{name}"),
+            None => format!("a collection that was dropped, {}", entry.collection),
+        };
+        Ok((name, id))
     }
 
     /// How many vector chunks this node has refused since start because they
