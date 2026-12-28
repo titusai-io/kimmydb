@@ -548,6 +548,34 @@ fn the_body_the_route_sends_is_the_bytes_serde_json_gives_for_the_value() {
 }
 
 #[test]
+fn an_index_range_of_which_the_filter_leaves_little_is_read_in_passes_and_not_refused_whole() {
+    // 12,000 keys, of which the filter leaves six documents, before a stage that needs its whole
+    // input. A limit that all the keys at once would pass takes them a part at a time.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with(&dir, vec![], vec![]);
+    let by_t = vec![kimmy_storage::IndexField::ascending("t")];
+    state.engine.create_index("app", "orders", by_t, false, None).unwrap();
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    let rare = |i: &i32| i % 2_000 == 7;
+    let docs = (0..12_000).map(|i| doc! {"_id": i, "t": i, "rare": rare(&i)}).collect();
+    state.engine.insert_many(&meta, docs).unwrap();
+    let limit = 800_000;
+    assert!(12_000 * kimmy_query::budget::held_set_key(5) > limit, "all of them do not fit");
+    let few = json!({"$match": {"t": {"$gte": 0}, "rare": true}});
+    let pipeline = json!([few, {"$facet": {"ids": [{"$project": {"_id": 1}}]}}]);
+    let limits = capped(limit);
+    let (answer, stats) =
+        block_on(aggregate_run_stats(&state, &root(), "app", "orders", &pipeline, limits.clone()))
+            .unwrap();
+    let ids: Vec<Value> = (0..12_000).filter(rare).map(|i| json!({ "_id": i })).collect();
+    assert_eq!(answer["documents"][0]["ids"], json!(ids), "all, once each and in order");
+    let stats = stats.unwrap();
+    assert_eq!((stats.index.as_deref(), stats.matched), (Some("t_1"), 6));
+    assert!(stats.index_entries > Some(12_000), "in more passes than one");
+    assert_eq!(limits.buffer.used(), 0);
+}
+
+#[test]
 fn a_value_that_is_sent_is_charged_what_it_holds_and_then_what_is_written_from_it() {
     // 20,000 documents of one number each: 10 bytes of JSON or so, and a value of many times
     // that. What the lease holds once the documents are gone is the value, not its JSON.

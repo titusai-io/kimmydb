@@ -221,7 +221,13 @@ fn describe_source(source: &mut Value, access: &Access, sort_by_index: bool, cha
                  documents of the source) and more of them while the filter rejects what they \
                  find, up to the whole range; the keys held are {keys}"
             ),
-            _ => format!("{read}; every key of the range is held while it is read, {keys}"),
+            (true, None) => {
+                format!("{read}; every key of the range is held while it is read, {keys}")
+            }
+            (false, _) => format!(
+                "{read}, in passes, the first of at most 100000 keys, each of twice as many as the \
+                 one before; the keys held are {keys}"
+            ),
         });
     }
 }
@@ -1442,7 +1448,7 @@ mod tests {
         // a barrier-first pipeline keeps the ceiling.
         pin(
             json!([{"$match": {"n": {"$gt": 1}}}, {"$sort": {"k": 1}}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order; every key of the range is held while it is read, charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order, in passes, the first of at most 100000 keys, each of twice as many as the one before; the keys held are charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "blocks", "detail": format!("sorts the documents that reach it by the keys; {BLOCKS}")}]),
         );
         // a facet branch is laid out as a pipeline.

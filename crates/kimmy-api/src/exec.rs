@@ -4484,8 +4484,10 @@ fn scan_pipeline(
         // charged too.
         let keys = IndexKeys::new(limits.buffer.lease("the index range of $match"));
         let ceiling = limits.max_documents.map(|max| max.saturating_add(1));
-        let bounds =
-            ScanBounds { stop_after: ceiling, want: ceiling, hold: Some(&keys), asked: &[] };
+        // The keys are taken in passes, so that a range of which the filter leaves little is not
+        // refused for the keys of all of it.
+        let want = Some(ceiling.unwrap_or_else(|| keys_in_a_pass(limits)));
+        let bounds = ScanBounds { stop_after: ceiling, want, hold: Some(&keys), asked: &[] };
         // Under `blocking`, as the streaming read above is: `read` can wait for the pool.
         let stats = kimmy_storage::blocking(|| {
             visit_matching_bounded(
@@ -4510,6 +4512,19 @@ fn scan_pipeline(
         (docs, held, stats)
     };
     conclude(state, (docs, held), limits, sink, Some(stats), shape)
+}
+
+/// How many keys the first pass over an inexact index range takes for a stage that needs its whole
+/// input: 100,000, halved until an eighth of the request's memory limit holds them, a key being
+/// charged some 80 to 100 bytes. It refuses nothing: a later pass takes twice as many as the one
+/// before.
+fn keys_in_a_pass(limits: &aggregate::Limits) -> usize {
+    let held = limits.buffer.cap() / 800;
+    let mut keys = 100_000;
+    while keys > held.max(1) {
+        keys /= 2;
+    }
+    keys
 }
 
 /// Stream a pipeline whose leading `$sort` was satisfied by `plan` in `sort_order`, eliding
