@@ -336,6 +336,8 @@
 
 pub use crate::merge_state::{InvalidPath, MStamp, Path, UpdateOp, UpdateRefused, Value, Written};
 use crate::merge_state::{UpdateError, Writer};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 
 /// The effects of one update: an ordered list of per-leaf [`UpdateOp`]s that make ONE write with
 /// ONE stamp. See the module docs for the operator table and the invariants.
@@ -560,7 +562,11 @@ impl UpsertEffects {
         if order.is_empty() {
             return Ok(list);
         }
-        let rank = |c: &CreationCell| order.iter().position(|p| *p == c.path);
+        let mut places: HashMap<&Path, usize> = HashMap::with_capacity(order.len());
+        for (at, p) in order.iter().enumerate() {
+            places.entry(p).or_insert(at);
+        }
+        let rank = |c: &CreationCell| places.get(&c.path).copied();
         if list.iter().any(|c| rank(c).is_none()) {
             return Err(UpdateRefused::BadPath(InvalidPath(
                 "the field order of the creation leaves out a cell",
@@ -634,18 +640,16 @@ impl UpsertEffects {
         first_overlap(&mut written)?;
         let mut leaves = Vec::new();
         for (p, v) in &filter {
-            v.check_input_under(p.segments().len())
-                .map_err(|e| UpdateRefused::BadValue((*p).clone(), e))?;
+            v.check_input_under(p.depth()).map_err(|e| UpdateRefused::BadValue((*p).clone(), e))?;
             leaf_paths(p, v, &mut leaves)?;
         }
         let mut sorted: Vec<&Path> = leaves.iter().collect();
         first_overlap(&mut sorted)?;
 
-        let mut cells: Vec<CreationCell> = Vec::new();
+        let mut cells = Cells::default();
         for (p, v) in filter {
-            v.check_input_under(p.segments().len())
-                .map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
-            place(&mut cells, p, v, CellTag::Creation)?;
+            v.check_input_under(p.depth()).map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
+            cells.place(p, v, CellTag::Creation)?;
         }
         let higher = self
             .set_on_insert
@@ -658,111 +662,181 @@ impl UpsertEffects {
                     "_id is the upsert's key: S2b owns it, not the effects",
                 )));
             }
-            v.check_input_under(q.segments().len())
-                .map_err(|e| UpdateRefused::BadValue(q.clone(), e))?;
+            v.check_input_under(q.depth()).map_err(|e| UpdateRefused::BadValue(q.clone(), e))?;
             if *v == Value::Unset {
-                unset_at(&mut cells, q);
+                cells.unset(q);
             } else {
-                place(&mut cells, q, v, tag)?;
+                cells.place(q, v, tag)?;
             }
         }
+        let cells = cells.into_list();
         // a merge can nest deeper than either part: check the composed values too
         for c in &cells {
             c.value
-                .check_input_under(c.path.segments().len())
+                .check_input_under(c.path.depth())
                 .map_err(|e| UpdateRefused::BadValue(c.path.clone(), e))?;
         }
         // the writer's rule: an `$inc` path must not be equal to, above or below a cell path
-        for c in &cells {
-            if let Some((q, _)) = self
-                .inc
-                .iter()
-                .find(|(q, _)| *q == c.path || q.is_below(&c.path) || c.path.is_below(q))
-            {
-                return Err(UpdateRefused::Overlap(c.path.clone(), q.clone()));
-            }
+        let meets = |q: &Path, c: &Path| q == c || q.is_below(c) || c.is_below(q);
+        let incs: BTreeSet<&Path> = self.inc.iter().map(|(q, _)| q).collect();
+        let first = cells.iter().find(|c| {
+            // those at or below a path are the first ones after it in order
+            let from = (Bound::Included(&c.path), Bound::Unbounded);
+            incs.range::<Path, _>(from).next().is_some_and(|q| meets(q, &c.path))
+                || c.path.ancestors().any(|a| incs.contains(&a))
+        });
+        if let Some(c) = first
+            && let Some((q, _)) = self.inc.iter().find(|(q, _)| meets(q, &c.path))
+        {
+            return Err(UpdateRefused::Overlap(c.path.clone(), q.clone()));
         }
         Ok(cells)
     }
 }
 
-/// Put `v` at `q`: below a Document cell it merges into it (the cell becomes `Plain` for `$set`);
-/// equal to or above cells it replaces them, in place of the first.
-fn place(
-    cells: &mut Vec<CreationCell>,
-    q: &Path,
-    v: &Value,
-    tag: CellTag,
-) -> Result<(), UpdateRefused> {
-    if let Some(c) = cells.iter_mut().find(|c| q.is_below(&c.path)) {
-        let Value::Document(fields) = &mut c.value else {
-            return Err(UpdateRefused::BelowScalar(q.clone()));
+/// The cells of a creation while it is composed: no two of them meet, so a path is below at most
+/// one. They are found by their path, and hold their place in the list when one is replaced or
+/// removed, so that composing them is not the square of their number.
+#[derive(Default)]
+struct Cells {
+    list: Vec<Option<(Path, Composed, CellTag)>>,
+    at: BTreeMap<Path, usize>,
+}
+
+impl Cells {
+    /// The cell `q` is below.
+    fn above(&mut self, q: &Path) -> Option<&mut (Path, Composed, CellTag)> {
+        let at = q.ancestors().find_map(|a| self.at.get(&a).copied())?;
+        self.list[at].as_mut()
+    }
+
+    /// Take out the cells at or below `q`, and answer the place of the first of them.
+    fn take(&mut self, q: &Path) -> Option<usize> {
+        let gone: Vec<Path> = self
+            .at
+            .range(q.clone()..)
+            .take_while(|(p, _)| *p == q || p.is_below(q))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let places = gone.iter().filter_map(|p| self.at.remove(p));
+        places.inspect(|at| self.list[*at] = None).min()
+    }
+
+    /// Put `v` at `q`: below a Document cell it merges into it (the cell becomes `Plain` for
+    /// `$set`); equal to or above cells it replaces them, in place of the first.
+    fn place(&mut self, q: &Path, v: &Value, tag: CellTag) -> Result<(), UpdateRefused> {
+        if let Some((path, value, held)) = self.above(q) {
+            let below = &q.segments()[path.depth()..];
+            if !value.put(below, v) {
+                return Err(UpdateRefused::BelowScalar(q.clone()));
+            }
+            if tag == CellTag::Plain {
+                *held = CellTag::Plain;
+            }
+            return Ok(());
+        }
+        let at = self.take(q).unwrap_or_else(|| {
+            self.list.push(None);
+            self.list.len() - 1
+        });
+        self.list[at] = Some((q.clone(), Composed::Whole(v.clone()), tag));
+        self.at.insert(q.clone(), at);
+        Ok(())
+    }
+
+    /// An `$unset` of `q`: the cells at or below it go; inside a Document cell the nested field
+    /// goes; absent, or below a scalar, it is a no-op.
+    fn unset(&mut self, q: &Path) {
+        if let Some((path, value, _)) = self.above(q) {
+            let below = &q.segments()[path.depth()..];
+            value.unset(below);
+            return;
+        }
+        self.take(q);
+    }
+
+    fn into_list(self) -> Vec<CreationCell> {
+        let cell = |(path, value, tag): (Path, Composed, CellTag)| CreationCell {
+            path,
+            value: value.into_value(),
+            tag,
         };
-        put_in(fields, q, &q.segments()[c.path.segments().len()..], v.clone())?;
-        if tag == CellTag::Plain {
-            c.tag = CellTag::Plain;
-        }
-        return Ok(());
-    }
-    let at = cells.iter().position(|c| c.path == *q || c.path.is_below(q));
-    cells.retain(|c| !(c.path == *q || c.path.is_below(q)));
-    let cell = CreationCell { path: q.clone(), value: v.clone(), tag };
-    cells.insert(at.unwrap_or(cells.len()), cell);
-    Ok(())
-}
-
-/// Put `v` at `segs` inside a Document: an existing field is replaced in place, a new one is
-/// appended, a missing map is created; a scalar on the way is `BelowScalar(full)`.
-fn put_in(
-    fields: &mut Vec<(String, Value)>,
-    full: &Path,
-    segs: &[String],
-    v: Value,
-) -> Result<(), UpdateRefused> {
-    let (first, rest) = segs.split_first().expect("a path has a segment");
-    let at = fields.iter().position(|(k, _)| k == first);
-    if rest.is_empty() {
-        match at {
-            Some(i) => fields[i].1 = v,
-            None => fields.push((first.clone(), v)),
-        }
-        return Ok(());
-    }
-    let i = at.unwrap_or_else(|| {
-        fields.push((first.clone(), Value::Document(Vec::new())));
-        fields.len() - 1
-    });
-    match &mut fields[i].1 {
-        Value::Document(inner) => put_in(inner, full, rest, v),
-        _ => Err(UpdateRefused::BelowScalar(full.clone())),
+        self.list.into_iter().flatten().map(cell).collect()
     }
 }
 
-/// An `$unset` of `q`: the cells at or below it go; inside a Document cell the nested field goes;
-/// absent, or below a scalar, it is a no-op.
-fn unset_at(cells: &mut Vec<CreationCell>, q: &Path) {
-    if let Some(c) = cells.iter_mut().find(|c| q.is_below(&c.path)) {
-        if let Value::Document(fields) = &mut c.value {
-            unset_in(fields, &q.segments()[c.path.segments().len()..]);
-        }
-        return;
-    }
-    cells.retain(|c| !(c.path == *q || c.path.is_below(q)));
+/// The value of a cell while it is composed.
+enum Composed {
+    Whole(Value),
+    /// A Document something was put into or taken out of.
+    Open(Opened),
 }
 
-fn unset_in(fields: &mut Vec<(String, Value)>, segs: &[String]) {
-    let Some((first, rest)) = segs.split_first() else { return };
-    let Some(i) = fields.iter().position(|(k, _)| k == first) else { return };
-    if rest.is_empty() {
-        fields.remove(i);
-    } else if let Value::Document(inner) = &mut fields[i].1 {
-        unset_in(inner, rest);
+/// The fields of a Document, found by name. A removed one leaves its place empty.
+struct Opened {
+    fields: Vec<Option<(String, Composed)>>,
+    at: HashMap<String, usize>,
+}
+
+impl Composed {
+    /// The fields of a Document, opened; `None` for any other value.
+    fn open(&mut self) -> Option<&mut Opened> {
+        if let Composed::Whole(Value::Document(fields)) = self {
+            let fields = std::mem::take(fields);
+            let mut at = HashMap::with_capacity(fields.len());
+            for (i, (name, _)) in fields.iter().enumerate() {
+                at.entry(name.clone()).or_insert(i);
+            }
+            let whole = |(name, v)| Some((name, Composed::Whole(v)));
+            *self = Composed::Open(Opened { fields: fields.into_iter().map(whole).collect(), at });
+        }
+        match self {
+            Composed::Open(opened) => Some(opened),
+            Composed::Whole(_) => None,
+        }
+    }
+
+    /// Put `v` at `segs` inside a Document: an existing field is replaced in place, a new one is
+    /// appended, a missing map is created. `false` for a scalar on the way.
+    fn put(&mut self, segs: &[&str], v: &Value) -> bool {
+        let Some((first, rest)) = segs.split_first() else {
+            *self = Composed::Whole(v.clone());
+            return true;
+        };
+        let Some(Opened { fields, at }) = self.open() else { return false };
+        let i = *at.entry(first.to_string()).or_insert_with(|| {
+            fields.push(Some((first.to_string(), Composed::Whole(Value::Document(Vec::new())))));
+            fields.len() - 1
+        });
+        fields[i].as_mut().is_some_and(|(_, inner)| inner.put(rest, v))
+    }
+
+    fn unset(&mut self, segs: &[&str]) {
+        let Some((first, rest)) = segs.split_first() else { return };
+        let Some(Opened { fields, at }) = self.open() else { return };
+        if rest.is_empty() {
+            if let Some(i) = at.remove(*first) {
+                fields[i] = None;
+            }
+        } else if let Some((_, inner)) = at.get(*first).and_then(|i| fields[*i].as_mut()) {
+            inner.unset(rest);
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Composed::Whole(v) => v,
+            Composed::Open(Opened { fields, .. }) => {
+                let whole = |(name, v): (String, Composed)| (name, v.into_value());
+                Value::Document(fields.into_iter().flatten().map(whole).collect())
+            }
+        }
     }
 }
 
 /// Any path whose first segment is `_id`: the upsert's `_id` logic owns it.
 fn is_id(p: &Path) -> bool {
-    p.segments().first().is_some_and(|s| s == "_id")
+    p.names().next() == Some("_id")
 }
 
 /// The first pair, in sorted order, where one path is equal to or below the other.
@@ -782,8 +856,7 @@ fn leaf_paths(p: &Path, v: &Value, out: &mut Vec<Path>) -> Result<(), UpdateRefu
     match v {
         Value::Document(fields) if !fields.is_empty() => {
             for (name, fv) in fields {
-                let child = Path::new(p.segments().iter().cloned().chain([name.clone()]))
-                    .map_err(UpdateRefused::BadPath)?;
+                let child = p.child(name).map_err(UpdateRefused::BadPath)?;
                 leaf_paths(&child, fv, out)?;
             }
         }
@@ -877,7 +950,7 @@ mod tests {
     #[test]
     fn a_dotted_name_is_one_segment() {
         let path = Path::new(["a.b"]).unwrap();
-        assert_eq!(path.segments().len(), 1);
+        assert_eq!(path.depth(), 1);
         let mut e = Effects::new();
         e.set(path.clone(), i(1));
         assert!(matches!(&e.ops[0], UpdateOp::Set(q, _) if *q == path));
@@ -1296,7 +1369,7 @@ mod tests {
             inc: vec![],
         };
         let cells = u.creation_cells().unwrap();
-        let names: Vec<String> = cells.iter().map(|c| c.path.segments()[0].clone()).collect();
+        let names: Vec<String> = cells.iter().map(|c| c.path.segments()[0].to_string()).collect();
         assert_eq!(names, ["z", "a", "m", "c", "b"]);
         assert_eq!(cells[1].value, i(9));
     }

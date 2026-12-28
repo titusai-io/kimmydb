@@ -5,11 +5,21 @@
 //! (ADR-257), so that `kimmy-storage` can parse a validator without depending on
 //! the query crate (ADR-181). `kimmy-query` re-exports it from `filter`.
 
-use regex_automata::meta;
-use regex_syntax::ast::{self, Ast};
-use regex_syntax::hir;
+use std::sync::{Arc, OnceLock};
 
+use regex_automata::nfa::thompson::{Compiler, NFA, WhichCaptures};
+use regex_automata::util::captures::Captures;
+use regex_automata::{Anchored, Input, Match, meta};
+use regex_syntax::ast::{self, Ast};
+use regex_syntax::hir::{self, Hir};
+
+use crate::deadline;
 use crate::error::{Error, Result};
+
+mod stepped;
+#[cfg(test)]
+mod stepped_tests;
+use stepped::{Search, Stepped};
 
 /// The most memory one `$regex` pattern may compile to: 1 MiB, as the engine
 /// counts the automaton it builds (`regex`'s own default is 10 MiB).
@@ -57,6 +67,9 @@ pub const REGEX_CONDITIONS_LIMIT: usize = 32;
 
 /// The most memory the compiled patterns of one filter may hold together,
 /// counted over the same scope as [`REGEX_CONDITIONS_LIMIT`]: 2 MiB.
+///
+/// The two programs of a search in steps (see [`stepped`]) are not counted. A pattern has them once
+/// it has met a text long enough for one, and they are about as large as what is counted.
 pub const REGEX_TOTAL_LIMIT_BYTES: usize = 2 << 20;
 
 /// What the `$regex` conditions parsed so far under one budget have cost.
@@ -129,7 +142,30 @@ pub struct RegexPattern {
     pattern: String,
     options: String,
     compiled: meta::Regex,
+    /// The bytes it compiled to.
+    size: usize,
+    /// Whether a match of no width depends on what stands beside it, as that of `\B` does. The
+    /// engine looks for one again from every byte before one that lies inside a character.
+    again: bool,
+    /// Whether it was compiled with its groups, how many a match has then, itself counted as one,
+    /// and the bytes of the tables a search needs for them (see [`Self::search_bytes`]).
+    grouped: bool,
+    groups: usize,
+    tables: usize,
+    /// What a search in steps reads, made by the first one and shared by the clones.
+    stepped: Arc<OnceLock<Stepped>>,
 }
+
+/// The most the engine is asked to do in one call, which no deadline can interrupt: the bytes of
+/// the text times the bytes of the compiled pattern. What a call takes follows from it, as each
+/// byte of the text costs at most one walk over the pattern: a second or two at this bound, and
+/// far less for all but the patterns made for it.
+///
+/// It is past any ordinary search. A pattern of ten kilobytes, larger than most, reads eight
+/// hundred kilobytes of text within it. A search past it is run in steps (see [`stepped`]), with
+/// the same answer; an ordinary pattern over sixteen megabytes takes some tens of milliseconds
+/// there.
+const ENGINE_LIMIT: u64 = 1 << 33;
 
 impl RegexPattern {
     /// Compile `pattern` under `options`.
@@ -140,8 +176,19 @@ impl RegexPattern {
     /// lookaround, which the engine does not support, and a plain typo look
     /// the same as "no document matches". While a filter is being parsed the
     /// pattern is charged to its budget, and refused past it.
+    ///
+    /// The pattern is one to test a text with, and its groups are no more than brackets: they are
+    /// not compiled, and no match of it has any. A pattern whose groups are asked for is built with
+    /// [`Self::with_groups`].
     pub fn new(pattern: &str, options: &str) -> Result<Self> {
-        Self::compile(pattern, options, false)
+        Self::compile(pattern, options, false, false)
+    }
+
+    /// [`Self::new`], for a pattern whose groups are asked for. To find them takes memory in
+    /// proportion to the groups times the size of the pattern, whatever the text is: the caller
+    /// has to answer for [`Self::search_bytes`] while it searches.
+    pub fn with_groups(pattern: &str, options: &str) -> Result<Self> {
+        Self::compile(pattern, options, false, true)
     }
 
     /// Compile a pattern that is already stored, which the build that stored it
@@ -151,10 +198,10 @@ impl RegexPattern {
     /// built with [`Self::new`] and refused if it holds one; a validator written
     /// before that rule must still load (ADR-257), and this is how it does.
     pub fn new_stored(pattern: &str, options: &str) -> Result<Self> {
-        Self::compile(pattern, options, true)
+        Self::compile(pattern, options, true, false)
     }
 
-    fn compile(pattern: &str, options: &str, stored: bool) -> Result<Self> {
+    fn compile(pattern: &str, options: &str, stored: bool, grouped: bool) -> Result<Self> {
         let spent = REGEX_SPEND.with(std::cell::Cell::get);
         // Counted before compiling, so a filter of many patterns stops at the
         // limit rather than compiling them all first.
@@ -166,9 +213,17 @@ impl RegexPattern {
                  as one pattern, as in \"^(abc|def)\""
             )));
         }
-        let compiled = build_regex(pattern, options, stored)?;
+        REGEX_COMPILATIONS.with(|n| n.set(n.get() + 1));
+        let hir = parse(pattern, options, stored)?;
+        let compiled = build_regex(pattern, &hir, grouped)?;
+        let size = compiled.memory_usage();
+        // The engine counts the groups of a pattern also where it does not compile them.
+        let groups = if grouped { compiled.captures_len() } else { 1 };
+        let tables = if groups > 1 { table_bytes(&program(&hir)?) } else { 0 };
+        let properties = hir.properties();
+        let again = properties.minimum_len() == Some(0) && !properties.look_set().is_empty();
         if let Some(spent) = spent {
-            let bytes = spent.bytes + compiled.memory_usage();
+            let bytes = spent.bytes + size;
             if bytes > REGEX_TOTAL_LIMIT_BYTES {
                 return Err(Error::InvalidQuery(format!(
                     "the $regex patterns of this filter compile to more than {} MiB together, \
@@ -184,7 +239,33 @@ impl RegexPattern {
                 s.set(Some(RegexSpend { conditions: spent.conditions + 1, bytes }));
             });
         }
-        Ok(Self { pattern: pattern.to_string(), options: options.to_string(), compiled })
+        Ok(Self {
+            pattern: pattern.to_string(),
+            options: options.to_string(),
+            compiled,
+            size,
+            again,
+            grouped,
+            groups,
+            tables,
+            stepped: Arc::default(),
+        })
+    }
+
+    /// Whether a match has its groups, as one of [`Self::with_groups`] has.
+    pub fn has_groups(&self) -> bool {
+        self.grouped
+    }
+
+    /// The memory a search for the groups takes beside the pattern and the text, in bytes: two
+    /// tables with a place for each end of each group in each state of the pattern, made before the
+    /// text is looked at. A group has states of its own, so this is the square of the groups.
+    ///
+    /// They are given back when the search is over, but for those of a pattern that needs little,
+    /// at most [`REGEX_CACHE_LIMIT_BYTES`]: like the cache of that size, they stay with the pattern
+    /// for each thread that has searched with it.
+    pub fn search_bytes(&self) -> usize {
+        self.tables
     }
 
     /// The pattern as the filter wrote it.
@@ -197,30 +278,34 @@ impl RegexPattern {
         &self.options
     }
 
-    /// Whether the pattern matches somewhere in `s`.
-    pub fn is_match(&self, s: &str) -> bool {
-        self.compiled.is_match(s)
+    /// Whether the pattern matches somewhere in `s`. The one error is
+    /// [`Error::DeadlineExceeded`], from a search long enough to look at the deadline.
+    pub fn is_match(&self, s: &str) -> Result<bool> {
+        if self.is_quick(s.len())? {
+            return Ok(Engine::of(self).is_match(s));
+        }
+        self.stepped()?.is_match(s)
     }
 
     /// The first match in `s`, with its capture groups, or none.
-    pub fn first_match(&self, s: &str) -> Option<RegexMatch> {
+    pub fn first_match(&self, s: &str) -> Result<Option<RegexMatch>> {
         let mut first = None;
-        let _ = self.scan::<()>(s, true, &mut |m| {
+        self.scan(s, true, &mut |m| {
             first = Some(m.clone());
             Ok(())
-        });
-        first
+        })?;
+        Ok(first)
     }
 
     /// Every match in `s`, left to right and not overlapping, with the capture
     /// groups of each. See [`Self::try_for_each_match`] for the loop.
-    pub fn find_all(&self, s: &str) -> Vec<RegexMatch> {
+    pub fn find_all(&self, s: &str) -> Result<Vec<RegexMatch>> {
         let mut found = Vec::new();
-        let _ = self.scan::<()>(s, false, &mut |m| {
+        self.scan(s, false, &mut |m| {
             found.push(m.clone());
             Ok(())
-        });
-        found
+        })?;
+        Ok(found)
     }
 
     /// Calls `f` with every match in `s` in order, stopping at the first error
@@ -234,46 +319,199 @@ impl RegexPattern {
     /// found it began earlier. `a*` over `"abc"` matches `"a"` at 0, then `""`
     /// at 1 and at 2 (not at 3); `a*` over `"aaa"` matches `"aaa"` only; and
     /// `""` over `""` matches once.
-    pub fn try_for_each_match<E>(
+    pub fn try_for_each_match(
         &self,
         s: &str,
-        mut f: impl FnMut(&RegexMatch) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+        mut f: impl FnMut(&RegexMatch) -> Result<()>,
+    ) -> Result<()> {
         self.scan(s, false, &mut f)
     }
 
-    fn scan<E>(
+    fn scan(
         &self,
         s: &str,
         first_only: bool,
-        f: &mut dyn FnMut(&RegexMatch) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        use regex_automata::Input;
+        f: &mut dyn FnMut(&RegexMatch) -> Result<()>,
+    ) -> Result<()> {
         let mut caps = self.compiled.create_captures();
+        let (mut engine, mut search) = (Engine::of(self), None);
         let mut at = 0;
         loop {
-            self.compiled.search_captures(&Input::new(s).span(at..s.len()), &mut caps);
-            let Some(whole) = caps.get_match() else { return Ok(()) };
-            let span = |g: usize| caps.get_group(g).map(|m| (m.start, m.end));
-            f(&RegexMatch {
-                start: whole.start(),
-                end: whole.end(),
-                groups: (1..caps.group_len()).map(span).collect(),
-            })?;
+            let Some(found) = self.match_from(s, at, &mut caps, &mut engine, &mut search)? else {
+                return Ok(());
+            };
+            f(&found)?;
             if first_only {
                 return Ok(());
             }
-            at = if whole.is_empty() {
+            at = if found.start == found.end {
                 // One code point past an empty match.
-                whole.end() + s[whole.end()..].chars().next().map_or(1, char::len_utf8)
+                found.end + s[found.end..].chars().next().map_or(1, char::len_utf8)
             } else {
-                whole.end()
+                found.end
             };
             if at >= s.len() {
                 return Ok(());
             }
         }
     }
+
+    /// The first match in `s` at or after `at`. `search` is the search in steps, once there is one.
+    fn match_from<'a>(
+        &'a self,
+        s: &str,
+        at: usize,
+        caps: &mut Captures,
+        engine: &mut Engine<'a>,
+        search: &mut Option<Search<'a>>,
+    ) -> Result<Option<RegexMatch>> {
+        let input = Input::new(s).span(at..s.len());
+        let groups = self.groups;
+        let (start, end) = if self.is_quick(s.len() - at)? {
+            if self.is_quick_with(groups, s.len() - at)? {
+                engine.captures(&input, caps);
+                return Ok(caps.get_match().map(|whole| found(whole.start(), whole.end(), caps)));
+            }
+            let Some(whole) = engine.find(&input) else { return Ok(None) };
+            (whole.start(), whole.end())
+        } else {
+            let search = match search {
+                Some(search) => search,
+                none => none.insert(self.stepped()?.search()?),
+            };
+            let Some(whole) = search.find(s, at)? else { return Ok(None) };
+            whole
+        };
+        if groups <= 1 {
+            return Ok(Some(RegexMatch { start, end, groups: Vec::new() }));
+        }
+        // The match is these bytes, and where the groups are in them is a search of them alone.
+        if self.is_quick_with(groups, end - start)? {
+            engine.captures(&input.span(start..end).anchored(Anchored::Yes), caps);
+            return Ok(Some(found(start, end, caps)));
+        }
+        // It has two tables as large as the engine's.
+        engine.give_back();
+        Ok(Some(RegexMatch { start, end, groups: self.stepped()?.groups(s, start, end)? }))
+    }
+
+    /// Whether the engine finds the places of `groups` groups, the whole match counted as one, in
+    /// `bytes` of text within [`ENGINE_LIMIT`]. It may carry all of them along each way through
+    /// the pattern, sixteen bytes for a group, and a state of the pattern is some thirty bytes.
+    fn is_quick_with(&self, groups: usize, bytes: usize) -> Result<bool> {
+        if groups <= 1 {
+            return self.is_quick(bytes);
+        }
+        self.is_quick(bytes.saturating_mul(1 + groups / 2))
+    }
+
+    /// Whether the engine searches `bytes` of text within [`ENGINE_LIMIT`]. Looks at the deadline
+    /// before a search that may take a millisecond, the more often the more it may take.
+    fn is_quick(&self, bytes: usize) -> Result<bool> {
+        let bytes = bytes as u64;
+        let again = if self.again { bytes } else { 0 };
+        let most = bytes.saturating_mul(self.size as u64 + again);
+        let dear = usize::try_from(most >> 20).unwrap_or(usize::MAX);
+        if dear > 0 {
+            deadline::tick_n(dear)?;
+        }
+        Ok(most <= engine_limit())
+    }
+
+    fn stepped(&self) -> Result<&Stepped> {
+        if let Some(stepped) = self.stepped.get() {
+            return Ok(stepped);
+        }
+        // Read as a stored pattern is: what is refused in a new one was refused then.
+        let made = Stepped::new(&parse(&self.pattern, &self.options, true)?, self.grouped)?;
+        Ok(self.stepped.get_or_init(|| made))
+    }
+}
+
+/// The program of `hir` that finds its groups, as the engine compiles it.
+fn program(hir: &Hir) -> Result<NFA> {
+    Compiler::new()
+        .configure(NFA::config().utf8(true).which_captures(WhichCaptures::All))
+        .build_from_hir(hir)
+        .map_err(|e| Error::Internal(format!("a pattern that compiled does not compile: {e}")))
+}
+
+/// The bytes of the two tables a search for the groups of `program` has: a row for each state and
+/// one to spare, in it two places for each group and for the whole match.
+fn table_bytes(program: &NFA) -> usize {
+    let row = program.group_info().slot_len().saturating_mul(std::mem::size_of::<usize>());
+    row.saturating_mul(1 + program.states().len()).saturating_mul(2)
+}
+
+/// The engine, with what it needs for a search. It keeps that in the pattern, one for each thread
+/// that has searched, for as long as there is the pattern: a computed pattern is held by its thread,
+/// and one of a validator by its collection. Where that is large it is held here, for one search.
+struct Engine<'a> {
+    regex: &'a meta::Regex,
+    own: bool,
+    cache: Option<meta::Cache>,
+}
+
+impl<'a> Engine<'a> {
+    fn of(pattern: &'a RegexPattern) -> Self {
+        let own = pattern.tables > REGEX_CACHE_LIMIT_BYTES;
+        Self { regex: &pattern.compiled, own, cache: None }
+    }
+
+    fn own(&mut self) -> Option<&mut meta::Cache> {
+        self.own.then(|| self.cache.get_or_insert_with(|| self.regex.create_cache()))
+    }
+
+    fn is_match(&mut self, text: &str) -> bool {
+        let regex = self.regex;
+        match self.own() {
+            Some(cache) => regex.is_match_with(cache, &Input::new(text)),
+            None => regex.is_match(text),
+        }
+    }
+
+    fn find(&mut self, input: &Input<'_>) -> Option<Match> {
+        let regex = self.regex;
+        match self.own() {
+            Some(cache) => regex.search_with(cache, input),
+            None => regex.search(input),
+        }
+    }
+
+    fn captures(&mut self, input: &Input<'_>, caps: &mut Captures) {
+        let regex = self.regex;
+        match self.own() {
+            Some(cache) => regex.search_captures_with(cache, input, caps),
+            None => regex.search_captures(input, caps),
+        }
+    }
+
+    fn give_back(&mut self) {
+        self.cache = None;
+    }
+}
+
+/// The match of `caps`, which is at `start..end`.
+fn found(start: usize, end: usize, caps: &Captures) -> RegexMatch {
+    let span = |g: usize| caps.get_group(g).map(|m| (m.start, m.end));
+    RegexMatch { start, end, groups: (1..caps.group_len()).map(span).collect() }
+}
+
+/// What of a search is left to the engine.
+#[cfg(not(test))]
+fn engine_limit() -> u64 {
+    ENGINE_LIMIT
+}
+
+/// [`ENGINE_LIMIT`], or what a test sets in its place: with 0 every search is run in steps.
+#[cfg(test)]
+fn engine_limit() -> u64 {
+    TEST_LIMIT.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(ENGINE_LIMIT) };
 }
 
 /// One match of a [`RegexPattern`]: byte offsets into the searched string.
@@ -326,10 +564,42 @@ fn unknown_regex_flag(flag: char) -> Error {
 /// used directly because it reports how much memory a compiled pattern holds,
 /// which the filter's budget counts.
 ///
-/// Called only from [`RegexPattern::new`]: once per `$regex` in a filter, when
+/// Called only when a pattern is made: once per `$regex` in a filter, when
 /// it is parsed, and never while matching.
-fn build_regex(pattern: &str, options: &str, stored: bool) -> Result<meta::Regex> {
-    REGEX_COMPILATIONS.with(|n| n.set(n.get() + 1));
+///
+/// Without `grouped` its groups are not compiled: the tables of a search would have places for them
+/// though nobody asks (see [`RegexPattern::search_bytes`]).
+fn build_regex(pattern: &str, hir: &Hir, grouped: bool) -> Result<meta::Regex> {
+    let captures = if grouped { WhichCaptures::All } else { WhichCaptures::Implicit };
+    meta::Builder::new()
+        .configure(
+            meta::Config::new()
+                .which_captures(captures)
+                .nfa_size_limit(Some(REGEX_PATTERN_LIMIT_BYTES))
+                .hybrid_cache_capacity(REGEX_CACHE_LIMIT_BYTES),
+        )
+        .build_from_hir(hir)
+        .map_err(|e| match e.size_limit() {
+            Some(limit) => cannot_be_used(
+                pattern,
+                format!(
+                    "it compiles to more than {} MiB, the limit for one pattern; a Unicode class \
+                     repeated many times, such as \\p{{L}}{{100}}, is the usual cause, and an ASCII \
+                     class such as [A-Za-z0-9_] or a smaller count compiles far smaller",
+                    limit >> 20
+                ),
+            ),
+            None => cannot_be_used(pattern, e.to_string()),
+        })
+}
+
+fn cannot_be_used(pattern: &str, reason: String) -> Error {
+    Error::InvalidQuery(format!("$regex pattern {pattern:?} cannot be used: {reason}"))
+}
+
+/// The pattern under its flags, as the engine compiles it: its classes rewritten
+/// ([`ascii_classes`]) and its flags in it.
+fn parse(pattern: &str, options: &str, stored: bool) -> Result<Hir> {
     let mut parser = ast::parse::ParserBuilder::new();
     let mut translator = hir::translate::TranslatorBuilder::new();
     for flag in options.chars() {
@@ -351,9 +621,7 @@ fn build_regex(pattern: &str, options: &str, stored: bool) -> Result<meta::Regex
             other => return Err(unknown_regex_flag(other)),
         }
     }
-    let cannot_be_used = |reason: String| {
-        Error::InvalidQuery(format!("$regex pattern {pattern:?} cannot be used: {reason}"))
-    };
+    let cannot_be_used = |reason: String| cannot_be_used(pattern, reason);
     // The engine's message is a multi-line rendering of the pattern with a caret
     // under the fault. The reason is its last line.
     let last_line = |e: regex_syntax::Error| {
@@ -364,26 +632,10 @@ fn build_regex(pattern: &str, options: &str, stored: bool) -> Result<meta::Regex
         .parse(pattern)
         .map_err(|e| cannot_be_used(last_line(regex_syntax::Error::from(e))))?;
     let ast = ascii_classes(parsed, stored).map_err(cannot_be_used)?;
-    let hir = translator
+    translator
         .build()
         .translate(pattern, &ast)
-        .map_err(|e| cannot_be_used(last_line(regex_syntax::Error::from(e))))?;
-    meta::Builder::new()
-        .configure(
-            meta::Config::new()
-                .nfa_size_limit(Some(REGEX_PATTERN_LIMIT_BYTES))
-                .hybrid_cache_capacity(REGEX_CACHE_LIMIT_BYTES),
-        )
-        .build_from_hir(&hir)
-        .map_err(|e| match e.size_limit() {
-            Some(limit) => cannot_be_used(format!(
-                "it compiles to more than {} MiB, the limit for one pattern; a Unicode class \
-                 repeated many times, such as \\p{{L}}{{100}}, is the usual cause, and an ASCII \
-                 class such as [A-Za-z0-9_] or a smaller count compiles far smaller",
-                limit >> 20
-            )),
-            None => cannot_be_used(e.to_string()),
-        })
+        .map_err(|e| cannot_be_used(last_line(regex_syntax::Error::from(e))))
 }
 
 /// What `\d`, `\w`, `\s` and the word boundaries `\b` and `\B` mean in a
@@ -540,13 +792,14 @@ mod tests {
     use super::*;
 
     fn matches(pattern: &str, options: &str, text: &str) -> bool {
-        RegexPattern::new(pattern, options).expect("pattern compiles").is_match(text)
+        RegexPattern::new(pattern, options).expect("pattern compiles").is_match(text).unwrap()
     }
 
     fn found(pattern: &str, text: &str) -> Vec<(usize, usize)> {
         RegexPattern::new(pattern, "")
             .expect("pattern compiles")
             .find_all(text)
+            .unwrap()
             .iter()
             .map(|m| (m.start, m.end))
             .collect()
@@ -657,8 +910,8 @@ mod tests {
     #[test]
     fn a_stored_pattern_with_one_still_loads_as_a_nested_repetition() {
         let p = RegexPattern::new_stored("a*+a", "").unwrap();
-        assert!(p.is_match("aa"));
-        assert!(RegexPattern::new_stored("a++", "").unwrap().is_match("aa"));
+        assert!(p.is_match("aa").unwrap());
+        assert!(RegexPattern::new_stored("a++", "").unwrap().is_match("aa").unwrap());
         // Nothing else is let through.
         assert!(RegexPattern::new_stored("(", "").is_err());
         assert!(RegexPattern::new_stored(r"(a)\1", "").is_err());
@@ -694,11 +947,11 @@ mod tests {
         let mut seen = 0;
         let out = p.try_for_each_match("aaaa", |_| {
             seen += 1;
-            if seen == 2 { Err("stop") } else { Ok(()) }
+            if seen == 2 { Err(Error::Limit("stop".into())) } else { Ok(()) }
         });
-        assert_eq!(out, Err("stop"));
+        assert!(matches!(out, Err(Error::Limit(why)) if why == "stop"));
         assert_eq!(seen, 2);
-        assert_eq!(p.first_match("xxa").map(|m| m.start), Some(2));
-        assert_eq!(p.first_match("xxx"), None);
+        assert_eq!(p.first_match("xxa").unwrap().map(|m| m.start), Some(2));
+        assert_eq!(p.first_match("xxx").unwrap(), None);
     }
 }

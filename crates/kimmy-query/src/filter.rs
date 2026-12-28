@@ -6,10 +6,10 @@
 //! optimisation — it is the shared representation.
 
 use bson::{Bson, Document};
-use kimmy_core::matching::{self, any_element};
+use kimmy_core::matching::{self, Listed, any_element};
 use kimmy_core::path::Walk;
-use kimmy_core::{Error, Result};
-use std::cell::RefCell;
+use kimmy_core::{Error, Result, deadline};
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -336,8 +336,8 @@ pub enum Condition {
     Gte(Bson),
     Lt(Bson),
     Lte(Bson),
-    In(Vec<Bson>),
-    Nin(Vec<Bson>),
+    In(Listed),
+    Nin(Listed),
     /// An `$in` that holds at least one regular expression: the field, or an element of it,
     /// equals one of the values or matches one of the patterns. A `$nin` of such a list is
     /// this under `Not`. Never answered from an index: the planner reads only `In`.
@@ -349,7 +349,7 @@ pub enum Condition {
     /// `$all` of values: the `$and` of an equality on the path for each, so each is held by
     /// the field as `$eq` reads it (the field, or an element of it, equals it; a missing field
     /// equals `null`), and the members may be held by different values of the path.
-    All(Vec<Bson>),
+    All(Listed),
     /// An `$all` that holds at least one regular expression: every value is present, as for
     /// [`Condition::All`], and every pattern matches a string the field holds (or an element
     /// of it), each as a clause of its own. Never answered from an index.
@@ -377,7 +377,7 @@ pub enum Condition {
 /// values: a value is compared, a pattern is matched against strings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Members {
-    pub values: Vec<Bson>,
+    pub values: Listed,
     pub patterns: Vec<RegexPattern>,
 }
 
@@ -792,9 +792,9 @@ fn parse_condition(
             refuse_nested_operators("in", &list)?;
             let (values, patterns) = split_members(list)?;
             if patterns.is_empty() {
-                Condition::In(values)
+                Condition::In(values.into())
             } else {
-                Condition::InPatterns(Members { values, patterns })
+                Condition::InPatterns(Members { values: values.into(), patterns })
             }
         }
         // The exact complement of `$in`: a field that is missing or null is in it, unless
@@ -804,9 +804,12 @@ fn parse_condition(
             refuse_nested_operators("nin", &list)?;
             let (values, patterns) = split_members(list)?;
             if patterns.is_empty() {
-                Condition::Nin(values)
+                Condition::Nin(values.into())
             } else {
-                Condition::Not(Box::new(Condition::InPatterns(Members { values, patterns })))
+                Condition::Not(Box::new(Condition::InPatterns(Members {
+                    values: values.into(),
+                    patterns,
+                })))
             }
         }
         "all" => {
@@ -817,7 +820,7 @@ fn parse_condition(
             // An empty list matches no document, not every one that holds an array
             // (q7s2r.out r0067): an `$in` of nothing, which is the same condition.
             if list.is_empty() {
-                return Ok(Condition::In(Vec::new()));
+                return Ok(Condition::In(Vec::new().into()));
             }
             // `$all` is a list of values to be equal to, never of operators: `{$eq: 1}` there
             // is no condition on the field, and the reference refuses it (q7s3a0021,
@@ -828,9 +831,9 @@ fn parse_condition(
             }
             let (values, patterns) = split_members(list)?;
             if patterns.is_empty() {
-                Condition::All(values)
+                Condition::All(values.into())
             } else {
-                Condition::AllPatterns(Members { values, patterns })
+                Condition::AllPatterns(Members { values: values.into(), patterns })
             }
         }
         // `$exists` reads its argument the way an expression reads a
@@ -1312,7 +1315,14 @@ fn parse_type_arg(arg: &Bson) -> Result<Vec<String>> {
             Err(Error::InvalidQuery("$type requires at least one alias or type code".into()))
         }
         Bson::Array(items) => {
-            Ok(items.iter().map(one).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+            // Each type once: a value is asked about each name in the list.
+            let mut names = Vec::new();
+            for name in items.iter().map(one).collect::<Result<Vec<_>>>()?.into_iter().flatten() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Ok(names)
         }
         other => one(other),
     }
@@ -1622,6 +1632,7 @@ fn element_satisfies(condition: &Condition, item: &Bson, rest: &str) -> Result<b
 /// for the conditions that are about elements: what [`condition_matches`]
 /// decides for that element when it tests the array's elements one by one.
 fn item_holds(condition: &Condition, item: &Bson) -> Result<bool> {
+    charge(1)?;
     Ok(match condition {
         Condition::Eq(expected) => matching::value_equals(item, expected),
         Condition::Gt(bound) => matching::value_compares(item, bound, &[Ordering::Greater]),
@@ -1632,13 +1643,12 @@ fn item_holds(condition: &Condition, item: &Bson) -> Result<bool> {
         Condition::Lte(bound) => {
             matching::value_compares(item, bound, &[Ordering::Less, Ordering::Equal])
         }
-        Condition::In(options) => options.iter().any(|o| matching::value_equals(item, o)),
+        Condition::In(options) => options.has(item),
         Condition::InPatterns(members) => {
-            members.values.iter().any(|o| matching::value_equals(item, o))
-                || members.patterns.iter().any(|re| regex_holds(re, item))
+            members.values.has(item) || any_of(&members.patterns, |re| regex_holds(re, item))?
         }
         Condition::Type(names) => type_holds(names, item),
-        Condition::Regex(re) => regex_holds(re, item),
+        Condition::Regex(re) => regex_holds(re, item)?,
         Condition::Mod { divisor, remainder } => mod_holds(*divisor, *remainder, item),
         Condition::Bits { test, mask } => bits_holds(*test, *mask, item),
         // An element is a value: with nothing of the path below it, it is there.
@@ -1733,12 +1743,29 @@ fn condition_has_expr(condition: &Condition) -> bool {
     }
 }
 
+/// Count `n` clauses read or values compared toward the deadline, some tens at a time: a filter of
+/// a few clauses on a few values does not look at the clock.
+fn charge(n: usize) -> Result<()> {
+    const AT_ONCE: usize = 64;
+    thread_local! {
+        static OWED: Cell<usize> = const { Cell::new(0) };
+    }
+    let owed = OWED.get().saturating_add(n);
+    OWED.set(if owed < AT_ONCE { owed } else { 0 });
+    if owed < AT_ONCE { Ok(()) } else { deadline::tick_n(owed) }
+}
+
 // `all_of` and `any_of` are the expression language's own `$and` and `$or`
 // (`expr::all_of`), so a filter clause and an argument inside one `$expr` read
 // an error by the same truth table (ADR-206, ADR-211). Each list reaches them
 // in the order the parser left it in: cheap first, the clauses that can fail
 // still in the order written.
+//
+// Each clause is counted toward the deadline where it is read, and a condition with the values it
+// is made on (`charge`): the work of a filter is its clauses times those, and a small filter of a
+// thousand clauses over an array of a million elements is minutes of it.
 fn evaluate(filter: &Filter, doc: &Document, vars: &[expr::Binding<'_>]) -> Result<bool> {
+    charge(1)?;
     match filter {
         Filter::AlwaysTrue => Ok(true),
         Filter::And(branches) => all_of(branches, |f| evaluate(f, doc, vars)),
@@ -1749,7 +1776,7 @@ fn evaluate(filter: &Filter, doc: &Document, vars: &[expr::Binding<'_>]) -> Resu
             all_of(conditions, |c| condition_matches(c, &values, vars))
         }
         Filter::Expr(e) => expr_matches(e, doc, vars),
-        Filter::JsonSchema(schema) => Ok(schema.is_valid(doc)),
+        Filter::JsonSchema(schema) => schema.check(doc),
         Filter::SampleRate(rate) => Ok(expr::random_draw() < *rate),
     }
 }
@@ -1806,14 +1833,14 @@ fn type_holds(names: &[String], value: &Bson) -> bool {
 /// condition): a string that matches the pattern, or a stored regex value of the same
 /// pattern and flags, compared as the reference compares them: the pattern text equal and the
 /// flag strings equal **as written** (`mi` is not `im`). Any other type does not match.
-fn regex_holds(re: &RegexPattern, value: &Bson) -> bool {
-    match value {
-        Bson::String(s) => re.is_match(s),
+fn regex_holds(re: &RegexPattern, value: &Bson) -> Result<bool> {
+    Ok(match value {
+        Bson::String(s) => re.is_match(s)?,
         Bson::RegularExpression(stored) => {
             stored.pattern.as_str() == re.pattern() && stored.options.as_str() == re.options()
         }
         _ => false,
-    }
+    })
 }
 
 /// `$mod` on one value, numeric only. The value is truncated to an integer
@@ -1850,12 +1877,14 @@ fn bits_holds(test: BitTest, mask: u64, value: &Bson) -> bool {
 /// Evaluate one condition against the values found at a path.
 ///
 /// `values` is empty when the path is absent, which several operators treat
-/// specially. Only `$elemMatch` can fail, through a `$expr` in its body.
+/// specially. Only `$elemMatch` can fail for what the document holds, through a `$expr` in its
+/// body; any condition can end at the deadline.
 fn condition_matches(
     condition: &Condition,
     values: &Walk<'_>,
     vars: &[expr::Binding<'_>],
 ) -> Result<bool> {
+    charge(1 + values.reach())?;
     Ok(match condition {
         // The operators a partial filter may also carry are evaluated in
         // `kimmy_core::matching`, once, for both (ADR-181).
@@ -1872,16 +1901,16 @@ fn condition_matches(
             matching::compares(values, bound, &[Ordering::Less, Ordering::Equal])
         }
 
-        Condition::In(options) => options.iter().any(|option| matching::equals(values, option)),
-        Condition::Nin(options) => !options.iter().any(|option| matching::equals(values, option)),
+        Condition::In(options) => options.any_equals(values),
+        Condition::Nin(options) => !options.any_equals(values),
         Condition::InPatterns(members) => {
-            members.values.iter().any(|option| matching::equals(values, option))
-                || members.patterns.iter().any(|re| any_element(values, |v| regex_holds(re, v)))
+            members.values.any_equals(values)
+                || any_of(&members.patterns, |re| values.try_any(|v| regex_holds(re, v)))?
         }
 
         Condition::Type(names) => any_element(values, |v| type_holds(names, v)),
 
-        Condition::Regex(re) => any_element(values, |v| regex_holds(re, v)),
+        Condition::Regex(re) => values.try_any(|v| regex_holds(re, v))?,
 
         // Array-shaped operators inspect the array itself rather than its
         // elements, so they must not go through `any_element`.
@@ -1893,10 +1922,10 @@ fn condition_matches(
         // `$all` is the `$and` of one equality per member, each as `$eq` reads it on the path
         // (q7s3a0001 to a0035, q7s3b0140 to b0154): the members may be held by different
         // values, `arr.a` over `[{a: 1}, {a: 2}]`, and a missing field holds `null`.
-        Condition::All(required) => required.iter().all(|needle| matching::equals(values, needle)),
+        Condition::All(required) => required.all_equal(values),
         Condition::AllPatterns(members) => {
-            members.values.iter().all(|needle| matching::equals(values, needle))
-                && members.patterns.iter().all(|re| any_element(values, |v| regex_holds(re, v)))
+            members.values.all_equal(values)
+                && all_of(&members.patterns, |re| values.try_any(|v| regex_holds(re, v)))?
         }
 
         Condition::ElemMatch(inner) => {
@@ -1998,6 +2027,7 @@ fn evaluate_positions(
     members: &[Bson],
     vars: &[expr::Binding<'_>],
 ) -> Result<bool> {
+    charge(1)?;
     match filter {
         Filter::AlwaysTrue => Ok(true),
         Filter::And(branches) => all_of(branches, |f| evaluate_positions(f, members, vars)),
@@ -2050,6 +2080,7 @@ pub fn matches_element(
 }
 
 fn element_matches(filter: &Filter, identifier: &str, element: &Bson) -> Result<bool> {
+    charge(1)?;
     match filter {
         Filter::AlwaysTrue => Ok(true),
         Filter::And(branches) => all_of(branches, |f| element_matches(f, identifier, element)),
@@ -2075,9 +2106,10 @@ fn element_matches(filter: &Filter, identifier: &str, element: &Bson) -> Result<
             e.eval_in(&expr::Scope::with_bindings(&root, &bindings)).map(|v| expr::truthy(&v))
         }
         // A schema describes a document; any other element satisfies none.
-        Filter::JsonSchema(schema) => {
-            Ok(matches!(element, Bson::Document(d) if schema.is_valid(d)))
-        }
+        Filter::JsonSchema(schema) => match element {
+            Bson::Document(d) => schema.check(d),
+            _ => Ok(false),
+        },
         // Refused when an `arrayFilters` entry is parsed, so never reached.
         Filter::SampleRate(_) => Ok(false),
     }
@@ -2170,6 +2202,7 @@ pub fn matches_pull_element(filter: &Filter, element: &Bson) -> Result<bool> {
 }
 
 fn pull_element_matches(filter: &Filter, element: &Bson) -> Result<bool> {
+    charge(1)?;
     fn condition(c: &Condition, element: &Bson) -> Result<bool> {
         match c {
             // An array element is searched for a member that satisfies the body. A
@@ -2208,6 +2241,7 @@ fn matches_scalar_against(
     vars: &[expr::Binding<'_>],
     opaque: bool,
 ) -> Result<bool> {
+    charge(1)?;
     match filter {
         Filter::AlwaysTrue => Ok(true),
         Filter::And(branches) => {
@@ -2265,10 +2299,8 @@ fn element_condition(
         | Condition::Mod { .. }
         | Condition::Bits { .. } => item_holds(condition, element)?,
         Condition::Ne(expected) => !matching::value_equals(element, expected),
-        Condition::Nin(options) => !options.iter().any(|o| matching::value_equals(element, o)),
-        Condition::All(required) => {
-            required.iter().all(|needle| matching::value_equals(element, needle))
-        }
+        Condition::Nin(options) => !options.has(element),
+        Condition::All(required) => required.all_value_equal(element),
         Condition::Not(inner) => !element_condition(inner, element, vars)?,
         Condition::Both(a, b) => {
             all_of(&[a.as_ref(), b.as_ref()], |c| element_condition(c, element, vars))?
@@ -3149,7 +3181,9 @@ mod tests {
         );
         // A clone shares the compiled program and still matches.
         let cloned = re("^a", "i").clone();
-        assert!(cloned.is_match("AB") && cloned.pattern() == "^a" && cloned.options() == "i");
+        assert!(
+            cloned.is_match("AB").unwrap() && cloned.pattern() == "^a" && cloned.options() == "i"
+        );
         // The debug form names the pattern and flags, not the program.
         assert_eq!(
             format!("{:?}", re("^a", "i")),

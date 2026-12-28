@@ -3,9 +3,12 @@
 //! One function, so that every caller that builds the document an upsert
 //! inserts reads a filter the same way.
 
+use std::collections::BTreeSet;
+
 use bson::{Bson, Document};
 
 use crate::filter::{Condition, Filter, filter_has_expr};
+use crate::shape::{conflicts_with, goes_through};
 
 /// The value a condition on a path pins that path to, if it pins one: an `$eq`,
 /// a `$in` of exactly one value, or an `$all` of exactly one value. A `$in` of
@@ -22,11 +25,11 @@ use crate::filter::{Condition, Filter, filter_has_expr};
 fn pinned(condition: &Condition) -> Option<&Bson> {
     match condition {
         Condition::Eq(value) => Some(value),
-        Condition::In(values) | Condition::All(values) => match values.as_slice() {
+        Condition::In(values) | Condition::All(values) => match &**values {
             [only] => Some(only),
             _ => None,
         },
-        Condition::AllPatterns(members) => match members.values.as_slice() {
+        Condition::AllPatterns(members) => match &*members.values {
             [only] => Some(only),
             _ => None,
         },
@@ -65,19 +68,34 @@ pub fn implied_equalities(
     if filter_has_expr(filter) {
         return Err("$expr is not allowed in the query predicate for an upsert".into());
     }
-    seed_from(filter, out, claimed)
+    let mut paths: Vec<&str> = claimed.iter().map(String::as_str).collect();
+    let mut taken: BTreeSet<&str> = paths.iter().copied().collect();
+    seed_from(filter, out, &mut paths, &mut taken)?;
+    let seeded: Vec<String> = paths[claimed.len()..].iter().map(ToString::to_string).collect();
+    // The levels a dotted key creates are sorted, at every depth; a document given as the value
+    // of a key is not.
+    crate::path::sort_levels_through(out, seeded.iter().map(String::as_str));
+    claimed.extend(seeded);
+    Ok(())
 }
 
-fn seed_from(filter: &Filter, out: &mut Document, claimed: &mut Vec<String>) -> Result<(), String> {
+/// `paths` holds the paths seeded so far, in the order of the filter, and `taken` the same ones to
+/// look a path up in.
+fn seed_from<'a>(
+    filter: &'a Filter,
+    out: &mut Document,
+    paths: &mut Vec<&'a str>,
+    taken: &mut BTreeSet<&'a str>,
+) -> Result<(), String> {
     match filter {
         Filter::And(branches) => {
             for branch in branches {
-                seed_from(branch, out, claimed)?;
+                seed_from(branch, out, paths, taken)?;
             }
         }
         Filter::Or(branches) => {
             if let [only] = &branches[..] {
-                seed_from(only, out, claimed)?;
+                seed_from(only, out, paths, taken)?;
             }
         }
         Filter::Field { path, conditions } => {
@@ -96,35 +114,39 @@ fn seed_from(filter: &Filter, out: &mut Document, claimed: &mut Vec<String>) -> 
                 kimmy_core::limits::check_path_names(path).map_err(|why| {
                     format!("cannot infer the fields an upsert seeds from the filter: {why}")
                 })?;
-                for taken in claimed.iter() {
-                    let inside = |outer: &str, inner: &str| {
-                        inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'))
-                    };
-                    if taken == path {
-                        return Err(format!(
-                            "cannot infer the fields an upsert seeds from the filter: path \
-                             '{path}' is matched twice"
-                        ));
-                    }
-                    if inside(taken, path) || inside(path, taken) {
-                        let (long, short) =
-                            if taken.len() > path.len() { (taken, path) } else { (path, taken) };
-                        return Err(format!(
-                            "cannot infer the fields an upsert seeds from the filter: both \
-                             paths '{long}' and '{short}' are matched"
-                        ));
-                    }
+                if taken.contains(path.as_str()) || conflicts_with(taken, path) {
+                    return Err(refusal(paths, path));
                 }
-                claimed.push(path.clone());
+                paths.push(path);
+                taken.insert(path);
                 // Dotted paths go through `path::set` so `{"a.b": 1}`
                 // seeds a nested document rather than a literal key.
                 let _ = crate::path::set(out, path, value.clone());
-                // The levels a dotted key creates are sorted, at every
-                // depth; a document given as the value of a key is not.
-                crate::path::sort_levels_through(out, path);
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Why `path` cannot be seeded with `paths`, one of which it is, or is inside of, or is inside it:
+/// the first of them is named.
+fn refusal(paths: &[&str], path: &str) -> String {
+    let met = paths
+        .iter()
+        .find(|&&taken| taken == path || goes_through(path, taken) || goes_through(taken, path));
+    match met {
+        Some(&taken) if taken != path => {
+            let (long, short) =
+                if taken.len() > path.len() { (taken, path) } else { (path, taken) };
+            format!(
+                "cannot infer the fields an upsert seeds from the filter: both paths '{long}' and \
+                 '{short}' are matched"
+            )
+        }
+        _ => format!(
+            "cannot infer the fields an upsert seeds from the filter: path '{path}' is matched \
+             twice"
+        ),
+    }
 }

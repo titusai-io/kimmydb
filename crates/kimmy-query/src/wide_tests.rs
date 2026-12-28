@@ -130,7 +130,7 @@ proptest! {
         let mark = Bson::Document(doc! { "marked": 1.5 });
         let writing = Writing::at(&doc, &name);
         let after = writing.admit("it", document_bytes(&doc), extent(&mark), usize::MAX).unwrap();
-        write_stage_path(&mut doc, &name, Some(mark.clone()));
+        write_stage_path(&mut doc, &name, mark.clone());
         prop_assert_eq!(after, document_bytes(&doc), "{} in {}", name, doc);
         let (deepest, places) = marks(&Bson::Document(doc.clone()), &mark, 0);
         prop_assert_eq!(places, writing.places, "{} in {}", name, doc);

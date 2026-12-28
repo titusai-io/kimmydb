@@ -31,13 +31,12 @@ pub fn oldest_counted_cell(state: &MergeState, paths: &[String]) -> Option<Hlc> 
     let fields: Vec<Vec<&str>> =
         paths.iter().map(|path| kimmy_core::path::segments(path)).collect();
     let counted = |path: &Path| {
-        let cell = path.segments();
-        if cell.len() == 1 && cell[0] == "_id" {
+        if is_the_id(path) {
             return false;
         }
         // `zip` ends with the shorter: prefix, equal or extension are one test.
         fields.is_empty()
-            || fields.iter().any(|field| cell.iter().zip(field).all(|(c, f)| c.as_str() == *f))
+            || fields.iter().any(|field| path.names().zip(field).all(|(c, f)| c == *f))
     };
     let registers = state
         .regs
@@ -211,8 +210,7 @@ impl DocumentLifeState {
 }
 
 fn is_the_id(path: &Path) -> bool {
-    let cell = path.segments();
-    cell.len() == 1 && cell[0] == "_id"
+    path.names().eq(["_id"])
 }
 
 /// What a vector made from `state`, a `field` record's, over `paths` carries as its `source_oldest`:

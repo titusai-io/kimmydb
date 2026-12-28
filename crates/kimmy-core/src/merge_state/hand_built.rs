@@ -95,7 +95,7 @@ fn path(segs: &[&str]) -> Path {
 
 /// Is this one of the odd paths: an empty segment, `_`, or a dot inside a segment?
 fn is_odd(p: &Path) -> bool {
-    p.segments().iter().any(|s| s.is_empty() || s == "_" || s.contains('.'))
+    p.names().any(|s| s.is_empty() || s == "_" || s.contains('.'))
 }
 
 fn wid(k: u8) -> WriterId {

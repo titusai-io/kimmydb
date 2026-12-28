@@ -343,10 +343,11 @@ pub fn parse_and_validate_response(
     let parsed: serde_json::Value = serde_json::from_str(candidate)
         .map_err(|e| ValidationOutcome::SchemaFailure(format!("invalid JSON: {e}")))?;
     let doc = plain_json_to_document(&parsed).map_err(ValidationOutcome::SchemaFailure)?;
-    if let Some(reason) = schema.explain_failure(&doc) {
-        return Err(ValidationOutcome::SchemaFailure(reason));
+    match schema.failure(&doc) {
+        Ok(None) => Ok(Bson::Document(doc)),
+        Ok(Some(reason)) => Err(ValidationOutcome::SchemaFailure(reason)),
+        Err(stopped) => Err(ValidationOutcome::SchemaFailure(stopped.to_string())),
     }
-    Ok(Bson::Document(doc))
 }
 
 #[derive(Debug)]

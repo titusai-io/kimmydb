@@ -810,8 +810,8 @@ fn regex_find_all_is_bounded_by_the_bytes_of_its_answer() {
     // The count is the BSON size of each element of the answer's array.
     let text = "éa🙂bc";
     for (pattern, index) in [("a", 0usize), ("(a)(x)?(🙂)", 9), ("b|c", 123), ("", 1000)] {
-        let p = RegexPattern::new(pattern, "").unwrap();
-        for m in p.find_all(text) {
+        let p = RegexPattern::with_groups(pattern, "").unwrap();
+        for m in p.find_all(text).unwrap() {
             let doc = match_document(text, &m, 0);
             let Bson::Document(doc) = doc else { panic!("a document") };
             let element =
@@ -820,8 +820,8 @@ fn regex_find_all_is_bounded_by_the_bytes_of_its_answer() {
         }
     }
 
-    let p = RegexPattern::new("a", "").unwrap();
-    let one = match_bytes("a", &p.find_all("a")[0], 0);
+    let p = RegexPattern::with_groups("a", "").unwrap();
+    let one = match_bytes("a", &p.find_all("a").unwrap()[0], 0);
     let refusal = |text: &str, max: usize| match find_all_documents(&p, text, max) {
         Err(Error::ValueTooLarge { bytes, max: m, .. }) if m == max => bytes,
         other => panic!("expected ValueTooLarge, got {other:?}"),

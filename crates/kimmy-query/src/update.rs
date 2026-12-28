@@ -9,15 +9,16 @@ use kimmy_core::cmp::canonical_cmp;
 use kimmy_core::decimal::arith;
 use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
 use kimmy_core::limits::MAX_DOCUMENT_BYTES;
-use kimmy_core::{DocId, Error, Result};
+use kimmy_core::matching::Listed;
+use kimmy_core::{DocId, Error, Result, deadline};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use crate::aggregate::group_key;
 use crate::expr::{Expr, Holding};
 use crate::filter::{self, ArrayPosition, Filter, type_name_of as type_name};
-use crate::path;
-use crate::shape::{self, SortKey};
+use crate::path::{self, FEW_REMOVALS};
+use crate::shape::{self, SortKey, goes_through};
 use crate::update_pipeline::UpdatePipeline;
 use crate::update_places::{Places, places_of};
 
@@ -82,7 +83,7 @@ pub enum OpKind {
     /// document naming fields; see [`parse_pull`]).
     PullQuery(Filter),
     /// Remove every element equal to any of these values.
-    PullAll(Vec<Bson>),
+    PullAll(Listed),
     /// Remove the first (`-1`) or last (`1`) element.
     Pop(i32),
     Rename(String),
@@ -90,6 +91,11 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// Whether the operator can take a field out of the document.
+    fn removes(&self) -> bool {
+        matches!(self, OpKind::Unset | OpKind::Rename(_))
+    }
+
     /// The operator's name as it appears in an update document.
     fn name(&self) -> &'static str {
         match self {
@@ -664,7 +670,7 @@ fn parse_op(op: &str, arg: &Bson) -> Result<OpKind> {
         },
         "pull" => parse_pull(arg)?,
         "pullAll" => match arg {
-            Bson::Array(values) => OpKind::PullAll(values.clone()),
+            Bson::Array(values) => OpKind::PullAll(values.clone().into()),
             _ => return Err(Error::InvalidUpdate("$pullAll requires an array of values".into())),
         },
         "pop" => match arg {
@@ -1085,6 +1091,10 @@ fn apply_update_at(
 
     // Then `$setOnInsert`, only for an inserted document, and everything else.
     let mut made = Made::default();
+    // Few fields are taken out one by one, many of them together (`path::Removals`).
+    if operations.iter().filter(|op| applies(op) && op.kind.removes()).count() > FEW_REMOVALS {
+        made.removals = Some(path::Removals::default());
+    }
     let on_insert = |op: &Operation| matches!(op.kind, OpKind::SetOnInsert(_));
     let passes: [&dyn Fn(&Operation) -> bool; 2] = [&on_insert, &|op| !on_insert(op)];
     for pass in passes {
@@ -1092,11 +1102,13 @@ fn apply_update_at(
             if !applies(op) || !pass(op) {
                 continue;
             }
+            made.settle_removals_before(op, doc)?;
             // One value written to many places is as large as it is written often.
             made.repeated = has_positional(&op.path);
             places.each(&before, at, &mut |path| apply_one(op, path, doc, now_ms, &mut made))?;
         }
     }
+    made.settle_removals(doc)?;
     path::settle_created(doc, &made.created);
     if names_id {
         settle_inserted_id(doc, seeded_id)?;
@@ -1165,6 +1177,15 @@ struct Made {
     held: Holding,
     /// Whether the operation being applied has a positional path.
     repeated: bool,
+    /// The fields the operations of one operator remove, if the update removes many: taken out
+    /// before an operation of another operator is applied, so that it reads the document as if
+    /// each had gone at its turn. The operations of `$unset` read nothing. Those of `$rename` read
+    /// their own two places, which no other operation of the update writes to, and the ways to them
+    /// through documents, and show in a refusal only a value that is no document and has none renamed
+    /// out of it. The two places of one `$rename` can meet, and then its field is not one to take out
+    /// (see [`Made::rename`]).
+    removals: Option<path::Removals>,
+    removing: Option<std::mem::Discriminant<OpKind>>,
 }
 
 /// What a key that an update created takes at the most, its name aside: a document made for it,
@@ -1184,6 +1205,52 @@ impl Made {
         path::set_checked(doc, path, value, &mut self.created).map_err(Error::InvalidUpdate)?;
         // A position past the end of an array fills it with nulls up to there.
         self.check()
+    }
+
+    /// Move `value`, which is at `from`, to `to`: it is taken out first, and then written.
+    ///
+    /// The parser lets the two places be one, or one inside the other, and a collection whose
+    /// documents are merged whole takes that. Then what is written is where the source was, so the
+    /// source cannot be taken out later.
+    fn rename(&mut self, doc: &mut Document, from: &str, to: &str, value: Bson) -> Result<()> {
+        match &mut self.removals {
+            None => {
+                path::unset_checked(doc, from);
+            }
+            // It goes with all that is at the target.
+            Some(_) if goes_through(from, to) => {}
+            Some(removals) if from != to && !goes_through(to, from) => removals.unset(doc, from)?,
+            Some(removals) => {
+                // What a value counts for is that of a positional path, which no `$rename` has.
+                debug_assert!(!self.repeated);
+                removals.move_inside(doc, from, to, value, &mut self.created)?;
+                return self.check();
+            }
+        }
+        self.set(doc, to, value)
+    }
+
+    fn remove(&mut self, doc: &mut Document, path: &str) -> Result<()> {
+        match &mut self.removals {
+            Some(removals) => removals.unset(doc, path),
+            None => {
+                path::unset_checked(doc, path);
+                Ok(())
+            }
+        }
+    }
+
+    fn settle_removals_before(&mut self, op: &Operation, doc: &mut Document) -> Result<()> {
+        let operator = Some(std::mem::discriminant(&op.kind));
+        if self.removing != operator {
+            self.settle_removals(doc)?;
+            self.removing = operator;
+        }
+        Ok(())
+    }
+
+    fn settle_removals(&mut self, doc: &mut Document) -> Result<()> {
+        self.removals.as_mut().map_or(Ok(()), |removals| removals.settle(doc))
     }
 
     fn check(&mut self) -> Result<()> {
@@ -1239,9 +1306,7 @@ fn apply_one(
         // Reached only from `apply_on_insert`, which is what makes it a set.
         OpKind::Set(value) | OpKind::SetOnInsert(value) => set(doc, value.clone())?,
 
-        OpKind::Unset => {
-            path::unset_checked(doc, path);
-        }
+        OpKind::Unset => made.remove(doc, path)?,
 
         OpKind::Inc(delta) => {
             // An absent field takes the operand as it is, so `$inc` on a new counter
@@ -1341,6 +1406,7 @@ fn apply_one(
             // is, because the caller believes the field is an array and it is not.
             let items = pull_target(current, "$pull", path)?;
             let Some(items) = items else { return Ok(()) };
+            deadline::tick_n(items.len())?;
             let kept: Vec<Bson> = items
                 .into_iter()
                 .filter(|item| canonical_cmp(item, value) != Ordering::Equal)
@@ -1376,12 +1442,9 @@ fn apply_one(
             // field is a no-op; pulling from a scalar is an error, because the
             // caller believes the field is an array and it is not.
             let Some(items) = pull_target(current, "$pullAll", path)? else { return Ok(()) };
-            let kept: Vec<Bson> = items
-                .into_iter()
-                .filter(|item| {
-                    !values.iter().any(|value| canonical_cmp(item, value) == Ordering::Equal)
-                })
-                .collect();
+            deadline::tick_n(items.len())?;
+            let kept: Vec<Bson> =
+                items.into_iter().filter(|item| !values.has_canonical(item)).collect();
             set(doc, Bson::Array(kept))?;
         }
 
@@ -1451,8 +1514,7 @@ fn apply_one(
                         )));
                     }
                 }
-                path::unset_checked(doc, path);
-                made.set(doc, target, value)?;
+                made.rename(doc, path, target, value)?;
             }
         }
 

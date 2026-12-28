@@ -469,8 +469,12 @@ fn a_find_that_ends_early_or_fails_gives_its_keys_back() {
 #[test]
 fn a_find_over_a_range_is_cut_at_the_deadline_and_the_walk_ticks_for_each_entry() {
     let (small, big) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The filter's looks are its own, one for every 64 clauses and values it reads, counted on
+    // from document to document. A document costs it six: the `$and`, the two fields, the two
+    // conditions, and the one value of `t`. 32 documents are 192, three looks exactly, so a
+    // multiple of 32 leaves nothing over for the run that comes next.
     let (a, b) =
-        (indexed(&small, 100, 64 << 20, 64 << 20), indexed(&big, 1_100, 64 << 20, 64 << 20));
+        (indexed(&small, 96, 64 << 20, 64 << 20), indexed(&big, 1_120, 64 << 20, 64 << 20));
     // A window over the range, so one pass reads it all and holds its keys.
     let params = || FindParams { limit: Some(10_000), ..rejected(rejecting()) };
     let looks = |state: &SharedState| {
@@ -479,8 +483,9 @@ fn a_find_over_a_range_is_cut_at_the_deadline_and_the_walk_ticks_for_each_entry(
         })
         .1
     };
+    // One for each entry the walk reads, and the filter's.
     let diff = looks(&b) - looks(&a);
-    assert_eq!(diff, 1_000, "{diff} looks for a thousand more entries");
+    assert_eq!(diff, 1_024 + 1_024 * 6 / 64, "{diff} looks for 1,024 more entries");
     let late = in_a_request(Duration::ZERO, || find_of(&b, params()));
     let err = late.unwrap_err();
     assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);

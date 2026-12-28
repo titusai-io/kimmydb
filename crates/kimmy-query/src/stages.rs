@@ -87,20 +87,10 @@ pub(crate) fn parse_unset(value: &Bson) -> Result<Stage> {
             )));
         }
     }
-    for (at, a) in paths.iter().enumerate() {
-        for b in &paths[at + 1..] {
-            let inside = |long: &str, short: &str| {
-                long.len() > short.len()
-                    && long.starts_with(short)
-                    && long.as_bytes()[short.len()] == b'.'
-            };
-            if a == b || inside(a, b) || inside(b, a) {
-                return Err(Error::InvalidQuery(format!(
-                    "$unset names {a:?} and {b:?}, which are the same field or one inside the \
-                     other"
-                )));
-            }
-        }
+    if let Some((a, b)) = shape::first_conflict(&paths, true) {
+        return Err(Error::InvalidQuery(format!(
+            "$unset names {a:?} and {b:?}, which are the same field or one inside the other"
+        )));
     }
     let mut spec = Document::new();
     for path in paths {

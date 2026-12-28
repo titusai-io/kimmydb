@@ -889,7 +889,7 @@ fn eff_of(old: &Doc, path: &Path, n: &Value, out: &mut BTreeMap<Path, Value>) {
             let kept: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
             let gone: Vec<Path> = old
                 .keys()
-                .filter(|q| q.is_below(path) && q.segments().len() == path.segments().len() + 1)
+                .filter(|q| q.is_below(path) && q.depth() == path.depth() + 1)
                 .filter(|q| !kept.contains(q.name()))
                 .cloned()
                 .collect();
@@ -952,7 +952,7 @@ pub fn expected_effects(old: Option<&Doc>, intent: &Intent) -> Expected {
             for (name, v) in doc {
                 eff_of(old, &Path::flat(name).expect("a valid name"), v, &mut out);
             }
-            let tops: Vec<&Path> = old.keys().filter(|q| q.segments().len() == 1).collect();
+            let tops: Vec<&Path> = old.keys().filter(|q| q.depth() == 1).collect();
             for q in tops {
                 if !doc.iter().any(|(name, _)| name == q.name()) {
                     unset_all(old, q, &mut out);

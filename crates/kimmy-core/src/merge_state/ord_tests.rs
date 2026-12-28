@@ -2161,7 +2161,7 @@ fn nested_ordered(m: usize) -> Vec<(String, OrderedValue)> {
 fn the_paths_of_a_document_are_fallible_and_bounded() {
     let ok = OrderedValue::paths(&nested_ordered(100)).unwrap();
     assert_eq!(ok.len(), 100);
-    assert_eq!(ok[99].segments().len(), 100);
+    assert_eq!(ok[99].depth(), 100);
     assert!(OrderedValue::paths(&nested_ordered(101)).is_err());
     assert!(
         OrderedValue::paths(&nested_ordered(5_000)).is_err(),

@@ -62,7 +62,7 @@
 //! form. The plain form is the empty-variables case and is what every caller
 //! outside a sub-pipeline uses.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bson::{Bson, Document};
 use kimmy_core::{Error, Result, path};
@@ -1458,21 +1458,13 @@ pub(crate) fn is_nested_spec(doc: &Document) -> bool {
 fn refuse_conflicting_paths(stage: &str, doc: &Document) -> Result<()> {
     let mut leaves = Vec::new();
     leaf_paths("", doc, &mut leaves);
-    for (at, (a, _)) in leaves.iter().enumerate() {
-        for (b, _) in &leaves[at + 1..] {
-            let inside = |long: &str, short: &str| {
-                long.len() > short.len()
-                    && long.starts_with(short)
-                    && long.as_bytes()[short.len()] == b'.'
-            };
-            if inside(a, b) || inside(b, a) {
-                return Err(Error::InvalidQuery(format!(
-                    "{stage} specification contains two conflicting paths: {a:?} and {b:?}"
-                )));
-            }
-        }
+    let paths: Vec<&str> = leaves.iter().map(|(path, _)| path.as_str()).collect();
+    match shape::first_conflict(&paths, false) {
+        Some((a, b)) => Err(Error::InvalidQuery(format!(
+            "{stage} specification contains two conflicting paths: {a:?} and {b:?}"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `{field: <expression>, ...}` — every value is an expression, and a document with no operator
@@ -2652,18 +2644,23 @@ pub(crate) fn project_doc(
 ) -> Result<Document> {
     // A computed field below a field of the input is written into the shape that field has:
     // each element of an array, and a scalar's place (q7s4g 33, 34, 39).
-    let mut tops: Vec<&str> = Vec::new();
+    let (mut tops, mut noted) = (Vec::new(), HashSet::new());
     let mut source: Option<Document> = None;
+    // The parents gone along: the fields of one are all written into the same shape.
+    let mut along: HashSet<&str> = HashSet::new();
+    // The first name written for each field of the input.
+    let mut named: HashMap<&str, &str> = HashMap::new();
     for (name, _) in computed {
-        let segments: Vec<&str> = name.split('.').collect();
-        let [top, parents @ ..] = segments.as_slice() else { continue };
-        if parents.is_empty() {
-            continue;
-        }
+        let top = name.split_once('.').map_or(name.as_str(), |(top, _)| top);
+        named.entry(top).or_insert(name);
+        let Some((parent, _)) = name.rsplit_once('.') else { continue };
         let working = source.get_or_insert_with(|| doc.clone());
-        if let Some(value) = working.get_mut(*top) {
-            *value = documents_along(value, &parents[..parents.len() - 1]);
-            if !tops.contains(top) {
+        if let Some(value) = working.get_mut(top) {
+            if along.insert(parent) {
+                let segments: Vec<&str> = parent.split('.').skip(1).collect();
+                make_documents_along(value, &segments)?;
+            }
+            if noted.insert(top) {
                 tops.push(top);
             }
         }
@@ -2674,11 +2671,8 @@ pub(crate) fn project_doc(
         if !projected.contains_key(top)
             && let Some(input) = doc.get(top)
         {
-            let name = computed
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .find(|name| name.split('.').next() == Some(top));
-            let parents: Vec<&str> = name.map_or(Vec::new(), |name| name.split('.').collect());
+            let parents: Vec<&str> =
+                named.get(top).map_or(Vec::new(), |name| name.split('.').collect());
             let inner = parents.get(1..parents.len().saturating_sub(1)).unwrap_or(&[]);
             projected.insert(top, shell_along(input, inner));
         }
@@ -2758,7 +2752,11 @@ fn set_computed_within(
     let what = "the document the stage builds";
     let mut size = crate::expr::document_bytes(target);
     let mut held = Holding::default();
+    let mut gone = Gone::default();
     for (name, expr) in computed {
+        if gone.meets(name) {
+            gone.settle(target)?;
+        }
         // The input as a whole is counted without copying it.
         let known = match expr {
             Expr::Var { name: var, path: None } if var == "ROOT" || var == "CURRENT" => {
@@ -2767,6 +2765,7 @@ fn set_computed_within(
             _ => None,
         };
         let writing = Writing::at(target, name);
+        deadline::tick_n(1 + writing.places)?;
         if let Some(whole) = known {
             writing.admit(what, size, whole, max)?;
             held.hold_more(writing.places.saturating_mul(whole.held()))?;
@@ -2781,7 +2780,7 @@ fn set_computed_within(
                 if known.is_none() && (writing.places > 1 || of.heap > 0) {
                     held.hold_more(writing.places.saturating_mul(of.held()))?;
                 }
-                write_stage_path(target, name, Some(value));
+                write_stage_path(target, name, value);
                 size = after;
             }
             None => {
@@ -2793,12 +2792,73 @@ fn set_computed_within(
                     let least = least.saturating_add(writing.framing);
                     crate::expr::check_document_bytes(what, least, max)?;
                 }
-                write_stage_path(target, name, None);
-                size = crate::expr::document_bytes(target);
+                // Without the field, which `writing` counts as written at each place: its name
+                // where it is new, and the value it is written over.
+                let last = name.rsplit_once('.').map_or(name.as_str(), |(_, last)| last);
+                size = size
+                    .saturating_sub(writing.replaced)
+                    .saturating_add(writing.framing)
+                    .saturating_sub(writing.places.saturating_mul(2 + last.len()));
+                make_parents(target, name);
+                gone.note(name);
             }
         }
     }
+    gone.settle(target)?;
+    debug_assert_eq!(size, crate::expr::document_bytes(target), "the size as it was kept count of");
     Ok(())
+}
+
+/// The fields a stage leaves out (`$$REMOVE`), held to be taken out of each document they are in
+/// at once, as [`path::Removals`] does for an update: one by one they cost the square of the
+/// fields. They are taken out before a name is written that is one of them, or goes through one, or
+/// that one goes through, which only `$project` lets a stage have.
+#[derive(Default)]
+struct Gone<'a> {
+    names: BTreeSet<&'a str>,
+    /// The fields, by the name of the document they are in.
+    fields: BTreeMap<&'a str, HashSet<String>>,
+}
+
+impl<'a> Gone<'a> {
+    fn meets(&self, name: &str) -> bool {
+        !self.names.is_empty()
+            && (self.names.contains(name) || shape::conflicts_with(&self.names, name))
+    }
+
+    fn note(&mut self, name: &'a str) {
+        self.names.insert(name);
+        let (parent, last) = name.rsplit_once('.').unwrap_or(("", name));
+        self.fields.entry(parent).or_default().insert(last.to_string());
+    }
+
+    fn settle(&mut self, doc: &mut Document) -> Result<()> {
+        self.names.clear();
+        for (parent, fields) in std::mem::take(&mut self.fields) {
+            let segments: Vec<&str> = parent.split('.').filter(|_| !parent.is_empty()).collect();
+            Self::remove(doc, &segments, &fields)?;
+        }
+        Ok(())
+    }
+
+    fn remove(doc: &mut Document, segments: &[&str], fields: &HashSet<String>) -> Result<()> {
+        let Some((head, rest)) = segments.split_first() else {
+            deadline::tick_n(1 + doc.len())?;
+            path::remove_fields(doc, fields);
+            return Ok(());
+        };
+        doc.get_mut(*head).map_or(Ok(()), |value| Self::remove_in(value, rest, fields))
+    }
+
+    fn remove_in(value: &mut Bson, segments: &[&str], fields: &HashSet<String>) -> Result<()> {
+        match value {
+            Bson::Document(doc) => Self::remove(doc, segments, fields),
+            Bson::Array(items) => {
+                items.iter_mut().try_for_each(|item| Self::remove_in(item, segments, fields))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What [`write_stage_path`] will do to a document at a name, found by going the way it goes and
@@ -2910,24 +2970,24 @@ impl Writing {
 /// is entered (an existing field keeps its place, a new one is appended); an array is entered
 /// element by element, a nested array too, and an empty array stays empty; a scalar, a null or
 /// a missing value before the last segment is replaced by a new document that holds the rest of
-/// the path, so a scalar element of an array becomes one. `None` is `$$REMOVE`: the field at the
-/// end is removed, and the parents the path passes are made documents all the same
-/// (`{o: {z: "$$REMOVE"}}` over `o: 5` is `o: {}`).
-pub(crate) fn write_stage_path(doc: &mut Document, name: &str, value: Option<Bson>) {
+/// the path, so a scalar element of an array becomes one.
+pub(crate) fn write_stage_path(doc: &mut Document, name: &str, value: Bson) {
     let segments: Vec<&str> = name.split('.').collect();
-    write_in_document(doc, &segments, &value);
+    write_in_document(doc, &segments, Some(&value));
 }
 
-fn write_in_document(doc: &mut Document, segments: &[&str], value: &Option<Bson>) {
+/// What a field left out (`$$REMOVE`) changes beside itself: the parents its name passes are made
+/// documents all the same (`{o: {z: "$$REMOVE"}}` over `o: 5` is `o: {}`).
+fn make_parents(doc: &mut Document, name: &str) {
+    let segments: Vec<&str> = name.split('.').collect();
+    write_in_document(doc, &segments, None);
+}
+
+fn write_in_document(doc: &mut Document, segments: &[&str], value: Option<&Bson>) {
     let Some((head, rest)) = segments.split_first() else { return };
     if rest.is_empty() {
-        match value {
-            Some(value) => {
-                doc.insert(*head, value.clone());
-            }
-            None => {
-                doc.remove(*head);
-            }
+        if let Some(value) = value {
+            doc.insert(*head, value.clone());
         }
         return;
     }
@@ -2941,7 +3001,7 @@ fn write_in_document(doc: &mut Document, segments: &[&str], value: &Option<Bson>
     }
 }
 
-fn write_in_value(target: &mut Bson, segments: &[&str], value: &Option<Bson>) {
+fn write_in_value(target: &mut Bson, segments: &[&str], value: Option<&Bson>) {
     match target {
         Bson::Document(doc) => write_in_document(doc, segments, value),
         Bson::Array(items) => {
@@ -2980,27 +3040,27 @@ fn shell_along(value: &Bson, segments: &[&str]) -> Bson {
     }
 }
 
-/// The value a computed field is written under, with what a document gives each of its places
-/// made a document: a scalar or a null at the parent of the field, and a scalar element of an
+/// Make of what a document gives a computed field's places documents, in the value the field is
+/// written under: a scalar or a null at the parent of the field, and a scalar element of an
 /// array there, become an empty document, so that an inclusion keeps them and the computed field
 /// has a place in each (q7s4g 33, where an inclusion alone drops a scalar element). The path to
 /// the parent is followed through documents and arrays.
-fn documents_along(value: &Bson, segments: &[&str]) -> Bson {
+fn make_documents_along(value: &mut Bson, segments: &[&str]) -> Result<()> {
+    deadline::tick()?;
     match value {
         Bson::Array(items) => {
-            Bson::Array(items.iter().map(|item| documents_along(item, segments)).collect())
+            items.iter_mut().try_for_each(|item| make_documents_along(item, segments))
         }
         Bson::Document(doc) => match segments.split_first() {
-            Some((head, rest)) if doc.contains_key(*head) => {
-                let mut out = doc.clone();
-                if let Some(child) = out.get_mut(*head) {
-                    *child = documents_along(child, rest);
-                }
-                Bson::Document(out)
+            Some((head, rest)) => {
+                doc.get_mut(*head).map_or(Ok(()), |child| make_documents_along(child, rest))
             }
-            _ => value.clone(),
+            None => Ok(()),
         },
-        _ => Bson::Document(Document::new()),
+        other => {
+            *other = Bson::Document(Document::new());
+            Ok(())
+        }
     }
 }
 

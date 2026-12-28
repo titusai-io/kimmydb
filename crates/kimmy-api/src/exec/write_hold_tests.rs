@@ -758,18 +758,23 @@ fn a_panic_with_the_lease_held_gives_it_back() {
 #[test]
 fn a_gather_is_cut_at_the_deadline_and_ticks_for_each_entry() {
     let (small, big) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The filter's looks are its own, one for every 64 clauses and values it reads, counted on
+    // from document to document. A document costs it six: the `$and`, the two fields, the two
+    // conditions, and the one value of `t`. 32 documents are 192, three looks exactly, so a
+    // multiple of 32 leaves nothing over for the run that comes next.
     let (a, b) =
-        (indexed(&small, 100, 64 << 20, 64 << 20), indexed(&big, 1_100, 64 << 20, 64 << 20));
+        (indexed(&small, 96, 64 << 20, 64 << 20), indexed(&big, 1_120, 64 << 20, 64 << 20));
     let looks = |state: &SharedState| {
         kimmy_core::deadline::looks_of(|| {
             in_a_request(Duration::from_secs(3600), || updated(state, rejecting(0)))
         })
         .1
     };
-    // A thousand more entries cost a look each for the walk that gathers them and a look each
-    // for the document read behind each: before the gather ticked it was the documents only.
+    // 1,024 more entries cost a look each for the walk that gathers them and a look each for the
+    // document read behind each, and the filter's: before the gather ticked it was the documents
+    // only.
     let diff = looks(&b) - looks(&a);
-    assert_eq!(diff, 2_000, "{diff} looks for a thousand more entries");
+    assert_eq!(diff, 2 * 1_024 + 1_024 * 6 / 64, "{diff} looks for 1,024 more entries");
 
     // A request with no time left is `503 timeout`, with nothing written.
     let late = in_a_request(Duration::ZERO, || updated(&b, matching(0)));
@@ -791,7 +796,7 @@ fn a_gather_is_cut_at_the_deadline_and_ticks_for_each_entry() {
     assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
     assert_eq!(err.code, ErrorCode::Timeout);
     // The clock is read every so many entries (a stride that has grown over 300 quick ones),
-    // so it is not the next entry that ends it, but one well before the range's 1,100.
+    // so it is not the next entry that ends it, but one well before the range's 1,120.
     let ended_at = counted.load(Ordering::SeqCst);
     assert!((300..1_100).contains(&ended_at), "the gather ended at entry {ended_at}");
     assert_eq!((changed(&b), pool_of(&b).used()), (0, 0));

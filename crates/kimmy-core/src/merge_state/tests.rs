@@ -1913,6 +1913,49 @@ fn a_path_is_a_nonempty_list_of_nul_free_segments() {
     assert_eq!(Path::new(["a", "b"]).unwrap().to_string(), "a.b");
 }
 
+/// A path is compared, hashed and asked whether it is below another by its joined key: each answer
+/// is that of the lists of segments, for every pair of paths of up to three segments, those made
+/// from a longer one included.
+#[test]
+fn paths_answer_as_the_lists_of_their_segments() {
+    use std::hash::{BuildHasher, RandomState};
+
+    let names = ["", "a", "ab", "b", ".", "a.b", "\u{1}", "\u{1}a", "\u{e9}", "\u{10ffff}"];
+    let mut lists: Vec<Vec<&str>> = names.iter().map(|n| vec![*n]).collect();
+    for depth in 1..3 {
+        let longer: Vec<Vec<&str>> = lists
+            .iter()
+            .filter(|l| l.len() == depth)
+            .flat_map(|l| names.iter().map(|n| [&l[..], &[*n]].concat()))
+            .collect();
+        lists.extend(longer);
+    }
+    let paths: Vec<Path> = lists.iter().map(|l| Path::new(l.iter().copied()).unwrap()).collect();
+    let hashing = RandomState::new();
+    for (l, p) in lists.iter().zip(&paths) {
+        assert_eq!((p.segments(), p.depth()), (l.clone(), l.len()));
+        assert_eq!(p.name(), *l.last().unwrap());
+        assert_eq!(p.parent().is_none(), l.len() == 1);
+        let above: Vec<Path> = p.ancestors().collect();
+        assert_eq!(p.parent().as_ref(), above.last());
+        for (at, q) in above.iter().enumerate() {
+            let made = Path::new(l[..=at].iter().copied()).unwrap();
+            assert_eq!(q, &made);
+            assert_eq!((q.segments(), q.depth()), (made.segments(), at + 1));
+            assert_eq!(format!("{q:?} {q}"), format!("{made:?} {made}"));
+            assert_eq!(hashing.hash_one(q), hashing.hash_one(&made));
+            assert!(p.is_below(q) && !q.is_below(p) && q < p, "{q:?} {p:?}");
+        }
+    }
+    for (l, p) in lists.iter().zip(&paths) {
+        for (m, q) in lists.iter().zip(&paths) {
+            assert_eq!(p.cmp(q), l.cmp(m), "{l:?} {m:?}");
+            assert_eq!(p == q, l == m, "{l:?} {m:?}");
+            assert_eq!(p.is_below(q), l.len() > m.len() && l.starts_with(m), "{l:?} {m:?}");
+        }
+    }
+}
+
 #[test]
 fn paths_order_by_segments_and_a_prefix_sorts_first() {
     let pp = |s: &[&str]| Path::new(s.iter().copied()).unwrap();

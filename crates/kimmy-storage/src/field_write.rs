@@ -19,10 +19,11 @@
 
 use bson::Document;
 use kimmy_core::effects::{CellTag, CreationCell, Effects, Outcome, UpsertEffects};
+use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
 use kimmy_core::merge_state::bridge::{bson_to_value, document_to_fields, ordered_to_document};
 use kimmy_core::merge_state::{
-    JoinOptions, MStamp, MergeState, Path, StampError, UpdateError, UpdateRefused, Writer,
-    WriterId, Written,
+    InvalidValue, JoinOptions, MStamp, MergeState, Path, StampError, UpdateError, UpdateRefused,
+    Value, Writer, WriterId, Written,
 };
 use kimmy_core::{Error as CoreError, Hlc, Origin, Stamp};
 
@@ -123,6 +124,22 @@ pub(crate) fn m_stamp(s: Stamp) -> MStamp {
 
 fn refused(what: &str, e: impl std::fmt::Display) -> StorageError {
     StorageError::Core(CoreError::Unsupported(format!("{what}: {e}")))
+}
+
+/// The refusal of a whole document the merge state cannot hold, where the writer has answered
+/// `None`: it gives no reason, and `None` is also a document that is there already, or one that is
+/// the same. Only a write of this member's own client comes here; what a peer sends is joined, and
+/// its states are within the limits already.
+fn refuse_unholdable(fields: &[(Path, Value)]) -> Result<()> {
+    fields.iter().try_for_each(|(path, value)| {
+        value.check_input_under(path.segments().len()).map_err(|e| match e {
+            InvalidValue::TooDeep => StorageError::Core(CoreError::InvalidUpdate(format!(
+                "it would nest a document deeper than {MAX_FIELD_POLICY_LEVELS} levels, the limit \
+                 of a collection with the merge policy \"field\""
+            ))),
+            e => refused("the document", e),
+        })
+    })
 }
 
 /// The writer's refusal of an update or a creation, with its own text, as the request's error
@@ -249,7 +266,11 @@ pub(crate) fn insert(
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))
+    let image = write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))?;
+    if image.is_none() {
+        refuse_unholdable(&fields)?;
+    }
+    Ok(image)
 }
 
 /// Validate a `Field` insert without mutating state or minting a stamp (Phase 1 of combined
@@ -271,7 +292,8 @@ pub(crate) fn validate_insert<'a>(
             Ok(prepared) => Ok(Some(prepared)),
             Err(_) => {
                 // Surface the exact error message `insert` would produce on refused values.
-                let _ = document_to_fields(doc).map_err(|e| refused("the document", e))?;
+                let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
+                refuse_unholdable(&fields)?;
                 Ok(None)
             }
         },
@@ -363,7 +385,12 @@ pub(crate) fn replace(
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    write(writer, Some(prior), mint, |w, stamp| w.write_replace_stamped(&fields, stamp))
+    let image =
+        write(writer, Some(prior), mint, |w, stamp| w.write_replace_stamped(&fields, stamp))?;
+    if image.is_none() {
+        refuse_unholdable(&fields)?;
+    }
+    Ok(image)
 }
 
 /// An operator update as effects: the writer applies them as one write at one stamp, so a

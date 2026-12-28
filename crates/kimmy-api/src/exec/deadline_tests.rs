@@ -473,12 +473,18 @@ fn a_lookup_ticks_in_its_walk_its_attach_loop_its_copy_loop_and_the_answer() {
 fn a_lookup_with_a_pipeline_ticks_for_each_input_document_it_runs_the_pipeline_for() {
     // Three looks for each input document: the source walk's row, the pass over the foreign
     // side that the document costs, and the answer.
+    //
+    // The filter's looks are its own, one for every 64 documents and values it reads, counted
+    // on from document to document. An order costs it three: the order, and the two items of
+    // six that its key finds in the table. The first order costs ten more, for two passes over
+    // the six items in place of its two. So 18 orders are 64 and one look, and 82 are 256 and
+    // four, with nothing left over for the run that comes next.
     let (small, big) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, b) = (sized_state(&small, 10, 5), sized_state(&big, 50, 5));
+    let (a, b) = (sized_state(&small, 18, 6), sized_state(&big, 82, 6));
     let piped = json!([{ "$lookup": { "from": "items", "let": { "k": "$k" },
         "pipeline": [{ "$match": { "$expr": { "$eq": ["$k", "$$k"] } } }], "as": "got" } }]);
     let diff = aggregate_looks(&b, &piped) - aggregate_looks(&a, &piped);
-    assert_eq!(diff, 3 * 40, "{diff} looks for forty more orders");
+    assert_eq!(diff, 3 * 64 + 3, "{diff} looks for sixty-four more orders");
 }
 
 #[test]
