@@ -34247,6 +34247,9 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 - What lies in the gaps is read as well: 6.0 GB for one member, where 0.75.0 read 3.7 and this change without gaps 2.8.
 - A stretch is in the file cache at once, its gaps with it: some 600 MiB on these stores, beside the 300 MiB that the member itself takes at the default `storage.cache_bytes`. With less, pages are lost before the walk is there and read again one by one, and the gain gets smaller. In containers on another store it was whole down to 768 MiB for the member, partly there at 640 MiB, and gone at 512 MiB: 1.6 times the bytes of a walk that does not read ahead, in about as many reads, some 5 % slower.
 - A few megabytes for a plan while the start checks.
+
+---
+
 ## ADR-314 — What one request may nest, name and repeat
 
 **Status:** accepted, for 0.76.0. Amends [ADR-219](#adr-219--a-let-variable-is-evaluated-when-its-body-first-reads-it) in what it says about depth, and [ADR-267](#adr-267--the-documents-an-expression-builds-are-held-to-16-mib-an-accumulator-takes-one-expression-a-regex-as-a-fields-value-is-a-pattern) in when a stage's document is counted. The storage schema, the protocol and the error codes do not change.
