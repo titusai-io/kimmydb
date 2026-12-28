@@ -2015,9 +2015,7 @@ async fn a_backup_in_flight_at_the_stop_ends_at_the_drain_deadline() {
 /// at the drain's deadline (ADR-266): the stop is read at the deadline's next check, so the
 /// thread lets go of the engine and the store closes, rather than the thread running on to the
 /// request's own deadline (30 s here), past the stop's 22 s, and the node exiting 75 with the
-/// next start repairing the store. The expression is the review's: one `$and` of thousands of
-/// comparisons of a stored value of 100,000 elements, which cost seconds each hundred in this
-/// build and tick once for each node.
+/// next start repairing the store.
 #[tokio::test]
 async fn a_long_expression_in_flight_at_the_stop_ends_at_the_drain_deadline() {
     let dir = tempfile::tempdir().unwrap();
@@ -2027,19 +2025,19 @@ async fn a_long_expression_in_flight_at_the_stop_ends_at_the_drain_deadline() {
     let token = root_token(&run, &client).await;
     for (path, body) in [
         ("/v1/db/shop/collections", serde_json::json!({ "name": "orders" })),
-        (
-            "/v1/db/shop/coll/orders/bulk",
-            serde_json::json!([{ "_id": 1, "p": { "q": (0..100_000).collect::<Vec<i32>>() } }]),
-        ),
+        ("/v1/db/shop/coll/orders/bulk", serde_json::json!([{ "_id": 1 }])),
     ] {
         let res = client.post(format!("{}{path}", base(&run))).bearer_auth(&token).json(&body);
         assert!(res.send().await.unwrap().status().is_success(), "{path}");
     }
-    // Six thousand nodes: a minute in this build, if nothing ended them.
-    let comparisons: Vec<_> =
-        (0..6_000).map(|_| serde_json::json!({ "$eq": ["$p", "$p"] })).collect();
-    let pipeline =
-        serde_json::json!({ "pipeline": [{ "$project": { "x": { "$and": comparisons } } }] });
+    // A thousand million additions: minutes in any build, if nothing ended them.
+    let turns = |inner: serde_json::Value| {
+        serde_json::json!({ "$reduce": {
+            "input": { "$range": [0, 1_000] }, "initialValue": 0, "in": inner,
+        } })
+    };
+    let endless = turns(turns(turns(serde_json::json!({ "$add": ["$$value", "$_id"] }))));
+    let pipeline = serde_json::json!({ "pipeline": [{ "$project": { "x": endless } }] });
     let url = format!("{}/v1/db/shop/coll/orders/aggregate", base(&run));
     let asked = Instant::now();
     let request = tokio::spawn({
