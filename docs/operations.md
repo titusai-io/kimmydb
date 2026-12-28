@@ -220,7 +220,7 @@ charged** (what a write may match without a refusal), so an ordinary indexed wri
 pool; the 10,001st makes a lease named `what the write holds` on the pool, charged for every key
 held then and every one after, at about 82 bytes a key (the same estimate as a `find`'s: 100 for an
 `_id` of up to 40 bytes), and for the documents the write then matches (up to `multi_chunk_docs` a
-chunk, with their stored bodies; up to 10,000 for a `find_and_modify` that sorts). A write that
+chunk, with their stored bodies; one for a `find_and_modify`, the best it has met). A write that
 takes no lease (a scan, an `_id` lookup, an exact index plan, or an inexact range within the 10,000)
 holds what it always has and touches nothing. Past the limit the answer is `413 answer_too_large`;
 **the lease never waits**: a write holds the writer, and a wait there would stall every other write,
@@ -322,7 +322,7 @@ charges nothing that lasts, and the stages that keep a state charge the state as
 | Stage | Holds, and is refused as | Charged |
 |---|---|---|
 | `$count` | a counter | nothing |
-| `$group`, `$bucket`, `$sortByCount` | `the buckets of $group` (`$bucket`, `$sortByCount`): the groups and what each accumulator keeps | a group when it is made, a value when it is kept; held to the 100,000-document ceiling by the number of groups |
+| `$group`, `$bucket`, `$sortByCount` | `the buckets of $group` (`$bucket`, `$sortByCount`): the groups and what each accumulator keeps | a group when it is made, a value when it is kept |
 | `$sort` followed by `$limit` (and a `$skip` between them) | `the heap of $sort`: the first `skip + limit` documents and their keys | a document when it is kept, given back when it is turned out |
 | `$sample` | `the reservoir of $sample`: the documents it will answer | a document when it is kept, given back when it is replaced |
 | `$sort` with no `$limit` after it | `the input of $sort`: all its input, and `the sort keys of $sort`: the keys it reads from each document, at the price the heap charges them | each document as it reaches it, its keys as they are read |
@@ -330,15 +330,13 @@ charges nothing that lasts, and the stages that keep a state charge the state as
 | the answer | `the output of the pipeline` as the documents arrive, then `the answer` (the same lease, renamed: the documents are charged once and not walked again) | the documents, and the JSON built from them |
 | the output of a `$facet` branch, of a `$lookup` or `$unionWith` sub-pipeline | `the output of a $facet branch`, `the output of a sub-pipeline` | the documents the branch or sub-pipeline answers |
 
-**`explain: true` says which of these a stage is** (`hold`: `streams`, `state` or `blocks`, with the `state`, and for a heap its `heapDocuments`), derived from the chain the executor builds, and says whether the source streams (`source.streams`) or is read whole (`source.maxDocuments`, the pipeline's ceiling, is reported either way, and a source read whole is held to it; [Aggregation](aggregation.md#performance)); it also says when a `$skip` and `$limit` at the head bound the index walk (`source.sourceBound`) and when an inexact index range is read whole and its keys held under the pool (`source.indexRange`: `the index range of $match`).
+**`explain: true` says which of these a stage is** (`hold`: `streams`, `state` or `blocks`, with the `state`, and for a heap its `heapDocuments`), derived from the chain the executor builds, and says whether the source streams (`source.streams`) or is read whole ([Aggregation](aggregation.md#performance)); it also says when a `$skip` and `$limit` at the head bound the index walk (`source.sourceBound`) and when an inexact index range is read whole and its keys held under the pool (`source.indexRange`: `the index range of $match`).
 
 So `[{$count: "n"}]`, `[{$limit: 5}]`, `[{$sort: ..}, {$limit: 10}]`, `[{$group: {_id: "$k", n:
 {$sum: 1}}}]` and `[{$sample: {size: 5}}]` over a collection above the per-request limit are answered,
 in the memory of what they keep, and so is `[{$addFields: ..}, {$match: ..}]`. Only a pipeline that
 **begins with a stage that blocks** (the last row but one) reads its source whole, charged as `the
-source read`, with the 100,000-document ceiling and its `400` (`the source collection admits more
-than 100000 documents`), and a pipeline whose first stage after a leading `$match` is one of them is
-held to the same. A leading `$match` narrows the source (an indexed equality or range reads its
+source read`, and so does a pipeline whose first stage after a leading `$match` is one of them. A leading `$match` narrows the source (an indexed equality or range reads its
 candidates and not the collection). A `$group` over keys that never repeat holds one bucket for each
 document, and a `$push` or `$addToSet` holds every value it is given: streaming does not help them and
 they are refused at the limit, as is a `$sort` with no `$limit`. A `$skip` and a `$limit` are moved
@@ -3170,7 +3168,8 @@ it — a runtime worker, or that same thread turned blocking under
 [ADR-153](decisions.md) — and mimalloc returns a thread's freed segments on
 its own delayed schedule — the figure ADR-117 measured and did not chase);
 concurrent
-aggregations, each of which may hold up to 100,000 documents per stage while
+aggregations, each of which may hold what
+[its memory limit](#aggregation-memory) allows while
 it runs, which explains a climb but not a hold; HNSW graphs above the
 estimate their budget is enforced by; and sync rounds allocating while the
 node is already at the limit. **The gauge is what tests them.** Watch it on

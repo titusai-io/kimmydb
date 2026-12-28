@@ -168,8 +168,8 @@ pub fn system_below() -> impl FnMut(usize) -> usize {
 /// `size >= input.len()` included, which makes `{$sample: {size: <large>}}` a shuffle,
 /// as in the reference.
 ///
-/// **Bounds**: a `size` over the input is the whole input (the input has already been
-/// held to the pipeline's document limit, so nothing here can hold more). The reservoir
+/// **Bounds**: a `size` over the input is the whole input (the input is
+/// already charged to the request's budget, so nothing here can hold more). The reservoir
 /// is documents the pipeline already holds and moves none in, so it is charged to no
 /// second budget.
 pub fn sample(

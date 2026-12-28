@@ -2,10 +2,24 @@
 //! (q7s4g:627, 628; q7s4a:253). A document with no local field, and a foreign document with no
 //! `foreignField`, stay under the documented deviation: they join nothing.
 
+use std::collections::HashSet;
+
 use bson::{Bson, Document, doc};
-use kimmy_core::cmp::canonical_cmp;
-use kimmy_query::aggregate::{join_values, lookup_keys};
-use std::cmp::Ordering;
+use kimmy_core::keyenc::encode;
+use kimmy_query::aggregate::{self, join_values};
+use kimmy_query::budget::BufferBudget;
+
+fn lookup_keys(input: &[Document], local_field: &str) -> HashSet<Vec<u8>> {
+    let mut held = BufferBudget::default().lease("the keys of $lookup");
+    aggregate::lookup_keys(input, local_field, &mut held).unwrap()
+}
+
+/// The keys of `values`, and of nothing else.
+fn keys_of(values: &[Bson]) -> HashSet<Vec<u8>> {
+    let keys: HashSet<Vec<u8>> = values.iter().map(|v| encode(v).unwrap()).collect();
+    assert_eq!(keys.len(), values.len(), "each of the values is a key of its own");
+    keys
+}
 
 /// The foreign `k` of q7s4g:627: ids 1 to 9.
 fn foreign() -> Vec<Document> {
@@ -45,9 +59,7 @@ fn an_empty_local_array_joins_as_null_and_a_foreign_one_only_by_a_nested_empty()
         let joined: Vec<i32> = foreign
             .iter()
             .filter(|doc| {
-                join_values(doc, "k")
-                    .iter()
-                    .any(|key| wanted.iter().any(|w| canonical_cmp(w, key) == Ordering::Equal))
+                join_values(doc, "k").iter().any(|key| wanted.contains(&encode(key).unwrap()))
             })
             .map(|doc| doc.get_i32("_id").unwrap())
             .collect();
@@ -58,15 +70,15 @@ fn an_empty_local_array_joins_as_null_and_a_foreign_one_only_by_a_nested_empty()
 #[test]
 fn the_keys_of_an_empty_local_array_are_the_null() {
     // q7s4a:253, id 3 (`arr: []`): it joined nothing before, as `[]` was its own key.
-    assert_eq!(lookup_keys(&[doc! { "arr": [] }], "arr"), vec![Bson::Null]);
+    assert_eq!(lookup_keys(&[doc! { "arr": [] }], "arr"), keys_of(&[Bson::Null]));
     // A nested empty array is still a key and an element: `[[]]` and `[]`.
     assert_eq!(
         lookup_keys(&[doc! { "arr": [[]] }], "arr"),
-        vec![Bson::Array(vec![Bson::Array(vec![])]), Bson::Array(vec![])]
+        keys_of(&[Bson::Array(vec![Bson::Array(vec![])]), Bson::Array(vec![])])
     );
     // Through a path: each element's empty array joins as null.
     assert_eq!(
         lookup_keys(&[doc! { "a": [{ "b": [] }, { "b": 1 }] }], "a.b"),
-        vec![Bson::Null, Bson::Int32(1)]
+        keys_of(&[Bson::Null, Bson::Int32(1)])
     );
 }

@@ -19,7 +19,7 @@ fn capped(cap: usize) -> aggregate::Limits {
 }
 
 fn with_ceiling(max_documents: usize) -> aggregate::Limits {
-    aggregate::Limits { max_documents, ..Default::default() }
+    aggregate::Limits { max_documents: Some(max_documents), ..Default::default() }
 }
 
 /// `n` documents `{_id: i, k: i % 5, d: 1}`, with `d: 0` where `zero` says.

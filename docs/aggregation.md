@@ -102,10 +102,11 @@ equality join.
   complete for that depth**: every document within `maxDepth` steps is there, and only
   those further out are not. A document is visited once per walk, so a cycle ends.
 - **Memory is a budget, refused when over, never silently cut off.** The foreign
-  collection is read once and held, as a `$lookup`'s is, and what the walks reach is held
-  with the input; both count against the pipeline's document limit (100,000), `400`
-  naming `$graphLookup`. **The read stops at the first document past the limit**, not
-  at the end of the collection, so a very large one is refused promptly. Narrow the
+  collection is read once and held, as a `$lookup`'s is, with the values it is filed under,
+  and what a walk has reached is held with the input; all of it is charged to the memory the
+  request may hold ([The memory limit](#the-memory-limit)), `413`. **The read stops at the
+  first document past the limit**, not at the end of the collection, so a very large one is
+  refused promptly. Narrow the
   foreign side with `restrictSearchWithMatch` (it applies as the collection is read, so
   what it declines is not held or counted), the input with an earlier `$match`, or the
   walk with `maxDepth`.
@@ -186,8 +187,8 @@ preferred-number series rounds the boundaries here, and a stage that ignored it
 would answer boundaries the caller did not ask for. `buckets` is a whole number of
 at least 1.
 
-Both hold the input (`$bucketAuto` cuts the sorted run of every value), and count their answer against the pipeline's
-document limit like `$group`.
+`$bucketAuto` holds the input, since it cuts the sorted run of every value; `$bucket` holds one
+group for each range, as `$group` does.
 
 ### `$facet`
 
@@ -215,8 +216,8 @@ rows). Over an empty input every facet runs over nothing: `$count` still answers
   no facets; more than 64; a name that is empty, starts with `$` or holds a `.` or a
   NUL (it becomes a field of the answer); a facet that is not an array of stage
   documents. A stage that is wrong inside a facet is refused as it is anywhere.
-- **Bounded, and refused when over, never cut short.** The facets' outputs together
-  count against the pipeline's document limit (100,000), because they are held while
+- **Bounded, and refused when over, never cut short.** The facets' outputs are together
+  charged to the memory the request may hold, because they are held while
   the next facet runs; and the answer is one document, so it may not encode to more
   than a stored document may (16 MiB), `413 answer_too_large`. The size is counted as each facet
   finishes and the request is refused at the first document that passes it, so a
@@ -248,8 +249,7 @@ $-prefixed path or an expression inside an object`); and `"$"` alone. A missing 
 `null` are one group, `_id: null`. **`count` is an int** (a long only past 2^31-1), as the
 reference's is, and as `$group`'s `{$sum: 1}` is ([ADR-268](decisions.md#adr-268--integer-results-keep-the-references-width)). **The order of equal
 counts is unspecified**, as it is in the reference (two runs of it differ): this build
-happens to keep the order each value was first seen, and that is not a promise. It holds its groups, and one group per distinct value counts against the pipeline's
-document limit like `$group`.
+happens to keep the order each value was first seen, and that is not a promise. It holds its groups, one for each distinct value, as `$group` does.
 
 ### A `$sort` on `_id` alone
 
@@ -340,10 +340,8 @@ negative (`size argument to $sample must not be negative`), a value that is not 
 <large>}}` shuffles, and a `$limit` after it picks at random.
 
 `$sample` keeps a reservoir of `size` documents and takes the source a document at a time, so
-**a collection of more than 100,000 documents can be sampled**: the pipeline's document limit
-holds what the reservoir keeps (a `size` over 100,000 is refused `400` once the input has that
-many documents, and a `size` over a smaller input is the whole input), not the input it reads.
-The reservoir is charged to the request's memory (`the reservoir of $sample`). The random
+**a collection of any size can be sampled**: what the reservoir keeps is charged to the
+request's memory (`the reservoir of $sample`), not the input it reads. The random
 source is the operating system's, seeded afresh for every run.
 
 ### `$redact`
@@ -402,9 +400,8 @@ order, are the pipeline's input.
   collection route, and anywhere inside a `$facet` or a `$lookup` sub-pipeline, at any
   depth, a `$unionWith` with no `coll` under one included (a `$lookup` without `from` is
   refused too; see the [deviations register](deviations.md)).
-- **Bounded like a collection's read**: the documents count against the pipeline's
-  document limit (100,000, `400`) and its memory (`413`), as the documents read from a
-  collection do.
+- **Bounded like a collection's read**: the documents are charged to the request's memory
+  (`413`), as the documents read from a collection are.
 - **Authorized on the database**: the route needs `read` on the database. Every
   collection a later stage reads (`$lookup`, `$graphLookup`, `$unionWith`) is in that
   database, so the `read` the route needs already covers it, and the check each stage
@@ -438,13 +435,12 @@ sub-pipeline, at any depth.
   readable in it.
 - **Bounded, and refused when over, never cut short.** The collection is read whole, in
   one walk, as a `$lookup`'s foreign collection is. A leading `$match` of the sub-pipeline
-  is applied as it is read, so what it declines is not held or counted. The documents that
-  reach the sub-pipeline are refused past the pipeline's document limit (100,000), `400`,
-  at the first one over, and the input plus what is appended counts against it too. **What
-  is scanned is not charged in bytes**: a 20 MB collection that its sub-pipeline projects
-  down to a few KB is answered. The documents the stage **appends** (what it holds and
-  answers) are held to 16 MiB, `413`, at the document that passes it; end the sub-pipeline
-  with a `$project` or a `$limit` to answer less.
+  is applied as it is read, so what it declines is not held. The documents that
+  reach the sub-pipeline are charged to the request's memory
+  ([The memory limit](#the-memory-limit)) as they are read, `413` at the first one over. The
+  documents the stage **appends** (what it holds and answers) are also held to 16 MiB, `413`,
+  at the document that passes it: a 20 MB collection that its sub-pipeline projects down to a
+  few KB is answered. End the sub-pipeline with a `$project` or a `$limit` to answer less.
 - **It may not read what the pipeline writes**: a `$unionWith` of the `$merge` or `$out`
   target, at any depth of sub-pipeline, is `400` before anything is read.
 - Run inside a `$facet`, a `$lookup` sub-pipeline and another `$unionWith` like any stage.
@@ -540,9 +536,9 @@ and writes nothing. `commits` is the write transactions that committed something
   Run it again: a `$merge` that is idempotent for its documents (`merge`, `replace`,
   `keepExisting`) lands the rest when every output document carries its `_id`; a
   document without one is given a new ObjectId each time it is inserted.
-- **The pipeline's output obeys the pipeline's ceilings** (100,000 documents per
-  stage, [The memory limit](#the-memory-limit)); what is written obeys the stored
-  document's caps.
+- **The pipeline's output obeys the request's memory limit**
+  ([The memory limit](#the-memory-limit)), however many documents it is; what is written
+  obeys the stored document's caps.
 - **`explain: true` plans it and writes nothing**: the stage is listed with
   `runs: "write"`, `into`, `on` and the modes, and the target is not created. It
   applies a run's refusals (a target the pipeline reads, a pipeline that does not
@@ -818,10 +814,10 @@ numeric or date `field` has a gap of more than `step`. A generated document hold
   `"partition"` and `[lo, hi]`, partition by partition in ascending order of the partition values (null
   before a missing field), each in ascending order of `field`. Documents of one value keep the order they
   arrived in.
-- **Limits**: the documents the range would generate are counted **before any is made** and held, with
-  the input, to the pipeline's 100,000 (`400`, naming the stage; the reference's own limit is 500,000
-  generated); a step too small to move the grid is `400`; the bytes buffered and generated are held to the
-  request's byte budget (`413`).
+- **Limits**: the documents the range would generate are counted **before any is made**, and what they
+  would take is held, with the input, to the request's memory (`413`, naming the stage): there is no limit
+  on their number (the reference refuses more than 500,000 generated). A range of a billion points over a
+  few small documents is refused at once, with nothing built. A step too small to move the grid is `400`.
 
 ### `$fill`
 
@@ -1019,8 +1015,8 @@ a variable), refused for a group when its first document arrives, so no input
 means no group and no error: `0`, a negative, a fraction, a string, `null` or a
 field path is then a `400`. No `n` is refused for its size: `n: 1000000` over six documents answers
 the six. A buffer grows with the rows it receives, and a row costs O(log n). Like
-`$push`, the buffers are not counted against the pipeline document limit: each
-holds at most the rows of its group, which the stage's input already bounds.
+those of `$push`, the values a buffer keeps are charged to the request's memory as
+they are kept.
 Where this differs from the reference see [deviations.md](deviations.md).
 
 **As expressions.** `$firstN`, `$lastN`, `$maxN` and `$minN` also work in
@@ -1726,8 +1722,8 @@ false]}`, which is two arguments and refused.
 
 **No cap of their own.** None of these builds more than its inputs already
 hold, so the 16 MiB limit on what an expression builds (see
-[Strings](#strings)) is not checked here, and the pipeline's document ceiling
-still applies.
+[Strings](#strings)) is not checked here, and the memory limit of the
+aggregation still applies.
 
 ### Documents as pairs
 
@@ -2161,16 +2157,14 @@ an index and a field name). Four rules decide the rest:
   value, like any number: `Decimal128("5.00")` joins `5`, and `[Decimal128("5.0"),
   5]` joins under the one key `5`. (Until 0.51.0 a decimal could not be a key
   and joined nothing.)
-- **The ceiling counts what is held and what is attached.** The foreign
-  collection is still scanned once, and the documents any key of the input needs
-  are held in memory, each once, up to the pipeline's ceiling of 100,000. The
-  documents a stage attaches in all, summed over the input, are counted against
-  the same ceiling before any is copied: a join that fans out can attach one
-  foreign document to every element of every input document. A pipeline that fit
-  before can be refused now, naming `$lookup` and the count, where it used to
-  answer with fewer documents attached than it meant.
-- **A join on one key per document is held to the attached ceiling too.** Input
-  documents that each match many foreign documents were never bounded in total.
+- **What is held and what is attached are both charged.** The foreign
+  collection is scanned once, and the documents any key of the input needs
+  are held in memory, each once, with the keys they join by, charged to the memory
+  the request may hold ([The memory limit](#the-memory-limit)). Each document
+  attached is a copy, charged before it is made: a join that fans out can attach one
+  foreign document to every element of every input document, and is refused, `413`
+  naming the array `$lookup` builds, at the first copy the limit does not cover.
+  There is no limit on how many documents are attached.
 
 To get one row per element instead, `$unwind` the array first and join each row,
 which is a stage more and says what it means: the stage then joins each
@@ -2213,8 +2207,8 @@ on the key, then reshape the attached array with `$filter` or `$map` in the
 following `$addFields`: `{"$addFields": {"unpaid": {"$filter": {"input":
 "$unpaid", "as": "i", "cond": {"$eq": ["$$i.paid", false]}}}}}` after an
 equality `$lookup` into `unpaid`. The equality join attaches every match
-before the filter drops any, so the ceiling below counts what the join
-attached. The refusal is revisited if a caller meets that ceiling.
+before the filter drops any, so the memory limit below counts what the join
+attached. The refusal is revisited if a caller meets that limit.
 
 **A correlated equality is a join; anything else is a nested loop**
 ([ADR-222](decisions.md)). The sub-pipeline may do anything at all with the
@@ -2252,8 +2246,8 @@ exactly when `$eq` calls them equal, a decimal included. Any input document whos
 evaluation raises runs as the nested loop, which raises exactly what the loop
 would, or nothing. A join never raises an error the loop would not.
 
-What does not join runs as the nested loop, bounded only by the 100,000 ceilings
-below: an `$or` or `$nor` with a variable in it, a comparison other than `$eq`
+What does not join runs as the nested loop, bounded by the request's memory and its
+[deadline](#the-request-deadline): an `$or` or `$nor` with a variable in it, a comparison other than `$eq`
 (`$gt`, `$ne`), a variable read inside an `$elemMatch` body, an `$eq` whose two
 sides both read the document and a variable, a `$match` that is not first. For
 an equality on one field, the `localField`/`foreignField` form is still the
@@ -2263,10 +2257,10 @@ A nested `$lookup` inside a sub-pipeline is run for each outer input, so its tab
 is built again for each. An input document that falls back to the nested loop
 costs one scan of the foreign collection.
 
-**The ceiling applies throughout.** The foreign collection, each sub-pipeline
-stage's output and the total of everything attached across all input documents
-are each held to the 100,000-document limit below, so the nested loop cannot
-be used to occupy a node's memory by degrees.
+**The memory limit applies throughout.** The foreign collection, what each sub-pipeline
+stage holds and everything attached across all input documents
+are charged to the one [memory limit](#the-memory-limit) of the request, so the nested loop
+cannot be used to occupy a node's memory by degrees.
 
 **Where `$match` meets `let`.** A `$match` in the sub-pipeline reads the `let`
 names (this `$lookup`'s and any enclosing one's) through `$expr`, and only
@@ -2324,8 +2318,8 @@ POST /v1/db/shop/coll/products/aggregate
   field of either name, the stage's value replaces it. With `per_document` above
   1 the same source document enters once per matching chunk, each time with its
   own `_chunk`; the default is one chunk per document. `k` (default 10, at most 1,000, as
-  on the endpoint) bounds how many enter; the [pipeline limit](#the-memory-limit)
-  is checked against them too. A document deleted since it was ranked is dropped,
+  on the endpoint) bounds how many enter; they are charged to the request's
+  [memory](#the-memory-limit) as they are read. A document deleted since it was ranked is dropped,
   as on the endpoint.
 - **Authorization.** The stage needs `read` on the collection, which carries
   `search`. A caller granted only `search` can use the endpoint but is refused
@@ -2407,12 +2401,10 @@ shape holds, written out apart from that function. The field names that were the
   holds of the source is said by:
   - `streams` (new): `true` when the first stage after the leading `$match` (and any index-ordered
     `$sort`) streams or keeps a state, so the source is read a document at a time and none of it is
-    held, with no ceiling of its own on how many documents it has; `false` when that stage blocks
-    (or there is none), when the source is read whole.
-  - `maxDocuments` (unchanged): the pipeline's ceiling, 100,000 documents. A source read whole
-    (`streams: false`) is held to it, as `the source read`, and over it a run is refused `400`.
-    A source that streams has no such read, but the ceiling still holds what a stage that blocks
-    keeps and the answer, so it is reported for every filtered source.
+    held; `false` when that stage blocks (or there is none), when the source is read whole and
+    charged to the request's memory as `the source read`. There is no `maxDocuments`: until
+    0.76.0 it reported a limit on the number of documents, which there no longer is
+    ([ADR-315](decisions.md)); `explain.memory.limitBytes` is the limit a run is held to.
   - `holds` (new): in words, what the read holds; for a pipeline that takes no document of the
     source (a window the reordering made of `$limit` then `$skip`) it says that none is read,
     and there is no `indexRange`.
@@ -2492,22 +2484,20 @@ followed by a `$limit` a heap of `skip + limit` documents, `$sample` a reservoir
 `$merge` or `$out`): a sort has no first element until the last is seen. `$unwind` and `$lookup`
 can *grow* their input, which is the other way a stage can cost more than it was given. `find` is
 bounded by `MAX_LIMIT`, but a pipeline's input is a whole collection, and a stage that blocks holds
-all of it, so without a ceiling one request could take all the memory on a node. [`explain`](#performance)
+all of it, so without a limit one request could take all the memory on a node. [`explain`](#performance)
 says which a stage does.
 
-Every stage that holds documents checks them against a cap of **100,000 documents**, and
-exceeding it is an error naming the stage; the answer is held to it too. **A source read whole
-is held to it by what the leading `$match` admits**, not by the collection: a pipeline whose
-first stage blocks, over a million documents, runs when its first `$match` selects fewer than
-100,000 of them, and without a leading `$match` over that collection is refused at the source.
-The scan stops as soon as the ceiling is passed rather than materialising everything to refuse
-it. A pipeline whose first stage streams or keeps a state reads its source with no ceiling: only
-what a stage that blocks keeps, the groups, the heap and the answer count against it.
+**The limit is memory, and nothing else.** There is no limit on the number of documents a stage
+takes, makes or attaches, or on the number a pipeline answers (until 0.76.0 there was one of
+100,000, on every machine and with no setting; [ADR-315](decisions.md)). A machine with more
+memory runs larger pipelines, and `aggregate.memory_limit_bytes` says how large.
 
 ```json
-{ "error": "bad_request",
-  "message": "$group produced 148230 documents, over the pipeline limit of 100000.
-              Narrow the pipeline with an earlier $match" }
+{ "error": "answer_too_large",
+  "message": "the buckets of $group is 107374406 bytes, over the limit of 107374182 bytes one
+              aggregation may hold at once (aggregate.memory_limit_bytes); a leading $match
+              narrows what is read; $project, $limit or $match after it reduce what later
+              stages hold; or raise aggregate.memory_limit_bytes" }
 ```
 
 **It refuses rather than truncating.** A `$group` over 90% of the input looks
@@ -2518,8 +2508,7 @@ becoming slow in a way that is harder to diagnose than a refusal.
 
 ### What one request may hold, in bytes
 
-The document count above does not bound a pipeline's memory: a thousand documents each given
-an 8 MiB string by `$addFields` are a thousand legal documents and 8 GB. **Everything a request
+**Everything a request
 holds is charged, as an estimate of the bytes it takes parsed, to one budget of `aggregate.memory_limit_bytes` (half the pool by default; about 100 MiB in a 2 GiB container)**
 as it grows, and the request is refused `413 answer_too_large` at the first byte over, naming what held the memory:
 
@@ -2529,10 +2518,10 @@ as it grows, and the request is refused `413 answer_too_large` at the first byte
 | **A stage's input** | a stage that blocks: the documents it is given, as they arrive | the stage returns |
 | **A stage's output** | a stage that streams holds one document and charges nothing that lasts (a fan of `$unwind` charges the document and the elements it has still to hand on); a stage that blocks charges what it builds, as it builds it; a `$sort` with no `$limit` after it also charges the sort keys it reads from each document (the vector of them and each value, at the price a `$sort` followed by a `$limit` charges them for the documents it keeps), as `the sort keys of $sort` | the stage returns |
 | **`$group`, `$bucket`, `$sortByCount`; a `$sort` with a `$limit`; `$sample`** | the state: each bucket when it is made, and what `$push`, `$addToSet`, `$firstN`, `$lastN`, `$top*`, `$bottom*`, `$maxN`, `$minN`, `$mergeObjects`, `$min`, `$max`, `$first` and `$last` keep, as it is kept (a `$top` that drops a row gives its bytes back), the first `skip + limit` documents with their keys, the documents of the sample | the stage returns |
-| **`$lookup`, `$graphLookup`, `$unionWith`** | the foreign documents read (the read stops at the one that passes the limit), a copy of them for each run of a `$lookup` sub-pipeline (charged before it is made), the arrays attached and the documents appended | the stage returns |
-| **`$facet`** | its input, and a copy of it for each branch but the last (charged before the copy is made); the stages inside a branch charge as any stage does, and each run of a sub-pipeline gives its bytes back when it ends | the stage returns |
-| **`$setWindowFields`, `$densify`, `$fill`** | the documents they buffer, the sort keys they take and the values they add | the stage returns |
-| **The answer** | the output documents and the JSON each becomes (its serialised length), document by document, so an answer that would pass the limit is refused before the rest is built; once built, the documents' bytes are given back and the JSON's are kept | the response body has been written or dropped (the client went away) |
+| **`$lookup`, `$graphLookup`, `$unionWith`** | the foreign documents read (the read stops at the one that passes the limit) and the keys they are filed under, the keys the input joins by, the values a walk has reached, a copy of the foreign documents for each run of a `$lookup` sub-pipeline (charged before it is made), the arrays attached (each document before it is copied) and the documents appended | the stage returns |
+| **`$facet`** | its input, a copy of it for each branch but the last (charged before the copy is made), and what each branch answered; the stages inside a branch charge as any stage does, and each run of a sub-pipeline gives its bytes back when it ends | the stage returns |
+| **`$setWindowFields`, `$densify`, `$fill`** | the documents they buffer, the sort keys they take and the values they add; `$densify` charges the documents it would generate before it makes the first | the stage returns |
+| **The answer** | the output documents and the JSON each becomes (an estimate of what it takes in memory, and its serialised length), document by document, so an answer that would pass the limit is refused before the rest is built; once built, the documents' bytes are given back and the JSON's are kept | the response body has been written or dropped (the client went away) |
 
 A stage's input stays charged until it returns, so `$addFields` over 100,000 documents of 4 KB
 peaks at about 1.07 GB charged (input and output, each at the estimate of the parsed size: 1.3 times
@@ -2574,12 +2563,15 @@ through a pipeline and spills its blocking stages to disk; this server holds a p
 refuses what does not fit (see [Deviations](deviations.md)). Streaming the stages that do not block
 is planned.
 
-`$unwind` is checked *while* it expands, not after, because a handful of
-documents holding large arrays can exceed the cap long before the stage ends.
+What a stage makes from little is charged before it is made, because a handful of small
+documents can become very many: each document `$unwind` emits, each point of a `$densify` range,
+each copy a `$lookup` attaches. So are the things a stage keeps beside the documents: the keys
+`$lookup` and `$graphLookup` file their foreign documents under, and the values a walk has
+reached.
 
 ## The request deadline
 
-The document cap bounds the memory a pipeline holds, not the time it takes: an
+The memory limit bounds what a pipeline holds, not the time it takes: an
 expression that iterates (`$reduce` over `$range` inside a `$map`) can cost
 millions of evaluations a document within every cap. A pipeline therefore runs
 under the request's deadline, `server.request_timeout_secs` (30 s by default,
@@ -2596,7 +2588,7 @@ with a look between them), and the reads of other collections by `$lookup` and
 `$graphLookup` look at it per row; `$unionWith` looks at it per document it
 reads and per document it appends, `$sample` in its reservoir and its shuffle,
 `$redact` for every document it decides at any depth, `$sortByCount` as
-`$group` and `$sort` do, `$setWindowFields` in every loop that walks a partition,
+`$group` and `$sort` do, `$bucketAuto` in its sort, `$setWindowFields` in every loop that walks a partition,
 `$densify` for each document read and each point it generates (the count of
 points it makes before it makes any included), and `$fill` for each document. A pipeline-style update is checked at each of its
 stages for each document, until the update's first commit. Past the deadline the pipeline stops and the

@@ -222,6 +222,32 @@ pub fn held_doc_id(id: &kimmy_core::DocId) -> usize {
     with_margin((std::mem::size_of::<DocId>() + 1) * 16 / 7 + heap)
 }
 
+/// The estimate of the block of a list with room for `n` values of `T`: what a list made to that
+/// length takes, whatever its values hold beyond it (ADR-315).
+pub fn held_slots<T>(n: usize) -> usize {
+    with_margin(heap_block(n.saturating_mul(std::mem::size_of::<T>())))
+}
+
+/// The estimate of a value of `T` in a list, or a queue, that grows by doubling: two slots, since
+/// such a list has room for twice what it holds just after it grew (ADR-315).
+pub fn held_grown<T>() -> usize {
+    2 * std::mem::size_of::<T>()
+}
+
+/// The estimate of an entry of `T` (a map's key and value together) in a hash table, whatever
+/// the entry holds beyond it: its bucket and control byte at the 16/7 buckets an entry has in
+/// a table that has just doubled (ADR-315).
+pub fn held_entry<T>() -> usize {
+    (std::mem::size_of::<T>() + 1) * 16 / 7
+}
+
+/// The estimate of a list of values some of which may be missing, made to its length: the slots
+/// and what each value holds (ADR-315).
+pub fn held_options(values: &[Option<Bson>]) -> usize {
+    let heap = values.iter().flatten().fold(0usize, |sum, v| sum.saturating_add(value_heap(v)));
+    held_slots::<Option<Bson>>(values.len()).saturating_add(with_margin(heap))
+}
+
 /// The estimate for a byte buffer of `len` bytes kept beside a document: the stored body a
 /// write holds with the document it decoded from it (the `Vec` header and its block).
 pub fn held_blob(len: usize) -> usize {

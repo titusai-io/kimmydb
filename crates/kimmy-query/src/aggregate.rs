@@ -74,14 +74,18 @@ use crate::filter::{self, Filter};
 use crate::shape::{self, ID_FIELD, Projection, SortKey};
 use crate::stages;
 
-/// How many documents a single stage may hold or emit.
+/// What one aggregation may take.
 ///
-/// Deliberately a hard ceiling rather than a spill-to-disk: a pipeline that
-/// cannot run should say so immediately, not become slow in a way that is
-/// harder to diagnose than a refusal.
+/// What bounds a pipeline is the memory it holds ([`Limits::buffer`]) and the request's deadline
+/// (ADR-266), never how many documents go through it (ADR-315). Deliberately a refusal rather
+/// than a spill to disk: a pipeline that cannot run should say so, not become slow in a way that
+/// is harder to diagnose than a refusal.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    pub max_documents: usize,
+    /// The most documents one stage may hold or emit, for a caller of this library that wants
+    /// such a bound (the fuzzers and the tests). `None`, the default and what a member runs with,
+    /// is no bound: a stage is held to `buffer`.
+    pub max_documents: Option<usize>,
     /// The most bytes a document a stage builds as its output may take: 16 MiB. A `$group`,
     /// `$bucket` or `$bucketAuto` output document is checked against it as a whole (ADR-269),
     /// since each accumulator's value is only held to 16 MiB on its own (ADR-267).
@@ -94,12 +98,6 @@ pub struct Limits {
     /// fallback (1 GiB, see `budget::DEFAULT_MEMORY_LIMIT_BYTES`), so make one per request.
     pub buffer: crate::budget::BufferBudget,
 }
-
-/// The default ceiling: ten times `find`'s page cap.
-///
-/// Large enough that ordinary reporting over a sizeable collection works,
-/// small enough that a hostile pipeline cannot exhaust a node.
-pub const DEFAULT_MAX_DOCUMENTS: usize = 100_000;
 
 /// The most stages one pipeline may have, a `$facet` branch and a `$lookup` or `$unionWith`
 /// sub-pipeline each counted on its own, and a stage that the reference expands into two
@@ -144,7 +142,7 @@ pub(crate) fn too_many_stages(weight: usize) -> Error {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_documents: DEFAULT_MAX_DOCUMENTS,
+            max_documents: None,
             max_document_bytes: kimmy_core::limits::MAX_DOCUMENT_BYTES,
             buffer: crate::budget::BufferBudget::default(),
         }
@@ -1198,8 +1196,8 @@ fn parse_facet(spec: &Document, vars: &[String], at: Placement) -> Result<Stage>
 /// [`apply_with_vars`] passes one that cannot). The input is copied for every
 /// facet but the last, which takes it, and a facet's output is kept while the
 /// next runs, so what is held is bounded two ways, both **refused**, never cut
-/// short: the facets' outputs together may not exceed the pipeline's document
-/// ceiling, and the answer, which is one document, may not exceed the size a
+/// short: the facets' outputs are charged to the request's memory budget until the
+/// stage answers (ADR-315), and the answer, which is one document, may not exceed the size a
 /// stored document may (`kimmy_core::limits::MAX_DOCUMENT_BYTES`), counted as the
 /// facets finish and refused at the first document that passes it, so a later
 /// facet never runs for an answer that cannot be returned. It is refused in the same
@@ -1214,8 +1212,10 @@ pub fn run_facet<E: From<Error>>(
 ) -> std::result::Result<Document, E> {
     // What the stage holds (ADR-269): its input until the last branch takes it, and a
     // copy of it for each earlier branch, charged before the copy is made. The stages
-    // inside a branch charge what they hold, input included, to the same budget; the
-    // branches' outputs are alive together, but the answer is held to 16 MiB below.
+    // inside a branch charge what they hold, input included, to the same budget. The
+    // branches' outputs are alive together in the answer, which is held to 16 MiB below and is
+    // charged here: parsed, 16 MiB of small documents are many times that.
+    let mut answer_lease = limits.buffer.lease("the answer of $facet");
     let mut input_lease = limits.buffer.lease("the input of $facet");
     input_lease.charge_docs(&input)?;
     let mut answer = Document::new();
@@ -1250,8 +1250,13 @@ pub fn run_facet<E: From<Error>>(
             // The copy is charged before it is made and the charge handed back as it is
             // passed on: the branch's first stage charges it as its own input.
             let mut copy_lease = limits.buffer.lease("a copy of the input of $facet");
-            copy_lease.charge_docs(input.as_deref().unwrap_or_default())?;
-            let copy = input.clone().unwrap_or_default();
+            let whole = input.as_deref().unwrap_or_default();
+            copy_lease.charge_docs(whole)?;
+            let mut copy = Vec::with_capacity(whole.len());
+            for doc in whole {
+                ticker.tick()?;
+                copy.push(doc.clone());
+            }
             drop(copy_lease);
             copy
         };
@@ -1261,8 +1266,11 @@ pub fn run_facet<E: From<Error>>(
         // The element (type byte, name, terminator), the array's header and terminator,
         // and each document as an element of it (type byte, decimal index, terminator).
         charge(&mut bytes, 1 + name.len() + 1 + 4 + 1)?;
+        // A document's place in the array is a value's, which is larger than its own.
+        answer_lease.charge(crate::budget::held_slots::<Bson>(out.len()))?;
         for (index, doc) in out.iter().enumerate() {
             ticker.tick()?;
+            answer_lease.charge_doc(doc)?;
             let encoded = bson::serialize_to_vec(doc)
                 .map_err(|e| Error::Internal(format!("$facet output could not be encoded: {e}")))?;
             // Refused as soon as it is over, so a later facet is never run for an answer
@@ -2394,6 +2402,19 @@ pub(crate) fn name_value<'a>(doc: &'a Document, field: &str) -> Option<&'a Bson>
     Some(current)
 }
 
+/// [`name_value`], to be changed or taken where it is.
+fn name_value_mut<'a>(doc: &'a mut Document, field: &str) -> Option<&'a mut Bson> {
+    let mut segments = field.split('.');
+    let mut current = doc.get_mut(segments.next()?)?;
+    for segment in segments {
+        current = match current {
+            Bson::Document(inner) => inner.get_mut(segment)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
 /// A total, order-consistent byte key for grouping.
 ///
 /// `keyenc` is the same encoding indexes use, so numerically equal values of
@@ -3002,27 +3023,31 @@ fn documents_along(value: &Bson, segments: &[&str]) -> Bson {
 /// like every array an expression builds, and counted as it grows: a document is
 /// counted before it is copied in, and the join is refused with the `413`
 /// `Error::ValueTooLarge` at the document that takes the array over the limit.
-/// The documents it joins are counted by the pipeline's document ceiling; this
-/// bounds their bytes.
+///
+/// What it holds is charged to the request's memory budget as it grows, too (ADR-315): 16 MiB of
+/// small documents are many times that in memory, so an array charged when it is finished would
+/// take that much before it was refused. The charge stays on the lease it was made with, which
+/// is the output of the stage; an array that is given up gives its bytes back with the request.
 #[derive(Debug)]
-pub struct JoinedArray {
+pub struct JoinedArray<'l> {
     budget: crate::expr::ArrayBudget,
     items: Vec<Bson>,
+    held: &'l mut Lease,
 }
 
-impl JoinedArray {
-    /// The array `what` builds ("the array $lookup builds"), within 16 MiB.
-    pub fn new(what: &'static str) -> Self {
-        Self::within(what, crate::expr::MAX_ARRAY_BYTES)
+impl<'l> JoinedArray<'l> {
+    /// The array `what` builds ("the array $lookup builds"), within 16 MiB, charged to `held`.
+    pub fn new(what: &'static str, held: &'l mut Lease) -> Self {
+        Self::within(what, crate::expr::MAX_ARRAY_BYTES, held)
     }
 
     /// [`Self::new`] within `max` bytes.
-    pub fn within(what: &'static str, max: usize) -> Self {
-        Self { budget: crate::expr::ArrayBudget::new(what, max), items: Vec::new() }
+    pub fn within(what: &'static str, max: usize, held: &'l mut Lease) -> Self {
+        Self { budget: crate::expr::ArrayBudget::new(what, max), items: Vec::new(), held }
     }
 
     /// Join a copy of `doc`, with `Int64` `depth` written at `depth_field` when
-    /// given. Counted before the copy is made.
+    /// given. Counted and charged before the copy is made.
     pub fn push_copy(&mut self, doc: &Document, depth_field: Option<(&str, i64)>) -> Result<()> {
         let mut of = crate::expr::Extent::of_document(doc);
         if let Some((field, _)) = depth_field {
@@ -3030,12 +3055,13 @@ impl JoinedArray {
             // replaced, so this can only be high.
             of.bytes = of.bytes.saturating_add(2 + field.len() + 8);
         }
-        let held =
-            crate::budget::held_bytes(doc).saturating_add(depth_field.map_or(0, |(f, _)| {
-                crate::budget::held_element(f, &Bson::Int64(0))
-                    + crate::budget::held_frame_growth(doc.len(), 1)
-            }));
-        self.budget.add_extent_held(of, held)?;
+        let depth_held = depth_field.map_or(0, |(f, _)| {
+            crate::budget::held_element(f, &Bson::Int64(0))
+                + crate::budget::held_frame_growth(doc.len(), 1)
+        });
+        let place = Self::place(doc).saturating_add(depth_held);
+        self.budget.add_extent_held(of, place)?;
+        self.held.charge(place)?;
         let mut copy = doc.clone();
         if let Some((field, depth)) = depth_field {
             copy.insert(field, Bson::Int64(depth));
@@ -3047,24 +3073,24 @@ impl JoinedArray {
     /// Join `docs`, which are already built, by moving them in.
     pub fn push_all(&mut self, docs: Vec<Document>) -> Result<()> {
         for doc in docs {
-            self.budget.add_extent_held(
-                crate::expr::Extent::of_document(&doc),
-                crate::budget::held_bytes(&doc),
-            )?;
+            deadline::tick()?;
+            let place = Self::place(&doc);
+            self.budget.add_extent_held(crate::expr::Extent::of_document(&doc), place)?;
+            self.held.charge(place)?;
             self.items.push(Bson::Document(doc));
         }
         Ok(())
     }
 
+    /// The estimate of what a document takes as an element: the document, and its place in the
+    /// array, which is that of a value and grows by doubling.
+    fn place(doc: &Document) -> usize {
+        crate::budget::held_bytes(doc).saturating_add(std::mem::size_of::<Bson>())
+    }
+
     /// The size of the array as BSON, as counted so far.
     pub fn bytes(&self) -> usize {
         self.budget.bytes()
-    }
-
-    /// The estimate of the memory the array holds parsed (ADR-269): what the request's budget
-    /// is charged for it.
-    pub fn held_bytes(&self) -> usize {
-        self.budget.held()
     }
 
     /// The array.
@@ -3073,36 +3099,31 @@ impl JoinedArray {
     }
 }
 
-/// Refuse rather than truncate.
+/// Refuse rather than truncate, when the caller set [`Limits::max_documents`]: a member does not.
 ///
 /// An [`Error::Limit`], not an `InvalidQuery`: the ceiling is a budget for
 /// the whole request, which an `$and`, `$or` or `$last` must never hold back
 /// while another value decides (ADR-211).
 pub fn check_limit(stage: &str, produced: usize, limits: &Limits) -> Result<()> {
-    if produced > limits.max_documents {
-        return Err(Error::Limit(format!(
-            "{stage} produced {produced} documents, over the pipeline limit of {}. Narrow the \
-             pipeline with an earlier $match",
-            limits.max_documents
-        )));
+    match limits.max_documents {
+        Some(max) if produced > max => Err(Error::Limit(format!(
+            "{stage} produced {produced} documents, over the pipeline limit of {max}. Narrow the \
+             pipeline with an earlier $match"
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-/// Refuse a `$lookup` that would attach more than the ceiling's worth of
-/// documents in all (ADR-210): the sum of the lengths of the arrays it adds.
-/// Checked before any is copied, because each attachment is a copy of the
-/// foreign document, and a key an array fans out can attach one document to
-/// every element of every input document.
+/// Refuse a join that would attach more documents in all than [`Limits::max_documents`] (ADR-210):
+/// the sum of the lengths of the arrays it adds, counted before a copy is made.
 pub fn check_attached(stage: &str, attached: usize, limits: &Limits) -> Result<()> {
-    if attached > limits.max_documents {
-        return Err(Error::InvalidQuery(format!(
-            "{stage} would attach {attached} documents in all, over the pipeline limit of {}. \
-             Narrow the pipeline with an earlier $match, or $unwind the array first",
-            limits.max_documents
-        )));
+    match limits.max_documents {
+        Some(max) if attached > max => Err(Error::InvalidQuery(format!(
+            "{stage} would attach {attached} documents in all, over the pipeline limit of {max}. \
+             Narrow the pipeline with an earlier $match, or $unwind the array first"
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// What `$unwind` does, whatever runs it.
@@ -3141,6 +3162,9 @@ pub(crate) struct Fan {
     doc: Document,
     /// The elements of the array, still to come, with the position of the next.
     elements: Option<(std::vec::IntoIter<Bson>, i64)>,
+    /// The estimate of what `doc` and the elements still to come hold ([`Fan::held_bytes`]),
+    /// kept as they are handed out: an array may be long, and is walked for it once.
+    held: usize,
     /// A document that is not fanned out: what it becomes, and whether the stage built it
     /// (it is then charged to the request's budget; the input that is passed on unchanged
     /// was charged as an input).
@@ -3160,16 +3184,27 @@ impl Fan {
             Some(Bson::Array(items)) if !items.is_empty() => {
                 // The array moves out of the document, so that it is held once and each
                 // element's copy of the document does not carry it.
-                let items = items.clone();
+                let items = match name_value_mut(&mut doc, field) {
+                    Some(Bson::Array(items)) => std::mem::take(items),
+                    _ => Vec::new(),
+                };
                 path::set(&mut doc, field, Bson::Null)
                     .map_err(|e| Error::InvalidQuery(format!("cannot set `{field}`: {e}")))?;
-                Ok(Fan { doc, elements: Some((items.into_iter(), 0)), single: None })
+                let held = items.iter().fold(crate::budget::held_bytes(&doc), |sum, item| {
+                    sum.saturating_add(crate::budget::held_bytes_bson(item))
+                });
+                Ok(Fan { doc, elements: Some((items.into_iter(), 0)), held, single: None })
             }
             // A null is kept as the null it is when the stage is asked to keep it (q7s4a0233,
             // a0235, a0237: `arr: null` and `n: null` stay `null`). The path is not unset.
             Some(Bson::Null) if spec.preserve => {
                 spec.set_index(&mut doc, None)?;
-                Ok(Fan { doc: Document::new(), elements: None, single: Some((doc, false)) })
+                Ok(Fan {
+                    doc: Document::new(),
+                    elements: None,
+                    held: 0,
+                    single: Some((doc, false)),
+                })
             }
             // A missing field: the reference drops the document unless asked to keep it, and
             // kept it stays as it was (a0239; q7s4i 317: a path whose last segment is a digit
@@ -3182,7 +3217,7 @@ impl Fan {
                 } else {
                     None
                 };
-                Ok(Fan { doc: Document::new(), elements: None, single })
+                Ok(Fan { doc: Document::new(), elements: None, held: 0, single })
             }
             // An empty array, or an explicit null: dropped unless asked to keep it. Kept, an
             // empty array loses its field (a0233).
@@ -3194,14 +3229,19 @@ impl Fan {
                 } else {
                     None
                 };
-                Ok(Fan { doc: Document::new(), elements: None, single })
+                Ok(Fan { doc: Document::new(), elements: None, held: 0, single })
             }
             // A non-array value unwinds to itself, which is what the reference does
             // and saves callers a `$type` check for a field that is sometimes
             // scalar and sometimes an array.
             Some(_) => {
                 spec.set_index(&mut doc, None)?;
-                Ok(Fan { doc: Document::new(), elements: None, single: Some((doc, false)) })
+                Ok(Fan {
+                    doc: Document::new(),
+                    elements: None,
+                    held: 0,
+                    single: Some((doc, false)),
+                })
             }
         }
     }
@@ -3209,15 +3249,9 @@ impl Fan {
     /// What the fan holds while it hands its documents out, as the budget counts it (ADR-269):
     /// the document it keeps, if it keeps one, and the elements still to come. It shrinks as
     /// the elements are handed out, and is nothing once the last has taken the document. A
-    /// document that is not fanned out is handed on whole and held by nobody.
+    /// document that is not fanned out is handed on whole and held by nobody. Constant time.
     pub(crate) fn held_bytes(&self) -> usize {
-        let kept = if self.doc.is_empty() { 0 } else { crate::budget::held_bytes(&self.doc) };
-        let rest = self.elements.as_ref().map_or(0, |(rest, _)| {
-            rest.as_slice()
-                .iter()
-                .fold(0usize, |sum, item| sum.saturating_add(crate::budget::held_bytes_bson(item)))
-        });
-        kept.saturating_add(rest)
+        self.held
     }
 
     /// Whether the document is expanded from an array, as against dropped or passed on.
@@ -3239,8 +3273,10 @@ impl Fan {
             // The last element takes the document itself, so that a fan over a single-element
             // array, and the last of any, keeps nothing once its element is handed out.
             let mut copy = if elements.as_slice().is_empty() {
+                self.held = 0;
                 std::mem::take(&mut self.doc)
             } else {
+                self.held = self.held.saturating_sub(crate::budget::held_bytes_bson(&item));
                 self.doc.clone()
             };
             path::set(&mut copy, spec.field, item)
@@ -3541,7 +3577,7 @@ impl<'a> GroupState<'a> {
     /// (ADR-269): a bucket when it is made, and the values each accumulator keeps as they are
     /// taken, so a `$push` of large values is refused at the document that passes the limit.
     /// One bucket per distinct value, so a high-cardinality key is exactly the shape that
-    /// exhausts memory: the buckets are held to the pipeline's document limit.
+    /// exhausts memory: a bucket is charged before it is made.
     pub fn add(&mut self, doc: &Document, held: &mut Lease) -> Result<()> {
         self.ticker.tick()?;
         let scope = Scope::with_bindings(doc, self.vars);
@@ -3578,12 +3614,14 @@ impl<'a> GroupState<'a> {
     /// which are sorted by count, largest first, the sort stable so that groups with the same
     /// count stay in first-seen order (the reference leaves it unspecified).
     pub fn finish(self) -> Result<Vec<Document>> {
-        // Not ticked: one cheap step per bucket, and the buckets are no more than the
-        // documents that were.
-        let mut out = self
+        // The keys the buckets were found by are not needed to answer.
+        drop(self.index);
+        let mut ticker = Ticker::new();
+        let out = self
             .order
             .into_iter()
             .map(|bucket| {
+                ticker.tick()?;
                 let mut out = Document::new();
                 out.insert("_id", bucket.key);
                 for (state, (name, _)) in bucket.values.into_iter().zip(self.fields.iter()) {
@@ -3600,7 +3638,7 @@ impl<'a> GroupState<'a> {
             }
             GroupKind::Bucket { default, .. } => {
                 let default_key = default.map(group_key);
-                out.sort_by(|a, b| {
+                shape::sort_by_until_deadline(out, |a, b| {
                     let (ka, kb) =
                         (a.get("_id").unwrap_or(&Bson::Null), b.get("_id").unwrap_or(&Bson::Null));
                     let is_default =
@@ -3608,8 +3646,7 @@ impl<'a> GroupState<'a> {
                     is_default(ka)
                         .cmp(&is_default(kb))
                         .then_with(|| kimmy_core::cmp::canonical_cmp(ka, kb))
-                });
-                Ok(out)
+                })
             }
         }
     }
@@ -3654,16 +3691,18 @@ fn bucket_auto(
     vars: &[Binding<'_>],
     held: &mut Lease,
 ) -> Result<Vec<Document>> {
+    // The keys are a second column beside the documents the stage was given.
+    held.charge(crate::budget::held_slots::<(Bson, Document)>(input.len()))?;
     let mut keyed: Vec<(Bson, Document)> = Vec::with_capacity(input.len());
     let mut ticker = Ticker::new();
     for doc in input {
         ticker.tick()?;
         let key = group_by.eval_in(&Scope::with_bindings(&doc, vars))?;
-        // The keys are a second column beside the documents the stage was given.
-        held.charge(state_bytes(&key))?;
+        held.charge(crate::budget::held_element("", &key))?;
         keyed.push((key, doc));
     }
-    keyed.sort_by(|a, b| kimmy_core::cmp::canonical_cmp(&a.0, &b.0));
+    let keyed =
+        shape::sort_by_until_deadline(keyed, |a, b| kimmy_core::cmp::canonical_cmp(&a.0, &b.0))?;
     let same = |a: &Bson, b: &Bson| kimmy_core::cmp::canonical_cmp(a, b).is_eq();
 
     let mut out = Vec::new();
@@ -3672,6 +3711,7 @@ fn bucket_auto(
         let remaining = keyed.len() - start;
         let mut end = if left <= 1 { keyed.len() } else { start + remaining.div_ceil(left) };
         while end < keyed.len() && same(&keyed[end - 1].0, &keyed[end].0) {
+            ticker.tick()?;
             end += 1;
         }
         let mut states: Vec<AccState> = fields.iter().map(init).collect();
@@ -3919,7 +3959,8 @@ pub fn link_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
 }
 
 /// The distinct values a `$lookup` needs from its input: every value of
-/// [`join_values`] of every input document, once each.
+/// [`local_join_values`] of every input document, once each, as the key it joins by, charged to
+/// `held` (ADR-315): an array of many small values is many keys from one document.
 ///
 /// Exposed so the executor can fetch the foreign side in **one** pass instead
 /// of once per document: a join done per input document is O(n·m), and on a
@@ -3927,17 +3968,26 @@ pub fn link_values<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
 /// The executor reads the foreign side through the same function, so the two
 /// agree about what a key is, and a document that has no value at the path
 /// wants nothing.
-pub fn lookup_keys(input: &[Document], local_field: &str) -> Vec<Bson> {
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut keys = Vec::new();
+pub fn lookup_keys(
+    input: &[Document],
+    local_field: &str,
+    held: &mut Lease,
+) -> Result<HashSet<Vec<u8>>> {
+    let mut keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut ticker = Ticker::new();
     for doc in input {
+        ticker.tick()?;
         for value in local_join_values(doc, local_field) {
-            if seen.insert(group_key(value)) {
-                keys.push(value.clone());
+            let key = group_key(value);
+            if !keys.contains(&key) {
+                held.charge(
+                    crate::budget::held_entry::<Vec<u8>>() + crate::budget::held_blob(key.len()),
+                )?;
+                keys.insert(key);
             }
         }
     }
-    keys
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -4059,7 +4109,8 @@ mod tests {
     fn a_joined_array_is_counted_before_it_is_copied() {
         let a = doc! {"_id": 1, "t": "x".repeat(100)};
         let one = crate::expr::array_bytes(1, crate::expr::document_bytes(&a));
-        let mut joined = JoinedArray::within("the array $lookup builds", one);
+        let held = &mut crate::budget::BufferBudget::default().lease("the output of $lookup");
+        let mut joined = JoinedArray::within("the array $lookup builds", one, held);
         joined.push_copy(&a, None).unwrap();
         let err = joined.push_copy(&a, None).unwrap_err();
         assert!(
@@ -4070,23 +4121,38 @@ mod tests {
         // The refused document was not joined.
         assert_eq!(joined.finish(), Bson::Array(vec![Bson::Document(a.clone())]));
         // Exactly the limit is within it; one byte less is not.
-        let mut joined = JoinedArray::within("the array $lookup builds", one - 1);
+        let mut joined = JoinedArray::within("the array $lookup builds", one - 1, held);
         assert!(joined.push_copy(&a, None).is_err());
         // A depth field is counted, and written as an Int64.
         let with_depth = doc! {"_id": 1, "t": "x".repeat(100), "d": 3i64};
         let size = crate::expr::array_bytes(1, crate::expr::document_bytes(&with_depth));
-        let mut joined = JoinedArray::within("the array $graphLookup builds", size);
+        let mut joined = JoinedArray::within("the array $graphLookup builds", size, held);
         joined.push_copy(&a, Some(("d", 3))).unwrap();
         assert_eq!(joined.finish(), Bson::Array(vec![Bson::Document(with_depth)]));
-        let mut joined = JoinedArray::within("the array $graphLookup builds", size - 1);
+        let mut joined = JoinedArray::within("the array $graphLookup builds", size - 1, held);
         assert!(joined.push_copy(&a, Some(("d", 3))).is_err());
         // Documents already built are moved in and counted the same way.
         let mut joined = JoinedArray::within(
             "the array $lookup builds",
             crate::expr::array_bytes(2, 2 * crate::expr::document_bytes(&a)),
+            held,
         );
         joined.push_all(vec![a.clone(), a.clone()]).unwrap();
-        assert!(joined.push_all(vec![a]).is_err());
+        assert!(joined.push_all(vec![a.clone()]).is_err());
+        // And charged to the request before the copy (ADR-315): with room for one document, the
+        // second is refused by the budget, and the array holds the first alone.
+        let room = crate::budget::held_bytes(&a) + 2 * std::mem::size_of::<Bson>();
+        let budget = crate::budget::BufferBudget::new(room);
+        let held = &mut budget.lease("the output of $lookup");
+        let mut joined = JoinedArray::new("the array $lookup builds", held);
+        joined.push_copy(&a, None).unwrap();
+        let err = joined.push_copy(&a, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::ValueTooLarge { max, what, .. }
+                if *max == room && *what == "the output of $lookup"),
+            "{err:?}"
+        );
+        assert_eq!(joined.finish(), Bson::Array(vec![Bson::Document(a)]));
     }
 
     /// A computed field is refused before it is stored, and `$$ROOT` is counted
@@ -4753,6 +4819,19 @@ mod tests {
         );
     }
 
+    /// The keys a `$lookup` needs from `input`, unbounded.
+    fn wanted_keys(input: &[Document], local_field: &str) -> HashSet<Vec<u8>> {
+        let mut held = crate::budget::BufferBudget::default().lease("the keys of $lookup");
+        lookup_keys(input, local_field, &mut held).unwrap()
+    }
+
+    /// The keys of `values`, and of nothing else.
+    fn join_keys_of(values: &[Bson]) -> HashSet<Vec<u8>> {
+        let keys: HashSet<Vec<u8>> = values.iter().map(group_key).collect();
+        assert_eq!(keys.len(), values.len(), "each of the values is a key of its own");
+        keys
+    }
+
     #[test]
     fn lookup_keys_are_every_value_a_path_yields_and_each_element_of_an_array() {
         // `$unwind` refuses a path that crosses an array (ADR-130, below): it
@@ -4762,47 +4841,60 @@ mod tests {
         let arr = |items: &[i32]| Bson::Array(items.iter().map(|n| Bson::Int32(*n)).collect());
         let input = docs(vec![doc! { "_id": 1, "a": [{"b": [1, 2]}, {"b": [3]}] }]);
         assert_eq!(
-            lookup_keys(&input, "a.b"),
-            vec![arr(&[1, 2]), Bson::Int32(1), Bson::Int32(2), arr(&[3]), Bson::Int32(3),],
+            wanted_keys(&input, "a.b"),
+            join_keys_of(&[
+                arr(&[1, 2]),
+                Bson::Int32(1),
+                Bson::Int32(2),
+                arr(&[3]),
+                Bson::Int32(3),
+            ]),
             "each element's `b`, and the elements of a `b` that is an array"
         );
         // The shop example: every line's sku.
         let input = docs(vec![doc! { "items": [{"sku": "ef-9"}, {"sku": "gh-3"}] }]);
         assert_eq!(
-            lookup_keys(&input, "items.sku"),
-            vec![Bson::String("ef-9".into()), Bson::String("gh-3".into())]
+            wanted_keys(&input, "items.sku"),
+            join_keys_of(&[Bson::String("ef-9".into()), Bson::String("gh-3".into())])
         );
         // Arrays at two levels: `a.b.c` yields every `c`.
         let input = docs(vec![doc! { "a": [{"b": [{"c": 1}, {"c": 2}]}, {"b": [{"c": 3}]}] }]);
         assert_eq!(
-            lookup_keys(&input, "a.b.c"),
-            vec![Bson::Int32(1), Bson::Int32(2), Bson::Int32(3)]
+            wanted_keys(&input, "a.b.c"),
+            join_keys_of(&[Bson::Int32(1), Bson::Int32(2), Bson::Int32(3)])
         );
         // A field that holds an array is the whole array and each element.
         let input = docs(vec![doc! { "tags": ["a", "b"] }]);
         assert_eq!(
-            lookup_keys(&input, "tags"),
-            vec![
+            wanted_keys(&input, "tags"),
+            join_keys_of(&[
                 Bson::Array(vec![Bson::String("a".into()), Bson::String("b".into())]),
                 Bson::String("a".into()),
                 Bson::String("b".into()),
-            ]
+            ])
         );
         // One level: an array in an array is an element, and is not opened.
         let input = docs(vec![doc! { "m": [[1, 2], 3] }]);
         assert_eq!(
-            lookup_keys(&input, "m"),
-            vec![Bson::Array(vec![arr(&[1, 2]), Bson::Int32(3)]), arr(&[1, 2]), Bson::Int32(3)]
+            wanted_keys(&input, "m"),
+            join_keys_of(&[
+                Bson::Array(vec![arr(&[1, 2]), Bson::Int32(3)]),
+                arr(&[1, 2]),
+                Bson::Int32(3)
+            ])
         );
         // Equal values from different elements and documents are one key.
         let input = docs(vec![
             doc! { "items": [{"sku": "a"}, {"sku": "a"}, {"sku": "b"}] },
             doc! { "items": [{"sku": "b"}, {"sku": "c"}] },
         ]);
-        assert_eq!(lookup_keys(&input, "items.sku").len(), 3);
+        assert_eq!(wanted_keys(&input, "items.sku").len(), 3);
         // Nothing at the path is nothing wanted, and an explicit null is a key.
-        assert!(lookup_keys(&docs(vec![doc! { "x": 1 }]), "items.sku").is_empty());
-        assert_eq!(lookup_keys(&docs(vec![doc! { "k": Bson::Null }]), "k"), vec![Bson::Null]);
+        assert!(wanted_keys(&docs(vec![doc! { "x": 1 }]), "items.sku").is_empty());
+        assert_eq!(
+            wanted_keys(&docs(vec![doc! { "k": Bson::Null }]), "k"),
+            join_keys_of(&[Bson::Null])
+        );
     }
 
     #[test]
@@ -5027,7 +5119,7 @@ mod tests {
         // Truncating would return a `$group` over part of the input that looks
         // exactly like one over all of it — undetectable by the caller.
         let input: Vec<Document> = (0..50).map(|i| doc! { "k": i }).collect();
-        let limits = Limits { max_documents: 10, ..Default::default() };
+        let limits = Limits { max_documents: Some(10), ..Default::default() };
         let stages = parse(&[doc! {"$group": {"_id": "$k", "n": {"$sum": 1}}}]).unwrap();
 
         let err = apply(&stages[0], input, &limits).unwrap_err().to_string();
@@ -5040,7 +5132,7 @@ mod tests {
         // Worded and answered as before, but its own kind, so an `$and`,
         // `$or` or `$last` cannot hold it back (ADR-211).
         let input: Vec<Document> = (0..3).map(|i| doc! { "k": i }).collect();
-        let limits = Limits { max_documents: 2, ..Default::default() };
+        let limits = Limits { max_documents: Some(2), ..Default::default() };
         let stages = parse(&[doc! {"$group": {"_id": "$k"}}]).unwrap();
         let err = apply(&stages[0], input, &limits).unwrap_err();
         assert!(matches!(err, Error::Limit(_)), "{err:?}");
@@ -5058,7 +5150,7 @@ mod tests {
         // outer loop ends; checking only at the end would allocate all of it.
         let input: Vec<Document> =
             (0..5).map(|_| doc! { "xs": (0..100).collect::<Vec<i32>>() }).collect();
-        let limits = Limits { max_documents: 50, ..Default::default() };
+        let limits = Limits { max_documents: Some(50), ..Default::default() };
         let stages = parse(&[doc! {"$unwind": "$xs"}]).unwrap();
 
         let err = apply(&stages[0], input, &limits).unwrap_err().to_string();
@@ -5078,9 +5170,9 @@ mod tests {
     }
 
     #[test]
-    fn lookup_keys_are_distinct_and_ordered() {
+    fn lookup_keys_are_distinct() {
         let input = docs(vec![doc! {"u": 1}, doc! {"u": 2}, doc! {"u": 1}, doc! {"u": 1.0}]);
-        let keys = lookup_keys(&input, "u");
+        let keys = wanted_keys(&input, "u");
         assert_eq!(keys.len(), 2, "1, 2 and 1.0 yield two distinct keys: {keys:?}");
     }
 

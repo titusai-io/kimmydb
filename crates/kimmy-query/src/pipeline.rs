@@ -62,10 +62,10 @@
 //! stage that charged it as it built it, and the stage that takes it charges it as its
 //! input, as the loop did (a barrier at its run, a streaming or fused sink on arrival).
 //!
-//! A barrier, and the collector, also refuse when they would hold more than the pipeline's
-//! `max_documents`, where the stages that stream have no such ceiling; a fused sink refuses
-//! when its state would hold more groups than that ([`crate::aggregate::check_limit`]), which
-//! is what the number of documents is a bound on.
+//! A caller may also set `max_documents` (ADR-315: a member sets none). A barrier, and the
+//! collector, then refuse when they would hold more than that, where the stages that stream
+//! have no such ceiling; a fused sink refuses when its state would hold more groups than that
+//! ([`crate::aggregate::check_limit`]), which is what the number of documents is a bound on.
 //!
 //! # The request deadline (ADR-266)
 //!
@@ -450,7 +450,7 @@ impl<'a, E: From<Error>> Drop for Chain<'a, E> {
 ///
 /// A document pushed one at a time is charged as it arrives, to a lease made when the first
 /// does, and refused at the one that takes the request over its limit (ADR-269); so is the
-/// one that would be the first over `max_documents`, in the words a stage that produced
+/// one that would be the first over `max_documents`, if the caller set it, in the words a stage that produced
 /// that many has always been refused in (`aggregate::check_limit`). A `Vec` pushed whole is taken without a
 /// copy and not charged, while nothing has been pushed one at a time: it is charged by the
 /// stage that takes it, as its input. Either way `lease` is `Some` only when every document
@@ -813,7 +813,7 @@ impl State for Heap<'_> {
     }
 
     fn finish(self: Box<Self>) -> Result<Vec<Document>, Error> {
-        Ok(self.top.into_sorted().into_iter().skip(self.skip).take(self.limit).collect())
+        Ok(self.top.into_sorted()?.into_iter().skip(self.skip).take(self.limit).collect())
     }
 }
 
@@ -1537,6 +1537,35 @@ mod tests {
     }
 
     #[test]
+    fn what_an_unwind_still_holds_is_counted_once_and_not_for_every_element() {
+        // What is charged is the document without its array and the elements still to come.
+        let limits = Limits::default();
+        let stage = parsed(&[doc! {"$unwind": "$a"}]).remove(0);
+        let spec = unwind_spec(&stage, &limits);
+        let items = [Bson::Int32(1), "a text of its own".into(), Bson::Null, doc! {"x": 1}.into()];
+        let doc = doc! {"_id": 1, "a": items.to_vec(), "b": "beside"};
+        let kept = crate::budget::held_bytes(&doc! {"_id": 1, "a": null, "b": "beside"});
+        let mut fan = Fan::start(&spec, doc).unwrap();
+        for next in 0..=items.len() {
+            let rest: usize = items[next..].iter().map(crate::budget::held_bytes_bson).sum();
+            // The last element takes the document with it.
+            let holds = if next == items.len() { 0 } else { kept + rest };
+            assert_eq!(fan.held_bytes(), holds, "{next} handed out");
+            let given = fan.next(&spec, &mut Ticker::new()).unwrap();
+            assert_eq!(given.is_some(), next < items.len());
+        }
+
+        // Counted anew for each of 100,000 elements this is five billion steps.
+        let long: Vec<Bson> = (0..100_000).map(Bson::Int32).collect();
+        let stages = parsed(&[doc! {"$unwind": "$a"}, doc! {"$match": {"a": 99_999}}]);
+        let started = std::time::Instant::now();
+        let mut chain = build(&stages, &unused, &limits, &[]);
+        assert_eq!(chain.push(doc! {"_id": 1, "a": long}).unwrap(), Flow::More);
+        assert_eq!(chain.finish().unwrap().len(), 1);
+        assert!(started.elapsed().as_secs() < 30, "took {:?}", started.elapsed());
+    }
+
+    #[test]
     fn a_full_limit_after_an_unwind_ends_its_array_and_one_before_it_does_not() {
         let limits = Limits::default();
         let calls = Calls::default();
@@ -1733,7 +1762,7 @@ mod tests {
 
     #[test]
     fn a_stage_that_blocks_and_the_answer_refuse_past_the_documents_the_pipeline_may_hold() {
-        let limits = Limits { max_documents: 3, ..Limits::default() };
+        let limits = Limits { max_documents: Some(3), ..Limits::default() };
         let run = |_: &Stage, input: Vec<Document>, _: Option<Lease>| Ok::<_, Error>(input);
         // Three documents streamed to a stage that blocks are held; the fourth is refused.
         let stages = parsed(&[doc! {"$addFields": {"c": 1}}, doc! {"$sort": {"_id": 1}}]);
@@ -2087,7 +2116,7 @@ mod tests {
     #[test]
     fn the_buckets_of_a_group_are_held_to_the_pipeline_limit_and_its_input_is_not() {
         // Two thousand documents of two keys through a limit of ten documents: answered.
-        let limits = Limits { max_documents: 10, ..Limits::default() };
+        let limits = Limits { max_documents: Some(10), ..Limits::default() };
         let stages = parsed(&[doc! {"$group": {"_id": {"$mod": ["$_id", 2]}, "n": {"$sum": 1}}}]);
         let mut chain = build(&stages, &unused, &limits, &[]);
         for id in 0..2000 {
@@ -2347,7 +2376,7 @@ mod tests {
         assert_eq!(limits.buffer.used(), 0);
         // And a sample larger than the documents the pipeline may hold is refused when the
         // reservoir would hold more, which is not when it is asked for.
-        let limits = Limits { max_documents: 3, ..Limits::default() };
+        let limits = Limits { max_documents: Some(3), ..Limits::default() };
         let mut chain = build(&stages, &unused, &limits, &[]);
         for doc in grouped(3, 10) {
             let _ = chain.push(doc).unwrap();

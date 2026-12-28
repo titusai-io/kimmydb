@@ -89,13 +89,7 @@ pub fn aggregate_explain_with_limits(
             planned.sort_by_index = sort_by_index;
             let mut source = planned.plan_json();
             source["stages"] = json!(consumed);
-            describe_source(
-                &mut source,
-                &access,
-                sort_by_index,
-                &stages[consumed..body],
-                limits.max_documents,
-            );
+            describe_source(&mut source, &access, sort_by_index, &stages[consumed..body]);
             // The ways a plan can be overtaken inside the read snapshot: an index-ordered
             // sort re-checks multikey and unkeyed status (falling back to in-memory $sort),
             // and a range plan that intersected both ends re-checks multikey (falling back
@@ -171,7 +165,6 @@ pub fn database_explain(
             "source": {
                 "strategy": "documents",
                 "stages": 1,
-                "maxDocuments": state.aggregate_limits().max_documents,
                 "holds": "the documents its expression gives, held whole and handed to the \
                           first stage",
             },
@@ -190,20 +183,10 @@ pub fn database_explain(
 /// takes the source a document at a time ([`pipeline::streams_source`]), what the pipeline
 /// takes of it when that is known ([`pipeline::source_bound`]), and whether the access path is
 /// an index range read in `_id` order, which holds its keys.
-fn describe_source(
-    source: &mut Value,
-    access: &Access,
-    sort_by_index: bool,
-    chain: &[Stage],
-    max_documents: usize,
-) {
+fn describe_source(source: &mut Value, access: &Access, sort_by_index: bool, chain: &[Stage]) {
     let streams = pipeline::streams_source(chain);
     let nothing = streams && pipeline::takes_nothing(chain);
     source["streams"] = json!(streams);
-    // The pipeline's ceiling, on every filtered source: a source read whole is held to it
-    // (`the source read`), and what a stage that blocks holds and the answer are held to it
-    // whether the source streams or not.
-    source["maxDocuments"] = json!(max_documents);
     if nothing {
         source["holds"] = json!(
             "no document: the pipeline takes none of the source (a window that takes nothing), \
@@ -211,14 +194,13 @@ fn describe_source(
         );
     } else if streams {
         source["holds"] = json!(
-            "no document of the source: each is passed to the first stage as it is read, and the \
-             read has no ceiling of its own; maxDocuments still holds what a stage that blocks \
-             keeps and the answer"
+            "no document of the source: each is passed to the first stage as it is read; what a \
+             stage that blocks keeps, and the answer, are held to the memory limit"
         );
     } else {
         source["holds"] = json!(
             "every document the read admits, charged as `the source read` until the first stage \
-             takes it; a read past maxDocuments is refused 400, and past the memory limit 413"
+             takes it; a read past the memory limit is refused 413"
         );
     }
     if streams && let Some(bound) = pipeline::source_bound(chain) {
@@ -239,12 +221,7 @@ fn describe_source(
                  documents of the source) and more of them while the filter rejects what they \
                  find, up to the whole range; the keys held are {keys}"
             ),
-            (true, None) =>
-                format!("{read}; every key of the range is held while it is read, {keys}"),
-            (false, _) => format!(
-                "{read}, in passes of up to maxDocuments + 1 candidates and more of them while \
-                 the filter rejects what they find; the keys held are {keys}"
-            ),
+            _ => format!("{read}; every key of the range is held while it is read, {keys}"),
         });
     }
 }
@@ -440,7 +417,7 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
         Stage::Documents(_) => {
             out["runs"] = json!("documents");
             "gives the documents its expression evaluates to, with no input; a source, only ever \
-             first, and its documents count against the pipeline's document limit"
+             first, and its documents are held to the memory limit"
                 .into()
         }
         Stage::GraphLookup(spec) => {
@@ -454,8 +431,8 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
                 "once per execution of the stage, and not at all when no document reaches it"
             );
             "scans the foreign collection once, files it in memory by connectToField and walks \
-             it per input document, each document at most once; what is reached counts against \
-             the pipeline's document limit"
+             it per input document, each document at most once; what it files, and what it \
+             reaches, are held to the memory limit"
                 .into()
         }
         Stage::UnionWith(spec) if spec.coll.is_none() => {
@@ -476,11 +453,9 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
                  that does not exist reads as empty on a node with no peers"
             );
             "emits every document that reaches it, then the foreign collection's documents run \
-             through the sub-pipeline; the collection is read whole and what is read counts \
-             against the pipeline's document limit, as a $lookup's does; what the stage appends \
-             (input plus appended, in documents) counts against it too, and the appended \
-             documents' bytes against the 16 MiB a stored document may be; the input's bytes \
-             are not charged"
+             through the sub-pipeline; the collection is read whole and what is read is held to \
+             the memory limit, as a $lookup's is; the documents the stage appends are held to \
+             it too, and to the 16 MiB a stored document may be"
                 .into()
         }
         Stage::SortByCount(_) => {
@@ -490,8 +465,8 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
         }
         Stage::Sample(n) => {
             out["size"] = json!(n);
-            "keeps this many documents chosen at random, in a random order; the pipeline's document \
-             limit applies to what it keeps"
+            "keeps this many documents chosen at random, in a random order; what it keeps is held \
+             to the memory limit"
                 .into()
         }
         Stage::Redact(_) => {
@@ -529,7 +504,7 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
             out["field"] = json!(spec.field);
             out["partitionByFields"] = json!(spec.partition_fields);
             "sorts each partition by the field and generates documents for the gaps; the \
-             documents it would generate are counted against the pipeline's document limit \
+             documents it would generate are counted, and their bytes held to the memory limit, \
              before any is made"
                 .into()
         }
@@ -560,7 +535,7 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
                     .collect::<Vec<_>>()
             );
             "runs every facet over the same input, in memory, and answers one document of \
-             arrays; each facet's output counts against the pipeline's document limit"
+             arrays; the output of every facet is held to the memory limit"
                 .into()
         }
         Stage::Merge(spec) => {
@@ -948,7 +923,8 @@ mod tests {
         ] {
             assert!(!text.contains(measured), "{measured} in {text}");
         }
-        assert_eq!(out["explain"]["source"]["maxDocuments"], aggregate::DEFAULT_MAX_DOCUMENTS);
+        // There is no number of documents a run is held to, so a plan names none (ADR-315).
+        assert!(!text.contains("maxDocuments"), "{text}");
     }
 
     /// A plan reports what a run may hold and the state of the node's pool (ADR-269), and
@@ -989,16 +965,20 @@ mod tests {
             explain(&state, &root(), "a", pipeline.clone())
                 .unwrap_or_else(|e| panic!("{pipeline}: {e:?}"));
         }
-        // Over the ceiling a run refuses; a plan has nothing to count.
-        let tight = aggregate::Limits { max_documents: 3, ..Default::default() };
+        // Over the memory limit a run refuses; a plan holds nothing, and names the limit.
+        let tight = || aggregate::Limits {
+            buffer: kimmy_query::budget::BufferBudget::new(1_000),
+            ..Default::default()
+        };
         let pipeline = json!([{ "$match": {} }]);
-        let run = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
-            exec::aggregate_with_limits(&state, &root(), "app", "a", &pipeline, tight.clone()),
-        );
+        let run = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(exec::aggregate_with_limits(&state, &root(), "app", "a", &pipeline, tight()));
         assert!(run.is_err());
         let planned =
-            aggregate_explain_with_limits(&state, &root(), "app", "a", &pipeline, tight).unwrap();
-        assert_eq!(planned["explain"]["source"]["maxDocuments"], 3);
+            aggregate_explain_with_limits(&state, &root(), "app", "a", &pipeline, tight()).unwrap();
+        assert_eq!(planned["explain"]["memory"]["limitBytes"], 1_000);
     }
 
     /// The multikey note is made only for a range plan that intersected both ends,
@@ -1419,68 +1399,68 @@ mod tests {
         // a streaming pipeline.
         pin(
             json!([{"$match": {"n": {"$gt": 1}}}, {"$project": {"k": 1}}, {"$limit": 5}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer", "sourceBound": 5, "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order, in passes of 5 keys (the pipeline takes at most that many documents of the source) and more of them while the filter rejects what they find, up to the whole range; the keys held are charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit", "sourceBound": 5, "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order, in passes of 5 keys (the pipeline takes at most that many documents of the source) and more of them while the filter rejects what they find, up to the whole range; the keys held are charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
             json!([{"stage": "$limit", "runs": "inMemory", "limit": 5, "hold": "streams", "detail": format!("keeps the first documents that reach it; {STREAMS}")}, {"stage": "$project", "runs": "inMemory", "hold": "streams", "detail": format!("reshapes each document that reaches it; {STREAMS}")}]),
         );
         // a pipeline that keeps a state.
         pin(
             json!([{"$match": {"n": {"$gt": 1}}}, {"$group": {"_id": "$n", "c": {"$sum": 1}}}, {"$count": "total"}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order; every key of the range is held while it is read, charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order; every key of the range is held while it is read, charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
             json!([{"stage": "$group", "runs": "inMemory", "hold": "state", "state": "groups", "detail": "groups the documents that reach it by the `_id` expression, with one output per group; holds a state, not its input: its groups, one for each distinct key"}, {"stage": "$count", "runs": "inMemory", "field": "total", "hold": "state", "state": "counter", "detail": "counts the documents that reach it and emits one document; holds a state, not its input: a counter"}]),
         );
         // a stage that blocks, and a source read whole.
         pin(
             json!([{"$sort": {"k": 1}}, {"$project": {"k": 1}}, {"$match": {"n": 1}}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": false, "maxDocuments": 100000, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past maxDocuments is refused 400, and past the memory limit 413"}),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "blocks", "detail": format!("sorts the documents that reach it by the keys; {BLOCKS}")}, {"stage": "$project", "runs": "inMemory", "hold": "streams", "detail": format!("reshapes each document that reaches it; {STREAMS}")}, {"stage": "$match", "runs": "inMemory", "hold": "streams", "detail": format!("filters the documents that reach it, in memory; never planned, and no index is used; {STREAMS}")}]),
         );
         // a `$match` right after a `$sort` runs before it (q7s4l 32): explain shows the pipeline
         // as it runs, the match planned as the leading match and only the sort left as a stage.
         pin(
             json!([{"$sort": {"k": 1}}, {"$match": {"n": 1}}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "maxDocuments": 100000, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past maxDocuments is refused 400, and past the memory limit 413"}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "blocks", "detail": format!("sorts the documents that reach it by the keys; {BLOCKS}")}]),
         );
         // a sort and limit is a heap, and what follows it streams.
         pin(
             json!([{"$sort": {"k": -1}}, {"$project": {"k": 1}}, {"$limit": 3}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer"}),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["-k"], "hold": "state", "heapDocuments": 3, "state": "heap", "detail": "sorts the documents that reach it by the keys; holds a state, not its input: a heap of the first 3 documents of the sort, the $skip and $limit after it counted"}, {"stage": "$limit", "runs": "inMemory", "limit": 3, "hold": "state", "heapDocuments": 3, "state": "heap", "foldedInto": "$sort", "detail": "keeps the first documents that reach it; part of the heap of the $sort before it, which holds nothing else"}, {"stage": "$project", "runs": "inMemory", "hold": "streams", "detail": format!("reshapes each document that reaches it; {STREAMS}")}]),
         );
         // a sort, skip and limit is one heap.
         pin(
             json!([{"$sort": {"k": -1}}, {"$skip": 2}, {"$limit": 3}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer"}),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["-k"], "hold": "state", "heapDocuments": 5, "state": "heap", "detail": "sorts the documents that reach it by the keys; holds a state, not its input: a heap of the first 5 documents of the sort, the $skip and $limit after it counted"}, {"stage": "$skip", "runs": "inMemory", "skip": 2, "hold": "state", "heapDocuments": 5, "state": "heap", "foldedInto": "$sort", "detail": "drops the first documents that reach it; part of the heap of the $sort before it, which holds nothing else"}, {"stage": "$limit", "runs": "inMemory", "limit": 3, "hold": "state", "heapDocuments": 5, "state": "heap", "foldedInto": "$sort", "detail": "keeps the first documents that reach it; part of the heap of the $sort before it, which holds nothing else"}]),
         );
         // a window moved to the head bounds the source.
         pin(
             json!([{"$addFields": {"x": 1}}, {"$skip": 2}, {"$limit": 3}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer", "sourceBound": 5}),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit", "sourceBound": 5}),
             json!([{"stage": "$skip", "runs": "inMemory", "skip": 2, "hold": "streams", "detail": format!("drops the first documents that reach it; {STREAMS}")}, {"stage": "$limit", "runs": "inMemory", "limit": 3, "hold": "streams", "detail": format!("keeps the first documents that reach it; {STREAMS}")}, {"stage": "$addFields", "runs": "inMemory", "hold": "streams", "detail": format!("adds computed fields to each document that reaches it; {STREAMS}")}]),
         );
         // a barrier-first pipeline keeps the ceiling.
         pin(
             json!([{"$match": {"n": {"$gt": 1}}}, {"$sort": {"k": 1}}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "maxDocuments": 100000, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past maxDocuments is refused 400, and past the memory limit 413", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order, in passes of up to maxDocuments + 1 candidates and more of them while the filter rejects what they find; the keys held are charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413", "indexRange": "read whole, in time proportional to the range, to deliver its documents in _id order; every key of the range is held while it is read, charged to the request's memory as `the index range of $match`, and a range too large is refused 413"}),
             json!([{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "blocks", "detail": format!("sorts the documents that reach it by the keys; {BLOCKS}")}]),
         );
         // a facet branch is laid out as a pipeline.
         pin(
             json!([{"$facet": {"a": [{"$sort": {"k": 1}}, {"$limit": 2}], "b": [{"$count": "n"}]}}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": false, "maxDocuments": 100000, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past maxDocuments is refused 400, and past the memory limit 413"}),
-            json!([{"stage": "$facet", "runs": "inMemory", "facets": [{"name": "a", "stages": [{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "state", "heapDocuments": 2, "state": "heap", "detail": "sorts the documents that reach it by the keys; holds a state, not its input: a heap of the first 2 documents of the sort, the $skip and $limit after it counted"}, {"stage": "$limit", "runs": "inMemory", "limit": 2, "hold": "state", "heapDocuments": 2, "state": "heap", "foldedInto": "$sort", "detail": "keeps the first documents that reach it; part of the heap of the $sort before it, which holds nothing else"}]}, {"name": "b", "stages": [{"stage": "$count", "runs": "inMemory", "field": "n", "hold": "state", "state": "counter", "detail": "counts the documents that reach it and emits one document; holds a state, not its input: a counter"}]}], "hold": "blocks", "detail": format!("runs every facet over the same input, in memory, and answers one document of arrays; each facet's output counts against the pipeline's document limit; {BLOCKS}")}]),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": false, "holds": "every document the read admits, charged as `the source read` until the first stage takes it; a read past the memory limit is refused 413"}),
+            json!([{"stage": "$facet", "runs": "inMemory", "facets": [{"name": "a", "stages": [{"stage": "$sort", "runs": "inMemory", "keys": ["k"], "hold": "state", "heapDocuments": 2, "state": "heap", "detail": "sorts the documents that reach it by the keys; holds a state, not its input: a heap of the first 2 documents of the sort, the $skip and $limit after it counted"}, {"stage": "$limit", "runs": "inMemory", "limit": 2, "hold": "state", "heapDocuments": 2, "state": "heap", "foldedInto": "$sort", "detail": "keeps the first documents that reach it; part of the heap of the $sort before it, which holds nothing else"}]}, {"name": "b", "stages": [{"stage": "$count", "runs": "inMemory", "field": "n", "hold": "state", "state": "counter", "detail": "counts the documents that reach it and emits one document; holds a state, not its input: a counter"}]}], "hold": "blocks", "detail": format!("runs every facet over the same input, in memory, and answers one document of arrays; the output of every facet is held to the memory limit; {BLOCKS}")}]),
         );
         // a sample is a reservoir, and a sink blocks.
         pin(
             json!([{"$sample": {"size": 4}}, {"$out": "o"}]),
-            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "maxDocuments": 100000, "holds": "no document of the source: each is passed to the first stage as it is read, and the read has no ceiling of its own; maxDocuments still holds what a stage that blocks keeps and the answer"}),
-            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; the pipeline's document limit applies to what it keeps; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("writes the pipeline's output into the target: inserts in chunks of storage.multi_chunk_docs when the target is new or empty, or stages into a hidden collection and swaps it atomically on each member when the target holds documents. A plan writes nothing and creates nothing; {BLOCKS}")}]),
+            json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit"}),
+            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; what it keeps is held to the memory limit; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("writes the pipeline's output into the target: inserts in chunks of storage.multi_chunk_docs when the target is new or empty, or stages into a hidden collection and swaps it atomically on each member when the target holds documents. A plan writes nothing and creates nothing; {BLOCKS}")}]),
         );
         // a window that takes nothing reads nothing.
         pin(
             json!([{"$match": {"n": {"$gt": 1}}}, {"$limit": 3}, {"$skip": 5}, {"$project": {"k": 1}}]),
-            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "maxDocuments": 100000, "holds": "no document: the pipeline takes none of the source (a window that takes nothing), and the run reads none", "sourceBound": 0}),
+            json!({"strategy": "index", "index": "n_1", "indexFieldsUsed": 1, "stages": 1, "streams": true, "holds": "no document: the pipeline takes none of the source (a window that takes nothing), and the run reads none", "sourceBound": 0}),
             json!([{"stage": "$limit", "runs": "inMemory", "limit": 0, "hold": "streams", "detail": format!("keeps the first documents that reach it; {STREAMS}")}, {"stage": "$project", "runs": "inMemory", "hold": "streams", "detail": format!("reshapes each document that reaches it; {STREAMS}")}]),
         );
     }
@@ -1605,7 +1585,7 @@ mod tests {
                 json!({ "$count": "c" }),
             ],
         ]);
-        let tight = aggregate::Limits { max_documents: 3, ..Default::default() };
+        let tight = aggregate::Limits { max_documents: Some(3), ..Default::default() };
         let docs = |n: i64| (0..n).map(|i| bson::doc! { "_id": i, "n": i, "k": i, "x": [i] });
         for specs in shapes {
             let pipeline = Value::Array(specs);
@@ -1662,8 +1642,8 @@ mod tests {
             // The source streams exactly when a run does not hold it whole under the ceiling.
             let source = &planned["explain"]["source"];
             assert_eq!(source["streams"], pipeline::streams_source(chain), "{pipeline}");
-            // The pipeline's ceiling is reported whether the source streams or not.
-            assert_eq!(source["maxDocuments"], aggregate::DEFAULT_MAX_DOCUMENTS, "{pipeline}");
+            // No number of documents is reported, whether the source streams or not (ADR-315).
+            assert!(source.get("maxDocuments").is_none(), "{pipeline}");
             if consumed == 0 {
                 let run = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
                     exec::aggregate_with_limits(

@@ -33,11 +33,21 @@ enum Mode {
     Whole,
 }
 
-fn run_with(state: &SharedState, pipeline: &Value, join: bool, max_documents: usize) -> Run {
+fn run_with(
+    state: &SharedState,
+    pipeline: &Value,
+    join: bool,
+    max_documents: Option<usize>,
+) -> Run {
     run_mode(state, pipeline, if join { Mode::Join } else { Mode::Loop }, max_documents)
 }
 
-fn run_mode(state: &SharedState, pipeline: &Value, mode: Mode, max_documents: usize) -> Run {
+fn run_mode(
+    state: &SharedState,
+    pipeline: &Value,
+    mode: Mode,
+    max_documents: Option<usize>,
+) -> Run {
     DISABLED.with(|d| d.set(mode != Mode::Join));
     WHOLE.with(|w| w.set(mode == Mode::Whole));
     BUILDS.with(|n| n.set(0));
@@ -60,10 +70,10 @@ fn run_mode(state: &SharedState, pipeline: &Value, mode: Mode, max_documents: us
 /// Three ways, asserting the same outcome: the join, the nested loop, and the shape
 /// before the split (the whole conjunction for every pair). Returns the join's run.
 fn both(state: &SharedState, pipeline: &Value) -> Run {
-    both_limited(state, pipeline, aggregate::DEFAULT_MAX_DOCUMENTS)
+    both_limited(state, pipeline, None)
 }
 
-fn both_limited(state: &SharedState, pipeline: &Value, max_documents: usize) -> Run {
+fn both_limited(state: &SharedState, pipeline: &Value, max_documents: Option<usize>) -> Run {
     let whole = run_mode(state, pipeline, Mode::Whole, max_documents);
     assert_eq!((whole.builds, whole.probes), (0, 0), "the reference never builds");
     let looped = run_mode(state, pipeline, Mode::Loop, max_documents);
@@ -618,7 +628,7 @@ fn the_ceiling_is_the_loops_on_any_input() {
         let dir = tempfile::tempdir().unwrap();
         let inputs = (0..4).map(|i| doc! { "_id": i, "v": i % 2 }).collect();
         let state = state_with(&dir, inputs, foreign.clone());
-        both_limited(&state, &eq_on_k(), limit);
+        both_limited(&state, &eq_on_k(), Some(limit));
     }
 }
 
@@ -650,13 +660,13 @@ fn only_a_top_level_and_of_an_eq_is_recognised() {
     ];
     for shape in shapes {
         let pipeline = lookup(json!({ "v": "$v" }), json!([{ "$match": shape }]));
-        let run = run_with(&state, &pipeline, true, aggregate::DEFAULT_MAX_DOCUMENTS);
+        let run = run_with(&state, &pipeline, true, None);
         if shape.to_string().contains("[\"$k\"")
             && !shape.to_string().contains("$eq\":[\"$k\",\"$$v\",1")
         {
             assert_eq!((run.builds, run.probes), (0, 0), "{shape}");
         }
-        let looped = run_with(&state, &pipeline, false, aggregate::DEFAULT_MAX_DOCUMENTS);
+        let looped = run_with(&state, &pipeline, false, None);
         assert_eq!(run.outcome, looped.outcome, "{shape}");
     }
 }
@@ -785,7 +795,7 @@ fn join_cell() {
         eq_on_k()
     };
     let started = std::time::Instant::now();
-    let run = run_with(&state, &pipeline, join, 10_000_000);
+    let run = run_with(&state, &pipeline, join, None);
     let ms = started.elapsed().as_millis();
     let attached: usize =
         run.outcome.as_ref().map(|v| ids(v).iter().map(Vec::len).sum()).unwrap_or(0);

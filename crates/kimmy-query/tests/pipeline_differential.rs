@@ -758,7 +758,7 @@ proptest! {
         }
         prop_assert!(top.peak() <= keep);
         prop_assert_eq!(top.peak(), docs.len().min(keep), "it fills to the most it keeps");
-        let got: Vec<Document> = top.into_sorted().into_iter().skip(skip).take(limit).collect();
+        let got: Vec<Document> = top.into_sorted().unwrap().into_iter().skip(skip).take(limit).collect();
         let want = naive_sort_then_take(&keys, &docs, skip, limit);
         prop_assert_eq!(format!("{got:?}"), format!("{want:?}"), "{:?}", keys);
         // And what it held is what the sort of everything gives, as `sort_until_deadline` does.

@@ -8335,7 +8335,7 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     let auth = kimmy_api::state::Auth(kimmy_auth::Principal::superuser("test"));
     let pipeline = json!([{ "$vectorSearch": { "vector": [1.0, 0.0, 0.0], "k": 3 } }]);
 
-    let tight = kimmy_query::aggregate::Limits { max_documents: 2, ..Default::default() };
+    let tight = kimmy_query::aggregate::Limits { max_documents: Some(2), ..Default::default() };
     let err = kimmy_api::exec::aggregate_with_limits(
         &server.state,
         &auth,
@@ -8350,7 +8350,7 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     assert!(text.contains("$vectorSearch produced 3 documents"), "{text}");
     assert!(text.contains("pipeline limit of 2"), "{text}");
 
-    let roomy = kimmy_query::aggregate::Limits { max_documents: 3, ..Default::default() };
+    let roomy = kimmy_query::aggregate::Limits { max_documents: Some(3), ..Default::default() };
     let out = kimmy_api::exec::aggregate_with_limits(
         &server.state,
         &auth,
@@ -8362,6 +8362,79 @@ async fn vector_search_stage_hits_are_held_to_the_pipeline_ceiling() {
     .await
     .unwrap();
     assert_eq!(out["count"], 3, "{out:?}");
+}
+
+/// No number of documents is a limit (ADR-315): groups, a sort and an answer of a stage of more
+/// than 100,000 documents, where 100,000 was refused until 0.76.0. What stops a pipeline is the
+/// memory the request may hold, with its own refusal.
+#[tokio::test]
+async fn an_aggregation_is_limited_by_memory_and_not_by_a_number_of_documents() {
+    async fn with_one_document(memory: Option<kimmy_api::AggregateMemory>) -> (Server, String) {
+        let server = Server::start().await;
+        if let Some(memory) = memory {
+            server.state.set_aggregate_memory(memory);
+        }
+        let token = server.root().await;
+        server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "one" })).await;
+        server.post("/v1/db/shop/coll/one/docs", Some(&token), json!({ "_id": 1 })).await;
+        (server, token)
+    }
+    let (server, token) = with_one_document(None).await;
+    let agg = "/v1/db/shop/coll/one/aggregate";
+    let many = 100_001;
+    let made = json!([
+        { "$project": { "_id": { "$range": [0, many] } } },
+        { "$unwind": "$_id" },
+    ]);
+    let with = |stages: serde_json::Value| {
+        let all: Vec<_> =
+            made.as_array().unwrap().iter().chain(stages.as_array().unwrap()).cloned().collect();
+        json!({ "pipeline": all })
+    };
+    for stages in [
+        json!([{ "$group": { "_id": "$_id" } }, { "$count": "n" }]),
+        json!([{ "$sort": { "_id": -1 } }, { "$count": "n" }]),
+        json!([{ "$sortByCount": "$_id" }, { "$count": "n" }]),
+    ] {
+        let res = server.post(agg, Some(&token), with(stages.clone())).await;
+        assert_eq!(res.status, 200, "{stages}: {:?}", res.body);
+        assert_eq!(res.body["documents"][0]["n"], many, "{stages}");
+    }
+
+    let small = kimmy_api::AggregateMemory::new(4 << 20, 8 << 20);
+    let (server, token) = with_one_document(Some(small)).await;
+    for stages in [
+        json!([{ "$group": { "_id": "$_id" } }, { "$count": "n" }]),
+        json!([{ "$sort": { "_id": -1 } }, { "$count": "n" }]),
+        json!([]),
+    ] {
+        let res = server.post(agg, Some(&token), with(stages.clone())).await;
+        assert_eq!(res.status, 413, "{stages}: {:?}", res.body);
+        let message = res.body["message"].as_str().unwrap();
+        assert!(message.contains("aggregate.memory_limit_bytes"), "{message}");
+    }
+}
+
+/// `find_and_modify` with a `sort` chooses among any number of matches (ADR-315); more than
+/// 10,000 were refused until 0.76.0.
+#[tokio::test]
+async fn find_and_modify_sorts_any_number_of_matches() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "jobs" })).await;
+    let last = 10_500i64;
+    let meta = server.state.engine.get_collection("shop", "jobs").unwrap();
+    let docs = (0..=last).map(|i| bson::doc! { "_id": i, "at": last - i, "s": "new" }).collect();
+    server.state.engine.insert_many(&meta, docs).unwrap();
+    let claim = json!({
+        "filter": { "s": "new" }, "sort": { "at": 1 }, "update": { "$set": { "s": "taken" } },
+    });
+    for expected in [last, last - 1] {
+        let res =
+            server.post("/v1/db/shop/coll/jobs/find_and_modify", Some(&token), claim.clone()).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+        assert_eq!(res.body["document"]["_id"], expected, "{:?}", res.body);
+    }
 }
 
 /// Three documents that separate the two halves of a hybrid search for the
@@ -28385,26 +28458,4 @@ async fn get_doc_raw_bson_fast_path_matches_legacy_get_doc_covering_parity() {
         .await;
     let unpriv = unpriv_login.body["token"].as_str().unwrap();
     assert_eq!(server.get("/v1/db/shop/coll/missing_coll/docs/1", Some(unpriv)).await.status, 403);
-}
-
-/// `find_and_modify` with a `sort` chooses among any number of matches (ADR-315); more than
-/// 10,000 were refused until 0.76.0.
-#[tokio::test]
-async fn find_and_modify_sorts_any_number_of_matches() {
-    let server = Server::start().await;
-    let token = server.root().await;
-    server.post("/v1/db/shop/collections", Some(&token), json!({ "name": "jobs" })).await;
-    let last = 10_500i64;
-    let meta = server.state.engine.get_collection("shop", "jobs").unwrap();
-    let docs = (0..=last).map(|i| bson::doc! { "_id": i, "at": last - i, "s": "new" }).collect();
-    server.state.engine.insert_many(&meta, docs).unwrap();
-    let claim = json!({
-        "filter": { "s": "new" }, "sort": { "at": 1 }, "update": { "$set": { "s": "taken" } },
-    });
-    for expected in [last, last - 1] {
-        let res =
-            server.post("/v1/db/shop/coll/jobs/find_and_modify", Some(&token), claim.clone()).await;
-        assert_eq!(res.status, 200, "{:?}", res.body);
-        assert_eq!(res.body["document"]["_id"], expected, "{:?}", res.body);
-    }
 }

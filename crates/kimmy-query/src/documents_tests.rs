@@ -61,7 +61,7 @@ fn a_value_that_is_not_an_array_or_an_element_that_is_not_a_document_is_refused(
 
 #[test]
 fn the_documents_count_against_the_document_limit() {
-    let limits = Limits { max_documents: 2, ..Default::default() };
+    let limits = Limits { max_documents: Some(2), ..Default::default() };
     let err =
         run_with(&[doc! {"$documents": [{"a": 1}, {"a": 2}, {"a": 3}]}], &limits).unwrap_err();
     assert!(matches!(err, kimmy_core::Error::Limit(_)), "{err:?}");

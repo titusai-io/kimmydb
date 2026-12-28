@@ -39,9 +39,10 @@
 //! # Limits
 //!
 //! The documents the range would generate are counted **before any is made**, by walking the same
-//! grid without building a document, and held with the input to the pipeline's document limit,
-//! which ends the count at the first one over; the bytes buffered and generated are held to the
-//! request's byte budget ([`crate::budget`]).
+//! grid without building a document, and what each will hold is charged to the request's byte
+//! budget ([`crate::budget`]) as it is counted, beside what is buffered. So a range that would
+//! generate more than the request may hold is refused at the point that passes the limit, with
+//! nothing built, however few documents asked for it (ADR-315).
 
 use std::cmp::Ordering;
 
@@ -50,10 +51,11 @@ use kimmy_core::cmp::canonical_cmp;
 use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result, path};
 
-use crate::aggregate::{Limits, check_limit, group_key};
-use crate::budget::Lease;
+use crate::aggregate::{Limits, group_key};
+use crate::budget::{self, Lease};
 use crate::deadline;
 use crate::expr::{add_to_date, is_date_unit, type_name};
+use crate::shape::sort_by_until_deadline;
 use crate::window::{buffer_name, compare_fields, fields_of};
 
 fn bad<T>(message: impl Into<String>) -> Result<T> {
@@ -393,8 +395,8 @@ fn catch_up(
     sink: &mut dyn Sink,
 ) -> Result<()> {
     while !cursor.done && span.contains(&cursor.next) {
-        // Once for each point generated (ADR-266): a range can make as many as the
-        // pipeline's document limit allows, in the counting pass and again in the build.
+        // Once for each point generated (ADR-266): a range can make as many as memory holds,
+        // in the counting pass and again in the build.
         deadline::tick()?;
         if before.is_some_and(|v| canonical_cmp(&cursor.next, v).is_ge()) {
             break;
@@ -420,23 +422,45 @@ fn pass(grid: &Grid<'_>, cursor: &mut Cursor, value: &Bson) -> Result<()> {
     Ok(())
 }
 
-/// The partition a document is in, made when it is the first of it.
+/// What one partition holds besides its [`Part`] and its key: the lowest and highest value it was
+/// seen at, its span, its cursor, its place in the order, what a document generated in it holds,
+/// and the lists of its documents.
+const PART_WORK: usize = std::mem::size_of::<Option<(Bson, Bson)>>()
+    + std::mem::size_of::<Option<Span>>()
+    + std::mem::size_of::<Option<Cursor>>()
+    + 3 * std::mem::size_of::<usize>()
+    + 2 * std::mem::size_of::<Vec<usize>>();
+
+/// The partition a document is in, made when it is the first of it, and charged before it is kept.
 fn part_of(
     spec: &DensifySpec,
     doc: &Document,
     index: &mut std::collections::HashMap<Vec<u8>, usize>,
     parts: &mut Vec<Part>,
-) -> usize {
+    lease: &mut Lease,
+) -> Result<usize> {
     let held = fields_of(doc, &spec.partition_fields);
-    *index.entry(group_key(&Bson::Document(held.clone()))).or_insert_with(|| {
-        let rep = spec
-            .partition_fields
-            .iter()
-            .map(|f| path::resolve(&held, f).into_iter().next().cloned())
-            .collect();
-        parts.push(Part { fields: held, rep });
-        parts.len() - 1
-    })
+    let key = group_key(&Bson::Document(held.clone()));
+    if let Some(&part) = index.get(&key) {
+        return Ok(part);
+    }
+    let rep: Vec<Option<Bson>> = spec
+        .partition_fields
+        .iter()
+        .map(|f| path::resolve(&held, f).into_iter().next().cloned())
+        .collect();
+    lease.charge(
+        budget::held_bytes(&held)
+            .saturating_add(budget::held_grown::<Part>())
+            .saturating_add(budget::held_options(&rep))
+            .saturating_add(budget::held_entry::<(Vec<u8>, usize)>())
+            .saturating_add(budget::held_blob(key.len()))
+            // The lists of the documents of the partition start with room for four each.
+            .saturating_add(PART_WORK + 2 * budget::held_slots::<usize>(4)),
+    )?;
+    index.insert(key, parts.len());
+    parts.push(Part { fields: held, rep });
+    Ok(parts.len() - 1)
 }
 
 /// Run a parsed `$densify`.
@@ -444,7 +468,9 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
     let mut lease = limits.buffer.lease(buffer_name("$densify"));
     let input_len = input.len();
 
-    // Read every document: its value of the field, its partition.
+    // Read every document: its value of the field, its partition. What a document takes in the
+    // list of them is charged with it; the output is a second list of as many, charged here.
+    lease.charge(budget::held_slots::<Document>(input_len))?;
     let mut docs: Vec<Option<Document>> = Vec::with_capacity(input_len);
     // The documents with no numeric value, and, with bounds "partition", the partition each is in.
     let mut passthrough: Vec<(usize, Option<usize>)> = Vec::new();
@@ -459,8 +485,16 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
         let value = match crate::aggregate::name_value(&doc, &spec.field) {
             // A document without the field is not part of the series.
             Some(Bson::Null) | None => {
-                let part = matches!(spec.bounds, Bounds::Partition)
-                    .then(|| part_of(spec, &doc, &mut index, &mut parts));
+                let part = match spec.bounds {
+                    Bounds::Partition => {
+                        Some(part_of(spec, &doc, &mut index, &mut parts, &mut lease)?)
+                    }
+                    _ => None,
+                };
+                // Its place here, and in the list of its partition.
+                lease.charge(
+                    budget::held_grown::<(usize, Option<usize>)>() + budget::held_grown::<usize>(),
+                )?;
                 passthrough.push((at, part));
                 docs.push(Some(doc));
                 continue;
@@ -493,7 +527,8 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
             ));
         }
         dates = Some(is_date);
-        let part = part_of(spec, &doc, &mut index, &mut parts);
+        let part = part_of(spec, &doc, &mut index, &mut parts, &mut lease)?;
+        lease.charge(budget::held_grown::<Row>() + budget::held_grown::<usize>())?;
         rows.push(Row { value, doc: at, part });
         docs.push(Some(doc));
     }
@@ -516,35 +551,43 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
     }
 
     // Partitions in ascending order of their values, by value within.
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by(|&a, &b| compare_fields(&parts[a].rep, &parts[b].rep, false));
-    rows.sort_by(|a, b| canonical_cmp(&a.value, &b.value));
+    let order: Vec<usize> = (0..parts.len()).collect();
+    let order = sort_by_until_deadline(order, |&a, &b| {
+        compare_fields(&parts[a].rep, &parts[b].rep, false)
+    })?;
+    let rows = sort_by_until_deadline(rows, |a, b| canonical_cmp(&a.value, &b.value))?;
 
     let grid = Grid { step: &spec.step, unit: spec.unit.as_deref() };
-    let spans = spans(spec, &rows, &parts);
+    let spans = spans(spec, &rows, &parts)?;
     // With bounds "partition" the documents with no value lead inside their own partition, in the
     // order they arrived (q7s4v0001, q7s4v0007, q7s4t0016, q7s4t0018). With full or explicit bounds
     // they lead the output, all of them, as they arrived: the reference promises no order there.
     let mut passed: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
     for &(at, part) in &passthrough {
+        deadline::tick()?;
         if let Some(part) = part {
             passed[part].push(at);
         }
     }
 
-    // First pass: how many documents the range makes, before any is made.
-    let mut count = Count { total: input_len, limits };
+    // First pass: how many documents the range makes, before any is made, and what they hold.
+    let mut count = Count {
+        spec,
+        parts: &parts,
+        total: input_len,
+        limits,
+        each: vec![0; parts.len()],
+        lease: &mut lease,
+        owed: 0,
+        at_once: 0,
+    };
     walk(spec, &grid, &rows, &order, &spans, &passed, &mut count)?;
+    count.settle()?;
+    let total = count.total;
     deadline::check()?;
 
     // Second pass: the documents.
-    let mut made = Build {
-        spec,
-        parts: &parts,
-        docs: &mut docs,
-        out: Vec::with_capacity(count.total),
-        lease: &mut lease,
-    };
+    let mut made = Build { spec, parts: &parts, docs: &mut docs, out: Vec::with_capacity(total) };
     // Documents without a value lead, as they arrived (all of them, but with bounds "partition",
     // where each leads its own partition).
     for &(at, part) in &passthrough {
@@ -560,7 +603,7 @@ pub fn apply(spec: &DensifySpec, input: Vec<Document>, limits: &Limits) -> Resul
 }
 
 /// The span of every partition, by partition index.
-fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Vec<Option<Span>> {
+fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Result<Vec<Option<Span>>> {
     // The lowest and highest value of each partition, and of all of them.
     let mut own: Vec<Option<(Bson, Bson)>> = vec![None; parts.len()];
     let mut all: Option<(Bson, Bson)> = None;
@@ -576,11 +619,12 @@ fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Vec<Option<Span>> 
         }
     };
     for r in rows {
+        deadline::tick()?;
         widen(&mut own[r.part], &r.value);
         widen(&mut all, &r.value);
     }
     let inclusive = |(lo, hi): (Bson, Bson)| Span { lo, hi, inclusive: true };
-    match &spec.bounds {
+    Ok(match &spec.bounds {
         Bounds::Explicit(bounds) => {
             let inclusive = canonical_cmp(&bounds.0, &bounds.1).is_eq();
             (0..parts.len())
@@ -589,7 +633,7 @@ fn spans(spec: &DensifySpec, rows: &[Row], parts: &[Part]) -> Vec<Option<Span>> 
         }
         Bounds::Full => (0..parts.len()).map(|_| all.clone().map(inclusive)).collect(),
         Bounds::Partition => own.into_iter().map(|e| e.map(inclusive)).collect(),
-    }
+    })
 }
 
 /// One document: bring its partition's grid up to it; below the start, pass it by.
@@ -656,6 +700,7 @@ fn walk(
                 by_part[r.part].push(i);
             }
             for &p in order {
+                deadline::tick()?;
                 for &at in &passed[p] {
                     deadline::tick()?;
                     sink.pass(at)?;
@@ -671,9 +716,36 @@ fn walk(
     Ok(())
 }
 
+/// The first pass: counts the documents, and charges what each will hold. None of them is made
+/// before the last is charged.
 struct Count<'a> {
+    spec: &'a DensifySpec,
+    parts: &'a [Part],
     total: usize,
     limits: &'a Limits,
+    /// What a document generated in each partition holds, zero until the first: the fields of the
+    /// partition and the value, which takes as much whatever it is.
+    each: Vec<usize>,
+    lease: &'a mut Lease,
+    /// What is counted and not charged yet, at most `at_once`.
+    owed: usize,
+    /// What may be counted before it is charged: [`CHARGED_AT_ONCE`], or the room left under the
+    /// limit where that is less, so that the document that passes the limit is the one refused.
+    at_once: usize,
+}
+
+/// The bytes of generated documents that are charged in one go: they are small and many, and none
+/// is made before all are charged, so the pool is not asked for each.
+const CHARGED_AT_ONCE: usize = 64 * 1024;
+
+impl Count<'_> {
+    /// Charge what is counted so far.
+    fn settle(&mut self) -> Result<()> {
+        self.lease.charge(std::mem::take(&mut self.owed))?;
+        let buffer = &self.limits.buffer;
+        self.at_once = CHARGED_AT_ONCE.min(buffer.cap().saturating_sub(buffer.used()));
+        Ok(())
+    }
 }
 
 impl Sink for Count<'_> {
@@ -685,26 +757,47 @@ impl Sink for Count<'_> {
         Ok(())
     }
 
-    fn generated(&mut self, _: usize, _: Bson) -> Result<()> {
+    fn generated(&mut self, part: usize, value: Bson) -> Result<()> {
         self.total = self.total.saturating_add(1);
-        if self.total > self.limits.max_documents {
+        if let Some(max) = self.limits.max_documents
+            && self.total > max
+        {
             return Err(Error::Limit(format!(
-                "$densify would produce more than {} documents, over the pipeline limit of {}. \
+                "$densify would produce more than {} documents, over the pipeline limit of {max}. \
                  Narrow the range, widen the step, or narrow the pipeline with an earlier $match",
                 self.total - 1,
-                self.limits.max_documents
             )));
         }
-        check_limit("$densify", self.total, self.limits)
+        if self.each[part] == 0 {
+            let first = generate(self.spec, &self.parts[part], value)?;
+            self.each[part] = budget::held_bytes(&first);
+        }
+        self.owed = self.owed.saturating_add(self.each[part]);
+        if self.owed <= self.at_once { Ok(()) } else { self.settle() }
     }
 }
 
+/// The document generated in `part` at `value`: the partition fields first, then the densified
+/// field.
+fn generate(spec: &DensifySpec, part: &Part, value: Bson) -> Result<Document> {
+    let mut doc = Document::new();
+    for f in &spec.partition_fields {
+        if let Some(v) = path::resolve(&part.fields, f).into_iter().next() {
+            path::set(&mut doc, f, v.clone())
+                .map_err(|e| Error::InvalidQuery(format!("cannot set {f:?}: {e}")))?;
+        }
+    }
+    path::set(&mut doc, &spec.field, value)
+        .map_err(|e| Error::InvalidQuery(format!("cannot set {:?}: {e}", spec.field)))?;
+    Ok(doc)
+}
+
+/// The second pass: makes the documents, which the first charged.
 struct Build<'a> {
     spec: &'a DensifySpec,
     parts: &'a [Part],
     docs: &'a mut Vec<Option<Document>>,
     out: Vec<Document>,
-    lease: &'a mut Lease,
 }
 
 impl Sink for Build<'_> {
@@ -723,18 +816,7 @@ impl Sink for Build<'_> {
     }
 
     fn generated(&mut self, part: usize, value: Bson) -> Result<()> {
-        // The partition fields first, then the densified field.
-        let mut doc = Document::new();
-        for f in &self.spec.partition_fields {
-            if let Some(v) = path::resolve(&self.parts[part].fields, f).into_iter().next() {
-                path::set(&mut doc, f, v.clone())
-                    .map_err(|e| Error::InvalidQuery(format!("cannot set {f:?}: {e}")))?;
-            }
-        }
-        path::set(&mut doc, &self.spec.field, value)
-            .map_err(|e| Error::InvalidQuery(format!("cannot set {:?}: {e}", self.spec.field)))?;
-        self.lease.charge_doc(&doc)?;
-        self.out.push(doc);
+        self.out.push(generate(self.spec, &self.parts[part], value)?);
         Ok(())
     }
 }
