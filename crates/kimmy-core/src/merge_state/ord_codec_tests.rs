@@ -642,7 +642,7 @@ fn brief(x: &FieldOrd) -> String {
         Some(Floor::R { stamp }) => out += &format!("r{} ", st(&stamp)),
         None => {}
     }
-    for (wr, c) in &x.firsts {
+    for (wr, c) in x.firsts.iter() {
         out += &format!("F{}:{}.{} ", wr.node.to_bytes()[0] as char, st(&c.0), c.1);
     }
     if let Some(c) = x.last {
@@ -973,7 +973,7 @@ fn the_write_api_refuses_a_document_nested_deeper_than_the_depth_limit() {
             m + 1
         );
         if accepted {
-            let deepest = wr.state.regs.keys().map(|k| k.1.segments().len()).max().unwrap();
+            let deepest = wr.state.regs.keys().map(|k| k.1.depth()).max().unwrap();
             assert_eq!(deepest, m + 1);
         }
         // the same through a set over an existing field, and a replace

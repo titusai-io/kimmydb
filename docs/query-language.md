@@ -1726,8 +1726,14 @@ compiled form is what every document is matched against.
 | ✅ Supported | Character classes, anchors, quantifiers, groups, alternation; flags `i` `m` `s` `x` `u` |
 | ⛔ Not supported | Backreferences (`\1`), lookahead/lookbehind (`(?=)`, `(?<=)`), atomic groups (`(?>)`), possessive quantifiers (`a*+`, `a++`), `\Q…\E`, and the PCRE escapes `\Z`, `\G`, `\h`, `\R` and `\X` |
 
-The tradeoff is deliberate: `regex` guarantees linear-time matching, so a
-pathological pattern cannot become a denial of service against the database.
+The tradeoff is deliberate: `regex` guarantees that one search takes a time that grows
+with the text and not with its square or worse, so a pathological pattern cannot become a
+denial of service against the database. The time also grows with the pattern: one with
+large counted repetitions (`a{3000}`) can take minutes over a text of megabytes. And
+`$regexFindAll` is many searches, one after each match: where each of them has to read on
+to the end of the text before it knows its match, as with `a.*z|a` over a text of `a`,
+that is the square of the text. Either ends at the request's deadline with `503 timeout`,
+like any other work.
 
 **`\d`, `\w`, `\s` and the word boundaries `\b` and `\B` are ASCII.** `\d` is
 `[0-9]`, `\w` is `[0-9A-Za-z_]`, `\s` is space, tab, line feed, vertical tab,
@@ -1789,6 +1795,9 @@ document is read:
 | `$regex` conditions in one filter | 32 |
 | All the patterns of one filter, compiled | 2 MiB |
 | One pattern's lazy DFA cache, per search direction, while matching | 256 KiB (a cap, not a refusal) |
+
+A pattern is only tested here, so its groups are no more than brackets and cost nothing
+([ADR-317](decisions.md#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline)).
 
 Every `$match` of a pipeline, its `$lookup` sub-pipelines included, counts as
 one filter, and all the entries of an update's or a `find_and_modify`'s

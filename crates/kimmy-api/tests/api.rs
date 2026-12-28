@@ -5182,6 +5182,98 @@ async fn deleting_one_member_of_a_three_way_collision_leaves_the_other_two_stand
     assert_eq!(res.body, json!({ "count": 0, "indexes": [] }));
 }
 
+/// A document of 101 to 128 levels, more than a `field` collection holds, is a request that is
+/// refused with the limit, by an insert of one, of several, over a removed one, and by a replace.
+/// The insert answered `500`, a storage failure.
+#[tokio::test]
+async fn a_document_too_deep_for_a_field_collection_is_refused_with_the_limit() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for (name, policy) in [("f", "field"), ("d", "document")] {
+        let made = json!({ "name": name, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+    }
+    let nested = |id: &str, levels: usize| {
+        let inner = (1..levels).fold(json!(1), |inner, _| json!({ "v": inner }));
+        json!({ "_id": id, "v": inner })
+    };
+    let (docs, bulk) = ("/v1/db/shop/coll/f/docs", "/v1/db/shop/coll/f/bulk");
+    for id in ["there", "removed"] {
+        server.post(docs, Some(&token), json!({ "_id": id })).await;
+    }
+    server.delete(&format!("{docs}/removed"), Some(&token)).await;
+    for levels in [101, 120] {
+        let answers = [
+            server.post(docs, Some(&token), nested("a", levels)).await,
+            server.post(bulk, Some(&token), json!([{ "_id": "b" }, nested("a", levels)])).await,
+            server.post(docs, Some(&token), nested("removed", levels)).await,
+            server.put(&format!("{docs}/there"), Some(&token), nested("there", levels)).await,
+        ];
+        for (at, res) in answers.iter().enumerate() {
+            assert_eq!(res.status, 400, "{at}: {:?}", res.body);
+            assert_eq!(res.body["error"], "bad_request", "{at}: {:?}", res.body);
+            let text = res.body["message"].as_str().unwrap();
+            assert!(text.contains("deeper than 100 levels"), "{at}: {text}");
+        }
+        let other = "/v1/db/shop/coll/d/docs";
+        let id = format!("d{levels}");
+        let res = server.post(other, Some(&token), nested(&id, levels)).await;
+        assert_eq!(res.status, 200, "{:?}", res.body);
+    }
+    let res = server.post(docs, Some(&token), nested("a", 100)).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+}
+
+/// A `$rename` whose two places are one, or one inside the other, among so many others that their
+/// fields are taken out together: a collection with the merge policy `document` keeps the value where
+/// it was sent, and one with `field` refuses the update and writes nothing.
+#[tokio::test]
+async fn a_rename_whose_places_meet_loses_nothing_among_many_others() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for policy in ["field", "document"] {
+        let made = json!({ "name": policy, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+    }
+    let there = json!({ "a": { "a": 1, "b": 2 }, "c": 3 });
+    let cases = [
+        ("x", "x", there.clone()),
+        ("x", "x.b", json!({ "b": there })),
+        ("x.a", "x.a.b", json!({ "a": { "b": { "a": 1, "b": 2 } }, "c": 3 })),
+        ("x.a", "x", json!({ "a": 1, "b": 2 })),
+    ];
+    for others in [31, 32, 33, 50] {
+        for (at, (from, to, want)) in cases.iter().enumerate() {
+            let id = format!("{others}-{at}");
+            let mut doc = json!({ "_id": id, "x": there });
+            let mut names = json!({ *from: to });
+            for i in 0..others {
+                doc[format!("f{i}")] = json!(i);
+                names[format!("f{i}")] = json!(format!("g{i}"));
+            }
+            for policy in ["field", "document"] {
+                let coll = format!("/v1/db/shop/coll/{policy}");
+                server.post(&format!("{coll}/docs"), Some(&token), doc.clone()).await;
+                let update = json!({ "filter": { "_id": id }, "update": { "$rename": names } });
+                let res = server.post(&format!("{coll}/update"), Some(&token), update).await;
+                let now = server.get(&format!("{coll}/docs/{id}"), Some(&token)).await.body;
+                let now = now.get("document").cloned().unwrap_or(now);
+                if policy == "field" {
+                    assert_eq!(res.status, 400, "{from} to {to}: {:?}", res.body);
+                    let text = res.body["message"].as_str().unwrap();
+                    assert!(text.contains("the update names both"), "{from} to {to}: {text}");
+                    assert_eq!(now["x"], there, "{from} to {to}");
+                    assert_eq!(now["f0"], 0);
+                } else {
+                    assert_eq!(res.body["modified"], 1, "{from} to {to}: {:?}", res.body);
+                    assert_eq!(now["x"], *want, "{from} to {to}, {others} others");
+                    assert_eq!((&now["g0"], now.get("f0")), (&json!(0), None));
+                }
+            }
+        }
+    }
+}
+
 /// `describe` of a `field` collection names what it keeps of the conflicts its merge settled (Step 4): `R`, `K` and the cut,
 /// the creator's, fixed at creation; a `document` collection names none.
 #[tokio::test]
@@ -17578,6 +17670,55 @@ async fn a_slow_aggregation_is_cut_at_the_deadline_with_the_timeout_answer() {
         .await;
     assert_eq!(cheap.status, 200, "{:?}", cheap.body);
     assert_eq!(cheap.body["documents"][0]["n"], 50);
+}
+
+/// **A small update cannot hold the writer past its deadline.** A filter of a few kilobytes asks
+/// a long array a thousand questions, and a pattern of forty bytes goes through a long text with an
+/// automaton of thousands of places: each took minutes, looked at no clock, and held every other
+/// write of the node off meanwhile. Each ends at the deadline now with nothing written, and the
+/// write that waited goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_small_update_does_not_hold_the_writer_past_its_deadline() {
+    let timeout = std::time::Duration::from_secs(1);
+    let server = Server::start_with_request_timeout(timeout).await;
+    let token = server.root().await;
+    let mut mixed = 7_u64;
+    let text: String = std::iter::repeat_with(|| {
+        mixed = mixed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        if mixed >> 63 == 0 { 'a' } else { 'b' }
+    })
+    .take(6 << 20)
+    .collect();
+    let questions: Vec<Value> = (0..1000).map(|n| json!({ "v": -1 - n })).collect();
+    for policy in ["field", "document"] {
+        let made = json!({ "name": policy, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+        let coll = server.state.engine.get_collection("shop", policy).unwrap();
+        let long = bson::doc! { "_id": 1, "v": (0..300_000).collect::<Vec<i32>>(), "s": &text };
+        server.state.engine.insert(&coll, long).unwrap();
+        for filter in [
+            json!({ "_id": 1, "$nor": questions }),
+            json!({ "_id": 1, "s": { "$regex": "(a|b)*a(a|b){3000}[^ab]" } }),
+        ] {
+            let started = std::time::Instant::now();
+            let (route, other) = (format!("/v1/db/shop/coll/{policy}/update"), "/v1/db/shop/coll");
+            let update = json!({ "filter": filter, "update": { "$set": { "done": true } } });
+            let slow = server.post(&route, Some(&token), update);
+            let docs = format!("{other}/{policy}/docs");
+            let waits = async {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                server.post(&docs, Some(&token), json!({ "n": 1 })).await
+            };
+            let (slow, waited) = tokio::join!(slow, waits);
+            let took = started.elapsed();
+            assert_eq!(slow.status, 503, "{:?}", slow.body);
+            assert_eq!(slow.body["error"], "timeout", "{:?}", slow.body);
+            assert_eq!(waited.status, 200, "the write beside it: {:?}", waited.body);
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        }
+        let there = server.state.engine.get(&coll, &kimmy_core::DocId::Int64(1)).unwrap().unwrap();
+        assert!(!there.contains_key("done"), "nothing was written");
+    }
 }
 
 /// **One deadline over a request's body and its write.** A body that takes most of the

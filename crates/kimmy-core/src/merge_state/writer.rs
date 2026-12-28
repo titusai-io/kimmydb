@@ -1,7 +1,8 @@
 //! A writer incarnation: local write operations over its own [`MergeState`]
 //! (the model's `Member` with the `Node.finish` normalisation).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::counter::{self, Inc, Kind, Num};
 #[cfg(test)]
@@ -142,10 +143,10 @@ fn expand_document(fields: &[(Path, Value)]) -> Option<Vec<(Path, Value)>> {
     let mut out = Vec::new();
     let mut named = BTreeSet::new();
     for (p, v) in fields {
-        if p.segments().len() != 1 || !named.insert(p) {
+        if p.depth() != 1 || !named.insert(p) {
             return None;
         }
-        v.check_input_under(p.segments().len()).ok()?;
+        v.check_input_under(p.depth()).ok()?;
         expand(p, v, &mut out).ok()?;
     }
     Some(out)
@@ -158,6 +159,12 @@ fn below<'a>(
 ) -> impl Iterator<Item = (&'a Path, &'a Value)> {
     let p = p.clone();
     vis.range(p.clone()..).skip(1).take_while(move |(k, _)| k.is_below(&p))
+}
+
+/// Whether `paths` holds `p` or a path below it: those below a path are the ones right after it.
+fn at_or_under(paths: &BTreeSet<Path>, p: &Path) -> bool {
+    let from = (std::ops::Bound::Included(p), std::ops::Bound::Unbounded);
+    paths.range::<Path, _>(from).next().is_some_and(|k| k == p || k.is_below(p))
 }
 
 /// The order items of one write, in write order: the model's `items`, `(path, mode)`.
@@ -180,7 +187,7 @@ fn unset_subtree(
     o: &JoinOptions,
 ) {
     for (q, _) in below(vis, p) {
-        if o.unset_shallow() && q.segments().len() > p.segments().len() + 1 {
+        if o.unset_shallow() && q.depth() > p.depth() + 1 {
             continue;
         }
         eff.put(q.clone(), Value::Unset);
@@ -294,6 +301,23 @@ pub struct Writer {
     pub clock: Hlc,
     pub state: MergeState,
     pub opts: JoinOptions,
+}
+
+/// What [`MergeState::ordered_document`] answers.
+type Ordered = Option<Vec<(String, OrderedValue)>>;
+
+/// The fields of the document as the writer sees it before a write, in their order. Every operator
+/// of one write reads the same state, so it is read once, when the first one needs it, and a level
+/// is indexed by name once.
+struct Before<'a> {
+    doc: &'a OnceCell<Ordered>,
+    levels: HashMap<*const (String, OrderedValue), HashMap<&'a str, &'a OrderedValue>>,
+}
+
+impl<'a> Before<'a> {
+    fn new(doc: &'a OnceCell<Ordered>) -> Self {
+        Self { doc, levels: HashMap::new() }
+    }
 }
 
 /// The key of a counter slot: its life, path, writer and generation.
@@ -446,13 +470,23 @@ impl Writer {
     /// register and never holds a slot. A slot of a dead life does not count. Only the writer's own
     /// state decides, never a `Document`.
     pub fn is_incremented_number_at_or_under(&self, p: &Path) -> bool {
-        let Some(vis) = self.visible() else { return false };
+        at_or_under(&self.incremented_numbers(), p)
+    }
+    /// The paths [`Writer::is_incremented_number_at_or_under`] looks among: every visible number
+    /// that holds a counter slot in an alive life. One read of the state for all the sources of an
+    /// update, and none of the visible document when no alive life holds a slot.
+    fn incremented_numbers(&self) -> BTreeSet<Path> {
         let alive: BTreeSet<MStamp> = self.alive().into_iter().collect();
-        let slotted: BTreeSet<&Path> =
+        let mut slotted: BTreeSet<&Path> =
             self.state.slots.keys().filter(|k| alive.contains(&k.0)).map(|k| &k.1).collect();
-        let numeric =
-            |v: &Value| matches!(v, Value::Int32(_) | Value::Int64(_) | Value::Decimal128(_));
-        vis.iter().any(|(k, v)| (k == p || k.is_below(p)) && numeric(v) && slotted.contains(k))
+        if slotted.is_empty() {
+            return BTreeSet::new();
+        }
+        let Some(vis) = self.visible() else { return BTreeSet::new() };
+        slotted.retain(|p| {
+            matches!(vis.get(*p), Some(Value::Int32(_) | Value::Int64(_) | Value::Decimal128(_)))
+        });
+        slotted.into_iter().cloned().collect()
     }
     pub fn hidden_all(&self) -> BTreeMap<Path, i128> {
         self.state.hidden_all(&self.opts)
@@ -974,7 +1008,7 @@ impl Writer {
                 // an increment's operand, as an `$inc` of an absent field meets it
                 counter::inc_result(None, &c.value, bound).is_some()
             } else {
-                c.value.check_input_under(c.path.segments().len()).is_ok()
+                c.value.check_input_under(c.path.depth()).is_ok()
             };
             if !legal {
                 return None;
@@ -1139,7 +1173,7 @@ impl Writer {
                 incs.push((c.path.clone(), c.value.clone()));
             } else {
                 c.value
-                    .check_input_under(c.path.segments().len())
+                    .check_input_under(c.path.depth())
                     .map_err(|e| UpdateRefused::BadValue(c.path.clone(), e))?;
                 others += 1;
             }
@@ -1374,7 +1408,7 @@ impl Writer {
             if was_map {
                 let old: Vec<&Path> = below(vis, path)
                     .map(|(q, _)| q)
-                    .filter(|q| q.segments().len() == path.segments().len() + 1)
+                    .filter(|q| q.depth() == path.depth() + 1)
                     .collect();
                 let named: BTreeSet<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
                 for q in old {
@@ -1404,20 +1438,26 @@ impl Writer {
     /// Did the new value of `path` change the ORDER of the fields the writer sees there, with
     /// no leaf different (the model's `not ordered_same(cur, arg)`)? Only a sub-document has an
     /// order. A path that is not a sub-document in the writer's view counts as changed.
-    fn reordered(&self, path: &Path, new: &Value) -> bool {
+    fn reordered<'a>(&self, path: &Path, new: &Value, before: &mut Before<'a>) -> bool {
         let Value::Document(fields) = new else { return false };
         if self.opts.ord_reorder_is_noop() {
             return false;
         }
-        let Some(doc) = self.state.ordered_document(&self.opts) else { return false };
-        let mut level: &[(String, OrderedValue)] = &doc;
-        for (i, seg) in path.segments().iter().enumerate() {
-            let Some((_, v)) = level.iter().find(|(name, _)| name == seg) else { return true };
+        let doc: &'a Ordered = before.doc.get_or_init(|| self.state.ordered_document(&self.opts));
+        let Some(doc) = doc else { return false };
+        let mut level: &'a [(String, OrderedValue)] = doc;
+        let mut names = path.names().peekable();
+        while let Some(name) = names.next() {
+            let named = before
+                .levels
+                .entry(level.as_ptr())
+                .or_insert_with(|| level.iter().map(|(name, v)| (name.as_str(), v)).collect());
+            let Some(v) = named.get(name).copied() else { return true };
             match v {
                 OrderedValue::Doc(children) => level = children,
                 OrderedValue::Leaf(_) => return true,
             }
-            if i + 1 == path.segments().len() {
+            if names.peek().is_none() {
                 return !same_fields(level, fields);
             }
         }
@@ -1450,7 +1490,7 @@ impl Writer {
             // the writer's spelling of an unset: it is one, and names no ancestor (the unset body)
             return self.write_unset_m(path, m);
         }
-        v.check_input_under(path.segments().len()).ok()?;
+        v.check_input_under(path.depth()).ok()?;
         let vis = self.visible()?;
         if !self.opts.write_below_scalar() && below_a_scalar(&vis, path) {
             return None;
@@ -1460,7 +1500,7 @@ impl Writer {
         // (the markers are not a change by themselves: the model counts from here, `n0`)
         let n0 = eff.len();
         self.diff(&vis, path, &v, &mut eff, &mut items, OrdMode::Write).ok()?;
-        if eff.len() == n0 && !self.reordered(path, &v) {
+        if eff.len() == n0 && !self.reordered(path, &v, &mut Before::new(&OnceCell::new())) {
             return None;
         }
         self.commit(eff, &items, m)
@@ -1492,6 +1532,7 @@ impl Writer {
     fn inc_plan(
         &self,
         vis: &BTreeMap<Path, Value>,
+        al: &BTreeSet<MStamp>,
         p: &Path,
         by: &Value,
     ) -> Result<IncPlan, UpdateRefused> {
@@ -1514,10 +1555,9 @@ impl Writer {
         };
         let op =
             Num::from_value(by).ok_or_else(|| UpdateRefused::IncOperandNotANumber(p.clone()))?;
-        let al = self.state.alive_set(self.opts.retention);
         let life = *al.last().ok_or(UpdateRefused::NoLife)?;
-        let win = self.state.winner_in(p, &al, &self.opts);
-        let generation = self.state.gen_in(p, &al, win, &self.opts).map(|g| g.stamp);
+        let win = self.state.winner_in(p, al, &self.opts);
+        let generation = self.state.gen_in(p, al, win, &self.opts).map(|g| g.stamp);
         let key = (life, p.clone(), self.id, generation);
         // The writer's slot is its running sum in the join of the types it has added. The
         // `Int64` check above is on the saturated visible value, which does not bound the sum
@@ -1539,14 +1579,14 @@ impl Writer {
         // rounded, when the result would not be what it read plus the operand: the way out is a `$set`.
         // Integers are untouched (their sums are exact).
         if matches!(expected, Num::Decimal128(_))
-            && !self.read_with_slot_equals(&al, win, &key, total, op.label(), &expected)
+            && !self.read_with_slot_equals(al, win, &key, total, op.label(), &expected)
         {
             return Err(out_of_range());
         }
         // The contributor cap: a writer the counter does not have yet is refused at the cap.
         if !self.opts.no_contributor_cap() {
             let cs: BTreeSet<WriterId> =
-                self.state.counted_in(p, &al, win, &self.opts).keys().map(|k| k.1).collect();
+                self.state.counted_in(p, al, win, &self.opts).keys().map(|k| k.1).collect();
             if cs.len() >= MAX_CONTRIBUTORS && !cs.contains(&self.id) {
                 return Err(UpdateRefused::TooManyContributors(p.clone()));
             }
@@ -1594,7 +1634,7 @@ impl Writer {
         if !self.opts.write_below_scalar() && below_a_scalar(&vis, p) {
             return None;
         }
-        let plan = self.inc_plan(&vis, p, by).ok()?;
+        let plan = self.inc_plan(&vis, &self.state.alive_set(self.opts.retention), p, by).ok()?;
         let (mut eff, mut items) = (Eff::default(), Items::new());
         ancestors_of(&vis, p, &mut BTreeSet::new(), &mut eff, &mut items, &self.opts);
         items.push((OrdAt::Field(p.clone()), OrdMode::Write));
@@ -1643,7 +1683,7 @@ impl Writer {
             self.diff(&vis, q, v, &mut eff, &mut items, mode).ok()?;
         }
         let kept: BTreeSet<&Path> = doc.iter().map(|(d, _)| d).collect();
-        let tops: Vec<&Path> = vis.keys().filter(|q| q.segments().len() == 1).collect();
+        let tops: Vec<&Path> = vis.keys().filter(|q| q.depth() == 1).collect();
         for q in tops {
             if !kept.contains(q) {
                 unset_subtree(&vis, q, &mut eff, &mut items, &self.opts);
@@ -1876,7 +1916,11 @@ impl Writer {
     }
 
     fn refuse_counter_rename(&self, renames: &[Path]) -> Result<(), UpdateRefused> {
-        match renames.iter().find(|p| self.is_incremented_number_at_or_under(p)) {
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let numbers = self.incremented_numbers();
+        match renames.iter().find(|p| at_or_under(&numbers, p)) {
             Some(p) => Err(UpdateRefused::RenameOfCounter(p.clone())),
             None => Ok(()),
         }
@@ -1929,6 +1973,9 @@ impl Writer {
         let (mut eff, mut items) = (Eff::default(), Items::new());
         let (mut seen, mut pending, mut slots) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut changed = false;
+        let ordered = OnceCell::new();
+        let mut before = Before::new(&ordered);
+        let al = self.state.alive_set(self.opts.retention);
         for op in ops {
             let p = op.path();
             if !self.opts.write_below_scalar() && below_a_scalar(&vis, p) {
@@ -1947,16 +1994,16 @@ impl Writer {
                     }
                 }
                 UpdateOp::Set(p, v) => {
-                    v.check_input_under(p.segments().len())
+                    v.check_input_under(p.depth())
                         .map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
                     ancestors_of(&vis, p, &mut seen, &mut eff, &mut items, &self.opts);
                     let n0 = eff.len();
                     self.diff(&vis, p, v, &mut eff, &mut items, OrdMode::Write)
                         .map_err(UpdateRefused::BadPath)?;
-                    changed = changed || eff.len() > n0 || self.reordered(p, v);
+                    changed = changed || eff.len() > n0 || self.reordered(p, v, &mut before);
                 }
                 UpdateOp::Inc(p, by) => {
-                    let plan = self.inc_plan(&vis, p, by)?;
+                    let plan = self.inc_plan(&vis, &al, p, by)?;
                     ancestors_of(&vis, p, &mut seen, &mut eff, &mut items, &self.opts);
                     items.push((OrdAt::Field(p.clone()), OrdMode::Write));
                     match plan {

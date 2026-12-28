@@ -340,8 +340,16 @@ fn resolve(kind: RegexKind, regex: &Bson, options: &Bson) -> Result<Option<(Stri
 
 fn constant_pattern(kind: RegexKind, regex: &Bson, options: &Bson) -> Result<Option<RegexPattern>> {
     resolve(kind, regex, options)?
-        .map(|(pattern, flags)| RegexPattern::new(&pattern, &flags))
+        .map(|(pattern, flags)| compile_pattern(kind, &pattern, &flags))
         .transpose()
+}
+
+/// `$regexMatch` asks for no groups.
+fn compile_pattern(kind: RegexKind, pattern: &str, flags: &str) -> Result<RegexPattern> {
+    match kind {
+        RegexKind::Match => RegexPattern::new(pattern, flags),
+        RegexKind::Find | RegexKind::FindAll => RegexPattern::with_groups(pattern, flags),
+    }
 }
 
 thread_local! {
@@ -351,13 +359,17 @@ thread_local! {
     static LAST_PATTERN: RefCell<Option<RegexPattern>> = const { RefCell::new(None) };
 }
 
-fn dynamic_pattern(pattern: &str, flags: &str) -> Result<RegexPattern> {
+fn dynamic_pattern(kind: RegexKind, pattern: &str, flags: &str) -> Result<RegexPattern> {
+    let grouped = kind != RegexKind::Match;
     LAST_PATTERN.with(|last| {
         let mut last = last.borrow_mut();
-        if let Some(p) = last.as_ref().filter(|p| p.pattern() == pattern && p.options() == flags) {
+        let same = |p: &&RegexPattern| {
+            p.pattern() == pattern && p.options() == flags && p.has_groups() == grouped
+        };
+        if let Some(p) = last.as_ref().filter(same) {
             return Ok(p.clone());
         }
-        let compiled = RegexPattern::new(pattern, flags)?;
+        let compiled = compile_pattern(kind, pattern, flags)?;
         *last = Some(compiled.clone());
         Ok(compiled)
     })
@@ -401,16 +413,17 @@ fn eval_regex(
     let pattern = match compiled {
         Some(p) => p,
         None => {
-            owned = dynamic_pattern(&pattern, &flags)?;
+            owned = dynamic_pattern(kind, &pattern, &flags)?;
             &owned
         }
     };
+    let _tables = hold_tables(pattern)?;
     // The text the pattern is about to scan counts toward the deadline (ADR-266), by sixteens
-    // of bytes, before the scan: the regex engine cannot be interrupted from inside.
+    // of bytes, before the scan. A long scan looks at it from inside too.
     deadline::tick_n(text.len() / 16)?;
     Ok(match kind {
-        RegexKind::Match => Bson::Boolean(pattern.is_match(text)),
-        RegexKind::Find => match pattern.first_match(text) {
+        RegexKind::Match => Bson::Boolean(pattern.is_match(text)?),
+        RegexKind::Find => match pattern.first_match(text)? {
             // A group can match all of the text, and a pattern has room for many.
             Some(m) => super::held::made(match_extent(text, &m).held(), || {
                 match_document(text, &m, text[..m.start].chars().count())
@@ -419,6 +432,14 @@ fn eval_regex(
         },
         RegexKind::FindAll => find_all_documents(pattern, text, FIND_ALL_MAX_BYTES)?,
     })
+}
+
+/// Count the tables that a search for the groups of `pattern` makes, before it makes them and until
+/// it is over ([`RegexPattern::search_bytes`]).
+fn hold_tables(pattern: &RegexPattern) -> Result<Holding> {
+    let mut held = Holding::default();
+    held.hold_more(pattern.search_bytes())?;
+    Ok(held)
 }
 
 /// The most a `$regexFindAll` answer may hold, as BSON: 64 MiB, the reference's

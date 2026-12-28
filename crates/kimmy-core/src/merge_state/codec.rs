@@ -180,7 +180,7 @@ impl W {
     }
     /// A path: its segments joined by NUL (no segment contains one), as one string.
     fn path(&mut self, p: &Path) {
-        self.str(&p.segments().join("\0"));
+        self.str(p.joined_str());
     }
     fn hlc(&mut self, h: Hlc) {
         self.0.extend_from_slice(&h.to_bytes());
@@ -519,7 +519,7 @@ impl MergeState {
             let v = r.loss_value()?;
             // The one segment `_` with a field list is the whole document; with anything else, a field.
             let whole = matches!(v, LossValue::Fields(_) | LossValue::CutFields(_))
-                && path.segments() == ["_"];
+                && path.names().eq(["_"]);
             let k = if whole {
                 LossKey::document(kind, stamp)
             } else {

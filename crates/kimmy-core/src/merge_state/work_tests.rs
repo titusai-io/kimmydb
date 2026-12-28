@@ -180,3 +180,37 @@ fn a_join_of_a_state_the_receiver_has_seen_looks_for_no_clash() {
     let (_, c) = count(|| b.state.join(&b.state.clone(), &opts()));
     assert_eq!(c.visits, b.state.regs.len());
 }
+
+#[test]
+fn an_update_reads_the_state_once_for_all_its_paths() {
+    // `$rename` of `k` fields out of 402: whether a source holds an incremented number is one
+    // question to the state, not one for each source
+    let renamed = |k: usize| {
+        let mut w = wide(400);
+        w.write_inc(&p("c1"), 1, 0).unwrap();
+        let from: Vec<Path> = (0..k).map(|j| p(&format!("f{j:03}"))).collect();
+        let ops: Vec<UpdateOp> = from
+            .iter()
+            .enumerate()
+            .flat_map(|(j, f)| {
+                [UpdateOp::Unset(f.clone()), UpdateOp::Set(p(&format!("g{j:03}")), s("v"))]
+            })
+            .collect();
+        count(|| w.write_update_renaming(&ops, &from, 0).unwrap().unwrap()).1.visits
+    };
+    let (one, many) = (renamed(1), renamed(300));
+    assert!(many <= one + 299 * 8, "a rename costs its own cells, not a reading: {one}, {many}");
+    // `$set` of `k` sub-documents to what they already are: the order of their fields is asked of
+    // one reading of the document
+    let unchanged = |k: usize| {
+        let names: Vec<String> = (0..400).map(|j| format!("d{j:03}")).collect();
+        let sub = || Value::Document(vec![("a".into(), i(1)), ("b".into(), i(2))]);
+        let mut w = Writer::new(wid('A', 0), opts());
+        w.insert(&names.iter().map(|n| (p(n), sub())).collect::<Vec<_>>(), 0).unwrap();
+        let ops: Vec<UpdateOp> = names[..k].iter().map(|n| UpdateOp::Set(p(n), sub())).collect();
+        let (written, c) = count(|| w.write_update(&ops, 0).unwrap());
+        assert!(written.is_none(), "nothing changed");
+        c.visits
+    };
+    assert_eq!(unchanged(1), unchanged(300), "$set to what is there");
+}

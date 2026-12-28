@@ -509,3 +509,71 @@ fn every_write_answers_the_version_it_produced() {
     let (_, dv) = e.insert_versioned(&dc, doc! { "_id": 1_i64 }).unwrap();
     assert!(matches!(dv, DocVersion::Stamp(_)), "{dv:?}");
 }
+
+/// A document of `levels` levels, itself included: documents, or arrays by turns with them.
+fn nested(id: i64, levels: usize, arrays: bool) -> Document {
+    let inner = (1..levels).fold(bson::Bson::Int32(1), |inner, at| match at % 2 {
+        0 if arrays => bson::Bson::Array(vec![inner]),
+        _ => bson::Bson::Document(doc! { "v": inner }),
+    });
+    doc! { "_id": id, "v": inner }
+}
+
+/// Every way a client's document comes into a `field` collection whole: refused with the limit
+/// where it is deeper than the merge state holds, and not as a record that is corrupt. The deepest
+/// document there may be goes through each of them, and on to a peer.
+#[test]
+fn a_document_deeper_than_the_field_policy_holds_is_refused_with_the_limit_by_every_door() {
+    use crate::StorageError;
+    use kimmy_core::Error as CoreError;
+    use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
+
+    let (e, _d) = open();
+    let (f, d) = pair(&e);
+    e.insert(&f, doc! { "_id": 90_i64, "a": 1 }).unwrap();
+    e.insert(&f, doc! { "_id": 91_i64, "a": 1 }).unwrap();
+    e.delete(&f, &DocId::Int64(91)).unwrap();
+    let written = entries(&e, &f).len();
+
+    let deepest = |id: i64, more: usize| {
+        [false, true].map(|arrays| nested(id, MAX_FIELD_POLICY_LEVELS + more, arrays))
+    };
+    let refused = |door: &str, e: StorageError| match e {
+        StorageError::Core(CoreError::InvalidUpdate(text)) => {
+            assert!(text.contains("deeper than 100 levels"), "{door}: {text}");
+            assert!(text.contains("merge policy"), "{door}: {text}");
+        }
+        other => panic!("{door}: {other:?}"),
+    };
+    for more in [1, 2, 28] {
+        for deep in deepest(1, more) {
+            refused("insert", e.insert(&f, deep.clone()).unwrap_err());
+            let many = vec![doc! { "_id": 2_i64 }, deep.clone()];
+            refused("insert of many", e.insert_many(&f, many).unwrap_err().source);
+            let one = DocId::Int64(1);
+            refused("replace or insert", e.replace(&f, &one, deep.clone(), true).unwrap_err());
+        }
+        for deep in deepest(90, more) {
+            let there = DocId::Int64(90);
+            refused("replace", e.replace(&f, &there, deep, false).unwrap_err());
+        }
+        for deep in deepest(91, more) {
+            refused("insert over a removed one", e.insert(&f, deep).unwrap_err());
+        }
+    }
+    assert_eq!(entries(&e, &f).len(), written, "nothing was written");
+    e.insert(&d, nested(1, 128, false)).expect("a document collection holds 128 levels");
+
+    let (peer, _p) = open();
+    let (theirs, _) = pair(&peer);
+    for (at, mut whole) in deepest(3, 0).into_iter().enumerate() {
+        let id = 3 + at as i64;
+        whole.insert("_id", id);
+        e.insert(&f, whole.clone()).unwrap();
+        let entry = entries(&e, &f).into_iter().find(|x| x.doc_id == Some(DocId::Int64(id)));
+        assert!(peer.apply_remote(&theirs, &entry.expect("its entry")).unwrap());
+        assert_eq!(peer.get(&theirs, &DocId::Int64(id)).unwrap(), Some(whole.clone()));
+        whole.insert("_id", 90_i64);
+        e.replace(&f, &DocId::Int64(90), whole, false).unwrap();
+    }
+}

@@ -142,7 +142,7 @@ pub use counter::Num;
 pub use join::{InvalidIntBound, InvalidLossLimits, JoinOptions, LossCounts, join, join_counted};
 pub use late::{LateCell, late_cells, window_keeps};
 pub use ord::{
-    Cand, FieldOrd, Floor, OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events, ord_join,
+    Cand, FieldOrd, Firsts, Floor, OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events, ord_join,
 };
 pub use state::{
     Excess, Gen, Life, LifeKind, LossReceive, MAX_CONTRIBUTORS, MAX_TOTAL, MAX_WRITERS, MergeState,
@@ -168,7 +168,8 @@ const _: () = {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet};
     let _: fn(&str) -> Result<Path, InvalidPath> = Path::flat;
-    let _: fn(&Path) -> &[String] = Path::segments;
+    let _: fn(&Path) -> Vec<&str> = Path::segments;
+    let _: fn(&Path) -> usize = Path::depth;
     let _: fn(&Path, &str) -> Result<Path, InvalidPath> = Path::child;
     let _: fn(&Path) -> Option<Path> = Path::parent;
     let _: fn(&Path) -> &str = Path::name;

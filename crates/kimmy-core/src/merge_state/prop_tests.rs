@@ -556,7 +556,7 @@ fn the_join_is_not_commutative_or_idempotent_where_decode_refuses() {
 #[test]
 fn the_pools_hold_odd_names() {
     let o = opts(1_000_000_000);
-    let odd = |p: &Path| p.segments().iter().any(|s| s.is_empty() || s == "_" || s.contains('.'));
+    let odd = |p: &Path| p.names().any(|s| s.is_empty() || s == "_" || s.contains('.'));
     let sets: [(&str, Vec<Vec<MergeState>>); 3] = [
         ("flat", pools(60, 24, &o)),
         ("nested", nested_pools(60, 26, &o)),

@@ -568,7 +568,7 @@ fn collect(filter: &Filter, out: &mut HashMap<String, Bounds>) {
                     // unlike `$or` — every match still satisfies "the field is
                     // one of these", which a union of point probes can answer.
                     Condition::In(values) => {
-                        slot.in_values.get_or_insert(values.clone());
+                        slot.in_values.get_or_insert_with(|| values.to_vec());
                     }
                     // Everything else — $ne, $nin, $not, $exists, $regex,
                     // $size, $all, $elemMatch — either cannot narrow a range or
@@ -933,7 +933,7 @@ fn extract_covered_predicates(filter: &Filter) -> Option<HashMap<&str, CoveredPr
                 if by_field.contains_key(path) {
                     return None;
                 }
-                by_field.insert(path, CoveredPredicate::In(values.clone()));
+                by_field.insert(path, CoveredPredicate::In(values.to_vec()));
             }
             Condition::Gt(v) | Condition::Gte(v) => {
                 if !is_lossless_range_scalar(v) {

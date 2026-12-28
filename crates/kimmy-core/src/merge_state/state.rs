@@ -1283,18 +1283,20 @@ impl MergeState {
         // every path with a cell, and every path above one
         let mut above: BTreeSet<Path> = BTreeSet::new();
         for p in idx.keys() {
-            above.extend(p.ancestors().filter(|a| !idx.contains_key(a)));
+            // a path comes before those below it, and one that is there has all above it there
+            if p.parent().is_some_and(|a| !idx.contains_key(&a) && !above.contains(&a)) {
+                above.extend(p.ancestors().filter(|a| !idx.contains_key(a)));
+            }
         }
         let mut all: Vec<&Path> = idx.keys().copied().chain(above.iter()).collect();
         all.sort_unstable();
-        // the children of a path, by the segments of the path (a slice is not a new path)
-        let mut kids: BTreeMap<&[String], Vec<&Path>> = BTreeMap::new();
+        // the children of a path, by its key
+        let mut kids: BTreeMap<&[u8], Vec<&Path>> = BTreeMap::new();
         let mut tops = Vec::new();
         for p in all {
-            let segs = p.segments();
-            match segs.split_last() {
-                Some((_, par)) if !par.is_empty() => kids.entry(par).or_default().push(p),
-                _ => tops.push(p),
+            match p.joined_above() {
+                Some(above) => kids.entry(above).or_default().push(p),
+                None => tops.push(p),
             }
         }
         let cx = Tree { st: self, al: &al, o, idx: &idx, kids: &kids };
@@ -1406,7 +1408,7 @@ struct Tree<'a> {
     al: &'a BTreeSet<MStamp>,
     o: &'a JoinOptions,
     idx: &'a BTreeMap<&'a Path, PathCells<'a>>,
-    kids: &'a BTreeMap<&'a [String], Vec<&'a Path>>,
+    kids: &'a BTreeMap<&'a [u8], Vec<&'a Path>>,
 }
 
 impl<'a> Tree<'a> {
@@ -1414,7 +1416,7 @@ impl<'a> Tree<'a> {
     fn node(&self, q: &'a Path) -> Option<Node<'a>> {
         let ks: BTreeMap<&Path, Node> = self
             .kids
-            .get(q.segments())
+            .get(q.joined())
             .into_iter()
             .flatten()
             .filter_map(|c| self.node(c).map(|n| (*c, n)))

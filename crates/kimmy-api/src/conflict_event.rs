@@ -54,8 +54,8 @@ pub fn conflict_event_id(collection: CollectionId, id: &DocId, key: &LossKey) ->
         LossAt::Document => h.update([0u8]),
         LossAt::Field(path) => {
             h.update([1u8]);
-            h.update((path.segments().len() as u32).to_be_bytes());
-            for segment in path.segments() {
+            h.update((path.depth() as u32).to_be_bytes());
+            for segment in path.names() {
                 put_len_prefixed(&mut h, segment.as_bytes());
             }
         }

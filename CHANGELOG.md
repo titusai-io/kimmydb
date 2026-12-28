@@ -47,6 +47,7 @@ An answer over MCP that is nested deeper than 32 levels is printed on one line, 
 - An expression, a filter or a sort whose values in hand take more memory than `aggregate.expression_memory_bytes`: `413`, and `503` while other requests have it.
 - A `$setWindowFields` whose windows keep more than `aggregate.memory_limit_bytes`, or a `$setWindowFields` or `$fill` that has more in its documents, columns and lists together: `413`.
 - A client's write that would put more than 64 MiB of keys for one document into one index, or an index that would need them: `400`. A compound index over an array and a large text comes to that, because every key holds the text.
+- A `$regexFind` or `$regexFindAll` with some thousands of groups, or some hundreds on a small member, where the memory to find them (it grows with the square of the groups) is more than `aggregate.expression_memory_bytes`: `413`. What a `$regexFind` answers counts there too: many groups can each match a long text.
 - An insert, a bulk insert or an update of one document that would add more than 256 MiB of index entries: `413`.
 - A validator, a partial index filter or the output schema of a summary that is nested deeper than can be read back: `400`.
 
@@ -62,6 +63,16 @@ An answer over MCP that is nested deeper than 32 levels is printed on one line, 
   - **Who raised `build_concurrency` should look at it again, because it multiplies.** 4 builds on 64 processors were 16 threads and would be 128.
   - **To give a member fewer processors, give it a CPU limit**: `docker run --cpus`, `CPUQuota=` in a systemd unit, `resources.limits.cpu` in Kubernetes. A weight or a Kubernetes request does not count, and a member then takes half of all the processors of the host.
   - Where the system refuses a thread, at the limit of a container or a unit, the build goes on with those it has. That could end the process before.
+
+One small update could stop every write of a node for minutes, past its own time limit of 30 s. That is closed too ([ADR-317](docs/decisions.md#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline)).
+
+- **`$rename` and `$unset` of many fields take as long as one pass over the document.** A `$rename` of 5,000 fields took two minutes and takes 0.4 seconds, an `$unset` of 40,000 fields 78 seconds and 1.4. The same goes for `$$REMOVE` in a stage and for a projection that leaves out many fields. The fields that stay keep their order, and what the update writes is the same.
+- **`$in`, `$nin`, `$all` and `$pullAll` with a long list over a long array** no longer compare every value of the list with every element. A list of 1,000 values over an array of a million numbers took 36 seconds and more, and takes 0.6 seconds with `$in` and 1.6 with `$pullAll`. The answers are the same.
+- **One field set in a document that is wide at a deep level** took 51 seconds with 20,000 fields 97 levels deep, a document of 311 KB. It takes 1.9. Updates of ordinary documents under the merge policy `field` use a little less time too.
+- **An update of a wide document under the merge policy `field` takes half of the memory or less.** Every update of one field reads the merge state of the whole document. With 60,000 other fields 97 levels deep that took 1.5 GB and takes 0.6, with 400,000 short fields at the top 2.6 GB and 1.3.
+- **The groups of a regular expression cost memory only where they are asked for.** A search with a pattern of 6 KB that has 3,000 groups took 0.6 GB: eight `find`s at one time took 6.3 GB, and a validator with such a pattern kept it. A filter, `$regexMatch`, `$jsonSchema` and a validator only ask whether a text matches, and take a few megabytes now.
+- **A filter ends at the request's time limit** (`server.request_timeout_secs`), also in the middle of one document, and so do `$jsonSchema`, the validator an update is checked with and a regular expression over a long text. An update that ends there answers `503 timeout` and has written nothing, and the write that waited goes on. Before, a filter of a thousand conditions over an array of a million numbers, or a pattern such as `(a|b)*a(a|b){3000}[^ab]` over 16 MB of text, was let run to its end.
+- **An insert of a document of 101 to 128 levels into a collection with the merge policy `field` is refused with `400`** and a message that names the limit of 100. It answered `500`, a storage failure, and logged a corrupt record that was not there.
 
 ## 0.75.0 - 2026-12-27
 

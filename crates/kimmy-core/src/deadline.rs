@@ -83,8 +83,9 @@
 //! It is thread-local, so it holds for the thread that set it. A call that moves
 //! work to another thread must set the scope inside that thread's closure. It
 //! ends work only at a check, so a request is late by the work between two checks:
-//! one operation that cannot be interrupted once begun (one regular expression over a
-//! 16 MiB string, a sort) runs to its end. Every operator node of an expression ticks
+//! one operation that cannot be interrupted once begun (a sort) runs to its end. A regular
+//! expression is one while its pattern times its text is small, and is run in steps past
+//! that (`crate::regex`). Every operator node of an expression ticks
 //! and charges the size of what it reads, nested values included ([`tick_n`]) before it
 //! runs, so the bound is that one operation and not the number of nodes or the size of
 //! the request's body.

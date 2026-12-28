@@ -92,7 +92,10 @@ impl Places<'_> {
         let mut path = Filled { segments: path::segments(&self.op.path), text: String::new() };
         match &self.held {
             Held::None => Ok(()),
-            Held::AsWritten => f(&self.op.path),
+            Held::AsWritten => {
+                deadline::tick()?;
+                f(&self.op.path)
+            }
             Held::Positions(positions) => {
                 let each = path.segments.iter().filter(|segment| is_positional(segment)).count();
                 positions.chunks_exact(each).try_for_each(|place| {

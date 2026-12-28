@@ -124,12 +124,100 @@ impl Ord for Floor {
     }
 }
 
+/// The earliest standing write of each writer, in the order of the writers, one for each.
+///
+/// A list and not a map of the library: nearly every field was written by one writer, and such a map
+/// takes the places of eleven for its first entry, some 700 bytes for every field of a document.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Firsts(Vec<(WriterId, Cand)>);
+
+impl Firsts {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&WriterId, &Cand)> {
+        self.0.iter().map(|(w, c)| (w, c))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Cand> {
+        self.0.iter().map(|(_, c)| c)
+    }
+
+    pub fn get(&self, w: &WriterId) -> Option<&Cand> {
+        self.at(w).ok().map(|at| &self.0[at].1)
+    }
+
+    /// Put `c` where the writer has none yet.
+    fn or_insert(&mut self, w: WriterId, c: Cand) {
+        if let Err(at) = self.at(&w) {
+            self.grow();
+            self.0.insert(at, (w, c));
+        }
+    }
+
+    /// Put `c` after the others; `false`, and nothing put, if the writer is not after theirs.
+    pub(super) fn push(&mut self, w: WriterId, c: Cand) -> bool {
+        let after = self.0.last().is_none_or(|(last, _)| *last < w);
+        if after {
+            self.grow();
+            self.0.push((w, c));
+        }
+        after
+    }
+
+    /// Put `c` in place of what the writer has.
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, w: WriterId, c: Cand) {
+        self.0.retain(|(x, _)| *x != w);
+        self.or_insert(w, c);
+    }
+
+    pub(super) fn retain(&mut self, keep: impl Fn(&Cand) -> bool) {
+        self.0.retain(|(_, c)| keep(c));
+    }
+
+    fn at(&self, w: &WriterId) -> Result<usize, usize> {
+        self.0.binary_search_by(|(x, _)| x.cmp(w))
+    }
+
+    /// Room for one more: for one alone at first, as most have no second.
+    fn grow(&mut self) {
+        if self.0.is_empty() {
+            self.0.reserve_exact(1);
+        }
+    }
+}
+
+/// As the map it stands for: in any order, and of two entries of one writer the later one counts.
+impl FromIterator<(WriterId, Cand)> for Firsts {
+    fn from_iter<I: IntoIterator<Item = (WriterId, Cand)>>(entries: I) -> Self {
+        Self(BTreeMap::from_iter(entries).into_iter().collect())
+    }
+}
+
+impl<const N: usize> From<[(WriterId, Cand); N]> for Firsts {
+    fn from(entries: [(WriterId, Cand); N]) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+impl std::fmt::Debug for Firsts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
 /// The order state of one path (the model's `Ord`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FieldOrd {
     pub floor: Option<Floor>,
     /// The earliest valid write per writer. At most one entry per writer.
-    pub firsts: BTreeMap<WriterId, Cand>,
+    pub firsts: Firsts,
     pub last: Option<Cand>,
     pub lvl: Option<MStamp>,
 }
@@ -214,7 +302,7 @@ impl FieldOrd {
     /// Drop the candidates the floor voids.
     pub fn normalise(&mut self, o: &JoinOptions) {
         let (floor, keep_all) = (self.floor, o.ord_keep_all());
-        self.firsts.retain(|_, c| valid_under(&floor, c, keep_all));
+        self.firsts.retain(|c| valid_under(&floor, c, keep_all));
         if self.last.is_some_and(|c| !valid_under(&floor, &c, keep_all)) {
             self.last = None;
         }
@@ -241,15 +329,21 @@ pub fn ord_join(a: &FieldOrd, b: &FieldOrd, o: &JoinOptions) -> FieldOrd {
     let floor = a.floor.max(b.floor);
     let keep_all = o.ord_keep_all();
     let mut out = FieldOrd { floor, ..FieldOrd::default() };
-    for w in a.firsts.keys().chain(b.firsts.keys()) {
-        let best = [a.firsts.get(w), b.firsts.get(w)]
-            .into_iter()
-            .flatten()
-            .filter(|c| valid_under(&floor, c, keep_all))
-            .min();
-        if let Some(c) = best {
-            out.firsts.insert(*w, *c);
-        }
+    let stands = |(_, c): &(&WriterId, &Cand)| valid_under(&floor, c, keep_all);
+    let mut mine = a.firsts.iter().filter(stands).peekable();
+    let mut theirs = b.firsts.iter().filter(stands).peekable();
+    loop {
+        let next = match (mine.peek(), theirs.peek()) {
+            (Some((w, _)), Some((x, _))) => match w.cmp(x) {
+                std::cmp::Ordering::Less => mine.next(),
+                std::cmp::Ordering::Greater => theirs.next(),
+                std::cmp::Ordering::Equal => mine.next().min(theirs.next()),
+            },
+            (Some(_), None) => mine.next(),
+            (None, _) => theirs.next(),
+        };
+        let Some((w, c)) = next else { break };
+        out.firsts.push(*w, *c);
     }
     out.last = a.last.max(b.last);
     out.lvl = a.lvl.max(b.lvl);
@@ -397,7 +491,7 @@ impl MergeState {
                     }
                     ord.normalise(o);
                     if !o.ord_no_first() {
-                        ord.firsts.entry(writer).or_insert((stamp, e.pos));
+                        ord.firsts.or_insert(writer, (stamp, e.pos));
                     }
                     ord.last = Some((stamp, e.pos));
                 }

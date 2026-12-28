@@ -62,7 +62,7 @@ pub fn late_cells(
     let mut out: BTreeMap<(LossAt, MStamp), Option<LossValue>> = BTreeMap::new();
     for ((life, path), reg) in &state.regs {
         // `_id` is no cell: every event names the document by its key
-        if path.segments() == ["_id"] {
+        if path.names().eq(["_id"]) {
             continue;
         }
         let lost = match reg.value {

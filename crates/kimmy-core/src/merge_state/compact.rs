@@ -177,7 +177,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::codec::{DecodeError, MAGIC, MAX_VALUE_DEPTH, hash128, put, put_set};
 use super::counter::Num;
-use super::ord::{Cand, FieldOrd, Floor, OrdAt};
+use super::ord::{Cand, FieldOrd, Firsts, Floor, OrdAt};
 use super::state::{Gen, Life, LifeKind, MAX_TOTAL, MergeState, ObsKey, Pair, Reg, Slot, Vv};
 use super::types::{
     Epoch, InvalidValue, LossAt, LossKey, LossKind, LossValue, MAX_LOSS_CAP, MStamp, Path, Value,
@@ -287,10 +287,20 @@ impl W {
         self.out.extend_from_slice(s.as_bytes());
     }
     fn path(&mut self, p: &Path) {
-        self.len(p.segments().len());
-        for s in p.segments() {
-            self.str(s);
+        let mut rest = p.joined();
+        // Most paths are one name, which is not gone through twice.
+        let mut end = rest.iter().position(|b| *b == 0);
+        self.len(if end.is_none() { 1 } else { p.depth() });
+        while let Some(at) = end {
+            self.name(&rest[..at]);
+            rest = &rest[at + 1..];
+            end = rest.iter().position(|b| *b == 0);
         }
+        self.name(rest);
+    }
+    fn name(&mut self, name: &[u8]) {
+        self.len(name.len());
+        self.out.extend_from_slice(name);
     }
     fn path_segs(&mut self, segs: &[&str]) {
         self.len(segs.len());
@@ -329,7 +339,7 @@ impl W {
             }
         }
         self.len(x.firsts.len());
-        for (wr, c) in &x.firsts {
+        for (wr, c) in x.firsts.iter() {
             self.wid(wr);
             self.cand(c);
         }
@@ -913,7 +923,9 @@ impl MergeState {
             let d = r.stamp()?;
             put(&mut s.deletes, d, r.vv()?)?;
         }
-        for _ in 0..r.len()? {
+        let count = r.len()?;
+        let mut regs = InOrder::of(count);
+        for _ in 0..count {
             let l = r.life()?;
             let p = r.path()?;
             let flags = r.u8()?;
@@ -946,8 +958,9 @@ impl MergeState {
                 }
             };
             let soi = flags & FLAG_SOI != 0;
-            put(&mut s.regs, (l, p), Reg { stamp, value, generation, soi })?;
+            regs.put((l, p), Reg { stamp, value, generation, soi })?;
         }
+        s.regs = regs.into_map();
         for _ in 0..r.len()? {
             let l = r.life()?;
             let p = r.path()?;
@@ -1006,12 +1019,14 @@ impl MergeState {
             put(&mut s.losses, k, v)?;
         }
         // section 10: the count (0 when there is no order state), then the entries
-        for _ in 0..r.len()? {
+        let count = r.len()?;
+        let mut ords = InOrder::of(count);
+        for _ in 0..count {
             let l = r.life()?;
             let at = r.ord_at()?;
-            let x = r.field_ord()?;
-            put(&mut s.ords, (l, at), x)?;
+            ords.put((l, at), r.field_ord()?)?;
         }
+        s.ords = ords.into_map();
         r.finish()?;
         s.check_decoded()?;
         // The version byte says whether records follow, and the header's hash is what the digest term and the etag
@@ -1028,25 +1043,53 @@ impl MergeState {
 
 // ---- reading ---------------------------------------------------------------
 
+/// The entries of a map, read in the order of their keys, for the maps that have an entry for each
+/// field. A map made of all of them at once has full nodes; filled with one after the other its
+/// nodes are little more than half full, and an entry here is some 300 bytes.
+struct InOrder<K, V>(Vec<(K, V)>);
+
+impl<K: Ord, V> InOrder<K, V> {
+    /// For `count` entries, as the input says: it is not trusted for more than a few.
+    fn of(count: usize) -> Self {
+        Self(Vec::with_capacity(count.min(64)))
+    }
+
+    /// As [`put`] does.
+    fn put(&mut self, k: K, v: V) -> Result<(), DecodeError> {
+        if self.0.last().is_some_and(|(last, _)| *last >= k) {
+            return Err(DecodeError::NotCanonical);
+        }
+        self.0.push((k, v));
+        Ok(())
+    }
+
+    fn into_map(self) -> BTreeMap<K, V> {
+        self.0.into_iter().collect()
+    }
+}
+
 struct R<'a> {
     rest: &'a [u8],
     writers: Vec<WriterId>,
     lives: Vec<MStamp>,
     writer_used: Vec<bool>,
     life_used: Vec<bool>,
+    /// The names of the path that is being read.
+    joined: String,
 }
 
-impl R<'_> {
-    fn new(rest: &[u8]) -> R<'_> {
+impl<'a> R<'a> {
+    fn new(rest: &'a [u8]) -> Self {
         R {
             rest,
             writers: Vec::new(),
             lives: Vec::new(),
             writer_used: Vec::new(),
             life_used: Vec::new(),
+            joined: String::new(),
         }
     }
-    fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let (a, b) = self.rest.split_at_checked(n).ok_or(DecodeError::Truncated)?;
         self.rest = b;
         Ok(a)
@@ -1129,11 +1172,20 @@ impl R<'_> {
         if n > MAX_VALUE_DEPTH {
             return Err(DecodeError::PathTooDeep);
         }
-        let mut segments = Vec::new();
-        for _ in 0..n {
-            segments.push(self.str()?);
+        self.path_of(n)
+    }
+    /// The path of the `depth` segments that come next.
+    fn path_of(&mut self, depth: usize) -> Result<Path, DecodeError> {
+        self.joined.clear();
+        for at in 0..depth {
+            let n = self.len()?;
+            let name = std::str::from_utf8(self.take(n)?).map_err(|_| DecodeError::BadString)?;
+            if at > 0 {
+                self.joined.push('\0');
+            }
+            self.joined.push_str(name);
         }
-        Path::new(segments).map_err(|_| DecodeError::BadPath)
+        Path::read(&self.joined, depth).ok_or(DecodeError::BadPath)
     }
     fn hlc(&mut self) -> Result<Hlc, DecodeError> {
         Ok(Hlc::from_bytes(self.arr()?))
@@ -1148,11 +1200,7 @@ impl R<'_> {
         if n > MAX_VALUE_DEPTH {
             return Err(DecodeError::PathTooDeep);
         }
-        let mut segments = Vec::new();
-        for _ in 0..n {
-            segments.push(self.str()?);
-        }
-        Path::new(segments).map(OrdAt::Field).map_err(|_| DecodeError::BadPath)
+        self.path_of(n).map(OrdAt::Field)
     }
     /// A candidate: a stamp and a position (a `u64` varint, shortest form).
     fn cand(&mut self) -> Result<Cand, DecodeError> {
@@ -1171,10 +1219,12 @@ impl R<'_> {
             2 => Some(Floor::R { stamp: self.stamp()? }),
             b => return Err(DecodeError::OrdBadFloor(b)),
         };
-        let mut firsts = BTreeMap::new();
+        let mut firsts = Firsts::default();
         for _ in 0..self.len()? {
             let wr = self.wid()?;
-            put(&mut firsts, wr, self.cand()?)?;
+            if !firsts.push(wr, self.cand()?) {
+                return Err(DecodeError::NotCanonical);
+            }
         }
         let flags = self.u8()?;
         if flags > 3 {
