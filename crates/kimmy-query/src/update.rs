@@ -1302,7 +1302,11 @@ fn apply_one(
     // arrays by position only. `path::resolve` reads a position as a field of the elements
     // too and fans out, which made `$inc` of `a.3` over `{a: [{"3": 5}]}` compute from 5 and
     // write 6 at position 3.
-    let current = path::get_checked(doc, path).cloned();
+    //
+    // It is not copied: an array can be nearly all of a document, and the caller already holds
+    // the document before the update beside the one that is changed here. An operator that builds
+    // on an array, and a rename, take the value out of the document and write it back.
+    let current = path::get_checked(doc, path);
 
     let invalid = |msg: String| Error::InvalidUpdate(msg);
     let mut set = |doc: &mut Document, value: Bson| made.set(doc, path, value);
@@ -1320,28 +1324,28 @@ fn apply_one(
             let Some(base) = current else {
                 return set(doc, delta.clone());
             };
-            let result = arithmetic(&base, delta, Arith::Add, path)?;
-            if !same_double(&base, &result) && !same_decimal(&base, &result) {
+            let result = arithmetic(base, delta, Arith::Add, path)?;
+            if !same_double(base, &result) && !same_decimal(base, &result) {
                 set(doc, result)?;
             }
         }
 
         OpKind::Mul(factor) => {
-            let base = current.unwrap_or(Bson::Int32(0));
-            let result = arithmetic(&base, factor, Arith::Mul, path)?;
-            if !same_double(&base, &result) {
+            let base = current.unwrap_or(&Bson::Int32(0));
+            let result = arithmetic(base, factor, Arith::Mul, path)?;
+            if !same_double(base, &result) {
                 set(doc, result)?;
             }
         }
 
         OpKind::Bit(steps) => {
             // An absent field starts at zero, so `or` and `xor` create it.
-            let base = current.unwrap_or(Bson::Int32(0));
-            set(doc, bitwise(&base, steps, path)?)?;
+            let result = bitwise(current.unwrap_or(&Bson::Int32(0)), steps, path)?;
+            set(doc, result)?;
         }
 
         OpKind::Min(candidate) => {
-            let replace = match &current {
+            let replace = match current {
                 Some(existing) => canonical_cmp(candidate, existing) == Ordering::Less,
                 // A missing field takes the value outright.
                 None => true,
@@ -1354,7 +1358,7 @@ fn apply_one(
         }
 
         OpKind::Max(candidate) => {
-            let replace = match &current {
+            let replace = match current {
                 Some(existing) => canonical_cmp(candidate, existing) == Ordering::Greater,
                 None => true,
             };
@@ -1366,13 +1370,16 @@ fn apply_one(
         }
 
         OpKind::Push(value) => {
-            let mut items = as_array(&current, path)?;
+            let mut items = take_array(doc, "an array operator", path)?.unwrap_or_default();
+            // Room for the one element, and not for as many again.
+            items.reserve_exact(1);
             items.push(value.clone());
             set(doc, Bson::Array(items))?;
         }
 
         OpKind::PushEach(each) => {
-            let mut items = as_array(&current, path)?;
+            let mut items = take_array(doc, "an array operator", path)?.unwrap_or_default();
+            items.reserve_exact(each.values.len());
             // A position past either end clamps to that end, as in Mongo.
             let at = match each.position {
                 None => items.len(),
@@ -1392,7 +1399,7 @@ fn apply_one(
         }
 
         OpKind::AddToSet(values) => {
-            let mut items = as_array(&current, path)?;
+            let mut items = take_array(doc, "an array operator", path)?.unwrap_or_default();
             // Members are identified as `$group` identifies a bucket, by the
             // key bytes (ADR-186). The key and the canonical order agree on
             // every value, a `Decimal128` included; the key is the hashable
@@ -1409,8 +1416,7 @@ fn apply_one(
         OpKind::Pull(value) => {
             // Pulling from a missing field is a no-op, not an error; from a scalar it
             // is, because the caller believes the field is an array and it is not.
-            let items = pull_target(current, "$pull", path)?;
-            let Some(items) = items else { return Ok(()) };
+            let Some(items) = take_array(doc, "$pull", path)? else { return Ok(()) };
             deadline::tick_n(items.len())?;
             let kept: Vec<Bson> = items
                 .into_iter()
@@ -1420,7 +1426,7 @@ fn apply_one(
         }
 
         OpKind::PullWhere(condition) => {
-            let Some(items) = pull_target(current, "$pull", path)? else { return Ok(()) };
+            let Some(items) = take_array(doc, "$pull", path)? else { return Ok(()) };
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
                 if !filter::matches_pull_element(condition, &item)? {
@@ -1431,7 +1437,7 @@ fn apply_one(
         }
 
         OpKind::PullQuery(query) => {
-            let Some(items) = pull_target(current, "$pull", path)? else { return Ok(()) };
+            let Some(items) = take_array(doc, "$pull", path)? else { return Ok(()) };
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
                 if !filter::matches_pull_query(query, &item)? {
@@ -1446,7 +1452,7 @@ fn apply_one(
             // canonical equality, so `2` removes `2.0`. Pulling from a missing
             // field is a no-op; pulling from a scalar is an error, because the
             // caller believes the field is an array and it is not.
-            let Some(items) = pull_target(current, "$pullAll", path)? else { return Ok(()) };
+            let Some(items) = take_array(doc, "$pullAll", path)? else { return Ok(()) };
             deadline::tick_n(items.len())?;
             let kept: Vec<Bson> =
                 items.into_iter().filter(|item| !values.has_canonical(item)).collect();
@@ -1456,7 +1462,7 @@ fn apply_one(
         OpKind::Pop(direction) => {
             // A value that is not an array is refused (code 14), a missing one is
             // no change (q7s2j.out j0793-j0817).
-            let Some(mut items) = pull_target(current, "$pop", path)? else {
+            let Some(mut items) = take_array(doc, "$pop", path)? else {
                 return Ok(());
             };
             if !items.is_empty() {
@@ -1486,7 +1492,7 @@ fn apply_one(
                 // A path that goes through a value it cannot enter is refused
                 // whether or not anything lies beyond it (q7s2f.out lines 5-63).
                 Source::Blocked { part, held } => {
-                    return Err(invalid(traverse_refusal("$rename", &part, path, &held)));
+                    return Err(invalid(traverse_refusal("$rename", &part, path, held)));
                 }
                 Source::Found => {}
             }
@@ -1495,30 +1501,30 @@ fn apply_one(
             if touches_id(target) {
                 return Err(invalid("_id is immutable and cannot be renamed onto".into()));
             }
-            // Renaming a missing field is a no-op, matching Mongo.
-            if let Some(value) = current {
-                match rename_way(doc, target) {
-                    Way::Clear => {}
-                    Way::Array { prefix, .. } => {
-                        return Err(invalid(format!(
-                            "$rename: the destination field cannot be an array element: \
-                             {target:?} goes through the array {prefix:?}"
-                        )));
-                    }
-                    // Refused here, before the source is cleared. That keeps a
-                    // document updated in place as it was for this refusal
-                    // alone: an update with several operators writes as it
-                    // goes, and callers apply it to a copy.
-                    Way::Scalar { prefix } => {
-                        let part = prefix.rsplit('.').next().unwrap_or(&prefix);
-                        let below = target[prefix.len() + 1..].split('.').next().unwrap_or("");
-                        let held = path::get_checked(doc, &prefix).map(ToString::to_string);
-                        return Err(invalid(format!(
-                            "cannot create field '{below}' in element {{{part}: {}}}",
-                            held.unwrap_or_default()
-                        )));
-                    }
+            match rename_way(doc, target) {
+                Way::Clear => {}
+                Way::Array { prefix, .. } => {
+                    return Err(invalid(format!(
+                        "$rename: the destination field cannot be an array element: \
+                         {target:?} goes through the array {prefix:?}"
+                    )));
                 }
+                // Refused here, before the source is cleared. That keeps a
+                // document updated in place as it was for this refusal
+                // alone: an update with several operators writes as it
+                // goes, and callers apply it to a copy.
+                Way::Scalar { prefix } => {
+                    let part = prefix.rsplit('.').next().unwrap_or(&prefix);
+                    let below = target[prefix.len() + 1..].split('.').next().unwrap_or("");
+                    let held = path::get_checked(doc, &prefix).map(ToString::to_string);
+                    return Err(invalid(format!(
+                        "cannot create field '{below}' in element {{{part}: {}}}",
+                        held.unwrap_or_default()
+                    )));
+                }
+            }
+            if let Some(value) = path::get_checked_mut(doc, path) {
+                let value = std::mem::replace(value, Bson::Null);
                 made.rename(doc, path, target, value)?;
             }
         }
@@ -1590,7 +1596,7 @@ fn rename_way(doc: &Document, path: &str) -> Way {
 }
 
 /// Where a `$rename` source leads in a document.
-enum Source {
+enum Source<'a> {
     /// Nothing is there: a missing key, an index past the end, a missing leaf.
     Missing,
     /// A value is there, reached through an array by an index.
@@ -1598,7 +1604,7 @@ enum Source {
     /// The path goes through a value it cannot enter, an array by a name or a
     /// scalar or `null` by any segment: `part` is the segment that names it
     /// and `held` the value.
-    Blocked { part: String, held: Bson },
+    Blocked { part: String, held: &'a Bson },
     /// A value is there, reached through documents alone.
     Found,
 }
@@ -1607,7 +1613,7 @@ enum Source {
 /// that finds nothing ends the walk as [`Source::Missing`] before anything
 /// further is judged, so an index past the end is a no-op however the path
 /// goes on.
-fn rename_source(doc: &Document, path: &str) -> Source {
+fn rename_source<'a>(doc: &'a Document, path: &str) -> Source<'a> {
     let segments = path::segments(path);
     let Some(mut value) = doc.get(segments[0]) else { return Source::Missing };
     let mut array: Option<String> = None;
@@ -1621,10 +1627,10 @@ fn rename_source(doc: &Document, path: &str) -> Source {
                     items.get(index)
                 }
                 None => {
-                    return Source::Blocked { part: named.to_string(), held: value.clone() };
+                    return Source::Blocked { part: named.to_string(), held: value };
                 }
             },
-            other => return Source::Blocked { part: named.to_string(), held: other.clone() },
+            other => return Source::Blocked { part: named.to_string(), held: other },
         };
         let Some(next) = next else { return Source::Missing };
         value = next;
@@ -1652,7 +1658,7 @@ fn traverse_refusal(operator: &str, part: &str, path: &str, held: &Bson) -> Stri
 fn refuse_untraversable(doc: &Document, op: &Operation, path: &str) -> Result<()> {
     match rename_source(doc, path) {
         Source::Blocked { part, held } => {
-            Err(Error::InvalidUpdate(traverse_refusal(op.kind.name(), &part, path, &held)))
+            Err(Error::InvalidUpdate(traverse_refusal(op.kind.name(), &part, path, held)))
         }
         _ => Ok(()),
     }
@@ -1853,27 +1859,18 @@ fn slice(items: &mut Vec<Bson>, n: i64) {
     }
 }
 
-/// The array `$pull` and `$pullAll` take from: `None` for a missing field (a no-op),
-/// an error for a field that is not an array, because the caller believes it is one.
-fn pull_target(current: Option<Bson>, operator: &str, path: &str) -> Result<Option<Vec<Bson>>> {
-    match current {
+/// The array at `path`, taken out of `doc` for `operator` to change and write back: `None` where
+/// nothing is there, and refused where the value is not an array, because the caller believes it is
+/// one.
+///
+/// It is the array itself and not a copy, and an empty one is left in its place. So an update that
+/// is refused after this leaves a document without it, which is why updates are applied to a copy.
+fn take_array(doc: &mut Document, operator: &str, path: &str) -> Result<Option<Vec<Bson>>> {
+    match path::get_checked_mut(doc, path) {
         None => Ok(None),
-        Some(Bson::Array(items)) => Ok(Some(items)),
+        Some(Bson::Array(items)) => Ok(Some(std::mem::take(items))),
         Some(_) => Err(Error::InvalidUpdate(format!(
             "cannot apply {operator} to non-array field {path:?}"
-        ))),
-    }
-}
-
-/// Interpret the current value as an array for the array operators.
-fn as_array(current: &Option<Bson>, path: &str) -> Result<Vec<Bson>> {
-    match current {
-        Some(Bson::Array(items)) => Ok(items.clone()),
-        // A missing field becomes a new array, which is what makes `$push` to a
-        // fresh field work.
-        None => Ok(Vec::new()),
-        Some(_) => Err(Error::InvalidUpdate(format!(
-            "cannot apply an array operator to non-array field {path:?}"
         ))),
     }
 }
@@ -1898,6 +1895,40 @@ mod tests {
             Err(e) => return e.to_string(),
         };
         apply(&parsed, &mut doc, NOW).unwrap_err().to_string()
+    }
+
+    /// A long array is nearly all of what its document takes in memory, and whoever applies an
+    /// update holds the document as it was besides. The text of an element is at one place in
+    /// memory, so a copy of the array would have it at another.
+    #[test]
+    fn an_array_is_changed_and_a_field_renamed_without_a_copy_of_the_value() {
+        let text = "an element that stays";
+        let at = |doc: &Document, list: &str| match path::get_checked(doc, list) {
+            Some(Bson::Array(items)) => items
+                .iter()
+                .find_map(|item| item.as_str().filter(|found| *found == text).map(str::as_ptr))
+                .unwrap_or_else(|| panic!("{list}: {items:?}")),
+            other => panic!("{list}: {other:?}"),
+        };
+        for (update, list) in [
+            (doc! {"$push": {"a.0.l": "z"}}, "a.0.l"),
+            (doc! {"$push": {"a.0.l": {"$each": ["z", "b"], "$position": 0}}}, "a.0.l"),
+            (doc! {"$push": {"a.0.l": {"$each": ["z"], "$sort": 1, "$slice": 3}}}, "a.0.l"),
+            (doc! {"$addToSet": {"a.0.l": {"$each": ["z", "y"]}}}, "a.0.l"),
+            (doc! {"$pull": {"a.0.l": "y"}}, "a.0.l"),
+            (doc! {"$pull": {"a.0.l": {"$gt": "x"}}}, "a.0.l"),
+            (doc! {"$pull": {"a.0.l": {"q": 1}}}, "a.0.l"),
+            (doc! {"$pullAll": {"a.0.l": ["y", "w"]}}, "a.0.l"),
+            (doc! {"$pop": {"a.0.l": 1}}, "a.0.l"),
+            (doc! {"$pop": {"a.0.l": -1}}, "a.0.l"),
+            (doc! {"$rename": {"l": "o.l"}}, "o.l"),
+        ] {
+            let list_of = || vec!["w", text, "y"];
+            let mut doc = doc! {"_id": 1, "l": list_of(), "a": [{"l": list_of()}]};
+            let before = at(&doc, if list == "o.l" { "l" } else { list });
+            apply(&parse(&update).unwrap(), &mut doc, NOW).unwrap();
+            assert_eq!(at(&doc, list), before, "{update}");
+        }
     }
 
     #[test]

@@ -987,6 +987,21 @@ pub fn get_checked<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
     Some(value)
 }
 
+/// The value [`get_checked`] reads, to be changed where it is or taken out of the document.
+pub fn get_checked_mut<'a>(doc: &'a mut Document, path: &str) -> Option<&'a mut Bson> {
+    let segs = segments(path);
+    let (head, rest) = segs.split_first()?;
+    let mut value = doc.get_mut(*head)?;
+    for seg in rest {
+        value = match value {
+            Bson::Document(child) => child.get_mut(*seg)?,
+            Bson::Array(items) => items.get_mut(array_index(seg)?)?,
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
 /// Remove the value at a dot path as an update does: through a numeric
 /// segment at any depth of nested arrays, leaving a `null` hole where an
 /// element was. Returns whether anything was removed.
