@@ -16,12 +16,17 @@
 //!
 //! **Clearing** is judged once per sync tick from what the tick's successful
 //! contacts read (see [`CatchUp::evaluate`]):
-//! - by **dominance**: this member's witnessed vector covers each counting
-//!   peer's servable vector, and no whole-database snapshot cursor remains;
+//! - by **dominance**: a peer that counts was reached, this member's witnessed
+//!   vector covers the servable vector of each peer that is not behind, and no
+//!   whole-database snapshot cursor remains. A peer that knows that it lacks
+//!   something, marked or not ([`CatchUp::standing`]), does not count;
 //! - by the **mutual clear**, for a `seeded_empty` member only: every member it
 //!   has ever seen since the marker was set has been reached in the window, all
 //!   of them are `seeded_empty` themselves, and each pair covers the other, so a
 //!   whole-cluster cold start does not wait for a peer that is not coming;
+//! - **with no judge**, for a member that peers sent to a snapshot only in place
+//!   of entries that no frame holds ([`Marker::in_place`], ADR-311): it is not
+//!   behind, and is marked only until it has that snapshot;
 //! - by the **operator**, deleting the file, which is read live every tick.
 //!
 //! **It cannot hold for ever on a guess**: with no *counting* peer reached for
@@ -168,15 +173,32 @@ pub struct Marker {
     /// More than [`MAX_SEEN`] ids were seen: the set is incomplete, and the
     /// mutual clear is refused.
     pub overflowed: bool,
+    /// Set for a `snapshot` member that peers sent there only in place of entries that no frame holds, and none for history
+    /// (ADR-311): it is not behind, so nobody has to judge it.
+    pub in_place: bool,
 }
 
 impl Marker {
     fn new(reason: CatchUpReason) -> Self {
-        Self { reason, since_ms: now_ms(), seen: BTreeSet::new(), overflowed: false }
+        Self {
+            reason,
+            since_ms: now_ms(),
+            seen: BTreeSet::new(),
+            overflowed: false,
+            in_place: false,
+        }
     }
 
-    /// `key = value` lines: `reason`, `since`, `written_by`, `seen` (one per id)
-    /// and `seen_overflow`.
+    fn of(kind: Kind) -> Self {
+        Self { in_place: kind.in_place, ..Self::new(kind.reason) }
+    }
+
+    fn kind(&self) -> Kind {
+        Kind { reason: self.reason, in_place: self.in_place }
+    }
+
+    /// `key = value` lines: `reason`, `since`, `written_by`, `seen` (one per id),
+    /// `seen_overflow` and `in_place`.
     fn render(&self) -> String {
         let mut out = format!(
             "reason = {}\nsince = {}\nwritten_by = kimmyd {}\n",
@@ -190,6 +212,11 @@ impl Marker {
         if self.overflowed {
             out.push_str("seen_overflow = true\n");
         }
+        // With no `seen` beside it ([`CatchUp::evaluate`]): 0.75.0 writes the marker again at the first peer it reaches, and
+        // without this line. So a member that it sent to a snapshot for history does not come back as one that is not behind.
+        if self.in_place {
+            out.push_str("in_place = true\n");
+        }
         out
     }
 
@@ -199,6 +226,7 @@ impl Marker {
     fn parse(text: &str) -> Self {
         let mut marker = Self::new(CatchUpReason::SeededEmpty);
         marker.since_ms = 0;
+        let mut in_place = false;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let (key, value) = (key.trim(), value.trim());
@@ -219,10 +247,37 @@ impl Marker {
                     }
                 }
                 "seen_overflow" => marker.overflowed = value == "true",
+                "in_place" => in_place = value == "true",
                 _ => {}
             }
         }
+        marker.in_place = in_place && marker.reason == CatchUpReason::Snapshot;
         marker
+    }
+}
+
+/// What a mark is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind {
+    reason: CatchUpReason,
+    in_place: bool,
+}
+
+impl Kind {
+    /// A snapshot of the whole database: `in_place` of entries that no frame holds, or for history.
+    fn snapshot(in_place: bool) -> Self {
+        Self { reason: CatchUpReason::Snapshot, in_place }
+    }
+
+    /// How few clear rules apply: [`CatchUpReason::strength`], and below all of them a member that is not behind.
+    fn strength(self) -> u8 {
+        if self.in_place { 0 } else { 1 + self.reason.strength() }
+    }
+}
+
+impl From<CatchUpReason> for Kind {
+    fn from(reason: CatchUpReason) -> Self {
+        Self { reason, in_place: false }
     }
 }
 
@@ -338,6 +393,16 @@ pub enum Decision {
     Cleared(&'static str),
 }
 
+/// What a member says to its peers of its catching up ([`CatchUp::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub catching_up: bool,
+    /// Why, if it is marked.
+    pub reason: Option<CatchUpReason>,
+    /// [`Marker::in_place`].
+    pub in_place: bool,
+}
+
 /// The marker and what the request path and the sync loop need of it.
 pub struct CatchUp {
     path: PathBuf,
@@ -346,6 +411,8 @@ pub struct CatchUp {
     epoch: Instant,
     set: AtomicBool,
     reason: AtomicU8,
+    /// [`Marker::in_place`] of the marker held.
+    in_place: AtomicBool,
     /// When a counting peer was last reached, milliseconds since `epoch`; before
     /// the first sync tick, when the marker was set.
     counting_ms: AtomicU64,
@@ -400,6 +467,8 @@ pub struct CatchUp {
     /// What each peer's replay has read behind a parked write of this member's own, and the pages
     /// kept from where they stopped.
     pub(crate) behind: BehindPark,
+    /// Which of this member and its peers may send the other to a snapshot in place of entries (ADR-311).
+    pub(crate) turn: crate::turn::Turn,
 }
 
 /// Where the replay of this member's own origin stands in this run.
@@ -602,6 +671,8 @@ struct State {
     /// marker has been cleared: the file, if there is one, may not last, so the next
     /// mark writes it again.
     write_failed: bool,
+    /// Whether the mark whose write failed last was [`Kind::in_place`].
+    unwritten_in_place: bool,
     /// The last clear was the operator's (the file deleted): until a clear by a rule, a loss a
     /// peer has already shown in this run does not mark again.
     cleared_by_operator: bool,
@@ -689,6 +760,7 @@ impl CatchUp {
             epoch: Instant::now(),
             set: AtomicBool::new(false),
             reason: AtomicU8::new(0),
+            in_place: AtomicBool::new(false),
             counting_ms: AtomicU64::new(0),
             ticked: AtomicBool::new(false),
             changes: tokio::sync::watch::channel(0).0,
@@ -702,6 +774,7 @@ impl CatchUp {
                 marks: 0,
                 stall_warned: None,
                 write_failed: false,
+                unwritten_in_place: false,
                 cleared_by_operator: false,
                 park_owed: false,
                 applies: 0,
@@ -720,6 +793,7 @@ impl CatchUp {
             page_moving: AtomicBool::new(false),
             own_flag: AtomicBool::new(false),
             behind: BehindPark::default(),
+            turn: crate::turn::Turn::default(),
         });
         if let Some(marker) = marker {
             info!(
@@ -738,6 +812,7 @@ impl CatchUp {
     /// exactly while a marker is held. The caller wakes what waits on the gate.
     fn install(&self, state: &mut State, marker: Marker, now: Instant) {
         self.reason.store(marker.reason.code(), Relaxed);
+        self.in_place.store(marker.in_place, Relaxed);
         self.set.store(true, Relaxed);
         // The bound counts from the moment it is set.
         self.counting_ms.store(self.ms(now), Relaxed);
@@ -918,9 +993,20 @@ impl CatchUp {
     }
 
     /// Whether this member does no owner work: the guard holds it, or its marker is set, the wait
-    /// run out or not (ADR-202).
+    /// run out or not (ADR-202), or it left a snapshot for a later contact (ADR-311).
     pub fn holds_owner_work(&self) -> bool {
-        self.held_by_guard() || self.is_set()
+        self.held_by_guard() || self.is_set() || self.lacks_what_was_left(Instant::now())
+    }
+
+    /// What this member says of itself to its peers. One that has no marker, and left a snapshot for a later contact, says
+    /// that it is catching up as well, and no reason: no peer judges itself by it or leaves it any work.
+    pub fn standing(&self) -> Standing {
+        let reason = self.reason();
+        Standing {
+            catching_up: reason.is_some() || self.lacks_what_was_left(Instant::now()),
+            in_place: reason.is_some() && self.in_place.load(Relaxed),
+            reason,
+        }
     }
 
     /// Whether client requests are refused: the guard holds the member, or the marker is set and
@@ -1028,7 +1114,7 @@ impl CatchUp {
     /// also writes the marker back if its file is gone, or if the last write of it
     /// failed. Anything else does nothing.
     pub fn mark_at(&self, reason: CatchUpReason, now: Instant) -> std::io::Result<()> {
-        self.mark_with(reason, None, false, now)
+        self.mark_with(reason.into(), None, false, now)
     }
 
     /// The `snapshot` mark made again where a mark's write failed with no marker
@@ -1037,7 +1123,16 @@ impl CatchUp {
     /// until a page of it arrived. Nothing otherwise: a clear forgets the failed
     /// write, the operator's among them, so this never undoes one.
     pub(crate) fn mark_again_if_unwritten(&self, now: Instant) -> std::io::Result<()> {
-        self.mark_with(CatchUpReason::Snapshot, None, true, now)
+        let in_place = self.state.lock().unwritten_in_place;
+        self.mark_with(Kind::snapshot(in_place), None, true, now)
+    }
+
+    /// A whole-database pull that this member holds goes on, and the peer has said
+    /// whether it is `in_place` of entries: [`Self::mark_again_if_unwritten`], and a
+    /// marker that is for such a pull becomes one for history if the peer says that.
+    pub(crate) fn pull_goes_on(&self, in_place: bool, now: Instant) -> std::io::Result<()> {
+        let becomes_history = !in_place && self.is_set() && self.in_place.load(Relaxed);
+        self.mark_with(Kind::snapshot(in_place), None, !becomes_history, now)
     }
 
     /// The replay against `peer` proved entries of this member's own origin
@@ -1056,12 +1151,12 @@ impl CatchUp {
         lost_max: kimmy_core::Hlc,
         now: Instant,
     ) -> std::io::Result<()> {
-        self.mark_with(reason, Some((peer, lost_max)), false, now)
+        self.mark_with(reason.into(), Some((peer, lost_max)), false, now)
     }
 
     fn mark_with(
         &self,
-        reason: CatchUpReason,
+        kind: Kind,
         proof: Option<(NodeId, kimmy_core::Hlc)>,
         only_if_unwritten: bool,
         now: Instant,
@@ -1069,7 +1164,7 @@ impl CatchUp {
         // One hold from the look at what is held to the end: a clear, or another mark,
         // comes wholly before this one or wholly after it.
         let mut state = self.state.lock();
-        let (marked, woke) = self.mark_under(&mut state, reason, proof, only_if_unwritten, now);
+        let (marked, woke) = self.mark_under(&mut state, kind, proof, only_if_unwritten, now);
         drop(state);
         self.say_mark(woke);
         marked
@@ -1090,17 +1185,18 @@ impl CatchUp {
     fn mark_under(
         &self,
         state: &mut State,
-        reason: CatchUpReason,
+        kind: Kind,
         proof: Option<(NodeId, kimmy_core::Hlc)>,
         only_if_unwritten: bool,
         now: Instant,
     ) -> (std::io::Result<()>, Woke) {
+        let reason = kind.reason;
         if only_if_unwritten && !(state.marker.is_none() && state.write_failed) {
             return (Ok(()), Woke::No);
         }
         let held = state.marker.clone();
         let had_marker = held.is_some();
-        let stronger = held.as_ref().is_none_or(|held| reason.strength() > held.reason.strength());
+        let stronger = held.as_ref().is_none_or(|held| kind.strength() > held.kind().strength());
         // Asked here and recorded only once the marker is known to be on disk: a mark
         // whose write failed must still be evidence when it is made again.
         let fresh = proof.filter(|(peer, lost_max)| {
@@ -1143,13 +1239,11 @@ impl CatchUp {
             }
             held => {
                 let marker = match held {
-                    Some(mut held) => {
-                        held.reason = reason;
-                        held
-                    }
-                    None => Marker::new(reason),
+                    Some(held) => Marker { reason, in_place: kind.in_place, ..held },
+                    None => Marker::of(kind),
                 };
                 if let Err(e) = self.write_under(state, &marker.render()) {
+                    state.unwritten_in_place = kind.in_place;
                     return (Err(e), Woke::No);
                 }
                 self.remember_mark(reason, fresh);
@@ -1203,7 +1297,8 @@ impl CatchUp {
         let mut state = self.state.lock();
         let gated_by_the_flag = self.raise_own_flag(now);
         state.park_owed = true;
-        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        let (marked, woke) =
+            self.mark_under(&mut state, CatchUpReason::Restored.into(), None, false, now);
         drop(state);
         if gated_by_the_flag {
             self.changes.send_modify(|n| *n += 1);
@@ -1219,7 +1314,8 @@ impl CatchUp {
         if !(state.park_owed && self.own_flag.load(Relaxed) && state.marker.is_none()) {
             return Ok(());
         }
-        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        let (marked, woke) =
+            self.mark_under(&mut state, CatchUpReason::Restored.into(), None, false, now);
         drop(state);
         self.say_mark(woke);
         marked
@@ -1290,10 +1386,11 @@ impl CatchUp {
         Some(ReplayApplying { catch_up: self })
     }
 
-    /// A whole-database pull begins: the `snapshot` mark, and since a moving pull
-    /// exists from this moment, the stall latch closed at its ask.
-    pub(crate) fn pull_begins(&self, now: Instant) -> std::io::Result<()> {
-        let marked = self.mark_at(CatchUpReason::Snapshot, now);
+    /// A whole-database pull begins, `in_place` of entries that no frame holds or for
+    /// history: the `snapshot` mark, and since a moving pull exists from this moment,
+    /// the stall latch closed at its ask.
+    pub(crate) fn pull_begins(&self, in_place: bool, now: Instant) -> std::io::Result<()> {
+        let marked = self.mark_with(Kind::snapshot(in_place), None, false, now);
         let state = self.state.lock();
         let closed = self.stall_open.swap(false, Relaxed);
         drop(state);
@@ -1311,10 +1408,11 @@ impl CatchUp {
     /// the page with no await between the two.
     pub(crate) fn page_arrives(
         self: &Arc<Self>,
+        in_place: bool,
         now: Instant,
     ) -> (ArrivingPage, std::io::Result<()>) {
         let was_open = !self.gated(now);
-        let marked = self.mark_at(CatchUpReason::Snapshot, now);
+        let marked = self.mark_with(Kind::snapshot(in_place), None, false, now);
         let state = self.state.lock();
         let closed_latch = self.stall_open.swap(false, Relaxed);
         let raised_page_moving = state.marker.is_some() && !self.page_moving.swap(true, Relaxed);
@@ -1512,6 +1610,7 @@ impl CatchUp {
         hooks::at(hooks::Point::BeforeFlags);
         self.set.store(false, Relaxed);
         self.reason.store(0, Relaxed);
+        self.in_place.store(false, Relaxed);
         // By any rule, the operator's included: a later mark must not inherit an
         // open latch, nor a snapshot already counted, nor a moving-page hold.
         self.owed_open.store(false, Relaxed);
@@ -2287,9 +2386,6 @@ impl CatchUp {
     /// clears when a rule allows, and otherwise says at most every ten minutes,
     /// past the bound, that it is still set.
     pub fn evaluate(&self, tick: &Tick<'_>) -> Decision {
-        if !self.is_set() {
-            return Decision::NotSet;
-        }
         // A contact with this member itself is no evidence about the cluster: a
         // seed that names it by an address it does not bind (a wildcard bind, a
         // loopback or a service address) dials it. The transport refuses such a
@@ -2298,6 +2394,10 @@ impl CatchUp {
             let others: Vec<Reached> =
                 tick.reached.iter().filter(|peer| peer.node != tick.me).cloned().collect();
             return self.evaluate(&Tick { reached: &others, ..*tick });
+        }
+        let lacks_what_was_left = self.still_lacks_what_was_left(tick);
+        if !self.is_set() {
+            return Decision::NotSet;
         }
         self.track_unseen(tick);
         let mut state = self.state.lock();
@@ -2321,7 +2421,8 @@ impl CatchUp {
             seen_now.extend(peer.witnessed.iter().map(|(origin, _)| origin.node));
         }
         seen_now.remove(&tick.me);
-        for id in seen_now {
+        // Not for a member that is not behind: the mutual clear is not for it, and see [`Marker::render`].
+        for id in seen_now.into_iter().filter(|_| !marker.in_place) {
             if grown.seen.contains(&id) {
                 continue;
             }
@@ -2368,13 +2469,19 @@ impl CatchUp {
         // above the servable one by construction (ADR-054, the `Vectors` answer in
         // transport.rs), so the larger of the two is the witnessed one from a
         // current peer; taking it guards a peer that sent the servable one alone.
+        let has_its_own = |peer: &Reached| {
+            tick.mine_witnessed.iter().filter(|(origin, _)| origin.node == peer.node).all(
+                |(origin, hlc)| hlc <= peer.servable.get(origin).max(peer.witnessed.get(origin)),
+            )
+        };
         let counts = |peer: &Reached| {
-            !peer.facts.as_deref().is_some_and(|f| f.catching_up)
-                && tick.mine_witnessed.iter().filter(|(origin, _)| origin.node == peer.node).all(
-                    |(origin, hlc)| {
-                        hlc <= peer.servable.get(origin).max(peer.witnessed.get(origin))
-                    },
-                )
+            !peer.facts.as_deref().is_some_and(|f| f.catching_up) && has_its_own(peer)
+        };
+        // And one that catches up, but is not marked, or is not behind (ADR-311). It judges nobody, since it knows that it
+        // lacks something. But what it holds is not to be missed, so a clear waits until this member has that too.
+        let is_not_behind = |peer: &Reached| {
+            !peer.facts.as_deref().is_some_and(|f| f.is_marked() && f.in_place != Some(true))
+                && has_its_own(peer)
         };
         // The latch drops when nothing is owed (ADR-212): the member is then
         // judged as any marked member is, and gated if no rule clears it.
@@ -2403,7 +2510,9 @@ impl CatchUp {
         }
         // Reaching one this tick restarts the wait, and wakes what waits on the
         // gate only if that closes it: under the latch it stays open.
-        if tick.reached.iter().any(counts) {
+        let ahead =
+            |peer: &Reached| if marker.in_place { counts(peer) } else { is_not_behind(peer) };
+        if tick.reached.iter().any(ahead) {
             let was_open = self.unknown(tick.now);
             self.counting_ms.store(self.ms(tick.now), Relaxed);
             if was_open && !self.unknown(tick.now) {
@@ -2463,23 +2572,36 @@ impl CatchUp {
             }
         }
 
-        // Dominance: a contact this tick, and this member's witnessed vector
-        // covers what every counting peer in the window serves, and no held
-        // whole-database pull is moving.
-        let counting: Vec<&&Reached> = window.iter().filter(|peer| counts(peer)).collect();
+        // Dominance: a contact this tick with one that counts, and this member's
+        // witnessed vector covers what every peer in the window serves that is not
+        // behind, and no held whole-database pull is moving.
         let dominance = tick.reached.iter().any(counts)
             && !tick.snapshot_pending
-            && counting.iter().all(|peer| tick.mine_witnessed.covers(&peer.servable));
+            && window
+                .iter()
+                .filter(|peer| is_not_behind(peer))
+                .all(|peer| tick.mine_witnessed.covers(&peer.servable));
         // The mutual clear, for a `seeded_empty` member only.
         let mutual = !dominance
             && marker.reason == CatchUpReason::SeededEmpty
             && !marker.overflowed
             && !tick.snapshot_pending
             && mutual_clear_holds(&marker, tick, &window, &state.reached, self.wait);
+        // A member that is not behind (ADR-311) needs no judge: it has every snapshot that a peer sent it to in place of
+        // entries, or no peer has said for the wait that it needs one.
+        let in_place = marker.in_place
+            && !tick.reached.is_empty()
+            && !tick.snapshot_pending
+            && !lacks_what_was_left;
         let rule = if dominance {
             Some(("dominance", "dominance"))
         } else if mutual {
             Some(("the mutual clear", "mutual"))
+        } else if in_place {
+            Some((
+                "it has what entries too large to send had kept from it, and no peer sent it to a snapshot for history",
+                "in_place",
+            ))
         } else {
             None
         };
@@ -6129,7 +6251,7 @@ mod tests {
             (Decision::Kept, Some(UnknownCause::StalledSnapshot), false),
             "premise: the stall latch open"
         );
-        let (arriving, marked_the_page) = f.catchup.page_arrives(now);
+        let (arriving, marked_the_page) = f.catchup.page_arrives(false, now);
         marked_the_page.unwrap();
         assert!(arriving.closed_latch, "premise: the page closed the latch");
         f.catchup.park_made(now).unwrap();
@@ -6162,14 +6284,14 @@ mod tests {
         let past = now + Duration::from_secs(180);
         assert!(f.catchup.own_flag_raised(), "premise: own_flag up");
         assert!(f.catchup.gated(past), "gated after park_made");
-        f.catchup.pull_begins(past).unwrap();
+        f.catchup.pull_begins(false, past).unwrap();
         assert!(f.catchup.gated(past), "gated after pull_begins");
-        let (arriving, marked_page) = f.catchup.page_arrives(past);
+        let (arriving, marked_page) = f.catchup.page_arrives(false, past);
         marked_page.unwrap();
         assert!(f.catchup.gated(past), "gated at page_arrives");
         drop(arriving);
         assert!(f.catchup.gated(past), "gated after landing nothing");
-        let (mut arriving, marked_page) = f.catchup.page_arrives(past);
+        let (mut arriving, marked_page) = f.catchup.page_arrives(false, past);
         marked_page.unwrap();
         arriving.end(PageEnd::MovedThePull);
         drop(arriving);
@@ -6189,7 +6311,7 @@ mod tests {
         f.catchup.first_tick(now);
         f.catchup.mark_at(CatchUpReason::Snapshot, now).unwrap();
         assert!(!f.catchup.page_moving_raised(), "premise: page_moving is down before arrival");
-        let (arriving, marked_page) = f.catchup.page_arrives(now);
+        let (arriving, marked_page) = f.catchup.page_arrives(false, now);
         marked_page.unwrap();
         assert!(arriving.raised_page_moving, "premise: this arrival raised page_moving");
         f.catchup.park_made(now).unwrap();
@@ -6873,5 +6995,296 @@ mod tests {
         );
         assert!(catchup.abandons_may_run(), "the gate opens");
         assert!(waiter.join().unwrap(), "and the waiter returned at the settle, unpoked");
+    }
+
+    // -- a member that is not behind (ADR-311) -------------------------------------------------------------------------
+
+    /// A member that peer 1 sent to a snapshot in place of entries.
+    fn in_place(now: Instant) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let catchup = CatchUp::open(dir.path(), Duration::from_secs(120));
+        catchup.first_tick(now);
+        assert!(catchup.sent_in_place_of_entries(node(1), now).unwrap(), "premise");
+        Fixture { _dir: dir, catchup }
+    }
+
+    /// Such a member, once it has the snapshot.
+    fn in_place_and_whole(now: Instant) -> Fixture {
+        let f = in_place(now);
+        f.catchup.has_what_was_left(node(1));
+        f
+    }
+
+    /// What a peer says that is marked for `reason`, or for a snapshot in place of entries.
+    fn says_in_place(reason: Option<CatchUpReason>, in_place: bool) -> Option<Arc<Facts>> {
+        let facts = Facts::clone(&block(reason).unwrap());
+        Some(Arc::new(Facts { catching_up: true, in_place: Some(in_place), ..facts }))
+    }
+
+    const IN_PLACE: Decision = Decision::Cleared("in_place");
+
+    /// It needs nobody to judge it: it clears beside a member that was restored, and one that it does not cover.
+    #[test]
+    fn a_member_that_is_not_behind_clears_once_it_has_what_it_was_sent_for() {
+        let now = Instant::now();
+        let mine = vector(&[(9, 5)]);
+        for reason in CatchUpReason::ALL {
+            let of = |n| reached(n, vector(&[(n, 5)]), None, says_in_place(Some(reason), false));
+            let (both, only_2) = ([of(1), of(2)], [of(2)]);
+            let judged = |f: &Fixture, reached: &[Reached], now| {
+                f.catchup.evaluate(&tick(&f.catchup, reached, &mine, None, now))
+            };
+            let f = in_place(now);
+            assert_eq!(judged(&f, &both, now), Decision::Kept, "it has not had it");
+            f.catchup.has_what_was_left(node(1));
+            assert_eq!(judged(&f, &both, now), IN_PLACE);
+            assert!(!f.catchup.is_set() && !f.catchup.marker_path().exists());
+
+            // The peer that sent it is gone, and says so no more.
+            let f = in_place(now);
+            let at = |secs| now + Duration::from_secs(secs);
+            assert_eq!(judged(&f, &only_2, at(119)), Decision::Kept);
+            assert_eq!(judged(&f, &only_2, at(120)), IN_PLACE);
+        }
+    }
+
+    /// Each of these alone keeps it marked.
+    #[test]
+    fn a_member_that_is_not_behind_stays_marked_unless_all_of_it_holds() {
+        let now = Instant::now();
+        let mine = vector(&[(9, 5)]);
+        let all = [reached(1, vector(&[(1, 5)]), None, block(Some(CatchUpReason::Restored)))];
+        let kept = |f: &Fixture, tick: &Tick<'_>, why: &str| {
+            assert_eq!(f.catchup.evaluate(tick), Decision::Kept, "{why}");
+        };
+        let one = || in_place_and_whole(now);
+        let f = one();
+        assert_eq!(f.catchup.evaluate(&tick(&f.catchup, &all, &mine, None, now)), IN_PLACE);
+
+        // Peers sent it to more.
+        let f = one();
+        assert!(f.catchup.sent_in_place_of_entries(node(2), now).unwrap());
+        kept(&f, &tick(&f.catchup, &all, &mine, None, now), "2 sent it as well");
+        let f = one();
+        f.catchup.answer_set_aside(node(2), now);
+        kept(&f, &tick(&f.catchup, &all, &mine, None, now), "2 did, and it waits");
+
+        // It was behind already, or is since.
+        for before in CatchUpReason::ALL {
+            let f = marked(before);
+            f.catchup.first_tick(now);
+            assert!(f.catchup.sent_in_place_of_entries(node(1), now).unwrap());
+            f.catchup.has_what_was_left(node(1));
+            assert_eq!(f.catchup.reason(), Some(before));
+            assert!(!f.catchup.standing().in_place, "{before:?}");
+            kept(&f, &tick(&f.catchup, &all, &mine, None, now), before.label());
+        }
+        let later = now + Duration::from_secs(121);
+        for after in [CatchUpReason::Snapshot, CatchUpReason::Restored] {
+            let f = one();
+            f.catchup.mark_at(after, now).unwrap();
+            for at in [now, later] {
+                kept(&f, &tick(&f.catchup, &all, &mine, None, at), after.label());
+            }
+        }
+
+        // Nobody was reached, a pull moves, a mark since the tick's first contact, a replay page being applied.
+        let f = one();
+        kept(&f, &tick(&f.catchup, &[], &mine, None, later), "nobody was reached");
+        let base = || tick(&f.catchup, &all, &mine, None, now);
+        kept(&f, &Tick { snapshot_pending: true, ..base() }, "a pull moves");
+        let applying = f.catchup.replay_applying(false);
+        kept(&f, &base(), "a replay page is applied");
+        drop(applying);
+        let since = f.catchup.marks_seen();
+        f.catchup.mark_at(CatchUpReason::Snapshot, now).unwrap();
+        kept(&f, &Tick { since, ..base() }, "marked since");
+        // A pull that has stalled opens the gate and no more.
+        let f = one();
+        let stalled = [StalledPull { peer: node(2), pages: 1, idle: Duration::from_secs(600) }];
+        let tick_stalled = Tick { stalled: &stalled, ..tick(&f.catchup, &all, &mine, None, now) };
+        kept(&f, &tick_stalled, "a pull has stalled");
+        assert_eq!(f.catchup.unknown_because(now), Some(UnknownCause::StalledSnapshot));
+    }
+
+    /// The hold for members that are away, and the replay that a member owes, come before this rule as before every other.
+    #[test]
+    fn a_member_that_is_not_behind_waits_for_members_that_are_away_and_for_the_replay() {
+        let t0 = Instant::now();
+        let after = t0 + Duration::from_secs(121);
+        let members = members_of(&[1]);
+        // Member 3 is named and was never seen in this run.
+        let facts = block(Some(CatchUpReason::Restored));
+        let all = [reached(1, vector(&[(1, 5), (3, 2)]), None, facts)];
+        let mine = vector(&[(9, 5)]);
+        let judged = |f: &Fixture, at: Instant| {
+            f.catchup.replay_note_members(&ReplayTick {
+                me: node(9),
+                members: Some(&members),
+                reached: &all,
+                expected_members: None,
+                now: at,
+            });
+            f.catchup.evaluate(&tick(&f.catchup, &all, &mine, Some(&members.node_ids()), at))
+        };
+        let f = in_place_and_whole(t0);
+        assert_eq!(judged(&f, t0), Decision::Kept);
+        assert_eq!(judged(&f, t0 + Duration::from_secs(119)), Decision::Kept, "3 may come yet");
+        assert_eq!(judged(&f, after), IN_PLACE, "after the wait it is gone");
+
+        let f = in_place_and_whole(t0);
+        f.catchup.arm_replay_at(kimmy_core::Hlc::ZERO, None, t0).unwrap();
+        assert_eq!(judged(&f, t0), Decision::Kept);
+        assert_eq!(judged(&f, after), Decision::Kept);
+        assert_eq!(f.catchup.unknown_because(after), Some(UnknownCause::OwedReplay));
+        f.catchup.replay_finished(node(1));
+        assert_eq!(judged(&f, after), IN_PLACE);
+    }
+
+    /// Sent for history by any peer, at the ask, as the pull goes on or with a page, it is behind from then on. Never the
+    /// other way round.
+    #[test]
+    fn a_member_that_was_not_behind_is_once_a_peer_says_history() {
+        let now = Instant::now();
+        let sent = |c: &Arc<CatchUp>, how: &str| match how {
+            "the ask" => c.pull_begins(false, now),
+            "goes on" => c.pull_goes_on(false, now),
+            _ => c.page_arrives(false, now).1,
+        };
+        let on_disk = |f: &Fixture| CatchUp::open(f._dir.path(), Duration::from_secs(120));
+        for how in ["the ask", "goes on", "a page"] {
+            let f = in_place_and_whole(now);
+            assert!(f.catchup.standing().in_place && on_disk(&f).standing().in_place, "{how}");
+            sent(&f.catchup, how).unwrap();
+            for _ in 0..2 {
+                assert_eq!(f.catchup.reason(), Some(CatchUpReason::Snapshot), "{how}");
+                assert!(!f.catchup.standing().in_place, "{how}");
+                assert!(!on_disk(&f).standing().in_place, "{how}: and on disk");
+                f.catchup.pull_begins(true, now).unwrap();
+                f.catchup.pull_goes_on(true, now).unwrap();
+                f.catchup.page_arrives(true, now).1.unwrap();
+            }
+        }
+        // As a pull goes on, one that the operator has cleared is not marked again.
+        let f = in_place(now);
+        std::fs::remove_file(f.catchup.marker_path()).unwrap();
+        f.catchup.refresh();
+        f.catchup.pull_goes_on(false, now).unwrap();
+        assert!(!f.catchup.is_set());
+    }
+
+    /// The marker says on disk that the member is not behind, and names no member it has seen. So 0.75.0, which does not know
+    /// the line, writes the file again without it at the first peer that it reaches.
+    #[test]
+    fn the_marker_of_a_member_that_is_not_behind_names_nobody() {
+        let now = Instant::now();
+        let f = in_place(now);
+        let of_1 = [reached(1, vector(&[(1, 5), (4, 1)]), None, None)];
+        let mine = vector(&[(9, 5)]);
+        let text = |f: &Fixture| std::fs::read_to_string(f.catchup.marker_path()).unwrap();
+        let live = BTreeSet::from([node(1), node(2)]);
+        let judged =
+            |f: &Fixture| f.catchup.evaluate(&tick(&f.catchup, &of_1, &mine, Some(&live), now));
+        assert_eq!(judged(&f), Decision::Kept);
+        assert!(text(&f).contains("in_place = true"), "{}", text(&f));
+        assert!(!text(&f).contains("seen = "), "{}", text(&f));
+        f.catchup.pull_begins(false, now).unwrap();
+        assert_eq!(judged(&f), Decision::Kept);
+        assert!(!text(&f).contains("in_place"), "{}", text(&f));
+        assert_eq!(text(&f).matches("seen = ").count(), 3, "{}", text(&f));
+
+        // Only of a member that was sent to a snapshot.
+        for reason in ["restored", "seeded_empty"] {
+            let text = format!("reason = {reason}\nin_place = true\n");
+            assert!(!Marker::parse(&text).in_place, "{reason}");
+        }
+    }
+
+    /// No member that knows it lacks something judges another: one that is marked, for whatever reason, or that left a
+    /// snapshot for a later contact.
+    #[test]
+    fn a_member_that_knows_it_lacks_something_judges_nobody() {
+        let now = Instant::now();
+        let mine = vector(&[(1, 5), (2, 5), (9, 5)]);
+        let of = |n, facts| reached(n, vector(&[(n, 5)]), Some(vector(&[(n, 5)])), facts);
+        let judged = |reached: &[Reached]| {
+            let f = marked(CatchUpReason::Restored);
+            f.catchup.first_tick(now);
+            let wait = |f: &Fixture| f.catchup.unknown(now + Duration::from_secs(121));
+            let later = now + Duration::from_secs(60);
+            let decision = f.catchup.evaluate(&tick(&f.catchup, reached, &mine, None, later));
+            (decision, !wait(&f))
+        };
+        let dominance = Decision::Cleared("dominance");
+        assert_eq!(judged(&[of(1, block(None))]).0, dominance, "premise");
+        let mut lacking = vec![says_in_place(None, false)];
+        for reason in CatchUpReason::ALL {
+            lacking.push(block(Some(reason)));
+            lacking.push(says_in_place(Some(reason), false));
+        }
+        lacking.push(says_in_place(Some(CatchUpReason::Snapshot), true));
+        for facts in lacking {
+            let said = facts.clone();
+            assert_eq!(judged(&[of(1, facts.clone())]).0, Decision::Kept, "{said:?}");
+            // Beside one that judges, it is no hindrance.
+            assert_eq!(judged(&[of(1, facts), of(2, block(None))]).0, dominance, "{said:?}");
+        }
+    }
+
+    /// But what such a member holds is to be had before a clear, unless it is behind itself. So it is on 0.75.0, where it
+    /// has no marker.
+    #[test]
+    fn what_a_member_that_is_not_behind_holds_is_had_before_a_clear() {
+        let now = Instant::now();
+        let mine = vector(&[(1, 5), (2, 4), (9, 5)]);
+        for (facts, is_awaited) in [
+            (says_in_place(Some(CatchUpReason::Snapshot), true), true),
+            (says_in_place(None, false), true),
+            (says_in_place(Some(CatchUpReason::Snapshot), false), false),
+            (block(Some(CatchUpReason::Snapshot)), false),
+        ] {
+            let of = |n, facts| reached(n, vector(&[(n, 5)]), Some(vector(&[(n, 5)])), facts);
+            let all = [of(1, block(None)), of(2, facts.clone())];
+            let f = marked(CatchUpReason::Restored);
+            f.catchup.first_tick(now);
+            let at = now + Duration::from_secs(60);
+            let decision = f.catchup.evaluate(&tick(&f.catchup, &all, &mine, None, at));
+            assert_eq!(decision == Decision::Kept, is_awaited, "{facts:?}");
+
+            // And while it is reached, the member that lacks it does not serve on a guess.
+            let f = marked(CatchUpReason::Restored);
+            f.catchup.first_tick(now);
+            f.catchup.evaluate(&tick(&f.catchup, &all[1..], &mine, None, at));
+            let after = now + Duration::from_secs(121);
+            assert_eq!(!f.catchup.unknown(after), is_awaited, "{facts:?}");
+        }
+        // One that is not behind itself waits only for one that judges it, or all of them could wait for each other.
+        let f = in_place(now);
+        let all = [reached(
+            2,
+            vector(&[(2, 5)]),
+            None,
+            says_in_place(Some(CatchUpReason::Snapshot), true),
+        )];
+        f.catchup.evaluate(&tick(&f.catchup, &all, &mine, None, now + Duration::from_secs(60)));
+        assert!(f.catchup.unknown(now + Duration::from_secs(121)));
+    }
+
+    /// The mark whose write failed is made again as what it was.
+    #[test]
+    fn a_mark_that_was_not_written_is_made_again_as_it_was() {
+        let now = Instant::now();
+        for in_place in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = CatchUp::open(dir.path(), Duration::from_secs(120));
+            let failing = hooks::fail_next_write(c.marker_path());
+            assert!(c.pull_begins(in_place, now).is_err() && !c.is_set(), "premise");
+            drop(failing);
+            c.mark_again_if_unwritten(now).unwrap();
+            assert_eq!(c.reason(), Some(CatchUpReason::Snapshot));
+            assert_eq!(c.standing().in_place, in_place);
+            c.mark_again_if_unwritten(now).unwrap();
+            assert_eq!(c.standing().in_place, in_place, "and only then");
+        }
     }
 }

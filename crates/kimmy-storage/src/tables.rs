@@ -492,6 +492,17 @@ pub const META_STATE_HELD_PREFIX: &str = "state_held:";
 /// The first key after the `state_held:` rows (`;` follows `:`).
 pub const META_STATE_HELD_END: &str = "state_held;";
 
+/// One row per origin, `state_in_place:<origin>`, beside its `state_held:` row (ADR-311): the part of what that row covers that
+/// this node took as state only because an entry no frame holds kept the entries from it. Until retention would have removed
+/// them, a peer that lacks no more than that part is not behind history. Three [`kimmy_core::Hlc`]s: what `state_held:` said
+/// before, what it says now, and the oldest write that the part can hold.
+///
+/// It says something only while the second is what `state_held:` says, so a build that does not know the row and raises the
+/// other takes it back.
+pub const META_STATE_IN_PLACE_PREFIX: &str = "state_in_place:";
+/// The first key after the `state_in_place:` rows.
+pub const META_STATE_IN_PLACE_END: &str = "state_in_place;";
+
 /// The highest `Hlc` retention has removed from the oplog.
 ///
 /// The replication horizon, recorded rather than inferred. The oldest *retained*

@@ -87,6 +87,10 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "digest_probe::Engine::walk_headers",
     // A snapshot page served to a peer, which passes over what a drop left.
     "snapshot::Engine::snapshot_rows",
+    // Whether every document fits on a page, asked where an entry is too large
+    // to be sent (ADR-311).
+    "unsendable::Engine::measure_documents",
+    "unsendable::Engine::collections_with_state",
     // The marks a pull names to its peer.
     "sync::Engine::held_marks_covered_by",
     // The changes held under a mark at or below a removal's time, which a
@@ -632,6 +636,14 @@ const BOUNDED_READS: &[(&str, &str)] = &[
     (
         "engine::Engine::state_held_in",
         "the metadata keys of one prefix: one row per origin a snapshot raised the servable vector over, a few in a cluster, read per pull served",
+    ),
+    (
+        "engine::Engine::state_in_place_in",
+        "the metadata keys of one prefix: at most one row beside each of those of state_held_in, read per pull served that lacks some",
+    ),
+    (
+        "engine::Engine::forget_state_in_place_in_txn",
+        "the metadata keys of one prefix: the rows of state_in_place_in, read by a rewind and by the retention pass that removes one",
     ),
     (
         "engine::Engine::read_collected_figure_rows_in",

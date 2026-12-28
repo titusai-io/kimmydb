@@ -813,7 +813,8 @@ impl Members {
     }
 
     pub(crate) fn local_facts_at(&self, now: Instant) -> Option<(std::sync::Arc<Facts>, u64)> {
-        self.0.local.get()?.current(now)
+        let standing = self.catch_up().map(|catch_up| catch_up.standing());
+        self.0.local.get()?.current_with(now, standing)
     }
 
     /// This member's own block with `yielding` masked to the **effective** bits
@@ -954,6 +955,16 @@ impl Members {
         });
         self.publish(&table);
         true
+    }
+
+    /// Whether every live peer but `answering`, whose block is at hand, has said that its release tells what stands in place
+    /// of entries from history (ADR-311).
+    pub(crate) fn others_tell_apart(&self, answering: NodeId) -> bool {
+        let table = self.0.peer_facts.read();
+        let live = self.node_ids();
+        live.iter()
+            .filter(|peer| **peer != answering)
+            .all(|peer| table.held.get(peer).is_some_and(|held| held.facts.tells_apart()))
     }
 
     /// How this member sees each live peer.

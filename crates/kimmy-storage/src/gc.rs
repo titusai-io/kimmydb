@@ -146,6 +146,7 @@ impl Engine {
         self.ask_for_owed_check();
         let oplog_cutoff = cutoff(now_ms, policy.oplog_secs);
         let oplog_removed = self.collect_oplog(oplog_cutoff)?;
+        self.age_state_in_place(oplog_cutoff)?;
         // The removal records of the vector collections go when the oplog horizon reaches their own time (O4).
         self.collect_vector_removals(oplog_cutoff)?;
         // The empty sets of the vector collections go when the tombstone horizon reaches their set id.
@@ -363,6 +364,23 @@ impl Engine {
             }
         }
         Ok(removed)
+    }
+
+    /// What this member holds as state in place of entries (ADR-311) is history from when retention would have removed the
+    /// first of them, as it would be if they had come.
+    fn age_state_in_place(&self, cutoff: Hlc) -> Result<()> {
+        let old = |row: &crate::engine::InPlaceRow| row.since < cutoff;
+        let is_due = {
+            let txn = self.db().begin_read()?;
+            let held = Self::state_held_in(&txn)?;
+            Self::state_in_place_in(&txn, &held)?.values().any(old)
+        };
+        if is_due {
+            let txn = self.begin_write(WriterHolder::Retention)?;
+            Self::forget_state_in_place_in_txn(&txn, old)?;
+            txn.commit()?;
+        }
+        Ok(())
     }
 
     /// Self-healing, once per pass that removed entries: a violations row below

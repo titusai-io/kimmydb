@@ -26,6 +26,8 @@ use kimmy_core::{CollectionId, NodeId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::catchup::Standing;
+
 /// The most collections one block names. A member holding TTL indexes on more
 /// says so in [`Facts::ttl_truncated`], and a collection missing from a
 /// truncated list is *not known* to be held, so it does not make its member a
@@ -165,13 +167,19 @@ pub struct Facts {
     #[serde(default, with = "serde_bytes")]
     pub boot: Vec<u8>,
     /// The catching-up marker is set (a fresh, restored or snapshot-catching-up
-    /// store). Never overridden for any class.
+    /// store), or, with no reason, the member left a snapshot for a later contact
+    /// (ADR-311). Never overridden for any class.
     #[serde(default)]
     pub catching_up: bool,
-    /// Why, when `catching_up`: the mutual clear needs every reached peer to be
+    /// Why, when the marker is set: the mutual clear needs every reached peer to be
     /// `seeded_empty`.
     #[serde(default)]
     pub catching_up_reason: Option<CatchUpReason>,
+    /// Whether what a member that says `catching_up` lacks is only what entries that no
+    /// frame holds kept from it (ADR-311): it is not behind. `None` from a release that
+    /// does not tell the two apart, or for anything but a bool.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bool")]
+    pub in_place: Option<bool>,
     #[serde(default)]
     pub yielding: Yielding,
     /// Operator choices, which are not faults and so are not yielding: expiry is
@@ -407,6 +415,23 @@ pub(crate) fn lenient_millis<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Facts {
+    /// Whether the member has a catching-up marker, and not only left a snapshot for a later contact.
+    pub(crate) fn is_marked(&self) -> bool {
+        self.catching_up && self.catching_up_reason.is_some()
+    }
+
+    /// Whether the member's release tells what stands in place of entries from history (ADR-311).
+    pub(crate) fn tells_apart(&self) -> bool {
+        self.in_place.is_some()
+    }
+
+    fn says(&self, standing: Standing) -> bool {
+        let Standing { catching_up, reason, in_place } = standing;
+        self.catching_up == catching_up
+            && self.catching_up_reason == reason
+            && self.in_place == Some(in_place)
+    }
+
     /// Whether this block lists `collection` among the TTL indexes it holds.
     pub fn holds_ttl(&self, collection: CollectionId) -> bool {
         self.ttl.iter().any(|held| held.collection == collection)
@@ -506,11 +531,22 @@ impl LocalFacts {
     /// embedding worker's), all on the runtime, and a rebuild is a read of the
     /// whole collection registry. A reuse of the cached block reads nothing.
     pub(crate) fn current(&self, now: Instant) -> Option<(Arc<Facts>, u64)> {
+        self.current_with(now, None)
+    }
+
+    /// [`Self::current`], and never one that says of the member's catching up anything but `standing`: a peer sends a
+    /// member to a snapshot, or not, by it ([`crate::turn`]), and judges itself by it.
+    pub(crate) fn current_with(
+        &self,
+        now: Instant,
+        standing: Option<Standing>,
+    ) -> Option<(Arc<Facts>, u64)> {
         let source = self.source.as_ref()?;
         let ticket = {
             let mut state = self.state.lock();
             let stale =
-                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER);
+                state.built.is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_AFTER)
+                    || standing.is_some_and(|standing| !state.current.says(standing));
             stale.then(|| {
                 let ticket = state.next_ticket;
                 state.next_ticket += 1;
@@ -987,6 +1023,28 @@ mod tests {
         let back: Facts = bson::deserialize_from_slice(&bytes).unwrap();
         assert_eq!(back, facts);
         assert_eq!(back.ttl[0].collection, CollectionId(5), "in collection-id order");
+    }
+
+    /// Whether a member is not behind is known only from one that says so (ADR-311): not from an older release, nor from
+    /// anything but a bool.
+    #[test]
+    fn whether_a_member_tells_the_two_apart_is_known_only_if_it_says_so() {
+        for in_place in [None, Some(false), Some(true)] {
+            let block = Facts { in_place, ..Facts::default() };
+            let mut text = bson::serialize_to_document(&block).unwrap();
+            assert_eq!(text.contains_key("in_place"), in_place.is_some());
+            let read: Facts = bson::deserialize_from_document(text.clone()).unwrap();
+            assert_eq!((read.in_place, read.tells_apart()), (in_place, in_place.is_some()));
+            text.insert("in_place", "yes");
+            let read: Facts = bson::deserialize_from_document(text).unwrap();
+            assert!(!read.tells_apart());
+        }
+        for (catching_up, reason, is_marked) in
+            [(false, None, false), (true, None, false), (true, Some(CatchUpReason::Snapshot), true)]
+        {
+            let block = Facts { catching_up, catching_up_reason: reason, ..Facts::default() };
+            assert_eq!(block.is_marked(), is_marked);
+        }
     }
 
     /// The incarnation survives the wire. A block without one sends no field, and

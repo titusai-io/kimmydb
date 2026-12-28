@@ -658,7 +658,7 @@ impl Confirmer {
                 // A hole is counted and said here as the listener does for a pull
                 // (ADR-224): the member is left for anti-entropy either way, and only
                 // this side knows it was not retention.
-                if verdict == kimmy_storage::ServeVerdict::StateHeld {
+                if verdict.is_state_held() {
                     self.engine.note_state_held_refusal();
                     crate::transport::say_state_held_refusal(&self.engine, their_node);
                 }
@@ -695,6 +695,20 @@ impl Confirmer {
         };
         if let Fits::Only(fits) = how_many_fit(&window.entries) {
             if fits == 0 {
+                let entries = &window.entries;
+                let stands_in = kimmy_storage::blocking(|| {
+                    crate::transport::a_snapshot_stands_in(engine, entries, their_node)
+                });
+                if stands_in.is_ok_and(|yes| yes) {
+                    return PushResult::NothingSent {
+                        their_node,
+                        unreached: Some(
+                            "an entry before the change is too large to be sent; anti-entropy \
+                             will hand the member a snapshot in its place"
+                                .into(),
+                        ),
+                    };
+                }
                 return failed(ProtocolError::Malformed(format!(
                     "a single oplog entry at or after {from:?} exceeds the frame limit and \
                      cannot replicate"

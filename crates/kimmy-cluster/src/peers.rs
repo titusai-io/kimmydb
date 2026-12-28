@@ -2254,7 +2254,14 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             // bounded cadence, not once and never again: a peer
                             // that never recovers has to stay visible, or a
                             // half-converged cluster looks like a healthy one.
-                            let due = health.failed(peer, now);
+                            let due = health.failed_with(peer, now, &e);
+                            #[cfg(test)]
+                            if let Some(until) = health.next_attempt(peer) {
+                                crate::loop_seam::note(
+                                    engine.node_id(),
+                                    crate::loop_seam::Seen::BacksOff { from: now, until },
+                                );
+                            }
                             let failures = health.failures(peer);
                             report.failed += 1;
                             // A failed round did not run the check, whatever
@@ -3872,7 +3879,7 @@ pub(crate) fn judge_catch_up_since(
     if let Err(e) = catch_up.mark_park_if_owed(now) {
         warn!(error = %e, "could not write the catching-up marker for a parked write");
     }
-    if !catch_up.is_set() {
+    if !catch_up.is_set() && !catch_up.has_been_told() {
         return crate::catchup::Decision::NotSet;
     }
     // Whose snapshot cursors can hold this member: a current member's. Without
@@ -5786,6 +5793,21 @@ mod tests {
             judge_catch_up(&free, &engine, &PeerStalls::new(), Some(&members), &reached, None),
             crate::catchup::Decision::Cleared("dominance")
         );
+    }
+
+    /// A member that left a snapshot for a later contact and is not marked is judged at each tick as well: once it holds
+    /// what the peer does, from whomever it has it, it lacks nothing (ADR-311).
+    #[test]
+    fn a_member_that_left_a_snapshot_lacks_nothing_once_it_holds_what_the_peer_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let catch_up = crate::catchup::CatchUp::open(dir.path(), Duration::from_secs(120));
+        let reached = other_peer_this_member_covers(&engine);
+        catch_up.answer_set_aside(reached[0].node, Instant::now());
+        assert!(catch_up.holds_owner_work(), "premise");
+        let decision = judge_catch_up(&catch_up, &engine, &PeerStalls::new(), None, &reached, None);
+        assert_eq!(decision, crate::catchup::Decision::NotSet);
+        assert!(!catch_up.holds_owner_work());
     }
 
     /// Without membership there is no live set, and a cursor for a peer that has

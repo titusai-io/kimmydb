@@ -27,15 +27,15 @@ pub fn source(
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok());
     Arc::new(move || {
-        let (catching_up, catching_up_reason) =
-            catch_up.as_ref().map_or((false, None), |c| (c.is_set(), c.marker().map(|m| m.reason)));
+        let standing = catch_up.as_ref().map(|c| c.standing());
         let base = Facts {
             boot: boot.clone(),
             ttl_disabled,
             embeddings_disabled,
             summaries_disabled,
-            catching_up,
-            catching_up_reason,
+            catching_up: standing.is_some_and(|s| s.catching_up),
+            catching_up_reason: standing.and_then(|s| s.reason),
+            in_place: Some(standing.is_some_and(|s| s.in_place)),
             started_ms,
             ..Facts::default()
         };

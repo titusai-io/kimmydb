@@ -28,11 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kimmy_core::{CollectionId, Hlc, NodeId, VersionVector};
-use kimmy_storage::{Engine, SnapshotPage, SnapshotProgress, SyncOutcome};
+use kimmy_storage::{Engine, InPlace, SnapshotPage, SnapshotProgress, SyncOutcome};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use kimmy_core::oplog::OplogEntry;
 
@@ -95,6 +95,124 @@ pub(crate) fn how_many_fit(entries: &[OplogEntry]) -> Fits {
         total += size;
     }
     Fits::All
+}
+
+/// No later than the oldest entry of this member's log that a peer lacks which holds `held`, above `from`. `None` if it
+/// lacks none.
+fn oldest_lacked(
+    engine: &Engine,
+    from: Hlc,
+    held: &VersionVector,
+    budget: kimmy_storage::ExamineBudget,
+) -> kimmy_storage::Result<Option<Hlc>> {
+    let window = kimmy_storage::blocking(|| {
+        engine.serve_entries_to_peer(from, 1, Some(held), &[], Some(budget))
+    })?;
+    Ok(window.entries.first().map(|entry| entry.stamp).or(window.passed_through).map(|at| at.hlc))
+}
+
+/// The answer to a peer that can be helped only by a snapshot, but not now ([`crate::turn`]).
+const NOT_NOW: &str = "what comes next can be given only by a snapshot of the whole database in place of entries too \
+                       large to be sent, and this member sends no member to one now: it is catching up itself, or was \
+                       sent to one at the same time; ask again";
+
+/// What a peer said of itself as its last contact here began.
+#[derive(Clone, Copy, Default)]
+struct Said {
+    /// It is marked as catching up.
+    marked: bool,
+    /// Its release tells what stands in place of entries from history (ADR-311).
+    tells_apart: bool,
+}
+
+/// How long one ask may measure the documents of this member, to know whether a snapshot can be given in place of an
+/// entry that no frame holds. A part of [`REQUEST_TIMEOUT`]; [`measure_documents`] does the rest.
+const MEASURE_TIME: Duration = Duration::from_secs(5);
+
+/// How long [`measure_documents`] measures before it rests for as long as it took, which is half of one thread. It goes
+/// on to the last document, so on a large member it takes longer and ends as well.
+const MEASURE_STEP: Duration = Duration::from_millis(500);
+
+/// Measure the documents that the asks had no time for, to the last.
+async fn measure_documents(engine: Arc<Engine>) {
+    loop {
+        let begun = Instant::now();
+        match kimmy_storage::blocking(|| engine.measure_more(MEASURE_STEP)) {
+            Ok(true) => tokio::time::sleep(begun.elapsed().max(MEASURE_STEP)).await,
+            Ok(false) => return,
+            Err(e) => {
+                debug!(error = %e, "the measure of the documents ended; the next ask begins it again");
+                return;
+            }
+        }
+    }
+}
+
+/// Whether `peer`, whose window begins with an entry that no frame holds, is told to take a snapshot in its place
+/// (ADR-311). If not, there is nothing it can be given yet, and replication from this member to it stands still.
+///
+/// Counts the ask, and names the entry's document at `ERROR` once per [`crate::health::WARN_INTERVAL`], with what an
+/// operator can do.
+pub(crate) fn a_snapshot_stands_in(
+    engine: &Engine,
+    entries: &[OplogEntry],
+    peer: NodeId,
+) -> kimmy_storage::Result<bool> {
+    a_snapshot_stands_in_within(engine, entries, peer, MEASURE_TIME)
+}
+
+/// [`a_snapshot_stands_in`], with `time` for [`MEASURE_TIME`].
+fn a_snapshot_stands_in_within(
+    engine: &Engine,
+    entries: &[OplogEntry],
+    peer: NodeId,
+    time: Duration,
+) -> kimmy_storage::Result<bool> {
+    static SAID: crate::said_once::SaidOnce = crate::said_once::SaidOnce::new();
+    let size = |entry: &OplogEntry| {
+        entry.body.as_ref().map_or(0, Vec::len) + entry.meta.as_ref().map_or(0, Vec::len)
+    };
+    // The window's others as well: a snapshot carries all their documents or none.
+    let over: Vec<&OplogEntry> = entries
+        .iter()
+        .filter(|entry| size(entry) > ENTRY_BUDGET / 2)
+        .filter(|entry| matches!(how_many_fit(std::slice::from_ref(entry)), Fits::Only(_)))
+        .collect();
+    let Some(entry) = over.first() else { return Ok(false) };
+    engine.note_unsendable();
+    let in_place = engine.in_place_of_entries(&over, time)?;
+    let (collection, id) = engine.name_of_entry(entry)?;
+    let stamp = entry.stamp;
+    let bytes = size(entry);
+    let kind = match &in_place {
+        InPlace::Snapshot => "snapshot",
+        InPlace::Nothing(why) => why,
+        InPlace::Measuring => "measuring",
+    };
+    let subject = format!("{} {stamp:?} {kind}", engine.node_id());
+    if SAID.due(&subject, std::time::Instant::now(), crate::health::WARN_INTERVAL) {
+        match &in_place {
+            InPlace::Snapshot => error!(
+                %collection, ?stamp, bytes, %peer,
+                "the oplog entry of the document with {id} of {collection} is too large to be sent; each member that \
+                 lacks it is told to take a snapshot of the whole database in its place, and answers no client until \
+                 it has it (while a member of a release before 0.76.0 is in the cluster, none takes one, and it receives \
+                 nothing more from this member)"
+            ),
+            InPlace::Nothing(why) => error!(
+                %collection, ?stamp, bytes, %peer,
+                "the oplog entry of the document with {id} of {collection} is too large to be sent, and no snapshot \
+                 can stand in for it: {why}, a member that lacks the entry receives nothing more from this one"
+            ),
+            InPlace::Measuring => error!(
+                %collection, ?stamp, bytes, %peer,
+                "the oplog entry of the document with {id} of {collection} is too large to be sent; whether a snapshot \
+                 can stand in for it is being checked, and until then a member that lacks it receives nothing more \
+                 from this one"
+            ),
+        }
+    }
+    Ok(in_place == InPlace::Snapshot)
 }
 
 /// How long a peer has to complete the handshake.
@@ -745,6 +863,8 @@ impl ServeFailure {
             ProtocolError::Unauthenticated => Some(Self::Unauthenticated),
             ProtocolError::Fault(_) => Some(Self::Fault),
             ProtocolError::Release(_) => Some(Self::Release),
+            // Of a member's own contacts, never of a serve.
+            ProtocolError::NotYet(_) => None,
         }
     }
 }
@@ -949,6 +1069,7 @@ pub async fn serve_with_wake(
 
     let mut backoff = AcceptBackoff::new();
     let mut conns: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut measures: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         while let Some(done) = conns.try_join_next() {
             if let Err(e) = done
@@ -964,6 +1085,21 @@ pub async fn serve_with_wake(
                     && e.is_panic()
                 {
                     warn!(error = %e, "a cluster connection task panicked");
+                }
+                continue;
+            }
+            () = engine.more_to_measure(), if measures.is_empty() => {
+                // UNSUPERVISED: one measure of the documents, owned by this listener's JoinSet and
+                // aborted when serve_with_wake drops; it stops with the engine, and after a panic in
+                // it the next ask begins it again.
+                measures.spawn(measure_documents(Arc::clone(&engine)));
+                continue;
+            }
+            Some(done) = measures.join_next(), if !measures.is_empty() => {
+                if let Err(e) = done
+                    && e.is_panic()
+                {
+                    warn!(error = %e, "the measure of the documents panicked");
                 }
                 continue;
             }
@@ -1371,6 +1507,9 @@ where
     // own ack, never from the shared cursor the outbound path moves (ADR-212's
     // addendum).
     let mut replay_cursor: Option<kimmy_core::Stamp> = None;
+    let mut said = Said::default();
+    // What the peer held when it was sent to a snapshot in place of entries, and the oldest write that it was said to lack.
+    let mut sent_in_place: Option<(VersionVector, Hlc)> = None;
     loop {
         if engine.is_stopping() || TEST_REFUSE_SYNC.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
@@ -1407,6 +1546,10 @@ where
                 if undecodable && let Some(members) = members {
                     members.note_undecodable(peer, std::time::Instant::now());
                 }
+                said = facts.as_ref().map_or_else(Said::default, |facts| Said {
+                    marked: facts.is_marked(),
+                    tells_apart: facts.tells_apart(),
+                });
                 // The requester's own block, which a member that is only ever
                 // contacted hands over this way (ADR-201). Recorded **before the
                 // reply is written**, and ordered by when its frame decoded
@@ -1570,6 +1713,22 @@ where
                 // A whole window beside what the requester holds is its replay of its own writes (`replay_own_origin_at`):
                 // a pull takes a partial window, and the repair of a count names nothing held.
                 let replay = if partial { None } else { held.as_ref() };
+                sent_in_place = None;
+                // The answer to a pull whose peer can have what it lacks only as a snapshot in place of entries (ADR-311).
+                // No other ask makes a member take the whole database.
+                let pull = held.clone().filter(|_| partial && said.tells_apart);
+                let mut in_place = |since: Hlc| {
+                    pull.as_ref().map(|held| {
+                        let sends = members.and_then(Members::catch_up).is_none_or(|catch_up| {
+                            catch_up.sends_in_place_of_entries(engine.node_id(), peer, said.marked)
+                        });
+                        if !sends {
+                            return Message::Fault(NOT_NOW.into());
+                        }
+                        sent_in_place = Some((held.clone(), since));
+                        Message::BatchTooLarge { fits: 0, snapshot_since: Some(since) }
+                    })
+                };
                 if let Some(held) = replay {
                     let ours = kimmy_storage::blocking(|| engine.figure_vector())
                         .map_err(|e| from_storage(e, ProtocolError::Local))?;
@@ -1606,11 +1765,21 @@ where
                 }
                 .map_err(|e| ProtocolError::Local(e.to_string()))?;
                 if verdict != kimmy_storage::ServeVerdict::Serve {
-                    if verdict == kimmy_storage::ServeVerdict::StateHeld {
+                    // A release that does not tell the two apart is sent for history, as by one of its own.
+                    let answer = match (verdict, &pull) {
+                        (kimmy_storage::ServeVerdict::InPlaceOfEntries { since }, Some(held)) => {
+                            let oldest = oldest_lacked(engine, from, held, budgets.partial)
+                                .map_err(|e| from_storage(e, ProtocolError::Local))?;
+                            in_place(oldest.map_or(since, |oldest| oldest.min(since)))
+                        }
+                        _ => None,
+                    };
+                    let answer = answer.unwrap_or(Message::BeyondHorizon {});
+                    if verdict.is_state_held() && !matches!(answer, Message::Fault(_)) {
                         engine.note_state_held_refusal();
                         say_state_held_refusal(engine, peer);
                     }
-                    write_frame(&mut stream, &Message::BeyondHorizon {}).await?;
+                    write_frame(&mut stream, &answer).await?;
                     continue;
                 }
 
@@ -1698,9 +1867,22 @@ where
                         )
                         .await?
                     }
+                    // The first of them alone is over a frame, and no limit makes it smaller.
+                    Fits::Only(0)
+                        if kimmy_storage::blocking(|| {
+                            a_snapshot_stands_in(engine, &window.entries, peer)
+                        })
+                        .map_err(|e| from_storage(e, ProtocolError::Local))? =>
+                    {
+                        // The first of what it lacks is the oldest.
+                        let answer = in_place(window.entries[0].stamp.hlc)
+                            .unwrap_or(Message::BatchTooLarge { fits: 0, snapshot_since: None });
+                        write_frame(&mut stream, &answer).await?;
+                    }
                     Fits::Only(fits) => {
                         warn!(%limit, %fits, "batch does not fit in a frame; asking the peer for fewer");
-                        write_frame(&mut stream, &Message::BatchTooLarge { fits }).await?;
+                        let answer = Message::BatchTooLarge { fits, snapshot_since: None };
+                        write_frame(&mut stream, &answer).await?;
                     }
                 }
             }
@@ -1711,6 +1893,7 @@ where
                     write_frame(&mut stream, &Message::Fault(reason.clone())).await?;
                     return Err(ProtocolError::Local(reason));
                 }
+                let first = after.is_none() && collection.is_none();
                 // The whole database, or the one collection a repair named
                 // (ADR-152); resumed from wherever the requester says.
                 #[allow(unused_mut)]
@@ -1728,6 +1911,9 @@ where
                         e @ (kimmy_storage::StorageError::SnapshotRowTooLarge { .. }
                         | kimmy_storage::StorageError::SnapshotRegisterCarryTooLarge { .. }),
                     ) => {
+                        if matches!(e, kimmy_storage::StorageError::SnapshotRowTooLarge { .. }) {
+                            engine.note_unsendable();
+                        }
                         // The row is asked for again every round: said once per
                         // interval and row, and the text names an `_id` by a prefix.
                         use crate::said_once::SaidOnce;
@@ -1746,6 +1932,24 @@ where
                 };
                 if engine.is_stopping() {
                     return Ok(());
+                }
+                // The first page says what the peer holds once it has them all. If this member took history as state since
+                // it answered the ask for entries, or retention removed some, that is no longer in place of entries only.
+                if let Some((held, since)) = sent_in_place.take().filter(|_| first) {
+                    use kimmy_storage::ServeVerdict::{InPlaceOfEntries, Serve};
+                    let verdict = kimmy_storage::blocking(|| engine.serve_verdict(&held))
+                        .map_err(|e| from_storage(e, ProtocolError::Local))?;
+                    let is_so = match verdict {
+                        Serve => true,
+                        InPlaceOfEntries { since: now } => now >= since,
+                        _ => false,
+                    };
+                    if !is_so {
+                        let reason =
+                            "what this member can give only as a snapshot has changed; ask again";
+                        write_frame(&mut stream, &Message::Fault(reason.into())).await?;
+                        continue;
+                    }
                 }
                 #[cfg(test)]
                 if collection.is_none() {
@@ -3039,6 +3243,7 @@ where
     // the tick; the deadline below, which excludes this node's applies
     // (ADR-177), judges only the peer and would not.
     let snapshot_deadline = Instant::now() + limit.saturating_sub(SNAPSHOT_PAGE_RESERVE);
+    let _under_way = stalls.catch_up.as_ref().map(|catch_up| catch_up.contact_begins(their_node));
     // One contact: a round, and while a round is marked to go on, another on the same
     // connection (`goes_on`), all in the one exchange budget.
     let contact = async {
@@ -3192,7 +3397,7 @@ where
             Message::Entries { entries, exhausted, scanned_to, .. } => {
                 (entries, exhausted, scanned_to)
             }
-            Message::BatchTooLarge { fits } if fits > 0 && fits < limit => {
+            Message::BatchTooLarge { fits, .. } if fits > 0 && fits < limit => {
                 limit = fits;
                 continue;
             }
@@ -3945,7 +4150,7 @@ where
         }
         let verdict =
             engine.serve_verdict(&held).map_err(|e| from_storage(e, ProtocolError::Local))?;
-        if verdict == kimmy_storage::ServeVerdict::StateHeld {
+        if verdict.is_state_held() {
             // As the listener does for a pull (ADR-224): counted and said here, because
             // the peer is told a horizon and cannot tell which kind.
             engine.note_state_held_refusal();
@@ -4195,6 +4400,7 @@ where
         engine.clamp_peer_vectors(&theirs, &their_witnessed);
     // For the lag gauge, whatever becomes of the round from here.
     stalls.vectors_read.push((peer, believed_servable.clone()));
+    let peer_tells_apart = their_facts.as_ref().is_some_and(|facts| facts.tells_apart());
     // What this contact read, for the catching-up marker's judgement (ADR-202):
     // kept by the loop only if the round then succeeds.
     stalls.reached_candidates.push(crate::catchup::Reached {
@@ -4563,15 +4769,7 @@ where
         }
     };
 
-    if let Message::BatchTooLarge { fits } = answer {
-        if fits == 0 {
-            // One entry alone exceeds the frame, so no limit can carry it. Name it
-            // rather than probing: this cannot replicate until the entry is gone.
-            return Err(ProtocolError::Malformed(format!(
-                "a single oplog entry at or after {from:?} exceeds the {MAX_FRAME} \
-                 byte frame limit and cannot replicate"
-            )));
-        }
+    if let Message::BatchTooLarge { fits: fits @ 1.., .. } = answer {
         limit = fits;
         warn!(%peer, %limit, "peer cannot fit a full batch; asking for what it offered");
         let retry = Message::AskEntries {
@@ -4586,10 +4784,38 @@ where
         clock.heard_now();
     }
 
+    // One entry alone exceeds the frame, so no limit can carry it.
+    let mut in_place_since = None;
+    if let Message::BatchTooLarge { fits: 0, snapshot_since } = answer {
+        // A snapshot stands in for it (ADR-311), once every member can tell what this one then holds from history: one
+        // that cannot would be marked for history that nobody lacks, and could not clear by itself.
+        let all_tell_apart = || {
+            peer_tells_apart
+                && stalls
+                    .members
+                    .as_ref()
+                    .is_none_or(|members| members.others_tell_apart(their_node))
+        };
+        in_place_since = snapshot_since.filter(|_| repair.is_none() && all_tell_apart());
+        if in_place_since.is_none() {
+            // Named rather than probed for: this cannot replicate until the entry is gone, or the last member is upgraded.
+            return Err(ProtocolError::NotYet(format!(
+                "a single oplog entry at or after {from:?} exceeds the {MAX_FRAME} \
+                 byte frame limit and cannot replicate"
+            )));
+        }
+        answer = Message::BeyondHorizon {};
+    }
+
     // Answered with a window (or with nothing to give because this member is
     // level): whatever was set aside for this peer is settled (ADR-224).
     if !matches!(answer, Message::BeyondHorizon {}) {
         stalls.horizon_resolved(their_node);
+        if let Some(catch_up) = &stalls.catch_up
+            && matches!(answer, Message::Entries { .. })
+        {
+            catch_up.has_what_was_left(their_node);
+        }
     }
 
     // Whether this round's own pull reached the peer's true tail — the
@@ -4972,16 +5198,14 @@ where
                 // check, no position, and the peer is not counted as reached for
                 // the catching-up marker: what this contact read of it is dropped.
                 stalls.reached_candidates.clear();
+                if let Some(catch_up) = &stalls.catch_up {
+                    catch_up.answer_set_aside(their_node, std::time::Instant::now());
+                }
                 return Ok(SyncOutcome {
                     peer: Some(their_node),
                     horizon_deferred: true,
                     ..SyncOutcome::default()
                 });
-            }
-            if repair.is_none()
-                && !stalls.snapshot_resumes(their_node, None, kimmy_storage::SnapshotPolicy::All)
-            {
-                warn!(%peer, "behind the peer's retention horizon; falling back to a snapshot");
             }
             // A whole-database snapshot is about to replace what this member
             // holds, and until it has arrived the member is stale: it says so
@@ -4991,19 +5215,48 @@ where
                 let begins = stalls.whole_pull_would_begin(their_node);
                 if let Some(catch_up) = &stalls.catch_up {
                     let now = std::time::Instant::now();
-                    let marked = if begins {
-                        catch_up.pull_begins(now)
+                    let in_place = in_place_since.is_some();
+                    let marked = if !begins {
+                        catch_up.pull_goes_on(in_place, now).map(|()| true)
+                    } else if in_place {
+                        catch_up.sent_in_place_of_entries(their_node, now)
                     } else {
-                        catch_up.mark_again_if_unwritten(now)
+                        catch_up.pull_begins(false, now).map(|()| true)
                     };
-                    if let Err(e) = marked {
-                        warn!(
-                            error = %e,
-                            "could not write the catching-up marker for a snapshot; failing the join"
-                        );
-                        return Err(ProtocolError::Local(format!(
-                            "could not write the catching-up marker for a snapshot: {e}"
-                        )));
+                    match marked {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // As for a peer set aside above: nothing else of the round happened.
+                            stalls.reached_candidates.clear();
+                            return Err(ProtocolError::NotYet(
+                                "the peer can give what comes next only by a snapshot in place of entries too large \
+                                 to be sent, and this member has just sent another one to a snapshot; it takes this \
+                                 one in a later round"
+                                    .into(),
+                            ));
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                "could not write the catching-up marker for a snapshot; failing the join"
+                            );
+                            return Err(ProtocolError::Local(format!(
+                                "could not write the catching-up marker for a snapshot: {e}"
+                            )));
+                        }
+                    }
+                }
+                if begins && repair.is_none() {
+                    match in_place_since {
+                        Some(_) => warn!(
+                            %peer,
+                            "the peer holds entries too large to be sent; taking a snapshot of its whole database in \
+                             their place"
+                        ),
+                        None => warn!(
+                            %peer,
+                            "behind the peer's retention horizon; falling back to a snapshot"
+                        ),
                     }
                 }
                 if let Some((collection, planned_repair)) = repair {
@@ -5072,6 +5325,7 @@ where
                 their_node,
                 scope,
                 policy,
+                in_place_since,
                 stalls,
                 snapshot_deadline,
                 clock,
@@ -5082,6 +5336,9 @@ where
             // apply it too, and the member is gated until then.)
             if let Some(catch_up) = &stalls.catch_up {
                 apply_kept(engine, catch_up);
+                if pulled.complete && scope.is_none() {
+                    catch_up.has_what_was_left(their_node);
+                }
             }
             window_exhausted = pulled.complete;
             if pulled.complete {
@@ -5189,6 +5446,7 @@ where
             }
             Ok(pulled.outcome)
         }
+        Message::Fault(reason) => Err(ProtocolError::NotYet(reason)),
         other => Err(ProtocolError::Malformed(format!("expected Entries, got {other:?}"))),
     }?;
     outcome.repairing = repair.is_some();
@@ -9902,7 +10160,8 @@ fn served_beyond_scope(page: &SnapshotPage, id: CollectionId) -> bool {
 /// recorded. Every page applied is the repair advancing
 /// ([`PeerStalls::snapshot_advanced`]), so a slow-but-moving snapshot is
 /// never abandoned as stalled; [`REPAIR_ATTEMPTS`] counts rounds that
-/// applied nothing.
+/// applied nothing. `in_place_since` is what the peer said of the pull in this
+/// contact: that it stands in place of entries, and the oldest of them (ADR-311).
 #[allow(clippy::too_many_arguments)]
 async fn pull_snapshot<S>(
     engine: &Engine,
@@ -9911,6 +10170,7 @@ async fn pull_snapshot<S>(
     node: NodeId,
     scope: Option<CollectionId>,
     policy: kimmy_storage::SnapshotPolicy,
+    in_place_since: Option<Hlc>,
     stalls: &mut PeerStalls,
     deadline: Instant,
     clock: &RoundClock,
@@ -10013,7 +10273,8 @@ where
         let catch_up = stalls.catch_up.clone().filter(|_| scope.is_none());
         let arriving = match catch_up.as_ref() {
             Some(catch_up) => {
-                let (mut arriving, marked) = catch_up.page_arrives(std::time::Instant::now());
+                let (mut arriving, marked) =
+                    catch_up.page_arrives(in_place_since.is_some(), std::time::Instant::now());
                 if let Err(e) = marked {
                     arriving.end(PageEnd::FailedHere);
                     drop(arriving);
@@ -10032,6 +10293,7 @@ where
         // Applied, and the progress moved, before anything else is awaited:
         // this is the point a cancelled round resumes from.
         let progress = stalls.snapshot_progress(node, scope, policy);
+        progress.set_in_place_since(in_place_since);
         let before = progress.pages();
         let asked_at = progress.after().cloned();
         #[cfg(test)]
@@ -10894,6 +11156,9 @@ pub(crate) mod test_serving {
 
 #[cfg(test)]
 mod yield_tests;
+
+#[cfg(test)]
+mod turn_tests;
 
 #[cfg(test)]
 mod replay_tests;
@@ -15059,6 +15324,7 @@ mod tests {
                 b.node_id(),
                 scope,
                 policy,
+                None,
                 stalls,
                 deadline,
                 &clock,
@@ -15243,6 +15509,110 @@ mod tests {
             })
             .count();
         assert_eq!(warned, 1, "the refusal of the row is said once for two rounds");
+    }
+
+    /// A member that takes a snapshot answers no client until it has it, so it is told to only once every document of the
+    /// peer was measured. What the asks have no time for, the listener does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_is_told_to_take_a_snapshot_only_once_every_document_is_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        b.lift_admission_caps_for_test();
+        let policy = kimmy_core::MergePolicy::Field;
+        let wide = b.create_collection_with_policy("shop", "wide", policy, None).unwrap();
+        let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+        b.insert(&wide, bson::doc! { "_id": 7i64, "n".repeat(240_000): numbers }).unwrap();
+        let entries = b.entries_for_peer(Hlc::ZERO, 10_000, kimmy_storage::WalkScope::Request);
+        let entry = entries.unwrap().entries.split_off(1);
+        b.delete(&wide, &kimmy_core::DocId::Int64(7)).unwrap();
+        let many = b.create_collection_with_policy("shop", "many", policy, None).unwrap();
+        b.insert_many(&many, (0..500i64).map(|i| bson::doc! { "_id": i }).collect()).unwrap();
+
+        // Each ask has time for one document.
+        let told = || {
+            let peer = NodeId::from_bytes([9; 16]);
+            a_snapshot_stands_in_within(&b, &entry, peer, Duration::ZERO).unwrap()
+        };
+        for asked in 0..5 {
+            assert!(!told(), "{asked}");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // UNSUPERVISED: the member's listener in a test, aborted below
+        let serving = tokio::spawn(serve(Arc::clone(&b), listener, "a-measuring-secret".into()));
+        let mut asked = 5;
+        while !told() {
+            asked += 1;
+            assert!(asked < 400, "nobody measures the rest");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        serving.abort();
+    }
+
+    /// The listener names the document of an entry no frame holds, and its collection, at `ERROR` once per interval for
+    /// what there is in place of the entry, and counts every ask (ADR-311).
+    #[tokio::test]
+    async fn an_entry_no_frame_holds_is_named_once_per_interval_and_counted_at_every_ask() {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = Engine::open(&b_dir.path().join("kimmy.redb")).unwrap();
+        b.lift_admission_caps_for_test();
+        let policy = kimmy_core::MergePolicy::Field;
+        let coll = b.create_collection_with_policy("shop", "wide", policy, None).unwrap();
+        let before = b.version_vector().unwrap();
+        // The state has the long name three times for each of the numbers under it: 72 MB.
+        let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+        b.insert(&coll, bson::doc! { "_id": 7i64, "n".repeat(240_000): numbers }).unwrap();
+
+        let lines = Lines::default();
+        let seen = Arc::clone(&lines.0);
+        let _not_alone = a_second_dispatcher();
+        let _recording = tracing::subscriber::set_default(lines);
+        let a_dir = tempfile::tempdir().unwrap();
+        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
+        let ask = async || {
+            const SECRET: &str = "an-unsendable-test-secret";
+            const BINDING: &[u8] = b"an-unsendable-test-binding";
+            let (mut ours, theirs) = tokio::io::duplex(1024 * 1024);
+            let serving = async {
+                serve_peer(&b, theirs, SECRET, BINDING, None, ServeBudgets::serving(), None).await
+            };
+            let asking = async {
+                open_handshake(&a, &mut ours, SECRET, BINDING).await.unwrap();
+                let (from, held) = (before.get(b.origin()), Some(before.clone()));
+                let marked = Vec::new();
+                let ask = Message::AskEntries { from, limit: 1, held, marked, partial: true };
+                write_frame(&mut ours, &ask).await.unwrap();
+                let answer = read_frame(&mut ours).await.unwrap();
+                drop(ours);
+                answer
+            };
+            tokio::join!(serving, asking).1
+        };
+        let errors = || -> Vec<String> {
+            let seen = seen.lock().unwrap();
+            let said = seen.iter().filter(|(level, ..)| *level == tracing::Level::ERROR);
+            said.map(|(_, message, _)| message.clone()).collect()
+        };
+        for asks in 1..=2 {
+            let answer = ask().await;
+            assert!(matches!(answer, Message::BatchTooLarge { fits: 0, .. }), "{answer:.300?}");
+            assert_eq!(b.unsendable(), asks);
+        }
+        let said = errors();
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("the document with _id Int64(7) of shop.wide"), "{said:#?}");
+        assert!(said[0].contains("no snapshot can stand in for it"), "{said:#?}");
+
+        b.delete(&coll, &kimmy_core::DocId::Int64(7)).unwrap();
+        for asks in 3..=4 {
+            // The peer says nothing of itself, so it is not told that a snapshot stands in.
+            let answer = ask().await;
+            assert!(matches!(answer, Message::BatchTooLarge { fits: 0, .. }), "{answer:.300?}");
+            assert_eq!(b.unsendable(), asks);
+        }
+        let said = errors();
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said[1].contains("the document with _id Int64(7) of shop.wide"), "{said:#?}");
+        assert!(said[1].contains("told to take a snapshot"), "{said:#?}");
     }
 
     /// The same through the listener with binary `_id`s of 4 KiB, which cross as
@@ -16894,6 +17264,7 @@ mod tests {
                 b.node_id(),
                 None,
                 kimmy_storage::SnapshotPolicy::All,
+                None,
                 &mut PeerStalls::new(),
                 Instant::now() + Duration::from_secs(300),
                 &clock,

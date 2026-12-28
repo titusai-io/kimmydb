@@ -240,6 +240,11 @@ pub struct Engine {
     /// holds only as a snapshot's state (ADR-224), since start. Counted by the
     /// listener when it answers, not by the check, which push and replay also ask.
     state_held_refusals: std::sync::atomic::AtomicU64,
+    /// Asks of a peer that this node could not answer with what it asked for, because an oplog entry or a document
+    /// with its merge state is larger than a frame (ADR-311), since start.
+    unsendable: std::sync::atomic::AtomicU64,
+    /// Whether every document fits on a page of a snapshot, as far as that was measured (`unsendable.rs`).
+    pub(crate) measured_documents: crate::unsendable::Measured,
     /// Vector chunks refused because they were made from what their parent
     /// collection's bound had ended (ADR-231).
     vector_source_refusals: std::sync::atomic::AtomicU64,
@@ -2615,6 +2620,8 @@ impl Engine {
             unkeyed_refusals: std::sync::atomic::AtomicU64::new(0),
             ddl_relogged: std::sync::atomic::AtomicU64::new(0),
             state_held_refusals: std::sync::atomic::AtomicU64::new(0),
+            unsendable: std::sync::atomic::AtomicU64::new(0),
+            measured_documents: Default::default(),
             vector_source_refusals: std::sync::atomic::AtomicU64::new(0),
             client_vectors_removed: std::sync::atomic::AtomicU64::new(0),
             digest_probe_busy: std::sync::atomic::AtomicBool::new(false),
@@ -4098,6 +4105,17 @@ impl Engine {
         self.state_held_refusals.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many asks of a peer this node could not answer with what it asked for since start, because an oplog entry,
+    /// or a document with its merge state on a page of a snapshot, is larger than a frame (ADR-311).
+    pub fn unsendable(&self) -> u64 {
+        self.unsendable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count one ask [`Self::unsendable`] counts.
+    pub fn note_unsendable(&self) {
+        self.unsendable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// How many vector chunks this node has refused since start because they
     /// were made from a document of a life their collection's drop ended,
     /// or from cells a floor has taken (ADR-231): from a local write, an
@@ -4910,6 +4928,8 @@ impl Engine {
         if crate::rewind::test_support::fails_the_lowering() {
             return Err(StorageError::Database("a failure injected in the lowering".into()));
         }
+        // What stood in place of entries does no more: the rewind removed what was held beside it.
+        Self::forget_state_in_place_in_txn(txn, |_| true)?;
         let started = std::time::Instant::now();
         let mut walk = crate::verified::VerifiedWalk::default();
         let mut kept = kimmy_core::VersionVector::new();
@@ -5423,14 +5443,86 @@ impl Engine {
     ) -> Result<bool> {
         let key = format!("{}{}", tables::META_STATE_HELD_PREFIX, origin);
         let mut meta = txn.open_table(tables::META)?;
-        let higher = match meta.get(key.as_str())? {
-            Some(held) => hlc > decode_hlc(held.value())?,
-            None => true,
+        let held = match meta.get(key.as_str())? {
+            Some(held) => Some(decode_hlc(held.value())?),
+            None => None,
         };
+        let higher = held.is_none_or(|held| hlc > held);
+        let in_place = format!("{}{}", tables::META_STATE_IN_PLACE_PREFIX, origin);
+        let said = match meta.get(in_place.as_str())? {
+            Some(row) => Some(InPlaceRow::decode(row.value())?),
+            None => None,
+        };
+        let stands = said.filter(|row| held == Some(row.through));
+        let row = match txn.in_place_since() {
+            // As if the entries had come: what was held as history before is all of it that is.
+            Some(since) if higher => Some(InPlaceRow {
+                before: stands.map_or(held.unwrap_or(Hlc::ZERO), |row| row.before),
+                through: hlc,
+                since: stands.map_or(since, |row| row.since.min(since)),
+            }),
+            Some(_) => said,
+            None => stands
+                .filter(|row| hlc < row.through)
+                .map(|row| InPlaceRow { before: row.before.max(hlc), ..row }),
+        };
+        if row != said {
+            match row {
+                Some(row) => meta.insert(in_place.as_str(), row.encode().as_slice())?,
+                None => meta.remove(in_place.as_str())?,
+            };
+        }
         if higher {
             meta.insert(key.as_str(), hlc.to_bytes().as_slice())?;
         }
-        Ok(higher)
+        Ok(higher || row != said)
+    }
+
+    /// Of `held`, which is [`Self::state_held_in`], what stands in place of entries that no frame holds, by origin.
+    pub(crate) fn state_in_place_in(
+        txn: &redb::ReadTransaction,
+        held: &kimmy_core::VersionVector,
+    ) -> Result<std::collections::BTreeMap<Origin, InPlaceRow>> {
+        let meta = txn.open_table(tables::META)?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in
+            meta.range(tables::META_STATE_IN_PLACE_PREFIX..tables::META_STATE_IN_PLACE_END)?
+        {
+            let (key, value) = row?;
+            let origin = key
+                .value()
+                .strip_prefix(tables::META_STATE_IN_PLACE_PREFIX)
+                .and_then(|origin| origin.parse::<Origin>().ok())
+                .ok_or_else(|| {
+                    StorageError::Corrupt("a state_in_place key is not an origin".into())
+                })?;
+            let row = InPlaceRow::decode(value.value())?;
+            if held.get(origin) == row.through {
+                out.insert(origin, row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove the `state_in_place:` rows that `gone` names, in the caller's transaction: what they cover is history from then on.
+    pub(crate) fn forget_state_in_place_in_txn(
+        txn: &crate::capture::Txn,
+        gone: impl Fn(&InPlaceRow) -> bool,
+    ) -> Result<bool> {
+        let mut meta = txn.open_table(tables::META)?;
+        let mut keys = Vec::new();
+        for row in
+            meta.range(tables::META_STATE_IN_PLACE_PREFIX..tables::META_STATE_IN_PLACE_END)?
+        {
+            let (key, value) = row?;
+            if gone(&InPlaceRow::decode(value.value())?) {
+                keys.push(key.value().to_string());
+            }
+        }
+        for key in &keys {
+            meta.remove(key.as_str())?;
+        }
+        Ok(!keys.is_empty())
     }
 
     /// Record coverage granted by a snapshot.
@@ -10834,6 +10926,38 @@ pub(crate) fn carried_index(name: &str, path: &str, created: Stamp) -> kimmy_cor
         expire_after_secs: None,
         partial_filter: None,
         created: Some(created),
+    }
+}
+
+/// What a row of [`tables::META_STATE_IN_PLACE_PREFIX`] says of its origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InPlaceRow {
+    /// Up to here it is history.
+    pub(crate) before: Hlc,
+    /// And from there to here it stands in place of entries.
+    pub(crate) through: Hlc,
+    /// The oldest write that it can hold there.
+    pub(crate) since: Hlc,
+}
+
+impl InPlaceRow {
+    fn encode(&self) -> [u8; 3 * kimmy_core::HLC_ENCODED_LEN] {
+        let mut out = [0; 3 * kimmy_core::HLC_ENCODED_LEN];
+        for (n, hlc) in [self.before, self.through, self.since].into_iter().enumerate() {
+            out[n * kimmy_core::HLC_ENCODED_LEN..][..kimmy_core::HLC_ENCODED_LEN]
+                .copy_from_slice(&hlc.to_bytes());
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 3 * kimmy_core::HLC_ENCODED_LEN {
+            return Err(StorageError::Corrupt("a state_in_place row is not three Hlcs".into()));
+        }
+        let at = |n: usize| {
+            decode_hlc(&bytes[n * kimmy_core::HLC_ENCODED_LEN..][..kimmy_core::HLC_ENCODED_LEN])
+        };
+        Ok(Self { before: at(0)?, through: at(1)?, since: at(2)? })
     }
 }
 

@@ -624,7 +624,16 @@ pub enum Message {
     ///
     /// `fits` is zero when one entry alone exceeds the frame, which no limit can
     /// carry; the requester reports that rather than probing forever.
-    BatchTooLarge { fits: usize },
+    ///
+    /// With `snapshot_since`, a snapshot of the whole database stands in for the entries
+    /// that the requester lacks (ADR-311): it is not behind history, and the oldest write
+    /// that it can lack is at that stamp. A release that does not know the field reads
+    /// what it reads without it, that there is nothing for it yet.
+    BatchTooLarge {
+        fits: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_since: Option<Hlc>,
+    },
     /// "I have collected the history you asked for; ask for a snapshot."
     ///
     /// Sent instead of `Entries` when the requester is below the sender's
@@ -891,6 +900,10 @@ pub enum ProtocolError {
     Unauthenticated,
     #[error("peer reported: {0}")]
     Fault(String),
+    /// The peer is up and holds what this member lacks, but has nothing it can give it now. It is asked again before long
+    /// ([`crate::health::NOT_YET`]).
+    #[error("nothing for this member yet: {0}")]
+    NotYet(String),
     #[error("peer closed the connection")]
     Closed,
     /// This node's own storage failed while answering the peer: a read to
@@ -1873,6 +1886,37 @@ mod tests {
             .unwrap();
         let body = bson::deserialize_from_slice::<bson::Document>(&ask[4..]).unwrap();
         assert!(!body.get_document("AskVersions").unwrap().contains_key("facts"));
+    }
+
+    /// The same boundary for `BatchTooLarge::snapshot_since` (ADR-311): a release that does not know it reads that there is
+    /// nothing for it, one that does reads nothing into the answer of one that does not, and an answer without it is byte for
+    /// byte what it was.
+    #[tokio::test]
+    async fn a_snapshot_in_place_of_entries_crosses_a_version_boundary_in_both_directions() {
+        let body = async |message: &Message| {
+            let mut written = Vec::new();
+            write_frame(&mut written, message).await.unwrap();
+            bson::deserialize_from_slice::<bson::Document>(&written[4..]).unwrap()
+        };
+        let since = Hlc::new(7, 3);
+        let told = Message::BatchTooLarge { fits: 0, snapshot_since: Some(since) };
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, &told).await.unwrap();
+        assert_eq!(read_frame(&mut buffer.as_slice()).await.unwrap(), told);
+        #[derive(Deserialize)]
+        enum Older {
+            BatchTooLarge { fits: usize },
+        }
+        let Older::BatchTooLarge { fits } =
+            bson::deserialize_from_slice(&buffer[4..]).expect("a field it does not know");
+        assert_eq!(fits, 0);
+        let nothing = body(&Message::BatchTooLarge { fits: 0, snapshot_since: None }).await;
+        assert_eq!(
+            nothing.get_document("BatchTooLarge").unwrap().keys().collect::<Vec<_>>(),
+            ["fits"]
+        );
+        let read: Message = bson::deserialize_from_document(nothing).unwrap();
+        assert_eq!(read, Message::BatchTooLarge { fits: 0, snapshot_since: None });
     }
 
     /// The same boundary for `AskSnapshot::collection` (ADR-152). A

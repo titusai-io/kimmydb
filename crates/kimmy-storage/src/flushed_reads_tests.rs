@@ -18,6 +18,7 @@ fn every_reader_of_the_log_is_flushed_or_named_here() {
         ("engine.rs", "rebuild_version_vector_if_stale"),
         ("engine.rs", "seed_collected_if_untracked"),
         ("engine.rs", "verify_version_vector_at_open"),
+        ("gc.rs", "age_state_in_place"),
         ("gc.rs", "collect_oplog"),
         ("gc.rs", "keep_tombstones_the_log_holds"),
         ("gc.rs", "oplog_tail"),

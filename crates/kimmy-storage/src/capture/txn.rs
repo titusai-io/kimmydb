@@ -19,16 +19,27 @@ pub(crate) struct Txn {
     txn: redb::WriteTransaction,
     /// What records the rows written, where anything reads them.
     recorder: Option<Recorder>,
+    /// Set where what it applies as state stands in place of entries that no frame holds: the oldest write among them.
+    in_place_since: std::sync::OnceLock<kimmy_core::Hlc>,
 }
 
 impl Txn {
     pub(crate) fn new(txn: redb::WriteTransaction) -> Self {
-        Self { txn, recorder: None }
+        Self { txn, recorder: None, in_place_since: Default::default() }
     }
 
     /// A transaction that records what is written through it.
     pub(crate) fn recording(txn: redb::WriteTransaction, recorder: Recorder) -> Self {
-        Self { txn, recorder: Some(recorder) }
+        Self { txn, recorder: Some(recorder), in_place_since: Default::default() }
+    }
+
+    /// What this transaction applies as state stands in place of entries that no frame holds, the oldest of them at `since`.
+    pub(crate) fn applies_in_place_of_entries(&self, since: kimmy_core::Hlc) {
+        let _ = self.in_place_since.set(since);
+    }
+
+    pub(crate) fn in_place_since(&self) -> Option<kimmy_core::Hlc> {
+        self.in_place_since.get().copied()
     }
 
     /// Make this transaction a barrier from here on: nothing more of it is recorded.

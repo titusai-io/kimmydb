@@ -167,7 +167,24 @@ small body whose result is over the cap is refused `document_too_large`: a 1 MiB
 `$set` through `arr.$[]` on a 20-element array stores 20 MiB. A `multi` update
 over the cap in its first chunk is a clean `413`; in a later one it is `500
 partially_applied` whose `cause` carries `document_too_large`, and the earlier
-chunks stay applied. A stored document is also **at most 128 levels deep**, itself
+chunks stay applied.
+
+**In a collection with the merge policy `field`, the default, a document and its merge state may
+take at most 40 MiB together** ([ADR-311](decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused-and-a-member-that-holds-one-can-replicate-again)),
+because the two are sent to the other members as one. Over it is `413 document_too_large` as well,
+in the same places, and the message gives both sizes. The state holds every value once more, and
+**names each field by its whole path up to three times**, so what counts is not the size of the document
+but the length of its paths times the number of its fields. A document of records never comes near
+it: one with 10,000 fields under names of 20 bytes takes less than 2 MiB. These do not fit: 100,000
+numbers in a map under a name of 200 characters, a map of a million numbers, or a name of 200 KB
+over 70 fields. Shorter or fewer names help, and so does an array in place of a map, because an
+array is one value, or the policy `document`. **An update does not make a state smaller by
+removing fields**: their names stay in it for as long as the document lives. What ends that is to delete
+the document, which is never refused, and to insert it again. The delete leaves up to a third of the old state,
+and retention (`storage.tombstone_retention_secs`) removes that. So the insert is accepted at once if its own state
+fits beside that third, and else after retention.
+
+A stored document is also **at most 128 levels deep**, itself
 included, and at most 100 in a collection with the merge policy `field`, the default.
 This is checked in the same places, on the document as it would be stored: a write
 that would store a deeper one is refused with `400`.
@@ -273,7 +290,7 @@ body limit** (`server.max_body_bytes`, 2 MiB by default; `413`,
 over about 2 KB. Over 1000 documents is
 **400**; a body that is not an array is **422**. An empty array is a no-op
 that inserts nothing and commits nothing. Each document is also held to the
-16 MiB cap and each `_id` to 4096 bytes (`413 document_too_large` and
+16 MiB cap, with its merge state to 40 MiB, and each `_id` to 4096 bytes (`413 document_too_large` and
 `id_too_large`); a batch with one document over either is refused whole and
 stores nothing.
 
@@ -1698,7 +1715,7 @@ and `verify` today, and a client treats a class it does not know as `no`.
 | 409 | `no_vectors` | no | A search against a collection that **is configured** for vectors but has none stored — ingestion never ran, or has not caught up. A refusal rather than an empty result, which would be indistinguishable from "nothing matched". The unconfigured case is the `400` above; this answer also comes *before* the embedding provider is built, so it is what a node whose provider it could not build answers too, for as long as the collection is empty. The three are different questions, and [Vectors](vectors.md#search) puts them side by side |
 | 422 | `validation_failed` | no | A write that would store a document failing its collection's validator, under `validationAction: "error"` ([Validators](validation.md)): insert, a bulk batch (refused whole, naming the position), replace, upsert, every update, `find_and_modify`, and a `$merge` or `$out` write. The message names the keyword path that failed. Replication, snapshots and restore are never refused |
 | 413 | `payload_too_large` | no | Request body over `server.max_body_bytes` (2 MiB by default) |
-| 413 | `document_too_large` | no | A write that would store a document encoding to more than 16 MiB, checked on the result: insert, a bulk batch (refused whole), replace, upsert, and any update, including through `arr.$[]`. A `multi` update over it in a later chunk is `500 partially_applied` with this code in `cause` ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)) |
+| 413 | `document_too_large` | no | A write that would store a document encoding to more than 16 MiB, or in a collection with the merge policy `field` one that takes more than 40 MiB with its merge state ([ADR-311](decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused-and-a-member-that-holds-one-can-replicate-again)), checked on the result: insert, a bulk batch (refused whole), replace, upsert, and any update, including through `arr.$[]`. A `multi` update over it in a later chunk is `500 partially_applied` with this code in `cause` ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)) |
 | 413 | `answer_too_large` | no | A query that would build more than a cap allows, refused rather than cut short: a `$facet` answer over 16 MiB, a string, array or document an expression builds over 16 MiB ([ADR-267](decisions.md#adr-267--the-documents-an-expression-builds-are-held-to-16-mib-an-accumulator-takes-one-expression-a-regex-as-a-fields-value-is-a-pattern); in an aggregation and also in a pipeline `update` or `find_and_modify`, an upsert's seed included), an expression, a filter or a sort key whose values in hand take more memory than `aggregate.expression_memory_bytes` (a quarter of the container's memory; [ADR-314](decisions.md#adr-314--what-one-request-may-nest-name-and-repeat)), a write that would add more than 256 MiB of index entries in one commit, or more than `aggregate.memory_limit_bytes` (derived from the container's memory; about 100 MiB of BSON in a 2 GiB one) held by one aggregation (the documents it reads, each stage's input and output, the groups and joins it builds and its answer; [ADR-269](decisions.md#adr-269--one-memory-budget-for-an-aggregation-and-a-pool-for-the-node)) or by one `find` (the document keys of an inexact index range that it holds past the window of its page, with no sort or a sort of `{_id: 1}`: narrow the filter, sort by anything but `{_id: 1}` when `skip + limit` is at most 10000, or use a smaller `skip` and page with `cursor`), by one `update`, `delete` or `find_and_modify` (`what the write holds`: the keys of the index range it gathers under the writer, past the first 10,000, and the documents it matches, about 82 bytes a key; narrow the filter on the indexed field, in several writes if need be; nothing was written), or by one `vector_search`, `hybrid_search` or `$vectorSearch` with a `filter` (`the documents the filter admits`, past the first 10,000, about 126 bytes an id: narrow the filter) ([ADR-270](decisions.md#adr-270--an-aggregations-stages-run-as-a-chain-of-sinks-and-the-stages-that-do-not-block-stream)). The message names what held the memory, the bytes and the limit |
 | 413 | `id_too_large` | no | An `_id` over 4096 bytes (a string or binary id), named in a write or in the path of any by-id route: `GET`, `PUT`, `DELETE` and the vector by-id routes |
 | 415 | `unsupported_media_type` | no | A JSON body without a JSON content type |
