@@ -14,6 +14,8 @@
 
 use core::ffi::{c_int, c_long};
 
+use anyhow::Context;
+
 /// Enum discriminant of `mi_option_allow_thp` in mimalloc 3.3.2 (`include/mimalloc.h`).
 ///
 /// `libmimalloc-sys` compiles `static.c` (exporting `mi_option_set_default`)
@@ -51,13 +53,13 @@ pub(crate) fn give_back_if_half_full(memory: u64) -> bool {
 /// allocates again or ends. The open of a store fills the page cache, all of it after an unclean stop, and the thread that
 /// starts the member then waits until the member stops. On that thread the open left a member twice its page cache: what
 /// was read later came on top of the pages that made room for it.
-pub(crate) fn on_a_thread_that_ends<T: Send>(
-    work: impl FnOnce() -> T + Send,
-) -> std::io::Result<T> {
+pub(crate) fn on_a_thread_that_ends<T: Send>(work: impl FnOnce() -> T + Send) -> anyhow::Result<T> {
     // As much stack as the thread that starts the member has.
     let thread = std::thread::Builder::new().name("store-open".into()).stack_size(8 << 20);
     std::thread::scope(|scope| {
-        let done = thread.spawn_scoped(scope, work)?.join();
+        // UNSUPERVISED: it ends within this call, which joins it and passes its panic on to the caller.
+        let ran = thread.spawn_scoped(scope, work);
+        let done = ran.context("starting the thread that opens the database")?.join();
         Ok(done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     })
 }
