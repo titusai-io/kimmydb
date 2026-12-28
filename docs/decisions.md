@@ -34168,6 +34168,26 @@ Three runs of 5 s each, in turns. In memory shows what the code costs, with noth
 
 ---
 
+## ADR-311 — A write whose merge state could not be sent is refused
+
+**Status:** accepted, for 0.76.0. Amends [ADR-250](#adr-250--size-caps-at-client-admission), whose cap of 16 MiB for a document stays. Nothing changes in the store or the protocol.
+
+**The problem.** An oplog entry of a `field` collection carries the document and its whole merge state, and the two cannot be cut. The state names each field by its whole path three times: for its value, for its place among the others, and for the life of the document that it belongs to, which keeps the fields of the insert. A document of 241 KB with one name of 240 KB over 97 levels has 70 MB of state. A frame between members holds 64 MiB. Such an insert was answered `200`, and from then on the member could send no peer anything that came after it.
+
+**Decision.**
+
+1. **A client's write that would leave more than 40 MiB of state and document together is refused** with `413 document_too_large`, at every door: insert, bulk, replace, upsert, every form of update, `$merge`, `$out`. It is refused before a stamp is minted and before anything is written, like a document over 16 MiB. A write that changes nothing is not refused. **A delete never is**, and neither is a write to a `document` collection.
+2. **What counts is what is sent.** The state of a fresh insert is stored as a hash ([ADR-308](#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored)) and sent whole, so it is counted whole. An insert of up to 10 KB is within the limit whatever it looks like, so nothing but its length is looked at. For a longer one the lengths of the paths are added up, which with the number of the fields and the length of the body gives an upper bound. Only near the limit are the bytes counted one by one, and they are not written for it. Any other write has built its state in the dry run that says whether it changes anything. Before that, the paths of the document that it would leave are added up, because a state is never smaller, and a request of 2 MB can ask for one of 400 GB.
+
+**The limit, and what a join makes.** The limit comes from the frame that members exchange, 64 MiB at most, because an entry has to be in one. It has nothing to do with the memory or the disk of a machine, so a larger one does not raise it. Of the frame 63 MiB are for entries, and 40 leave 23 for what a write gains after the check: loss records that were parked for the document, at most 64 with values of 4 KiB and their paths, and the `_id` and the framing. The join of concurrent writes is not held to it, because a join that is refused is a write lost. Two of 40 MiB each can give a state of 80. That one does not cross as an entry, since the entry of each write carries what its writer had, so replication goes on, and every member comes to the same state. It can fail to cross on the page of a snapshot.
+
+**Costs.**
+- An application that stored such a document gets an error now. In a cluster it never reached another member.
+- An insert of a small document takes 0.1 % more instructions, which no clock shows. One of 18 KB with 400 fields takes 1 % more, or 6 % where `storage.durability` is `durable`, because its paths are walked once more under the writer. A replace takes the same as before.
+- The names of fields that were removed count for as long as the document lives, so a document near the limit does not get away from it by an update. It does by a delete and a new insert. The delete leaves the names once, a third of what an insert has, until retention removes them. An insert whose state does not fit beside that has to wait for it.
+
+---
+
 ## ADR-312 — A new document from a peer is applied as it came
 
 **Status:** accepted, for 0.76.0. Amends [ADR-302](#adr-302--a-replicated-run-keeps-its-tables-open-from-one-entry-to-the-next) (the path of an entry over a run's tables) and builds on [ADR-308](#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored) (the proof that a merge state is a fresh insert's). Nothing changes in the store, the commit log or the protocol, and no guarantee changes.

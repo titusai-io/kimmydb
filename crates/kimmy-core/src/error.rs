@@ -84,6 +84,18 @@ pub enum Error {
     #[error("the document is {bytes} bytes, over the {max} byte limit a document may have")]
     DocumentTooLarge { bytes: usize, max: usize },
 
+    /// A client write to a collection with the merge policy `field` would leave a document of `body`
+    /// bytes with a merge state of `state` bytes or more, together over the `max` that may be sent to a
+    /// peer as one (ADR-311).
+    #[error(
+        "the document takes {body} bytes and the merge state its collection's `field` policy keeps \
+         with it at least {state} bytes, together over the {max} bytes that one write may send to the other \
+         members; the state repeats the names of all parents for each field, so fewer or shorter names, \
+         or an array in place of a map, make it smaller; an update keeps the names of the fields it removes, \
+         and only a delete and a new insert drop them; a delete is never refused"
+    )]
+    MergeStateTooLarge { state: usize, body: usize, max: usize },
+
     /// A client write would store a document that fails the collection's
     /// validator under `validationAction: "error"` (ADR-257). `reason` is the
     /// schema's own account of the first failure, naming the keyword path.
@@ -250,6 +262,7 @@ impl Error {
             | Error::StageCollection { .. }
             | Error::InvalidUpdate(_)
             | Error::DocumentTooLarge { .. }
+            | Error::MergeStateTooLarge { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }
@@ -313,6 +326,7 @@ impl Error {
             | Error::StageCollection { .. }
             | Error::InvalidUpdate(_)
             | Error::DocumentTooLarge { .. }
+            | Error::MergeStateTooLarge { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }

@@ -7,8 +7,23 @@
 use crate::{DocId, Error, Result};
 
 /// The most bytes a stored document may encode to: 16 MiB, a quarter of the frame
-/// a peer exchange carries, so a document can always cross it.
+/// a peer exchange carries. Alone it always crosses. In a collection with the merge
+/// policy `field` it does not cross alone, and its size says little about what
+/// crosses with it: see [`MAX_SENT_BYTES`].
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most bytes that a document of a collection with the merge policy `field` and its
+/// merge state may come to together: 40 MiB.
+///
+/// The two cross to a peer as one, in an oplog entry and in a row of a snapshot page, and
+/// neither can be cut: over 63 MiB they fit no frame. The state names each field by its
+/// whole path, three times, so it can be hundreds of times the size of the document. What
+/// is left up to 63 MiB is for what comes after the check: the loss records that a write
+/// takes in, and the `_id` and the framing, a few KiB each.
+///
+/// The join of concurrent writes is not held to it, because no join may be refused. What
+/// happens to one that no frame holds is in ADR-311.
+pub const MAX_SENT_BYTES: usize = 40 * 1024 * 1024;
 
 /// The most bytes an `_id` may hold: its characters for a string, its bytes for a
 /// binary. The other kinds are a few bytes each.
@@ -52,6 +67,15 @@ pub fn check_document(body: &[u8]) -> Result<()> {
         return Err(Error::InvalidUpdate(format!(
             "it would nest a document deeper than {MAX_DOCUMENT_LEVELS} levels"
         )));
+    }
+    Ok(())
+}
+
+/// Refuse a document of `body` bytes whose merge state takes `state` bytes if the two come to more than
+/// [`MAX_SENT_BYTES`].
+pub fn check_sent(state: usize, body: usize) -> Result<()> {
+    if state.saturating_add(body) > MAX_SENT_BYTES {
+        return Err(Error::MergeStateTooLarge { state, body, max: MAX_SENT_BYTES });
     }
     Ok(())
 }
@@ -153,6 +177,15 @@ mod tests {
         let err = check_document(&vec![0; MAX_DOCUMENT_BYTES + 1]).unwrap_err();
         assert!(matches!(err, Error::DocumentTooLarge { bytes, max }
             if bytes == MAX_DOCUMENT_BYTES + 1 && max == MAX_DOCUMENT_BYTES));
+    }
+
+    #[test]
+    fn a_state_and_its_document_are_held_to_one_limit() {
+        assert!(check_sent(MAX_SENT_BYTES - 5, 5).is_ok());
+        let err = check_sent(MAX_SENT_BYTES - 5, 6).unwrap_err();
+        assert!(matches!(err, Error::MergeStateTooLarge { state, body: 6, max: MAX_SENT_BYTES }
+                if state == MAX_SENT_BYTES - 5));
+        assert!(check_sent(usize::MAX, usize::MAX).is_err());
     }
 
     /// Through documents, arrays and the scope of code, with names as short as they can be.
