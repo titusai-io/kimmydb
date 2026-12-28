@@ -202,9 +202,12 @@ tombstone_retention_secs = 86700
 oplog_retention_secs = 86400
 # Bound on the storage engine's page cache — most of the node's resident
 # memory. redb fills it and evicts only for room, never on a timer, so a node
-# sits at whatever its busiest period filled. 256 MiB by default; raise it on a
-# node whose database file is much larger and whose reads are latency-bound.
-cache_bytes = 268435456
+# sits at whatever its busiest period filled, at 1.25 times this value. Unset, it
+# is an eighth of the memory the process may use (its cgroup's limit, else the
+# machine's RAM) and at least 256 MiB; the startup log and `check-config` say
+# the value and where it came from. Set it, lower, on a machine that this node
+# shares with other programs or with other nodes, or on one with less than 2 GiB.
+# cache_bytes = 268435456
 
 # How often to collect records past the two windows above.
 #
@@ -796,14 +799,15 @@ max_wait_ms = 100
 # searched. Past this bound the least recently searched graphs are dropped and
 # their collections pay a snapshot reload, or a rebuild, on their next search;
 # a single graph larger than the whole bound is held anyway, with a warning,
-# because a search is never refused over memory. 512 MiB by default: a ceiling
-# rather than an allocation, and larger than the page cache because an eviction
-# here costs seconds of rebuild where one there costs microseconds. Size it so
+# because a search is never refused over memory. Unset, it is an eighth of the
+# memory the process may use, as for storage.cache_bytes, and at least 512 MiB:
+# a ceiling rather than an allocation, and an eviction here costs seconds of
+# rebuild where one in the page cache costs microseconds. Size it so
 # the routinely searched collections fit -- the sum of their chunks times the
 # per-chunk bytes -- and watch kimmy_vector_index_cache_bytes. Zero lifts the
 # bound, which is the behaviour before it existed (ADR-103).
 [vector.index_cache]
-max_bytes = 536870912
+# max_bytes = 536870912
 # How many HNSW graphs are built at once (ADR-245). Every build and save runs
 # off the request path: a search of a collection whose graph is being built is
 # answered by the graph it had, or by an exact scan under the request's

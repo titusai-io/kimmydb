@@ -356,6 +356,47 @@ fn marker(dir: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join("data").join(LAST_EXIT_FILE)).ok()
 }
 
+/// A node says at its start how large its two caches may grow and from what, `check-config` says the same, and what is set
+/// is what it is, also where it equals the old default (ADR-316).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_and_check_config_say_the_sizes_of_the_caches_and_where_they_came_from() {
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().unwrap();
+    let checked = |name: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kimmyd"))
+            .arg("--config")
+            .arg(dir.path().join(format!("{name}.toml")))
+            .arg("check-config")
+            .env("KIMMY_ROOT_PASSWORD", "harness-root-password")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        let line = said.lines().find(|line| line.starts_with("caches: "));
+        line.unwrap_or_else(|| panic!("{said}")).to_string()
+    };
+
+    let run = Run::spawn(dir.path(), "derived");
+    run.wait_ready(&client).await;
+    let derived = checked("derived");
+    assert!(run.log().contains(&derived), "{derived}: {}", run.log());
+    // `.. of N bytes`, twice: the memory that both were worked out from.
+    let number = |text: &str| text.split(' ').next().unwrap().parse::<u64>().unwrap();
+    let memory = number(derived.rsplit(" of ").next().unwrap());
+    let after = |setting: &str| number(derived.split(&format!("{setting} ")).nth(1).unwrap());
+    assert_eq!(after("storage.cache_bytes"), (memory / 8).max(256 << 20), "{derived}");
+    assert_eq!(after("vector.index_cache.max_bytes"), (memory / 8).max(512 << 20), "{derived}");
+    drop(run);
+
+    let set = "cache_bytes = 268435456\n[vector.index_cache]\nmax_bytes = 536870912";
+    let run = Run::spawn_with_storage(dir.path(), "set", set);
+    run.wait_ready(&client).await;
+    let expected = "caches: storage.cache_bytes 268435456 (set explicitly), vector.index_cache.max_bytes \
+                    536870912 (set explicitly)";
+    assert_eq!(checked("set"), expected);
+    assert!(run.log().contains(expected), "{}", run.log());
+}
+
 #[tokio::test]
 async fn a_graceful_shutdown_logs_both_lines_and_leaves_a_marker_the_next_start_reads() {
     let dir = tempfile::tempdir().unwrap();

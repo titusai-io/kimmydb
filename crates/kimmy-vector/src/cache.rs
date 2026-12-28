@@ -118,13 +118,14 @@ const MAX_STALENESS: Duration = Duration::from_secs(30);
 
 /// How many bytes of graphs a cache keeps resident unless told otherwise.
 ///
-/// 512 MiB: twice `storage.cache_bytes`' default. A ceiling rather than an
+/// 512 MiB, which is also the least kimmyd gives it by default: with more than
+/// 4 GiB of memory it is an eighth of that (ADR-316). A ceiling rather than an
 /// allocation — a node whose searched collections fit in less uses less, as
 /// before — so the question is how much a node that *does* fill it should
 /// spend before rebuilding graphs on demand. A rebuild is seconds to minutes,
-/// against microseconds for a page-cache miss, which is why this is larger
-/// than the page cache and not equal to it: an eviction here costs a great
-/// deal more than one there. At ~6.5 KB per 384-dimensional chunk it holds
+/// against microseconds for a page-cache miss, which is why this least is
+/// larger than the page cache's: an eviction here costs a great deal more than
+/// one there. At ~6.5 KB per 384-dimensional chunk it holds
 /// about 82,000 chunks; at ~11 KB per 1,536-dimensional chunk, about 48,000.
 /// Zero means unbounded, which is the behaviour before the budget existed.
 pub const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
