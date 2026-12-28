@@ -34244,3 +34244,77 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 - What lies in the gaps is read as well: 6.0 GB for one member, where 0.75.0 read 3.7 and this change without gaps 2.8.
 - A stretch is in the file cache at once, its gaps with it: some 600 MiB on these stores, beside the 300 MiB that the member itself takes at the default `storage.cache_bytes`. With less, pages are lost before the walk is there and read again one by one, and the gain gets smaller. In containers on another store it was whole down to 768 MiB for the member, partly there at 640 MiB, and gone at 512 MiB: 1.6 times the bytes of a walk that does not read ahead, in about as many reads, some 5 % slower.
 - A few megabytes for a plan while the start checks.
+
+---
+
+## ADR-316 — Vector builds and the two caches follow the machine
+
+**Status:** accepted, for 0.76.0. Amends [ADR-294](#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest) and [ADR-298](#adr-298--calibrated-exact-vs-hnsw-crossover-min_vectors_for-snapshot-compatible-simd-hnsw-distances-and-search-path-tuning) (the threads of a graph build), [ADR-241](#adr-241--the-hnsw-graph-is-built-by-hnsw_rs-035-and-linked-at-layer-0-a-snapshots-dump-is-checked-before-the-library-reads-it-and-a-filtered-walk-widens-with-its-filter) (where the linking starts) and [ADR-103](#adr-103--hnsw-graphs-are-built-off-the-lock-and-live-under-a-budget) (the default budget of the graph cache). Nothing changes in the store or the protocol.
+
+**Decision.** Three numbers were the same on every machine, and small because the machines were small that KimmyDB is built on. They now follow the machine:
+
+1. **A graph build takes half of the processors.** Up to eight processors it is what it was, all but one and at most four threads. Below 500 vectors a build stays on one thread, so that its graph is the same each time.
+2. **`storage.cache_bytes` and `vector.index_cache.max_bytes`, unset, are an eighth each of the memory the process may use**, found as for the aggregation pool: the tightest limit of its cgroup and that one's parents, else the RAM. They are never less than before, 256 and 512 MiB. A value that is set always wins, also one that equals the old default. The startup log and `kimmyd check-config` say the values and where they came from.
+
+`vector.index_cache.build_concurrency` stays 1. It is a setting, and one build now uses more of the machine.
+
+**The linking starts where the searches start.** After the inserts, a build looks for points that no search can reach and links them ([ADR-241](#adr-241--the-hnsw-graph-is-built-by-hnsw_rs-035-and-linked-at-layer-0-a-snapshots-dump-is-checked-before-the-library-reads-it-and-a-filtered-walk-widens-with-its-filter)). It started that walk from the first point placed on the top layer. With several threads that need not be the point the library starts its searches from: of two that come to a new top layer at the same time, that is the one whose insertion ends first. The other could then be lost without being noticed, because it was taken for the start itself. The more threads insert, the more often two are there at once. The copy of the library now says which point it is.
+
+**Why an eighth.** With everything full, a page takes 1.25 times its size, aggregations have a tenth, and up to 256 MiB are held for the database file. The sum is 51 % of a member of 3 GiB, 41 % at 8 GiB and 38 % at 512 GiB. The rebuild of a graph as large as the whole cache needs up to a sixth more for its time, and the rest is for requests and the allocator. A quarter for each would have come to 66 % before any of that.
+
+**Below 3 GiB the least sizes count, and nothing changes.** At 1 GiB the sum is 116 %, as it was in 0.75.0 and before. Such a member lives while not everything is full at once, and can be ended by the kernel when it is. [Operations](operations.md#the-two-caches) has values for it.
+
+**Measured: a graph from many threads is as good.** 384 dimensions, 5 draws of each graph, 200 queries, the 10 nearest against an exact scan. The distance function gave way after every 16 calls, so that as many inserts were under way at once as there were threads, also on a machine of 16 processors. How many of the 10 nearest a search finds, in per cent, among uniformly random vectors, the hardest there are: at the least effort of a search of KimmyDB (200) / at a quarter of it (50):
+
+| Threads | 500 vectors | 1,000 | 2,000 | 4,000 |
+|---:|---:|---:|---:|---:|
+| 1 | 100.0 / 99.2 | 100.0 / 96.8 | 99.7 / 91.3 | 97.4 / 78.1 |
+| 4 | 100.0 / 99.1 | 100.0 / 96.9 | 99.7 / 91.1 | 97.3 / 78.2 |
+| 8 | 100.0 / 99.1 | 100.0 / 96.8 | 99.6 / 91.1 | 97.4 / 78.3 |
+| 16 | 100.0 / 99.2 | 100.0 / 96.7 | 99.7 / 91.1 | 97.4 / 78.3 |
+| 32 | 100.0 / 99.1 | 100.0 / 97.0 | 99.7 / 91.1 | 97.4 / 78.4 |
+| 64 | 100.0 / 99.0 | 100.0 / 96.8 | 99.7 / 91.0 | 97.2 / 78.1 |
+| 128 | 100.0 / 99.0 | 100.0 / 96.7 | 99.7 / 91.1 | 97.3 / 78.4 |
+| 256 | 100.0 / 99.1 | 100.0 / 97.1 | 99.7 / 90.7 | 97.1 / 78.3 |
+
+Vectors of 24 dimensions and noise, nearer to what an embedding model writes, gave 99.8 to 100 at the quarter up to 1,000 vectors, and 99.2 to 99.6 at 2,000 and 4,000, whatever the threads; vectors in 40 tight clusters gave 99.9 or more everywhere.
+
+Every point of every graph was then searched for by itself. One thread left 22 of 20,000 without finding themselves at 4,000 uniform vectors, 4 to 256 threads 14 to 25; below that all were found, but for one of 5,000 and one of 10,000 at 256 threads. No build left a point cut off, so none needed a second attempt. The number of threads therefore does not depend on the number of vectors. Threads take 16 points at a time, so 500 vectors keep no more than 28 of them busy in any case.
+
+**Measured: the time.** One graph of 10,000 vectors of 384 dimensions, in turns, on a workstation of 8 cores and 16 processors that other work used too; vectors a second, the range of three turns:
+
+| Threads | Uniform | Of 24 dimensions and noise | As many graphs at once, one thread each |
+|---:|---:|---:|---:|
+| 1 | 283 to 312 | 312 to 383 | 768 to 1,135 |
+| 4 | 959 to 1,208 | 1,122 to 1,498 | 2,465 to 2,973 |
+| 8 | 2,016 to 2,247 | 2,295 to 2,447 | 4,250 to 5,491 |
+| 16 | 2,211 to 3,167 | 2,483 to 3,475 | 5,309 to 7,563 |
+
+An earlier measurement had found that a build gains little beyond four threads ([Benchmarks](benchmarks.md#what-a-resident-graph-costs-and-what-parallel-insertion-would-buy)). That was `hnsw_rs` 0.3.4 with its own parallel insertion on another machine. Here eight threads are 1.6 to 2.1 times as fast as four, and sixteen 1.1 to 1.4 times as fast as eight, where graphs that share nothing gained 1.2 to 1.6: that is the machine, which has eight cores.
+
+**Measured: a large page cache.** One member under a limit of 8 GiB with a million documents of 4 KB, a database file of 8.4 GB on an NVMe drive, two turns each:
+
+| `storage.cache_bytes` | 256 MiB | 4 GiB |
+|---|---:|---:|
+| Ready after the start | 0.1 s, 65 to 103 MiB resident | 0.1 s, 92 to 103 MiB |
+| Resident when every document was read | 367 to 389 MiB | 5.2 GiB |
+| All documents read, the first time | 8.5 to 10.8 s | 8.7 to 9.0 s |
+| Again | 8.6 to 9.7 s | 1.7 to 2.5 s |
+| One document by its id, median | 1.03 to 1.20 ms | 0.76 to 0.89 ms |
+| One insert, median | 2.8 to 2.9 ms | 2.7 to 2.8 ms |
+| An index over all of them, which holds the writer | 28 to 31 s | 5.6 to 10 s |
+| Close of the store | 0.1 s | 0.4 to 0.6 s |
+
+With 1.75 million documents, more than 4 GiB of pages hold, so that every read evicts one, reading all of them again took 10 s, and 11 s with 256 MiB; the turn straight after the load, with the disk still busy, took 24 s and more. With 2.1 million documents, 1 GiB, which is what this member now has when nothing is set, read one document by its id in 0.74 and 1.19 ms in two turns, and 256 MiB in 0.99 and 1.74. 8 GiB filled to 10.5 GiB resident under a limit of 13 GiB, and the store closed in 1.7 s. So nothing is taken at the start, evicting costs nothing that can be seen, and only the close grows with the size.
+
+**Alternatives rejected.**
+- *Every processor but one.* The build runs beside the clients. Half leaves them the other half.
+- *Smaller least sizes on small members.* A member of 1 GiB would keep its promise, and one that works today would read more from the disk and rebuild graphs that it now keeps. That is a change for the worse for members that never fill both.
+- *To let the caches follow what is free at the start.* Two starts of one member would differ.
+
+**Costs.**
+- **A member without a limit of its own takes the machine for its own.** On a host with other members or other programs it may grow to 38 % of the RAM, where it was some 1.1 GiB and a tenth of the RAM. It needs a limit, or the two settings.
+- More of the database can be in memory twice, in the page cache and in the file cache of the kernel.
+- A build takes half of the processors while it runs, where it took four.
+- The close of the store takes 0.1 to 0.2 s for each GiB of pages in memory. A stop leaves it at least 3 s, so a member with 128 GiB or more, whose drain used up the rest, can end without a clean close. It loses nothing, and its next start applies the commit log.
+- A second function of our own in the copy of `hnsw_rs`.

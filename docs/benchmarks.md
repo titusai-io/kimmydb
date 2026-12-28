@@ -131,6 +131,9 @@ indistinguishable between the three variants at every size. It is not adopted
 are here so that decision can be reopened with a rebuild backlog in hand
 rather than re-measured.
 
+> The saturation at four threads no longer holds: see
+> [the threads of a graph build](#the-threads-of-a-graph-build-0760).
+
 The recall figures themselves — 0.72–0.81 at 4,000 and 0.50–0.58 at 20,000
 *uniform random* 384-dimensional vectors, at the `ef = 50` a `k = 10` search
 uses — are a property of uniform random data at that width, where distances
@@ -155,6 +158,39 @@ synthetic one looks slow, that is where to look first.
 that grows faster than linearly, and a collection queried a handful of times
 between rebuilds never repays it. The break-even column above is the number to
 re-read if that judgement needs revisiting.
+
+### The threads of a graph build (0.76.0)
+
+A build takes half of the processors of the member, and up to four threads where
+there are eight or fewer ([ADR-316](decisions.md#adr-316--vector-builds-and-the-two-caches-follow-the-machine)).
+Measured on 2026-12-27 on a workstation of 8 cores and 16 processors that other
+work used too (a load of 15 to 20), in the release profile: one graph of 10,000
+vectors of 384 dimensions, inserted as a build inserts them. In turns, three of
+them; vectors a second. The last column is the same number of threads, each with a
+graph of its own of 1,500 vectors, which share nothing but the machine:
+
+| Threads | One graph, uniform | One graph, 24 dimensions and noise | A graph for each thread |
+|---:|---:|---:|---:|
+| 1 | 283–312 | 312–383 | 768–1,135 |
+| 2 | 457–608 | 611–750 | 1,279–1,626 |
+| 4 | 959–1,208 | 1,122–1,498 | 2,465–2,973 |
+| 8 | 2,016–2,247 | 2,295–2,447 | 4,250–5,491 |
+| 16 | 2,211–3,167 | 2,483–3,475 | 5,309–7,563 |
+
+Turn by turn, eight threads were 1.6 to 2.1 times as fast as four. Sixteen were
+1.1 to 1.4 times as fast as eight, and separate graphs 1.2 to 1.6 times: the
+machine has eight cores. The saturation at four threads that
+[an earlier measurement](#what-a-resident-graph-costs-and-what-parallel-insertion-would-buy)
+found is not there. That one was made with `hnsw_rs` 0.3.4 and its own
+`parallel_insert`, on another machine. The recall by the number of threads is in
+the decision record. To run both again:
+
+```sh
+cargo test -p kimmy-vector --lib --release -- --ignored --nocapture --exact \
+  index::tests::the_time_of_a_build_by_its_threads
+cargo test -p kimmy-vector --lib --release -- --ignored --nocapture --exact \
+  index::tests::a_graph_by_the_threads_that_built_it
+```
 
 ### The build-cost regression this page caught
 
