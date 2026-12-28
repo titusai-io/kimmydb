@@ -1349,6 +1349,17 @@ async fn start_and_serve(
     // What the values in hand of expressions may take, an account of its own (ADR-314).
     info!(bytes = expressions.bytes, source = %expressions.source, "{}", expressions.describe());
     state.set_aggregate_memory(aggregate_memory);
+    // What one write may take for the merge state of its document (ADR-318), and why.
+    let memory = crate::aggmem::detect_system();
+    let limit_bytes = crate::aggmem::merge_state_share(&memory);
+    info!(
+        limit_bytes,
+        source = %memory.origin,
+        "merge state memory: one write may take {limit_bytes} bytes (a quarter of {}, {} bytes)",
+        memory.origin,
+        memory.bytes
+    );
+    state.engine.set_merge_state_memory(limit_bytes);
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here

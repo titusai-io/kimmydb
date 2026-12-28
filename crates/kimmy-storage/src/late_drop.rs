@@ -1318,7 +1318,7 @@ impl Engine {
                 id: record.id_for_tombstone(),
             }));
         }
-        let joined = crate::field_write::join(self.field_writer(standing)?, None, &state)?;
+        let joined = crate::field_write::join(self.field_writer(standing)?, None, None, state)?;
         // A live record whose state renders dead is not reached by honest histories (a live life beside a delete
         // after the drop was made after that delete, so it is after the drop and stays alive), but a peer's or a
         // damaged store's state can, and the sweep must neither stop nor miscount on it: it becomes a tombstone.

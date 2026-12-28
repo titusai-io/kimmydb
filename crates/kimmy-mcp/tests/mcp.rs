@@ -2093,6 +2093,44 @@ async fn the_size_caps_hold_over_mcp() {
     assert_eq!(found["count"], 4, "{found}");
 }
 
+/// The write tools refuse a document whose merge state would take more memory than one write may, as REST does
+/// (ADR-318), and the message says what helps. A delete is taken.
+#[tokio::test]
+async fn the_write_tools_refuse_a_document_whose_merge_state_would_take_too_much_memory() {
+    let server = Server::start().await;
+    let field = kimmy_core::MergePolicy::Field;
+    let c = server.engine.create_collection_with_policy("sales", "wide", field, None).unwrap();
+    server.engine.insert(&c, bson::doc! { "_id": "a" }).unwrap();
+    let root = server.root();
+    let into = |mut arguments: serde_json::Value| {
+        arguments["database"] = json!("sales");
+        arguments["collection"] = json!("wide");
+        arguments
+    };
+    let map: serde_json::Map<_, _> = (0..2_000).map(|i| (format!("f{i}"), json!(1))).collect();
+    let wide = json!({ "_id": "w", "map": map });
+    let set = json!({ "$set": { "map": map } });
+    server.engine.set_merge_state_memory(1_000_000);
+    for (tool, arguments) in [
+        ("insert", json!({ "document": wide })),
+        ("insert_many", json!({ "documents": [{ "_id": "ok" }, wide] })),
+        ("update", json!({ "filter": { "_id": "a" }, "update": set })),
+        ("update", json!({ "filter": { "_id": "a" }, "update": [set] })),
+    ] {
+        let body = server.call(&root, tool, into(arguments)).await;
+        assert_eq!(body["error"]["data"]["error"], "document_too_large", "{tool}: {body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("bytes of this member's memory"), "{tool}: {message}");
+    }
+    let found = server.call_ok(&root, "find", into(json!({}))).await;
+    assert_eq!(found["count"], 1, "nothing of them is stored: {found}");
+
+    server.engine.set_merge_state_memory(100_000_000);
+    server.call_ok(&root, "insert", into(json!({ "document": wide }))).await;
+    server.engine.set_merge_state_memory(1_000_000);
+    server.call_ok(&root, "delete", into(json!({ "filter": { "_id": "w" } }))).await;
+}
+
 // ---------------------------------------------------------------------------
 // The request deadline (ADR-099, ADR-151)
 // ---------------------------------------------------------------------------

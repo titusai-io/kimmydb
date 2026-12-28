@@ -293,6 +293,12 @@ pub fn resolve(limit: Option<usize>, pool: Option<usize>, memory: Memory) -> Res
     }
 }
 
+/// What one write of a document of a `field` collection may take of `memory` for its merge state (ADR-318): a quarter.
+/// One write has the writer at a time, so it is a quarter for all of them.
+pub fn merge_state_share(memory: &Memory) -> usize {
+    usize::try_from(memory.bytes / 4).unwrap_or(usize::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +337,15 @@ mod tests {
 
     fn cgroup_origin(path: &str) -> Origin {
         Origin::Cgroup(path.to_string())
+    }
+
+    /// The share of a write follows the memory, however much there is of it.
+    #[test]
+    fn a_write_may_take_a_quarter_of_the_memory_for_its_merge_state() {
+        let machine = Machine::with_ram(1024);
+        assert_eq!(merge_state_share(&machine.detect()) as u64, 256 * GIB);
+        machine.file(SELF_CGROUP, "0::/\n").file("sys/fs/cgroup/memory.max", "2147483648\n");
+        assert_eq!(merge_state_share(&machine.detect()) as u64, GIB / 2);
     }
 
     #[test]

@@ -168,9 +168,103 @@ pub fn ordered_to_document(level: &[(String, OrderedValue)]) -> Result<Document,
     Ok(d)
 }
 
+// ---- a document written as BSON, element by element ----------------------------------------
+
+/// Begin a document at the end of `out`; [`end_document`] takes what this gives.
+pub(super) fn begin_document(out: &mut Vec<u8>) -> usize {
+    out.extend_from_slice(&[0; 4]);
+    out.len() - 4
+}
+
+/// End the document that began at `start`.
+pub(super) fn end_document(start: usize, out: &mut Vec<u8>) {
+    out.push(0);
+    let len = i32::try_from(out.len() - start).expect("a document is far below 2 GiB");
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// The type and the name of an element that is a document, which follows.
+pub(super) fn put_document_name(name: &str, out: &mut Vec<u8>) {
+    put_name(0x03, name, out);
+}
+
+fn put_name(kind: u8, name: &str, out: &mut Vec<u8>) {
+    out.push(kind);
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+}
+
+/// One element: the bytes that the encoder of [`value_to_bson`]'s value writes. A name is a
+/// segment of a path, which holds no NUL byte. The plain values are written here, and what has
+/// more to it is left to that encoder.
+pub(super) fn put_element(name: &str, v: &Value, out: &mut Vec<u8>) -> Result<(), InvalidValue> {
+    let mut plain = |kind: u8, bytes: &[u8]| {
+        put_name(kind, name, out);
+        out.extend_from_slice(bytes);
+    };
+    match v {
+        Value::Double(d) => plain(0x01, &d.to_le_bytes()),
+        Value::String(s) => {
+            let len = i32::try_from(s.len() + 1).expect("a string is far below 2 GiB");
+            plain(0x02, &len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        Value::ObjectId(b) => plain(0x07, b),
+        Value::Bool(b) => plain(0x08, &[u8::from(*b)]),
+        Value::Date(ms) => plain(0x09, &ms.to_le_bytes()),
+        Value::Null => plain(0x0A, &[]),
+        Value::Int32(n) => plain(0x10, &n.to_le_bytes()),
+        Value::Int64(n) => plain(0x12, &n.to_le_bytes()),
+        Value::Decimal128(b) => plain(0x13, b),
+        Value::Unset
+        | Value::Array(_)
+        | Value::Document(_)
+        | Value::Map
+        | Value::ImplicitMap
+        | Value::Binary { .. }
+        | Value::Timestamp { .. }
+        | Value::Regex { .. } => {
+            let mut one = Document::new();
+            one.insert(name, value_to_bson(v)?);
+            let one = bson::serialize_to_vec(&one)
+                .map_err(|_| InvalidValue::NoBsonForm("a value BSON cannot encode"))?;
+            // without the length of the document and the byte that ends it
+            out.extend_from_slice(&one[4..one.len() - 1]);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is written element by element is what the encoder writes, for every type there is.
+    #[test]
+    fn an_element_is_written_as_the_encoder_writes_it() {
+        let all = all_supported();
+        let mut out = Vec::new();
+        let start = begin_document(&mut out);
+        for (name, v) in &all {
+            put_element(name, &bson_to_value(v).unwrap(), &mut out).unwrap();
+        }
+        end_document(start, &mut out);
+        assert_eq!(out, bson::serialize_to_vec(&all).unwrap());
+
+        // a level inside: its type and name, then the document
+        let mut out = Vec::new();
+        let start = begin_document(&mut out);
+        put_document_name("in", &mut out);
+        let inner = begin_document(&mut out);
+        put_element("x", &Value::Bool(false), &mut out).unwrap();
+        end_document(inner, &mut out);
+        end_document(start, &mut out);
+        assert_eq!(out, bson::serialize_to_vec(&doc! { "in": { "x": false } }).unwrap());
+
+        let nothing = put_element("x", &Value::Unset, &mut Vec::new());
+        assert_eq!(nothing, Err(InvalidValue::NoBsonForm("unset")));
+    }
     use bson::{doc, oid::ObjectId};
 
     fn all_supported() -> Document {

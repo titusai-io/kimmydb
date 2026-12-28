@@ -1198,7 +1198,6 @@ impl Engine {
                 plan.push((key, Planned::Field(FieldTarget::Gone)));
                 continue;
             }
-            let joined = crate::field_write::join(writer, None, &state)?;
             let newest = state
                 .vv
                 .iter()
@@ -1206,6 +1205,7 @@ impl Engine {
                 .max()
                 .expect("a state with a life has a version vector");
             let stamp = Stamp::new(newest.0, newest.1.node, newest.1.epoch);
+            let joined = crate::field_write::join(writer, None, None, state)?;
             let mut record = if joined.alive {
                 DocRecord::live(stamp, joined.body.clone())
             } else {

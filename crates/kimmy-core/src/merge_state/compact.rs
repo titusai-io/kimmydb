@@ -173,8 +173,11 @@
 //! stamp written out when it is the life's, a generation stamp written out when it is the
 //! register's) takes the short one only.
 
+mod skim;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use self::skim::Extent;
 use super::codec::{DecodeError, MAGIC, MAX_VALUE_DEPTH, hash128, put, put_set};
 use super::counter::Num;
 use super::ord::{Cand, FieldOrd, Firsts, Floor, OrdAt};
@@ -228,45 +231,61 @@ const SLOT_ABSORBED_TYPE_BITS: u8 = 0x18;
 
 // ---- writing ---------------------------------------------------------------
 
-/// The two passes of the writer. The first walks the state with `scan` set and records the
-/// writers and lives it mentions (the bytes it writes are thrown away); the second writes the
-/// tables and then the same walk with their indexes. One walk, so the passes cannot disagree.
+/// The two passes of the writer. The first walks the state with `scan` set, records the writers and
+/// lives it mentions, and counts the bytes; the second writes the tables and then the same walk
+/// with their indexes, into a buffer that has the room. One walk, so the passes cannot disagree.
+#[derive(Default)]
 struct W {
     out: Vec<u8>,
     scan: bool,
+    /// The bytes of the first pass, and the indexes into the tables: how long one is, is not known
+    /// before the tables are.
+    counted: usize,
+    indexes: usize,
     seen_writers: BTreeSet<WriterId>,
     seen_lives: BTreeSet<MStamp>,
     writers: BTreeMap<WriterId, usize>,
     lives: BTreeMap<MStamp, usize>,
+    /// An HLC to find again in what is written, and where the second pass wrote it.
+    marked: Option<(Hlc, Vec<usize>)>,
 }
 
 impl W {
     fn scanning() -> Self {
-        Self {
-            out: Vec::new(),
-            scan: true,
-            seen_writers: BTreeSet::new(),
-            seen_lives: BTreeSet::new(),
-            writers: BTreeMap::new(),
-            lives: BTreeMap::new(),
-        }
+        Self { scan: true, ..Self::default() }
     }
 
+    /// Write after `out`, with no table: for what mentions no writer and no life.
+    fn after(out: Vec<u8>) -> Self {
+        Self { out, ..Self::default() }
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        if self.scan {
+            self.counted += bytes.len();
+        } else {
+            self.out.extend_from_slice(bytes);
+        }
+    }
     fn u8(&mut self, v: u8) {
-        self.out.push(v);
+        if self.scan {
+            self.counted += 1;
+        } else {
+            self.out.push(v);
+        }
     }
     fn varint(&mut self, mut v: u128) {
         while v >= 0x80 {
-            self.out.push(v as u8 | 0x80);
+            self.u8(v as u8 | 0x80);
             v >>= 7;
         }
-        self.out.push(v as u8);
+        self.u8(v as u8);
     }
     fn len(&mut self, n: usize) {
         self.varint(n as u128);
     }
     fn i64(&mut self, v: i64) {
-        self.out.extend_from_slice(&v.to_be_bytes());
+        self.raw(&v.to_be_bytes());
     }
     /// A typed counter total: the type byte (see [`num_type`]), then the payload.
     fn total(&mut self, n: &Num) {
@@ -279,12 +298,12 @@ impl W {
         let zigzag = |w: &mut Self, v: i128| w.varint(((v << 1) ^ (v >> 127)) as u128);
         match n {
             Num::Int64(v) | Num::Int32(v) => zigzag(self, *v),
-            Num::Decimal128(b) => self.out.extend_from_slice(b),
+            Num::Decimal128(b) => self.raw(b),
         }
     }
     fn str(&mut self, s: &str) {
         self.len(s.len());
-        self.out.extend_from_slice(s.as_bytes());
+        self.raw(s.as_bytes());
     }
     fn path(&mut self, p: &Path) {
         let mut rest = p.joined();
@@ -309,7 +328,12 @@ impl W {
         }
     }
     fn hlc(&mut self, h: Hlc) {
-        self.out.extend_from_slice(&h.to_bytes());
+        if let (false, Some((marked, at))) = (self.scan, &mut self.marked)
+            && *marked == h
+        {
+            at.push(self.out.len());
+        }
+        self.raw(&h.to_bytes());
     }
     /// The key of an order entry: a path, or the root as a segment count of 0.
     fn ord_at(&mut self, at: &OrdAt) {
@@ -354,6 +378,7 @@ impl W {
     /// A writer: its index in the table (second pass), or noted (first pass).
     fn wid(&mut self, w: &WriterId) {
         if self.scan {
+            self.indexes += 1;
             self.seen_writers.insert(*w);
         } else {
             self.len(self.writers[w]);
@@ -362,6 +387,7 @@ impl W {
     /// A life: its index in the life table (second pass), or noted (first pass).
     fn life(&mut self, l: &MStamp) {
         if self.scan {
+            self.indexes += 1;
             self.seen_lives.insert(*l);
             self.seen_writers.insert(l.writer);
         } else {
@@ -391,7 +417,7 @@ impl W {
             }
             Value::Double(d) => {
                 self.u8(2);
-                self.out.extend_from_slice(&d.to_bits().to_be_bytes());
+                self.raw(&d.to_bits().to_be_bytes());
             }
             Value::String(s) => {
                 self.u8(3);
@@ -419,11 +445,11 @@ impl W {
             }
             Value::Int32(i) => {
                 self.u8(7);
-                self.out.extend_from_slice(&i.to_be_bytes());
+                self.raw(&i.to_be_bytes());
             }
             Value::Decimal128(d) => {
                 self.u8(8);
-                self.out.extend_from_slice(d);
+                self.raw(d);
             }
             Value::Bool(b) => {
                 self.u8(9);
@@ -435,18 +461,18 @@ impl W {
             }
             Value::ObjectId(o) => {
                 self.u8(11);
-                self.out.extend_from_slice(o);
+                self.raw(o);
             }
             Value::Binary { subtype, bytes } => {
                 self.u8(12);
                 self.u8(*subtype);
                 self.len(bytes.len());
-                self.out.extend_from_slice(bytes);
+                self.raw(bytes);
             }
             Value::Timestamp { time, increment } => {
                 self.u8(13);
-                self.out.extend_from_slice(&time.to_be_bytes());
-                self.out.extend_from_slice(&increment.to_be_bytes());
+                self.raw(&time.to_be_bytes());
+                self.raw(&increment.to_be_bytes());
             }
             Value::Regex { pattern, options } => {
                 self.u8(14);
@@ -528,7 +554,7 @@ impl W {
 pub(super) fn loss_value_len(v: &LossValue) -> usize {
     let mut w = W::scanning();
     w.loss_value(v);
-    w.out.len()
+    w.counted
 }
 
 /// The flags byte of a register: see the module documentation.
@@ -539,8 +565,9 @@ const FLAG_SOI: u8 = 4;
 const FLAG_STAMP_IS_LIFE: u8 = 8;
 
 impl MergeState {
-    /// Sections 3 to 10, with the tables of the pass `w` is in.
-    fn write_sections(&self, w: &mut W) {
+    /// Sections 3 to 10, with the tables of the pass `w` is in. Without `records` the section of the
+    /// loss records is written as that of a state that has none.
+    fn write_sections(&self, w: &mut W, records: bool) {
         w.len(self.lives.len());
         for (l, v) in &self.lives {
             w.life(l);
@@ -637,8 +664,8 @@ impl MergeState {
             }
         }
         w.vv(&self.vv);
-        w.len(self.losses.len());
-        for (k, v) in &self.losses {
+        w.len(if records { self.losses.len() } else { 0 });
+        for (k, v) in self.losses.iter().filter(|_| records) {
             w.loss_key(k);
             w.loss_value(v);
         }
@@ -651,43 +678,54 @@ impl MergeState {
         }
     }
 
-    /// The body: both tables, then the sections.
-    fn write_compact_body(&self) -> Vec<u8> {
+    /// The body behind `head`: both tables, then the sections. The places of the HLC `marked` in what is given are
+    /// given with it.
+    fn write_compact_body(
+        &self,
+        head: &[u8],
+        records: bool,
+        marked: Option<Hlc>,
+    ) -> (Vec<u8>, Vec<usize>) {
         let mut scan = W::scanning();
-        self.write_sections(&mut scan);
+        self.write_sections(&mut scan, records);
         let (writers, lives) = (scan.seen_writers, scan.seen_lives);
+        // An index is below the length of its table, so it takes at most what that does.
+        let index = varint_len(writers.len().max(lives.len()));
+        let tables = 2 * index
+            + writers.len() * WriterId::LEN
+            + lives.len() * (Hlc::ZERO.to_bytes().len() + index);
+        let mut out = Vec::with_capacity(head.len() + tables + scan.counted + scan.indexes * index);
+        out.extend_from_slice(head);
         let mut w = W {
-            out: Vec::new(),
-            scan: false,
-            seen_writers: BTreeSet::new(),
-            seen_lives: BTreeSet::new(),
             writers: writers.iter().enumerate().map(|(i, x)| (*x, i)).collect(),
             lives: lives.iter().enumerate().map(|(i, x)| (*x, i)).collect(),
+            marked: marked.map(|hlc| (hlc, Vec::new())),
+            ..W::after(out)
         };
         w.len(writers.len());
         for x in &writers {
-            w.out.extend_from_slice(&x.node.to_bytes());
-            w.out.extend_from_slice(&x.epoch.0);
+            w.raw(&x.node.to_bytes());
+            w.raw(&x.epoch.0);
         }
         w.len(lives.len());
         for l in &lives {
             w.stamp(l);
         }
-        self.write_sections(&mut w);
-        w.out
+        self.write_sections(&mut w, records);
+        (w.out, w.marked.map(|(_, at)| at).unwrap_or_default())
     }
 
     /// The compact body of the state: the model's `canon()` made binary (lives, dead, deletes,
     /// registers, slots, version vector, losses, the order state) behind
     /// its writer and life tables. Mutant memory (`Gen::vv`, `gens`) is not part of it.
     pub fn compact_bytes(&self) -> Vec<u8> {
-        self.write_compact_body()
+        self.write_compact_body(&[], true, None).0
     }
 
     /// Every writer the state mentions: the writer table of the compact form.
     pub fn writers(&self) -> BTreeSet<WriterId> {
         let mut scan = W::scanning();
-        self.write_sections(&mut scan);
+        self.write_sections(&mut scan, true);
         scan.seen_writers
     }
 
@@ -701,12 +739,7 @@ impl MergeState {
     /// of its joins) neither changes the digest nor makes a client's conditional write fail. It is
     /// [`MergeState::compact_hash`] of the state with its `losses` emptied; a state with none is hashed as it is.
     pub fn loss_free_hash(&self) -> [u8; 16] {
-        if self.losses.is_empty() {
-            return self.compact_hash();
-        }
-        let mut bare = self.clone();
-        bare.losses.clear();
-        bare.compact_hash()
+        hash128(&self.write_compact_body(&[], false, None).0)
     }
 
     /// [`MergeState::loss_free_hash`] of an encoded state, read from its bytes **with no decode**: the hash of the
@@ -730,15 +763,19 @@ impl MergeState {
     /// [`MergeState::decode_compact`]: the magic, the format version byte (2 for a state with no loss record; 3 for
     /// one that holds some, followed by the loss-free hash), then [`MergeState::compact_bytes`].
     pub fn encode_compact(&self) -> Vec<u8> {
-        let mut out = Vec::from(MAGIC);
+        self.encode_compact_marking(None).0
+    }
+
+    /// [`MergeState::encode_compact`], and where in it the HLC `marked` is written.
+    pub(super) fn encode_compact_marking(&self, marked: Option<Hlc>) -> (Vec<u8>, Vec<usize>) {
+        let mut head = Vec::from(MAGIC);
         if self.losses.is_empty() {
-            out.push(VERSION);
+            head.push(VERSION);
         } else {
-            out.push(VERSION_WITH_RECORDS);
-            out.extend_from_slice(&self.loss_free_hash());
+            head.push(VERSION_WITH_RECORDS);
+            head.extend_from_slice(&self.loss_free_hash());
         }
-        out.extend_from_slice(&self.write_compact_body());
-        out
+        self.write_compact_body(&head, true, marked)
     }
 
     /// Validate `doc` and collect its borrowed cells for a 1-pass fresh-insert compact encoding,
@@ -848,7 +885,7 @@ impl MergeState {
     /// delete keeps nothing). What a swap's loss record of a `field` collection's cell carries, so two members that cut one cell to equal
     /// bytes hold one record.
     pub fn encode_loss_cell(at: &LossAt, value: Option<&LossValue>) -> Vec<u8> {
-        let mut w = W::scanning();
+        let mut w = W::after(Vec::new());
         match at {
             LossAt::Document => w.u8(0),
             LossAt::Field(p) => {
@@ -888,41 +925,10 @@ impl MergeState {
     /// The inverse of [`MergeState::encode_compact`].
     pub fn decode_compact(bytes: &[u8]) -> Result<MergeState, DecodeError> {
         let mut r = R::new(bytes);
-        if r.take(3)? != MAGIC {
-            return Err(DecodeError::BadHeader);
-        }
-        let version = r.u8()?;
-        if version != VERSION && version != VERSION_WITH_RECORDS {
-            return Err(DecodeError::BadHeader);
-        }
-        let stored_hash =
-            if version == VERSION_WITH_RECORDS { Some(r.arr::<HASH_LEN>()?) } else { None };
+        let version = r.header()?;
+        let stored_hash = r.header_hash;
         r.tables()?;
-        let mut s = MergeState::default();
-        for _ in 0..r.len()? {
-            let l = r.life()?;
-            let mut seen = BTreeSet::new();
-            for _ in 0..r.len()? {
-                put_set(&mut seen, r.stamp()?)?;
-            }
-            let mut order = Vec::new();
-            for _ in 0..r.len()? {
-                order.push(r.path()?);
-            }
-            let kind = match r.u8()? {
-                0 => LifeKind::Insert,
-                1 => LifeKind::Upsert,
-                t => return Err(DecodeError::BadTag(t)),
-            };
-            put(&mut s.lives, l, Life { seen, order, kind })?;
-        }
-        for _ in 0..r.len()? {
-            put_set(&mut s.dead, r.life()?)?;
-        }
-        for _ in 0..r.len()? {
-            let d = r.stamp()?;
-            put(&mut s.deletes, d, r.vv()?)?;
-        }
+        let mut s = r.lives_and_deletes()?;
         let count = r.len()?;
         let mut regs = InOrder::of(count);
         for _ in 0..count {
@@ -961,7 +967,9 @@ impl MergeState {
             regs.put((l, p), Reg { stamp, value, generation, soi })?;
         }
         s.regs = regs.into_map();
-        for _ in 0..r.len()? {
+        let count = r.len()?;
+        let mut slots = InOrder::of(count);
+        for _ in 0..count {
             let l = r.life()?;
             let p = r.path()?;
             let wr = r.wid()?;
@@ -1006,18 +1014,11 @@ impl MergeState {
                 }
                 (wide_at, decimal_at)
             };
-            put(&mut s.slots, (l, p, wr, g), Slot { stamp, total, absorbed, wide_at, decimal_at })?;
+            slots.put((l, p, wr, g), Slot { stamp, total, absorbed, wide_at, decimal_at })?;
         }
+        s.slots = slots.into_map();
         s.vv = r.vv()?;
-        let losses = r.len()?;
-        if losses > MAX_LOSS_CAP {
-            return Err(DecodeError::TooManyLossRecords);
-        }
-        for _ in 0..losses {
-            let k = r.loss_key()?;
-            let v = r.loss_value()?;
-            put(&mut s.losses, k, v)?;
-        }
+        s.losses = r.losses()?;
         // section 10: the count (0 when there is no order state), then the entries
         let count = r.len()?;
         let mut ords = InOrder::of(count);
@@ -1070,6 +1071,8 @@ impl<K: Ord, V> InOrder<K, V> {
 
 struct R<'a> {
     rest: &'a [u8],
+    /// The loss-free hash of a version 3 header.
+    header_hash: Option<[u8; HASH_LEN]>,
     writers: Vec<WriterId>,
     lives: Vec<MStamp>,
     writer_used: Vec<bool>,
@@ -1082,6 +1085,7 @@ impl<'a> R<'a> {
     fn new(rest: &'a [u8]) -> Self {
         R {
             rest,
+            header_hash: None,
             writers: Vec::new(),
             lives: Vec::new(),
             writer_used: Vec::new(),
@@ -1233,6 +1237,61 @@ impl<'a> R<'a> {
         let last = if flags & 1 != 0 { Some(self.cand()?) } else { None };
         let lvl = if flags & 2 != 0 { Some(self.stamp()?) } else { None };
         Ok(FieldOrd { floor, firsts, last, lvl })
+    }
+    /// The magic, the version byte, which is given, and what version 3 has behind it.
+    fn header(&mut self) -> Result<u8, DecodeError> {
+        if self.take(3)? != MAGIC {
+            return Err(DecodeError::BadHeader);
+        }
+        let version = self.u8()?;
+        match version {
+            VERSION => {}
+            VERSION_WITH_RECORDS => self.header_hash = Some(self.arr()?),
+            _ => return Err(DecodeError::BadHeader),
+        }
+        Ok(version)
+    }
+    /// A state of sections 3 to 5: its lives, its dead ones and its deletes.
+    fn lives_and_deletes(&mut self) -> Result<MergeState, DecodeError> {
+        let mut s = MergeState::default();
+        for _ in 0..self.len()? {
+            let l = self.life()?;
+            let mut seen = BTreeSet::new();
+            for _ in 0..self.len()? {
+                put_set(&mut seen, self.stamp()?)?;
+            }
+            let mut order = Vec::new();
+            for _ in 0..self.len()? {
+                order.push(self.path()?);
+            }
+            let kind = match self.u8()? {
+                0 => LifeKind::Insert,
+                1 => LifeKind::Upsert,
+                t => return Err(DecodeError::BadTag(t)),
+            };
+            put(&mut s.lives, l, Life { seen, order, kind })?;
+        }
+        for _ in 0..self.len()? {
+            put_set(&mut s.dead, self.life()?)?;
+        }
+        for _ in 0..self.len()? {
+            let d = self.stamp()?;
+            put(&mut s.deletes, d, self.vv()?)?;
+        }
+        Ok(s)
+    }
+    /// Section 9.
+    fn losses(&mut self) -> Result<BTreeMap<LossKey, LossValue>, DecodeError> {
+        let mut m = BTreeMap::new();
+        let losses = self.len()?;
+        if losses > MAX_LOSS_CAP {
+            return Err(DecodeError::TooManyLossRecords);
+        }
+        for _ in 0..losses {
+            let k = self.loss_key()?;
+            put(&mut m, k, self.loss_value()?)?;
+        }
+        Ok(m)
     }
     /// The writer and life tables (sections 1 and 2), each strictly increasing.
     fn tables(&mut self) -> Result<(), DecodeError> {
@@ -1532,14 +1591,7 @@ impl PreparedFreshInsert<'_> {
     /// be many times what the process holds.
     pub fn encoded_len(&self) -> usize {
         // The values are the document's own, so the scratch is never larger than the largest of them.
-        let mut scratch = W {
-            out: Vec::new(),
-            scan: false,
-            seen_writers: BTreeSet::new(),
-            seen_lives: BTreeSet::new(),
-            writers: BTreeMap::new(),
-            lives: BTreeMap::new(),
-        };
+        let mut scratch = W::after(Vec::new());
         let mut cells = 0;
         for cell in &self.cells {
             // Section 6: the life, the flags, the value, and the empty `seen` of what is no number.
@@ -1577,14 +1629,7 @@ impl PreparedFreshInsert<'_> {
         hlc: Hlc,
         mut hlc_offsets: Option<&mut Vec<u32>>,
     ) -> Vec<u8> {
-        let mut w = W {
-            out: Vec::with_capacity(64 + self.cells.len() * 48),
-            scan: false,
-            seen_writers: BTreeSet::new(),
-            seen_lives: BTreeSet::new(),
-            writers: BTreeMap::new(),
-            lives: BTreeMap::new(),
-        };
+        let mut w = W::after(Vec::with_capacity(64 + self.cells.len() * 48));
         let hlc_bytes = hlc.to_bytes();
         let mut push_hlc = |w: &mut W| {
             if let Some(offsets) = hlc_offsets.as_deref_mut() {
