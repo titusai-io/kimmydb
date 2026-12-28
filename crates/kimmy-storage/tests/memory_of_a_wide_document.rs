@@ -131,6 +131,10 @@ fn said_to_take(e: &Engine, c: &CollectionMeta) -> usize {
 #[test]
 fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
     const MB: usize = 1_000_000;
+    // The check of what each commit records (`capture/equivalence.rs`) has a second store in memory, which is no part of
+    // what a write takes. CI turns it on for every engine of a test build; here only what the server does is counted.
+    // SAFETY: this is the one test of the process, and no other thread is there yet to read the environment.
+    unsafe { std::env::set_var("KIMMY_TEST_CAPTURE_CHECK", "0") };
     let shapes: Vec<(&str, Document)> = vec![
         ("5,000 numbers", numbers(5_000)),
         ("5,000 numbers in a map", doc! { "map": numbers(5_000) }),
