@@ -147,6 +147,25 @@ or unknown operation names).
     filter reads `_id` only, it is evaluated against `documentKey`; otherwise
     the event passes through whenever its operation is included in `operations`.
     Subscribers that do not want deletes omit `delete` from `operations`.
+  - **An event whose filter could not be evaluated is sent without its document.**
+    The filter has `server.request_timeout_secs` for each event, and draws on
+    `aggregate.expression_memory_bytes` for what its expressions have in hand. Where that is not
+    enough, the event may match or not, and it is neither held back nor sent as a match:
+
+```json
+{
+  "operationType": "update",
+  "documentKey": { "_id": 42 },
+  "resumeToken": "…",
+  "clusterTime": "1762300000000.0",
+  "fullDocumentOmitted": true,
+  "omittedReason": "filterNotEvaluated"
+}
+```
+
+    Read the document by its key and decide. The stream goes on with the next event. A filter
+    that has no answer for a document, because an expression in it does not take a value of
+    that type, does not match it. The evaluation ends when the client leaves.
   - **Notification feed, not a materialized view:** a filtered stream announces
     matching events as they arrive. Updating a document so that it stops
     matching the filter does not emit a synthetic leave/delete event.

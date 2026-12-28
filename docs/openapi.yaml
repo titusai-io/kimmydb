@@ -4080,7 +4080,9 @@ paths:
 
         Every event carries `resumeToken` and `clusterTime`. `fullDocument` is
         included only when asked for, and is dropped from an oversized event
-        rather than dropping the event.
+        rather than dropping the event. An event whose `filter` could not be evaluated in the
+        time and memory it has is sent without its document and marked
+        `fullDocumentOmitted`, `omittedReason: filterNotEvaluated`.
 
         OpenAPI cannot describe a WebSocket session, so the frame schema is in
         `components.schemas.ChangeEvent` and this operation documents the
@@ -6227,6 +6229,13 @@ components:
               description: |
                 Only when `full_document` was requested. Dropped from an
                 oversized event — the event still goes.
+            fullDocumentOmitted:
+              type: boolean
+              description: |
+                `true` on an event that is sent although the stream's `filter` could not be
+                evaluated against its document, for want of time or memory
+                (`omittedReason: filterNotEvaluated`): the document may match or not.
+            omittedReason: { enum: [filterNotEvaluated] }
             database:
               type: string
               description: |

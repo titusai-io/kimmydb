@@ -2,21 +2,27 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use kimmy_auth::{Action, Principal};
+use kimmy_core::deadline::{self, Deadline};
 use kimmy_core::{CollectionId, DocId, Hlc, ResumeToken};
+use kimmy_query::budget::NoWait;
 use kimmy_storage::{ChangeEvent, WatchOptions, WatchScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::ApiError;
-use crate::event_filter::{EventFilter, EventTarget, WatchOperations};
+use crate::event_filter::{EventFilter, EventTarget, WatchOperations, mark_not_evaluated};
 use crate::json::{QueryParams, document_to_json};
+use crate::limits::RequestLimits;
 use crate::semantic::{
     BoundedSetCache, ResolvedSemantic, SEMANTIC_MATCH, SemanticInput, SemanticWatchGuard,
     VECTOR_CONFIG_CHANGED, VectorSetKey, decode_vector_entry, render_ws_semantic_match,
@@ -106,6 +112,7 @@ enum StreamScope {
 
 pub async fn watch_collection(
     State(state): State<SharedState>,
+    Extension(limits): Extension<RequestLimits>,
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
     QueryParams(q): QueryParams<CollectionWatchQuery>,
@@ -125,10 +132,7 @@ pub async fn watch_collection(
             "`resume_after` and `cursor_name` are mutually exclusive",
         ));
     }
-    let filter = match &q.filter {
-        Some(raw) => Some(EventFilter::from_json_str(raw)?),
-        None => None,
-    };
+    let filter = StreamFilter::parse(q.filter.as_deref(), limits)?;
     let mut operations = match &q.operations {
         Some(raw) => Some(WatchOperations::parse_csv(raw)?),
         None => None,
@@ -263,6 +267,7 @@ pub async fn watch_collection(
 
 pub async fn watch_database(
     State(state): State<SharedState>,
+    Extension(limits): Extension<RequestLimits>,
     auth: Auth,
     Path(db): Path<String>,
     QueryParams(q): QueryParams<WatchQuery>,
@@ -283,11 +288,21 @@ pub async fn watch_database(
     }
     // A database that does not exist yet is not refused, deliberately: a stream opened before
     // the database is created delivers its first collection's writes once there are any.
-    open_watch(state, upgrade, WatchScope::Database(db), q, StreamScope::Database, operations, None)
+    open_watch(
+        state,
+        limits,
+        upgrade,
+        WatchScope::Database(db),
+        q,
+        StreamScope::Database,
+        operations,
+        None,
+    )
 }
 
 pub async fn watch_cluster(
     State(state): State<SharedState>,
+    Extension(limits): Extension<RequestLimits>,
     auth: Auth,
     QueryParams(q): QueryParams<WatchQuery>,
     upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
@@ -307,6 +322,7 @@ pub async fn watch_cluster(
     }
     open_watch(
         state,
+        limits,
         upgrade,
         WatchScope::Cluster,
         q,
@@ -316,8 +332,10 @@ pub async fn watch_cluster(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_watch(
     state: SharedState,
+    limits: RequestLimits,
     upgrade: WebSocketUpgrade,
     scope: WatchScope,
     q: WatchQuery,
@@ -325,10 +343,7 @@ fn open_watch(
     operations: Option<WatchOperations>,
     semantic: Option<SemanticWatchContext>,
 ) -> Result<Response, ApiError> {
-    let filter = match &q.filter {
-        Some(raw) => Some(EventFilter::from_json_str(raw)?),
-        None => None,
-    };
+    let filter = StreamFilter::parse(q.filter.as_deref(), limits)?;
     let resume_after = match &q.resume_after {
         Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
             kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
@@ -359,7 +374,7 @@ fn open_watch_with(
     from_start: bool,
     full_document: bool,
     stream_scope: StreamScope,
-    filter: Option<EventFilter>,
+    filter: Option<StreamFilter>,
     operations: Option<WatchOperations>,
     semantic: Option<SemanticWatchContext>,
 ) -> Result<Response, ApiError> {
@@ -402,7 +417,7 @@ async fn pump(
     mut stream: kimmy_storage::ChangeStream,
     full_document: bool,
     stream_scope: StreamScope,
-    filter: Option<EventFilter>,
+    filter: Option<StreamFilter>,
     operations: Option<WatchOperations>,
     semantic: Option<SemanticWatchContext>,
 ) {
@@ -757,6 +772,7 @@ async fn pump(
                         }
                     }
                 };
+                let mut not_evaluated = false;
                 if (operations.is_some() || filter.is_some())
                     && let ChangeEvent::Change { entry, token, shown, report } = &event
                 {
@@ -768,13 +784,24 @@ async fn pump(
                         .as_ref()
                         .is_none_or(|ops| ops.contains(classified.operation));
                     let filter_ok = op_ok
-                        && filter.as_ref().is_none_or(|f| {
-                            f.matches_event(&EventTarget {
-                                operation: classified.operation,
-                                doc_id: classified.doc_id.as_deref(),
-                                document: classified.document,
-                            })
-                        });
+                        && match &filter {
+                            None => true,
+                            Some(filter) => {
+                                let target = EventTarget {
+                                    operation: classified.operation,
+                                    doc_id: classified.doc_id.as_deref(),
+                                    document: classified.document,
+                                };
+                                match filter.judge(&mut socket, &state, target).await {
+                                    Judged::Is(matches) => matches,
+                                    Judged::NotEvaluated => {
+                                        not_evaluated = true;
+                                        true
+                                    }
+                                    Judged::ClientLeft => break,
+                                }
+                            }
+                        };
                     if !filter_ok {
                         skipped_since_send += 1;
                         if skipped_since_send >= CHECKPOINT_SKIP_INTERVAL
@@ -813,12 +840,15 @@ async fn pump(
                     {
                         crate::out_replaced_event::render(entry, token)
                     }
-                    _ => render(&event, full_document),
+                    _ => render(&event, full_document && !not_evaluated),
                 };
                 let mut payload = match rendered {
                     Some(p) => p,
                     None => continue,
                 };
+                if not_evaluated {
+                    mark_not_evaluated(&mut payload);
+                }
                 if let Some((db, coll)) = namespace {
                     payload["database"] = json!(db);
                     if let Some(coll) = coll {
@@ -919,7 +949,7 @@ async fn flush_pending_historical(
     socket: &mut WebSocket,
     state: &SharedState,
     ctx: &SemanticWatchContext,
-    filter: Option<&EventFilter>,
+    filter: Option<&StreamFilter>,
     emitted_sets: &mut BoundedSetCache,
     skipped_since_send: &mut usize,
     last_sent: &mut Instant,
@@ -947,7 +977,7 @@ async fn evaluate_and_emit_semantic(
     socket: &mut WebSocket,
     state: &SharedState,
     ctx: &SemanticWatchContext,
-    filter: Option<&EventFilter>,
+    filter: Option<&StreamFilter>,
     emitted_sets: &mut BoundedSetCache,
     skipped_since_send: &mut usize,
     last_sent: &mut Instant,
@@ -983,13 +1013,21 @@ async fn evaluate_and_emit_semantic(
             .await;
         }
     };
-    if let Some(filter) = filter
-        && !filter.matches_event(&EventTarget {
-            operation: SEMANTIC_MATCH,
-            doc_id: Some(&matched.source),
-            document: Some(&parent_doc),
-        })
-    {
+    let judged = match filter {
+        None => Judged::Is(true),
+        Some(filter) => {
+            let target = EventTarget {
+                operation: SEMANTIC_MATCH,
+                doc_id: Some(&matched.source),
+                document: Some(&parent_doc),
+            };
+            filter.judge(socket, state, target).await
+        }
+    };
+    if matches!(judged, Judged::ClientLeft) {
+        return false;
+    }
+    if matches!(judged, Judged::Is(false)) {
         emitted_sets.insert(set_key.clone());
         return record_skipped_or_checkpoint(
             socket,
@@ -1001,14 +1039,137 @@ async fn evaluate_and_emit_semantic(
         .await;
     }
     emitted_sets.insert(set_key.clone());
-    let payload =
+    let mut payload =
         render_ws_semantic_match(&ctx.db, &ctx.coll, &matched, &parent_doc, token, cluster_time);
+    if matches!(judged, Judged::NotEvaluated) {
+        mark_not_evaluated(&mut payload);
+    }
     if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
         return false;
     }
     *skipped_since_send = 0;
     *last_sent = Instant::now();
     true
+}
+
+/// The filter of one stream, and how long it may take over one event.
+struct StreamFilter {
+    filter: EventFilter,
+    /// What a request may take (`server.request_timeout_secs`): a `find` that asks the same of the
+    /// same document has as long.
+    time: Duration,
+}
+
+/// What a filter says of an event.
+#[derive(Clone, Copy)]
+enum Judged {
+    Is(bool),
+    /// It took all the time or the memory there is for one evaluation: the event is sent and says
+    /// so ([`mark_not_evaluated`]).
+    NotEvaluated,
+    /// The client went while the filter was being evaluated, which has been told to end.
+    ClientLeft,
+}
+
+/// How long a filter is evaluated on the worker the stream is served by, which other requests need:
+/// the time a loop may take between two looks at the clock. Nearly every filter is done in a
+/// thousandth of it; one that is not begins again on a thread of its own.
+const JUDGED_ON_THE_WORKER: Duration = kimmy_core::deadline::SLOW;
+
+impl StreamFilter {
+    fn parse(raw: Option<&str>, limits: RequestLimits) -> Result<Option<Self>, ApiError> {
+        let Some(raw) = raw else { return Ok(None) };
+        let filter = EventFilter::from_json_str(raw)?;
+        Ok(Some(StreamFilter { filter, time: limits.request_timeout }))
+    }
+
+    /// Whether the event matches. The client is listened to meanwhile.
+    async fn judge(
+        &self,
+        socket: &mut WebSocket,
+        state: &SharedState,
+        target: EventTarget<'_>,
+    ) -> Judged {
+        let at_once = {
+            let _deadline = Deadline::scope(Some(JUDGED_ON_THE_WORKER));
+            let _memory = state.aggregate_memory().expressions().scope();
+            let _no_wait = NoWait::now();
+            self.filter.matches_event(&target)
+        };
+        match at_once {
+            Ok(matches) => return Judged::Is(matches),
+            Err(kimmy_core::Error::DeadlineExceeded | kimmy_core::Error::MemoryBusy { .. }) => {}
+            Err(err) => return not_evaluated(&target, &err),
+        }
+        // Dropped when the client leaves and when the stream ends, whichever way.
+        let unwanted = SetOnDrop(Arc::new(AtomicBool::new(false)));
+        let judged = tokio::select! {
+            biased;
+            judged = self.judge_apart(state, &target, Arc::clone(&unwanted.0)) => judged,
+            () = client_leaves(socket) => return Judged::ClientLeft,
+        };
+        match judged {
+            Ok(matches) => Judged::Is(matches),
+            Err(err) => not_evaluated(&target, &err),
+        }
+    }
+
+    /// The evaluation on a blocking thread, one of as many as walk collections at a time, until
+    /// `unwanted` is set.
+    async fn judge_apart(
+        &self,
+        state: &SharedState,
+        target: &EventTarget<'_>,
+        unwanted: Arc<AtomicBool>,
+    ) -> kimmy_core::Result<bool> {
+        let ended = |what: &str| kimmy_core::Error::Internal(what.to_string());
+        let permit = Arc::clone(&state.walk_permits).acquire_owned().await;
+        let permit = permit.map_err(|_| ended("the walks of this node are closed"))?;
+        let (filter, time, state) = (self.filter.clone(), self.time, Arc::clone(state));
+        let operation = target.operation.to_string();
+        let (doc_id, document) = (target.doc_id.cloned(), target.document.cloned());
+        let evaluation = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _deadline = Deadline::scope(Some(time));
+            let _unwanted = deadline::end_when(unwanted);
+            let _memory = state.aggregate_memory().expressions().scope();
+            filter.matches_event(&EventTarget {
+                operation: &operation,
+                doc_id: doc_id.as_ref(),
+                document: document.as_ref(),
+            })
+        });
+        evaluation.await.unwrap_or_else(|_| Err(ended("the evaluation of a filter ended")))
+    }
+}
+
+/// Sets its flag when it is dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn not_evaluated(target: &EventTarget<'_>, err: &kimmy_core::Error) -> Judged {
+    warn!(
+        operation = target.operation,
+        error = %err,
+        "a change stream's filter could not be evaluated for an event; the event is sent without \
+         its document"
+    );
+    Judged::NotEvaluated
+}
+
+/// Returns when the client has closed the stream or is gone.
+async fn client_leaves(socket: &mut WebSocket) {
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+            Some(Ok(_)) => {}
+        }
+    }
 }
 
 /// What a database- or cluster-scoped stream names an event's collection by.

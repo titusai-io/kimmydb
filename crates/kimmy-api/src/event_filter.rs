@@ -78,39 +78,55 @@ impl EventFilter {
     }
 
     /// Evaluate this filter against one change event using leaderless-safe semantics.
-    pub fn matches_event(&self, target: &EventTarget<'_>) -> bool {
+    ///
+    /// A document the filter has no answer for (a type an operator cannot take) does not match,
+    /// as it would not in a `find` that asked about that document alone. An error is one that
+    /// says nothing about the document: the time or the memory the evaluation was given, or a
+    /// size limit, ended it. **The event is then not to be left out**: it is sent without its
+    /// document and marked ([`mark_not_evaluated`]), and the subscriber reads the document.
+    pub fn matches_event(&self, target: &EventTarget<'_>) -> kimmy_core::Result<bool> {
         if let Some(doc) = target.document {
-            return match filter::matches(&self.filter, doc) {
-                Ok(matched) => matched,
-                Err(err) => {
-                    debug!(
-                        operation = target.operation,
-                        error = %err,
-                        "subscription filter could not be evaluated against event document; skipping event"
-                    );
-                    false
-                }
-            };
+            return self.answer(target, doc);
         }
         if self.reads_only_id
             && let Some(id) = target.doc_id
         {
             let key_doc = doc! { "_id": id.to_bson() };
-            return match filter::matches(&self.filter, &key_doc) {
-                Ok(matched) => matched,
-                Err(err) => {
-                    debug!(
-                        operation = target.operation,
-                        error = %err,
-                        "subscription filter could not be evaluated against documentKey; skipping event"
-                    );
-                    false
-                }
-            };
+            return self.answer(target, &key_doc);
         }
         // No document (delete, ended-life bare event, or non-document event) and the filter
         // depends on fields beyond `_id`: pass through without fabricating a pre-image.
-        true
+        Ok(true)
+    }
+
+    fn answer(&self, target: &EventTarget<'_>, doc: &Document) -> kimmy_core::Result<bool> {
+        filter::matches(&self.filter, doc).or_else(|err| {
+            if !err.is_deferrable() {
+                return Err(err);
+            }
+            debug!(
+                operation = target.operation,
+                error = %err,
+                "subscription filter has no answer for an event's document; the event does not match"
+            );
+            Ok(false)
+        })
+    }
+}
+
+/// The `omittedReason` of an event whose filter could not be evaluated ([`mark_not_evaluated`]).
+pub const FILTER_NOT_EVALUATED: &str = "filterNotEvaluated";
+
+/// Make `payload` the event of a document that the subscription's filter could not be evaluated
+/// against: the document comes off, as it does from an event that is too large, and the event says
+/// why. The event is not left out, which would lose a change that may match, and does not carry a
+/// document that may not.
+pub fn mark_not_evaluated(payload: &mut Value) {
+    if let Some(event) = payload.as_object_mut() {
+        event.remove("fullDocument");
+        event.remove("document");
+        event.insert("fullDocumentOmitted".into(), true.into());
+        event.insert("omittedReason".into(), FILTER_NOT_EVALUATED.into());
     }
 }
 
@@ -186,22 +202,34 @@ mod tests {
         let id1 = DocId::Int64(1);
         let id2 = DocId::Int64(2);
 
-        assert!(filter.matches_event(&EventTarget {
-            operation: "insert",
-            doc_id: Some(&id1),
-            document: Some(&paid),
-        }));
-        assert!(!filter.matches_event(&EventTarget {
-            operation: "insert",
-            doc_id: Some(&id2),
-            document: Some(&pending),
-        }));
+        assert!(
+            filter
+                .matches_event(&EventTarget {
+                    operation: "insert",
+                    doc_id: Some(&id1),
+                    document: Some(&paid),
+                })
+                .unwrap()
+        );
+        assert!(
+            !filter
+                .matches_event(&EventTarget {
+                    operation: "insert",
+                    doc_id: Some(&id2),
+                    document: Some(&pending),
+                })
+                .unwrap()
+        );
         // Delete carries no pre-image: non-_id filter passes delete through.
-        assert!(filter.matches_event(&EventTarget {
-            operation: "delete",
-            doc_id: Some(&id2),
-            document: None,
-        }));
+        assert!(
+            filter
+                .matches_event(&EventTarget {
+                    operation: "delete",
+                    doc_id: Some(&id2),
+                    document: None,
+                })
+                .unwrap()
+        );
     }
 
     #[test]
@@ -211,32 +239,52 @@ mod tests {
 
         let id1 = DocId::Int64(1);
         let id2 = DocId::Int64(2);
-        assert!(filter.matches_event(&EventTarget {
-            operation: "delete",
-            doc_id: Some(&id1),
-            document: None,
-        }));
-        assert!(!filter.matches_event(&EventTarget {
-            operation: "delete",
-            doc_id: Some(&id2),
-            document: None,
-        }));
+        assert!(
+            filter
+                .matches_event(&EventTarget {
+                    operation: "delete",
+                    doc_id: Some(&id1),
+                    document: None,
+                })
+                .unwrap()
+        );
+        assert!(
+            !filter
+                .matches_event(&EventTarget {
+                    operation: "delete",
+                    doc_id: Some(&id2),
+                    document: None,
+                })
+                .unwrap()
+        );
         // Ended-life bare insert without document uses the same documentKey check.
-        assert!(!filter.matches_event(&EventTarget {
-            operation: "insert",
-            doc_id: Some(&id2),
-            document: None,
-        }));
-        assert!(filter.matches_event(&EventTarget {
-            operation: "outReplaced",
-            doc_id: Some(&id1),
-            document: None,
-        }));
-        assert!(!filter.matches_event(&EventTarget {
-            operation: "outReplaced",
-            doc_id: Some(&id2),
-            document: None,
-        }));
+        assert!(
+            !filter
+                .matches_event(&EventTarget {
+                    operation: "insert",
+                    doc_id: Some(&id2),
+                    document: None,
+                })
+                .unwrap()
+        );
+        assert!(
+            filter
+                .matches_event(&EventTarget {
+                    operation: "outReplaced",
+                    doc_id: Some(&id1),
+                    document: None,
+                })
+                .unwrap()
+        );
+        assert!(
+            !filter
+                .matches_event(&EventTarget {
+                    operation: "outReplaced",
+                    doc_id: Some(&id2),
+                    document: None,
+                })
+                .unwrap()
+        );
     }
 
     #[test]
@@ -250,16 +298,24 @@ mod tests {
         let id1 = DocId::Int64(1);
         let id2 = DocId::Int64(2);
 
-        assert!(!filter.matches_event(&EventTarget {
-            operation: "insert",
-            doc_id: Some(&id1),
-            document: Some(&bad_doc),
-        }));
-        assert!(filter.matches_event(&EventTarget {
-            operation: "insert",
-            doc_id: Some(&id2),
-            document: Some(&good_doc),
-        }));
+        assert!(
+            !filter
+                .matches_event(&EventTarget {
+                    operation: "insert",
+                    doc_id: Some(&id1),
+                    document: Some(&bad_doc),
+                })
+                .unwrap()
+        );
+        assert!(
+            filter
+                .matches_event(&EventTarget {
+                    operation: "insert",
+                    doc_id: Some(&id2),
+                    document: Some(&good_doc),
+                })
+                .unwrap()
+        );
     }
 
     #[test]
