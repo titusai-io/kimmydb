@@ -34263,10 +34263,21 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 **What is being packed counts from the start.** A search that finds no graph reads every vector, and packs them on the way so that the next search has them in memory ([ADR-294](#adr-294--vector-fast-path-generation-pinned-packed-f32-cache-zero-copy-in-ram-hnsw-re-scoring-bounded-parallel-build-and-bulk-byo-vector-ingest)). Each search did that for itself, up to half of `vector.index_cache.max_bytes`, and only the copy that was kept was counted. Half was 256 MiB on every machine. It would be a sixteenth of the memory now, and 16 searches at once could hold all of it. So the budget itself is the bound, for what is resident and what is being made together:
 
 - **One search at a time packs a collection.** The others scan as they would have. None waits for another, and all answer the same.
-- **It takes room for the whole copy before it allocates anything**, by the number of records and their width, in one step from what the graphs and all other copies leave of the budget. The buffers are as long as that and do not grow; keys that are longer than was planned need room of their own first. A copy that no search is reading is evicted for it, a graph never. Without room the search scans without packing. A copy still takes no more than half of the budget.
+- **It takes room for the whole copy before it allocates anything**, by the number of records and their width, in one step from what the graphs and all other copies leave of the budget. The buffers are as long as that and do not grow; keys that are longer than was planned need room of their own first. The copies of other collections can be evicted for it, as said below, a graph never. Without room the search scans without packing. A copy still takes no more than half of the budget.
 - **The room goes back with the copy**, also where the search ends by its deadline, an error or a panic. An evicted copy counts until the last search that reads it is done.
 - **A graph goes first.** One that comes in while a copy is being packed, with no room for both, ends the packing at the next vector.
 - **A graph that is read from its snapshot counts before it is read.** The searches do that, so many collections searched at once after a start would each hold a graph beside the budget. While those being read leave no room, a search is answered by a scan, and a later one looks again. One is always read, however large.
+
+**Which copy makes way, where not all fit.** An evicted copy answers nobody while the next one is packed, because its memory has to be there first. If every search could evict one, each would take what the next one needs, and hardly any would be answered from a copy. So a copy goes for that of another collection, the least recently searched first, only if
+
+- **no search is reading it.** Its memory would not come back at once.
+- **it is not in use, or its collection has had room for eight times as long as it takes to pack.** In use means searched within the time that packing it took. So copies in use make way for each other for a ninth of the time at most. The eight times end by the clock, however often the copy is searched, or packed anew after a write. So a new collection gets its copy with one of its searches after that.
+
+A copy that is read at every moment, without any pause, is never found unread. It stays until a write or a graph comes, and is the one that earns its room the most.
+
+**A collection that is packed for nothing evicts nobody.** A copy is not kept when a write comes in while it is made, nor when the scan ends at its deadline. A collection that is written to more often than its scan takes would evict the others for a copy that never comes, with each search. So after one that was for nothing, its searches pack into free room only. And they leave that too from when a search of another collection finds none, or they would hold it for ever. The first scan that is whole and without a write ends all this.
+
+**For a graph, a copy goes before a graph does**, whether or not it is in use. A graph goes only where the graphs alone leave no room for the new one, and what is left then may be enough for copies to stay.
 
 With `max_bytes = 0` nothing bounds the sum, and still one search packs a collection at a time. A graph that is being *built* stands beside the budget until it is installed, as before: that is bounded by `build_concurrency`, and the sum below leaves room for one.
 
@@ -34332,6 +34343,16 @@ With 1.75 million documents, more than 4 GiB of pages hold, so that every read e
 
 A single search takes less too, because its buffers no longer grow by copying. With 0.75.0's bound of 512 MiB the same 16 searches took the member to 6.6 and 6.9 GiB.
 
+**Measured: copies that do not all fit.** Three collections of 8,000 vectors of 1,536 dimensions with the metric `dot`, a bound with room for two copies, eight clients that search one of them at random for 20 s, one turn each, on a workstation that other work used too. The middle column takes the room before the scan as now, but every search that packs may evict. Median time of a search, for each of the three collections:
+
+| | 0.75.0 | Every search may evict | As decided |
+|---|---:|---:|---:|
+| Reads only | 17, 18, 18 ms | 117, 113, 113 ms | 16, 14, 18 ms |
+| Searches a second | 78 | 85 | 135 |
+| A write to the first collection every 0.1 s | 217, 13, 13 ms | 150, 123, 122 ms | 146, 12, 13 ms |
+| Searches a second | 97 | 70 | 134 |
+| Only the first collection, a write to it every 0.25 s on average | 22 ms | 19 ms | 16 ms |
+
 **Measured: refused threads.** A member whose unit had room for two more threads was asked for a graph of 5,000 vectors of 1,536 dimensions, which wants eight. Before, that ended the process. Now two threads built it in 13 s, and replaced it twice.
 
 **Alternatives rejected.**
@@ -34347,6 +34368,7 @@ A single search takes less too, because its buffers no longer grow by copying. W
 - A build takes half of the processors while it runs, where it took four.
 - The close of the store takes 0.1 to 0.2 s for each GiB of pages in memory. A stop leaves it at least 3 s, so a member with 128 GiB or more, whose drain used up the rest, can end without a clean close. It loses nothing, and its next start applies the commit log. The end of the process comes after that, some 5 s for 16 GiB, within the same grace period of a container.
 - A copy keeps the room it was planned with, up to 72 bytes a vector more than it needs.
-- A search that evicts the copies of other collections and then ends at its deadline has evicted them for nothing.
+- A search that evicts the copies of other collections, and sees a write or ends at its deadline, has evicted them for nothing: once, until a scan of its collection was whole and without a write.
+- Where not all copies fit, a collection without one waits for up to eight times as long as it takes to pack one, and is answered by scans meanwhile.
 - A unit with `MemoryHigh=` and no `MemoryMax=` gets smaller limits for aggregations than before.
 - A second function of our own in the copy of `hnsw_rs`, and its drop of a graph is ours too.

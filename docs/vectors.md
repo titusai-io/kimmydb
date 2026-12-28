@@ -1007,7 +1007,10 @@ in RAM with zero staleness and hydrate only the winning `<= k` rows
 ([ADR-294](decisions.md)). One search at a time packs a collection, and only
 when the budget has room for the whole buffer, which it takes before the first
 vector is read; the other searches scan as they would without it, and none
-waits ([ADR-316](decisions.md)). The lexical half of hybrid search is ranked the same
+waits. Where the buffers of all collections do not fit, one that is in use stays
+for eight times as long as it took to pack before another takes its place, and
+none makes way for a collection that was last written to while it was packed
+([ADR-316](decisions.md)). The lexical half of hybrid search is ranked the same
 way. Ties on score are broken by the chunk's key, so equal scores come back in
 a stable order.
 
@@ -1034,7 +1037,7 @@ every request rather than being rebuilt per query.
 | Staleness detection | a per-collection generation counter | Counting vectors would be O(n) per query, and a count cannot see a delete-then-add that leaves the total unchanged. A counter is exact and free |
 | Rebuild interval | 30 s | Rebuilding per write would rebuild continuously under load, and each rebuild is O(n log n) |
 | Build failure | fall back to exact | An optimisation that cannot be built must not fail a query |
-| Memory budget | an eighth of the member's memory, at least 512 MiB, across collections | `vector.index_cache.max_bytes`. Packed vectors and then the least recently searched graphs are evicted when a new one would exceed it; a graph larger than the whole budget is held anyway, once, with a warning |
+| Memory budget | an eighth of the member's memory, at least 512 MiB, across collections | `vector.index_cache.max_bytes`. When a new graph would exceed it, packed vectors go first, and the least recently searched graphs only where that is not enough; a graph larger than the whole budget is held anyway, once, with a warning |
 
 The "too small" verdict is cached under the same rule as the graph. The count
 behind it is O(n), so recomputing it per query would make the check that exists
@@ -1117,12 +1120,13 @@ alone suggests, which is why a budget was needed at all.
 use and at least 512 MiB; `0` lifts the bound; [Operations](operations.md#the-two-caches)) bounds
 the total across collections, covering both resident HNSW graphs and
 generation-pinned packed `f32` exact-scan caches. When installing a graph would
-exceed it, least recently used packed caches are evicted first, then least
-recently *searched* graphs; a single packed cache is capped at half the budget
-and is evicted automatically when an HNSW graph installs for the same
-collection. A collection's rebuild is charged its new size, not both. A single
-graph larger than the whole budget
-is still installed, once every other graph has gone, and warned about once —
+exceed it, the least recently *searched* graphs go where the graphs alone leave
+no room for it, and then the least recently used packed caches until all of it
+fits, so no graph goes where a packed cache is enough; a single packed cache is
+capped at half the budget and is evicted automatically when an HNSW graph
+installs for the same collection. A collection's rebuild is charged its new
+size, not both. A single graph larger than the whole budget is still installed,
+once every other graph has gone, and warned about once —
 **a search is never refused over a memory policy**, and refusing would only
 turn that collection's searches into exact scans. An evicted collection's next
 search comes back through its snapshot when there is one, and rebuilds
@@ -1254,7 +1258,7 @@ The exact path is the oracle for everything approximate:
 | A snapshot cannot take the node down | 39 spoilings of a snapshot's two files are refused before the library reads them, a vector too large to square among them; the three the library answers by ending the process are run in child processes, which the library alone ends and the cache survives, rebuilding |
 | Dispatch does not change results | `the_approximate_path_agrees_with_the_exact_one` asserts both paths return the same nearest neighbour with a **byte-identical score** |
 | No search waits for a build | A build of one collection is parked and a search of it, and of another, is answered at once, by exact scan; two searches on an unbuilt collection produce exactly one build; a search arriving mid-rebuild is served the previous graph; at most two exact scans of one collection run at once, a third waiting only to its deadline; a scan holds its turn while it reads and stops at its deadline; a build that panics costs that build, not the builder; a stop during a save finds the store free, and one during the bridge's pass ends the build; a write between adopting a snapshot and judging it is not lost; a drop or a reconfiguration fences a queued build; the API's first search of a collection is answered by scan and the next by the graph built behind it, and searches waiting for a turn hold no thread |
-| The budget evicts least recently searched first, and never refuses | Three graphs under a budget for two: the untouched one goes, and comes back rebuilt on its next search; a graph larger than the whole budget still loads; a rebuild is charged once; `0` evicts nothing |
+| The budget evicts least recently searched first, and never refuses | Three graphs under a budget for two: the untouched one goes, and comes back rebuilt on its next search; a graph larger than the whole budget still loads; a rebuild is charged once; `0` evicts nothing; among packed vectors, a copy in use stays for a time and then makes way however often it is searched, and none goes for a collection that was packed for nothing |
 | Dropping the data drops the graph | A collection drop, a database drop and a drop arriving by replication each leave the cache without the graph and the snapshot directory gone; a drop re-delivered after the name was created again leaves the live graph alone |
 | A snapshot cannot outlive the collection it describes | A collection dropped and recreated under the same name derives the same id and the same snapshot path; the graph records the incarnation it was built for and is refused when that does not match, and a sweep — at startup, and whenever the change-feed consumer falls behind — removes snapshots for collections the node no longer holds and any a previous collection of the same name left behind; the startup sweep also removes the staging directories of builds a previous process did not finish |
 | Re-embedding is idempotent | Replaying an oplog entry after vectors exist at that HLC is a no-op |

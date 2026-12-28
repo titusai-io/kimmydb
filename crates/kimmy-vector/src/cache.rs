@@ -249,6 +249,12 @@ pub(crate) struct Packing<'a> {
     collection: CollectionId,
     /// [`Entries::epoch`] before the scan.
     epoch: u64,
+    since: Instant,
+    /// Whether this turn is for a copy at all, and whether others may be evicted for it: [`Entries::for_nothing`].
+    packs: bool,
+    evicts: bool,
+    /// The scan came to its end, and no write came in meanwhile.
+    whole: bool,
 }
 
 impl Packing<'_> {
@@ -257,17 +263,24 @@ impl Packing<'_> {
         Room::for_a_copy(&self.cache.budget)
     }
 
-    /// Take `bytes` more into `room`, evicting copies that no search reads where that makes it possible. Never a graph, and
-    /// never more than half of the budget for one collection.
+    /// Take `bytes` more into `room`, evicting copies that may go ([`PackedEntry::may_go`]) where that makes it possible.
+    /// Never a graph, and never more than half of the budget for one collection.
     pub(crate) fn take(&self, room: &mut Room, bytes: usize) -> bool {
-        if room.bytes().saturating_add(bytes) > self.cache.budget.max() / 2 {
+        if !self.packs || room.bytes().saturating_add(bytes) > self.cache.budget.max() / 2 {
             return false;
         }
-        if !room.take(bytes) {
-            self.cache.evict_idle_copies(bytes);
-            return room.take(bytes);
+        if room.take(bytes) {
+            return true;
         }
-        true
+        if !self.evicts {
+            return false;
+        }
+        self.cache.evict_copies(bytes);
+        if room.take(bytes) {
+            return true;
+        }
+        self.cache.entries.lock().refused = Some(Instant::now());
+        false
     }
 
     /// Whether the copy has to go because a graph came in and there is no room for both.
@@ -278,7 +291,13 @@ impl Packing<'_> {
 
 impl Drop for Packing<'_> {
     fn drop(&mut self) {
-        self.cache.entries.lock().packing.remove(&self.collection);
+        let mut entries = self.cache.entries.lock();
+        entries.packing.remove(&self.collection);
+        if self.whole {
+            entries.for_nothing.remove(&self.collection);
+        } else {
+            entries.for_nothing.entry(self.collection).or_insert(self.since);
+        }
     }
 }
 
@@ -287,6 +306,26 @@ impl Drop for Packing<'_> {
 struct PackedEntry {
     vectors: Arc<PackedVectors>,
     last_used: Instant,
+    /// How long it took to pack it.
+    took: Duration,
+}
+
+/// A copy in use stays for so many times as long as it took to pack it. While another one is packed in its place, neither
+/// answers: that is a ninth of the time at most.
+const STAYS: u32 = 8;
+
+impl PackedEntry {
+    /// Whether it may be evicted for the copy of another collection, where its own has had room `since` then.
+    ///
+    /// Not while a search reads it: its memory would not come back now. And not while it is in use and new: where not all the
+    /// copies fit, each search would else evict the one that the next search needs, and hardly any would be answered from a
+    /// copy. In use is searched within the time that packing takes, which is for how long it would be missed. New ends by the
+    /// clock, however often it is searched or packed anew, so the others get their turn.
+    fn may_go(&self, since: Instant) -> bool {
+        Arc::strong_count(&self.vectors) == 1
+            && (self.last_used.elapsed() >= self.took
+                || since.elapsed() >= self.took.saturating_mul(STAYS))
+    }
 }
 
 /// Everything under the one short lock.
@@ -299,6 +338,20 @@ struct Entries {
     packed: HashMap<CollectionId, PackedEntry>,
     /// The collections that a search is packing now ([`Packing`]).
     packing: HashSet<CollectionId>,
+    /// Since when a collection has room for a copy. A write makes the copy out of date and the next search packs another one:
+    /// that is no new turn, or a collection that is written to now and then would keep its room for ever. It ends when the
+    /// copy is evicted.
+    since: HashMap<CollectionId, Instant>,
+    /// The collections whose last turn was for nothing, and when the first one of those turns began: a write came in during
+    /// the scan, or the scan did not come to its end. Under steady writes, or with a deadline that is too short, the next
+    /// turn would be for nothing too. So no other copy is evicted for it. It packs into free room, but not once a search has
+    /// found none ([`Self::refused`]), or it would hold that room for ever. A whole scan without a write ends all that.
+    ///
+    /// A forget leaves this and `since`: they cost a new collection of that name a scan or its first stay, and there are no
+    /// more of them than of `epochs`.
+    for_nothing: HashMap<CollectionId, Instant>,
+    /// When a search last found no room for a copy, other than those that may only use free room.
+    refused: Option<Instant>,
     /// Collections already warned about outgrowing the whole budget alone, so
     /// a collection that is rebuilt every staleness window warns once.
     warned: HashSet<CollectionId>,
@@ -1059,7 +1112,9 @@ impl Shared {
             // It answers no more, so it makes way before the next one is packed.
             self.forget_copy(shadow.id, packed);
         }
-        let packing = allowed.is_none().then(|| self.turn_to_pack(shadow, query.len())).flatten();
+        let mut packing =
+            allowed.is_none().then(|| self.turn_to_pack(shadow, query.len())).flatten();
+        let before = engine.vector_generation(shadow.id);
         let (hits, packed) = crate::search::vector_search_and_pack_until(
             engine,
             shadow,
@@ -1069,8 +1124,11 @@ impl Shared {
             deadline,
             packing.as_ref(),
         )?;
-        if let (Some(packing), Some(packed)) = (&packing, packed) {
-            self.install_packed(shadow, packed, packing.epoch);
+        if let Some(packing) = &mut packing {
+            packing.whole = engine.vector_generation(shadow.id) == before;
+            if let Some(packed) = packed {
+                self.install_packed(shadow, packed, packing);
+            }
         }
         Ok((hits, false))
     }
@@ -1085,20 +1143,28 @@ impl Shared {
         if served || !entries.packing.insert(shadow.id) {
             return None;
         }
-        let epoch = entries.epoch(shadow.id);
-        Some(Packing { cache: self, collection: shadow.id, epoch })
+        let for_nothing = entries.for_nothing.get(&shadow.id).copied();
+        Some(Packing {
+            cache: self,
+            collection: shadow.id,
+            epoch: entries.epoch(shadow.id),
+            since: Instant::now(),
+            packs: for_nothing.is_none_or(|first| entries.refused.is_none_or(|at| at < first)),
+            evicts: for_nothing.is_none(),
+            whole: false,
+        })
     }
 
-    /// Evict packed copies, least recently used first, until `bytes` more fit. Only those that no search is reading: only
-    /// they give their memory back now. None at all when that would not be enough.
-    fn evict_idle_copies(&self, bytes: usize) {
+    /// Evict packed copies that may go, least recently used first, until `bytes` more fit. None at all when that would not
+    /// be enough.
+    fn evict_copies(&self, bytes: usize) {
         let mut entries = self.entries.lock();
         let missing = self.budget.held().saturating_add(bytes).saturating_sub(self.budget.max());
         // A copy is lent out under this lock only, so one that the map alone holds stays so.
         let mut idle: Vec<(Instant, CollectionId, usize)> = entries
             .packed
             .iter()
-            .filter(|(_, p)| Arc::strong_count(&p.vectors) == 1)
+            .filter(|(id, p)| p.may_go(entries.since[id]))
             .map(|(id, p)| (p.last_used, *id, p.vectors.bytes()))
             .collect();
         if idle.iter().map(|(.., bytes)| bytes).sum::<usize>() < missing {
@@ -1112,6 +1178,7 @@ impl Shared {
             }
             freed += bytes;
             evicted.extend(entries.packed.remove(&id));
+            entries.since.remove(&id);
             debug!(
                 collection = id.0,
                 bytes, "evicted packed vectors to stay under vector.index_cache.max_bytes"
@@ -1159,12 +1226,19 @@ impl Shared {
     }
 
     /// Keep a copy, which has its room in the budget already.
-    fn install_packed(&self, shadow: &CollectionMeta, packed: PackedVectors, epoch: u64) {
-        let packed = PackedEntry { vectors: Arc::new(packed), last_used: Instant::now() };
+    fn install_packed(
+        &self,
+        shadow: &CollectionMeta,
+        packed: PackedVectors,
+        packing: &Packing<'_>,
+    ) {
+        let now = Instant::now();
+        let packed =
+            PackedEntry { vectors: Arc::new(packed), last_used: now, took: now - packing.since };
         let mut entries = self.entries.lock();
         // Not one of a collection forgotten meanwhile, not beside an HNSW graph that serves it by now, and not where a graph
         // took the room.
-        if entries.epoch(shadow.id) != epoch
+        if entries.epoch(shadow.id) != packing.epoch
             || matches!(
                 entries.map.get(&shadow.id),
                 Some(Entry { decision: Decision::Index(_), .. })
@@ -1174,6 +1248,7 @@ impl Shared {
             drop(entries);
             return;
         }
+        entries.since.entry(shadow.id).or_insert(now);
         let replaced = entries.packed.insert(shadow.id, packed);
         drop(entries);
         drop(replaced);
@@ -1413,8 +1488,9 @@ impl Shared {
         access
     }
 
-    /// Evict until a graph of `bytes` fits, or nothing is left to evict: the packed copies first, then the graphs, the least
-    /// recently used of each first. What is being packed gives way by itself ([`Packing::gives_way`]), so no graph goes for it.
+    /// Evict until a graph of `bytes` fits, or nothing is left to evict: a graph only where the graphs alone leave no room for
+    /// it, and then packed copies as long as all together do not fit, the least recently used of each first. What is being
+    /// packed gives way by itself ([`Packing::gives_way`]), so no graph goes for it.
     /// The graphs are put into `gone`, for the caller to drop once the lock is given back.
     fn make_way(
         &self,
@@ -1424,17 +1500,6 @@ impl Shared {
         gone: &mut Vec<Decision>,
     ) {
         let budget = self.budget.max();
-        while self.budget.held().saturating_add(bytes) > budget {
-            let victim = entries.packed.iter().min_by_key(|(_, p)| p.last_used).map(|(id, _)| *id);
-            let Some(victim) = victim else { break };
-            let evicted = entries.packed.remove(&victim).expect("chosen from packed");
-            debug!(
-                collection = victim.0,
-                bytes = evicted.vectors.bytes(),
-                for_collection = %shadow.name,
-                "evicted packed vectors to stay under vector.index_cache.max_bytes"
-            );
-        }
         while self.budget.graphs().saturating_add(bytes) > budget {
             let victim = entries
                 .map
@@ -1451,6 +1516,18 @@ impl Shared {
                 "evicted an HNSW graph to stay under vector.index_cache.max_bytes"
             );
             gone.push(evicted.set_aside());
+        }
+        while self.budget.held().saturating_add(bytes) > budget {
+            let victim = entries.packed.iter().min_by_key(|(_, p)| p.last_used).map(|(id, _)| *id);
+            let Some(victim) = victim else { break };
+            let evicted = entries.packed.remove(&victim).expect("chosen from packed");
+            entries.since.remove(&victim);
+            debug!(
+                collection = victim.0,
+                bytes = evicted.vectors.bytes(),
+                for_collection = %shadow.name,
+                "evicted packed vectors to stay under vector.index_cache.max_bytes"
+            );
         }
     }
 
@@ -4531,6 +4608,7 @@ mod tests {
         graph(&cache, &engine, &big);
         let _ = cache.exact_search_until(&engine, &small, &query, &options, None, None).unwrap();
         assert!(cache.entries.lock().packed.contains_key(&small.id));
+        all_may_go(&cache);
         let _ = cache.exact_search_until(&engine, &small2, &query, &options, None, None).unwrap();
         assert!(
             cache.entries.lock().packed.contains_key(&small.id),
@@ -4759,12 +4837,16 @@ mod tests {
 
         // The least recently searched one goes, whichever was packed first.
         exact(&cache, &engine, &a, &QUERY);
+        all_may_go(&cache);
         exact(&cache, &engine, &c, &QUERY);
         assert!(has(&a) && !has(&b) && has(&c));
+        all_may_go(&cache);
         exact(&cache, &engine, &b, &QUERY);
         assert!(!has(&a) && has(&b) && has(&c));
+        all_may_go(&cache);
         exact(&cache, &engine, &a, &QUERY);
         assert!(has(&a) && has(&b) && !has(&c));
+        all_may_go(&cache);
 
         // More than half of the budget: it is not even begun, and nobody makes way.
         exact(&cache, &engine, &large, &QUERY);
@@ -4775,6 +4857,7 @@ mod tests {
         exact(&cache, &engine, &b, &QUERY);
         exact(&cache, &engine, &c, &QUERY);
         assert!(has(&a) && !has(&b) && has(&c));
+        all_may_go(&cache);
 
         // Both are read: there is no room for B, which is answered all the same.
         let also = cache.get_packed(&c, 4, engine.vector_generation(c.id)).unwrap();
@@ -4787,6 +4870,324 @@ mod tests {
         drop(reading);
         assert_eq!(cache.resident_bytes(), one);
         drop(also);
+    }
+
+    /// Every copy as it is some time after it was packed: another may be packed in its place.
+    fn all_may_go(cache: &IndexCache) {
+        cache.entries.lock().packed.values_mut().for_each(|copy| copy.took = Duration::ZERO);
+    }
+
+    /// Where not all copies fit, one that is searched stays for a time, and then makes way however often it is searched or
+    /// packed anew after a write. One that nobody searches any more makes way at once.
+    #[test]
+    fn a_copy_in_use_stays_for_a_time_and_every_collection_gets_its_turn() {
+        let (engine, a, _dir) = setup(60);
+        let b = add_collection(&engine, "b", 60);
+        let c = add_collection(&engine, "c", 60);
+        let cache = IndexCache::new();
+        let has = |shadow: &CollectionMeta| cache.entries.lock().packed.contains_key(&shadow.id);
+        let took = |shadow: &CollectionMeta| cache.entries.lock().packed[&shadow.id].took;
+
+        // The time runs from the start of the scan.
+        at_row(30, || std::thread::sleep(Duration::from_millis(30)));
+        exact(&cache, &engine, &a, &QUERY);
+        no_hook();
+        assert!((30..5_000).contains(&took(&a).as_millis()), "{:?}", took(&a));
+        let one = cache.resident_bytes();
+        cache.set_max_bytes(2 * one + one / 2);
+        exact(&cache, &engine, &b, &QUERY);
+
+        // As if packing had taken a minute: A was packed `ago`, and last searched `unused` ago. B was packed just now.
+        let minute = Duration::from_secs(60);
+        let packed = |ago: Duration, unused: Duration| {
+            let mut entries = cache.entries.lock();
+            for (id, ago, unused) in [(a.id, ago, unused), (b.id, Duration::ZERO, Duration::ZERO)] {
+                entries.since.insert(id, Instant::now() - ago);
+                let copy = entries.packed.get_mut(&id).unwrap();
+                (copy.took, copy.last_used) = (minute, Instant::now() - unused);
+            }
+        };
+        let of_c = || exact(&cache, &engine, &c, &QUERY).1;
+        packed(7 * minute, minute / 2);
+        assert_eq!((of_c(), of_c()), (60, 60), "both stay, and C is answered by scans");
+        assert!(has(&a) && has(&b) && !has(&c));
+        assert_eq!(cache.resident_bytes(), 2 * one);
+
+        packed(8 * minute, Duration::ZERO);
+        assert_eq!(
+            (of_c(), of_c()),
+            (60, 0),
+            "A was there for long enough, however much it is in use"
+        );
+        assert!(!has(&a) && has(&b) && has(&c));
+
+        cache.invalidate(c.id);
+        exact(&cache, &engine, &a, &QUERY);
+        packed(minute, minute);
+        assert_eq!((of_c(), of_c()), (60, 0), "nobody searches A any more");
+        assert!(!has(&a) && has(&b) && has(&c));
+
+        // A write, and the copy that is packed after it: the time goes on, for A. It begins anew when A was evicted.
+        cache.invalidate(c.id);
+        exact(&cache, &engine, &a, &QUERY);
+        let anew = |at| {
+            put(&engine, &a, DocId::Int64(7), at, vec![1.0; 4]);
+            assert_eq!(exact(&cache, &engine, &a, &QUERY).1, 60);
+            assert!(has(&a), "the premise: it packs into the room it had");
+            let mut entries = cache.entries.lock();
+            entries.packed.get_mut(&a.id).unwrap().took = minute;
+            entries.since[&a.id].elapsed()
+        };
+        packed(8 * minute, Duration::ZERO);
+        assert!(anew(3) >= 8 * minute && anew(4) >= 8 * minute);
+        assert_eq!((of_c(), of_c()), (60, 0), "A had its time");
+        assert!(!has(&a) && has(&b) && has(&c));
+        cache.invalidate(c.id);
+        assert!(anew(5) < minute);
+        assert_eq!((of_c(), of_c()), (60, 60), "and has a new one");
+    }
+
+    /// A collection that is written to while it is packed gets no copy that is kept, so no other one makes way for it a second
+    /// time. Once a scan of it sees no write, it gets its copy. The same with a deadline before the end of the scan.
+    #[test]
+    fn a_collection_packed_for_nothing_evicts_no_copy_until_it_is_scanned_without_a_write() {
+        let (engine, a, _dir) = setup(600);
+        let b = add_collection(&engine, "b", 600);
+        let c = add_collection(&engine, "c", 600);
+        let cache = IndexCache::new();
+        exact(&cache, &engine, &a, &QUERY);
+        let one = cache.resident_bytes();
+        cache.set_max_bytes(2 * one + one / 2);
+        let others = || {
+            let entries = cache.entries.lock();
+            [&a, &b].map(|shadow| entries.packed.contains_key(&shadow.id))
+        };
+        let of_c = |deadline| {
+            crate::search::SCAN_ROWS.with(|n| n.set(0));
+            let hits = cache.exact_search_until(&engine, &c, &QUERY, &five(), None, deadline);
+            (hits.is_ok(), crate::search::SCAN_ROWS.with(|n| n.get()))
+        };
+        let write = {
+            let (engine, c) = (Arc::clone(&engine), c.clone());
+            let at = std::cell::Cell::new(3);
+            move || {
+                at.set(at.get() + 1);
+                put(&engine, &c, DocId::Int64(7), at.get(), vec![1.0; 4]);
+            }
+        };
+        let wait = || std::thread::sleep(Duration::from_millis(300));
+
+        for (why, deadline, hook) in [
+            ("writes", None, Box::new(write) as Box<dyn Fn()>),
+            ("a deadline", Some(250), Box::new(wait)),
+        ] {
+            cache.invalidate(c.id);
+            at_row(300, hook);
+            let search = || of_c(deadline.map(|ms| Instant::now() + Duration::from_millis(ms)));
+            let answered = deadline.is_none();
+            for round in 0..4 {
+                for shadow in [&a, &b] {
+                    exact_without_hook(&cache, &engine, shadow);
+                }
+                all_may_go(&cache);
+                assert_eq!(others(), [true; 2], "{why}, the premise");
+                let (ok, rows) = search();
+                assert!(ok == answered && rows >= 256, "{why}: {ok}, {rows}");
+                assert_eq!(others(), [round > 0, true], "{why}, round {round}: once, and no more");
+            }
+            no_hook();
+            // The first scan that sees no write only says so. The next one packs, and the one after it needs no scan.
+            assert_eq!([of_c(None).1, of_c(None).1, of_c(None).1], [600, 600, 0], "{why}");
+            assert_eq!(others(), [false, true], "{why}");
+        }
+
+        // Into free room it packs all the same, also after a panic.
+        cache.set_max_bytes(0);
+        cache.invalidate(c.id);
+        at_row(300, || panic!("as a scan might"));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| of_c(None))).unwrap_err();
+        no_hook();
+        assert_eq!((of_c(None).1, of_c(None).1), (600, 0));
+    }
+
+    /// It would hold the free room for ever, with one copy after the other that is not kept. So it leaves it from when another
+    /// collection finds none.
+    #[test]
+    fn a_collection_packed_for_nothing_leaves_the_room_to_one_that_finds_none() {
+        let (engine, a, _dir) = setup(60);
+        let b = add_collection(&engine, "b", 60);
+        let c = add_collection(&engine, "c", 60);
+        let cache = Arc::new(IndexCache::new());
+        exact(&cache, &engine, &b, &QUERY);
+        let one = cache.resident_bytes();
+        cache.set_max_bytes(2 * one + one / 2);
+        cache.entries.lock().packed.get_mut(&b.id).unwrap().took = PATIENCE;
+        // One room is left. A write comes in during each scan of C, and then `then`.
+        let of_c = |at, holds: bool, then: fn(&IndexCache, &Engine, &CollectionMeta)| {
+            at_row(30, {
+                let (cache, engine) = (Arc::clone(&cache), Arc::clone(&engine));
+                let (a, c) = (a.clone(), c.clone());
+                move || {
+                    assert_eq!(cache.resident_bytes(), one * (1 + u64::from(holds)));
+                    put(&engine, &c, DocId::Int64(7), at, vec![1.0; 4]);
+                    then(&cache, &engine, &a);
+                }
+            });
+            assert_eq!(exact(&cache, &engine, &c, &QUERY).1, 60);
+            no_hook();
+        };
+        let a_is_searched = |cache: &IndexCache, engine: &Engine, a: &CollectionMeta| {
+            // On a thread of its own, which has no hook.
+            std::thread::scope(|scope| scope.spawn(|| exact(cache, engine, a, &QUERY)).join())
+                .unwrap();
+        };
+        of_c(3, true, |_, _, _| ());
+        of_c(4, true, |_, _, _| ());
+        of_c(5, true, a_is_searched);
+        assert_eq!(cache.resident_bytes(), one, "A found no room, and nobody has it now");
+        of_c(6, false, |_, _, _| ());
+        of_c(7, false, |_, _, _| ());
+        assert_eq!(exact(&cache, &engine, &a, &QUERY).1, 60);
+        assert_eq!(exact(&cache, &engine, &a, &QUERY).1, 0, "A has it");
+        // The first scan of C without a write, and it is as any other.
+        all_may_go(&cache);
+        assert_eq!(exact(&cache, &engine, &c, &QUERY).1, 60);
+        assert_eq!(cache.resident_bytes(), 2 * one);
+        assert_eq!(exact(&cache, &engine, &c, &QUERY).1, 60);
+        assert_eq!(exact(&cache, &engine, &c, &QUERY).1, 0);
+    }
+
+    /// [`exact`], while the hook of this thread is meant for the scans of another collection.
+    fn exact_without_hook(cache: &IndexCache, engine: &Engine, shadow: &CollectionMeta) {
+        let hook = crate::search::SCAN_HOOK.with(|hook| hook.borrow_mut().take());
+        exact(cache, engine, shadow, &QUERY);
+        crate::search::SCAN_HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    /// A copy that finds at its end that its collection was forgotten, that a graph serves it, or that a graph took the room,
+    /// is not kept.
+    #[test]
+    fn a_copy_is_kept_only_where_it_still_belongs() {
+        let (engine, a, _dir) = setup(60);
+        // The last row is of another width, so nothing looks for room after it.
+        put(&engine, &a, DocId::String("z".into()), 1, vec![1.0; 9]);
+        let big = add_collection(&engine, "big", 61);
+        let cache = Arc::new(IndexCache::with_min_vectors(60));
+        let graph_bytes = |shadow| {
+            let bytes = graph(&cache, &engine, shadow).approx_bytes() as u64;
+            cache.invalidate(shadow.id);
+            bytes
+        };
+        let (of_a, of_big) = (graph_bytes(&a), graph_bytes(&big));
+        let at_the_end =
+            |max, then: fn(&IndexCache, &Arc<Engine>, &CollectionMeta), shadow: &CollectionMeta| {
+                cache.set_max_bytes(max);
+                at_row(61, {
+                    let (cache, engine, shadow) =
+                        (Arc::clone(&cache), Arc::clone(&engine), shadow.clone());
+                    move || {
+                        assert!(cache.budget.held() > cache.budget.graphs(), "the premise: a copy");
+                        then(&cache, &engine, &shadow);
+                    }
+                });
+                assert_eq!(exact(&cache, &engine, &a, &QUERY).1, 61);
+                no_hook();
+                let left = (cache.resident_bytes(), cache.entries.lock().packed.len());
+                for shadow in [&a, &big] {
+                    cache.invalidate(shadow.id);
+                }
+                left
+            };
+        let build = |cache: &IndexCache, engine: &Arc<Engine>, shadow: &CollectionMeta| {
+            graph(cache, engine, shadow);
+        };
+        assert_eq!(at_the_end(0, |cache, _, a| cache.invalidate(a.id), &a), (0, 0), "forgotten");
+        assert_eq!(at_the_end(0, build, &a), (of_a, 0), "a graph serves it");
+        assert_eq!(at_the_end(of_big + 100, build, &big), (of_big, 0), "a graph took the room");
+        let (_, copies) = at_the_end(0, build, &big);
+        assert_eq!(copies, 1, "and beside a graph with room for both it is kept");
+
+        // Nor does a search begin one where there is a copy or a graph by now.
+        exact(&cache, &engine, &a, &QUERY);
+        assert!(cache.turn_to_pack(&a, 4).is_none() && cache.turn_to_pack(&a, 9).is_some());
+        cache.set_max_bytes(0);
+        graph(&cache, &engine, &a);
+        assert!(cache.turn_to_pack(&a, 4).is_none());
+        cache.invalidate(a.id);
+        assert!(cache.turn_to_pack(&a, 4).is_some());
+    }
+
+    /// A copy that finds that it is out of date when it answers makes way for the next one, which the same search packs.
+    #[test]
+    fn a_copy_that_is_out_of_date_is_packed_anew_by_the_search_that_finds_it() {
+        let (engine, a, _dir) = setup(60);
+        let cache = IndexCache::new();
+        exact(&cache, &engine, &a, &QUERY);
+        let before = engine.vector_generation(a.id);
+        // As for a search that a write overtakes.
+        put(&engine, &a, DocId::Int64(7), 3, vec![1.0; 4]);
+        cache
+            .exact_search_live_until(&engine, &a, &QUERY, &five(), None, None, None, Some(before))
+            .unwrap();
+        assert_eq!(exact(&cache, &engine, &a, &QUERY).1, 0);
+        assert!(cache.entries.lock().for_nothing.is_empty(), "it was kept");
+    }
+
+    /// For a graph a copy goes before a graph does, and a graph goes only where the graphs alone leave no room. Where one has
+    /// to go anyway, the copies stay if they fit beside the new one.
+    #[test]
+    fn a_graph_evicts_copies_before_graphs_and_neither_for_nothing() {
+        let (engine, a, _dir) = setup(60);
+        let b = add_collection(&engine, "b", 60);
+        let small = add_collection(&engine, "small", 8);
+        let cache = IndexCache::with_min_vectors(20);
+        let one = graph(&cache, &engine, &a).approx_bytes() as u64;
+        exact(&cache, &engine, &small, &QUERY);
+        let copy = cache.resident_bytes() - one;
+        for (max, a_stays, copy_stays) in [
+            (2 * one + copy, true, true),
+            (2 * one + copy - 1, true, false),
+            (one + copy, false, true),
+            (one + copy - 1, false, false),
+        ] {
+            for shadow in [&a, &b, &small] {
+                cache.invalidate(shadow.id);
+            }
+            cache.set_max_bytes(0);
+            graph(&cache, &engine, &a);
+            exact(&cache, &engine, &small, &QUERY);
+            cache.set_max_bytes(max);
+            graph(&cache, &engine, &b);
+            let kept = cache.entries.lock().packed.contains_key(&small.id);
+            assert!(cache.contains(b.id));
+            assert_eq!(
+                (cache.contains(a.id), kept),
+                (a_stays, copy_stays),
+                "{max} of {one}, {copy}"
+            );
+            let held = one * (1 + a_stays as u64) + copy * copy_stays as u64;
+            assert_eq!(cache.resident_bytes(), held);
+        }
+    }
+
+    /// A graph read back from its snapshot has room by the number of records first and by its size then, not both.
+    #[test]
+    fn a_graph_read_from_its_snapshot_is_counted_once() {
+        let (engine, a, dir) = setup(60);
+        let b = add_collection(&engine, "b", 60);
+        let cache = snapshot_cache(&dir);
+        let one = graph(&cache, &engine, &a).approx_bytes() as u64;
+        graph(&cache, &engine, &b);
+        drop(cache);
+        let cache = snapshot_cache(&dir);
+        cache.set_max_bytes(2 * one + one / 2);
+        for shadow in [&a, &b] {
+            let served = cache.access(&engine, shadow, Metric::Cosine, 4);
+            assert!(matches!(served, Access::Approximate(_)));
+        }
+        cache.settle();
+        assert!(cache.contains(a.id) && cache.contains(b.id), "both fit");
+        assert_eq!(cache.resident_bytes(), 2 * one);
     }
 
     /// A graph comes in whatever is being packed, and the search that packs gives its copy up.
