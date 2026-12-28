@@ -1918,6 +1918,9 @@ impl Engine {
     /// window ends at the same row in both. Point reads of bodies are inside the
     /// timed loop, so they count towards the time budget; the stop is checked
     /// by the key iterator before every row, so it is honoured between them.
+    /// The merge states that rows leave out are built inside it too, in parts
+    /// ([`STATES_AT_ONCE`]): all but the last part count towards the budget, and
+    /// a row whose state does not come to its hash is an error of the walk.
     ///
     /// **The guard.** In this transaction the two tables must hold the same
     /// number of rows (each table's count is in its header: no page is read),
@@ -1947,8 +1950,8 @@ impl Engine {
         let lower = codec::oplog_key_lower_bound(from);
 
         let mut window = OplogWindow { exhausted: true, ..OplogWindow::default() };
-        // The entries whose rows leave out the merge state, by their place in the window.
-        let mut left_out = Vec::new();
+        // The entries whose rows leave out the merge state, by their place in the window, and the bytes of their bodies.
+        let (mut left_out, mut bytes) = (Vec::new(), 0);
         let mut examined = 0u64;
         let mut first_row: Option<std::time::Instant> = None;
         for row in by_stamp.range(lower.as_slice()..)? {
@@ -1966,8 +1969,15 @@ impl Engine {
                     codec::decode_oplog_entry_leaving_out(key.value(), body.value())?;
                 window.scanned_to = entry.stamp.hlc;
                 if keep(&entry) {
-                    left_out.extend(state.map(|hash| (window.entries.len(), hash)));
+                    if let Some(hash) = state {
+                        left_out.push((window.entries.len(), hash));
+                        bytes += entry.body.as_ref().map_or(0, Vec::len);
+                    }
                     window.entries.push(entry);
+                    if bytes >= STATES_AT_ONCE {
+                        build_the_states(&mut window.entries, &mut left_out)?;
+                        bytes = 0;
+                    }
                     if window.entries.len() >= limit {
                         window.exhausted = false;
                         break;
@@ -1983,14 +1993,39 @@ impl Engine {
                 break;
             }
         }
-        let states = crate::side_by_side::each(&left_out, |(nth, hash)| {
-            codec::state_left_out(&window.entries[*nth], hash)
-        });
-        for ((nth, _), state) in left_out.iter().zip(states) {
-            window.entries[*nth].meta = Some(state?);
-        }
+        build_the_states(&mut window.entries, &mut left_out)?;
         Ok(Ok(window))
     }
+}
+
+/// How many bytes of bodies a key walk reads before it builds the merge states that their rows leave out. A full window of
+/// small documents is built at once, on several threads. Of large ones, whose states take longest, few are: the walk asks its
+/// budget and the stop again after each part, and what it builds after the last one is no more than a part.
+const STATES_AT_ONCE: usize = 1 << 20;
+
+/// Build the merge states that the rows of these entries leave out ([`codec::state_left_out`]), and forget them.
+fn build_the_states(
+    entries: &mut [OplogEntry],
+    left_out: &mut Vec<(usize, [u8; 16])>,
+) -> Result<()> {
+    #[cfg(test)]
+    BUILT_AT_ONCE.with(|built| {
+        let bytes = left_out.iter().map(|(nth, _)| entries[*nth].body.as_ref().map_or(0, Vec::len));
+        built.borrow_mut().push(bytes.collect());
+    });
+    let states = crate::side_by_side::each(left_out, |(nth, hash)| {
+        codec::state_left_out(&entries[*nth], hash)
+    });
+    for ((nth, _), state) in left_out.drain(..).zip(states) {
+        entries[nth].meta = Some(state?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lengths of the bodies whose states were built together, for each time any were.
+    pub(crate) static BUILT_AT_ONCE: std::cell::RefCell<Vec<Vec<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Why a key walk of `OPLOG_ARRIVAL_SEQ` gave up for a linear walk.

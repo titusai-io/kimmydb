@@ -712,8 +712,9 @@ impl FreshInsert {
 pub(crate) struct Proofs(Vec<Option<FreshInsert>>);
 
 impl Proofs {
-    /// How many bytes of bodies are read ahead of the apply at most: what is read is held in memory until then.
-    const AHEAD: usize = 8 << 20;
+    /// How many bytes of bodies are read ahead of the apply at most: a full window of small documents. What is read is held in
+    /// memory until then, and a document of many small values takes some thirty times its bytes there.
+    const AHEAD: usize = 1 << 20;
 
     pub(crate) fn of(entries: &[OplogEntry]) -> Self {
         let mut bytes = 0;

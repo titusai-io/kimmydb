@@ -34164,7 +34164,7 @@ Three runs of 5 s each, in turns. In memory shows what the code costs, with noth
 
 **Status:** accepted, for 0.76.0. Amends [ADR-302](#adr-302--a-replicated-run-keeps-its-tables-open-from-one-entry-to-the-next) (the path of an entry over a run's tables) and builds on [ADR-308](#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored) (the proof that a merge state is a fresh insert's). Nothing changes in the store, the commit log or the protocol, and no guarantee changes.
 
-**Decision.** An entry of a `field` collection brings the document and its merge state. When it arrives, a member proves once whether that state is the one a fresh insert of that body at that stamp gives, byte for byte, and whether the body is what this member would write for the document (`codec::FreshInsert::of`). Where it is, and the entry finds nothing here that its state could meet, the entry is applied as it came: the body as it is, and the state as its hash, which is how ADR-308 stores it. No state is decoded, joined, rendered or encoded.
+**Decision.** An entry of a `field` collection brings the document and its merge state. When it arrives, a member proves once whether that state is the one a fresh insert of that body at that stamp gives, byte for byte, and whether the body is what this member would write for the document (`codec::FreshInsert::of`). Where it is, and the entry finds nothing here that its state could meet, the entry is applied as it came: the body as it is, and the state as its hash, which is how ADR-308 stores it. No state is decoded or joined, and none is built but the one that the proof compares with.
 
 It finds nothing to meet when all of these hold, asked in the transaction that applies it:
 
@@ -34177,7 +34177,7 @@ Everything else goes through the join as before. What follows the record is the 
 
 **Why it is the same.** The state of a fresh insert has one life, born at the entry's stamp, with every cell and the version vector at that stamp, and no delete, no counter and no loss record. The join of such a state into nothing is that state, and what it renders is the document. A floor below the stamp removes nothing of it. The clock bound asks for the newest write the state has seen, and that is the entry's own.
 
-**What depends on one entry alone is calculated side by side.** Two things are: the proof above, and on the member that serves a window the merge state that ADR-308 leaves out of a row. Each is done for the whole window by up to four threads, and by no more than there are processors, 64 entries or more for each. The proofs are made before the writer is taken, for at most 8 MiB of bodies ahead; the others are made as their entry's turn comes. The states are built after the rows of the window have been read, in the same read transaction. A window that is surely smaller than a frame is no longer serialized a first time only to find out how long it is.
+**What depends on one entry alone is calculated side by side.** Two things are: the proof above, and on the member that serves a window the merge state that ADR-308 leaves out of a row. Each is shared by up to four threads, and by no more than there are processors, 64 entries or more for each. The proofs are made before the writer is taken, for at most 1 MiB of bodies ahead; the others are made as their entry's turn comes. The states are built as the rows of the window are read, whenever 1 MiB of bodies has come together, so that the window still ends at its time budget ([ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress)) however large its documents are. A window that is surely smaller than a frame is no longer serialized a first time only to find out how long it is.
 
 **Why.** Under a bulk load the peers fell behind. One member took about 100,000 documents a second from its clients, and its peers applied about 9,000. Most of that time went into decoding the same state three times, joining it into nothing, rendering the document that had come with it, and proving twice that the outcome was the fresh insert it had been at the start.
 
@@ -34204,9 +34204,9 @@ After such loads the digests of all three members were equal, also where members
 **Alternatives rejected.**
 - *To send the hash in place of the state.* It would save the network as well, and needs a new version of the cluster protocol.
 - *To trust the entry's kind.* `insert` says what the client asked for. An insert over a tombstone has a state that is not a fresh insert's, and only the bytes say so.
-
 - *To ask for the next window while one is applied.* The two would overlap, for some 10 ms of 40. What a member says that it holds would then be older than what it asks for, in the function that decides what is never asked for again. The target was reached without it.
 
 **Costs.**
 - An entry whose state looks like a fresh insert's and that finds the document here pays for the proof and then for the join.
 - A window takes up to four processors for a few milliseconds, on the member that serves it and on the one that applies it.
+- The documents that are read ahead of the apply are held in memory until their turn: some 30 MB for 1 MiB of documents of many small values.

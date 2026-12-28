@@ -23,7 +23,7 @@ use crate::digest_probe::{ScanBudget, SelfCheck};
 use crate::docs::{applied_without_a_join, joining_every_entry};
 use crate::engine::Position;
 use crate::sync::run_hooks;
-use crate::{Engine, SyncOutcome, WalkScope, WriterHolder, tables};
+use crate::{Engine, StorageError, SyncOutcome, WalkScope, WriterHolder, tables};
 
 /// SplitMix64: a case is its seed.
 struct Rng(u64);
@@ -758,7 +758,13 @@ fn a_new_document_meets_the_floor_and_the_clock_bound_as_a_join_does() {
                 let txn = member.engine.begin_write(WriterHolder::Replication).unwrap();
                 let applied = member.engine.apply_remote_in_txn(&txn, &kept, &entry, position);
                 let applied = applied.map(|applied| format!("{applied:?}"));
-                let applied = applied.map_err(|refused| format!("{refused:?}"));
+                let applied = applied.map_err(|refused| match refused {
+                    // All but how far ahead it is, which is by the clock of the moment.
+                    StorageError::ClockRefused(stop) => {
+                        format!("{:?} {:?}", stop.stamp, stop.reason)
+                    }
+                    refused => format!("{refused:?}"),
+                });
                 txn.commit().unwrap();
                 (applied, rows(&member.engine))
             };
@@ -768,14 +774,33 @@ fn a_new_document_meets_the_floor_and_the_clock_bound_as_a_join_does() {
             assert_eq!(taken, usize::from(n == 0 && position == Position::Raise), "{what}");
             without_a_join += taken;
             let (joined, expected) = joining_every_entry(|| apply("joins"));
-            if n == 3 {
-                // The refusal says how far ahead, by the clock of the moment.
-                assert!(did.is_err() && joined.is_err(), "{what}: {did:?} {joined:?}");
-            } else {
-                assert_eq!(did, joined, "{what}, {position:?}");
-            }
+            assert_eq!(did.is_err(), n == 3, "{what}: {did:?}");
+            assert_eq!(did, joined, "{what}, {position:?}");
             assert_same_rows(&left, &expected, what);
         }
     }
     assert_eq!(without_a_join, 1);
+}
+
+/// A `field` collection whose definition holds no join retention is corrupt, and refuses an entry in the same words either way.
+#[test]
+fn a_damaged_definition_refuses_a_new_document_as_a_join_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("template.redb");
+    let member = Engine::open(&path).unwrap();
+    let mut kept =
+        member.create_collection_with_policy(DB, KEPT, MergePolicy::Field, None).unwrap();
+    drop(member);
+    kept.join_retention_ms = None;
+    let template = (path, Hlc::new(crate::physical_now_ms() + 3_600_000, 0));
+    let now = Hlc::new(crate::physical_now_ms(), 0);
+    let stamp = Stamp::new(now, NodeId::from_bytes([9; 16]), Epoch::ZERO);
+    let entry = inserted(kept.id, stamp, &doc! { "_id": 1_i64 });
+    let refused = |name: &str| {
+        let member = Member::copy_of(&template, name);
+        let txn = member.engine.begin_write(WriterHolder::Replication).unwrap();
+        let applied = member.engine.apply_remote_in_txn(&txn, &kept, &entry, Position::Raise);
+        applied.expect_err("it is refused").to_string()
+    };
+    assert_eq!(refused("without.redb"), joining_every_entry(|| refused("joins.redb")));
 }
