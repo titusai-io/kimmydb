@@ -185,7 +185,7 @@ and retention (`storage.tombstone_retention_secs`) removes that. So the insert i
 fits beside that third, and else after retention.
 
 **The state is also held to the memory of the member that writes it** ([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)).
-To write a document, a member of a `field` collection has every field of its state in memory by itself, about 2.5 KB for
+To write a document, a member of a `field` collection has every field of its state in memory by itself, about 2 KB for
 each, and one write may take a quarter of the memory the member has. That is met before the 40 MiB only on a small
 member: at about 130,000 fields with 1 GB, and 260,000 with 2 GB. Over it is `413 document_too_large` too, before
 anything is built, and the message gives what the write would take and what it may. A write that adds no field and no element of an array may take twice as much, so a
