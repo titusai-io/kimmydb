@@ -10,6 +10,8 @@
 //! position is `0` or a digit 1-9 followed by digits ([`read_position`]); a
 //! write's is any run of digits ([`array_index`]).
 
+use std::collections::HashMap;
+
 use bson::{Bson, Document};
 
 /// The most elements a write through an index may add to an array past its end.
@@ -94,59 +96,10 @@ pub fn resolve_with_written_positions<'a>(doc: &'a Document, path: &str) -> Vec<
 }
 
 fn resolve_by<'a>(doc: &'a Document, path: &str, positions: Positions) -> Vec<&'a Bson> {
-    let segs = segments(path);
-    let mut out = Vec::new();
-    resolve_in_document(doc, &segs, positions, &mut out);
-    out
-}
-
-fn resolve_in_document<'a>(
-    doc: &'a Document,
-    segs: &[&str],
-    positions: Positions,
-    out: &mut Vec<&'a Bson>,
-) {
-    let Some((head, rest)) = segs.split_first() else {
-        return;
-    };
-    if let Some(value) = doc.get(*head) {
-        descend(value, rest, positions, out);
-    }
-}
-
-fn descend<'a>(value: &'a Bson, segs: &[&str], positions: Positions, out: &mut Vec<&'a Bson>) {
-    if segs.is_empty() {
-        out.push(value);
-        return;
-    }
-    let (head, rest) = segs.split_first().expect("non-empty");
-
-    match value {
-        Bson::Document(doc) => {
-            if let Some(next) = doc.get(*head) {
-                descend(next, rest, positions, out);
-            }
-        }
-        Bson::Array(items) => {
-            // A numeric segment may address a position (a read's: `00` and `01` are field
-            // names here, q7s3f 48-82)...
-            if let Some(index) = positions.of(head)
-                && let Some(item) = items.get(index)
-            {
-                descend(item, rest, positions, out);
-            }
-            // ...and independently, the segment may name a field inside each
-            // element. Both are valid readings, and Mongo honours both.
-            for item in items {
-                if let Bson::Document(doc) = item
-                    && let Some(next) = doc.get(*head)
-                {
-                    descend(next, rest, positions, out);
-                }
-            }
-        }
-        _ => {}
-    }
+    // A filter's reading of the path, which refuses nothing ([`Mode::Filter`]).
+    let rule = Rule { positions, ..FILTER };
+    let walked = walk_document(doc, path, rule).unwrap_or_default();
+    walked.values.into_iter().map(|(value, _)| value).collect()
 }
 
 /// The distinct arrays `path` goes through or ends in, each named by the
@@ -215,6 +168,9 @@ pub enum Mode {
     /// A filter: a non-document array element contributes nothing, and an element lacking the
     /// field sets [`Walk::lacked`].
     Filter,
+    /// The local side of a `$lookup`: a filter's reading, except that a position selects its
+    /// element only when that is a document (q7s4i 321, 340, 359).
+    Join,
     /// A sort or an index key: a non-document array element counts as lacking the field, and a
     /// position inside the array reads that element only, never a field of that name.
     Key,
@@ -297,17 +253,20 @@ pub struct Walk<'a> {
     /// [`Mode::Key`] with [`OnAmbiguous::Unkeyed`]: a position was inside the array and a
     /// direct element held a field of that name.
     pub ambiguous: bool,
+    /// A segment was read both as a position and as a field of an element, so one of `values` can
+    /// lie inside another. Without that no two of them have anything in common.
+    pub forked: bool,
 }
 
 impl<'a> Walk<'a> {
     /// A path none of whose values exists: a document without the field.
     pub fn missing() -> Self {
-        Walk { values: Vec::new(), lacked: true, ambiguous: false }
+        Walk { lacked: true, ..Walk::default() }
     }
 
     /// One value that is the whole answer: an element a condition is tested against.
     pub fn single(value: &'a Bson) -> Self {
-        Walk { values: vec![(value, false)], lacked: false, ambiguous: false }
+        Walk { values: vec![(value, false)], ..Walk::default() }
     }
 
     /// Whether `predicate` holds for a value, or, for an array value not reached by a
@@ -337,6 +296,22 @@ pub fn read_value<'a>(root: &'a Bson, root_how: Root, path: &str) -> Walk<'a> {
     walk(root, root_how, path, FILTER).unwrap_or_default()
 }
 
+/// What a filter reads at `path` in an array that it reads as the document of its positions,
+/// `{"0": first, "1": second, ...}`: [`read_document`] of that document, without making it.
+pub fn read_positions<'a>(items: &'a [Bson], path: &str) -> Walk<'a> {
+    let segs = segments(path);
+    let mut walker = Walker::new(FILTER);
+    // A field of that document is named as a position is written ([`read_position`]).
+    match read_position(segs[0]).and_then(|at| items.get(at)) {
+        Some(item) => {
+            // Nothing in this mode refuses.
+            let _ = walker.go(item, &segs[1..], Reach::Field);
+        }
+        None => walker.out.lacked = true,
+    }
+    walker.out
+}
+
 /// The values `path` reaches in a stored document, with the resolver rule: see [`walk`].
 pub fn walk_document<'a>(
     doc: &'a Document,
@@ -344,7 +319,7 @@ pub fn walk_document<'a>(
     rule: Rule,
 ) -> Result<Walk<'a>, Ambiguous16746> {
     let segs = segments(path);
-    let mut walker = Walker { rule, out: Walk::default() };
+    let mut walker = Walker::new(rule);
     walker.in_document(doc, &segs)?;
     Ok(walker.out)
 }
@@ -357,6 +332,10 @@ pub fn walk_document<'a>(
 /// element (and, in a filter, also the field of that name in each document element; in a key
 /// never, refusing or filing the document when a direct element holds it), and otherwise the
 /// field of that name in each element. A scalar with segments left lacks the field.
+///
+/// **The two readings of a segment do not multiply** ([`Read`]): the work of a walk is at most
+/// the arrays below its root times the lengths of path that can be left at each, however many
+/// ways there are to come to one, and [`MAX_READ_AGAIN`] elements more.
 pub fn walk<'a>(
     root: &'a Bson,
     root_how: Root,
@@ -364,7 +343,7 @@ pub fn walk<'a>(
     rule: Rule,
 ) -> Result<Walk<'a>, Ambiguous16746> {
     let segs = segments(path);
-    let mut walker = Walker { rule, out: Walk::default() };
+    let mut walker = Walker::new(rule);
     let how = match root_how {
         Root::Field => Reach::Field,
         Root::Item => Reach::Item,
@@ -380,12 +359,65 @@ enum Reach {
     Position,
 }
 
+/// The array elements one walk looks at **again**: elements of an array that it has read already
+/// with as much of the path left.
+///
+/// An array read twice so gives the same values twice, so nothing but how often a value is listed
+/// depends on this number, and a walk that reads less again than this lists each value once for
+/// every way that the path leads to it. The one reader for which that shows is the text of an
+/// embedding, which holds a string as often as it is listed. It is far above what a document has
+/// whose fields named by digits are data, and it takes a walk well under a millisecond.
+pub const MAX_READ_AGAIN: usize = 65_536;
+
+/// The arrays a walk has read, and with how much of the path left.
+///
+/// Where a filter reads a digit both as a position and as a field of the elements, the two
+/// readings of `0.0` over `[{"0": [{"0": ...}]}]` come to the inner array with different lengths
+/// of path left, and the next pair of digits brings two of the ways to the same length again: `n`
+/// digits have a number of ways that is exponential in `n`, and only `n` lengths. What an array
+/// gives depends on the length alone, so it is read once for each, and [`MAX_READ_AGAIN`] allows
+/// for the ordinary document that repeats a little.
+#[derive(Default)]
+struct Read {
+    /// `None` until a segment has been read in both ways: a walk without that comes to every
+    /// array once, and pays nothing. The key is the array's address and the number of names left
+    /// divided by 64, and the bits are that number's remainders: the lengths that one array can
+    /// be reached with differ by no more than its depth, so it takes an entry or two.
+    seen: Option<HashMap<(usize, usize), u64>>,
+    again: usize,
+}
+
+impl Read {
+    /// A segment was read as a position and names a field as well.
+    fn forked(&mut self) {
+        self.seen.get_or_insert_default();
+    }
+
+    /// Whether `array`, of `len` elements, is to be read with `left` names left.
+    fn wants(&mut self, array: &Bson, len: usize, left: usize) -> bool {
+        let Some(seen) = &mut self.seen else { return true };
+        let lengths = seen.entry((std::ptr::from_ref(array).addr(), left / 64)).or_default();
+        let bit = 1 << (left % 64);
+        if *lengths & bit == 0 {
+            *lengths |= bit;
+            return true;
+        }
+        self.again = self.again.saturating_add(len.max(1));
+        self.again <= MAX_READ_AGAIN
+    }
+}
+
 struct Walker<'a> {
     rule: Rule,
     out: Walk<'a>,
+    read: Read,
 }
 
 impl<'a> Walker<'a> {
+    fn new(rule: Rule) -> Self {
+        Walker { rule, out: Walk::default(), read: Read::default() }
+    }
+
     fn position(&self, segment: &str) -> Option<usize> {
         self.rule.positions.of(segment)
     }
@@ -408,7 +440,12 @@ impl<'a> Walker<'a> {
         };
         match v {
             Bson::Document(doc) => self.in_document(doc, segs),
-            Bson::Array(items) if how != Reach::Item => self.in_array(items, head, rest),
+            Bson::Array(items) if how != Reach::Item => {
+                if self.read.wants(v, items.len(), segs.len()) {
+                    self.in_array(items, head, rest)?;
+                }
+                Ok(())
+            }
             _ => {
                 if how == Reach::Field || self.rule.mode == Mode::Key {
                     self.out.lacked = true;
@@ -424,7 +461,10 @@ impl<'a> Walker<'a> {
         head: &str,
         rest: &[&str],
     ) -> Result<(), Ambiguous16746> {
-        let inside = self.position(head).filter(|p| *p < items.len());
+        let inside = self.position(head).filter(|p| match self.rule.mode {
+            Mode::Filter | Mode::Key => *p < items.len(),
+            Mode::Join => matches!(items.get(*p), Some(Bson::Document(_))),
+        });
         let Some(at) = inside else {
             // No position, or one past the end (an over-long one included): the field of that
             // name in each element.
@@ -439,10 +479,16 @@ impl<'a> Walker<'a> {
         };
         self.go(&items[at], rest, Reach::Position)?;
         match self.rule.mode {
-            Mode::Filter => {
+            Mode::Filter | Mode::Join => {
                 for item in items {
-                    if let Bson::Document(doc) = item {
-                        self.named(doc, head, rest)?;
+                    let Bson::Document(doc) = item else { continue };
+                    match doc.get(head) {
+                        Some(next) => {
+                            self.out.forked = true;
+                            self.read.forked();
+                            self.go(next, rest, Reach::Field)?;
+                        }
+                        None => self.out.lacked = true,
                     }
                 }
             }

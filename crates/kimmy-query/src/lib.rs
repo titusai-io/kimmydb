@@ -52,6 +52,8 @@ mod depth_tests;
 #[cfg(test)]
 mod documents_tests;
 #[cfg(test)]
+mod elem_match_tests;
+#[cfg(test)]
 mod expr_deadline_tests;
 #[cfg(test)]
 mod facet_tests;
