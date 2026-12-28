@@ -59,12 +59,12 @@ const ANY_BODY_BYTE: usize =
 pub(crate) const ORDINARY_STATE_BYTES: usize = 64 * 1024;
 
 /// What gives freed memory back to the system, where the allocator keeps it. It is the process's, as the allocator is.
-static GIVE_BACK: OnceLock<fn()> = OnceLock::new();
+static GIVE_BACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Have `give_back` called before a write that takes much of what one write may take. What the last such write freed is
 /// not in the figure, and an allocator that keeps it for a while would have the member hold both.
-pub fn before_a_large_write(give_back: fn()) {
-    let _ = GIVE_BACK.set(give_back);
+pub fn before_a_large_write(give_back: impl Fn() + Send + Sync + 'static) {
+    let _ = GIVE_BACK.set(Box::new(give_back));
 }
 
 /// The memory that one write may take, in bytes.

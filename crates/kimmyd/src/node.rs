@@ -1365,7 +1365,9 @@ async fn start_and_serve(
         memory.bytes
     );
     state.engine.set_merge_state_memory(limit_bytes);
-    kimmy_storage::before_a_large_write(crate::allocator::give_back);
+    kimmy_storage::before_a_large_write(move || {
+        crate::allocator::give_back_if_half_full(memory.bytes);
+    });
     // What the bodies of requests may take together once they are parsed (ADR-319): the same share,
     // an account of its own.
     info!(
