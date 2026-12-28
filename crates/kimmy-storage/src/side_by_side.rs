@@ -28,7 +28,9 @@ fn on<T: Sync, R: Send>(items: &[T], one: impl Fn(&T) -> R + Sync, threads: usiz
             .map(|part| {
                 let work = move || part.iter().map(one).collect::<Vec<R>>();
                 // A thread that cannot be had is no failure: its part is done here.
-                (part, std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                // UNSUPERVISED: it ends within this call, which joins it and passes its panic on to the caller.
+                let thread = std::thread::Builder::new().spawn_scoped(scope, work).ok();
+                (part, thread)
             })
             .collect();
         let mut done: Vec<R> = own.iter().map(one).collect();
