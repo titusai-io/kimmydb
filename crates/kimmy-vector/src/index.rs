@@ -107,9 +107,8 @@ impl hnsw_rs::anndists::dist::Distance<f32> for DistL2 {
 /// Below this threshold insertion stays sequential, preserving deterministic
 /// graph shape for small-fixture tests.
 const PARALLEL_BUILD_MIN_VECTORS: usize = 500;
-/// Upper bound on threads used by a single HNSW build (`available_parallelism - 1`,
-/// clamped to `1..=MAX_BUILD_THREADS`).
-const MAX_BUILD_THREADS: usize = 4;
+/// What a build takes on a small node, where half of the processors would be less than it can use well.
+const BUILD_THREADS_SMALL_NODE: usize = 4;
 /// Number of points each parallel build worker claims per atomic fetch.
 const BUILD_CHUNK_SIZE: usize = 16;
 /// Number of initial points inserted sequentially before parallel workers fan
@@ -401,9 +400,9 @@ fn estimate_bytes(keys: &[String], dim: usize) -> usize {
 /// from there, so a point with no edge into it is returned only when a
 /// descent ends on it, and a point outside the entry point's component only
 /// from a descent that ends inside its own. Either is a point the graph has
-/// lost. The entry point is the first point inserted at the top level: the
-/// library replaces it only on a strictly higher one, and graph ids are
-/// insertion order.
+/// lost. The entry point is the one the library itself starts from. It is not
+/// always the first point placed on the top level: of two inserted there at the
+/// same time, it is the one whose insertion ended first (ADR-316).
 struct Layer0 {
     no_edge_in: Vec<bool>,
     outside: Vec<bool>,
@@ -422,18 +421,12 @@ impl Layer0 {
             // empty graph does not have.
             return Self { no_edge_in: Vec::new(), outside: Vec::new(), edges: Vec::new() };
         }
-        let mut level = vec![0u8; n];
-        let mut rank_in_layer = vec![i32::MAX; n];
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         for point in graph.get_point_indexation() {
             let at = point.get_origin_id();
-            if at >= n {
-                continue;
+            if at < n {
+                edges[at] = point.get_neighborhood_id()[0].iter().map(|e| e.d_id).collect();
             }
-            let pid = point.get_point_id();
-            level[at] = pid.0;
-            rank_in_layer[at] = pid.1;
-            edges[at] = point.get_neighborhood_id()[0].iter().map(|e| e.d_id).collect();
         }
         let mut into = vec![false; n];
         for (at, out) in edges.iter().enumerate() {
@@ -443,16 +436,8 @@ impl Layer0 {
                 }
             }
         }
-        let top = level.iter().copied().max().unwrap_or(0);
         let mut reached = vec![false; n];
-        // Under parallel insertion, the entry point is the first point placed on
-        // the top layer (`rank_in_layer == 0`), not necessarily the smallest
-        // `origin_id`. The 128-probe reachability check after `link_cut_off`
-        // independently backstops connectivity from the library's own entry point.
-        let entry = (0..n)
-            .find(|&i| level[i] == top && rank_in_layer[i] == 0)
-            .or_else(|| (0..n).find(|&i| level[i] == top));
-        if let Some(entry) = entry {
+        if let Some(entry) = graph.get_entry_point_id().filter(|&entry| entry < n) {
             // The entry point needs no edge into it: every search starts there.
             into[entry] = true;
             reached[entry] = true;
@@ -478,6 +463,79 @@ impl Layer0 {
     }
 }
 
+/// The threads that build a graph of `vectors` on this node: one below
+/// [`PARALLEL_BUILD_MIN_VECTORS`], so that a small graph is the same on every build.
+fn build_threads(vectors: usize) -> usize {
+    #[cfg(test)]
+    if let Some(threads) = BUILD_THREADS.with(|t| t.get()) {
+        return threads;
+    }
+    if vectors < PARALLEL_BUILD_MIN_VECTORS {
+        return 1;
+    }
+    threads(std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// The most threads one build takes on a node with so many processors: half of them, which leaves the others to its
+/// clients, and all but one, up to [`BUILD_THREADS_SMALL_NODE`], where that is more.
+fn threads(processors: usize) -> usize {
+    (processors / 2).max(processors.saturating_sub(1).clamp(1, BUILD_THREADS_SMALL_NODE))
+}
+
+/// Insert the vectors of `order` into `graph`, each under its place in it, on `threads` threads.
+///
+/// With more than one, the first [`PARALLEL_BUILD_WARMUP`] go in one after the other, and the threads then take the others
+/// [`BUILD_CHUNK_SIZE`] at a time (ADR-294, ADR-298).
+fn insert<'v, D>(
+    graph: &Hnsw<'static, f32, D>,
+    engine: &Engine,
+    order: &[usize],
+    vector: impl Fn(usize) -> &'v [f32] + Sync,
+    threads: usize,
+) -> Result<()>
+where
+    D: hnsw_rs::anndists::dist::Distance<f32> + Default + Send + Sync,
+{
+    let first = if threads > 1 { PARALLEL_BUILD_WARMUP.min(order.len()) } else { order.len() };
+    for (id, &src) in order[..first].iter().enumerate() {
+        engine.check_walk(kimmy_storage::WalkScope::Background)?;
+        graph.insert((vector(src), id));
+    }
+    if first == order.len() {
+        return Ok(());
+    }
+    let next_id = AtomicUsize::new(first);
+    let stopped = AtomicBool::new(false);
+    let stop_err: parking_lot::Mutex<Option<kimmy_storage::StorageError>> =
+        parking_lot::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            // UNSUPERVISED: short-lived std::thread::scope worker joined synchronously by build_once; any panic propagates to the supervised builder task
+            scope.spawn(|| {
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Err(e) = engine.check_walk(kimmy_storage::WalkScope::Background) {
+                        stopped.store(true, Ordering::Relaxed);
+                        stop_err.lock().get_or_insert(e);
+                        return;
+                    }
+                    let start = next_id.fetch_add(BUILD_CHUNK_SIZE, Ordering::Relaxed);
+                    if start >= order.len() {
+                        return;
+                    }
+                    let end = (start + BUILD_CHUNK_SIZE).min(order.len());
+                    for (id, &src) in order.iter().enumerate().take(end).skip(start) {
+                        graph.insert((vector(src), id));
+                    }
+                }
+            });
+        }
+    });
+    match stop_err.into_inner() {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
 /// Give every point a build left cut off at layer 0 ([`Layer0`]) an edge into
 /// it from [`LINK_EDGES`] of its nearest linked points, until none is cut off
 /// (ADR-241). Returns how many edges were added, and how many points are still
@@ -494,8 +552,8 @@ impl Layer0 {
 /// no edge into it. 0.3.5 left 0.1% of a collection of low intrinsic
 /// dimension like that at 10,000 to 100,000 vectors, and 1.5% to 8% of
 /// uniformly random 384-dimensional ones; no search returns them. The edge is
-/// added past the cap, never by displacing another (`add_layer0_edges`, the
-/// one function kimmydb's copy of the library adds), so no point loses an
+/// added past the cap, never by displacing another (`add_layer0_edges`, which
+/// kimmydb's copy of the library adds), so no point loses an
 /// edge into it, and every measured build was linked in one round, in under a
 /// second at 100,000 vectors of realistic data.
 fn link_cut_off<D>(graph: &Hnsw<'static, f32, D>, engine: &Engine) -> Result<(usize, usize)>
@@ -709,6 +767,8 @@ thread_local! {
     static SKIP_LINKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many build attempts this thread has made.
     static BUILD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many threads a build on this thread takes, whatever the node and the size.
+    static BUILD_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// fsync a file or a directory: what [`HnswIndex::save`] writes, and the
@@ -1099,81 +1159,11 @@ impl HnswIndex {
             Vec::new()
         };
 
-        // Bounded parallel insertion via `std::thread::scope` above
-        // `PARALLEL_BUILD_MIN_VECTORS` (ADR-294); sequential below 500 to keep
-        // small-fixture graphs 100% deterministic.
-        let build_threads = if n >= PARALLEL_BUILD_MIN_VECTORS {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .saturating_sub(1)
-                .clamp(1, MAX_BUILD_THREADS)
-        } else {
-            1
-        };
-
-        if build_threads == 1 || n < PARALLEL_BUILD_MIN_VECTORS {
-            for (id, &src) in order.iter().enumerate() {
-                engine.check_walk(kimmy_storage::WalkScope::Background)?;
-                let slice = &flat_vectors[src * dim..(src + 1) * dim];
-                match &graph {
-                    Graph::Cosine(g) => g.insert((slice, id)),
-                    Graph::Euclidean(g) => g.insert((slice, id)),
-                }
-            }
-        } else {
-            // Seed the first `PARALLEL_BUILD_WARMUP` points sequentially so the
-            // entry point and initial upper-layer skeleton are established
-            // cleanly before worker threads begin inserting concurrently.
-            let warmup = PARALLEL_BUILD_WARMUP.min(n);
-            for (id, &src) in order.iter().enumerate().take(warmup) {
-                engine.check_walk(kimmy_storage::WalkScope::Background)?;
-                let slice = &flat_vectors[src * dim..(src + 1) * dim];
-                match &graph {
-                    Graph::Cosine(g) => g.insert((slice, id)),
-                    Graph::Euclidean(g) => g.insert((slice, id)),
-                }
-            }
-            let next_id = AtomicUsize::new(warmup);
-            let stopped = AtomicBool::new(false);
-            let stop_err: parking_lot::Mutex<Option<kimmy_storage::StorageError>> =
-                parking_lot::Mutex::new(None);
-            std::thread::scope(|scope| {
-                for _ in 0..build_threads {
-                    // UNSUPERVISED: short-lived std::thread::scope worker joined synchronously by build_once; any panic propagates to the supervised builder task
-                    scope.spawn(|| {
-                        loop {
-                            if stopped.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if let Err(e) = engine.check_walk(kimmy_storage::WalkScope::Background)
-                            {
-                                stopped.store(true, Ordering::Relaxed);
-                                let mut slot = stop_err.lock();
-                                if slot.is_none() {
-                                    *slot = Some(e);
-                                }
-                                return;
-                            }
-                            let start = next_id.fetch_add(BUILD_CHUNK_SIZE, Ordering::Relaxed);
-                            if start >= n {
-                                return;
-                            }
-                            let end = (start + BUILD_CHUNK_SIZE).min(n);
-                            for (id, &src) in order.iter().enumerate().take(end).skip(start) {
-                                let slice = &flat_vectors[src * dim..(src + 1) * dim];
-                                match &graph {
-                                    Graph::Cosine(g) => g.insert((slice, id)),
-                                    Graph::Euclidean(g) => g.insert((slice, id)),
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(e) = stop_err.into_inner() {
-                return Err(e.into());
-            }
+        let build_threads = build_threads(n);
+        let vector = |src: usize| &flat_vectors[src * dim..(src + 1) * dim];
+        match &graph {
+            Graph::Cosine(g) => insert(g, engine, &order, vector, build_threads)?,
+            Graph::Euclidean(g) => insert(g, engine, &order, vector, build_threads)?,
         }
         drop(flat_vectors);
         drop(order);
@@ -2283,9 +2273,9 @@ mod tests {
     /// | 0.3.5 | 52 | 0–0.2% | up to 2 |
     /// | 0.3.5, linked | 24 | none | none |
     ///
-    /// A build is a function of its records and its attempt, so the three
-    /// draws here are the same three graphs on every run, and the assertions
-    /// are about the library and the linking, not bets on a draw.
+    /// Each draw is built by 4 threads and by 64, more than a node of today has
+    /// for one build (ADR-316). The threads take the points in the order of the
+    /// draw, but which of them is in first differs a little from run to run.
     ///
     /// **Ignored, and run by its own CI job in release.** A 384-dimensional
     /// graph costs 146 seconds to build in a debug profile against 21 in
@@ -2303,9 +2293,11 @@ mod tests {
         let (engine, shadow, _dir) = setup(COUNT, DIM);
         let vectors = vectors_by_key(&engine, &shadow);
 
-        for draw in 0..DRAWS {
+        for (draw, threads) in (0..DRAWS).flat_map(|draw| [(draw, 4), (draw, 64)]) {
+            BUILD_THREADS.with(|t| t.set(Some(threads)));
             let (index, reach) =
                 HnswIndex::build_once(&engine, &shadow, Metric::Cosine, DIM, draw).unwrap();
+            BUILD_THREADS.with(|t| t.set(None));
             assert_eq!(reach.sampled, REACHABILITY_SAMPLE, "the sample must be full at this size");
             assert!(
                 reach.unreachable <= reach.missed,
@@ -2514,6 +2506,381 @@ mod tests {
                 over(&unreachable, 3),
                 over(&unreachable, 8),
             );
+        }
+    }
+
+    /// The vectors that the thread counts are compared on, `i` of them being a query beyond the collection.
+    #[derive(Clone, Copy, Debug)]
+    enum Shape384 {
+        /// Every coordinate by itself: the hardest there is for a graph.
+        Uniform,
+        /// 24 dimensions in 384, and a little noise: nearer what an embedding model writes.
+        Latent,
+        /// 40 tight clusters, far from each other: what leaves parts of a graph without a way to the others.
+        Clustered,
+    }
+
+    impl Shape384 {
+        const DIM: usize = 384;
+
+        fn vectors(self, count: usize) -> Vec<Vec<f32>> {
+            let of = |seed: u64| pseudo_random(seed, Self::DIM);
+            let seed = |i: usize| (7 << 40) | (i as u64 + 1);
+            let projection: Vec<Vec<f32>> =
+                (0..Self::DIM).map(|row| pseudo_random(0xfeed_0000 + row as u64, 24)).collect();
+            let centres: Vec<Vec<f32>> = (0..40).map(|c| of(0xce57_0000 + c)).collect();
+            (0..count)
+                .map(|i| match self {
+                    Shape384::Uniform => of(seed(i)),
+                    Shape384::Latent => {
+                        let z = pseudo_random(seed(i), 24);
+                        let noise = of(seed(i) ^ 0x5eed_5eed_5eed_5eed);
+                        let row =
+                            |row: &Vec<f32>| row.iter().zip(&z).map(|(p, x)| p * x).sum::<f32>();
+                        projection.iter().zip(noise).map(|(r, e)| row(r) + 0.05 * e).collect()
+                    }
+                    Shape384::Clustered => {
+                        let centre = &centres
+                            [(seed(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as usize % 40];
+                        centre.iter().zip(of(seed(i))).map(|(c, e)| c + 0.2 * e).collect()
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// [`DistCosine`], for which a thread that inserts gives way after every 16 distances. Its insertion takes some hundred
+    /// times that, so as many are under way at once as there are threads, on a machine with fewer processors too.
+    #[derive(Default, Clone, Copy)]
+    struct GivingWay;
+
+    static GIVE_WAY: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static DISTANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl hnsw_rs::anndists::dist::Distance<f32> for GivingWay {
+        fn eval(&self, a: &[f32], b: &[f32]) -> f32 {
+            if GIVE_WAY.load(Ordering::Relaxed) {
+                let n = DISTANCES.with(|n| n.replace(n.get() + 1));
+                if n % 16 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            DistCosine.eval(a, b)
+        }
+    }
+
+    /// A graph of `vectors` by themselves, inserted as a build does, on `threads` threads, then linked. With it the edges that
+    /// the linking added, the points it left cut off, and the time of the insertion.
+    fn graph_of<D>(
+        engine: &Engine,
+        vectors: &[Vec<f32>],
+        attempt: usize,
+        threads: usize,
+    ) -> (Hnsw<'static, f32, D>, usize, usize, std::time::Duration)
+    where
+        D: hnsw_rs::anndists::dist::Distance<f32> + Default + Send + Sync,
+    {
+        let mut order: Vec<usize> = (0..vectors.len()).collect();
+        insertion_order(&mut order, attempt);
+        let graph =
+            Hnsw::new(MAX_CONNECTIONS, vectors.len(), MAX_LAYERS, EF_CONSTRUCTION, D::default());
+        let started = std::time::Instant::now();
+        insert(&graph, engine, &order, |src| vectors[src].as_slice(), threads).unwrap();
+        let took = started.elapsed();
+        let (linked, cut_off) = link_cut_off(&graph, engine).unwrap();
+        (graph, linked, cut_off, took)
+    }
+
+    fn numbers(name: &str, default: &[usize]) -> Vec<usize> {
+        match std::env::var(name) {
+            Ok(list) => list.split(',').map(|n| n.parse().unwrap()).collect(),
+            Err(_) => default.to_vec(),
+        }
+    }
+
+    /// Whether more threads make a poorer graph: its recall of the 10 nearest at the effort of a search and at a quarter of
+    /// it, every point asked for itself, and what the linking had to do. A row for each shape, size and number of threads.
+    #[test]
+    #[ignore = "a measurement: run it in release when the threads of a build change"]
+    fn a_graph_by_the_threads_that_built_it() {
+        let engine_dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&engine_dir.path().join("kimmy.redb")).unwrap();
+        let draws = numbers("KIMMY_BUILD_DRAWS", &[5])[0];
+        for count in numbers("KIMMY_BUILD_SIZES", &[500, 600, 1_000, 2_000, 4_000]) {
+            for shape in [Shape384::Uniform, Shape384::Latent, Shape384::Clustered] {
+                const QUERIES: usize = 200;
+                let mut all = shape.vectors(count + QUERIES);
+                let queries = all.split_off(count);
+                let vectors = all;
+                let nearest: Vec<HashSet<usize>> = queries
+                    .iter()
+                    .map(|q| {
+                        let mut by: Vec<(f32, usize)> = vectors
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| (kimmy_core::similarity(q, v, Metric::Cosine), i))
+                            .collect();
+                        by.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        by.iter().take(10).map(|(_, i)| *i).collect()
+                    })
+                    .collect();
+                for threads in numbers("KIMMY_BUILD_THREADS", &[1, 4, 8, 16, 32, 64]) {
+                    let (mut at_200, mut at_50) = (Vec::new(), Vec::new());
+                    let (mut lost, mut sampled, mut edges, mut cut) = (0, 0, 0, 0);
+                    let mut took = Vec::new();
+                    for draw in 0..draws {
+                        let mut order: Vec<usize> = (0..count).collect();
+                        insertion_order(&mut order, draw);
+                        GIVE_WAY.store(threads > 1, Ordering::Relaxed);
+                        let (graph, linked, cut_off, time) =
+                            graph_of::<GivingWay>(&engine, &vectors, draw, threads);
+                        GIVE_WAY.store(false, Ordering::Relaxed);
+                        let recall = |ef: usize| {
+                            let found: usize = queries
+                                .iter()
+                                .zip(&nearest)
+                                .map(|(q, near)| {
+                                    let found = graph.search(q, 20.max(ef / 10), ef);
+                                    found
+                                        .iter()
+                                        .take(10)
+                                        .filter(|n| near.contains(&order[n.d_id]))
+                                        .count()
+                                })
+                                .sum();
+                            found as f64 / (10 * QUERIES) as f64
+                        };
+                        at_200.push(recall(MIN_EF_SEARCH_WALK));
+                        at_50.push(recall(50));
+                        let itself = |id: usize| {
+                            graph
+                                .search(
+                                    &vectors[order[id]],
+                                    REACHABILITY_CONFIRM_K,
+                                    REACHABILITY_CONFIRM_EF,
+                                )
+                                .iter()
+                                .any(|n| n.d_id == id)
+                        };
+                        let missing: Vec<usize> = (0..count).filter(|id| !itself(*id)).collect();
+                        lost += missing.len();
+                        let stride = count / REACHABILITY_SAMPLE;
+                        sampled = sampled.max(
+                            missing
+                                .iter()
+                                .filter(|id| {
+                                    **id % stride == 0 && **id / stride < REACHABILITY_SAMPLE
+                                })
+                                .count(),
+                        );
+                        edges += linked;
+                        cut += cut_off;
+                        took.push(time.as_millis());
+                    }
+                    let of = |v: &[f64]| {
+                        let min = v.iter().copied().fold(1.0, f64::min);
+                        format!("{:.4} (min {min:.4})", v.iter().sum::<f64>() / v.len() as f64)
+                    };
+                    println!(
+                        "{shape:?} n={count} threads={threads} draws={draws}: recall {} at ef 50 {} | not found by itself \
+                         {lost}, most sampled {sampled} | linked {edges}, left cut off {cut} | ms {took:?}",
+                        of(&at_200),
+                        of(&at_50),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_larger_node_builds_on_more_of_its_processors() {
+        // Up to 8 processors what it was: all but one, and at most 4.
+        let of = [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (8, 4),
+            (9, 4),
+            (10, 5),
+            (16, 8),
+            (64, 32),
+            (192, 96),
+        ];
+        for (processors, expected) in of {
+            assert_eq!(threads(processors), expected, "of {processors}");
+        }
+        let here = threads(std::thread::available_parallelism().unwrap().get());
+        assert_eq!(build_threads(PARALLEL_BUILD_MIN_VECTORS), here);
+        assert_eq!(build_threads(PARALLEL_BUILD_MIN_VECTORS - 1), 1);
+    }
+
+    /// A graph is as good from many threads as from one, with as many insertions under way as there can be at this size, in a
+    /// collection of the size where the threads begin. The full comparison is `a_graph_by_the_threads_that_built_it`.
+    #[test]
+    fn a_small_graph_from_many_threads_finds_what_one_from_a_single_thread_finds() {
+        let engine_dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&engine_dir.path().join("kimmy.redb")).unwrap();
+        const COUNT: usize = 600;
+        const QUERIES: usize = 50;
+        for clusters in [0, 12] {
+            let centre =
+                |i: usize| pseudo_random(0xce57_0000 + (i * 31 % clusters.max(1)) as u64, 64);
+            let vector = |i: usize| -> Vec<f32> {
+                let own = pseudo_random(i as u64 + 1, 64);
+                match clusters {
+                    0 => own,
+                    _ => centre(i).iter().zip(own).map(|(c, e)| c + 0.2 * e).collect(),
+                }
+            };
+            let vectors: Vec<Vec<f32>> = (0..COUNT).map(vector).collect();
+            let queries: Vec<Vec<f32>> = (COUNT..COUNT + QUERIES).map(vector).collect();
+            let found = |threads: usize| {
+                GIVE_WAY.store(threads > 1, Ordering::Relaxed);
+                let (graph, _, cut_off, _) = graph_of::<GivingWay>(&engine, &vectors, 0, threads);
+                GIVE_WAY.store(false, Ordering::Relaxed);
+                assert_eq!(cut_off, 0, "{threads} threads, {clusters} clusters");
+                let mut order: Vec<usize> = (0..COUNT).collect();
+                insertion_order(&mut order, 0);
+                for (id, &src) in order.iter().enumerate() {
+                    let near = graph.search(
+                        &vectors[src],
+                        REACHABILITY_CONFIRM_K,
+                        REACHABILITY_CONFIRM_EF,
+                    );
+                    assert!(near.iter().any(|n| n.d_id == id), "{threads} threads lost {id}");
+                }
+                let hits: usize = queries
+                    .iter()
+                    .map(|query| {
+                        let mut exact: Vec<usize> = (0..COUNT).collect();
+                        let score = |i: &usize| {
+                            kimmy_core::similarity(query, &vectors[order[*i]], Metric::Cosine)
+                        };
+                        exact.sort_by(|a, b| score(b).total_cmp(&score(a)));
+                        let near = graph.search(query, 10, 50);
+                        near.iter().filter(|n| exact[..10].contains(&n.d_id)).count()
+                    })
+                    .sum();
+                hits as f64 / (10 * QUERIES) as f64
+            };
+            let (one, many) = (found(1), found(64));
+            assert!(many >= one - 0.02 && many > 0.95, "{clusters} clusters: {many} after {one}");
+        }
+    }
+
+    thread_local! {
+        /// What the next distance that this thread asks for waits for.
+        static HELD: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Holding;
+
+    impl hnsw_rs::anndists::dist::Distance<f32> for Holding {
+        fn eval(&self, a: &[f32], b: &[f32]) -> f32 {
+            if let Some(release) = HELD.with(|held| held.borrow_mut().take()) {
+                release.recv().unwrap();
+            }
+            DistL2.eval(a, b)
+        }
+    }
+
+    /// Two points come to a new top layer at the same time, and the one placed there second is ready first: every search starts
+    /// from it. The other one, far from all the rest, has lost every edge into it by the end. It has to be linked like any other
+    /// point, although it is the first one of its layer (ADR-316).
+    #[test]
+    fn a_top_point_that_no_search_starts_from_is_linked_like_any_other() {
+        let new = |n: usize| Hnsw::<f32, Holding>::new(4, n, MAX_LAYERS, 8, Holding {});
+        // The library draws the levels in one order for every graph: find two that are the first on a top layer, with 60 points
+        // after them that stay below it.
+        let levels = new(1_000);
+        (0..1_000).for_each(|id| levels.insert((&[id as f32, 0.0], id)));
+        let mut level = vec![0; 1_000];
+        for point in levels.get_point_indexation() {
+            level[point.get_origin_id()] = point.get_point_id().0;
+        }
+        let (first, second) = (10..900)
+            .find_map(|first| {
+                let below = level[..first].iter().all(|&l| l < level[first]);
+                let second = (first + 1..900).find(|&at| level[at] >= level[first])?;
+                let alone = level[second + 1..second + 60].iter().all(|&l| l <= level[first]);
+                (below && alone && level[second] == level[first]).then_some((first, second))
+            })
+            .expect("the levels hold such a pair");
+
+        let vector = |id: usize| match id {
+            _ if id == first => vec![1_000.0, 1_000.0],
+            _ => pseudo_random(id as u64 + 1, 2),
+        };
+        let count = second + 60;
+        let graph = new(count);
+        (0..first).for_each(|id| graph.insert((&vector(id), id)));
+        let (release, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                HELD.with(|at| *at.borrow_mut() = Some(held));
+                graph.insert((&vector(first), first));
+            });
+            // It is in its layer before it asks for the first distance.
+            while graph.get_nb_point() == first {
+                std::thread::yield_now();
+            }
+            (first + 1..=second).for_each(|id| graph.insert((&vector(id), id)));
+            release.send(()).unwrap();
+        });
+        (second + 1..count).for_each(|id| graph.insert((&vector(id), id)));
+
+        let found = || graph.search(&vector(first), 32, 800).iter().any(|n| n.d_id == first);
+        assert_eq!(graph.get_entry_point_id(), Some(second), "premise: the searches start there");
+        assert!(!found(), "premise: it has lost every edge into it");
+        assert!(Layer0::read(&graph).cut_off().contains(&first));
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        assert_eq!(link_cut_off(&graph, &engine).unwrap().1, 0);
+        assert!(found());
+    }
+
+    /// How long a build takes by its threads, in turns, and beside it what the machine itself gives so many threads: as many
+    /// graphs at once, one thread each, which share nothing.
+    #[test]
+    #[ignore = "a measurement: run it in release when the threads of a build change"]
+    fn the_time_of_a_build_by_its_threads() {
+        let engine_dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&engine_dir.path().join("kimmy.redb")).unwrap();
+        let count = numbers("KIMMY_BUILD_SIZES", &[10_000])[0];
+        let own = numbers("KIMMY_BUILD_OWN", &[2_000])[0];
+        let turns = numbers("KIMMY_BUILD_DRAWS", &[5])[0];
+        let threads = numbers("KIMMY_BUILD_THREADS", &[1, 4, 8]);
+        for shape in [Shape384::Uniform, Shape384::Latent] {
+            let vectors = shape.vectors(count);
+            let mut together = vec![Vec::new(); threads.len()];
+            let mut apart = vec![Vec::new(); threads.len()];
+            for turn in 0..turns {
+                for at in 0..threads.len() {
+                    let at = if turn % 2 == 0 { at } else { threads.len() - 1 - at };
+                    let (_, _, _, took) = graph_of::<DistCosine>(&engine, &vectors, 0, threads[at]);
+                    together[at].push((count as f64 / took.as_secs_f64()).round());
+                    let started = std::time::Instant::now();
+                    std::thread::scope(|scope| {
+                        for _ in 0..threads[at] {
+                            scope.spawn(|| graph_of::<DistCosine>(&engine, &vectors[..own], 0, 1));
+                        }
+                    });
+                    let took = started.elapsed().as_secs_f64();
+                    apart[at].push(((own * threads[at]) as f64 / took).round());
+                }
+            }
+            for (at, threads) in threads.iter().enumerate() {
+                println!(
+                    "{shape:?} threads={threads}: one graph of {count}: {:?} vectors/s | {threads} graphs of {own}: {:?} vectors/s",
+                    together[at], apart[at]
+                );
+            }
         }
     }
 

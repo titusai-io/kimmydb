@@ -1,9 +1,18 @@
 --- a/src/hnsw.rs
 +++ b/src/hnsw.rs
-@@ -1289,6 +1289,45 @@
+@@ -1289,6 +1289,54 @@
          &self.layer_indexed_points
      }
  
++    /// kimmydb: the data id of the point that every search and insertion starts
++    /// from, `None` in an empty graph. After insertions from several threads it
++    /// cannot be told from the points' ids: of two that were placed on a new top
++    /// layer at the same time, it is the one whose insertion ended first.
++    pub fn get_entry_point_id(&self) -> Option<DataId> {
++        let entry_point = self.layer_indexed_points.entry_point.read();
++        entry_point.as_ref().map(|point| point.get_origin_id())
++    }
++
 +    /// kimmydb: add each `(from, to)` pair of data ids as an edge from `from`
 +    /// to `to` in layer 0, keeping `from`'s neighbour list sorted by distance.
 +    ///
