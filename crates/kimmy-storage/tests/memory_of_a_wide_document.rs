@@ -165,9 +165,12 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
             delete as f64 / 1e6,
         );
         for (write, took) in [("$set", update), ("replace", replace)] {
-            assert!(took <= 2 * said, "{what}: a {write} took {took}, and was said to take {said}");
+            assert!(
+                2 * took <= 3 * said,
+                "{what}: a {write} took {took}, and was said to take {said}"
+            );
         }
-        assert!(said <= 2 * update.max(replace), "{what}: {said} for {update} and {replace}");
+        assert!(2 * said <= 3 * update.max(replace), "{what}: {said} for {update} and {replace}");
         // A join has two states. Of a long string the store has the most, in pages that differ from run to run.
         let states = if what.starts_with("a string") { 4 } else { 2 };
         assert!(join <= states * said, "{what}: a join took {join}, a write {said}");
