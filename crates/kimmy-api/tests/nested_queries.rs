@@ -1,7 +1,8 @@
 //! A query cannot end the node by building a value too deep for a stack: over HTTP, on a server
 //! whose threads have the stack the server's have, every request that did is answered with a
 //! `400` that names the limit, and the server answers the next one. Nor can it by a path that
-//! was read once for each way through a value, whose number doubled with each level.
+//! was read once for each way through a value, whose number doubled with each level, or by one
+//! value written to every element of an array.
 //!
 //! A stack that overflows ends the process, and so does memory that runs out, so the server runs
 //! in a child of the test, with little memory to take: its end is a failure of the test, and not
@@ -226,7 +227,7 @@ fn a_path_longer_than_a_value_is_deep_is_refused_and_the_server_answers_on() {
         let server = Server::start().await;
         let long = names(200_000);
         let p = long.as_str();
-        let too_long = "a path of 200000 names is over the limit of 256 levels";
+        let too_long = "a dotted path may have at most 256 names, this one has 200000";
         for stage in [
             json!({"$project": {p: 1}}),
             json!({"$project": {p: "$q"}}),
@@ -473,5 +474,93 @@ fn a_definition_too_deep_to_be_read_back_is_refused_and_the_collection_is_there(
             let (status, answer) = server.send(method, path, &json!({})).await;
             assert!((200..300).contains(&status), "{method} {path}: {answer}");
         }
+    });
+}
+
+/// One value of a request or of a document, written to or copied beside each element of an
+/// array, is counted at each of them before it is written.
+#[test]
+fn a_value_written_to_every_element_of_an_array_is_refused_before_it_is() {
+    in_a_child("a_value_written_to_every_element_of_an_array_is_refused_before_it_is", async {
+        let server = Server::start().await;
+        let alive = async |name: &str| {
+            let (status, answer) = server.post("find", &json!({"filter": {"_id": 1}})).await;
+            assert_eq!(status, 200, "after {name}: {answer}");
+        };
+        // A reader alone.
+        let range = json!({"$set": {"v": {"$range": [0, 10_000]}}});
+        for (name, stage) in [
+            ("$set", json!({"$set": {"v.x": "$v"}})),
+            ("$project", json!({"$project": {"v.x": "$v"}})),
+        ] {
+            let size = json!({"$project": {"n": {"$size": "$v"}}});
+            let (status, answer) = server.aggregate(json!([range, stage, size])).await;
+            assert_eq!(status, 413, "{name}: {answer}");
+            assert!(answer.contains("\"error\":\"answer_too_large\""), "{name}: {answer}");
+            assert!(answer.contains("16 MiB document limit"), "{name}: {answer}");
+            alive(name).await;
+        }
+
+        // Writers, on both kinds of collection.
+        let objects = vec![json!({}); 20_000];
+        let mut arrays = json!({"_id": "a"});
+        let mut past_the_end = json!({});
+        for n in 0..40 {
+            arrays[format!("a{n}")] = json!([]);
+            past_the_end[format!("a{n}.1500000")] = json!(1);
+        }
+        let big = "x".repeat(1 << 20);
+        for policy in ["document", "field"] {
+            let new = json!({"name": policy, "mergePolicy": policy});
+            let (status, answer) = server.send("POST", "collections", &new).await;
+            assert!((200..300).contains(&status), "{answer}");
+            let at = |route: &str| format!("coll/{policy}/{route}");
+            for doc in [&json!({"_id": "l", "l": objects}), &arrays] {
+                let (status, answer) = server.send("POST", &at("docs"), doc).await;
+                assert_eq!(status, 201, "{answer}");
+            }
+            for (name, id, update) in [
+                ("$[]", "l", json!({"$set": {"l.$[].x": big}})),
+                ("$push", "l", json!({"$push": {"l.$[].x": big}})),
+                ("names", "l", json!({"$set": {(format!("l.$[].{big}")): 1}})),
+                ("positions past the end", "a", json!({"$set": past_the_end})),
+            ] {
+                for route in ["update", "find_and_modify"] {
+                    let body = json!({"filter": {"_id": id}, "update": update});
+                    let (status, answer) = server.send("POST", &at(route), &body).await;
+                    let answer = &answer[..answer.len().min(2000)];
+                    assert_eq!(status, 413, "{policy} {route} {name}: {answer}");
+                    assert!(answer.contains("\"error\":\"document_too_large\""), "{answer}");
+                    alive(name).await;
+                }
+            }
+            let piped = json!({"filter": {"_id": "l"}, "update": [{"$set": {"l.x": big}}]});
+            let (status, answer) = server.send("POST", &at("update"), &piped).await;
+            assert_eq!(status, 413, "{policy}, a pipeline: {answer}");
+            // A long path is no longer for each element that has nothing there.
+            let long = "n".repeat(500_000);
+            let unset = json!({"$unset": {(format!("l.$[].{long}")): 1}, "$set": {"z": 1}});
+            let body = json!({"filter": {"_id": "l"}, "update": unset});
+            let (status, answer) = server.send("POST", &at("update"), &body).await;
+            assert_eq!(status, 200, "{policy}: {answer}");
+        }
+
+        // A field beside an array: in the order of a sort, and in the keys of an index.
+        let rows: Vec<Value> = (0..20_000).map(|n| json!({"x": n % 7, "y": n})).collect();
+        let sorted = json!({"_id": "s", "a": rows, "b": big});
+        let (status, answer) = server.send("POST", "coll/s/docs", &sorted).await;
+        assert_eq!(status, 201, "{answer}");
+        let find =
+            json!({"filter": {}, "sort": {"a.x": 1, "a.y": 1, "b": 1}, "projection": {"_id": 1}});
+        let (status, answer) = server.send("POST", "coll/s/find", &find).await;
+        assert_eq!(status, 200, "{answer}");
+        let wide = json!({"_id": "w", "a": (0..900).collect::<Vec<i32>>(), "b": big});
+        let (status, answer) = server.send("POST", "coll/w/docs", &wide).await;
+        assert_eq!(status, 201, "{answer}");
+        let index = json!({"fields": [{"path": "b"}, {"path": "a"}]});
+        let (status, answer) = server.send("POST", "coll/w/indexes", &index).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer.contains("901 entries would take"), "{answer}");
+        alive("an index").await;
     });
 }

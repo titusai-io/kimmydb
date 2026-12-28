@@ -2575,15 +2575,18 @@ fn sort_array(items: Vec<Bson>, order: &ArrayOrder) -> Vec<Bson> {
         }
         ArrayOrder::Keys(keys) => {
             let none = Document::new();
-            let mut keyed: Vec<(Vec<Bson>, Bson)> = items
-                .into_iter()
-                .map(|item| {
-                    let doc = if let Bson::Document(d) = &item { d } else { &none };
-                    (shape::element_sort_keys(keys, doc), item)
+            let mut keyed: Vec<(Vec<&Bson>, usize)> = items
+                .iter()
+                .enumerate()
+                .map(|(at, item)| {
+                    let doc = if let Bson::Document(d) = item { d } else { &none };
+                    (shape::element_sort_keys(keys, doc), at)
                 })
                 .collect();
             keyed.sort_by(|a, b| shape::compare_keys(keys, &a.0, &b.0));
-            keyed.into_iter().map(|(_, item)| item).collect()
+            let order: Vec<usize> = keyed.into_iter().map(|(_, at)| at).collect();
+            let mut items = items;
+            order.into_iter().map(|at| std::mem::replace(&mut items[at], Bson::Null)).collect()
         }
     }
 }

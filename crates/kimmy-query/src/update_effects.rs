@@ -54,9 +54,8 @@ use std::collections::HashSet;
 
 use crate::filter::{self, Filter};
 use crate::path;
-use crate::update::{
-    OpKind, Operation, Target, Update, apply_to_at, concrete_paths, has_positional,
-};
+use crate::update::{OpKind, Operation, Target, Update, apply_to_at, has_positional};
+use crate::update_places::places_of;
 
 /// The plan of one update on an existing document.
 #[derive(Debug)]
@@ -101,15 +100,14 @@ pub fn apply_with_effects(
         }
         Update::Operators(ops) => ops,
     };
-    let concrete = concrete_paths(operations, doc, at.as_ref(), |op| {
-        !matches!(op.kind, OpKind::SetOnInsert(_))
-    })?;
+    let places =
+        places_of(operations, doc, at.as_ref(), |op| !matches!(op.kind, OpKind::SetOnInsert(_)))?;
     let mut items = Vec::new();
     let mut hoisted = HashSet::new();
-    for (op, paths) in operations.iter().zip(&concrete) {
-        for p in paths {
-            classify(op, p, doc, &next, &mut hoisted, &mut items)?;
-        }
+    for (op, places) in operations.iter().zip(&places) {
+        places.each(doc, at.as_ref(), &mut |p| {
+            classify(op, p, doc, &next, &mut hoisted, &mut items)
+        })?;
     }
     Ok(Plan::Effects { effects: build(items, &next), post_image: next })
 }
@@ -350,12 +348,12 @@ pub fn plan_upsert(update: &Update, filter: &Filter, now_ms: i64) -> Result<Upse
             }
         }
         Update::Operators(operations) => {
-            let concrete = concrete_paths(operations, &seed, None, |_| true)?;
+            let places = places_of(operations, &seed, None, |_| true)?;
             let mut hoisted = HashSet::new();
-            for (op, paths) in operations.iter().zip(&concrete) {
-                for p in paths {
-                    creation_of(op, p, &seed, &post, &mut hoisted, &mut fx)?;
-                }
+            for (op, places) in operations.iter().zip(&places) {
+                places.each(&seed, None, &mut |p| {
+                    creation_of(op, p, &seed, &post, &mut hoisted, &mut fx)
+                })?;
             }
         }
     }

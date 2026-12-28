@@ -3,7 +3,7 @@
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
-use kimmy_core::limits::check_path_names;
+use kimmy_core::limits::{MAX_DOCUMENT_BYTES, check_path_names};
 use kimmy_core::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -20,6 +20,10 @@ pub(crate) const ID_FIELD: &str = "_id";
 // ---------------------------------------------------------------------------
 // Sort
 // ---------------------------------------------------------------------------
+
+/// The most bytes the values one document sorts by may take together: four times the largest
+/// document, so no sort by four fields or fewer is near it.
+const MAX_SORT_KEY_BYTES: usize = 4 * MAX_DOCUMENT_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SortKey {
@@ -133,8 +137,26 @@ fn sort_vector(
     on_ambiguous: path::OnAmbiguous,
     refuse: bool,
 ) -> Result<Vec<Bson>> {
-    let own: Vec<Bson> =
-        keys.iter().map(|key| key_value(doc, key, on_ambiguous)).collect::<Result<_>>()?;
+    let mut own: Vec<Bson> = Vec::with_capacity(keys.len());
+    // Each key holds a copy of its value, and a document of documents has a field at each level
+    // that holds most of it: a key for each would be a hundred copies of the document.
+    let mut held = 0usize;
+    for key in keys {
+        let value = key_value(doc, key, on_ambiguous)?;
+        if keys.len() > MAX_SORT_KEY_BYTES / MAX_DOCUMENT_BYTES {
+            held = held.saturating_add(crate::expr::bson_bytes(&value));
+            if held > MAX_SORT_KEY_BYTES {
+                return Err(Error::ValueTooLarge {
+                    what: "the sort key of a document",
+                    bytes: held,
+                    max: MAX_SORT_KEY_BYTES,
+                    limit: "64 MiB limit of a sort key".into(),
+                    remedy: "sort by fewer fields, or by fields that hold less",
+                });
+            }
+        }
+        own.push(value);
+    }
     if keys.len() < 2 || keys.iter().any(|key| key.whole) {
         return Ok(own);
     }
@@ -149,17 +171,16 @@ fn sort_vector(
             whole: false,
         })
         .collect();
-    match walk_tuples(states, keys.len()) {
+    let mut walk = Walk { keys, least: None, coupled: false };
+    match walk_tuples(states, &mut walk) {
         Err(Parallel) if refuse => {
             Err(Error::InvalidQuery("cannot sort with keys that are parallel arrays".into()))
         }
         Err(Parallel) => Ok(own),
-        Ok(walk) if walk.coupled => Ok(walk
-            .tuples
-            .into_iter()
-            .min_by(|a, b| compare_keys(keys, a, b))
-            .expect("a walk yields a tuple")),
-        Ok(_) => Ok(own),
+        Ok(()) if walk.coupled => {
+            Ok(walk.least.expect("a walk yields a tuple").into_iter().cloned().collect())
+        }
+        Ok(()) => Ok(own),
     }
 }
 
@@ -211,11 +232,36 @@ struct PathState<'d, 's> {
 /// Two keys met different arrays.
 struct Parallel;
 
-struct Walk {
-    /// Every tuple of the document, one value per key.
-    tuples: Vec<Vec<Bson>>,
+struct Walk<'k, 'd> {
+    keys: &'k [SortKey],
+    /// The tuple that sorts first of those met so far, one value of the document per key, and
+    /// the first of those that tie. There is a tuple for each element of the array the keys read
+    /// together, and each holds the values of the keys beside it too: they are not copied, or a
+    /// large field beside a long array would take the memory of the node.
+    least: Option<Vec<&'d Bson>>,
     /// Two keys expanded one array together.
     coupled: bool,
+}
+
+impl<'d> Walk<'_, 'd> {
+    fn meet(&mut self, tuple: Vec<&'d Bson>) {
+        let before = |least: &[&Bson]| {
+            for ((key, new), held) in self.keys.iter().zip(&tuple).zip(least) {
+                // The value of a key that is not in the array is one value in every tuple.
+                if std::ptr::eq(*new, *held) {
+                    continue;
+                }
+                let ordering = sort_cmp(new, held);
+                if ordering != Ordering::Equal {
+                    return (ordering == Ordering::Less) != key.descending;
+                }
+            }
+            false
+        };
+        if self.least.as_deref().is_none_or(before) {
+            self.least = Some(tuple);
+        }
+    }
 }
 
 impl<'d, 's> PathState<'d, 's> {
@@ -293,10 +339,10 @@ impl<'d, 's> PathState<'d, 's> {
 /// meet **one** array are expanded together, element by element, and the walk goes on inside each
 /// element with what is left of them: arrays in different elements are not parallel
 /// (q7s4k (b) to (g)).
-fn walk_tuples(
-    mut states: Vec<PathState<'_, '_>>,
-    width: usize,
-) -> std::result::Result<Walk, Parallel> {
+fn walk_tuples<'d>(
+    mut states: Vec<PathState<'d, '_>>,
+    walk: &mut Walk<'_, 'd>,
+) -> std::result::Result<(), Parallel> {
     for state in &mut states {
         state.descend();
     }
@@ -311,15 +357,17 @@ fn walk_tuples(
         }
     }
     let (Some(array), Some(Bson::Array(items))) = (met, met) else {
-        let mut tuple = vec![Bson::Null; width];
+        static EMPTY: std::sync::LazyLock<Bson> = std::sync::LazyLock::new(empty_array_key);
+        let mut tuple = vec![&Bson::Null; walk.keys.len()];
         for state in &states {
             tuple[state.idx] = match state.node {
-                Node::Missing => Bson::Null,
-                Node::Empty => empty_array_key(),
-                Node::At(value) => value.clone(),
+                Node::Missing => &Bson::Null,
+                Node::Empty => &EMPTY,
+                Node::At(value) => value,
             };
         }
-        return Ok(Walk { tuples: vec![tuple], coupled: false });
+        walk.meet(tuple);
+        return Ok(());
     };
     let on: Vec<usize> = (0..states.len())
         .filter(|&at| states[at].array().is_some_and(|other| std::ptr::eq(other, array)))
@@ -327,7 +375,7 @@ fn walk_tuples(
     let expanding = on.iter().any(|&at| states[at].expands());
     let elements: Vec<Option<&Bson>> =
         if expanding && !items.is_empty() { items.iter().map(Some).collect() } else { vec![None] };
-    let mut walk = Walk { tuples: Vec::new(), coupled: expanding && on.len() >= 2 };
+    walk.coupled |= expanding && on.len() >= 2;
     for element in elements {
         let next: Vec<PathState<'_, '_>> = states
             .iter()
@@ -338,11 +386,9 @@ fn walk_tuples(
                 },
             )
             .collect();
-        let inner = walk_tuples(next, width)?;
-        walk.coupled |= inner.coupled;
-        walk.tuples.extend(inner.tuples);
+        walk_tuples(next, walk)?;
     }
-    Ok(walk)
+    Ok(())
 }
 
 /// The value one key sorts a document by: [`sort_value`], or the whole `_id` for a key marked
@@ -365,11 +411,14 @@ fn key_value(doc: &Document, key: &SortKey, on_ambiguous: path::OnAmbiguous) -> 
 /// stage's only. One function serves `$sortArray` and `$push`, and both are recorded: q7s4p 1 to
 /// 16 (an empty array, `null` and a missing key, and nested empties, both directions; the ties
 /// keep their input order, as the stable sorts with a reversed comparison do).
-pub fn element_sort_keys(keys: &[SortKey], doc: &Document) -> Vec<Bson> {
+///
+/// The values are the element's own and not copies, which many keys into one large value would
+/// be many of.
+pub fn element_sort_keys<'a>(keys: &[SortKey], doc: &'a Document) -> Vec<&'a Bson> {
     keys.iter().map(|key| element_sort_value(doc, &key.path)).collect()
 }
 
-fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
+fn element_sort_value<'a>(doc: &'a Document, field_path: &str) -> &'a Bson {
     let mut segments = field_path.split('.');
     let mut current: Option<&Bson> = segments.next().and_then(|first| doc.get(first));
     for segment in segments {
@@ -381,10 +430,7 @@ fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
             _ => None,
         };
     }
-    match current {
-        None => Bson::Null,
-        Some(value) => value.clone(),
-    }
+    current.unwrap_or(&Bson::Null)
 }
 
 /// [`compare`], over values already taken by [`sort_keys`].
@@ -393,10 +439,10 @@ fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
 /// key in turn, reversed where the key is descending, `Equal` when every key
 /// agrees. A vector shorter than `keys` — which nothing this crate produces
 /// can be — compares as though the missing keys were absent from both sides.
-pub fn compare_keys(keys: &[SortKey], a: &[Bson], b: &[Bson]) -> Ordering {
+pub fn compare_keys<T: std::borrow::Borrow<Bson>>(keys: &[SortKey], a: &[T], b: &[T]) -> Ordering {
     for (i, key) in keys.iter().enumerate() {
         let (Some(va), Some(vb)) = (a.get(i), b.get(i)) else { break };
-        let ordering = sort_cmp(va, vb);
+        let ordering = sort_cmp(va.borrow(), vb.borrow());
         if ordering != Ordering::Equal {
             return if key.descending { ordering.reverse() } else { ordering };
         }
