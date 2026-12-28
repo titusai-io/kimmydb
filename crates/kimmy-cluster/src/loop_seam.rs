@@ -20,6 +20,8 @@ pub(crate) enum Seen {
     /// A held pull's turn came and its peer could be given no contact: noted by the function that writes the pull's
     /// missed turn.
     TurnMissed { node: NodeId },
+    /// A round failed: from when to when its peer is not dialled.
+    BacksOff { from: Instant, until: Instant },
 }
 
 #[derive(Clone, Copy, Debug)]

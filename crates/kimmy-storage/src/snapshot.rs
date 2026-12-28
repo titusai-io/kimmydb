@@ -201,6 +201,16 @@ pub(crate) fn id_wire_len(id: &DocId) -> usize {
     }
 }
 
+/// What a page's row for a live document costs, a bound: a body of `body` bytes and a merge state of `state`.
+pub(crate) fn document_wire_len(body: usize, state: usize, id: &DocId) -> usize {
+    body + state + id_wire_len(id) + DOCUMENT_OVERHEAD
+}
+
+/// What a page's row for a tombstone costs, likewise, with a key of `key` bytes.
+pub(crate) fn tombstone_wire_len(key: usize, state: usize) -> usize {
+    key + state + TOMBSTONE_OVERHEAD
+}
+
 /// How many leading bytes of a binary or string `_id` its name carries.
 const ID_NAME_PREFIX: usize = 24;
 
@@ -2338,7 +2348,7 @@ impl Engine {
     /// What a page's rows have of [`SNAPSHOT_PAGE_BYTES`] once its other parts,
     /// `fixed` bytes of them, are counted; a test's own room when it set one, or
     /// what a test's own page budget leaves them.
-    fn snapshot_rows_room(&self, fixed: usize) -> usize {
+    pub(crate) fn snapshot_rows_room(&self, fixed: usize) -> usize {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2634,9 +2644,8 @@ impl Engine {
                         // recover, so it cannot be a `SnapshotDoc`, and a receiver
                         // below this node's horizon may well hold the document.
                         if !record.is_live() {
-                            let bytes = doc_key.len()
-                                + record.meta.as_ref().map_or(0, Vec::len)
-                                + TOMBSTONE_OVERHEAD;
+                            let state = record.meta.as_ref().map_or(0, Vec::len);
+                            let bytes = tombstone_wire_len(doc_key.len(), state);
                             let tombstone = SnapshotTombstone {
                                 collection: CollectionId(id),
                                 key: doc_key.clone(),
@@ -2649,10 +2658,8 @@ impl Engine {
                             && let Some(value) = document.get(crate::ID_FIELD)
                         {
                             let doc_id = DocId::try_from_bson(value)?;
-                            let bytes = record.body.len()
-                                + record.meta.as_ref().map_or(0, Vec::len)
-                                + id_wire_len(&doc_id)
-                                + DOCUMENT_OVERHEAD;
+                            let state = record.meta.as_ref().map_or(0, Vec::len);
+                            let bytes = document_wire_len(record.body.len(), state, &doc_id);
                             let document = SnapshotDoc {
                                 collection: CollectionId(id),
                                 id: doc_id,
@@ -2674,10 +2681,8 @@ impl Engine {
                         let (Some(doc_id), Some(body)) = (entry.doc_id, entry.body) else {
                             continue;
                         };
-                        let bytes = body.len()
-                            + entry.meta.as_ref().map_or(0, Vec::len)
-                            + id_wire_len(&doc_id)
-                            + DOCUMENT_OVERHEAD;
+                        let state = entry.meta.as_ref().map_or(0, Vec::len);
+                        let bytes = document_wire_len(body.len(), state, &doc_id);
                         let document = SnapshotDoc {
                             collection: CollectionId(id),
                             id: doc_id,
@@ -2695,6 +2700,7 @@ impl Engine {
                         cursor_reserve(doc_key.len(), until.as_ref().map_or(0, Vec::len));
                     if !unit.is_empty() && used + bytes + reserved > room {
                         if out.is_empty() && deleted.is_empty() && !first {
+                            self.note_too_large_for_a_page(id, &doc_key);
                             let what = match &unit[0].1 {
                                 PageRow::Document(document) if unit.len() == 1 => format!(
                                     "document with {} of collection {}",
@@ -3066,7 +3072,7 @@ impl Engine {
         if progress.scope.is_none() {
             // C5: database tombstones are recorded here, while the database sweep runs ONCE after
             // the staged register is applied with the grant on the final page.
-            self.apply_carried_drops(page)?;
+            self.apply_carried_drops(page, progress.pages == 0)?;
         }
         // And the indexes it dropped, on both routes, before the definitions for the
         // reason above: an index dropped and recreated arrives as the new
@@ -4692,7 +4698,7 @@ impl Engine {
     /// tombstone recorded concurrently costs at worst a redundant batch write,
     /// which is idempotent, and one collected by GC costs at worst
     /// re-recording something already past retention.
-    fn apply_carried_drops(&self, page: &SnapshotPage) -> Result<()> {
+    fn apply_carried_drops(&self, page: &SnapshotPage, first_page: bool) -> Result<()> {
         if page.dropped_collections.is_empty() {
             return Ok(());
         }
@@ -4741,19 +4747,24 @@ impl Engine {
         for (id, dropped) in &database_drops {
             self.record_database_tombstone_by_id(*id, *dropped)?;
         }
+        // A peer may only deny what its own coverage names (ADR-163). The list rides every page, so what it denies beside
+        // that is said once for the pull, with the first.
+        let (named, unnamed): (Vec<_>, Vec<_>) = page
+            .dropped_collections
+            .iter()
+            .partition(|(_, dropped)| dropped.hlc <= page.versions.get(dropped.origin()));
+        if let Some((id, dropped)) = unnamed.first().filter(|_| first_page) {
+            warn!(
+                collections = unnamed.len(),
+                first = %id,
+                stamp = ?dropped,
+                covered_to = ?page.versions.get(dropped.origin()),
+                "a whole-database page denied a collection with a stamp its sender's own \
+                 coverage does not name; ignored"
+            );
+        }
         let mut absent = Vec::new();
-        for (id, dropped) in &page.dropped_collections {
-            // A peer may only deny what its own coverage names (ADR-163).
-            if dropped.hlc > page.versions.get(dropped.origin()) {
-                warn!(
-                    collection = %id,
-                    stamp = ?dropped,
-                    covered_to = ?page.versions.get(dropped.origin()),
-                    "a whole-database page denied a collection with a stamp its sender's own \
-                     coverage does not name; ignored"
-                );
-                continue;
-            }
+        for (id, dropped) in &named {
             // Named by the sender's coverage, so safe to fold into the clock: the
             // floor this node restores from the tombstone is this stamp.
             self.witness(dropped);

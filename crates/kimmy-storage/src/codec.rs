@@ -534,6 +534,33 @@ pub fn doc_record_state_hash(input: &[u8]) -> Option<[u8; 16]> {
     RawRecord::read(input).ok()?.state.hash().ok()?
 }
 
+/// At least what the body and the merge state of an encoded record take together when they are sent. A state that is
+/// not stored ([`FRESH_FORMAT_VERSION`]) is not built for it.
+pub(crate) fn sent_len_at_most(input: &[u8]) -> Result<usize> {
+    /// Up to this the body's length says enough.
+    const ENOUGH: usize = 32 * 1024 * 1024;
+    let raw = RawRecord::read(input)?;
+    let body = raw.body.len();
+    let state = match raw.state {
+        RawState::Without => 0,
+        RawState::Stored(state) => state.len(),
+        RawState::Fresh(_) => {
+            let of_any = crate::field_write::state_of_any_insert(body);
+            if of_any <= ENOUGH {
+                of_any
+            } else {
+                let document = kimmy_core::document_of_body(raw.body)?;
+                MergeState::prepare_fresh_insert(&document)
+                    .map_err(|e| {
+                        corrupt(&format!("a fresh record's body has no merge state: {e:?}"))
+                    })?
+                    .encoded_len_at_most(body)
+            }
+        }
+    };
+    Ok(body + state)
+}
+
 /// The merged-state bytes of an encoded record: `None` for a version 1 record.
 pub(crate) fn doc_record_meta(input: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     RawRecord::read(input)?.meta()

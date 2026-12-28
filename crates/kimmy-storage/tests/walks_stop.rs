@@ -87,6 +87,10 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "digest_probe::Engine::walk_headers",
     // A snapshot page served to a peer, which passes over what a drop left.
     "snapshot::Engine::snapshot_rows",
+    // Whether every document fits on a page, asked where an entry is too large
+    // to be sent (ADR-311).
+    "unsendable::Engine::measure_documents",
+    "unsendable::Engine::collections_with_state",
     // The marks a pull names to its peer.
     "sync::Engine::held_marks_covered_by",
     // The changes held under a mark at or below a removal's time, which a
