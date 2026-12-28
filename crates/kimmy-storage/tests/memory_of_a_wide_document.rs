@@ -168,5 +168,11 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
             assert!(took <= 2 * said, "{what}: a {write} took {took}, and was said to take {said}");
         }
         assert!(said <= 2 * update.max(replace), "{what}: {said} for {update} and {replace}");
+        // A join has two states, and what needs none of the fields does not decode them.
+        assert!(join <= 2 * said, "{what}: a join took {join}, a write {said}");
+        assert!(refusal <= said, "{what}: a refusal took {refusal}, a write {said}");
+        for (other, took) in [("look at what it covers", covers), ("delete", delete)] {
+            assert!(took <= said / 2, "{what}: a {other} took {took}, a write {said}");
+        }
     }
 }
