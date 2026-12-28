@@ -226,11 +226,13 @@ pub(crate) mod tests {
             .len() as u64;
         assert!(rows > 8_192, "the fixture must be longer than one check interval: {rows}");
 
-        let (_, whole, _) = Engine::rebuild_version_vector_if_stale(engine.db()).unwrap();
+        let file = &**engine.log.checkpoints().file();
+        let (_, whole, _) = Engine::rebuild_version_vector_if_stale(engine.db(), file).unwrap();
         assert_eq!(whole.rows, rows, "with no stop the walk reads the whole oplog");
 
         THIS_THREAD_STOPS.with(|stops| stops.set(true));
-        let (raised, abandoned, _) = Engine::rebuild_version_vector_if_stale(engine.db()).unwrap();
+        let (raised, abandoned, _) =
+            Engine::rebuild_version_vector_if_stale(engine.db(), file).unwrap();
         THIS_THREAD_STOPS.with(|stops| stops.set(false));
         assert!(!raised);
         assert_eq!(abandoned.rows, 8_192, "abandoned at the first check");

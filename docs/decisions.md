@@ -34210,3 +34210,34 @@ After such loads the digests of all three members were equal, also where members
 - An entry whose state looks like a fresh insert's and that finds the document here pays for the proof and then for the join.
 - A window takes up to four processors for a few milliseconds, on the member that serves it and on the one that applies it.
 - The documents that are read ahead of the apply are held in memory until their turn: some 30 MB for 1 MiB of documents of many small values.
+---
+
+## ADR-313 — The walk of a first start reads the file in its order
+
+**Status:** accepted, for 0.76.0. Uses the plans of [ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file). What the walk checks, repairs and records is what it was (the addendum of 2026-09-26 to [ADR-173](#adr-173--a-resume-token-carries-its-issuing-members-delivered-vector-and-resumes-on-any-member)).
+
+**Decision.** A start that has to check the version vector against the oplog goes through two tables side by side in the order of their keys, the oplog and its arrival index. The leaves of both are now read ahead of it in the order in which they lie in the file:
+
+1. **A stretch is 256 MiB of the oplog's leaves and what the arrival index has of the same keys.** The pages above the leaves say where they are. When the walk comes to the first key of a stretch, the leaves of both tables are asked for in one pass over the file, and the walk then finds them in the file cache.
+2. **Leaves that are no more than 64 KiB apart are read in one go**, with what lies between them, and up to 8 MiB are asked for before one read is waited for. The drop purger, which works beside clients, reads no gaps and has 1 MiB on its way, as before.
+3. **What was read ahead is advice.** The walk still reads every row through the storage engine. It finds the same, and repairs the same, where a plan is wrong, cut short or cannot be made; that costs time. A stop ends the reading ahead as it ends the walk.
+
+**Why.** The leaves of both tables lie in the file in the order in which they were written, between everything else that was written then. In the order of the keys nearly every page was a seek, on a disk that takes some milliseconds for each.
+
+**Measured** on stores of 3.6 to 3.9 GB with 2.19 million oplog entries (2.3 GB), on one spinning disk that other work used too, nothing cached, members of 2 GiB:
+
+| | 0.75.0 | This, no gaps read | This |
+|---|---:|---:|---:|
+| One member | 210 s | 142 s | 103 s |
+| Three members at once | 1,632 s | 492 s | 306 s |
+
+Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 MiB) and stretches of 512 MiB took 309 to 339 s for the three.
+
+**Alternatives rejected.**
+- *To check the rows in the order of the file.* Every page would be needed once and never kept. But the walk compares the two tables row by row, and that check would have to become a comparison of sums.
+- *A stretch as long as memory allows.* It made no start faster where 2 GiB were there, and would ask how much there is.
+
+**Costs.**
+- What lies in the gaps is read as well: 6.0 GB where it was 2.8 for one member.
+- A stretch is in the file cache at once. A member with less memory than some 400 MiB to spare loses pages before the walk is there, and reads them again one by one.
+- A few megabytes for a plan while the start checks.

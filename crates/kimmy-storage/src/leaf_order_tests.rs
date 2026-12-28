@@ -103,7 +103,7 @@ fn of_entries(file: &impl Pages, (from, to): &Ends, most: Most) -> Option<Plan> 
 
 /// The file as it was at one time, and what is done to it. It holds whoever reads it to its length, and to a page as long as
 /// a page above the leaves may be.
-struct Copy {
+pub(crate) struct Copy {
     bytes: RefCell<Vec<u8>>,
     /// After so many more reads it is changed.
     after: Cell<usize>,
@@ -111,20 +111,20 @@ struct Copy {
     reads: Cell<usize>,
     /// What was read whole, and what was asked for ahead: which read it was, the offset and the length.
     whole: RefCell<Vec<(usize, u64, u64)>>,
-    ahead: RefCell<Vec<(u64, u64)>>,
+    pub(crate) ahead: RefCell<Vec<(u64, u64)>>,
 }
 
 type Change = Box<dyn FnOnce(&mut Vec<u8>)>;
 
 impl Copy {
-    fn of(e: &Engine) -> Self {
+    pub(crate) fn of(e: &Engine) -> Self {
         let file = &**e.log.checkpoints().file();
         let mut bytes = vec![0; Pages::len(file).unwrap() as usize];
         Pages::read(file, 0, &mut bytes).unwrap();
         Self::holding(bytes)
     }
 
-    fn holding(bytes: Vec<u8>) -> Self {
+    pub(crate) fn holding(bytes: Vec<u8>) -> Self {
         Self {
             bytes: RefCell::new(bytes),
             after: Cell::default(),
@@ -279,7 +279,9 @@ fn a_range_of_any_size_is_planned_in_parts() {
         Most { leaves: 17, ..MOST },
         Most { keys: 1, ..MOST },
         Most { keys: 5_000, ..MOST },
-        Most { leaves: 40, keys: 5_000 },
+        Most { leaves: 40, keys: 5_000, bytes: 100_000 },
+        Most { bytes: 1, ..MOST },
+        Most { bytes: 60_000, ..MOST },
     ] {
         let (mut from, mut keys, mut lies) = (from.clone(), Vec::new(), Vec::new());
         loop {

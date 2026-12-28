@@ -79,6 +79,9 @@ mod leaf_order_tests;
 mod live_count;
 pub mod live_digest;
 mod live_walk;
+mod log_walk_ahead;
+#[cfg(test)]
+mod log_walk_ahead_tests;
 #[cfg(test)]
 mod loss_order_tests;
 mod loss_pending;
