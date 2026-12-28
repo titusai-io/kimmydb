@@ -607,6 +607,86 @@ struct FindOutput {
     page_docs: Vec<bson::Document>,
     stats: QueryStats,
     next: Option<kimmy_core::CursorToken>,
+    /// What the answers to `covers` take, in the page and in what is made of it.
+    covers: Option<Lease>,
+}
+
+/// What the answers to `covers` take of one `find` (ADR-320).
+///
+/// Each document of the page is answered for each stamp asked, so they are as many as the stamps
+/// times the documents, which neither the request nor the page is: 30,000 stamps, a request of
+/// under 2 MB, against a page of 10,000 documents are 300 million answers. They are charged to
+/// the request's memory budget and the node's pool as the answer of an aggregation is
+/// (ADR-269), and before the answer is written from them. Below [`COVERS_UNCHARGED`] no lease is
+/// made, so an ordinary read never asks the pool.
+struct CoversHeld<'a> {
+    memory: &'a crate::limits::AggregateMemory,
+    stamps: usize,
+    /// The bytes one answer takes in what is made of the page.
+    written: usize,
+    bytes: usize,
+    lease: Option<Lease>,
+}
+
+/// What the answers to `covers` may take before they are charged: a piece of a body, which is
+/// what an answer may be ahead of its charges in any case.
+const COVERS_UNCHARGED: usize = crate::limits::ANSWER_CHUNK_BYTES;
+
+/// The bytes of one answer to `covers` in a body: `false` and its comma.
+const COVERS_IN_A_BODY: usize = 6;
+
+/// How a `find` words a refusal for its answers to `covers`.
+const FIND_COVERS: kimmy_query::budget::Wording = kimmy_query::budget::Wording {
+    holder: "one find",
+    over_limit: "ask for fewer stamps at a time, or use a smaller `limit`, paging with `cursor`; \
+                 or raise aggregate.memory_limit_bytes",
+    pool_busy: "ask for fewer stamps at a time, or use a smaller `limit`",
+};
+
+/// Whether the answers of `docs` documents for `stamps` stamps are charged, which can wait for
+/// the pool: such a read does not run on a worker of the runtime.
+fn covers_are_charged(stamps: usize, docs: usize) -> bool {
+    stamps.saturating_mul(docs).saturating_mul(1 + COVERS_IN_A_BODY) > COVERS_UNCHARGED
+}
+
+impl<'a> CoversHeld<'a> {
+    fn new(memory: &'a crate::limits::AggregateMemory, stamps: usize, written: usize) -> Self {
+        Self { memory, stamps, written, bytes: 0, lease: None }
+    }
+
+    fn take(&mut self, bytes: usize) -> kimmy_core::Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        match &mut self.lease {
+            Some(lease) => lease.charge(bytes),
+            None if self.bytes <= COVERS_UNCHARGED => Ok(()),
+            None => {
+                let lease = self
+                    .memory
+                    .budget()
+                    .lease_worded("the list of answers to `covers`", FIND_COVERS);
+                self.lease.insert(lease).charge(self.bytes)
+            }
+        }
+    }
+
+    /// The answers of one more document are held.
+    fn hold(&mut self) -> kimmy_core::Result<()> {
+        self.take(self.stamps)
+    }
+
+    /// The answers of `docs` documents, which are held, will be written.
+    fn write(&mut self, docs: usize) -> kimmy_core::Result<()> {
+        self.take(self.stamps.saturating_mul(self.written).saturating_mul(docs))
+    }
+
+    /// The answers of `docs` documents are no longer held.
+    fn let_go(&mut self, docs: usize) {
+        let bytes = self.stamps.saturating_mul(docs);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        if let Some(lease) = &mut self.lease {
+            lease.release(bytes);
+        }
+    }
 }
 
 fn prepare_find(
@@ -726,6 +806,7 @@ fn execute_find(
     state: &SharedState,
     resolved: &kimmy_storage::Resolved,
     prepared: &PreparedFind,
+    covers_written: usize,
 ) -> Result<FindOutput, ApiError> {
     let meta = &resolved.meta;
     let PreparedFind {
@@ -742,6 +823,8 @@ fn execute_find(
     } = prepared;
     let (limit, skip, sorted, window, continuable) =
         (*limit, *skip, *sorted, *window, *continuable);
+
+    let mut covers = CoversHeld::new(state.aggregate_memory(), asked.len(), covers_written);
 
     // The `_id` of the last document put into an `_id`-ordered page, kept
     // beside it rather than read back out of it (ADR-150).
@@ -848,6 +931,8 @@ fn execute_find(
                                     };
                                     match shaped {
                                         Ok(shaped) => {
+                                            covers.hold()?;
+                                            covers.write(1)?;
                                             stamps.push(version);
                                             docs.push(shaped);
                                         }
@@ -927,10 +1012,20 @@ fn execute_find(
                         None,
                         asked,
                         |seen, doc| {
+                            let held = top.heap.len();
                             top.offer(seen, doc)?;
+                            if top.heap.len() > held {
+                                covers.hold()?;
+                            }
                             Ok(true)
                         },
                     )
+                    .and_then(|stats| {
+                        let (held, dropped) = (top.heap.len(), skip.min(top.heap.len()));
+                        covers.let_go(dropped);
+                        covers.write(held - dropped)?;
+                        Ok(stats)
+                    })
                 })?;
                 // The window shaped `skip + limit` documents and `skip` of them
                 // are dropped here, with any refusal they hold. Nothing cheaper
@@ -989,6 +1084,8 @@ fn execute_find(
                         };
                         match shaped {
                             Ok(shaped) => {
+                                covers.hold()?;
+                                covers.write(1)?;
                                 stamps.push(found);
                                 docs.push(shaped);
                             }
@@ -1017,7 +1114,7 @@ fn execute_find(
         None
     };
 
-    Ok(FindOutput { page_stamps, page_docs, stats, next })
+    Ok(FindOutput { page_stamps, page_docs, stats, next, covers: covers.lease })
 }
 
 pub fn find(
@@ -1030,7 +1127,7 @@ pub fn find(
     let _span = op_span("find", db, Some(coll)).entered();
     let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
     let prepared = prepare_find(state, &resolved, db, coll, &params)?;
-    let output = execute_find(state, &resolved, &prepared)?;
+    let output = execute_find(state, &resolved, &prepared, std::mem::size_of::<Value>())?;
 
     let page: Vec<Value> = output.page_docs.iter().map(document_to_json).collect();
     let mut body = json!({ "documents": page, "count": page.len() });
@@ -1063,6 +1160,23 @@ fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
         axum::http::HeaderValue::from_static("application/json"),
     );
     response.headers_mut().insert(axum::http::header::CONTENT_LENGTH, len.into());
+    response
+}
+
+/// `payload` as a response, `hold` kept until its last piece has been taken or it is dropped.
+pub(crate) fn json_chunks_response(
+    payload: crate::limits::ChunkedBody,
+    hold: Lease,
+) -> axum::response::Response {
+    let length = payload.len();
+    let body = crate::limits::HeldBody::from_chunks(payload.into_chunks(), hold);
+    let mut response = axum::response::Response::new(axum::body::Body::new(body));
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    // The body is sent in pieces; its length is known and said, not chunked.
+    response.headers_mut().insert(axum::http::header::CONTENT_LENGTH, length.into());
     response
 }
 
@@ -1115,6 +1229,7 @@ async fn find_response_inner(
         && !kimmy_core::vector_meta::is_shadow(coll)
         && skip.saturating_add(limit) <= kimmy_storage::INLINE_COVERED_FIND_CAP
         && let Some((filter, asked, id_cursor)) = try_prepare_inline_covered(&params, skip)
+        && !covers_are_charged(asked.len(), limit)
     {
         let continuable = skip == 0;
         let mut buf = Vec::with_capacity(64 + limit.min(256) * 256);
@@ -1250,10 +1365,25 @@ async fn find_response_inner(
         None
     };
 
-    let output = execute_find(state, &resolved, &prepared)?;
-    let bytes =
-        encode_find_output(&output, params.stamps, !prepared.asked.is_empty(), params.explain)?;
-    Ok(json_bytes_response(bytes))
+    let mut output = execute_find(state, &resolved, &prepared, COVERS_IN_A_BODY)?;
+    let with = FindParts {
+        stamps: params.stamps,
+        covers: !prepared.asked.is_empty(),
+        explain: params.explain,
+    };
+    let Some(mut held) = output.covers.take() else {
+        let mut bytes = Vec::with_capacity(128);
+        encode_find_output(&output, with, &mut bytes)?;
+        return Ok(json_bytes_response(bytes));
+    };
+    // Written in pieces, and held to the pool until it has been sent, as the answer of an
+    // aggregation is.
+    let mut body = crate::limits::ChunkWriter::new();
+    encode_find_output(&output, with, &mut body)?;
+    let listed = output.page_stamps.iter().map(|seen| seen.covers.len()).sum();
+    drop(output);
+    held.release(listed);
+    Ok(json_chunks_response(body.finish(), held))
 }
 
 /// Optimistically parse the fields needed by the inline covered exact-key fast
@@ -1290,12 +1420,19 @@ fn try_prepare_inline_covered(
     Some((filter, asked, id_cursor))
 }
 
+/// What a `find` answers beside its documents.
+#[derive(Clone, Copy)]
+struct FindParts {
+    stamps: bool,
+    covers: bool,
+    explain: bool,
+}
+
 fn encode_find_output(
     output: &FindOutput,
-    include_stamps: bool,
-    include_covers: bool,
-    include_explain: bool,
-) -> Result<Vec<u8>, ApiError> {
+    with: FindParts,
+    to: &mut impl std::io::Write,
+) -> Result<(), ApiError> {
     struct DocsJson<'a>(&'a [bson::Document]);
     impl serde::Serialize for DocsJson<'_> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1324,14 +1461,15 @@ fn encode_find_output(
     let envelope = FindEnvelope {
         documents: DocsJson(&output.page_docs),
         count: output.page_docs.len(),
-        stamps: include_stamps
+        stamps: with
+            .stamps
             .then(|| output.page_stamps.iter().map(|s| s.version.encode()).collect()),
-        covers: (include_stamps && include_covers)
+        covers: (with.stamps && with.covers)
             .then(|| output.page_stamps.iter().map(|s| s.covers.as_slice()).collect()),
         next_cursor: output.next.as_ref().map(kimmy_core::CursorToken::encode),
-        explain: include_explain.then(|| output.stats.to_json()),
+        explain: with.explain.then(|| output.stats.to_json()),
     };
-    serde_json::to_vec(&envelope)
+    serde_json::to_writer(to, &envelope)
         .map_err(|e| ApiError::internal(format!("could not write the answer: {e}")))
 }
 
@@ -2230,7 +2368,9 @@ where
         // One worker waits for the sockets and the timers of the whole runtime. If it is this one,
         // the node answers nobody until the filter is done.
         // Many ids are as many reads, each compared with the list again.
-        let short = pk.keys.len() <= IDS_READ_INLINE && names_ids_only(filter);
+        let short = pk.keys.len() <= IDS_READ_INLINE
+            && names_ids_only(filter)
+            && !covers_are_charged(asked.len(), pk.keys.len());
         let done = if short { read() } else { kimmy_storage::blocking(read) };
         done?;
         return Ok(QueryStats {
@@ -2763,7 +2903,7 @@ fn candidates_for(filter: &filter::Filter, meta: &CollectionMeta) -> kimmy_stora
     match plan::choose(filter, &meta.indexes) {
         Some(p) => kimmy_storage::Candidates::Index {
             index_id: p.index_id,
-            ranges: p.ranges.clone(),
+            ranges: p.ranges,
             both_bounds: p.both_bounds,
             exact: p.exact,
         },
@@ -8007,6 +8147,9 @@ mod stream_tests;
 
 #[cfg(test)]
 mod find_hold_tests;
+
+#[cfg(test)]
+mod covers_hold_tests;
 
 #[cfg(test)]
 mod write_hold_tests;

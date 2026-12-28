@@ -1358,18 +1358,7 @@ fn aggregate_response(
                 .map_err(|e| ApiError::internal(format!("could not write the answer: {e}")))?,
         ),
     };
-    let length = payload.len();
-    let mut response = Response::new(axum::body::Body::new(crate::limits::HeldBody::from_chunks(
-        payload.into_chunks(),
-        hold,
-    )));
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-    // The body is sent in pieces; its length is known and said, not chunked.
-    response.headers_mut().insert(axum::http::header::CONTENT_LENGTH, length.into());
-    Ok(response)
+    Ok(exec::json_chunks_response(payload, hold))
 }
 
 // ---------------------------------------------------------------------------

@@ -1692,13 +1692,19 @@ paths:
             included) when `skip + limit` is at most 10000, use a smaller `skip` and page with
             `cursor`, or raise the setting. A page that stays within its window holds nothing
             that is charged, and no other path of a `find` is.
+
+            Also `answer_too_large`: the answers to `covers`, one for each stamp asked and each
+            document of the page, passed the same setting (ADR-320), and the message names them.
+            Ask for fewer stamps at a time, or use a smaller `limit` and page with `cursor`. Up
+            to 64 KiB of them are not charged.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
           description: |
-            `timeout`, `retry: wait`, `Retry-After: 1`: the keys above would be charged to the
-            node's aggregation memory pool (`aggregate.memory_pool_bytes`) and it is in use.
+            `timeout`, `retry: wait`, `Retry-After: 1`: the keys or the answers above would be
+            charged to the node's aggregation memory pool (`aggregate.memory_pool_bytes`) and it
+            is in use.
             Nothing was done; the same request is answered when the others have finished. The
             pool is granted oldest first, as for an aggregation. Also answered, as for any
             read, when the request deadline passes.
@@ -5340,7 +5346,9 @@ components:
             this member's copy of that document has seen the write, read from
             the record the document came from (`field`: the document's
             version vector holds the write's origin at or above its clock;
-            `document`: the stored stamp is at or above it).
+            `document`: the stored stamp is at or above it). There are as many
+            answers as stamps times documents, and they count to
+            `aggregate.memory_limit_bytes`: `413` over it.
 
     FindResponse:
       type: object
