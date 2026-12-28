@@ -563,14 +563,17 @@ pub fn parse(pipeline: &[Document]) -> Result<Vec<Stage>> {
 pub fn parse_with_vars(pipeline: &[Document], vars: &[String]) -> Result<Vec<Stage>> {
     let _budget = crate::filter::RegexBudget::open();
     let _clock = crate::expr::RequestClock::open();
-    parse_pipeline(pipeline, vars, Placement::TOP)
+    let stages: Vec<&Document> = pipeline.iter().collect();
+    parse_pipeline(&stages, &mut vars.to_vec(), Placement::TOP)
 }
 
 /// Parse a database-level pipeline: one with no collection, whose first stage is `$documents`.
 pub fn parse_database(pipeline: &[Document]) -> Result<Vec<Stage>> {
     let _budget = crate::filter::RegexBudget::open();
     let _clock = crate::expr::RequestClock::open();
-    parse_pipeline(pipeline, &[], Placement { documents: true, ..Placement::TOP })
+    let stages: Vec<&Document> = pipeline.iter().collect();
+    let at = Placement { documents: true, ..Placement::TOP };
+    parse_pipeline(&stages, &mut Vec::new(), at)
 }
 
 /// The documents a `$documents` stage gives: its expression, evaluated once with no input
@@ -631,8 +634,16 @@ const DOCUMENTS_PLACE: &str = "$documents is the first stage of a database-level
      (POST /v1/db/{db}/aggregate) or of a $unionWith pipeline with no `coll`, and is not taken \
      inside a $facet or a $lookup sub-pipeline at any depth";
 
-fn parse_pipeline(pipeline: &[Document], vars: &[String], at: Placement) -> Result<Vec<Stage>> {
-    let weight = pipeline_weight(pipeline);
+/// Parse the stages of a pipeline, each borrowed from the request: a sub-pipeline holds
+/// sub-pipelines, and a copy of its stages at each level is as many copies of the innermost
+/// stage as there are levels, all alive together (ADR-320). `vars` are the names in scope: a
+/// `$lookup` adds its own for its sub-pipeline and takes them away after it.
+fn parse_pipeline(
+    pipeline: &[&Document],
+    vars: &mut Vec<String>,
+    at: Placement,
+) -> Result<Vec<Stage>> {
+    let weight = pipeline_weight(pipeline.iter().copied());
     if weight > MAX_PIPELINE_STAGES {
         return Err(too_many_stages(weight));
     }
@@ -648,7 +659,7 @@ fn parse_pipeline(pipeline: &[Document], vars: &[String], at: Placement) -> Resu
         .collect::<Result<Vec<_>>>()?;
     // The matches that follow a sort are moved first (q7s4l 32), the raw stages with them, and the
     // exemption is judged on the moved pipeline.
-    let mut raw: Vec<&Document> = pipeline.iter().collect();
+    let mut raw: Vec<&Document> = pipeline.to_vec();
     move_matches_before_sorts(&mut stages, &mut raw);
     // A `$match` that is exactly one key `_id` with a literal value ([`shape::is_one_by_id`]) at
     // the head of the moved pipeline, with the `$sort` right after it or only a `$skip` between: the reference
@@ -840,7 +851,12 @@ pub fn leading_match(stages: &[Stage]) -> Option<(Filter, usize)> {
     }
 }
 
-fn parse_stage(stage: &Document, vars: &[String], at: Placement, index: usize) -> Result<Stage> {
+fn parse_stage(
+    stage: &Document,
+    vars: &mut Vec<String>,
+    at: Placement,
+    index: usize,
+) -> Result<Stage> {
     if stage.len() != 1 {
         return Err(Error::InvalidQuery(format!(
             "a pipeline stage must have exactly one key naming the operator, found {}",
@@ -1136,7 +1152,7 @@ pub const MAX_FACETS: usize = 64;
 /// facet's output is one document, and a facet of facets has no use another
 /// stage does not have) and `$vectorSearch` (it is the pipeline's source, and a
 /// facet's source is the stage's input).
-fn parse_facet(spec: &Document, vars: &[String], at: Placement) -> Result<Stage> {
+fn parse_facet(spec: &Document, vars: &mut Vec<String>, at: Placement) -> Result<Stage> {
     if spec.is_empty() {
         return Err(Error::InvalidQuery(
             "$facet needs at least one facet: {$facet: {<name>: [<stages>]}}".into(),
@@ -1177,7 +1193,7 @@ fn parse_facet(spec: &Document, vars: &[String], at: Placement) -> Result<Stage>
                         "{refused} cannot be used inside a $facet (in `{name}`)"
                     )));
                 }
-                Ok(doc.clone())
+                Ok(doc)
             })
             .collect::<Result<Vec<_>>>()?;
         facets.push((
@@ -1607,7 +1623,7 @@ fn parse_replace_root(spec: &Document, vars: &[String]) -> Result<Stage> {
 /// The sub-pipeline is parsed in the scope the stage sits in (so an enclosing
 /// `$lookup`'s `let` names are readable) with `$out`, `$merge` and `$vectorSearch`
 /// refused anywhere under it. A `$facet` is allowed in it, as the reference allows one.
-fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stage> {
+fn parse_union_with(value: &Bson, vars: &mut Vec<String>, at: Placement) -> Result<Stage> {
     let (coll, raw) = match value {
         Bson::String(coll) => (Some(coll.clone()), None),
         Bson::Document(spec) => {
@@ -1663,7 +1679,7 @@ fn parse_union_with(value: &Bson, vars: &[String], at: Placement) -> Result<Stag
             let raw = raw
                 .iter()
                 .map(|stage| {
-                    stage.as_document().cloned().ok_or_else(|| {
+                    stage.as_document().ok_or_else(|| {
                         Error::InvalidQuery(format!(
                             "each $unionWith pipeline stage is a document, found {}",
                             type_name(stage)
@@ -2244,7 +2260,7 @@ fn parse_bucket_auto(spec: &Document, vars: &[String]) -> Result<Stage> {
 /// indexed pass with a per-document loop, and a caller who wants to reshape
 /// what an equality join attached can do that with `$filter` or `$map` in the
 /// stage after it.
-fn parse_lookup(spec: &Document, vars: &[String], at: Placement) -> Result<Stage> {
+fn parse_lookup(spec: &Document, vars: &mut Vec<String>, at: Placement) -> Result<Stage> {
     // Closed over the union of both forms' keys; which subset is actually
     // legal together is decided below, where the two forms are told apart.
     deny_unknown_keys(
@@ -2299,7 +2315,7 @@ fn parse_lookup(spec: &Document, vars: &[String], at: Placement) -> Result<Stage
             let raw_stages = raw_stages
                 .iter()
                 .map(|stage| {
-                    stage.as_document().cloned().ok_or_else(|| {
+                    stage.as_document().ok_or_else(|| {
                         Error::InvalidQuery(format!(
                             "each $lookup pipeline stage is a document, found {}",
                             type_name(stage)
@@ -2310,19 +2326,17 @@ fn parse_lookup(spec: &Document, vars: &[String], at: Placement) -> Result<Stage
             // The sub-pipeline sees the outer variables as well as its own:
             // a `$lookup` nested inside another's pipeline can still read the
             // outer `let`.
-            let mut in_scope = vars.to_vec();
-            in_scope.extend(let_vars.iter().map(|(name, _)| name.clone()));
+            let outer = vars.len();
+            vars.extend(let_vars.iter().map(|(name, _)| name.clone()));
             // A sub-pipeline is one whether or not this `$lookup` has a
             // `let`, and wherever the `$lookup` itself sits.
-            let stages = parse_pipeline(
-                &raw_stages,
-                &in_scope,
-                Placement { sub: true, documents: false, ..at },
-            )?;
+            let sub = Placement { sub: true, documents: false, ..at };
+            let stages = parse_pipeline(&raw_stages, vars, sub)?;
             let lead = match stages.first() {
-                Some(Stage::Match(f)) => Lead::analyze(f, &in_scope).map(Box::new),
+                Some(Stage::Match(f)) => Lead::analyze(f, vars).map(Box::new),
                 _ => None,
             };
+            vars.truncate(outer);
             Join::Pipeline { vars: let_vars, stages, lead }
         }
     };

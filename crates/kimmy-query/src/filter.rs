@@ -689,8 +689,6 @@ fn sample_rate(value: &Bson) -> Result<f64> {
 /// `path` is the field the conditions apply to, empty for an array element,
 /// and only names it in a refusal.
 fn parse_conditions(path: &str, value: &Bson, scope: Scope<'_>) -> Result<Vec<Condition>> {
-    let equality =
-        |value: &Bson| -> Result<Vec<Condition>> { Ok(vec![Condition::Eq(value.clone())]) };
     // A regular expression written as a field's value is a pattern the field is
     // matched against, as `$regex` is, with the same refusals (an invalid pattern,
     // a possessive quantifier). `{$eq: /re/}` still compares it as a value.
@@ -698,16 +696,22 @@ fn parse_conditions(path: &str, value: &Bson, scope: Scope<'_>) -> Result<Vec<Co
         return Ok(vec![regex_condition(re.pattern.as_str(), re.options.as_str())?]);
     }
     let Bson::Document(doc) = value else {
-        return equality(value);
+        return Ok(vec![Condition::Eq(value.clone())]);
     };
+    parse_document_conditions(path, doc, scope)
+}
 
-    let mut keys = doc.keys();
-    let Some(first) = keys.next() else {
-        // `{}` as a value is an equality match against an empty document.
-        return equality(value);
-    };
-    if !first.starts_with('$') {
-        return equality(value);
+/// [`parse_conditions`] of a document, which is borrowed: a `$not` and an `$elemMatch` of
+/// operators hold one inside the other, and a copy of the inner one at each level is as many
+/// copies of the innermost as there are levels, all alive together (ADR-320).
+fn parse_document_conditions(
+    path: &str,
+    doc: &Document,
+    scope: Scope<'_>,
+) -> Result<Vec<Condition>> {
+    // `{}` as a value is an equality match against an empty document.
+    if !doc.keys().next().is_some_and(|first| first.starts_with('$')) {
+        return Ok(vec![Condition::Eq(Bson::Document(doc.clone()))]);
     }
 
     if let Some(plain) = doc.keys().find(|k| !k.starts_with('$')) {
@@ -760,7 +764,7 @@ fn parse_elem_match(doc: &Document, scope: Scope<'_>) -> Result<Filter> {
         // element itself; see `matches_scalar_against`.
         return Ok(Filter::Field {
             path: String::new(),
-            conditions: parse_conditions("", &Bson::Document(doc.clone()), scope)?,
+            conditions: parse_document_conditions("", doc, scope)?,
         });
     }
     parse_scoped(doc, Scope { nested: true, ..scope })
@@ -813,10 +817,14 @@ fn parse_condition(
             }
         }
         "all" => {
-            let list = array_arg(arg)?;
-            if list.iter().any(is_elem_match_member) {
-                return all_elem_matches(path, &list, sibling_options, scope);
+            // An `$elemMatch` member can hold a `$all` again, so the list is not copied before it
+            // is known to be one of values.
+            if let Bson::Array(list) = arg
+                && list.iter().any(is_elem_match_member)
+            {
+                return all_elem_matches(path, list, sibling_options, scope);
             }
+            let list = array_arg(arg)?;
             // An empty list matches no document, not every one that holds an array
             // (q7s2r.out r0067): an `$in` of nothing, which is the same condition.
             if list.is_empty() {
@@ -912,7 +920,7 @@ fn parse_condition(
                 }
                 // `{$not: {$gt: 1, $lt: 5}}` negates the whole conjunction, so
                 // the operators are combined before the negation is applied.
-                let combined = parse_conditions(path, &Bson::Document(d.clone()), scope)?
+                let combined = parse_document_conditions(path, d, scope)?
                     .into_iter()
                     .reduce(|a, b| Condition::Both(Box::new(a), Box::new(b)))
                     .ok_or_else(|| {
