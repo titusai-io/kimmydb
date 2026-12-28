@@ -139,6 +139,22 @@ proptest! {
     }
 }
 
+/// Only the places a value is written to count for how deep it will lie. An array on the way with
+/// nothing in it takes none, however deep it is beside them.
+#[test]
+fn an_empty_array_on_the_way_is_no_level_above_the_value() {
+    let within =
+        |n: usize, inside: Bson| (0..n).fold(inside, |inside, _| Bson::Array(vec![inside]));
+    let empty = within(199, Bson::Array(vec![]));
+    let deep = doc! { "_id": 1, "v": [{}, empty], "w": within(100, 1.into()) };
+    let out = run(&[doc! { "$set": { "v.x": "$w" } }], vec![deep.clone()]).unwrap();
+    assert_eq!(out[0].get_array("v").unwrap()[0].as_document().unwrap().get("x"), deep.get("w"));
+    // One that holds something takes the value there.
+    let held = doc! { "_id": 1, "v": [{}, within(199, 1.into())], "w": within(100, 1.into()) };
+    let refused = run(&[doc! { "$set": { "v.x": "$w" } }], vec![held]).unwrap_err();
+    assert!(matches!(refused, Error::Limit(_)), "{refused:?}");
+}
+
 // ---- the sort of a document by an array ----
 
 /// Two keys that read one array sort a document by one tuple for each of its elements. A key
