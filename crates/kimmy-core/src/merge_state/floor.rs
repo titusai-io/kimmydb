@@ -125,7 +125,7 @@ impl MergeState {
 /// the floor or gone, as `last` is the newest of them, so no standing first outlives it; a void mark
 /// at or below the floor voids only candidates below it, which are gone already.
 fn thin(ord: &mut FieldOrd, floor: Hlc) {
-    ord.firsts.retain(|_, cand| cand.0.hlc > floor);
+    ord.firsts.retain(|cand| cand.0.hlc > floor);
     if ord.last.is_some_and(|cand| cand.0.hlc <= floor) {
         ord.last = None;
     }

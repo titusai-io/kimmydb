@@ -616,7 +616,7 @@ fn the_read_your_writes_order_is_compared_on_a_good_share_of_the_writes() {
 fn the_sim_workload_holds_odd_names() {
     let cfg = Cfg::default_ret();
     let odd = |p: &kimmy_core::merge_state::Path| {
-        p.segments().iter().any(|s| s.is_empty() || s == "_" || s.contains('.'))
+        p.names().any(|s| s.is_empty() || s == "_" || s.contains('.'))
     };
     for (name, nested, regs_at_least, slots_at_least) in
         [("flat", false, 35usize, 35usize), ("nested", true, 40usize, 20usize)]

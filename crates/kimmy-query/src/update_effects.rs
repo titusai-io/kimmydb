@@ -273,7 +273,7 @@ impl<'a> Ranks<'a> {
     fn of(&mut self, next: &'a Document, p: &Path) -> Vec<usize> {
         let mut out = Vec::new();
         let mut cur = next;
-        for seg in p.segments() {
+        for seg in p.names() {
             match self.levels.entry(std::ptr::from_ref(cur)).or_default().place(cur, seg) {
                 Some(at) => out.push(at),
                 None => {
@@ -395,7 +395,7 @@ pub fn plan_upsert(update: &Update, filter: &Filter, now_ms: i64) -> Result<Upse
     // An `_id` the update names is the upsert's key, and the engine's insert owns it (S2b): it is the id
     // the document in `post` ends with, judged as any insert's is (the same as the filter's is no change,
     // another is the insert's refusal, an existing one a duplicate). It is no effect.
-    let names_id = |(p, _): &(Path, Value)| p.segments().first().is_some_and(|s| s == "_id");
+    let names_id = |(p, _): &(Path, Value)| p.names().next() == Some("_id");
     fx.set.retain(|entry| !names_id(entry));
     fx.set_on_insert.retain(|entry| !names_id(entry));
     let mut ranks = Ranks::default();

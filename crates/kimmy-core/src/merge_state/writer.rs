@@ -143,10 +143,10 @@ fn expand_document(fields: &[(Path, Value)]) -> Option<Vec<(Path, Value)>> {
     let mut out = Vec::new();
     let mut named = BTreeSet::new();
     for (p, v) in fields {
-        if p.segments().len() != 1 || !named.insert(p) {
+        if p.depth() != 1 || !named.insert(p) {
             return None;
         }
-        v.check_input_under(p.segments().len()).ok()?;
+        v.check_input_under(p.depth()).ok()?;
         expand(p, v, &mut out).ok()?;
     }
     Some(out)
@@ -187,7 +187,7 @@ fn unset_subtree(
     o: &JoinOptions,
 ) {
     for (q, _) in below(vis, p) {
-        if o.unset_shallow() && q.segments().len() > p.segments().len() + 1 {
+        if o.unset_shallow() && q.depth() > p.depth() + 1 {
             continue;
         }
         eff.put(q.clone(), Value::Unset);
@@ -1008,7 +1008,7 @@ impl Writer {
                 // an increment's operand, as an `$inc` of an absent field meets it
                 counter::inc_result(None, &c.value, bound).is_some()
             } else {
-                c.value.check_input_under(c.path.segments().len()).is_ok()
+                c.value.check_input_under(c.path.depth()).is_ok()
             };
             if !legal {
                 return None;
@@ -1173,7 +1173,7 @@ impl Writer {
                 incs.push((c.path.clone(), c.value.clone()));
             } else {
                 c.value
-                    .check_input_under(c.path.segments().len())
+                    .check_input_under(c.path.depth())
                     .map_err(|e| UpdateRefused::BadValue(c.path.clone(), e))?;
                 others += 1;
             }
@@ -1408,7 +1408,7 @@ impl Writer {
             if was_map {
                 let old: Vec<&Path> = below(vis, path)
                     .map(|(q, _)| q)
-                    .filter(|q| q.segments().len() == path.segments().len() + 1)
+                    .filter(|q| q.depth() == path.depth() + 1)
                     .collect();
                 let named: BTreeSet<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
                 for q in old {
@@ -1446,17 +1446,18 @@ impl Writer {
         let doc: &'a Ordered = before.doc.get_or_init(|| self.state.ordered_document(&self.opts));
         let Some(doc) = doc else { return false };
         let mut level: &'a [(String, OrderedValue)] = doc;
-        for (i, seg) in path.segments().iter().enumerate() {
+        let mut names = path.names().peekable();
+        while let Some(name) = names.next() {
             let named = before
                 .levels
                 .entry(level.as_ptr())
                 .or_insert_with(|| level.iter().map(|(name, v)| (name.as_str(), v)).collect());
-            let Some(v) = named.get(seg.as_str()).copied() else { return true };
+            let Some(v) = named.get(name).copied() else { return true };
             match v {
                 OrderedValue::Doc(children) => level = children,
                 OrderedValue::Leaf(_) => return true,
             }
-            if i + 1 == path.segments().len() {
+            if names.peek().is_none() {
                 return !same_fields(level, fields);
             }
         }
@@ -1489,7 +1490,7 @@ impl Writer {
             // the writer's spelling of an unset: it is one, and names no ancestor (the unset body)
             return self.write_unset_m(path, m);
         }
-        v.check_input_under(path.segments().len()).ok()?;
+        v.check_input_under(path.depth()).ok()?;
         let vis = self.visible()?;
         if !self.opts.write_below_scalar() && below_a_scalar(&vis, path) {
             return None;
@@ -1682,7 +1683,7 @@ impl Writer {
             self.diff(&vis, q, v, &mut eff, &mut items, mode).ok()?;
         }
         let kept: BTreeSet<&Path> = doc.iter().map(|(d, _)| d).collect();
-        let tops: Vec<&Path> = vis.keys().filter(|q| q.segments().len() == 1).collect();
+        let tops: Vec<&Path> = vis.keys().filter(|q| q.depth() == 1).collect();
         for q in tops {
             if !kept.contains(q) {
                 unset_subtree(&vis, q, &mut eff, &mut items, &self.opts);
@@ -1993,7 +1994,7 @@ impl Writer {
                     }
                 }
                 UpdateOp::Set(p, v) => {
-                    v.check_input_under(p.segments().len())
+                    v.check_input_under(p.depth())
                         .map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
                     ancestors_of(&vis, p, &mut seen, &mut eff, &mut items, &self.opts);
                     let n0 = eff.len();

@@ -149,6 +149,11 @@ fn doc_unsets(old: &Tree, at: &[String], f: &[(String, Value)], out: &mut Vec<Ve
     }
 }
 
+/// The segments of a path as the lists of this file hold them.
+fn segs(p: &Path) -> Vec<String> {
+    p.names().map(String::from).collect()
+}
+
 fn write_names(segs: &[String], w: &mut WriteOrd) {
     for n in 1..=segs.len() {
         w.names.push(NameEv { path: segs[..n].to_vec(), reset: false });
@@ -185,7 +190,7 @@ pub fn write_ord(before: Option<&[(String, OrderedValue)]>, op: &OrdOp) -> Write
             doc_unsets(&tree, &[], f, &mut w.unsets);
         }
         OrdOp::Set(p, v) => {
-            let segs = p.segments().to_vec();
+            let segs = segs(p);
             write_names(&segs, &mut w);
             let old_kids = match node_at(&tree, &segs) {
                 Some(Some(k)) => Some(k),
@@ -201,9 +206,9 @@ pub fn write_ord(before: Option<&[(String, OrderedValue)]>, op: &OrdOp) -> Write
                 sub_paths(k, &mut segs.clone(), &mut w.unsets);
             }
         }
-        OrdOp::Inc(p) => write_names(p.segments(), &mut w),
+        OrdOp::Inc(p) => write_names(&segs(p), &mut w),
         OrdOp::Unset(p) => {
-            let segs = p.segments().to_vec();
+            let segs = segs(p);
             if let Some(n) = node_at(&tree, &segs) {
                 w.unsets.push(segs.clone());
                 if let Some(k) = n {
@@ -415,7 +420,6 @@ fn remove(t: &mut Tree, segs: &[String]) {
 /// The document after the write, or `None` when the serial reference has no outcome for it (a leaf in the
 /// way, an `$inc` of a map).
 pub fn apply(before: Option<&Tree>, op: &OrdOp) -> Option<Tree> {
-    let segs = |p: &Path| p.segments().to_vec();
     match op {
         OrdOp::Insert(f) | OrdOp::Replace(f) => Some(tree_of_fields(f)),
         OrdOp::Upsert(names) => {
@@ -440,9 +444,9 @@ pub fn apply(before: Option<&Tree>, op: &OrdOp) -> Option<Tree> {
             let mut t = before?.clone();
             // an existing map cannot be incremented
             let mut level = &t;
-            for (i, s) in p.segments().iter().enumerate() {
+            for (i, s) in segs(p).iter().enumerate() {
                 match level.iter().find(|(n, _)| n == s) {
-                    Some((_, Some(kids))) if i + 1 < p.segments().len() => level = kids,
+                    Some((_, Some(kids))) if i + 1 < p.depth() => level = kids,
                     Some((_, Some(_))) => return None,
                     _ => break,
                 }
@@ -471,7 +475,7 @@ pub fn reorders(before: Option<&[(String, OrderedValue)]>, op: &OrdOp) -> bool {
         // (an insert is refused over a live document, model6.py `insert`, `if s.alive(): return None`: not a reorder)
         OrdOp::Replace(f) => (b, tree_of_fields(f)),
         OrdOp::Set(p, v @ Value::Document(_)) => {
-            let (Some(cur), Some(want)) = (b.level(p.segments()), node_of(v)) else { return false };
+            let (Some(cur), Some(want)) = (b.level(&segs(p)), node_of(v)) else { return false };
             (cur.clone(), want)
         }
         _ => return false,
@@ -520,14 +524,14 @@ pub fn check(
                 return Ok(Checked::default());
             };
             let named: BTreeSet<Vec<String>> =
-                p.ancestors().chain([p.clone()]).map(|q| q.segments().to_vec()).collect();
-            if !stable(b, g, &mut Vec::new(), &named, p.segments()) {
+                p.ancestors().chain([p.clone()]).map(|q| segs(&q)).collect();
+            if !stable(b, g, &mut Vec::new(), &named, &segs(p)) {
                 return fail("a write moved a field it does not name");
             }
             let (mut last, mut trailing) = (false, false);
             if one_life && !matches!(op, OrdOp::Unset(_)) {
                 let had: BTreeSet<Vec<String>> = b.paths().into_iter().map(|q| q.0).collect();
-                let at = p.segments().to_vec();
+                let at = segs(p);
                 if !had.contains(&at) && g.paths().iter().any(|q| q.0 == at) {
                     let parent = &at[..at.len() - 1];
                     let key = |n: &String| {

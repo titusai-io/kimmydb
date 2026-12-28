@@ -640,8 +640,7 @@ impl UpsertEffects {
         first_overlap(&mut written)?;
         let mut leaves = Vec::new();
         for (p, v) in &filter {
-            v.check_input_under(p.segments().len())
-                .map_err(|e| UpdateRefused::BadValue((*p).clone(), e))?;
+            v.check_input_under(p.depth()).map_err(|e| UpdateRefused::BadValue((*p).clone(), e))?;
             leaf_paths(p, v, &mut leaves)?;
         }
         let mut sorted: Vec<&Path> = leaves.iter().collect();
@@ -649,8 +648,7 @@ impl UpsertEffects {
 
         let mut cells = Cells::default();
         for (p, v) in filter {
-            v.check_input_under(p.segments().len())
-                .map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
+            v.check_input_under(p.depth()).map_err(|e| UpdateRefused::BadValue(p.clone(), e))?;
             cells.place(p, v, CellTag::Creation)?;
         }
         let higher = self
@@ -664,8 +662,7 @@ impl UpsertEffects {
                     "_id is the upsert's key: S2b owns it, not the effects",
                 )));
             }
-            v.check_input_under(q.segments().len())
-                .map_err(|e| UpdateRefused::BadValue(q.clone(), e))?;
+            v.check_input_under(q.depth()).map_err(|e| UpdateRefused::BadValue(q.clone(), e))?;
             if *v == Value::Unset {
                 cells.unset(q);
             } else {
@@ -676,7 +673,7 @@ impl UpsertEffects {
         // a merge can nest deeper than either part: check the composed values too
         for c in &cells {
             c.value
-                .check_input_under(c.path.segments().len())
+                .check_input_under(c.path.depth())
                 .map_err(|e| UpdateRefused::BadValue(c.path.clone(), e))?;
         }
         // the writer's rule: an `$inc` path must not be equal to, above or below a cell path
@@ -729,7 +726,7 @@ impl Cells {
     /// `$set`); equal to or above cells it replaces them, in place of the first.
     fn place(&mut self, q: &Path, v: &Value, tag: CellTag) -> Result<(), UpdateRefused> {
         if let Some((path, value, held)) = self.above(q) {
-            let below = &q.segments()[path.segments().len()..];
+            let below = &q.segments()[path.depth()..];
             if !value.put(below, v) {
                 return Err(UpdateRefused::BelowScalar(q.clone()));
             }
@@ -751,7 +748,7 @@ impl Cells {
     /// goes; absent, or below a scalar, it is a no-op.
     fn unset(&mut self, q: &Path) {
         if let Some((path, value, _)) = self.above(q) {
-            let below = &q.segments()[path.segments().len()..];
+            let below = &q.segments()[path.depth()..];
             value.unset(below);
             return;
         }
@@ -801,27 +798,27 @@ impl Composed {
 
     /// Put `v` at `segs` inside a Document: an existing field is replaced in place, a new one is
     /// appended, a missing map is created. `false` for a scalar on the way.
-    fn put(&mut self, segs: &[String], v: &Value) -> bool {
+    fn put(&mut self, segs: &[&str], v: &Value) -> bool {
         let Some((first, rest)) = segs.split_first() else {
             *self = Composed::Whole(v.clone());
             return true;
         };
         let Some(Opened { fields, at }) = self.open() else { return false };
-        let i = *at.entry(first.clone()).or_insert_with(|| {
-            fields.push(Some((first.clone(), Composed::Whole(Value::Document(Vec::new())))));
+        let i = *at.entry(first.to_string()).or_insert_with(|| {
+            fields.push(Some((first.to_string(), Composed::Whole(Value::Document(Vec::new())))));
             fields.len() - 1
         });
         fields[i].as_mut().is_some_and(|(_, inner)| inner.put(rest, v))
     }
 
-    fn unset(&mut self, segs: &[String]) {
+    fn unset(&mut self, segs: &[&str]) {
         let Some((first, rest)) = segs.split_first() else { return };
         let Some(Opened { fields, at }) = self.open() else { return };
         if rest.is_empty() {
-            if let Some(i) = at.remove(first) {
+            if let Some(i) = at.remove(*first) {
                 fields[i] = None;
             }
-        } else if let Some((_, inner)) = at.get(first).and_then(|i| fields[*i].as_mut()) {
+        } else if let Some((_, inner)) = at.get(*first).and_then(|i| fields[*i].as_mut()) {
             inner.unset(rest);
         }
     }
@@ -839,7 +836,7 @@ impl Composed {
 
 /// Any path whose first segment is `_id`: the upsert's `_id` logic owns it.
 fn is_id(p: &Path) -> bool {
-    p.segments().first().is_some_and(|s| s == "_id")
+    p.names().next() == Some("_id")
 }
 
 /// The first pair, in sorted order, where one path is equal to or below the other.
@@ -859,8 +856,7 @@ fn leaf_paths(p: &Path, v: &Value, out: &mut Vec<Path>) -> Result<(), UpdateRefu
     match v {
         Value::Document(fields) if !fields.is_empty() => {
             for (name, fv) in fields {
-                let child = Path::new(p.segments().iter().cloned().chain([name.clone()]))
-                    .map_err(UpdateRefused::BadPath)?;
+                let child = p.child(name).map_err(UpdateRefused::BadPath)?;
                 leaf_paths(&child, fv, out)?;
             }
         }
@@ -954,7 +950,7 @@ mod tests {
     #[test]
     fn a_dotted_name_is_one_segment() {
         let path = Path::new(["a.b"]).unwrap();
-        assert_eq!(path.segments().len(), 1);
+        assert_eq!(path.depth(), 1);
         let mut e = Effects::new();
         e.set(path.clone(), i(1));
         assert!(matches!(&e.ops[0], UpdateOp::Set(q, _) if *q == path));
@@ -1373,7 +1369,7 @@ mod tests {
             inc: vec![],
         };
         let cells = u.creation_cells().unwrap();
-        let names: Vec<String> = cells.iter().map(|c| c.path.segments()[0].clone()).collect();
+        let names: Vec<String> = cells.iter().map(|c| c.path.segments()[0].to_string()).collect();
         assert_eq!(names, ["z", "a", "m", "c", "b"]);
         assert_eq!(cells[1].value, i(9));
     }

@@ -1933,7 +1933,7 @@ fn paths_answer_as_the_lists_of_their_segments() {
     let paths: Vec<Path> = lists.iter().map(|l| Path::new(l.iter().copied()).unwrap()).collect();
     let hashing = RandomState::new();
     for (l, p) in lists.iter().zip(&paths) {
-        assert_eq!(p.segments(), &l[..]);
+        assert_eq!((p.segments(), p.depth()), (l.clone(), l.len()));
         assert_eq!(p.name(), *l.last().unwrap());
         assert_eq!(p.parent().is_none(), l.len() == 1);
         let above: Vec<Path> = p.ancestors().collect();
@@ -1941,7 +1941,7 @@ fn paths_answer_as_the_lists_of_their_segments() {
         for (at, q) in above.iter().enumerate() {
             let made = Path::new(l[..=at].iter().copied()).unwrap();
             assert_eq!(q, &made);
-            assert_eq!(q.segments(), made.segments());
+            assert_eq!((q.segments(), q.depth()), (made.segments(), at + 1));
             assert_eq!(format!("{q:?} {q}"), format!("{made:?} {made}"));
             assert_eq!(hashing.hash_one(q), hashing.hash_one(&made));
             assert!(p.is_below(q) && !q.is_below(p) && q < p, "{q:?} {p:?}");
