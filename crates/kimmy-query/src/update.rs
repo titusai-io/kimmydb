@@ -8,9 +8,10 @@ use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
 use kimmy_core::decimal::arith;
 use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
+use kimmy_core::limits::MAX_DOCUMENT_BYTES;
 use kimmy_core::{DocId, Error, Result};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use crate::aggregate::group_key;
 use crate::expr::Expr;
@@ -18,6 +19,7 @@ use crate::filter::{self, ArrayPosition, Filter, type_name_of as type_name};
 use crate::path;
 use crate::shape::{self, SortKey};
 use crate::update_pipeline::UpdatePipeline;
+use crate::update_places::{Places, places_of};
 
 /// What an update document asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +167,7 @@ impl ArraySort {
                 }
                 // The keys are read once per element, as a path into the element that is
                 // never refused and compares what it ends at whole (q7s3j 194-209).
-                let element_keys: Vec<Vec<Bson>> = items
+                let element_keys: Vec<Vec<&Bson>> = items
                     .iter()
                     .map(|item| shape::element_sort_keys(keys, as_document(item, &empty)))
                     .collect();
@@ -562,7 +564,7 @@ fn strip_identifier(
 
 /// Every path an operation writes: its own, and for a `$rename` its
 /// destination as well, since a rename clears one field and writes another.
-fn written_paths(op: &Operation) -> Vec<&str> {
+pub(crate) fn written_paths(op: &Operation) -> Vec<&str> {
     match &op.kind {
         OpKind::Rename(target) => vec![op.path.as_str(), target.as_str()],
         _ => vec![op.path.as_str()],
@@ -582,130 +584,18 @@ fn written_paths(op: &Operation) -> Vec<&str> {
 ///
 /// A positional segment is compared as written: `items.$[a].qty` and
 /// `items.$[b].qty` do not overlap here, because which elements each reaches
-/// depends on the document. [`apply_to`] checks the concrete paths they
-/// expand to, in each document. A digit segment is compared as written too:
+/// depends on the document. [`apply_to`] checks the places they reach, in
+/// each document. A digit segment is compared as written too:
 /// `a.1` and `a.01` are one element where `a` is an array and two fields where
 /// it is a document or is missing (q7s2u, q7s2v, q7s2y), which only the
-/// document can tell, so [`claim_concrete`] reads them by its value there.
+/// document can tell, so [`refuse_shared_places`] reads them by its value there.
 fn reject_conflicting_paths(operations: &[Operation]) -> Result<()> {
-    let mut claims = Claims::new(operations, "", None);
-    for (i, op) in operations.iter().enumerate() {
-        for path in written_paths(op) {
-            claims.claim(i, path)?;
-        }
-    }
-    Ok(())
-}
-
-/// The paths an update's operations write, each with the operation that
-/// writes it, for finding two that overlap in time proportional to the paths
-/// and their depth rather than to every pair of them.
-///
-/// Paths are claimed in operation order. Each is looked up as a path another
-/// operation wrote, as a path that lies inside one another operation wrote
-/// (through `inner`, every proper prefix of every path claimed), and through
-/// each of its own proper prefixes, as lying inside one. Two paths of the same
-/// operation are not compared: a positional operation's paths reach distinct
-/// elements, and a `$rename` whose source and destination overlap is not this
-/// rule's business.
-struct Claims<'a> {
-    operations: &'a [Operation],
-    /// How the refusal says where the conflict was found.
-    where_: &'static str,
-    /// The document the paths are read against, when they are: a digit segment is the index
-    /// it spells only where the value it steps into is an array.
-    doc: Option<&'a Document>,
-    /// Each canonical path claimed, and the operation that claimed it first.
-    exact: HashMap<String, usize>,
-    /// Each proper prefix of a canonical path claimed, with the first
-    /// operation and path that had it.
-    inner: HashMap<String, (usize, String)>,
-    /// Map lookups made, which a test holds to a bound.
-    probes: usize,
-}
-
-impl<'a> Claims<'a> {
-    fn new(operations: &'a [Operation], where_: &'static str, doc: Option<&'a Document>) -> Self {
-        Claims { operations, where_, doc, exact: HashMap::new(), inner: HashMap::new(), probes: 0 }
-    }
-
-    /// Refuse operation `i` writing `path` when another operation wrote it, a
-    /// path inside it, or a path it lies inside; otherwise record it.
-    fn claim(&mut self, i: usize, path: &str) -> Result<()> {
-        let path = canonical(path, self.doc);
-        let prefixes: Vec<&str> = path.match_indices('.').map(|(at, _)| &path[..at]).collect();
-        self.probes += 2 + prefixes.len();
-        if let Some(&j) = self.exact.get(&path)
-            && j != i
-        {
-            return Err(self.conflict(j, i, &path, &path));
-        }
-        if let Some((j, longer)) = self.inner.get(&path)
-            && *j != i
-        {
-            return Err(self.conflict(*j, i, longer, &path));
-        }
-        for prefix in &prefixes {
-            if let Some(&j) = self.exact.get(*prefix)
-                && j != i
-            {
-                return Err(self.conflict(j, i, prefix, &path));
-            }
-        }
-        for prefix in prefixes {
-            self.inner.entry(prefix.to_string()).or_insert_with(|| (i, path.clone()));
-        }
-        self.exact.entry(path).or_insert(i);
-        Ok(())
-    }
-
-    /// The refusal for operation `earlier`'s write at `theirs` and operation
-    /// `later`'s at `mine`, which overlap.
-    fn conflict(&self, earlier: usize, later: usize, theirs: &str, mine: &str) -> Error {
-        conflict(&self.operations[earlier], &self.operations[later], theirs, mine, self.where_)
-    }
-}
-
-/// A path as it is claimed. Without a document the path is as written. Against a document,
-/// a segment that is a run of digits is the element index it spells (`a.01` is `a.1`, by
-/// [`path::array_index`]) only where the value it steps into is an array; where that value is
-/// a document, or is not there, it is a field name and stays as written, so `o.01` and `o.1`
-/// are two fields (q7s2y 34 to 59, q7s2u, q7s2v), and two writes to one array element are one
-/// path written twice, which the reference's server aborts on (q7s2y 1 to 33 and 64). `a.+1`
-/// is not an index: a sign makes the segment a field name. A positional segment is left as it
-/// is. The first segment is left as written: it names a field of the document itself, which
-/// is never an array.
-fn canonical(path: &str, doc: Option<&Document>) -> String {
-    let segments = path::segments(path);
-    let Some(doc) = doc else { return segments.join(".") };
-    let mut held: Option<&Bson> = segments.first().and_then(|head| doc.get(*head));
-    let mut out = Vec::with_capacity(segments.len());
-    for (at, segment) in segments.iter().enumerate() {
-        if at == 0 {
-            out.push((*segment).to_string());
-            continue;
-        }
-        match (held, path::array_index(segment)) {
-            (Some(Bson::Array(items)), Some(index)) => {
-                out.push(index.to_string());
-                held = items.get(index);
-            }
-            (Some(Bson::Document(inner)), _) => {
-                out.push((*segment).to_string());
-                held = inner.get(*segment);
-            }
-            _ => {
-                out.push((*segment).to_string());
-                held = None;
-            }
-        }
-    }
-    out.join(".")
+    crate::update_places::refuse_overlap(operations, None, |_| true).map(drop)
 }
 
 /// The refusal for two writes that overlap at `first` and `second`, which
 /// name the field the conflict is at and the path inside it, in either order.
-fn conflict(
+pub(crate) fn conflict(
     earlier: &Operation,
     later: &Operation,
     first: &str,
@@ -1162,11 +1052,11 @@ fn apply_update_at(
         Update::Operators(ops) => ops,
     };
 
-    // Two phases. Every operation's positional paths are expanded against
-    // the document as it was before the update, and every concrete path is
-    // claimed, before anything is written: which elements an array filter
-    // selects cannot depend on what an operation written before it did, and
-    // an update refused for two writes that meet leaves the document as it
+    // Two phases. The places every operation's positional path reaches are found
+    // in the document as it was before the update, and compared with the
+    // places of the others, before anything is written: which elements an array
+    // filter selects cannot depend on what an operation written before it did,
+    // and an update refused for two writes that meet leaves the document as it
     // found it (ADR-205).
     let applies =
         |op: &Operation| target == Target::Inserted || !matches!(op.kind, OpKind::SetOnInsert(_));
@@ -1185,23 +1075,29 @@ fn apply_update_at(
     let names_id = target == Target::Inserted
         && operations.iter().any(|op| applies(op) && touches_id(&op.path));
     let seeded_id = if names_id { doc.get(ID_FIELD).cloned() } else { None };
-    let concrete = concrete_paths(operations, doc, at, applies)?;
+    let places = places_of(operations, doc, at, applies)?;
     if operations.iter().any(|op| has_positional(&op.path) || has_padded_index(op)) {
-        claim_concrete(operations, &concrete, doc)?;
+        refuse_shared_places(operations, doc, at, applies)?;
     }
+    // Places too many to hold are found again in this copy as they are written.
+    let before =
+        if places.iter().any(Places::are_found_again) { doc.clone() } else { Document::new() };
 
     // Then `$setOnInsert`, only for an inserted document, and everything else.
-    let mut created = path::Created::new();
+    let mut made = Made::default();
     let on_insert = |op: &Operation| matches!(op.kind, OpKind::SetOnInsert(_));
     let passes: [&dyn Fn(&Operation) -> bool; 2] = [&on_insert, &|op| !on_insert(op)];
     for pass in passes {
-        for (op, paths) in operations.iter().zip(&concrete) {
-            if applies(op) && pass(op) {
-                apply_at(op, paths, doc, now_ms, &mut created)?;
+        for (op, places) in operations.iter().zip(&places) {
+            if !applies(op) || !pass(op) {
+                continue;
             }
+            // One value written to many places is as large as it is written often.
+            made.repeated = has_positional(&op.path);
+            places.each(&before, at, &mut |path| apply_one(op, path, doc, now_ms, &mut made))?;
         }
     }
-    path::settle_created(doc, &created);
+    path::settle_created(doc, &made.created);
     if names_id {
         settle_inserted_id(doc, seeded_id)?;
     }
@@ -1235,210 +1131,69 @@ fn settle_inserted_id(doc: &mut Document, seeded: Option<Bson>) -> Result<()> {
     Ok(())
 }
 
-/// Each operation's concrete paths in `doc`, in operation order: its own path
-/// when it has no positional segment, the paths its positional segments
-/// select otherwise, and none for an operation that does not apply.
-pub(crate) fn concrete_paths(
-    operations: &[Operation],
-    doc: &Document,
-    at: Option<&ArrayPosition>,
-    applies: impl Fn(&Operation) -> bool,
-) -> Result<Vec<Vec<String>>> {
-    operations
-        .iter()
-        .map(|op| {
-            if !applies(op) {
-                Ok(Vec::new())
-            } else if has_positional(&op.path) {
-                expand_positional(&op.path, &op.array_filters, doc, at)
-            } else {
-                Ok(vec![op.path.clone()])
-            }
-        })
-        .collect()
-}
-
-/// Refuse the update when two operations' concrete paths overlap.
+/// Refuse the update when two operations write to one place of the document, or one inside a
+/// place of the other.
 ///
 /// The parser has refused every pair whose paths overlap as written. What it
 /// cannot see is two positional paths, or a positional and a plain one, that
 /// reach the same element: `items.$[a].qty` and `items.$[].qty` both reach
 /// every element `a` selects, and `items.1.qty` and `items.$[].qty` meet at
 /// the second. Run only when some operation has a positional path; returns
-/// the lookups made.
-fn claim_concrete(
+/// the steps taken.
+fn refuse_shared_places(
     operations: &[Operation],
-    concrete: &[Vec<String>],
     doc: &Document,
+    at: Option<&ArrayPosition>,
+    applies: impl Fn(&Operation) -> bool,
 ) -> Result<usize> {
-    let mut claims = Claims::new(operations, " in this document", Some(doc));
-    for (i, (op, paths)) in operations.iter().zip(concrete).enumerate() {
-        for path in paths {
-            claims.claim(i, path)?;
-        }
-        if let OpKind::Rename(target) = &op.kind
-            && !paths.is_empty()
-        {
-            claims.claim(i, target)?;
-        }
-    }
-    Ok(claims.probes)
+    crate::update_places::refuse_overlap(operations, Some((doc, at)), applies)
 }
 
-/// One operation, applied through the concrete paths phase one found for it.
+/// What the operations of one update have added to its document so far, held to the size a
+/// document may have **as it is written**: no two operations write to one place and none removes
+/// what another wrote, so all of it is in the document that would be stored.
+#[derive(Default)]
+struct Made {
+    created: path::Created,
+    /// The bytes of the values written at the places of positional paths: one value of the
+    /// request is written to every element such a path reaches. A value written once is no
+    /// larger than the request or the document it came from, and is not counted.
+    values: usize,
+    /// Whether the operation being applied has a positional path.
+    repeated: bool,
+}
+
+impl Made {
+    fn set(&mut self, doc: &mut Document, path: &str, value: Bson) -> Result<()> {
+        if self.repeated {
+            self.values = self.values.saturating_add(crate::expr::bson_bytes(&value));
+        }
+        self.check()?;
+        path::set_checked(doc, path, value, &mut self.created).map_err(Error::InvalidUpdate)?;
+        // A position past the end of an array fills it with nulls up to there.
+        self.check()
+    }
+
+    fn check(&self) -> Result<()> {
+        let (bytes, max) = (self.values.saturating_add(self.created.bytes()), MAX_DOCUMENT_BYTES);
+        if bytes > max {
+            return Err(Error::DocumentTooLarge { bytes, max });
+        }
+        Ok(())
+    }
+}
+
+/// One operation at one place: `path` is the operation's own, or what its positional segments
+/// make of it there.
 ///
 /// Positions stay valid across those applications because `$unset` leaves a
 /// null hole rather than shifting the elements after it.
-fn apply_at(
-    op: &Operation,
-    paths: &[String],
-    doc: &mut Document,
-    now_ms: i64,
-    created: &mut path::Created,
-) -> Result<()> {
-    if !has_positional(&op.path) {
-        return apply_one(op, doc, now_ms, created);
-    }
-    for path in paths {
-        let at = Operation { path: path.clone(), kind: op.kind.clone(), array_filters: Vec::new() };
-        apply_one(&at, doc, now_ms, created)?;
-    }
-    Ok(())
-}
-
-/// The concrete index paths a positional path names in `doc`, in element
-/// order: `items.$[line].qty` over a document whose second and fourth line
-/// items satisfy `line` becomes `["items.1.qty", "items.3.qty"]`. An empty
-/// result means no element was selected, and the operation leaves the
-/// document as it found it.
-fn expand_positional(
-    path: &str,
-    filters: &[ArrayFilter],
-    doc: &Document,
-    at: Option<&ArrayPosition>,
-) -> Result<Vec<String>> {
-    let segments = path::segments(path);
-    let (head, rest) = segments.split_first().expect("non-empty path");
-    let mut prefix = vec![(*head).to_string()];
-    let mut out = Vec::new();
-    let ctx = Expansion { filters, path, at, id: doc.get(ID_FIELD) };
-    expand_into(doc.get(*head), rest, &ctx, &mut prefix, &mut out)?;
-    Ok(out)
-}
-
-/// What expanding one path reads besides the segments: the request's filters,
-/// the position the query matched, and the `_id` for messages.
-struct Expansion<'a> {
-    filters: &'a [ArrayFilter],
-    path: &'a str,
-    /// The element the filter matched, for a `$` segment.
-    at: Option<&'a ArrayPosition>,
-    /// The `_id` of the document being updated, for the message when an
-    /// array filter's `$expr` cannot be evaluated.
-    id: Option<&'a Bson>,
-}
-
-fn expand_into(
-    value: Option<&Bson>,
-    segments: &[&str],
-    ctx: &Expansion<'_>,
-    prefix: &mut Vec<String>,
-    out: &mut Vec<String>,
-) -> Result<()> {
-    let (filters, path, id) = (ctx.filters, ctx.path, ctx.id);
-    let Some((head, rest)) = segments.split_first() else {
-        out.push(prefix.join("."));
-        return Ok(());
-    };
-
-    if *head == "$" {
-        let here = prefix.join(".");
-        let Some(at) = ctx.at else {
-            return Err(Error::InvalidUpdate(format!(
-                "the `$` positional operator in {path:?} needs the query to have matched an \
-                 element of an array: the filter must match on an array field, and the update \
-                 path must go through that same array"
-            )));
-        };
-        if at.path != here {
-            return Err(Error::InvalidUpdate(format!(
-                "the `$` in {path:?} follows {here:?}, but the filter matched an element of \
-                 {:?}; the update path must go through the array the filter matched on",
-                at.path
-            )));
-        }
-        let Some(Bson::Array(items)) = value else {
-            return Err(Error::InvalidUpdate(format!(
-                "the path {here:?} must be an array to apply \"$\" in {path:?}"
-            )));
-        };
-        let Some(item) = items.get(at.index) else {
-            return Err(Error::InvalidUpdate(format!(
-                "the element {} the filter matched is not in {here:?} (in {path:?})",
-                at.index
-            )));
-        };
-        prefix.push(at.index.to_string());
-        expand_into(Some(item), rest, ctx, prefix, out)?;
-        prefix.pop();
-        return Ok(());
-    }
-
-    if let Some(identifier) = head.strip_prefix("$[").and_then(|s| s.strip_suffix(']')) {
-        // A positional segment has nothing to select from unless there is an
-        // array here. Creating one, or treating a scalar as a one-element
-        // array, would write somewhere the caller did not point at.
-        let Some(Bson::Array(items)) = value else {
-            let at = prefix.join(".");
-            return Err(Error::InvalidUpdate(match value {
-                None => format!("the path {at:?} must exist to apply {head:?} in {path:?}"),
-                Some(_) => {
-                    format!("the path {at:?} must be an array to apply {head:?} in {path:?}")
-                }
-            }));
-        };
-        let selector = match identifier {
-            "" => None,
-            named => {
-                let found = filters.iter().find(|f| f.identifier == named).ok_or_else(|| {
-                    Error::InvalidUpdate(format!("no array filter for identifier {named:?}"))
-                })?;
-                Some((found.identifier.as_str(), &found.filter))
-            }
-        };
-        for (index, item) in items.iter().enumerate() {
-            let selected = match selector {
-                None => true,
-                Some((name, f)) => filter::matches_element(f, name, item, id)?,
-            };
-            if selected {
-                prefix.push(index.to_string());
-                expand_into(Some(item), rest, ctx, prefix, out)?;
-                prefix.pop();
-            }
-        }
-        return Ok(());
-    }
-
-    // A plain segment descends when it can; when it cannot, the remaining
-    // segments are carried along as they are, and the operator decides what
-    // an absent path means (`$set` creates it, `$pull` ignores it).
-    let next = match value {
-        Some(Bson::Document(child)) => child.get(*head),
-        Some(Bson::Array(items)) => path::array_index(head).and_then(|i| items.get(i)),
-        _ => None,
-    };
-    prefix.push((*head).to_string());
-    expand_into(next, rest, ctx, prefix, out)?;
-    prefix.pop();
-    Ok(())
-}
-
 fn apply_one(
     op: &Operation,
+    path: &str,
     doc: &mut Document,
     now_ms: i64,
-    created: &mut path::Created,
+    made: &mut Made,
 ) -> Result<()> {
     if matches!(
         op.kind,
@@ -1448,25 +1203,23 @@ fn apply_one(
             | OpKind::PullAll(_)
             | OpKind::Pop(_)
     ) {
-        refuse_untraversable(doc, op)?;
+        refuse_untraversable(doc, op, path)?;
     }
     // The value an operator computes from is read where its write goes: documents by key,
     // arrays by position only. `path::resolve` reads a position as a field of the elements
     // too and fans out, which made `$inc` of `a.3` over `{a: [{"3": 5}]}` compute from 5 and
     // write 6 at position 3.
-    let current = path::get_checked(doc, &op.path).cloned();
+    let current = path::get_checked(doc, path).cloned();
 
     let invalid = |msg: String| Error::InvalidUpdate(msg);
-    let mut set = |doc: &mut Document, value: Bson| -> Result<()> {
-        path::set_checked(doc, &op.path, value, created).map_err(invalid)
-    };
+    let mut set = |doc: &mut Document, value: Bson| made.set(doc, path, value);
 
     match &op.kind {
         // Reached only from `apply_on_insert`, which is what makes it a set.
         OpKind::Set(value) | OpKind::SetOnInsert(value) => set(doc, value.clone())?,
 
         OpKind::Unset => {
-            path::unset_checked(doc, &op.path);
+            path::unset_checked(doc, path);
         }
 
         OpKind::Inc(delta) => {
@@ -1476,7 +1229,7 @@ fn apply_one(
             let Some(base) = current else {
                 return set(doc, delta.clone());
             };
-            let result = arithmetic(&base, delta, Arith::Add, &op.path)?;
+            let result = arithmetic(&base, delta, Arith::Add, path)?;
             if !same_double(&base, &result) && !same_decimal(&base, &result) {
                 set(doc, result)?;
             }
@@ -1484,7 +1237,7 @@ fn apply_one(
 
         OpKind::Mul(factor) => {
             let base = current.unwrap_or(Bson::Int32(0));
-            let result = arithmetic(&base, factor, Arith::Mul, &op.path)?;
+            let result = arithmetic(&base, factor, Arith::Mul, path)?;
             if !same_double(&base, &result) {
                 set(doc, result)?;
             }
@@ -1493,7 +1246,7 @@ fn apply_one(
         OpKind::Bit(steps) => {
             // An absent field starts at zero, so `or` and `xor` create it.
             let base = current.unwrap_or(Bson::Int32(0));
-            set(doc, bitwise(&base, steps, &op.path)?)?;
+            set(doc, bitwise(&base, steps, path)?)?;
         }
 
         OpKind::Min(candidate) => {
@@ -1505,7 +1258,7 @@ fn apply_one(
             if replace {
                 set(doc, candidate.clone())?;
             } else {
-                refuse_untraversable(doc, op)?;
+                refuse_untraversable(doc, op, path)?;
             }
         }
 
@@ -1517,18 +1270,18 @@ fn apply_one(
             if replace {
                 set(doc, candidate.clone())?;
             } else {
-                refuse_untraversable(doc, op)?;
+                refuse_untraversable(doc, op, path)?;
             }
         }
 
         OpKind::Push(value) => {
-            let mut items = as_array(&current, &op.path)?;
+            let mut items = as_array(&current, path)?;
             items.push(value.clone());
             set(doc, Bson::Array(items))?;
         }
 
         OpKind::PushEach(each) => {
-            let mut items = as_array(&current, &op.path)?;
+            let mut items = as_array(&current, path)?;
             // A position past either end clamps to that end, as in Mongo.
             let at = match each.position {
                 None => items.len(),
@@ -1548,7 +1301,7 @@ fn apply_one(
         }
 
         OpKind::AddToSet(values) => {
-            let mut items = as_array(&current, &op.path)?;
+            let mut items = as_array(&current, path)?;
             // Members are identified as `$group` identifies a bucket, by the
             // key bytes (ADR-186). The key and the canonical order agree on
             // every value, a `Decimal128` included; the key is the hashable
@@ -1565,7 +1318,7 @@ fn apply_one(
         OpKind::Pull(value) => {
             // Pulling from a missing field is a no-op, not an error; from a scalar it
             // is, because the caller believes the field is an array and it is not.
-            let items = pull_target(current, "$pull", &op.path)?;
+            let items = pull_target(current, "$pull", path)?;
             let Some(items) = items else { return Ok(()) };
             let kept: Vec<Bson> = items
                 .into_iter()
@@ -1575,7 +1328,7 @@ fn apply_one(
         }
 
         OpKind::PullWhere(condition) => {
-            let Some(items) = pull_target(current, "$pull", &op.path)? else { return Ok(()) };
+            let Some(items) = pull_target(current, "$pull", path)? else { return Ok(()) };
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
                 if !filter::matches_pull_element(condition, &item)? {
@@ -1586,7 +1339,7 @@ fn apply_one(
         }
 
         OpKind::PullQuery(query) => {
-            let Some(items) = pull_target(current, "$pull", &op.path)? else { return Ok(()) };
+            let Some(items) = pull_target(current, "$pull", path)? else { return Ok(()) };
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
                 if !filter::matches_pull_query(query, &item)? {
@@ -1601,7 +1354,7 @@ fn apply_one(
             // canonical equality, so `2` removes `2.0`. Pulling from a missing
             // field is a no-op; pulling from a scalar is an error, because the
             // caller believes the field is an array and it is not.
-            let Some(items) = pull_target(current, "$pullAll", &op.path)? else { return Ok(()) };
+            let Some(items) = pull_target(current, "$pullAll", path)? else { return Ok(()) };
             let kept: Vec<Bson> = items
                 .into_iter()
                 .filter(|item| {
@@ -1614,7 +1367,7 @@ fn apply_one(
         OpKind::Pop(direction) => {
             // A value that is not an array is refused (code 14), a missing one is
             // no change (q7s2j.out j0793-j0817).
-            let Some(mut items) = pull_target(current, "$pop", &op.path)? else {
+            let Some(mut items) = pull_target(current, "$pop", path)? else {
                 return Ok(());
             };
             if !items.is_empty() {
@@ -1628,7 +1381,7 @@ fn apply_one(
         }
 
         OpKind::Rename(target) => {
-            match rename_source(doc, &op.path) {
+            match rename_source(doc, path) {
                 // A source that is not there is nothing to move, and nothing
                 // else is looked at, the destination included (q7s2e.out lines
                 // 5-46, q7s2f.out lines 37, 42, 69).
@@ -1638,13 +1391,13 @@ fn apply_one(
                     return Err(invalid(format!(
                         "$rename: the source field cannot be an array element: {:?} goes through \
                          the array {prefix:?}",
-                        op.path
+                        path
                     )));
                 }
                 // A path that goes through a value it cannot enter is refused
                 // whether or not anything lies beyond it (q7s2f.out lines 5-63).
                 Source::Blocked { part, held } => {
-                    return Err(invalid(traverse_refusal("$rename", &part, &op.path, &held)));
+                    return Err(invalid(traverse_refusal("$rename", &part, path, &held)));
                 }
                 Source::Found => {}
             }
@@ -1677,8 +1430,8 @@ fn apply_one(
                         )));
                     }
                 }
-                path::unset_checked(doc, &op.path);
-                path::set_checked(doc, target, value, created).map_err(invalid)?;
+                path::unset_checked(doc, path);
+                made.set(doc, target, value)?;
             }
         }
 
@@ -1808,10 +1561,10 @@ fn traverse_refusal(operator: &str, part: &str, path: &str, held: &Bson) -> Stri
 /// no change. The array operators and a `$min` or `$max` that leaves the field
 /// as it is write nothing there, and the reference refuses them all the same
 /// (q7s2j.out j0800-j0864, q7s2i.out i0418).
-fn refuse_untraversable(doc: &Document, op: &Operation) -> Result<()> {
-    match rename_source(doc, &op.path) {
+fn refuse_untraversable(doc: &Document, op: &Operation, path: &str) -> Result<()> {
+    match rename_source(doc, path) {
         Source::Blocked { part, held } => {
-            Err(Error::InvalidUpdate(traverse_refusal(op.kind.name(), &part, &op.path, &held)))
+            Err(Error::InvalidUpdate(traverse_refusal(op.kind.name(), &part, path, &held)))
         }
         _ => Ok(()),
     }
@@ -3848,8 +3601,9 @@ mod tests {
     fn claiming_concrete_paths_costs_a_bounded_number_of_lookups_per_path() {
         // Three operations over every element of a 20,000-element array:
         // 60,000 concrete paths. Compared pairwise, that is 1.8e9
-        // comparisons; claimed, each path costs its own lookup, one into the
-        // paths it may lie inside, and one per prefix (`items`, `items.N`).
+        // comparisons; followed together, each path costs a step into its
+        // element and one to the field there, and each operation one to
+        // `items`.
         let n = 20_000;
         let items: Vec<Bson> = (0..n).map(|i| Bson::Document(doc! { "k": i })).collect();
         let doc = doc! { "items": items };
@@ -3858,11 +3612,17 @@ mod tests {
         )
         .unwrap();
         let Update::Operators(operations) = &update else { unreachable!() };
-        let concrete = concrete_paths(operations, &doc, None, |_| true).unwrap();
-        let paths: usize = concrete.iter().map(Vec::len).sum();
+        let mut paths = 0;
+        for places in places_of(operations, &doc, None, |_| true).unwrap() {
+            let count = &mut |_: &str| {
+                paths += 1;
+                Ok(())
+            };
+            places.each(&doc, None, count).unwrap();
+        }
         assert_eq!(paths, 3 * n as usize);
-        let probes = claim_concrete(operations, &concrete, &doc).unwrap();
-        assert_eq!(probes, 4 * paths);
+        let steps = refuse_shared_places(operations, &doc, None, |_| true).unwrap();
+        assert_eq!(steps, 2 * paths + 3);
         // And a conflict at the last element is still found.
         let update = parse_with_filters(
             &doc! { "$set": { "items.$[].a": 1 }, "$inc": { "items.$[l].a": 1 } },

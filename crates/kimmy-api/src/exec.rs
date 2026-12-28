@@ -2846,8 +2846,10 @@ impl Modify {
         e: kimmy_core::Error,
     ) -> String {
         match e {
-            kimmy_core::Error::InvalidQuery(reason) => reason,
-            e @ kimmy_core::Error::ValueTooLarge { .. } => {
+            kimmy_core::Error::InvalidQuery(reason) | kimmy_core::Error::Limit(reason) => reason,
+            e @ (kimmy_core::Error::ValueTooLarge { .. }
+            | kimmy_core::Error::DocumentTooLarge { .. }
+            | kimmy_core::Error::DeadlineExceeded) => {
                 let text = e.to_string();
                 if let Ok(mut held) = failures.lock() {
                     held.push((text.clone(), e));

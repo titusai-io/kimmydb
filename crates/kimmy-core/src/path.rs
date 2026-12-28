@@ -532,16 +532,23 @@ impl<'a> Walker<'a> {
 /// Each name of the path can become a document, so a path is refused that has more of them than
 /// a value in a query may have levels ([`crate::limits::check_path_names`]).
 pub fn set(doc: &mut Document, path: &str, value: Bson) -> Result<(), String> {
+    set_and_count(doc, path, value).map(drop)
+}
+
+/// [`set`], and the bytes of the nulls it put before a position past the end of an array, of
+/// which there may be [`MAX_BACKFILL`] for one write: for a caller that writes several fields
+/// before it measures the document.
+pub fn set_and_count(doc: &mut Document, path: &str, value: Bson) -> Result<usize, String> {
     crate::limits::check_path_names(path)?;
     let segs = segments(path);
     set_in_document(doc, &segs, value)
 }
 
-fn set_in_document(doc: &mut Document, segs: &[&str], value: Bson) -> Result<(), String> {
+fn set_in_document(doc: &mut Document, segs: &[&str], value: Bson) -> Result<usize, String> {
     let (head, rest) = segs.split_first().expect("non-empty path");
     if rest.is_empty() {
         doc.insert(*head, value);
-        return Ok(());
+        return Ok(0);
     }
 
     // Vivify a missing or non-traversable intermediate as a document, which is
@@ -562,18 +569,21 @@ fn set_in_document(doc: &mut Document, segs: &[&str], value: Bson) -> Result<(),
                 IndexRefusal::TooLarge => cannot_create_in_array(index_seg, head, items),
                 IndexRefusal::Backfill => backfill_refusal(),
             })?;
-            while items.len() <= index {
-                items.push(Bson::Null);
+            let nulls = null_bytes(items.len(), index);
+            if index >= items.len() {
+                items.resize(index + 1, Bson::Null);
             }
             if tail.is_empty() {
                 items[index] = value;
-                return Ok(());
+                return Ok(nulls);
             }
             if !matches!(items[index], Bson::Document(_)) {
                 items[index] = Bson::Document(Document::new());
             }
             match &mut items[index] {
-                Bson::Document(child) => set_in_document(child, tail, value),
+                Bson::Document(child) => {
+                    set_in_document(child, tail, value).map(|inside| inside.saturating_add(nulls))
+                }
                 _ => unreachable!("just ensured a document"),
             }
         }
@@ -581,16 +591,112 @@ fn set_in_document(doc: &mut Document, segs: &[&str], value: Bson) -> Result<(),
     }
 }
 
-/// The keys an update created, each as the full path of keys and array
-/// positions from the document root down to the new key.
-pub type Created = Vec<Vec<String>>;
+/// The keys an update created: the names, by the level of the document each was added to. A level
+/// that several writes come through is held once, and none is held by its path from the root,
+/// whose copies would be the square of its names for each element an update writes to.
+#[derive(Debug, Default)]
+pub struct Created {
+    /// The level that a key, or a position of an array, leads to from another. The document
+    /// itself is level 0 and is led to by none.
+    below: std::collections::HashMap<(usize, Box<str>), usize>,
+    /// The keys added, each with its level.
+    keys: Vec<(usize, Box<str>)>,
+    bytes: usize,
+}
+
+impl Created {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bytes that what was added takes in the document as it is stored: the names, the
+    /// documents made to hold them and the nulls before a position past the end of an array. The
+    /// values themselves are the caller's to count.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn add(&mut self, trail: &mut Trail<'_>, name: &str, bytes: usize) {
+        let level = trail.level(self);
+        self.keys.push((level, name.into()));
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// Each level with more than one key added, by the way to it, and the keys.
+    fn levels(&self) -> Vec<(Vec<&str>, std::collections::HashSet<&str>)> {
+        let mut keys: Vec<(usize, &str)> =
+            self.keys.iter().map(|(at, name)| (*at, &**name)).collect();
+        keys.sort_unstable();
+        // The one key added to a level is its last, where it belongs.
+        let mut several = keys.chunk_by(|a, b| a.0 == b.0).filter(|keys| keys.len() > 1).peekable();
+        if several.peek().is_none() {
+            return Vec::new();
+        }
+        let mut above = vec![(0, ""); self.below.len() + 1];
+        for ((from, segment), level) in &self.below {
+            above[*level] = (*from, &**segment);
+        }
+        several
+            .map(|keys| {
+                let mut way = Vec::new();
+                let mut at = keys[0].0;
+                while at != 0 {
+                    let (from, segment) = above[at];
+                    way.push(segment);
+                    at = from;
+                }
+                way.reverse();
+                (way, keys.iter().map(|(_, name)| *name).collect())
+            })
+            .collect()
+    }
+}
+
+/// The way one write has come through the document, each array position by its number, and the
+/// levels of [`Created`] it goes through, as far as they have been asked for: a write that creates
+/// nothing names none.
+#[derive(Default)]
+struct Trail<'a> {
+    way: Vec<std::borrow::Cow<'a, str>>,
+    levels: Vec<usize>,
+}
+
+impl Trail<'_> {
+    fn leave(&mut self) {
+        self.way.pop();
+        self.levels.truncate(self.way.len());
+    }
+
+    /// The level the write is at.
+    fn level(&mut self, created: &mut Created) -> usize {
+        for segment in &self.way[self.levels.len()..] {
+            let from = self.levels.last().copied().unwrap_or(0);
+            let next = created.below.len() + 1;
+            self.levels.push(*created.below.entry((from, (**segment).into())).or_insert(next));
+        }
+        self.levels.last().copied().unwrap_or(0)
+    }
+}
+
+/// The bytes of the elements `from..to` of an array that are null: a type, the digits of the
+/// position and the end of the name each.
+fn null_bytes(from: usize, to: usize) -> usize {
+    let mut bytes = 2 * to.saturating_sub(from);
+    let (mut first, mut digits) = (0usize, 1);
+    while first < to {
+        let next = 10usize.saturating_pow(digits);
+        bytes += digits as usize * next.min(to).saturating_sub(first.max(from));
+        (first, digits) = (next, digits + 1);
+    }
+    bytes
+}
 
 /// Set a value at a dot path the way an update writes it: a numeric segment
 /// addresses an array element at any depth, and a write below a scalar, a
 /// `null` or an array element that is not a document is refused rather than
 /// replacing the value.
 ///
-/// Every key this call adds to a document is appended to `created`, for
+/// Every key this call adds to a document is noted in `created`, for
 /// [`settle_created`] to put in order once the whole update has been applied.
 /// Unlike [`set`], which the aggregation stages share and which makes room by
 /// replacing a scalar with a document, this is the update language's write.
@@ -603,7 +709,7 @@ pub fn set_checked(
 ) -> Result<(), String> {
     crate::limits::check_path_names(path)?;
     let segs = segments(path);
-    write_in_document(doc, &segs, value, &mut Vec::new(), created)
+    write_in_document(doc, &segs, value, &mut Trail::default(), created)
 }
 
 fn cannot_create(field: &str, under: &str, element: &Bson) -> String {
@@ -623,19 +729,19 @@ fn cannot_create_in_array(field: &str, under: &str, items: &[Bson]) -> String {
     format!("cannot create field '{field}' in element {{{under}: [ {} ]}}", shown.join(", "))
 }
 
-fn write_in_document(
+fn write_in_document<'a>(
     doc: &mut Document,
-    segs: &[&str],
+    segs: &[&'a str],
     value: Bson,
-    trail: &mut Vec<String>,
+    trail: &mut Trail<'a>,
     created: &mut Created,
 ) -> Result<(), String> {
     let (head, rest) = segs.split_first().expect("non-empty path");
     let present = doc.contains_key(*head);
     if !present {
-        let mut key = trail.clone();
-        key.push((*head).to_string());
-        created.push(key);
+        // The type and the end of the name, and the length and end of a document for the rest.
+        let bytes = 2 + head.len() + if rest.is_empty() { 0 } else { 5 };
+        created.add(trail, head, bytes);
     }
     if rest.is_empty() {
         doc.insert(*head, value);
@@ -644,22 +750,22 @@ fn write_in_document(
     if !present {
         doc.insert(*head, Bson::Document(Document::new()));
     }
-    trail.push((*head).to_string());
+    trail.way.push((*head).into());
     let outcome = match doc.get_mut(*head).expect("just ensured present") {
         Bson::Document(child) => write_in_document(child, rest, value, trail, created),
         Bson::Array(items) => write_in_array(items, head, rest, value, trail, created),
         other => Err(cannot_create(rest[0], head, other)),
     };
-    trail.pop();
+    trail.leave();
     outcome
 }
 
-fn write_in_array(
+fn write_in_array<'a>(
     items: &mut Vec<Bson>,
     under: &str,
-    segs: &[&str],
+    segs: &[&'a str],
     value: Bson,
-    trail: &mut Vec<String>,
+    trail: &mut Trail<'a>,
     created: &mut Created,
 ) -> Result<(), String> {
     let (index_seg, tail) = segs.split_first().expect("non-empty path");
@@ -670,8 +776,9 @@ fn write_in_array(
         IndexRefusal::Backfill => backfill_refusal(),
     })?;
     let existed = index < items.len();
-    while items.len() <= index {
-        items.push(Bson::Null);
+    if !existed {
+        created.bytes = created.bytes.saturating_add(null_bytes(items.len(), index + 1));
+        items.resize(index + 1, Bson::Null);
     }
     if tail.is_empty() {
         items[index] = value;
@@ -680,13 +787,13 @@ fn write_in_array(
     if !existed {
         items[index] = Bson::Document(Document::new());
     }
-    trail.push(index.to_string());
+    trail.way.push(index.to_string().into());
     let outcome = match &mut items[index] {
         Bson::Document(child) => write_in_document(child, tail, value, trail, created),
         Bson::Array(inner) => write_in_array(inner, index_seg, tail, value, trail, created),
         other => Err(cannot_create(tail[0], index_seg, other)),
     };
-    trail.pop();
+    trail.leave();
     outcome
 }
 
@@ -696,32 +803,25 @@ fn write_in_array(
 ///
 /// A document an update was given as a value is not touched, only the levels
 /// the update's own paths created or wrote into.
-pub fn settle_created(doc: &mut Document, created: &[Vec<String>]) {
-    let mut levels: std::collections::BTreeMap<&[String], std::collections::HashSet<&str>> =
-        std::collections::BTreeMap::new();
-    for key in created {
-        if let Some((name, parent)) = key.split_last() {
-            levels.entry(parent).or_default().insert(name.as_str());
-        }
-    }
-    for (parent, names) in levels {
-        if let Some(level) = document_at(doc, parent) {
+pub fn settle_created(doc: &mut Document, created: &Created) {
+    for (way, names) in created.levels() {
+        if let Some(level) = document_at(doc, &way) {
             sort_new_keys(level, &names);
         }
     }
 }
 
-fn document_at<'a>(doc: &'a mut Document, trail: &[String]) -> Option<&'a mut Document> {
-    let Some((head, rest)) = trail.split_first() else { return Some(doc) };
-    match doc.get_mut(head)? {
+fn document_at<'a>(doc: &'a mut Document, way: &[&str]) -> Option<&'a mut Document> {
+    let Some((head, rest)) = way.split_first() else { return Some(doc) };
+    match doc.get_mut(*head)? {
         Bson::Document(child) => document_at(child, rest),
         Bson::Array(items) => array_document_at(items, rest),
         _ => None,
     }
 }
 
-fn array_document_at<'a>(items: &'a mut [Bson], trail: &[String]) -> Option<&'a mut Document> {
-    let (head, rest) = trail.split_first()?;
+fn array_document_at<'a>(items: &'a mut [Bson], way: &[&str]) -> Option<&'a mut Document> {
+    let (head, rest) = way.split_first()?;
     match items.get_mut(array_index(head)?)? {
         Bson::Document(child) => document_at(child, rest),
         Bson::Array(inner) => array_document_at(inner, rest),
@@ -1061,7 +1161,7 @@ mod tests {
         let err = set(&mut d, "arr.5000000", Bson::Int32(1)).unwrap_err();
         assert_eq!(err, "can't backfill more than 1500000 elements");
         assert_eq!(d, doc! { "arr": [7] });
-        let err = set_checked(&mut d, "arr.5000000.x", Bson::Int32(1), &mut Vec::new());
+        let err = set_checked(&mut d, "arr.5000000.x", Bson::Int32(1), &mut Created::new());
         assert_eq!(err.unwrap_err(), "can't backfill more than 1500000 elements");
         assert_eq!(d, doc! { "arr": [7] });
     }
@@ -1074,11 +1174,11 @@ mod tests {
         set(&mut d, "arr.1500001", Bson::Int32(1)).unwrap();
         assert_eq!(d.get_array("arr").unwrap().len(), 1_500_002);
         let mut d = doc! { "arr": [7] };
-        set_checked(&mut d, "arr.1500001", Bson::Int32(1), &mut Vec::new()).unwrap();
+        set_checked(&mut d, "arr.1500001", Bson::Int32(1), &mut Created::new()).unwrap();
         assert_eq!(d.get_array("arr").unwrap().len(), 1_500_002);
         let mut d = doc! { "arr": [7] };
         assert!(set(&mut d, "arr.1500002", Bson::Int32(1)).is_err());
-        assert!(set_checked(&mut d, "arr.1500002", Bson::Int32(1), &mut Vec::new()).is_err());
+        assert!(set_checked(&mut d, "arr.1500002", Bson::Int32(1), &mut Created::new()).is_err());
         assert_eq!(d.get_array("arr").unwrap().len(), 1);
     }
 
@@ -1090,7 +1190,7 @@ mod tests {
             let want = format!("cannot create field '{index}' in element {{arr: [ 7 ]}}");
             let mut d = doc! { "arr": [7] };
             assert_eq!(
-                set_checked(&mut d, &format!("arr.{index}.x"), Bson::Null, &mut vec![]),
+                set_checked(&mut d, &format!("arr.{index}.x"), Bson::Null, &mut Created::new()),
                 Err(want)
             );
             assert_eq!(d, doc! { "arr": [7] });
@@ -1098,7 +1198,8 @@ mod tests {
             assert_eq!(d, doc! { "arr": [7] });
         }
         let mut d = doc! { "arr": [7] };
-        let err = set_checked(&mut d, "arr.2147483647", Bson::Null, &mut vec![]).unwrap_err();
+        let err =
+            set_checked(&mut d, "arr.2147483647", Bson::Null, &mut Created::new()).unwrap_err();
         assert_eq!(err, "can't backfill more than 1500000 elements");
     }
 
@@ -1121,7 +1222,7 @@ mod tests {
         assert_eq!(resolve(&named, "arr.00"), vec![&Bson::String("w".into())]);
         // The write still takes them as positions.
         let mut w = doc! { "arr": [7, 8] };
-        set_checked(&mut w, "arr.01", Bson::Int32(9), &mut Vec::new()).unwrap();
+        set_checked(&mut w, "arr.01", Bson::Int32(9), &mut Created::new()).unwrap();
         assert_eq!(w, doc! { "arr": [7, 9] });
     }
 
