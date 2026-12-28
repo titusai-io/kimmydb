@@ -366,7 +366,8 @@ fn a_disk_that_is_slower_than_the_writers_does_not_make_anybody_hold_the_writer(
         let longest = e.writer_hold_max();
         println!("{} documents, and the longest hold was {longest:?}", written.load(SeqCst));
         assert!(e.log.checkpoints().file().written() > 16 << 20, "premise: more than may be held");
-        assert!(longest < Duration::from_secs(1), "the writer was held for {longest:?}");
+        // Half of what the disk takes for all that may be held. A busy machine alone has made it a second.
+        assert!(longest < Duration::from_secs(3), "the writer was held for {longest:?}");
     });
 }
 
