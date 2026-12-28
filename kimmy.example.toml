@@ -277,8 +277,9 @@ commit_coalesce_ms = 5
 # and the sort keys of the documents that are sorted. That is in a stage, and also in the filter
 # of a find, a write, a change stream or a webhook, in a pipeline update and in arrayFilters. It
 # is an account beside the pool above. The document that is read is not counted. One request may
-# take all of it: over it, 413 `answer_too_large`; while others hold it, a request waits, and is
-# then refused 503 `timeout` (`retry: wait`). At least 1 MiB. Unset: a quarter of the memory.
+# take all of it: over it, 413 `answer_too_large`; while others hold it, a request waits for its
+# turn, and is refused after five seconds, 503 `timeout` (`retry: wait`). At least 1 MiB.
+# Unset: a quarter of the memory.
 # expression_memory_bytes = 536870912
 
 [auth]

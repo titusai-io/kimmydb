@@ -77,6 +77,7 @@ pub(crate) mod random;
 pub(crate) mod sizes;
 mod strings;
 mod trig;
+pub(crate) mod turns;
 mod tz;
 mod values;
 

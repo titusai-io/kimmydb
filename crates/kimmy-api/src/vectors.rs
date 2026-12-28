@@ -1245,7 +1245,6 @@ const VECTOR_FILTER: kimmy_query::budget::Wording = kimmy_query::budget::Wording
     over_limit: "narrow the filter so that it admits fewer documents, or raise \
                  aggregate.memory_limit_bytes",
     pool_busy: "narrow the filter so that it admits fewer documents",
-    ..kimmy_query::budget::AGGREGATION
 };
 
 pub async fn vector_search(
@@ -1866,7 +1865,7 @@ fn filter_ids(
                     let account =
                         budget.cloned().unwrap_or_else(|| state.aggregate_memory().budget());
                     let mut made =
-                        account.lease_worded("the documents the filter admits", &VECTOR_FILTER);
+                        account.lease_worded("the documents the filter admits", VECTOR_FILTER);
                     made.charge(held)?;
                     lease = Some(made);
                 }

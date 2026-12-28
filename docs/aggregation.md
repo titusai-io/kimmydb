@@ -1841,7 +1841,8 @@ the values a document is sorted by are counted together, as an estimate of the m
 document of many small fields takes many times its BSON). They are drawn from
 `aggregate.expression_memory_bytes`, a quarter of the member's memory by default. A request that
 needs more is refused with a `413` that names the setting; one that other requests leave too
-little to waits up to five seconds for it, and is then refused with `503 timeout`, `retry: wait`.
+little to waits for its turn, up to five seconds, and is then refused with `503 timeout`,
+`retry: wait`.
 This holds wherever an expression is evaluated, also in the filter of a `find` or a write. See
 [Operations](operations.md#memory-of-expressions).
 

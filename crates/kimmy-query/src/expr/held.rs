@@ -30,14 +30,15 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::time::Duration;
 
 use bson::{Bson, Document};
 use kimmy_core::Result;
 
 use super::sizes::Extent;
+use super::turns::Share;
 use super::{ArrayBudget, DocBudget, Expr, Scope};
-use crate::budget::{BufferBudget, ExpressionMemory, Lease, POOL_WAIT_DEFAULT, in_hand_bytes};
+use crate::budget::{ExpressionMemory, POOL_WAIT_DEFAULT, in_hand_bytes};
 
 /// What a thread may hold that is not drawn from the node's memory for expressions, and the step
 /// it is drawn in: asking for less costs more than the memory is worth. There is a thread for each
@@ -64,20 +65,18 @@ thread_local! {
 
 struct Account {
     memory: Option<ExpressionMemory>,
-    budget: Option<BufferBudget>,
-    lease: Option<Lease>,
+    share: Option<Share>,
 }
 
 impl Account {
-    const NONE: Self = Account { memory: None, budget: None, lease: None };
+    const NONE: Self = Account { memory: None, share: None };
 }
 
-/// Until when an expression waits for memory the others have. A thread may hold memory of the
+/// How long an expression waits for memory the others have. A thread may hold memory of the
 /// aggregations while it does, and one of theirs memory of this: so never for the whole of a
 /// request's time, only as long as a request without a deadline waits for a pool.
-fn memory_wait() -> Instant {
-    let now = Instant::now();
-    if NO_WAIT.get() { now } else { now + POOL_WAIT_DEFAULT }
+fn patience() -> Duration {
+    if NO_WAIT.get() { Duration::ZERO } else { POOL_WAIT_DEFAULT }
 }
 
 /// One value, known by where its elements are, and the bytes it takes. The place and the length
@@ -153,15 +152,9 @@ fn cover(all: usize) -> Result<()> {
         let need = all - free;
         // In whole steps, but not past a limit that what is needed is within.
         let want = need.next_multiple_of(free.max(1)).min(memory.limit().max(need));
-        let budget = account.budget.get_or_insert_with(|| memory.budget());
-        budget.wait_until(memory_wait());
-        let lease = account.lease.get_or_insert_with(|| budget.lease("the values in hand"));
-        let had = lease.bytes();
-        if want > had
-            && let Err(refused) = lease.charge(want - had)
-        {
-            lease.release(want - had);
-            return Err(refused);
+        let share = account.share.get_or_insert_with(|| memory.share());
+        if want > share.held() {
+            share.grow(want - share.held(), patience())?;
         }
         COVERED.set(free + want);
         Ok(())
@@ -184,11 +177,11 @@ fn settle() {
 #[cold]
 fn give_back(all: usize) {
     ACCOUNT.with_borrow_mut(|account| {
-        let (Some(memory), Some(lease)) = (&account.memory, &mut account.lease) else { return };
+        let (Some(memory), Some(share)) = (&account.memory, &mut account.share) else { return };
         let free = free_of(memory);
         let keep = all.saturating_sub(free).next_multiple_of(free.max(1));
-        lease.release(lease.bytes().saturating_sub(keep));
-        COVERED.set(free + lease.bytes());
+        share.shrink(share.held().saturating_sub(keep));
+        COVERED.set(free + share.held());
     });
 }
 

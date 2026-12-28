@@ -242,3 +242,26 @@ async fn a_request_that_others_leave_too_little_is_told_to_come_again() {
     let (status, answer) = server.post("update", &update).await;
     assert_eq!(status, 200, "{answer}");
 }
+
+/// Requests that each take more than half of the memory are answered when they come at one time: the
+/// others wait until the one before them has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_that_take_most_of_the_memory_are_answered_one_after_the_other() {
+    let server = Server::start().await;
+    let addr = server.addr;
+    // Some 5 MB in hand of 8, ten times over.
+    let again =
+        json!({"$sum": {"$map": {"input": range(10), "in": {"$cond": [holds(8_000), 1, 0]}}}});
+    let body = json!({"pipeline": [{"$match": {"_id": 1}}, {"$project": {"n": again}}]});
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let body = body.clone();
+            tokio::spawn(async move { post(addr, "aggregate", &body).await })
+        })
+        .collect();
+    for request in all {
+        let (status, answer) = request.await.unwrap();
+        assert_eq!(status, 200, "{answer}");
+        assert!(answer.contains("\"n\":10"), "{answer}");
+    }
+}

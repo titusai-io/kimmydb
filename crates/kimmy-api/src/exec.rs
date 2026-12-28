@@ -4189,7 +4189,7 @@ impl<'a> IndexKeys<'a> {
     /// for every key held from then on.
     fn of_a_find(memory: &'a crate::limits::AggregateMemory, window: usize) -> Self {
         fn lease(memory: &crate::limits::AggregateMemory) -> Lease {
-            memory.budget().lease_worded("the index range of the filter", &FIND_RANGE_KEYS)
+            memory.budget().lease_worded("the index range of the filter", FIND_RANGE_KEYS)
         }
         let free = window.min(MAX_LIMIT).saturating_add(1);
         IndexKeys {
@@ -4219,7 +4219,7 @@ impl<'a> IndexKeys<'a> {
     /// still refused, and the answer is `partially_applied` with the counts.
     fn of_a_write(memory: &'a crate::limits::AggregateMemory) -> Self {
         fn lease(memory: &crate::limits::AggregateMemory) -> Lease {
-            memory.budget_without_wait().lease_worded("what the write holds", &WRITE_RANGE_KEYS)
+            memory.budget_without_wait().lease_worded("what the write holds", WRITE_RANGE_KEYS)
         }
         IndexKeys {
             account: std::cell::RefCell::new(Account::Later {
@@ -4351,7 +4351,6 @@ const FIND_RANGE_KEYS: kimmy_query::budget::Wording = kimmy_query::budget::Wordi
                  skip, paging with `cursor`; or raise aggregate.memory_limit_bytes",
     pool_busy: "narrow the filter on the indexed field, sort by anything but {_id: 1} when \
                 skip + limit is at most 10000, or use a smaller skip",
-    ..kimmy_query::budget::AGGREGATION
 };
 
 /// How an `update`, `delete` or `find_and_modify` over an index range words a refusal for what
@@ -4364,7 +4363,6 @@ const WRITE_RANGE_KEYS: kimmy_query::budget::Wording = kimmy_query::budget::Word
                  can be done in several writes, each over part of the range; or raise \
                  aggregate.memory_limit_bytes",
     pool_busy: "narrow the filter on the indexed field so that its range is smaller",
-    ..kimmy_query::budget::AGGREGATION
 };
 
 /// An aggregation over a collection, from the read of its source to the answer, under the
