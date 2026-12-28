@@ -169,25 +169,34 @@ fn known(members: &[Member]) -> Vec<(SocketAddr, kimmy_core::NodeId, Members)> {
 }
 
 /// The documents are deleted while the members run, and nobody has anything of the others until then.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn members_that_each_hold_an_entry_no_frame_holds_get_everything_and_one_always_answers() {
-    for n in [2, 3] {
-        let mut members = cluster(n, false).await;
-        let all = known(&members);
-        for member in &mut members {
-            member.start(&all);
-        }
-        let watch = Watch::over(&members);
-        while members.iter().any(|m| m.engine.unsendable() == 0) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(members.iter().all(|m| !m.catch_up.is_set()), "nothing to take a snapshot for yet");
-        for (i, member) in members.iter().enumerate() {
-            let big = member.engine.get_collection("shop", &format!("big{i}")).unwrap();
-            assert!(member.engine.delete(&big, &DocId::Int64(1)).unwrap());
-        }
-        assert_eq!(all_agree(&members, &watch).await, n, "each of them took a snapshot");
+async fn each_holds_one(n: usize) {
+    let mut members = cluster(n, false).await;
+    let all = known(&members);
+    for member in &mut members {
+        member.start(&all);
     }
+    let watch = Watch::over(&members);
+    while members.iter().any(|m| m.engine.unsendable() == 0) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(members.iter().all(|m| !m.catch_up.is_set()), "nothing to take a snapshot for yet");
+    for (i, member) in members.iter().enumerate() {
+        let big = member.engine.get_collection("shop", &format!("big{i}")).unwrap();
+        assert!(member.engine.delete(&big, &DocId::Int64(1)).unwrap());
+    }
+    assert_eq!(all_agree(&members, &watch).await, n, "each of them took a snapshot");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_that_each_hold_an_entry_no_frame_holds_get_everything_and_one_always_answers()
+{
+    each_holds_one(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_members_that_each_hold_an_entry_no_frame_holds_get_everything_and_one_always_answers()
+ {
+    each_holds_one(3).await;
 }
 
 /// The documents were deleted before, and the members start one after the other. One writes all the time.

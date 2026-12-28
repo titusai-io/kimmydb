@@ -193,7 +193,7 @@ async fn a_drop_lets_a_member_with_an_entry_no_frame_holds_replicate_again() {
     assert!(b.engine.get_collection("shop", "big").is_err());
 }
 
-/// A replace makes a document smaller by its values. The names it had stay in its state for as long as a delete's do.
+/// A replace makes a document smaller by its values. The names it had stay in its state for as long as it lives.
 #[tokio::test]
 async fn a_shrinking_replace_lets_a_member_with_an_entry_no_frame_holds_replicate_again() {
     let large = wide(1, 120_000, 99, 16_500_000);

@@ -11049,6 +11049,9 @@ pub(crate) mod test_serving {
 mod yield_tests;
 
 #[cfg(test)]
+mod turn_tests;
+
+#[cfg(test)]
 mod replay_tests;
 
 #[cfg(test)]

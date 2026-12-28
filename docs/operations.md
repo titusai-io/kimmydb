@@ -841,22 +841,40 @@ writes were answered `200` and `/readyz` too. The line is said once per entry an
 minutes, and `kimmy_sync_unsendable_total` counts every ask. It ends in one of three ways:
 
 - **`each member that lacks it is told to take a snapshot of the whole database in its place`**.
-  Nothing to do. The document is small enough by now, or gone. Every member that lacked the entry
-  pulls the whole database once, and until it has it answers `503 catching_up`, as one does that was
-  away for longer than retention. Its log says the same words for both, `behind the peer's retention
-  horizon; falling back to a snapshot`. **Members that lack it do so at about the same time**, so on a large
+  Nothing to do. The document is small enough by now, or gone. Every member that lacks the entry
+  pulls the whole database: at least once, and once for each member that holds such an entry. Until it has
+  it, it answers `503 catching_up`, as one does that was away for longer than retention. Its log says the
+  same words for both, `behind the peer's retention horizon; falling back to a snapshot`. **Members that lack
+  the entry do so at about the same time**, and the one that holds it answers. Where several hold one, they take
+  turns: one member or more answers at every moment, but not always the same one. So on a large
   database choose when to delete the document. After that they replicate by entries again.
-- **`no snapshot can stand in for it, because the document with … of … is too large for one as it is
+- **`no snapshot can stand in for it: the document with … of … is too large for one as it is
   now`**. **Delete that document, or drop its collection.** It is named by the kind and the first bytes
   of its `_id`. It is the one whose entry it is, or another that is as large. If more than one is too
   large, the next is named once the first is gone. Copy what you need out of it before: insert it
   again in a shape that fits (see [the limit](http-api.md)), or into a collection with the merge
-  policy `document`. Removing fields does not help, because their names stay in the state until
-  retention has passed; a replace helps only where the values are most of it. Until then the other
+  policy `document`. Removing fields does not help, because their names stay in the state for as long
+  as the document lives; a replace helps only where the values are most of it. Until then the other
   members keep serving what they have and nothing is lost on this one.
+- **`no snapshot can stand in for it: the document with … of … was deleted, and what its fields were
+  called is too large for one`**. Drop its collection, or wait until retention has removed what the
+  delete left (`storage.tombstone_retention_secs`). This takes a document whose state was over 189 MB.
 - **`whether a snapshot can stand in for it is being checked`**. Wait. All documents of the collections
-  with the policy `field` are measured first, for up to 5 seconds at each ask of a peer, because a member
-  whose snapshot could not end would answer no client.
+  with the policy `field` are measured first, because a member whose snapshot could not end would
+  answer no client.
+
+The member that asked says `sync round failed; backing off` with `nothing for this member yet`, and asks
+again within 30 seconds. With `this member sends no member to one now` or `this member takes none now` it waits
+for its turn, and there is nothing to do.
+
+**Before you upgrade from 0.75.0 or earlier, look for `cannot replicate` in the logs of all members.** A member
+that lacks such an entry says there, about every five minutes, `sync round failed; backing off` with `a single oplog
+entry at or after … cannot replicate`, and `peer` is the member that holds it. If no member says so, no snapshot
+comes of the upgrade. If one does, and the document was deleted or its collection dropped already, **the upgrade
+of the member that holds the entry begins the snapshots**, at once and in the middle of a rolling upgrade: plan it
+for a time when the other members may be out for as long as one pull of the whole database takes, and that once for
+each member that holds an entry. Upgrade the next member when the ones before it are ready, as always. If the
+document is still there, nothing begins until you delete it.
 
 A document that was put together from writes of several members can come to be larger than a frame
 although each of them was sent. Nothing waits for that one except a member that needs a snapshot

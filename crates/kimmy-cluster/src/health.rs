@@ -20,6 +20,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use crate::protocol::ProtocolError;
+
 /// Peers contacted per round, before backoff is considered.
 ///
 /// Small and constant rather than a fraction of the cluster: anti-entropy is
@@ -44,7 +46,7 @@ pub const WARN_INTERVAL: Duration = Duration::from_secs(300);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// The longest a peer is left alone that is up and has nothing for this member yet
-/// ([`crate::protocol::ProtocolError::NotYet`]).
+/// ([`ProtocolError::NotYet`]).
 ///
 /// What it waits for is an operator's delete, or another member's snapshot. Such an ask costs the peer the read of one
 /// window, and the members of a cluster may have to take their turns (ADR-311), each of which begins with one.
@@ -188,8 +190,15 @@ impl PeerHealth {
         self.failed_within(peer, now, MAX_BACKOFF)
     }
 
-    /// [`Self::failed`] with `longest` for [`MAX_BACKOFF`].
-    pub fn failed_within(&mut self, peer: SocketAddr, now: Instant, longest: Duration) -> bool {
+    /// [`Self::failed`], with the longest backoff that `error` has.
+    pub fn failed_with(&mut self, peer: SocketAddr, now: Instant, error: &ProtocolError) -> bool {
+        match error {
+            ProtocolError::NotYet(_) => self.failed_within(peer, now, NOT_YET),
+            _ => self.failed(peer, now),
+        }
+    }
+
+    fn failed_within(&mut self, peer: SocketAddr, now: Instant, longest: Duration) -> bool {
         let entry = self.state.entry(peer).or_insert(PeerState {
             failures: 0,
             next_attempt: now,
@@ -335,6 +344,23 @@ mod tests {
         }
 
         assert_eq!(seen, all, "three rounds of three must cover nine peers");
+    }
+
+    #[test]
+    fn a_peer_that_has_nothing_yet_is_asked_again_within_half_a_minute() {
+        let peer = *peers(1).first().unwrap();
+        let waits = |error: ProtocolError| {
+            let (mut h, start, mut now) = (health(), Instant::now(), Instant::now());
+            for _ in 0..12 {
+                h.failed_with(peer, now, &error);
+                while !h.ready(peer, now) {
+                    now += Duration::from_secs(1);
+                }
+            }
+            (now - start).as_secs()
+        };
+        assert_eq!(waits(ProtocolError::NotYet("a snapshot".into())), 5 + 10 + 20 + 9 * 30);
+        assert_eq!(waits(ProtocolError::Closed), 5 + 10 + 20 + 40 + 80 + 160 + 6 * 300);
     }
 
     #[test]
