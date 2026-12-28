@@ -899,7 +899,9 @@ async fn start_and_serve(
     // `lab-hooks` feature only).
     #[cfg(feature = "lab-hooks")]
     kimmy_storage::lab_hooks::arm_from_env();
-    let engine = match Engine::open_with(&path, &options) {
+    let open = crate::allocator::on_a_thread_that_ends(|| Engine::open_with(&path, &options))
+        .context("starting the thread that opens the database")?;
+    let engine = match open {
         Ok(engine) => {
             // The open returns only after a forced rebuild has run to its end
             // (a stop ends it with `Stopping`): from here an exit of this run

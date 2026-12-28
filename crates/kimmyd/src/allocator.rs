@@ -35,6 +35,23 @@ pub(crate) fn give_back() {
     unsafe { mi_collect(true) }
 }
 
+/// Runs `work` on a thread that ends with it, for what allocates much that outlives it.
+///
+/// A page of the allocator belongs to a thread, and what others free in it is free for others only when that thread
+/// allocates again or ends. The open of a store fills the page cache, all of it after an unclean stop, and the thread that
+/// starts the member then waits until the member stops. On that thread the open left a member twice its page cache: what
+/// was read later came on top of the pages that made room for it.
+pub(crate) fn on_a_thread_that_ends<T: Send>(
+    work: impl FnOnce() -> T + Send,
+) -> std::io::Result<T> {
+    // As much stack as the thread that starts the member has.
+    let thread = std::thread::Builder::new().name("store-open".into()).stack_size(8 << 20);
+    std::thread::scope(|scope| {
+        let done = thread.spawn_scoped(scope, work)?.join();
+        Ok(done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 /// Sets mimalloc's default for `mi_option_allow_thp` to `0` (disabled).
 ///
 /// In mimalloc's `src/options.c`, `mi_option_set_default` only writes
@@ -83,6 +100,10 @@ mod tests {
         fn mi_option_get(option: c_int) -> c_long;
     }
 
+    /// Held by a test that looks at the memory of the process.
+    #[cfg(target_os = "linux")]
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The anonymous memory of this process, in bytes.
     #[cfg(target_os = "linux")]
     fn held() -> usize {
@@ -95,12 +116,49 @@ mod tests {
     #[test]
     fn what_was_freed_is_given_back_at_once() {
         const MIB: usize = 1 << 20;
+        let _alone = ALONE.lock();
         let blocks: Vec<Vec<u8>> = (0..192 * 1024).map(|_| vec![1; 1024]).collect();
         let full = held();
         drop(blocks);
         give_back();
         let after = held();
         assert!(after + 128 * MIB < full, "{after} bytes of {full} after 192 MiB were freed");
+    }
+
+    /// What the open leaves in the page cache is evicted by the threads that read, while the thread that started the
+    /// member waits. Were the pages of that memory its own, they would stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_thread_that_ended_left_is_given_back_by_the_one_that_frees_it() {
+        const MIB: usize = 1 << 20;
+        let _alone = ALONE.lock();
+        let (left, taken) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let starts = std::thread::spawn(move || {
+            let kept = on_a_thread_that_ends(|| {
+                // As the open does, it frees some of what it filled the cache with.
+                let blocks: Vec<Vec<u8>> = (0..96 * 1024).map(|_| vec![1; 4112]).collect();
+                blocks.into_iter().step_by(2).collect::<Vec<_>>()
+            });
+            left.send(kept.unwrap()).unwrap();
+            stopped.recv().unwrap_err();
+        });
+        let kept = taken.recv().unwrap();
+        let full = held();
+        drop(kept);
+        give_back();
+        let after = held();
+        drop(stop);
+        starts.join().unwrap();
+        assert!(after + 128 * MIB < full, "{after} bytes of {full} after 192 MiB were freed");
+    }
+
+    #[test]
+    fn a_panic_on_the_thread_reaches_who_waits_for_it() {
+        let panicked = std::panic::catch_unwind(|| {
+            on_a_thread_that_ends(|| -> () { std::panic::panic_any("the open broke") })
+        });
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"the open broke"));
     }
 
     #[test]

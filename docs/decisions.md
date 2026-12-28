@@ -33188,6 +33188,12 @@ header places power-of-two pages into mimalloc's `1.25×` size class (so `storag
 3. Non-Linux targets invoke the same idempotent `mi_option_set_default` at the start of `main()`.
 4. `MIMALLOC_PURGE_DELAY` stays at mimalloc's default: benchmarking `MIMALLOC_PURGE_DELAY=0` regressed range `find`
    throughput by `-26%` to `-27%` for only `-11 MiB` of RSS savings.
+5. **The store is opened on a thread that ends when it is open** (added in 0.76.0). A page of mimalloc belongs to a thread,
+   and what another thread frees in it can be used again, or given back, only when its owner allocates or ends. After an
+   unclean stop the open replays the commit log and builds the counts again, and so it fills the page cache. It did that on
+   the thread that starts the member, which then waits until the member stops. Whatever was read later took the place of
+   those pages in the cache and came on top of them in memory, up to 1.25 times `storage.cache_bytes` more, until the next
+   clean start.
 
 **Alternatives rejected.**
 - *Enabling `libmimalloc-sys`'s `no_thp` Cargo feature:* `libmimalloc-sys` 0.1.49 defines `-DMI_NO_THP=1` rather than
