@@ -5509,7 +5509,7 @@ impl Engine {
             let existing = table
                 .get(peer.to_bytes().as_slice())?
                 .and_then(|raw| {
-                    serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()).ok()
+                    crate::codec::from_row::<crate::snapshot::SnapshotProgress>(raw.value()).ok()
                 })
                 .filter(|p| p.scope().is_none());
             if let Some(existing) = existing {
@@ -5563,7 +5563,7 @@ impl Engine {
     ) -> Result<Option<Option<CollectionId>>> {
         let Some(raw) = table.get(peer.to_bytes().as_slice())? else { return Ok(None) };
         let stored: std::result::Result<crate::snapshot::SnapshotProgress, _> =
-            serde_json::from_slice(raw.value());
+            crate::codec::from_row(raw.value());
         Ok(stored.ok().map(|progress| progress.scope()))
     }
 
@@ -5615,7 +5615,7 @@ impl Engine {
         let txn = self.db.begin_read()?;
         let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(false) };
         let Some(raw) = table.get(peer.to_bytes().as_slice())? else { return Ok(false) };
-        let Ok(stored) = serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value())
+        let Ok(stored) = crate::codec::from_row::<crate::snapshot::SnapshotProgress>(raw.value())
         else {
             return Ok(false);
         };
@@ -5712,7 +5712,7 @@ impl Engine {
                 continue;
             };
             let peer = NodeId::from_bytes(bytes);
-            match serde_json::from_slice(value.value()) {
+            match crate::codec::from_row(value.value()) {
                 Ok(progress) => out.push((peer, progress)),
                 Err(e) => {
                     warn!(%peer, error = %e, "a recorded snapshot pull could not be read; it will start again")
@@ -5730,7 +5730,7 @@ impl Engine {
         let txn = self.db.begin_read()?;
         let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(None) };
         let Some(raw) = table.get(peer.to_bytes().as_slice())? else { return Ok(None) };
-        Ok(serde_json::from_slice(raw.value()).ok())
+        Ok(crate::codec::from_row(raw.value()).ok())
     }
 
     /// Persist a live-reason mutation on `peer`'s whole-database cursor row in a commit of its own,
@@ -5745,7 +5745,7 @@ impl Engine {
         let mut table = txn.open_table(tables::SNAPSHOT_PROGRESS)?;
         let mut progress = match table.get(peer.to_bytes().as_slice())? {
             Some(raw) => {
-                match serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()) {
+                match crate::codec::from_row::<crate::snapshot::SnapshotProgress>(raw.value()) {
                     Ok(existing) if existing.scope().is_none() => existing,
                     _ => crate::snapshot::SnapshotProgress::whole_database(),
                 }
@@ -5834,7 +5834,7 @@ impl Engine {
         for row in table.iter()? {
             let (key, value) = row?;
             let Ok(mut progress) =
-                serde_json::from_slice::<crate::snapshot::SnapshotProgress>(value.value())
+                crate::codec::from_row::<crate::snapshot::SnapshotProgress>(value.value())
             else {
                 continue;
             };
@@ -6291,7 +6291,7 @@ impl Engine {
         let mut held = false;
         for row in collections.iter()? {
             let (_, value) = row?;
-            let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+            let meta: CollectionMeta = crate::codec::from_row(value.value())?;
             if meta.id == id {
                 held = true;
                 break;
@@ -6423,7 +6423,7 @@ impl Engine {
             for row in collections.iter()? {
                 let (_, value) = row?;
                 // An unreadable row is not this function's to refuse the open for.
-                let Ok(meta) = serde_json::from_slice::<CollectionMeta>(value.value()) else {
+                let Ok(meta) = crate::codec::from_row::<CollectionMeta>(value.value()) else {
                     continue;
                 };
                 high = high.max(meta.created);
@@ -6862,7 +6862,7 @@ impl Engine {
                 // Creating an existing database is a no-op, matching Mongo's
                 // implicit-creation feel rather than erroring.
                 let existing = dbs.get(name)?.expect("checked above");
-                let parsed: DatabaseMeta = serde_json::from_slice(existing.value())?;
+                let parsed: DatabaseMeta = crate::codec::from_row(existing.value())?;
                 drop(existing);
                 drop(dbs);
                 txn.abort()?;
@@ -6886,7 +6886,7 @@ impl Engine {
         let mut out = Vec::new();
         for entry in dbs.iter()? {
             let (_, value) = entry?;
-            out.push(serde_json::from_slice(value.value())?);
+            out.push(crate::codec::from_row(value.value())?);
         }
         Ok(out)
     }
@@ -7803,7 +7803,7 @@ impl Engine {
                 && let (other_db, other_name) = &*other
                 && let Some(raw) = collections.get((other_db.as_str(), other_name.as_str()))?
             {
-                let other: CollectionMeta = serde_json::from_slice(raw.value())?;
+                let other: CollectionMeta = crate::codec::from_row(raw.value())?;
                 if other.id == id {
                     return Err(StorageError::Corrupt(format!(
                         "collection id for {db}.{name} collides with {other_db}.{other_name}; rename one of them"
@@ -8105,7 +8105,7 @@ impl Engine {
                 let meta = {
                     let collections = txn.open_table(tables::COLLECTIONS)?;
                     match collections.get((db, physical.as_str()))? {
-                        Some(raw) => serde_json::from_slice::<CollectionMeta>(raw.value())?,
+                        Some(raw) => crate::codec::from_row::<CollectionMeta>(raw.value())?,
                         None => *meta,
                     }
                 };
@@ -8158,7 +8158,7 @@ impl Engine {
             let served = visible.physical(name).unwrap_or(name);
             match collections.get((db, served))? {
                 Some(v) => {
-                    let meta: CollectionMeta = serde_json::from_slice(v.value())?;
+                    let meta: CollectionMeta = crate::codec::from_row(v.value())?;
                     Some(Stamp::new(meta.created, self.node_id, self.epoch))
                 }
                 None => None,
@@ -8409,7 +8409,7 @@ impl Engine {
         let stage_meta: Option<CollectionMeta> = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             match collections.get((db, physical))? {
-                Some(v) => Some(serde_json::from_slice(v.value())?),
+                Some(v) => Some(crate::codec::from_row(v.value())?),
                 None => None,
             }
         };
@@ -8668,7 +8668,7 @@ impl Engine {
             Visible::Dropped { .. } => return Ok(None),
         };
         match collections.get((db, physical))? {
-            Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+            Some(v) => Ok(Some(crate::codec::from_row(v.value())?)),
             None => Ok(None),
         }
     }
@@ -8797,7 +8797,7 @@ impl Engine {
                 let mut hit: Option<(CollectionMeta, Vec<CollectionMeta>)> = None;
                 for row in collections.iter()? {
                     let (_, value) = row?;
-                    let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+                    let meta: CollectionMeta = crate::codec::from_row(value.value())?;
                     if meta.id == *phys_id {
                         let shadows = Self::read_dependent_shadows_in_txn(
                             &collections,
@@ -9102,7 +9102,7 @@ impl Engine {
                 let read = |name: &str| -> Result<Option<CollectionMeta>> {
                     collections
                         .get((db, name))?
-                        .map(|v| serde_json::from_slice(v.value()).map_err(Into::into))
+                        .map(|v| crate::codec::from_row(v.value()).map_err(Into::into))
                         .transpose()
                 };
                 let Some(meta) = read(physical.as_str())? else { continue };
@@ -9229,7 +9229,7 @@ impl Engine {
                     let collections = txn.open_table(tables::COLLECTIONS)?;
                     collections
                         .get((db, physical.as_str()))?
-                        .map(|row| serde_json::from_slice(row.value()))
+                        .map(|row| crate::codec::from_row(row.value()))
                         .transpose()?
                 };
                 if let Some(mut meta) = standing
@@ -9251,7 +9251,7 @@ impl Engine {
                 {
                     let collections = txn.open_table(tables::COLLECTIONS)?;
                     if let Some(raw) = collections.get((db, physical.as_str()))? {
-                        let meta: CollectionMeta = serde_json::from_slice(raw.value())?;
+                        let meta: CollectionMeta = crate::codec::from_row(raw.value())?;
                         debug_assert!(
                             floor.is_none_or(|f| meta.definition_floor.is_some_and(|own| own >= f)),
                             "served physical {db}.{physical} has definition_floor {:?} below drop floor {floor:?}",
@@ -9586,7 +9586,7 @@ impl Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             let alive = |physical: &str| -> Result<Option<CollectionMeta>> {
                 match collections.get((db, physical))? {
-                    Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+                    Some(v) => Ok(Some(crate::codec::from_row(v.value())?)),
                     None => Ok(None),
                 }
             };
@@ -9623,7 +9623,7 @@ impl Engine {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         match collections.get((db, name))? {
             Some(v) => {
-                let meta: CollectionMeta = serde_json::from_slice(v.value())?;
+                let meta: CollectionMeta = crate::codec::from_row(v.value())?;
                 Ok(Resolved { physical: meta.name.clone(), meta, visible: None })
             }
             None => Err(CoreError::CollectionNotFound {
@@ -9645,7 +9645,7 @@ impl Engine {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         let meta_of = |physical: &str| -> Result<Option<CollectionMeta>> {
             match collections.get((db, physical))? {
-                Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+                Some(v) => Ok(Some(crate::codec::from_row(v.value())?)),
                 None => Ok(None),
             }
         };
@@ -9680,7 +9680,7 @@ impl Engine {
     ) -> Result<CollectionMeta> {
         let collections = txn.open_table(tables::COLLECTIONS)?;
         match collections.get((db, name))? {
-            Some(v) => Ok(serde_json::from_slice(v.value())?),
+            Some(v) => Ok(crate::codec::from_row(v.value())?),
             None => Err(CoreError::CollectionNotFound {
                 db: db.to_string(),
                 collection: name.to_string(),
@@ -9697,7 +9697,7 @@ impl Engine {
         // contiguous range.
         for entry in collections.range((db, "")..=(db, "\u{10FFFF}"))? {
             let (_, value) = entry?;
-            out.push(serde_json::from_slice(value.value())?);
+            out.push(crate::codec::from_row(value.value())?);
         }
         Ok(out)
     }
@@ -9724,7 +9724,7 @@ impl Engine {
         let mut out = Vec::new();
         for entry in collections.iter()? {
             let (_, value) = entry?;
-            out.push(serde_json::from_slice(value.value())?);
+            out.push(crate::codec::from_row(value.value())?);
         }
         Ok(out)
     }
@@ -9966,7 +9966,7 @@ impl Engine {
         let mut shadows = Vec::new();
         for shadow_name in kimmy_core::summary_meta::dependent_shadow_names(name) {
             if let Some(raw) = collections.get((db, shadow_name.as_str()))? {
-                shadows.push(serde_json::from_slice(raw.value())?);
+                shadows.push(crate::codec::from_row(raw.value())?);
             }
         }
         Ok(shadows)
@@ -9985,7 +9985,7 @@ impl Engine {
             let read = |n: &str| -> Result<Option<CollectionMeta>> {
                 collections
                     .get((db, n))?
-                    .map(|v| serde_json::from_slice(v.value()).map_err(Into::into))
+                    .map(|v| crate::codec::from_row(v.value()).map_err(Into::into))
                     .transpose()
             };
             match read(name)? {
@@ -10489,7 +10489,7 @@ impl Engine {
         // Both sides go through the same encoder, so this is reflexive for every
         // value -- including one no `PartialEq` can compare with itself -- and it
         // does not depend on the bytes a past build happened to write.
-        let decoded = serde_json::from_slice::<CollectionMeta>(standing.value())?;
+        let decoded = crate::codec::from_row::<CollectionMeta>(standing.value())?;
         Ok(serde_json::to_vec(&decoded)? == serde_json::to_vec(read)?)
     }
 
@@ -10501,7 +10501,7 @@ impl Engine {
             // not decode is written over, as before.
             let standing: Option<CollectionMeta> = collections
                 .get((meta.db.as_str(), meta.name.as_str()))?
-                .and_then(|raw| serde_json::from_slice(raw.value()).ok());
+                .and_then(|raw| crate::codec::from_row(raw.value()).ok());
             let joined;
             let meta = match standing {
                 Some(standing) if standing.mark.joined(&meta.mark) != meta.mark => {
@@ -12113,7 +12113,7 @@ pub(crate) fn collection_stands_under(
 ) -> Result<bool> {
     for entry in collections.iter()? {
         let (_, value) = entry?;
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        let meta: CollectionMeta = crate::codec::from_row(value.value())?;
         if meta.id == id {
             return Ok(true);
         }

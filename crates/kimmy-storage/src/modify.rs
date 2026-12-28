@@ -1020,7 +1020,7 @@ impl Engine {
         let Some(raw) = collections.get((coll.db.as_str(), coll.name.as_str()))? else {
             return Ok(false);
         };
-        let fresh: CollectionMeta = serde_json::from_slice(raw.value())?;
+        let fresh: CollectionMeta = crate::codec::from_row(raw.value())?;
         if fresh.id != coll.id {
             return Ok(false);
         }

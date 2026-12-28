@@ -273,7 +273,7 @@ pub(crate) fn bound_in(
     base: &str,
 ) -> Result<Option<crate::ended_marks::Floor>> {
     let mut bound = match collections.get((db, base))? {
-        Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?
+        Some(row) => crate::codec::from_row::<CollectionMeta>(row.value())?
             .floor_in_force()
             .map(crate::ended_marks::Floor::At),
         None => None,
@@ -626,7 +626,7 @@ impl Engine {
                     return Ok(());
                 }
                 if let Some(row) = collections.get((db, *base))? {
-                    let f = serde_json::from_slice::<CollectionMeta>(row.value())?.floor_in_force();
+                    let f = crate::codec::from_row::<CollectionMeta>(row.value())?.floor_in_force();
                     max_floor = max_floor.max(f);
                 }
                 max_record = max_record.max(crate::ended_marks::ended_at(&txn, parent_id)?);
@@ -730,7 +730,7 @@ impl Engine {
         let parent = {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             match collections.get((db, base))? {
-                Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?,
+                Some(row) => crate::codec::from_row::<CollectionMeta>(row.value())?,
                 None => return Ok(()),
             }
         };
@@ -755,7 +755,7 @@ impl Engine {
         let Some(row) = collections.get((db, name))? else {
             return Ok(false);
         };
-        let shadow = serde_json::from_slice::<CollectionMeta>(row.value())?;
+        let shadow = crate::codec::from_row::<CollectionMeta>(row.value())?;
         #[cfg(test)]
         door_seam::between_the_reads();
         Ok(shadow.source_walk_owed.is_some() || collections.get((db, base))?.is_none())

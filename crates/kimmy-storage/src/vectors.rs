@@ -536,7 +536,7 @@ impl crate::Engine {
             let collections = txn.open_table(crate::tables::COLLECTIONS)?;
             match collections.get((db, collection))? {
                 Some(raw) => {
-                    let parent: CollectionMeta = serde_json::from_slice(raw.value())?;
+                    let parent: CollectionMeta = crate::codec::from_row(raw.value())?;
                     parent.vector.is_none()
                 }
                 // A parent gone takes its shadow with it; nothing is left to
@@ -756,7 +756,7 @@ impl crate::Engine {
         let Some(raw) = collections.get((db, shadow_name.as_str()))? else {
             return Ok(None);
         };
-        let shadow: CollectionMeta = serde_json::from_slice(raw.value())?;
+        let shadow: CollectionMeta = crate::codec::from_row(raw.value())?;
         #[cfg(kimmy_bench_no_live_counts)]
         let count = {
             drop(collections);
@@ -995,7 +995,7 @@ impl crate::Engine {
         let parent = {
             let collections = txn.open_table(crate::tables::COLLECTIONS)?;
             match collections.get((db, base))? {
-                Some(row) => serde_json::from_slice::<CollectionMeta>(row.value())?,
+                Some(row) => crate::codec::from_row::<CollectionMeta>(row.value())?,
                 None => return Ok(false),
             }
         };

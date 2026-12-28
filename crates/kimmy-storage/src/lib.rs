@@ -315,6 +315,8 @@ mod converge_tests;
 mod converge_field_tests;
 
 #[cfg(test)]
+mod definition_levels_tests;
+#[cfg(test)]
 mod definition_repair_tests;
 
 #[cfg(test)]

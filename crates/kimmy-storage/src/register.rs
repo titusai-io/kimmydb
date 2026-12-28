@@ -397,7 +397,7 @@ pub(crate) fn post_row(
 ) -> Result<Option<PostRow>> {
     let table = txn.open_table(tables::REGISTER_POST)?;
     match table.get(post_key(db, logical).as_slice())? {
-        Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
+        Some(raw) => Ok(Some(crate::codec::from_row(raw.value())?)),
         None => Ok(None),
     }
 }
@@ -414,7 +414,7 @@ pub(crate) fn post_row_for_tests(
     let txn = engine.db().begin_read()?;
     let table = txn.open_table(tables::REGISTER_POST)?;
     match table.get(post_key(db, logical).as_slice())? {
-        Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
+        Some(raw) => Ok(Some(crate::codec::from_row(raw.value())?)),
         None => Ok(None),
     }
 }
@@ -1064,7 +1064,7 @@ pub(crate) fn sync_logical_drops_from_fold(
         let standing = txn
             .open_table(tables::COLLECTIONS)?
             .get((db, logical))?
-            .map(|raw| serde_json::from_slice::<crate::meta::CollectionMeta>(raw.value()))
+            .map(|raw| crate::codec::from_row::<crate::meta::CollectionMeta>(raw.value()))
             .transpose()?;
         if let Some(meta) = standing
             && meta.created > dropped.hlc
@@ -1335,7 +1335,7 @@ pub(crate) fn note_drop_burial(
     dropped: Stamp,
 ) -> Result<()> {
     let standing = match txn.open_table(tables::COLLECTIONS)?.get((db, logical))? {
-        Some(raw) => serde_json::from_slice::<crate::meta::CollectionMeta>(raw.value())?,
+        Some(raw) => crate::codec::from_row::<crate::meta::CollectionMeta>(raw.value())?,
         None => return Ok(()),
     };
     if standing.created > dropped.hlc {
@@ -1941,7 +1941,7 @@ pub(crate) fn note_base_options(txn: &crate::capture::Txn, options: &BaseOptions
     let mut table = txn.open_table(tables::COLLECTION_BASE_OPTIONS)?;
     let held = table.get(key.as_slice())?.map(|raw| raw.value().to_vec());
     if let Some(held) = held {
-        let held_options: BaseOptions = serde_json::from_slice(&held)?;
+        let held_options: BaseOptions = crate::codec::from_row(&held)?;
         if !options_rise(&held_options, &held, options, &value) {
             return Ok(false);
         }
@@ -1962,7 +1962,7 @@ pub(crate) fn base_options_of(
         Err(e) => return Err(e.into()),
     };
     match held {
-        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Some(bytes) => Ok(Some(crate::codec::from_row(&bytes)?)),
         None => Ok(None),
     }
 }
@@ -1979,7 +1979,7 @@ pub(crate) fn base_options_in(
         table.get(key.as_slice())?.map(|raw| raw.value().to_vec())
     };
     match held {
-        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Some(bytes) => Ok(Some(crate::codec::from_row(&bytes)?)),
         None => Ok(None),
     }
 }
@@ -2065,7 +2065,7 @@ pub(crate) fn options_rows_nothing_holds(
     let mut free = Vec::new();
     for row in options.iter()? {
         let (key, value) = row?;
-        let Ok(parsed) = serde_json::from_slice::<BaseOptions>(value.value()) else { continue };
+        let Ok(parsed) = crate::codec::from_row::<BaseOptions>(value.value()) else { continue };
         let names_row_held = match &names {
             Some(names) => names.get(key.value())?.is_some(),
             None => false,
@@ -2109,7 +2109,7 @@ pub(crate) fn remove_options_rows(
         if !unchanged {
             continue;
         }
-        let Ok(parsed) = serde_json::from_slice::<BaseOptions>(value) else { continue };
+        let Ok(parsed) = crate::codec::from_row::<BaseOptions>(value) else { continue };
         let names_row_held = match &names {
             Some(names) => names.get(key.as_slice())?.is_some(),
             None => false,
@@ -2140,7 +2140,7 @@ pub(crate) fn lower_the_options_row_for_test(engine: &crate::Engine, id: Collect
         let key = id.0.to_be_bytes();
         let held = table.get(key.as_slice()).unwrap().map(|raw| raw.value().to_vec());
         let mut row: BaseOptions =
-            serde_json::from_slice(&held.expect("the collection has an options row")).unwrap();
+            crate::codec::from_row(&held.expect("the collection has an options row")).unwrap();
         row.at = at;
         table.insert(key.as_slice(), serde_json::to_vec(&row).unwrap().as_slice()).unwrap();
     }
@@ -2163,7 +2163,7 @@ pub(crate) fn base_options_would_rise(
     match held {
         None => Ok(true),
         Some(held) => {
-            let held_options: BaseOptions = serde_json::from_slice(&held)?;
+            let held_options: BaseOptions = crate::codec::from_row(&held)?;
             Ok(options_rise(&held_options, &held, options, &value))
         }
     }
@@ -2240,7 +2240,7 @@ pub(crate) fn judge_carried_row(table: u8, key: &[u8], value: &[u8]) -> Result<C
             Ok(CarriedRowKind::Names { db, logical, physical })
         }
         crate::snapshot::CARRY_OPTIONS => {
-            let options: BaseOptions = serde_json::from_slice(value)
+            let options: BaseOptions = crate::codec::from_row(value)
                 .map_err(|_| corrupt("a carried options row that does not decode"))?;
             if CollectionId::derive(&options.db, &options.name).0.to_be_bytes().as_slice() != key {
                 return Err(corrupt("a carried options row whose names derive another key"));
@@ -2355,7 +2355,7 @@ impl<'txn> CarryTables<'txn> {
                 match held {
                     None => Ok(true),
                     Some(held) => {
-                        let held_options: BaseOptions = serde_json::from_slice(&held)?;
+                        let held_options: BaseOptions = crate::codec::from_row(&held)?;
                         Ok(options_rise(&held_options, &held, options, &value))
                     }
                 }
@@ -2841,7 +2841,7 @@ pub(crate) fn apply_carried_posts_in(
         let Some((drop_at, RegisterEvent::LogicalDrop)) = held_events.last().cloned() else {
             continue;
         };
-        let mut row: PostRow = serde_json::from_slice(value)
+        let mut row: PostRow = crate::codec::from_row(value)
             .map_err(|_| damaged("a post-drop row that does not decode"))?;
         row.indexes.retain(|i| i.created.is_none_or(|c| c.hlc <= granted.get(c.origin())));
         row.tombstones.retain(|(_, s)| s.hlc <= granted.get(s.origin()));
@@ -2854,7 +2854,7 @@ pub(crate) fn apply_carried_posts_in(
         let before = held.clone();
         let merged = match held {
             Some(held) => {
-                let mut held: PostRow = serde_json::from_slice(&held)?;
+                let mut held: PostRow = crate::codec::from_row(&held)?;
                 let floor = Some(drop_at.hlc);
                 held.merge(
                     &row.indexes,
@@ -3517,7 +3517,7 @@ pub(crate) fn check_restored(txn: &crate::capture::Txn) -> Result<()> {
     }
     let mut with_options: std::collections::BTreeMap<u64, (String, String)> = Default::default();
     for (key, value) in raw_rows(txn, Carried::Options)? {
-        let options: BaseOptions = serde_json::from_slice(&value)
+        let options: BaseOptions = crate::codec::from_row(&value)
             .map_err(|_| damaged("a base-options row does not decode"))?;
         if CollectionId::derive(&options.db, &options.name).0.to_be_bytes().as_slice()
             != key.as_slice()
@@ -3655,7 +3655,7 @@ pub(crate) fn check_restored(txn: &crate::capture::Txn) -> Result<()> {
             let raw = collections.get((db.as_str(), physical.as_str()))?;
             match raw {
                 Some(raw) => {
-                    Some(serde_json::from_slice::<crate::meta::CollectionMeta>(raw.value())?)
+                    Some(crate::codec::from_row::<crate::meta::CollectionMeta>(raw.value())?)
                 }
                 None => None,
             }
@@ -3793,7 +3793,7 @@ pub(crate) fn detector_read_snapshot(
                     continue;
                 }
                 let id = CollectionId(u64::from_be_bytes(key.try_into().expect("8 bytes")));
-                if let Ok(opts) = serde_json::from_slice::<BaseOptions>(value.value()) {
+                if let Ok(opts) = crate::codec::from_row::<BaseOptions>(value.value()) {
                     options_dbs.push((id, opts.db));
                 }
             }

@@ -163,7 +163,7 @@ fn read_standing_meta(
 ) -> Result<Option<CollectionMeta>> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     match collections.get((db, name))? {
-        Some(raw) => Ok(Some(serde_json::from_slice(raw.value())?)),
+        Some(raw) => Ok(Some(crate::codec::from_row(raw.value())?)),
         None => Ok(None),
     }
 }
@@ -241,6 +241,9 @@ impl crate::Engine {
         check_summary_target_name(db, collection)?; // Guards 2 & 3: system DB/coll & shadow refusal.
         self.refuse_ddl_if_own_stamps_would_be_refused()?; // Guard 4: U1(b) clock guard.
         self.refuse_summaries_on_a_swapped_name(db, collection, "configured on")?; // Guard 5: swapped name.
+        crate::meta::check_definition("the summary configuration", |meta| {
+            meta.summary = Some(config.clone());
+        })?;
         self.configure_summaries_inner(db, collection, config, SummaryConfigured::Locally, &|_| {
             Ok(false)
         })
@@ -415,7 +418,7 @@ impl crate::Engine {
             let collections = txn.open_table(tables::COLLECTIONS)?;
             match collections.get((db, collection))? {
                 Some(raw) => {
-                    let parent: CollectionMeta = serde_json::from_slice(raw.value())?;
+                    let parent: CollectionMeta = crate::codec::from_row(raw.value())?;
                     parent.summary.is_none()
                 }
                 None => false,

@@ -612,7 +612,7 @@ impl Engine {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             for row in rows.iter()? {
                 let (_, value) = row?;
-                let meta: crate::meta::CollectionMeta = serde_json::from_slice(value.value())?;
+                let meta: crate::meta::CollectionMeta = crate::codec::from_row(value.value())?;
                 if unsent.contains(&meta.id) {
                     txn.note_for_webhooks(&meta.db, &meta.name);
                 }

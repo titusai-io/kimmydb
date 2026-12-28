@@ -315,6 +315,32 @@ impl CollectionMeta {
     }
 }
 
+/// Refuse a definition that a client sets when the row that would hold it is nested deeper than
+/// a JSON reader takes: `hold` puts the definition into a collection's metadata, and `what` names
+/// it. Its levels in the row are not those the client sent: the row stores a number as
+/// `{"$numberInt": "1"}` and has levels of its own around the definition.
+///
+/// **A client's change only.** A definition from a peer, a snapshot page or a backup is one that
+/// some member has taken, and it is stored as sent: every row is read back however deep a
+/// release has let it become ([`crate::codec::from_row`]), so refusing it would only make two
+/// members differ.
+pub(crate) fn check_definition(
+    what: &str,
+    hold: impl FnOnce(&mut CollectionMeta),
+) -> crate::error::Result<()> {
+    let mut alone = CollectionMeta::new(CollectionId(0), "", "", Hlc::ZERO, None);
+    hold(&mut alone);
+    let levels = crate::codec::json_levels(&serde_json::to_vec(&alone)?);
+    if levels <= crate::codec::MAX_JSON_LEVELS {
+        return Ok(());
+    }
+    Err(crate::StorageError::Core(kimmy_core::Error::InvalidQuery(format!(
+        "{what} is nested too deeply to be stored: the metadata of a collection has at most {} \
+         levels of arrays and documents, and with it there would be {levels}",
+        crate::codec::MAX_JSON_LEVELS
+    ))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

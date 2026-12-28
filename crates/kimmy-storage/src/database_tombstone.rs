@@ -283,7 +283,7 @@ impl Engine {
                 if key.value().0 != db {
                     break;
                 }
-                let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+                let meta: CollectionMeta = crate::codec::from_row(value.value())?;
                 max_created = Some(max_created.map_or(meta.created, |prev| prev.max(meta.created)));
             }
             max_created.map(|hlc| Stamp::new(hlc, self.node_id(), self.epoch()))

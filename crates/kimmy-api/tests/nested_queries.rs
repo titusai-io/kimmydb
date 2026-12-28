@@ -425,3 +425,53 @@ fn a_watch_filter_of_digits_over_arrays_in_arrays_is_answered_at_once() {
         assert!(!String::from_utf8_lossy(&said).contains("other"));
     });
 }
+
+/// A definition that a client's body has room for and that the row of the collection does not:
+/// it was stored, and then neither the collection nor the database could be listed, dropped or
+/// opened again.
+#[test]
+fn a_definition_too_deep_to_be_read_back_is_refused_and_the_collection_is_there() {
+    let test = "a_definition_too_deep_to_be_read_back_is_refused_and_the_collection_is_there";
+    in_a_child(test, async {
+        let server = Server::start().await;
+        let arrays = |n: usize| (0..n).fold(json!(1), |inside, _| json!([inside]));
+        let schema = |n: usize| json!({"$jsonSchema": {"enum": arrays(n)}});
+        let filter = |n: usize| json!({"x": nested(json!(1), n)});
+        let index = |n: usize| {
+            json!({
+                "name": "deep", "fields": [{"path": "q"}], "partialFilterExpression": filter(n),
+            })
+        };
+        let refused = [
+            ("PUT", "coll/b/validator", json!({"validator": schema(124)})),
+            ("POST", "collections", json!({"name": "new", "validator": schema(124)})),
+            ("POST", "coll/b/indexes", index(123)),
+        ];
+        for (method, path, body) in &refused {
+            let (status, answer) = server.send(method, path, body).await;
+            assert_eq!(status, 400, "{method} {path}: {answer}");
+            assert!(answer.contains("nested too deeply to be stored"), "{method} {path}: {answer}");
+            let (status, answer) = server.send("GET", "collections", &json!({})).await;
+            assert_eq!(status, 200, "after {method} {path}: {answer}");
+            assert!(!answer.contains("\"new\""), "{answer}");
+        }
+        // The deepest that is taken is read back, and everything about it can be changed.
+        for (method, path, body) in [
+            ("PUT", "coll/b/validator", json!({"validator": schema(123)})),
+            ("POST", "coll/b/indexes", index(122)),
+        ] {
+            let (status, answer) = server.send(method, path, &body).await;
+            assert!((200..300).contains(&status), "{method} {path}: {answer}");
+        }
+        for (method, path) in [
+            ("GET", "collections"),
+            ("GET", "coll/b/indexes"),
+            ("DELETE", "coll/b/validator"),
+            ("DELETE", "coll/b/indexes/deep"),
+            ("DELETE", "coll/b"),
+        ] {
+            let (status, answer) = server.send(method, path, &json!({})).await;
+            assert!((200..300).contains(&status), "{method} {path}: {answer}");
+        }
+    });
+}
