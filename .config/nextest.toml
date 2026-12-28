@@ -9,7 +9,11 @@
 # **108.5 s**, where the slowest locally is about fifty. A limit measured on the
 # faster machine would fail a slow test on the slower one, which is the way this
 # guard would earn its removal.
+#
+# A failed test does not stop the others: a CI run names everything that fails, and not the
+# first of it.
 [profile.default]
+fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The write-lock hold decomposition's tests read this thread's CPU time and
