@@ -1118,6 +1118,21 @@ async fn a_schema_change_made_right_after_its_collection_reaches_every_member() 
     let (a, b, c) = three_nodes(&client).await;
     eventually("gossip to form", || all_report(&client, vec![&a, &b, &c], 2)).await;
 
+    // What each peer took of schema changes, by a push or by its own pull, applied or held already.
+    let taken = |node: &Node| {
+        let (client, url) = (client.clone(), node.url("/metrics"));
+        async move {
+            let text = client.get(url).send().await.unwrap().text().await.unwrap();
+            text.lines()
+                .filter(|line| {
+                    line.starts_with("kimmy_sync_ddl_applied_total{")
+                        || line.starts_with("kimmy_sync_ddl_held_total{")
+                })
+                .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+                .sum::<u64>()
+        }
+    };
+    let before = [taken(&b).await, taken(&c).await];
     let token = a.login(&client).await;
     client
         .post(a.url("/v1/db/shop/collections"))
@@ -1140,24 +1155,15 @@ async fn a_schema_change_made_right_after_its_collection_reaches_every_member() 
     // confirmed them before the response.
     assert_eq!(created["confirmation"]["confirmed"].as_array().map(Vec::len), Some(2), "{created}");
     assert_eq!(created["confirmation"]["pending"].as_array().map(Vec::len), Some(0), "{created}");
-    // And counted where the push delivered them: the push hook records before
-    // the peer answers, so each peer's count is in place by the time the
-    // response is. The push always carries the index. Whether the peer
-    // applied it from the push or already held it depends on whether its own
-    // sync pull took the collection and the index first: a byte-identical
-    // duplicate is held, not applied (ADR-180's addendum). So the push is
-    // counted under one series or the other, and the two together are at
-    // least one.
-    for node in [&b, &c] {
-        let applied = node.gauge(&client, "kimmy_sync_ddl_applied_total{via=\"push\"}").await;
-        let held = node.gauge(&client, "kimmy_sync_ddl_held_total{via=\"push\"}").await;
-        let (applied, held) =
-            (applied.expect("the applied series"), held.expect("the held series"));
-        assert!(
-            applied + held >= 1,
-            "{}'s pushed schema changes: applied {applied}, held {held}",
-            node.name
-        );
+    // And counted, the collection and the index. Not all by the push: a peer whose own pull took
+    // both before the push asked what it holds is sent nothing, and confirmed (ADR-143). A pull is
+    // counted when its round ends, which can be after the answer to the client.
+    for (node, before) in [&b, &c].into_iter().zip(before) {
+        eventually("both schema changes to be counted", || {
+            let taken = taken(node);
+            async move { taken.await >= before + 2 }
+        })
+        .await;
     }
 
     for node in [&b, &c] {
