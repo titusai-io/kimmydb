@@ -6,7 +6,7 @@ use kimmy_core::cmp::canonical_cmp;
 use kimmy_core::limits::{MAX_DOCUMENT_BYTES, check_path_names};
 use kimmy_core::{Error, Result};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use crate::aggregate::{self, Limits};
 use crate::budget::{Lease, held_bytes, held_bytes_bson};
@@ -1125,6 +1125,39 @@ pub(crate) fn check_field_path(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` names something inside of what `outer` names.
+pub(crate) fn goes_through(path: &str, outer: &str) -> bool {
+    path.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Whether one of `paths` goes through `path`, or `path` through one of them: those that go through
+/// it are the first ones after it and a dot, in their order.
+pub(crate) fn conflicts_with(paths: &BTreeSet<&str>, path: &str) -> bool {
+    let through = format!("{path}.");
+    path.match_indices('.').any(|(dot, _)| paths.contains(&path[..dot]))
+        || paths.range(&*through..).next().is_some_and(|other| other.starts_with(&through))
+}
+
+/// The first of `paths` that conflicts with one written after it, and the first it conflicts with:
+/// one goes through the other or, with `same`, they are the same path.
+pub(crate) fn first_conflict<'a>(paths: &[&'a str], same: bool) -> Option<(&'a str, &'a str)> {
+    // From the last to the first, with the paths written later.
+    let mut later: BTreeSet<&str> = BTreeSet::new();
+    let mut first = None;
+    for (at, path) in paths.iter().enumerate().rev() {
+        if conflicts_with(&later, path) || (same && later.contains(path)) {
+            first = Some(at);
+        }
+        later.insert(path);
+    }
+    let at = first?;
+    let a = paths[at];
+    let b = paths[at + 1..]
+        .iter()
+        .find(|b| goes_through(a, b) || goes_through(b, a) || (same && a == **b))?;
+    Some((a, b))
+}
+
 /// Whether a projection value includes, as [`parse_projection`] reads it.
 fn is_inclusion_flag(flag: &Bson) -> bool {
     match flag {
@@ -1200,14 +1233,7 @@ impl PathTree {
         for p in paths {
             let mut node = &mut root;
             for seg in path::segments(p) {
-                let at = match node.fields.iter().position(|(name, _)| name == seg) {
-                    Some(at) => at,
-                    None => {
-                        node.fields.push((seg.to_string(), PathTree::default()));
-                        node.fields.len() - 1
-                    }
-                };
-                node = &mut node.fields[at].1;
+                node = node.field_mut(seg);
             }
             node.whole = true;
         }
@@ -1215,25 +1241,40 @@ impl PathTree {
         root
     }
 
-    /// Count each level's whole fields and index the wide levels, once the
-    /// tree holds every path.
+    /// Count each level's whole fields, once the tree holds every path.
     fn finish(&mut self) {
         self.wholes = self.fields.iter().filter(|(_, node)| node.whole).count();
-        if self.fields.len() > SCAN_UP_TO {
-            self.index = Some(
-                self.fields.iter().enumerate().map(|(at, (name, _))| (name.clone(), at)).collect(),
-            );
-        }
         for (_, node) in &mut self.fields {
             node.finish();
         }
     }
 
-    fn field(&self, name: &str) -> Option<&PathTree> {
+    fn place(&self, name: &str) -> Option<usize> {
         match &self.index {
-            Some(index) => index.get(name).map(|&at| &self.fields[at].1),
-            None => self.fields.iter().find(|(field, _)| field == name).map(|(_, node)| node),
+            Some(index) => index.get(name).copied(),
+            None => self.fields.iter().position(|(field, _)| field == name),
         }
+    }
+
+    fn field(&self, name: &str) -> Option<&PathTree> {
+        self.place(name).map(|at| &self.fields[at].1)
+    }
+
+    /// The field `name`, added if no path has named it. A level is indexed as it becomes wide, so
+    /// that a specification of many names is not scanned for each.
+    fn field_mut(&mut self, name: &str) -> &mut PathTree {
+        let at = self.place(name).unwrap_or_else(|| {
+            let at = self.fields.len();
+            self.fields.push((name.to_string(), PathTree::default()));
+            if let Some(index) = &mut self.index {
+                index.insert(name.to_string(), at);
+            } else if self.fields.len() > SCAN_UP_TO {
+                let names = self.fields.iter().enumerate();
+                self.index = Some(names.map(|(at, (name, _))| (name.clone(), at)).collect());
+            }
+            at
+        });
+        &mut self.fields[at].1
     }
 }
 
@@ -1307,8 +1348,9 @@ fn include_elements(items: &[Bson], node: &PathTree) -> Bson {
 /// by name rather than scanned.
 const SCAN_UP_TO: usize = 8;
 
-/// Whether an exclusion removes most of a document's fields, so that building
-/// the fields that stay is cheaper than removing the ones that go.
+/// Whether an exclusion may remove most of a document's fields, or names more
+/// than it has, so that building the fields that stay is cheaper than asking
+/// for each one that goes and removing it.
 ///
 /// A document keeps its fields in order, so removing one shifts every field
 /// after it, and removing many from a wide document costs their product;
@@ -1316,7 +1358,7 @@ const SCAN_UP_TO: usize = 8;
 /// Removal is the cheaper while the fields that go are few, or sit near the
 /// end, which is where the cut-over is put: at more than half.
 fn mostly_removed(doc: &Document, tree: &PathTree) -> bool {
-    tree.wholes * 2 > doc.len()
+    tree.wholes * 2 > doc.len() || tree.fields.len() > doc.len()
 }
 
 /// `doc` without every path `tree` excludes.
@@ -1352,26 +1394,42 @@ fn excluded(doc: &Document, tree: &PathTree) -> Document {
 
 /// Remove from `doc` every path `tree` excludes, in place.
 fn exclude_fields(doc: &mut Document, tree: &PathTree) {
-    if mostly_removed(doc, tree) {
+    let narrow = mostly_removed(doc, tree);
+    let mut together = narrow;
+    if !together && tree.wholes > 0 {
+        // Few are removed one by one. Once they turn out to be many, the rest go together.
+        let mut whole = tree.fields.iter().filter(|(_, node)| node.whole);
+        let removed = whole.by_ref().filter(|(name, _)| doc.remove(name).is_some());
+        together = removed.take(path::FEW_REMOVALS).count() == path::FEW_REMOVALS;
+    }
+    if together && tree.wholes > 0 {
         *doc = std::mem::take(doc)
             .into_iter()
             .filter(|(key, _)| !tree.field(key).is_some_and(|node| node.whole))
             .collect();
-    } else if tree.wholes > 0 {
-        for (name, node) in &tree.fields {
-            if node.whole {
-                doc.remove(name);
+    }
+    if tree.wholes == tree.fields.len() {
+        return;
+    }
+    let exclude_in = |value: &mut Bson, node: &PathTree| match value {
+        _ if node.whole => {}
+        Bson::Document(inner) => exclude_fields(inner, node),
+        Bson::Array(items) => exclude_elements(items, node),
+        _ => {}
+    };
+    // The shorter of the two is gone through: an array of a million elements meets every name of a
+    // long specification in each, or its own few fields.
+    if narrow {
+        for (key, value) in doc.iter_mut() {
+            if let Some(node) = tree.field(key) {
+                exclude_in(value, node);
             }
         }
-    }
-    for (name, node) in &tree.fields {
-        if node.whole {
-            continue;
-        }
-        match doc.get_mut(name) {
-            Some(Bson::Document(inner)) => exclude_fields(inner, node),
-            Some(Bson::Array(items)) => exclude_elements(items, node),
-            _ => {}
+    } else {
+        for (name, node) in &tree.fields {
+            if let Some(value) = doc.get_mut(name) {
+                exclude_in(value, node);
+            }
         }
     }
 }

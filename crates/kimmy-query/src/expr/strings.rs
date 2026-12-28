@@ -403,11 +403,11 @@ fn eval_regex(
         }
     };
     // The text the pattern is about to scan counts toward the deadline (ADR-266), by sixteens
-    // of bytes, before the scan: the regex engine cannot be interrupted from inside.
+    // of bytes, before the scan. A long scan looks at it from inside too.
     deadline::tick_n(text.len() / 16)?;
     Ok(match kind {
-        RegexKind::Match => Bson::Boolean(pattern.is_match(text)),
-        RegexKind::Find => match pattern.first_match(text) {
+        RegexKind::Match => Bson::Boolean(pattern.is_match(text)?),
+        RegexKind::Find => match pattern.first_match(text)? {
             Some(m) => match_document(text, &m, text[..m.start].chars().count()),
             None => Bson::Null,
         },

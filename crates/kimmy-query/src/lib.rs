@@ -67,6 +67,8 @@ mod graph_tests;
 #[cfg(test)]
 mod json_schema_filter_tests;
 #[cfg(test)]
+mod many_fields_tests;
+#[cfg(test)]
 mod math_tests;
 #[cfg(test)]
 mod positional_tests;

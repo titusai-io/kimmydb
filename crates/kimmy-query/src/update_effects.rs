@@ -41,16 +41,14 @@
 //! # Pending
 //!
 //! * Costs to measure with L34-B B2-1 (no change now): the update runs on a clone of the
-//!   document, the effects convert before and after values to merge-state values twice, and the
-//!   order of the effects ([`build`]) ranks each effect against the post-image, O(effects x
-//!   fields).
+//!   document, and the effects convert before and after values to merge-state values twice.
 
 use bson::{Bson, Document};
 use kimmy_core::effects::{Effects, UpsertEffects};
 use kimmy_core::merge_state::bridge::bson_to_value;
 use kimmy_core::merge_state::{Path, Value};
 use kimmy_core::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::filter::{self, Filter};
 use crate::path;
@@ -239,34 +237,66 @@ fn classify(
     Ok(())
 }
 
-/// The place of a path in the post-image: the index of its field at each level. A field that is
-/// not there sorts last.
-fn rank(next: &Document, p: &Path) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut cur = next;
-    for seg in p.segments() {
-        match cur.keys().position(|k| k == seg) {
-            Some(i) => out.push(i),
-            None => {
-                out.push(usize::MAX);
-                break;
+/// The places of the fields of the post-image. A level many effects lead through is numbered once:
+/// a scan for each would be the square of the fields.
+#[derive(Default)]
+struct Ranks<'a> {
+    levels: HashMap<*const Document, Level<'a>>,
+}
+
+#[derive(Default)]
+struct Level<'a> {
+    scans: usize,
+    numbered: HashMap<&'a str, usize>,
+}
+
+/// How often a level is scanned for a field before it is numbered, which takes as long as some tens
+/// of scans.
+const SCANS: usize = 16;
+
+impl<'a> Level<'a> {
+    fn place(&mut self, fields: &'a Document, name: &str) -> Option<usize> {
+        if self.scans < SCANS {
+            self.scans += 1;
+            return fields.keys().position(|field| field == name);
+        }
+        if self.numbered.is_empty() {
+            self.numbered = fields.keys().enumerate().map(|(at, k)| (k.as_str(), at)).collect();
+        }
+        self.numbered.get(name).copied()
+    }
+}
+
+impl<'a> Ranks<'a> {
+    /// The place of a path in the post-image: the index of its field at each level. A field that
+    /// is not there sorts last.
+    fn of(&mut self, next: &'a Document, p: &Path) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cur = next;
+        for seg in p.segments() {
+            match self.levels.entry(std::ptr::from_ref(cur)).or_default().place(cur, seg) {
+                Some(at) => out.push(at),
+                None => {
+                    out.push(usize::MAX);
+                    break;
+                }
+            }
+            match cur.get(seg) {
+                Some(Bson::Document(d)) => cur = d,
+                _ => break,
             }
         }
-        match cur.get(seg) {
-            Some(Bson::Document(d)) => cur = d,
-            _ => break,
-        }
+        out
     }
-    out
 }
 
 /// The effects in post-image order; unsets first, in operator order.
 fn build(mut items: Vec<Item>, next: &Document) -> Effects {
-    let key = |i: &Item| match i {
+    let mut ranks = Ranks::default();
+    items.sort_by_cached_key(|i| match i {
         Item::Unset(_) => Vec::new(),
-        Item::Set(p, _) | Item::Inc(p, _) | Item::Rename(_, p, _) => rank(next, p),
-    };
-    items.sort_by_cached_key(key);
+        Item::Set(p, _) | Item::Inc(p, _) | Item::Rename(_, p, _) => ranks.of(next, p),
+    });
     let mut fx = Effects::new();
     for item in items {
         match item {
@@ -350,9 +380,14 @@ pub fn plan_upsert(update: &Update, filter: &Filter, now_ms: i64) -> Result<Upse
         Update::Operators(operations) => {
             let places = places_of(operations, &seed, None, |_| true)?;
             let mut hoisted = HashSet::new();
+            let written: HashMap<Path, bool> = fx
+                .from_filter
+                .iter()
+                .map(|(p, v)| (p.clone(), matches!(v, Value::Document(_))))
+                .collect();
             for (op, places) in operations.iter().zip(&places) {
                 places.each(&seed, None, &mut |p| {
-                    creation_of(op, p, &seed, &post, &mut hoisted, &mut fx)
+                    creation_of(op, p, &seed, &post, &written, &mut hoisted, &mut fx)
                 })?;
             }
         }
@@ -363,8 +398,9 @@ pub fn plan_upsert(update: &Update, filter: &Filter, now_ms: i64) -> Result<Upse
     let names_id = |(p, _): &(Path, Value)| p.segments().first().is_some_and(|s| s == "_id");
     fx.set.retain(|entry| !names_id(entry));
     fx.set_on_insert.retain(|entry| !names_id(entry));
-    let rank_of =
-        |p: &Path, v: &Value| if *v == Value::Unset { Vec::new() } else { rank(&post, p) };
+    let mut ranks = Ranks::default();
+    let mut rank_of =
+        |p: &Path, v: &Value| if *v == Value::Unset { Vec::new() } else { ranks.of(&post, p) };
     fx.set.sort_by_cached_key(|(p, v)| rank_of(p, v));
     fx.set_on_insert.sort_by_cached_key(|(p, v)| rank_of(p, v));
     fx.check().map_err(bad)?;
@@ -372,17 +408,17 @@ pub fn plan_upsert(update: &Update, filter: &Filter, now_ms: i64) -> Result<Upse
     Ok(UpsertPlan::Effects { effects: fx, post_image: post })
 }
 
+/// `written` is each path of `from_filter`, and whether its value is a Document.
+///
 /// Whether an `$inc` at `at` is routed to `set_on_insert` (amendment 7 of the Q7 design): `at`
 /// equals a path the filter wrote, whose value is not a Document, or lies strictly below one
 /// whose value is a Document (the empty one included). Decided on `from_filter` AS WRITTEN, never
 /// on the seed: filter `{"a.b": 1}` with `$inc a.c` is not routed, it stays a counter slot beside
 /// the leaf (the seed would have made `a` a Document). An `$inc` above a filter path, or below a
 /// scalar one, is the engine's refusal.
-fn inc_on_filter_path(fx: &UpsertEffects, at: &Path) -> bool {
-    fx.from_filter.iter().any(|(written, value)| match value {
-        Value::Document(_) => at.is_below(written),
-        _ => at == written,
-    })
+fn inc_on_filter_path(written: &HashMap<Path, bool>, at: &Path) -> bool {
+    written.get(at) == Some(&false)
+        || (!written.is_empty() && at.ancestors().any(|a| written.get(&a) == Some(&true)))
 }
 
 /// One operation's part of the creation.
@@ -391,6 +427,7 @@ fn creation_of(
     concrete: &str,
     seed: &Document,
     post: &Document,
+    written: &HashMap<Path, bool>,
     hoisted: &mut HashSet<Path>,
     fx: &mut UpsertEffects,
 ) -> Result<()> {
@@ -417,7 +454,7 @@ fn creation_of(
         // Amendment 7: an `$inc` on a path the filter wrote is the engine's post-image value at
         // that path, as a creation-tagged `$setOnInsert`: no slot, nothing silent when an
         // explicit insert wins (it drops it and reports `insertLost`)
-        OpKind::Inc(_) if !crosses(&segs) && inc_on_filter_path(fx, &to_path(&segs)?) => {
+        OpKind::Inc(_) if !crosses(&segs) && inc_on_filter_path(written, &to_path(&segs)?) => {
             if let Some(after) = get_in(post, &segs) {
                 fx.set_on_insert.push((to_path(&segs)?, value_of(after)?));
             }

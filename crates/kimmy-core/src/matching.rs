@@ -30,6 +30,113 @@ pub fn any_element(walk: &Walk<'_>, predicate: impl Fn(&Bson) -> bool) -> bool {
     walk.any(predicate)
 }
 
+/// The values an operator lists (`$in`, `$nin`, `$all`, `$pullAll`), in the order they were written
+/// and in canonical order.
+///
+/// A list of a thousand values over an array of a million elements is a thousand million
+/// comparisons if each element is asked about each listed value. [`canonical_cmp`] is a total order
+/// of classes of equal values, across the types of number and through documents and arrays, so the
+/// listed values equal to a value are one run of the canonical order and a binary search finds it:
+/// the answer is that of the comparisons one by one, and it is asked of the same comparison.
+#[derive(Clone)]
+pub struct Listed {
+    values: Vec<Bson>,
+    /// The first of each class of equal values except the `null`s, by its position in `values`, in
+    /// canonical order.
+    ordered: Box<[u32]>,
+    /// Whether a `null` is listed. It has a rule of its own in a filter: it equals a `null` and a
+    /// missing field, and not an `undefined`.
+    null: bool,
+}
+
+impl From<Vec<Bson>> for Listed {
+    fn from(values: Vec<Bson>) -> Self {
+        let mut ordered: Vec<u32> =
+            (0u32..).zip(&values).filter(|(_, v)| **v != Bson::Null).map(|(at, _)| at).collect();
+        let null = ordered.len() < values.len();
+        let value = |at: &u32| &values[*at as usize];
+        ordered.sort_by(|a, b| canonical_cmp(value(a), value(b)));
+        ordered.dedup_by(|b, a| canonical_cmp(value(a), value(b)) == Ordering::Equal);
+        Listed { ordered: ordered.into(), null, values }
+    }
+}
+
+impl std::ops::Deref for Listed {
+    type Target = [Bson];
+    fn deref(&self) -> &[Bson] {
+        &self.values
+    }
+}
+
+impl std::fmt::Debug for Listed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.values.fmt(f)
+    }
+}
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl Listed {
+    /// Which of the listed values that are not `null` equals `value`, by its place in canonical
+    /// order.
+    fn find(&self, value: &Bson) -> Option<usize> {
+        self.ordered.binary_search_by(|at| canonical_cmp(&self.values[*at as usize], value)).ok()
+    }
+
+    /// [`value_equals`] for one of the listed values.
+    pub fn has(&self, value: &Bson) -> bool {
+        (self.null && matches!(value, Bson::Null)) || self.find(value).is_some()
+    }
+
+    /// Whether one of the listed values equals `value` in canonical order, a `null` an `undefined`
+    /// too: what `$pullAll` removes.
+    pub fn has_canonical(&self, value: &Bson) -> bool {
+        (self.null && matches!(value, Bson::Null | Bson::Undefined)) || self.find(value).is_some()
+    }
+
+    /// [`equals`] for one of the listed values: `$in`.
+    pub fn any_equals(&self, walk: &Walk<'_>) -> bool {
+        (self.null && reads_as_null(walk)) || walk.any(|v| self.has(v))
+    }
+
+    /// [`equals`] for every listed value: `$all`.
+    pub fn all_equal(&self, walk: &Walk<'_>) -> bool {
+        if self.null && !equals(walk, &Bson::Null) {
+            return false;
+        }
+        let mut each = self.ordered.iter().map(|at| equals(walk, &self.values[*at as usize]));
+        // One pass for each of a few. Of many, one for the first, which ends it at once where that
+        // is missing, and then one pass that notes which are found.
+        if self.ordered.len() <= 4 {
+            return each.all(|found| found);
+        }
+        if each.next() == Some(false) {
+            return false;
+        }
+        let found = std::cell::RefCell::new((vec![false; self.ordered.len()], self.ordered.len()));
+        walk.any(|v| {
+            let Some(at) = self.find(v) else { return false };
+            let (seen, left) = &mut *found.borrow_mut();
+            if !std::mem::replace(&mut seen[at], true) {
+                *left -= 1;
+            }
+            *left == 0
+        })
+    }
+
+    /// [`value_equals`] for every listed value.
+    pub fn all_value_equal(&self, value: &Bson) -> bool {
+        // No value equals two that differ.
+        self.ordered.len() <= 1
+            && (!self.null || matches!(value, Bson::Null))
+            && self.ordered.iter().all(|at| value_equals(value, &self.values[*at as usize]))
+    }
+}
+
 /// `{path: {$exists: want}}`: some value was reached.
 pub fn exists(walk: &Walk<'_>, want: bool) -> bool {
     walk.values.is_empty() != want
@@ -130,5 +237,117 @@ pub fn is_nan(value: &Bson) -> bool {
         Bson::Double(d) => d.is_nan(),
         Bson::Decimal128(d) => crate::decimal::decode(d) == crate::decimal::Decimal::Nan,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::{Bson, Document, doc};
+
+    use super::*;
+    use crate::path::read_document;
+
+    /// Values that are equal across types, nearly equal, and equal inside documents and arrays.
+    fn values() -> Vec<Bson> {
+        let dec = |s: &str| Bson::Decimal128(s.parse().unwrap());
+        let re = |p: &str, o: &str| {
+            Bson::RegularExpression(bson::Regex {
+                pattern: p.try_into().unwrap(),
+                options: o.try_into().unwrap(),
+            })
+        };
+        vec![
+            Bson::Null,
+            Bson::Undefined,
+            Bson::MinKey,
+            Bson::MaxKey,
+            Bson::Int32(1),
+            Bson::Int64(1),
+            Bson::Double(1.0),
+            dec("1.00"),
+            Bson::Double(0.1),
+            dec("0.1"),
+            Bson::Double(0.0),
+            Bson::Double(-0.0),
+            Bson::Double(f64::NAN),
+            dec("NaN"),
+            Bson::Double(f64::INFINITY),
+            dec("Infinity"),
+            Bson::Int64(9_007_199_254_740_993),
+            Bson::Double(9_007_199_254_740_992.0),
+            Bson::String("1".into()),
+            Bson::String(String::new()),
+            Bson::Symbol("1".into()),
+            Bson::Boolean(false),
+            Bson::Boolean(true),
+            re("a", ""),
+            re("a", "i"),
+            Bson::Array(vec![]),
+            Bson::Array(vec![Bson::Int32(1)]),
+            Bson::Array(vec![Bson::Double(1.0)]),
+            Bson::Array(vec![Bson::Null]),
+            Bson::Array(vec![Bson::Undefined]),
+            Bson::Document(doc! {}),
+            Bson::Document(doc! { "a": 1 }),
+            Bson::Document(doc! { "a": 1.0 }),
+            Bson::Document(doc! { "a": 1, "b": 2 }),
+            Bson::Document(doc! { "b": 2, "a": 1 }),
+            Bson::DateTime(bson::DateTime::from_millis(1)),
+            Bson::Timestamp(bson::Timestamp { time: 1, increment: 1 }),
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![1],
+            }),
+        ]
+    }
+
+    /// What is asked of a list is what is asked of its values one by one, for every list of up to
+    /// three of the values above and longer ones, against every value, alone, in an array, and
+    /// beside a field that is missing.
+    #[test]
+    fn a_list_answers_as_its_values_one_by_one() {
+        let all = values();
+        let mut lists: Vec<Vec<Bson>> = vec![vec![], all.clone()];
+        for (i, a) in all.iter().enumerate() {
+            lists.push(vec![a.clone()]);
+            lists.push(all[i..].iter().step_by(3).cloned().collect());
+            for (j, b) in all.iter().enumerate() {
+                lists.push(vec![a.clone(), b.clone()]);
+                lists.push(vec![a.clone(), b.clone(), all[(i * 7 + j * 5) % all.len()].clone()]);
+            }
+        }
+        let mut docs: Vec<Document> = vec![doc! {}, doc! { "a": [] }, doc! { "a": all.clone() }];
+        for (i, v) in all.iter().enumerate() {
+            docs.push(doc! { "a": v.clone() });
+            docs.push(doc! { "a": [v.clone(), all[(i * 11 + 3) % all.len()].clone()] });
+            docs.push(doc! { "a": all[i..].iter().step_by(2).cloned().collect::<Vec<_>>() });
+            docs.push(doc! { "a": [{ "b": v.clone() }, { "c": 1 }], "x": 1 });
+        }
+        let walks: Vec<Walk<'_>> = docs
+            .iter()
+            .flat_map(|d| ["a", "a.b", "a.0", "a.1.b"].map(|p| read_document(d, p)))
+            .collect();
+        for list in lists {
+            let listed = Listed::from(list.clone());
+            assert_eq!(
+                format!("{listed:?}"),
+                format!("{list:?}"),
+                "the values as they were written"
+            );
+            for v in &all {
+                let one = |f: fn(&Bson, &Bson) -> bool| list.iter().any(|o| f(v, o));
+                assert_eq!(listed.has(v), one(value_equals), "{list:?} has {v:?}");
+                let same = |a: &Bson, b: &Bson| canonical_cmp(a, b) == Ordering::Equal;
+                assert_eq!(listed.has_canonical(v), one(same), "{list:?} pulls {v:?}");
+                let every = list.iter().all(|o| value_equals(v, o));
+                assert_eq!(listed.all_value_equal(v), every, "{list:?} all {v:?}");
+            }
+            for walk in &walks {
+                let any = list.iter().any(|o| equals(walk, o));
+                assert_eq!(listed.any_equals(walk), any, "{list:?} in {walk:?}");
+                let every = list.iter().all(|o| equals(walk, o));
+                assert_eq!(listed.all_equal(walk), every, "{list:?} all in {walk:?}");
+            }
+        }
     }
 }

@@ -6,6 +6,17 @@ use proptest::prelude::*;
 
 use crate::json_schema::{MAX_DEPTH, Schema};
 
+/// The answers of a test that no deadline ends.
+impl Schema {
+    fn is_valid(&self, doc: &Document) -> bool {
+        self.check(doc).unwrap()
+    }
+
+    fn explain_failure(&self, doc: &Document) -> Option<String> {
+        self.failure(doc).unwrap()
+    }
+}
+
 fn schema(s: Document) -> Schema {
     Schema::parse(&Bson::Document(s)).unwrap_or_else(|e| panic!("should parse: {e}"))
 }

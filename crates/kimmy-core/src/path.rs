@@ -10,7 +10,7 @@
 //! position is `0` or a digit 1-9 followed by digits ([`read_position`]); a
 //! write's is any run of digits ([`array_index`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bson::{Bson, Document};
 
@@ -279,6 +279,37 @@ impl<'a> Walk<'a> {
                     _ => false,
                 }
         })
+    }
+
+    /// [`Self::any`] of a predicate that can fail, up to its first error.
+    pub fn try_any(
+        &self,
+        mut predicate: impl FnMut(&Bson) -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        for (value, by_position) in &self.values {
+            if predicate(value)? {
+                return Ok(true);
+            }
+            if let Bson::Array(items) = value
+                && !by_position
+            {
+                for item in items {
+                    if predicate(item)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// How many values [`Self::any`] gives its predicate, at the most.
+    pub fn reach(&self) -> usize {
+        let items = |(value, by_position): &(&Bson, bool)| match value {
+            Bson::Array(items) if !by_position => 1 + items.len(),
+            _ => 1,
+        };
+        self.values.iter().map(items).sum()
     }
 }
 
@@ -869,18 +900,25 @@ fn sort_new_keys(level: &mut Document, new: &std::collections::HashSet<&str>) {
     level.extend(kept.into_iter().chain(fresh));
 }
 
-/// Sort by name the keys of every sub-document a dot path goes through, the
-/// root and the path's own last key excepted: the levels a write at `path`
-/// created. A document that is the value at the path is left as it is.
-pub fn sort_levels_through(doc: &mut Document, path: &str) {
-    let segs = segments(path);
-    let mut level = doc;
-    for seg in &segs[..segs.len() - 1] {
-        let Some(Bson::Document(child)) = level.get_mut(*seg) else { return };
-        let mut fields: Vec<(String, Bson)> = std::mem::take(child).into_iter().collect();
-        fields.sort_by(|a, b| a.0.cmp(&b.0));
-        child.extend(fields);
-        level = child;
+/// Sort by name the keys of every sub-document one of `paths` goes through, the
+/// root and the last key of each excepted: the levels writes at `paths`
+/// created. A document that is the value at a path is left as it is. Each level
+/// is sorted once, however many of the paths go through it.
+pub fn sort_levels_through<'a>(doc: &mut Document, paths: impl IntoIterator<Item = &'a str>) {
+    let mut sorted: HashSet<&str> = HashSet::new();
+    for path in paths {
+        let mut level = &mut *doc;
+        let mut start = 0;
+        for (end, _) in path.match_indices('.') {
+            let Some(Bson::Document(child)) = level.get_mut(&path[start..end]) else { break };
+            if sorted.insert(&path[..end]) {
+                let mut fields: Vec<(String, Bson)> = std::mem::take(child).into_iter().collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                child.extend(fields);
+            }
+            level = child;
+            start = end + 1;
+        }
     }
 }
 
@@ -945,6 +983,96 @@ pub fn get_checked<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
 pub fn unset_checked(doc: &mut Document, path: &str) -> bool {
     let segs = segments(path);
     unset_deep_in_document(doc, &segs)
+}
+
+/// The fields an update removes, held to be taken out of each document they are in at once.
+///
+/// The fields of a document are in an order, and taking one out moves every field after it, so
+/// taking many out of a wide document one by one is the square of its fields.
+#[derive(Debug, Default)]
+pub struct Removals {
+    /// The names, by the way to the document they are in: its segments, a position as its number.
+    by_document: std::collections::BTreeMap<Vec<String>, std::collections::HashSet<String>>,
+    names: usize,
+}
+
+/// The most names [`Removals`] holds before it takes them out.
+const MOST_REMOVALS: usize = 65_536;
+
+/// Up to so many fields of one document are taken out one by one, which is the quicker way.
+pub const FEW_REMOVALS: usize = 32;
+
+impl Removals {
+    /// [`unset_checked`], except that a field stays where it is until [`Self::settle`] or the
+    /// call after which too many are held. Nothing may read the document as if it were gone, or
+    /// write to its place, before that. An element of an array is made `null` at once.
+    pub fn unset(&mut self, doc: &mut Document, path: &str) -> crate::Result<()> {
+        let segs = segments(path);
+        let (name, way) = segs.split_last().expect("a path has a segment");
+        let mut at = Vec::with_capacity(way.len());
+        let mut place = Place::Document(&mut *doc);
+        for seg in way {
+            let value = match place {
+                Place::Document(doc) => {
+                    at.push((*seg).to_string());
+                    doc.get_mut(*seg)
+                }
+                Place::Array(items) => {
+                    let Some(index) = array_index(seg) else { return Ok(()) };
+                    at.push(index.to_string());
+                    items.get_mut(index)
+                }
+            };
+            place = match value {
+                Some(Bson::Document(child)) => Place::Document(child),
+                Some(Bson::Array(items)) => Place::Array(items),
+                _ => return Ok(()),
+            };
+        }
+        match place {
+            Place::Array(items) => {
+                if let Some(item) = array_index(name).and_then(|index| items.get_mut(index)) {
+                    *item = Bson::Null;
+                }
+            }
+            Place::Document(held) if held.contains_key(*name) => {
+                let names = self.by_document.entry(at).or_default();
+                self.names += usize::from(names.insert((*name).to_string()));
+            }
+            Place::Document(_) => {}
+        }
+        if self.names >= MOST_REMOVALS { self.settle(doc) } else { Ok(()) }
+    }
+
+    /// Take out what is held: the fields that stay keep their order.
+    pub fn settle(&mut self, doc: &mut Document) -> crate::Result<()> {
+        self.names = 0;
+        for (way, names) in std::mem::take(&mut self.by_document) {
+            let way: Vec<&str> = way.iter().map(String::as_str).collect();
+            let Some(held) = document_at(doc, &way) else { continue };
+            crate::deadline::tick_n(1 + held.len())?;
+            remove_fields(held, &names);
+        }
+        Ok(())
+    }
+}
+
+enum Place<'a> {
+    Document(&'a mut Document),
+    Array(&'a mut Vec<Bson>),
+}
+
+/// Take the fields `names` out of `doc`, in one pass unless they are few: those that stay keep
+/// their order.
+pub fn remove_fields(doc: &mut Document, names: &std::collections::HashSet<String>) {
+    if names.len() <= FEW_REMOVALS {
+        for name in names {
+            doc.remove(name);
+        }
+        return;
+    }
+    let held = std::mem::take(doc);
+    doc.extend(held.into_iter().filter(|(name, _)| !names.contains(name)));
 }
 
 fn unset_deep_in_document(doc: &mut Document, segs: &[&str]) -> bool {

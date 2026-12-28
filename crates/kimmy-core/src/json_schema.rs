@@ -29,7 +29,7 @@ use crate::cmp::canonical_cmp;
 use crate::decimal::{self, Decimal};
 use crate::regex::{RegexBudget, RegexPattern};
 use crate::type_names::{TYPE_NAMES, type_name_of};
-use crate::{Error, Result};
+use crate::{Error, Result, deadline};
 
 /// The deepest a schema may nest, the outermost schema being level 1: each
 /// of `properties`, `patternProperties`, `items`, `additionalProperties`,
@@ -91,11 +91,17 @@ impl Schema {
     }
 
     /// Whether `doc` satisfies the schema.
-    pub fn is_valid(&self, doc: &Document) -> bool {
-        Run::new(false).node(&self.root, V::Doc(doc), 1)
+    ///
+    /// The work is that of the schema times that of the document at the most, so it looks at the
+    /// deadline, and [`Error::DeadlineExceeded`] is the one error.
+    pub fn check(&self, doc: &Document) -> Result<bool> {
+        let mut run = Run::new(false);
+        let holds = run.node(&self.root, V::Doc(doc), 1);
+        run.stopped.map_or(Ok(holds), Err)
     }
 
-    /// Why `doc` does not satisfy the schema, or `None` when it does.
+    /// Why `doc` does not satisfy the schema, or `None` when it does. An error as for
+    /// [`Self::check`].
     ///
     /// The reason is for the first keyword that fails, in a fixed order:
     /// `bsonType`, `type`, `enum`, `allOf`, `anyOf`, `oneOf`, `not`, then the
@@ -103,12 +109,14 @@ impl Schema {
     /// `properties` in the order the schema lists them. It reads
     /// `<where>: <what>`, `where` being the dotted path of the value in the
     /// document, or `(document)` for the document itself.
-    pub fn explain_failure(&self, doc: &Document) -> Option<String> {
+    pub fn failure(&self, doc: &Document) -> Result<Option<String>> {
         let mut run = Run::new(true);
-        if run.node(&self.root, V::Doc(doc), 1) {
-            return None;
+        let holds = run.node(&self.root, V::Doc(doc), 1);
+        if let Some(stopped) = run.stopped {
+            return Err(stopped);
         }
-        Some(run.reason.unwrap_or_else(|| "(document): does not satisfy the schema".into()))
+        let unnamed = || "(document): does not satisfy the schema".into();
+        Ok((!holds).then(|| run.reason.unwrap_or_else(unnamed)))
     }
 }
 
@@ -621,11 +629,33 @@ struct Run {
     /// sub-schema is not the reason the value fails.
     quiet: u32,
     reason: Option<String>,
+    /// Why the test ended before it was decided. Everything answers `false` from then on, so that
+    /// it ends at once, and the answer is not used.
+    stopped: Option<Error>,
 }
 
 impl Run {
     fn new(explain: bool) -> Self {
-        Run { explain, path: Vec::new(), quiet: 0, reason: None }
+        Run { explain, path: Vec::new(), quiet: 0, reason: None, stopped: None }
+    }
+
+    /// Whether the test goes on, after `n` steps more.
+    fn goes_on(&mut self, n: usize) -> bool {
+        if self.stopped.is_none() {
+            self.stopped = deadline::tick_n(n).err();
+        }
+        self.stopped.is_none()
+    }
+
+    /// [`RegexPattern::is_match`], which can end the test.
+    fn matches(&mut self, pattern: &RegexPattern, text: &str) -> bool {
+        match pattern.is_match(text) {
+            Ok(matches) => matches,
+            Err(e) => {
+                self.stopped.get_or_insert(e);
+                false
+            }
+        }
     }
 
     /// Record why the value fails, if nothing has been recorded, and answer
@@ -687,6 +717,9 @@ impl Run {
         // what keeps the recursion bounded if a schema were built another way.
         if depth > MAX_DEPTH {
             return self.fail(|| format!("schemas nest at most {MAX_DEPTH} levels deep"));
+        }
+        if !self.goes_on(1 + n.enum_values.as_ref().map_or(0, Vec::len)) {
+            return false;
         }
 
         for (keyword, specs) in [("bsonType", &n.bson_type), ("type", &n.json_type)] {
@@ -805,7 +838,7 @@ impl Run {
             }
         }
         if let Some(pattern) = &n.pattern
-            && !pattern.is_match(s)
+            && !self.matches(pattern, s)
         {
             return self.fail(|| format!("pattern: does not match {:?}", pattern.pattern()));
         }
@@ -892,9 +925,12 @@ impl Run {
             || !matches!(n.additional_properties, Additional::Allowed)
         {
             for (key, value) in doc {
+                if !self.goes_on(1) {
+                    return false;
+                }
                 let mut named = n.property_at.contains_key(key.as_str());
                 for (pattern, sub) in &n.pattern_properties {
-                    if pattern.is_match(key) {
+                    if self.matches(pattern, key) {
                         named = true;
                         if !self.key(key, sub, V::of(value), depth) {
                             return false;

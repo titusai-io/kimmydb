@@ -87,9 +87,10 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// Why `doc` fails the schema, or `None` when it passes.
-    pub fn explain(&self, doc: &Document) -> Option<String> {
-        self.schema.explain_failure(doc)
+    /// Why `doc` fails the schema, or `None` when it passes. An error when the deadline ends the
+    /// check.
+    pub fn explain(&self, doc: &Document) -> kimmy_core::Result<Option<String>> {
+        self.schema.failure(doc)
     }
 }
 
@@ -320,11 +321,12 @@ impl crate::Engine {
             return Ok(());
         };
         if compiled.level == ValidationLevel::Moderate
-            && before.is_some_and(|before| compiled.schema.explain_failure(before).is_some())
+            && let Some(before) = before
+            && compiled.explain(before)?.is_some()
         {
             return Ok(());
         }
-        let Some(reason) = compiled.explain(after) else {
+        let Some(reason) = compiled.explain(after)? else {
             return Ok(());
         };
         match compiled.action {
@@ -429,7 +431,7 @@ impl crate::Engine {
             }
             page.scanned += 1;
             stopped_at = Some(crate::docs::doc_key(&id)?);
-            if let Some(reason) = compiled.explain(&doc) {
+            if let Some(reason) = compiled.explain(&doc)? {
                 page.rows.push((
                     doc.get(crate::docs::ID_FIELD).cloned().unwrap_or_else(|| id.to_bson()),
                     reason,
