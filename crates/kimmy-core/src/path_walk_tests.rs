@@ -11,7 +11,7 @@ use proptest::prelude::*;
 
 use crate::path::{
     Ambiguous16746, FILTER, MAX_READ_AGAIN, Mode, OnAmbiguous, Positions, Root, Rule, Walk,
-    resolve, resolve_with_written_positions, segments, walk, walk_document,
+    read_positions, resolve, resolve_with_written_positions, segments, walk, walk_document,
 };
 
 /// The walk as it was: no array is remembered. `Mode::Join` was a function of its own,
@@ -369,4 +369,40 @@ fn a_long_array_below_many_ways_is_not_read_for_each_of_them() {
         assert!(walked.values.len() <= 2 * (MAX_READ_AGAIN + 40_000), "{names} names");
     }
     assert!(started.elapsed() < Duration::from_secs(120), "{:?}", started.elapsed());
+}
+
+/// The lengths of path that lead to one array differ by as much as the array is deep: 64 names
+/// and more here, so that two of them are 64 apart. Each is a reading of its own.
+#[test]
+fn an_array_is_read_for_every_length_of_path_that_leads_to_it() {
+    let doc = doc! { "a": tower(140) };
+    for names in [140, 141, 170, 203, 204, 205, 260] {
+        for rule in [FILTER, Rule { mode: Mode::Join, ..FILTER }] {
+            let walked = walk_document(&doc, &zeros(names), rule).unwrap();
+            let distinct = walked.values.iter().map(|(v, _)| std::ptr::from_ref::<Bson>(v));
+            let places = distinct.collect::<HashSet<_>>().len();
+            assert_eq!(places, 281 - names, "{names} names by {rule:?}");
+        }
+    }
+}
+
+/// An array read as the document of its positions has the fields `0`, `1` and so on, and no
+/// other: not one with a zero or a sign before it.
+#[test]
+fn an_array_read_by_its_positions_has_the_fields_of_the_document_of_them() {
+    let items = [Bson::Int32(4), bson!({ "1": 6 }), Bson::Int32(5)];
+    let made: Document =
+        items.iter().enumerate().map(|(at, item)| (at.to_string(), item.clone())).collect();
+    for path in ["0", "1", "2", "3", "00", "01", "02", "+1", "-1", "1.1", "01.1", "1.01", "x"] {
+        let read = read_positions(&items, path);
+        let want = walk_document(&made, path, FILTER).unwrap();
+        let values = |walk: &Walk<'_>| -> Vec<(Bson, bool)> {
+            walk.values
+                .iter()
+                .map(|(value, by_position)| ((*value).clone(), *by_position))
+                .collect()
+        };
+        assert_eq!(values(&read), values(&want), "{path}");
+        assert_eq!(read.lacked, want.lacked, "{path}");
+    }
 }

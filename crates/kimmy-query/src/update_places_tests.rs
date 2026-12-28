@@ -501,3 +501,26 @@ fn a_long_path_is_not_kept_for_each_element() {
     apply(&update, &mut doc, 0).unwrap();
     assert_eq!(doc, doc! { "_id": 1 });
 }
+
+/// What is held is held for the whole update: two operations that each select fewer places than
+/// may be held, and more together. The second is found again as it is written.
+#[test]
+fn the_room_for_held_places_is_the_updates_and_not_each_operations() {
+    let items = |n: i32| -> Vec<Bson> { (0..n).map(|i| Bson::Document(doc! { "k": i })).collect() };
+    let update =
+        parse_with_filters(&doc! { "$inc": { "l.$[].k": 1, "m.$[].k": 1, "o.$[].k": 1 } }, &[])
+            .unwrap();
+    let Update::Operators(operations) = &update else { panic!("{update:?}") };
+    let mut doc = doc! { "_id": 1, "l": items(25_000), "m": items(40_000), "o": items(40_000) };
+    let places = places_of(operations, &doc, None, |_| true).unwrap();
+    let again: Vec<bool> = places.iter().map(|places| places.are_found_again()).collect();
+    // Each of them is under the 65,536 that are held, and the first two together.
+    assert_eq!(again, [false, false, true]);
+    drop(places);
+    apply(&update, &mut doc, 0).unwrap();
+    for (field, n) in [("l", 25_000), ("m", 40_000), ("o", 40_000)] {
+        let held = doc.get_array(field).unwrap();
+        assert_eq!(held.len(), n);
+        assert!((1..).zip(held).all(|(want, item)| *item == Bson::Document(doc! { "k": want })));
+    }
+}

@@ -1419,6 +1419,21 @@ mod tests {
         vec![SortKey::new("v", false)]
     }
 
+    /// Two keys go through one array together and one of them on into an array inside it. The
+    /// values are those of one element still: 1 with 9, and not 1 with the 0 of another.
+    #[test]
+    fn keys_through_one_array_stay_together_when_one_goes_on_into_another() {
+        let docs = vec![
+            doc! { "_id": 1, "a": [{ "b": 2, "c": 0 }, { "b": [5, 1], "c": 9 }] },
+            doc! { "_id": 2, "a": [{ "b": 1, "c": 5 }] },
+        ];
+        let ids = |spec: Document| -> Vec<i32> {
+            sorted(spec, docs.clone()).iter().map(|d| d.get_i32("_id").unwrap()).collect()
+        };
+        assert_eq!(ids(doc! { "a.b": 1, "a.c": 1 }), [2, 1]);
+        assert_eq!(ids(doc! { "a.b": 1, "a.c": -1 }), [1, 2]);
+    }
+
     #[test]
     fn the_runs_of_a_sort_are_sorted_with_a_look_at_the_deadline_before_each() {
         let mut rows = keyed(5);

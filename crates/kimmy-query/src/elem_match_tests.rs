@@ -155,3 +155,62 @@ fn bodies_of_digits_inside_each_other_search_an_array_once() {
         }
     }
 }
+
+/// `at` is read as a position and as a name, so what each body finds in an array is kept. Two
+/// bodies beside each other come to one array, and each has an answer of its own there.
+#[test]
+fn bodies_beside_each_other_are_answered_each_for_itself() {
+    let inside = |n: i32| bson!([{ "c": [{ "x": n }] }]);
+    let doc = doc! { "a": [inside(1), { "0": inside(1) }] };
+    let is = |n: i32| doc! { "c": { "$elemMatch": { "x": n } } };
+    let within = |body: Document| {
+        let query = doc! { "a.0": { "$elemMatch": body } };
+        let parsed = parse(&query).unwrap();
+        let answer = matches(&parsed, &doc).unwrap();
+        assert_eq!(answer, plainly(&parsed, &doc), "{query}");
+        answer
+    };
+    assert!(!within(doc! { "$and": [is(1), is(2)] }));
+    assert!(!within(doc! { "$and": [is(2), is(1)] }));
+    assert!(within(doc! { "$or": [is(2), is(1)] }));
+    assert!(within(doc! { "$nor": [is(2), is(3)] }));
+    assert!(!within(doc! { "$nor": [is(2), is(1)] }));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn bodies_beside_each_other_answer_as_if_every_array_was_searched_each_time(
+        (at, below) in (path_of_digits(), name()),
+        bodies in proptest::collection::vec(filter(), 2..4),
+        either in any::<bool>(),
+        value in value(),
+    ) {
+        let beside: Vec<Document> =
+            bodies.into_iter().map(|body| doc! { below: { "$elemMatch": body } }).collect();
+        let query = doc! { at: { "$elemMatch": { if either { "$or" } else { "$and" }: beside } } };
+        let parsed = parse(&query).unwrap();
+        let doc = doc! { "0": value.clone(), "a": value };
+        prop_assert_eq!(
+            matches(&parsed, &doc).unwrap(), plainly(&parsed, &doc), "{} over {}", query, doc
+        );
+    }
+}
+
+/// A member that is an array is read by its positions as they are written: `01` is the name of a
+/// field that it does not have, as it is in a document.
+#[test]
+fn a_member_that_is_an_array_has_no_field_of_a_position_with_a_zero_before_it() {
+    let doc = doc! { "a": [[4, 5]] };
+    for (body, want) in [
+        (doc! { "1": 5 }, true),
+        (doc! { "01": 5 }, false),
+        (doc! { "01": { "$exists": true } }, false),
+        (doc! { "+1": 5 }, false),
+    ] {
+        let parsed = parse(&doc! { "a": { "$elemMatch": body.clone() } }).unwrap();
+        assert_eq!(matches(&parsed, &doc).unwrap(), want, "{body}");
+        assert_eq!(plainly(&parsed, &doc), want, "{body}");
+    }
+}
