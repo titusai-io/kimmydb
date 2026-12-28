@@ -479,7 +479,7 @@ unit, `resources.limits.cpu` in Kubernetes. A member under a limit of 4 processo
 ### Memory of the merge state of a wide document
 
 A write of a document in a collection with the merge policy `field` (the default) decodes the merge state of the document,
-and decoded a state takes some 30 times what it takes stored. For an ordinary document that is nothing. For one of 200,000
+and decoded a state takes more than 20 times what it takes stored. For an ordinary document that is nothing. For one of 200,000
 fields it is some 500 MB, for as long as the write lasts. So **a client's write may take a quarter of the member's memory for it
 and no more** ([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)). What the write will
 take is worked out before the state is decoded. Over the quarter it is refused with `413 document_too_large`, with nothing
@@ -491,9 +491,9 @@ to for a document of short fields in one map:
 
 | Container memory | One write | Fields that a document can grow to |
 |---|---|---|
-| 1 GiB | 268,435,456 | about 110,000 |
-| 2 GiB | 536,870,912 | about 220,000 |
-| 4 GiB | 1,073,741,824 | about 440,000 |
+| 1 GiB | 268,435,456 | about 130,000 |
+| 2 GiB | 536,870,912 | about 260,000 |
+| 4 GiB | 1,073,741,824 | about 520,000 |
 | 8 GiB | 2,147,483,648 | about 600,000 (40 MiB) |
 
 Where 40 MiB is given, the limit of [ADR-311](decisions.md#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused-and-a-member-that-holds-one-can-replicate-again) on

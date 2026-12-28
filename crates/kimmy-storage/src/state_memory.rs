@@ -1,6 +1,6 @@
 //! What a client's write of a document of a `field` collection may take of this member's memory (ADR-318).
 //!
-//! A write decodes the merge state of its document, and decoded a state takes some 30 times what it takes stored: each
+//! A write decodes the merge state of its document, and decoded a state takes more than 20 times what it takes stored: each
 //! field is a register and a place in the order of its document, each under a path of its own. Two requests of 150 bytes
 //! can make a document of 400,000 fields, which is under every limit on bytes, and from then on every small write of it
 //! took gigabytes.
@@ -12,8 +12,7 @@
 //!
 //! A write that adds no field and no element of an array may take twice as much. The join of what two members wrote apart
 //! can be larger than either let a client make it, and a document that is over the share must not be closed to the writes
-//! that make it smaller. A
-//! delete decodes no field, and is held to nothing.
+//! that make it smaller. A delete decodes no field, and is held to nothing.
 //!
 //! What a peer sends is not held to this: no join may be refused.
 
@@ -28,12 +27,12 @@ use crate::error::{Result, StorageError};
 /// element of an array and each field of a document in one, for each such document, and for each byte of the stored state
 /// and of the document. Measured, the documents of the write counted in, on 64 bits
 /// (`tests/memory_of_a_wide_document.rs`).
-const CELL: usize = 825;
-const NAME: usize = 110;
-const ITEM: usize = 260;
+const CELL: usize = 700;
+const NAME: usize = 20;
+const ITEM: usize = 300;
 const DOCUMENT: usize = 700;
-const STATE_BYTE: usize = 5;
-const BODY_BYTE: usize = 8;
+const STATE_BYTE: usize = 6;
+const BODY_BYTE: usize = 12;
 
 /// At least what a write takes for one byte of a stored state, whatever it is part of: a cell has 4 bytes there beside its
 /// names, a name and an element one each, and a document in an array two.
