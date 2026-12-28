@@ -60,8 +60,8 @@ use crate::deadline;
 use crate::expr::{Binding, Expr, add_to_date, as_integer, type_name, unit_millis};
 use crate::shape::{self, SortKey};
 use crate::window_acc::{
-    BestSlider, CovSlider, DoubleSum, ExtremeSlider, Queue, QueueSlider, RankedSlider, SetSlider,
-    Slider, StdDevSlider, SumSlider, eval, eval_present,
+    BestSlider, CovSlider, DoubleSum, ExtremeSlider, Kept, Queue, QueueSlider, RankedSlider,
+    SetSlider, Slider, StdDevSlider, SumSlider, eval, eval_present,
 };
 
 /// How a stage splits its input.
@@ -1393,6 +1393,9 @@ fn make_slider<'a, 'v>(
     })
 }
 
+/// What the values an accumulator keeps for its window are named in a refusal.
+const WINDOW_STATE: &str = "the values a window of $setWindowFields holds";
+
 /// Drive a slider over the windows of a partition.
 fn slide(
     slider: &mut dyn Slider,
@@ -1401,11 +1404,12 @@ fn slide(
     sink: &mut Sink<'_>,
 ) -> Result<Cells> {
     let n = docs.len();
+    let mut kept = Kept::on(sink.lease.beside(WINDOW_STATE));
     if ends.iter().all(|&e| e == (0, n)) {
         // The same answer for every document: computed once, charged for every copy.
         for i in 0..n {
             deadline::tick()?;
-            slider.add(i, docs)?;
+            slider.add(i, docs, &mut kept)?;
         }
         let v = Some(slider.value(docs, 0, n)?);
         if let Some(b) = &v {
@@ -1415,32 +1419,32 @@ fn slide(
     }
     let mut out: Vec<Option<Bson>> = Vec::with_capacity(n);
     let mut at = (0usize, 0usize);
-    let mut previous: Option<((usize, usize), Bson)> = None;
+    let mut previous = None;
     for &(s, e) in ends {
         deadline::tick()?;
-        if let Some((window, v)) = &previous
-            && *window == (s, e)
+        if previous == Some((s, e))
+            && let Some(Some(v)) = out.last()
         {
-            let v = Some(v.clone());
-            sink.charge(&v)?;
-            out.push(v);
+            // Charged before the copy is made.
+            sink.lease.charge(element_bytes(sink.name, v))?;
+            out.push(Some(v.clone()));
             continue;
         }
         if s >= at.1 {
             slider.reset(s);
+            kept.clear();
             at = (s, s);
         }
         while at.1 < e {
-            slider.add(at.1, docs)?;
+            slider.add(at.1, docs, &mut kept)?;
             at.1 += 1;
         }
         while at.0 < s {
-            slider.remove(at.0, docs)?;
+            slider.remove(at.0, docs, &mut kept)?;
             at.0 += 1;
         }
-        let v = slider.value(docs, s, e)?;
-        previous = Some(((s, e), v.clone()));
-        let v = Some(v);
+        let v = Some(slider.value(docs, s, e)?);
+        previous = Some((s, e));
         sink.charge(&v)?;
         out.push(v);
     }
@@ -1562,6 +1566,9 @@ fn linear_fill(
             return bad("$linearFill: there can be no repeated values in the sort field");
         }
     }
+    // Numbers, all of them.
+    let mut kept = Kept::on(sink.lease.beside(WINDOW_STATE));
+    kept.take(n.saturating_mul(std::mem::size_of::<Bson>()))?;
     let mut values = Vec::with_capacity(n);
     for doc in docs {
         deadline::tick()?;

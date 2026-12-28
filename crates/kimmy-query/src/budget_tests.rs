@@ -1561,6 +1561,86 @@ fn a_window_output_that_makes_a_documents_table_grow_is_charged_the_growth() {
     assert_eq!(smallest, exact);
 }
 
+/// Every operator that keeps the values of its window, with one that makes a value of some 100 KB
+/// for each document, falls from one to the next where `$max` keeps only those, and fails with
+/// another error at the last of 400.
+fn windows_that_keep_their_values() -> Vec<(&'static str, Document)> {
+    let last = |id: &str, then: Document| {
+        doc! {"$cond": [{"$eq": [id, 399]}, {"$divide": [1, 0]}, then]}
+    };
+    let first_of =
+        |head: Document| last("$_id", doc! {"$concatArrays": [[head], {"$range": [0, 1_000]}]});
+    let rising = first_of(doc! {"$add": ["$_id", 0]});
+    let falling = first_of(doc! {"$subtract": [0, "$_id"]});
+    let ranked = |output: &Document| doc! {"n": 1, "sortBy": {"_id": 1}, "output": output.clone()};
+    let some = |input: &Document| doc! {"n": 1, "input": input.clone()};
+    vec![
+        ("$push", doc! {"$push": rising.clone()}),
+        ("$addToSet", doc! {"$addToSet": rising.clone()}),
+        ("$max", doc! {"$max": falling.clone()}),
+        ("$min", doc! {"$min": rising.clone()}),
+        ("$firstN", doc! {"$firstN": some(&rising)}),
+        ("$lastN", doc! {"$lastN": some(&rising)}),
+        ("$maxN", doc! {"$maxN": some(&rising)}),
+        ("$minN", doc! {"$minN": some(&rising)}),
+        ("$topN", doc! {"$topN": ranked(&rising)}),
+        ("$bottomN", doc! {"$bottomN": ranked(&rising)}),
+    ]
+}
+
+#[test]
+fn a_window_charges_what_it_keeps_when_it_enters_and_not_only_what_it_answers() {
+    let input: Vec<Document> = (0..400).map(|i| doc! {"_id": i}).collect();
+    for (name, of) in windows_that_keep_their_values() {
+        for window in [["unbounded", "unbounded"], ["unbounded", "current"]] {
+            let mut output = of.clone();
+            output.insert("window", doc! {"documents": window.to_vec()});
+            let stage = doc! {"$setWindowFields": {"sortBy": {"_id": 1}, "output": {"w": output}}};
+            // Forty megabytes of values, and no answer before the last of them for the whole
+            // partition: the refusal comes long before the error of the last document.
+            let err = run(stage.clone(), input.clone(), &capped(4 << 20)).unwrap_err();
+            assert!(is_too_large(&err), "{name} {window:?}: {err}");
+            assert!(err.to_string().contains("aggregate.memory_limit_bytes"), "{name}: {err}");
+            if window[1] == "unbounded" {
+                let err = run(stage, input.clone(), &capped(1 << 30)).unwrap_err();
+                assert!(!is_too_large(&err), "{name} {window:?}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_window_gives_back_what_leaves_it() {
+    // Rows of 10 KB to rank by, five in the window at any time, and 400 of them in all.
+    let input: Vec<Document> =
+        (0..400).map(|i| doc! {"_id": i, "s": format!("{i:05}").repeat(2_000)}).collect();
+    let stage = |of: Document| {
+        doc! {"$setWindowFields": {"sortBy": {"_id": 1}, "output": {"w": of}}}
+    };
+    let row = held_bytes_bson(&Bson::String("x".repeat(10_000))) - held_bytes_bson(&Bson::Null);
+    let top = |by: &str, window: Vec<Bson>| {
+        stage(doc! {
+            "$topN": {"n": 1, "sortBy": {by: 1}, "output": "$_id"},
+            "window": {"documents": window},
+        })
+    };
+    let moving = vec![Bson::Int32(-4), Bson::Int32(0)];
+    // The same answers, ranked by what no row has.
+    let base = smallest_cap(&top("none", moving.clone()), &input, 1 << 30);
+    let peak = smallest_cap(&top("s", moving), &input, 1 << 30);
+    assert!(peak >= base + 5 * row, "{peak} is not five rows over {base}");
+    assert!(peak < base + 7 * row, "{peak} is over {base} by more than the window keeps");
+    // And with `partitionBy` each partition starts with nothing.
+    let mut apart = top("s", vec!["unbounded".into(), "current".into()]);
+    apart
+        .get_document_mut("$setWindowFields")
+        .unwrap()
+        .insert("partitionBy", doc! {"$trunc": {"$divide": ["$_id", 5]}});
+    assert!(smallest_cap(&apart, &input, 1 << 30) < base + 15 * row);
+    let whole = top("s", vec!["unbounded".into(), "current".into()]);
+    assert!(is_too_large(&run(whole, input, &capped(base + 100 * row)).unwrap_err()));
+}
+
 #[test]
 fn a_group_of_many_small_buckets_is_charged_at_what_a_bucket_costs_parsed() {
     // A bucket is an output document, its key twice over and an index entry: 400 distinct
