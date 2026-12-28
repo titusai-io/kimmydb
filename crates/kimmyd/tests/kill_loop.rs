@@ -338,6 +338,7 @@ async fn what_was_answered_or_shown_is_there_after_every_kill() {
         applied += times;
     }
     println!("{answered} writes answered, {applied} starts applied commits from the log");
-    assert!(answered > 10 * kills * stores, "premise: it wrote while it was killed: {answered}");
+    // A slow machine answers some nine writes between two kills.
+    assert!(answered > 3 * kills * stores, "premise: it wrote while it was killed: {answered}");
     assert!(applied * 2 > kills * stores, "premise: most kills left commits in the log: {applied}");
 }
