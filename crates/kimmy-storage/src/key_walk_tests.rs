@@ -48,7 +48,11 @@ fn stamp_of(row: &Row) -> Stamp {
     Stamp::new(at(row.at), node(row.origin), Epoch::ZERO)
 }
 
+/// Of every other origin the inserts are those of a `field` collection, whose rows leave out the merge state.
 fn entry_of(row: &Row) -> OplogEntry {
+    if row.origin % 2 == 1 && !row.violation {
+        return fresh_entry(stamp_of(row), "x".repeat(row.at as usize));
+    }
     OplogEntry {
         stamp: stamp_of(row),
         kind: if row.violation { OpKind::UniqueViolation } else { OpKind::Insert },
@@ -56,6 +60,22 @@ fn entry_of(row: &Row) -> OplogEntry {
         doc_id: None,
         body: Some(vec![row.origin as u8; 3]),
         meta: None,
+    }
+}
+
+/// A document as it was inserted into a `field` collection, with the state that its row does not store.
+fn fresh_entry(stamp: Stamp, text: String) -> OplogEntry {
+    use kimmy_core::merge_state::{MergeState, WriterId};
+    let document = bson::doc! { "_id": 1_i64, "text": text };
+    let writer = WriterId { node: stamp.node, epoch: stamp.epoch };
+    let (state, _) = MergeState::encode_fresh_insert_compact(writer, stamp.hlc, &document).unwrap();
+    OplogEntry {
+        stamp,
+        kind: OpKind::Insert,
+        collection: CollectionId(7),
+        doc_id: Some(kimmy_core::DocId::Int64(1)),
+        body: Some(bson::serialize_to_vec(&document).unwrap()),
+        meta: Some(state),
     }
 }
 
@@ -279,6 +299,76 @@ fn stamps_that_tie_at_from_are_all_read_at_a_row_budget_boundary() {
     let keys = keys.unwrap();
     let stamps: Vec<_> = keys.window.entries.iter().map(|e| e.stamp).collect();
     assert_eq!(stamps, (0..3).map(|o| Stamp::new(at(6), node(o), Epoch::ZERO)).collect::<Vec<_>>());
+}
+
+/// The states that rows leave out are built as the walk goes, whenever 1 MiB of bodies has come together, so that the budget
+/// and the stop are asked again after each part. Built after the walk, those of large documents took a window past the time
+/// that the peer waits for it.
+#[test]
+fn the_states_of_large_documents_are_built_within_the_walk() {
+    const PART: usize = 1 << 20;
+    let (engine, _dir) = engine();
+    let long = |at: u64| if at.is_multiple_of(10) { 10 } else { 90_000 };
+    let entries: Vec<OplogEntry> = (0..60)
+        .map(|n| fresh_entry(Stamp::new(at(n), node(1), Epoch::ZERO), "x".repeat(long(n))))
+        .collect();
+    let txn = engine.begin_write(WriterHolder::Write).unwrap();
+    entries.iter().for_each(|entry| append_oplog(&txn, entry).unwrap());
+    txn.commit().unwrap();
+    let ask = |rows| Ask {
+        from: Hlc::ZERO,
+        limit: 1_000,
+        held: VersionVector::new(),
+        marked: vec![],
+        rows,
+    };
+    let built = || crate::watch::BUILT_AT_ONCE.with(|built| built.take());
+    built();
+    let (_, keys) = both(&engine, &ask(None));
+    assert!(keys.unwrap().window.entries == entries, "each with its state");
+    let parts = built();
+    assert_eq!(parts.iter().map(Vec::len).sum::<usize>(), entries.len(), "each built once");
+    assert!(parts.len() >= 5, "{} parts of {} MB", parts.len(), 60 * 90_000 / 1_000_000);
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        let before_the_last: usize = part[..part.len() - 1].iter().sum();
+        assert!(before_the_last < PART, "{before_the_last} bytes and one more document");
+    }
+    // A budget that ends the walk in the middle of a part, and right after one.
+    for rows in 10..30 {
+        assert_same(&engine, &ask(Some(rows)));
+    }
+}
+
+/// A row that leaves out its state and whose state does not come to the hash it holds is the same error in both walks, and
+/// never an entry without a state: that would reach a peer as damage of its own.
+#[test]
+fn a_row_whose_state_is_not_that_of_its_hash_ends_both_walks() {
+    let (engine, _dir) = engine();
+    let rows: Vec<Row> =
+        (0..200u64).map(|i| Row { origin: 1, at: i % 40, violation: false }).collect();
+    write(&engine, &rows[..40]);
+    let key = codec::oplog_key(&stamp_of(&rows[25]));
+    let txn = engine.begin_write(WriterHolder::Write).unwrap();
+    {
+        let mut oplog = txn.open_table(tables::OPLOG).unwrap();
+        let mut row = oplog.get(key.as_slice()).unwrap().unwrap().value().to_vec();
+        *row.last_mut().unwrap() ^= 1;
+        oplog.insert(key.as_slice(), row.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+    let txn = engine.db().begin_read().unwrap();
+    let scope = WalkScope::Request;
+    let read = |limit| {
+        let (skip, keep) = (|_: &Stamp| false, |_: &OplogEntry| true);
+        let keys =
+            engine.read_oplog_by_arrival_keys_in(&txn, Hlc::ZERO, limit, scope, skip, keep, None);
+        let linear = engine.read_oplog_linear_in(&txn, Hlc::ZERO, limit, scope, skip, keep, None);
+        (keys.map(|window| window.unwrap()), linear)
+    };
+    let (keys, linear) = read(25);
+    assert_eq!(keys.unwrap(), linear.unwrap(), "up to the row before it");
+    let (keys, linear) = read(26);
+    assert_eq!(keys.unwrap_err().to_string(), linear.unwrap_err().to_string());
 }
 
 /// A corrupt body is met, or not, in the same place by both walks: a row the

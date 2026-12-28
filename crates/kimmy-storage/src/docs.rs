@@ -3342,6 +3342,8 @@ impl Engine {
     ) -> Result<RemoteApplied> {
         #[cfg(test)]
         NEW_DOCUMENTS.with(|n| n.set(n.get() + 1));
+        // Refused as the join refuses it, where the collection's definition is damaged.
+        self.field_writer(coll)?;
         let txn = tables.txn();
         let FreshInsert { hash, document } = fresh;
         let body = entry.body.as_deref().unwrap_or_default();

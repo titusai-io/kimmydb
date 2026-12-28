@@ -74,7 +74,8 @@ fn at_most(entry: &OplogEntry) -> usize {
 /// The common case is a single pass that says `All`.
 ///
 /// A batch that fits by far is not serialized for this: what an entry has beside its body, its state and its `_id` is
-/// a few hundred bytes.
+/// a few hundred bytes. (Nor would one be that cannot be encoded: that takes a stamp past what BSON's integers hold, which
+/// the bound on clocks lets into no log.)
 pub(crate) fn how_many_fit(entries: &[OplogEntry]) -> Fits {
     if entries.iter().map(at_most).sum::<usize>() <= ENTRY_BUDGET {
         return Fits::All;
