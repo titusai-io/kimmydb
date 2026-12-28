@@ -39,7 +39,7 @@ use bson::Bson;
 use kimmy_core::{Error, Result};
 
 use super::tz::Zone;
-use super::{Declared, Expr, Scope, as_integer, type_name};
+use super::{Declared, Expr, Holding, Scope, as_integer, type_name};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -318,11 +318,13 @@ impl DateExpr {
         self.args.iter().find(|(k, _)| *k == name).map(|(_, e)| e)
     }
 
-    fn arg(&self, name: &str, scope: &Scope<'_>) -> Result<Arg> {
+    /// The argument `name`, counted by `held` for as long as the others are read.
+    fn arg(&self, name: &str, scope: &Scope<'_>, held: &mut Holding) -> Result<Arg> {
         match self.get(name) {
             None => Ok(Arg::Absent),
             Some(e) => {
                 let v = e.eval_in(scope)?;
+                held.hold(&v)?;
                 Ok(if nullish(&v) { Arg::Null } else { Arg::Val(v) })
             }
         }
@@ -330,14 +332,14 @@ impl DateExpr {
 
     /// The `timezone` as given, not yet judged: a bad name is kept as a message
     /// so that an operator which answers null for another reason never reads it.
-    fn zone_arg(&self, scope: &Scope<'_>) -> Result<ZoneArg> {
+    fn zone_arg(&self, scope: &Scope<'_>, held: &mut Holding) -> Result<ZoneArg> {
         if let Some(z) = &self.zone {
             return Ok(match z {
                 Ok(z) => ZoneArg::Zone(z.clone()),
                 Err(message) => ZoneArg::Bad(message.clone()),
             });
         }
-        Ok(match self.arg("timezone", scope)? {
+        Ok(match self.arg("timezone", scope, held)? {
             Arg::Absent => ZoneArg::Absent,
             Arg::Null => ZoneArg::Null,
             Arg::Val(Bson::String(s)) => match read_zone(&s)? {
@@ -349,11 +351,12 @@ impl DateExpr {
     }
 
     /// The zone: `Ok(None)` is a null `timezone`, which makes the result null.
-    fn zone(&self, scope: &Scope<'_>) -> Result<Option<Zone>> {
-        self.zone_arg(scope)?.into_zone()
+    fn zone(&self, scope: &Scope<'_>, held: &mut Holding) -> Result<Option<Zone>> {
+        self.zone_arg(scope, held)?.into_zone()
     }
 
     pub(super) fn eval(&self, scope: &Scope<'_>) -> Result<Bson> {
+        let held = &mut Holding::default();
         let op = self.kind.name();
         match self.kind {
             Kind::ToString => self.eval_to_string(scope),
@@ -366,9 +369,9 @@ impl DateExpr {
             _ => {
                 // The date is read first: a null one is null whatever the zone is, a
                 // wrong type is an error even beside a null zone.
-                let Arg::Val(date) = self.arg("date", scope)? else { return Ok(Bson::Null) };
+                let Arg::Val(date) = self.arg("date", scope, held)? else { return Ok(Bson::Null) };
                 let ms = date_ms(&date, op)?;
-                let Some(zone) = self.zone(scope)? else { return Ok(Bson::Null) };
+                let Some(zone) = self.zone(scope, held)? else { return Ok(Bson::Null) };
                 let p = Parts::of(&zone, ms);
                 Ok(match self.kind {
                     Kind::Year => Bson::Int32(p.year as i32),
@@ -393,12 +396,13 @@ impl DateExpr {
     // -- $dateToString -------------------------------------------------
 
     fn eval_to_string(&self, scope: &Scope<'_>) -> Result<Bson> {
-        let date = self.arg("date", scope)?;
+        let held = &mut Holding::default();
+        let date = self.arg("date", scope, held)?;
         // The zone and a given format are read (and a bad one refused) even
         // beside a null date; the date comes after them.
-        let zone = self.zone(scope)?;
+        let zone = self.zone(scope, held)?;
         let mut null_format = false;
-        let format = match self.arg("format", scope)? {
+        let format = match self.arg("format", scope, held)? {
             Arg::Absent => None,
             Arg::Null => {
                 null_format = true;
@@ -437,8 +441,9 @@ impl DateExpr {
     // -- $dateFromString -----------------------------------------------
 
     fn eval_from_string(&self, scope: &Scope<'_>) -> Result<Bson> {
-        let text = self.arg("dateString", scope)?;
-        let format = match self.arg("format", scope)? {
+        let held = &mut Holding::default();
+        let text = self.arg("dateString", scope, held)?;
+        let format = match self.arg("format", scope, held)? {
             Arg::Absent => None,
             Arg::Null => Some(None),
             Arg::Val(Bson::String(f)) => {
@@ -454,7 +459,7 @@ impl DateExpr {
         };
         // The zone is read before a null input is looked at, so a bad zone name
         // is an error whatever the string is.
-        let zone = self.zone(scope)?;
+        let zone = self.zone(scope, held)?;
         let Arg::Val(text) = text else {
             return match self.get("onNull") {
                 Some(e) => e.eval_in(scope),
@@ -489,6 +494,7 @@ impl DateExpr {
     // -- $dateFromParts ------------------------------------------------
 
     fn eval_from_parts(&self, scope: &Scope<'_>) -> Result<Bson> {
+        let held = &mut Holding::default();
         let op = "$dateFromParts";
         let iso = self.get("isoWeekYear").is_some();
 
@@ -496,7 +502,8 @@ impl DateExpr {
         // the part is read; `bounds` is the range check of the parts that have
         // one (the second and the millisecond have none).
         let int = |name: &str, default: i64, bounds: Option<(i64, i64)>| -> Result<Option<i64>> {
-            match self.arg(name, scope)? {
+            // A number is all that is kept of it.
+            match self.arg(name, scope, &mut Holding::default())? {
                 Arg::Absent => Ok(Some(default)),
                 Arg::Null => Ok(None),
                 Arg::Val(v) => {
@@ -536,7 +543,7 @@ impl DateExpr {
                     .to_string(),
             );
         }
-        let Some(zone) = self.zone(scope)? else { return Ok(Bson::Null) };
+        let Some(zone) = self.zone(scope, held)? else { return Ok(Bson::Null) };
         let (y_name, a_name, b_name) =
             if iso { ("isoWeekYear", "isoWeek", "isoDayOfWeek") } else { ("year", "month", "day") };
         let Some(year) = int(y_name, 1970, None)? else { return Ok(Bson::Null) };
@@ -569,9 +576,10 @@ impl DateExpr {
     // -- $dateToParts --------------------------------------------------
 
     fn eval_to_parts(&self, scope: &Scope<'_>) -> Result<Bson> {
-        let date = self.arg("date", scope)?;
-        let Some(zone) = self.zone(scope)? else { return Ok(Bson::Null) };
-        let iso = match self.arg("iso8601", scope)? {
+        let held = &mut Holding::default();
+        let date = self.arg("date", scope, held)?;
+        let Some(zone) = self.zone(scope, held)? else { return Ok(Bson::Null) };
+        let iso = match self.arg("iso8601", scope, held)? {
             Arg::Absent => false,
             Arg::Null => return Ok(Bson::Null),
             Arg::Val(Bson::Boolean(b)) => b,
@@ -607,11 +615,12 @@ impl DateExpr {
     // -- $dateAdd, $dateSubtract ---------------------------------------
 
     fn eval_add(&self, scope: &Scope<'_>) -> Result<Bson> {
+        let held = &mut Holding::default();
         let op = self.kind.name();
-        let start = self.arg("startDate", scope)?;
-        let unit = self.arg("unit", scope)?;
-        let amount = self.arg("amount", scope)?;
-        let zone = self.zone_arg(scope)?;
+        let start = self.arg("startDate", scope, held)?;
+        let unit = self.arg("unit", scope, held)?;
+        let amount = self.arg("amount", scope, held)?;
+        let zone = self.zone_arg(scope, held)?;
         // Any null answers null before any type, unit or zone is judged: a null
         // zone is caught here, a null date, unit or amount by the pattern below.
         if zone.is_null() {
@@ -639,11 +648,12 @@ impl DateExpr {
     // -- $dateDiff -----------------------------------------------------
 
     fn eval_diff(&self, scope: &Scope<'_>) -> Result<Bson> {
+        let held = &mut Holding::default();
         let op = "$dateDiff";
-        let start = self.arg("startDate", scope)?;
-        let end = self.arg("endDate", scope)?;
-        let unit = self.arg("unit", scope)?;
-        let zone = self.zone_arg(scope)?;
+        let start = self.arg("startDate", scope, held)?;
+        let end = self.arg("endDate", scope, held)?;
+        let unit = self.arg("unit", scope, held)?;
+        let zone = self.zone_arg(scope, held)?;
         // A null zone is caught here, a null date or unit by the pattern below.
         if zone.is_null() {
             return Ok(Bson::Null);
@@ -655,7 +665,7 @@ impl DateExpr {
         let end = date_like(&end, "$dateDiff requires endDate to be convertible to a date")?;
         let unit = Unit::read(&unit, op)?;
         let Some(zone) = zone.into_zone()? else { return Ok(Bson::Null) };
-        let week_start = match self.arg("startOfWeek", scope)? {
+        let week_start = match self.arg("startOfWeek", scope, held)? {
             Arg::Val(v) if unit == Unit::Week => Some(read_week_day(&v, op)?),
             Arg::Null if unit == Unit::Week => return Ok(Bson::Null),
             _ => None,
@@ -667,11 +677,12 @@ impl DateExpr {
     // -- $dateTrunc ----------------------------------------------------
 
     fn eval_trunc(&self, scope: &Scope<'_>) -> Result<Bson> {
+        let held = &mut Holding::default();
         let op = "$dateTrunc";
-        let date = self.arg("date", scope)?;
-        let unit = self.arg("unit", scope)?;
-        let bin = self.arg("binSize", scope)?;
-        let zone = self.zone_arg(scope)?;
+        let date = self.arg("date", scope, held)?;
+        let unit = self.arg("unit", scope, held)?;
+        let bin = self.arg("binSize", scope, held)?;
+        let zone = self.zone_arg(scope, held)?;
         // A null `binSize` or zone is caught here, a null date or unit by the
         // pattern below.
         if bin.is_null() || zone.is_null() {
@@ -695,7 +706,7 @@ impl DateExpr {
             _ => 1,
         };
         let Some(zone) = zone.into_zone()? else { return Ok(Bson::Null) };
-        let week_start = match self.arg("startOfWeek", scope)? {
+        let week_start = match self.arg("startOfWeek", scope, held)? {
             Arg::Val(v) if unit == Unit::Week => read_week_day(&v, op)?,
             Arg::Null if unit == Unit::Week => return Ok(Bson::Null),
             _ => 0,

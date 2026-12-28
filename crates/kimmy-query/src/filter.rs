@@ -9,7 +9,9 @@ use bson::{Bson, Document};
 use kimmy_core::matching::{self, any_element};
 use kimmy_core::path::Walk;
 use kimmy_core::{Error, Result};
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::expr::{self, Expr, all_of, any_of};
 use crate::path;
@@ -1641,12 +1643,8 @@ fn item_holds(condition: &Condition, item: &Bson) -> Result<bool> {
         Condition::Bits { test, mask } => bits_holds(*test, *mask, item),
         // An element is a value: with nothing of the path below it, it is there.
         Condition::Exists(true) => true,
-        // `$elemMatch` reads the elements of the array it is given; the
-        // element alone is wrapped so that it is the one it tests.
-        Condition::ElemMatch(_) => {
-            let wrapped = Bson::Array(vec![item.clone()]);
-            condition_matches(condition, &Walk::single(&wrapped), &[])?
-        }
+        // The element is one member of the array that `$elemMatch` reads.
+        Condition::ElemMatch(inner) => elem_match_member(inner, item, &[])?,
         // Not about elements: `condition_position` does not ask.
         _ => false,
     })
@@ -1902,8 +1900,12 @@ fn condition_matches(
         }
 
         Condition::ElemMatch(inner) => {
+            // One of the arrays can lie inside another where a path was read in two ways, and
+            // so can the arrays a body inside this one finds in each: what is found out about
+            // one is kept until this condition is decided.
+            let _kept = values.forked.then(Searched::keep);
             any_of(values.values.iter().map(|(v, _)| *v), |v| match v {
-                Bson::Array(items) => any_of(items, |item| elem_match_member(inner, item, vars)),
+                Bson::Array(items) => elem_match_array(inner, v, items, vars),
                 _ => Ok(false),
             })?
         }
@@ -1924,6 +1926,91 @@ fn condition_matches(
             all_of(&[a.as_ref(), b.as_ref()], |c| condition_matches(c, values, vars))?
         }
     })
+}
+
+/// What the `$elemMatch` bodies have answered for the arrays they were asked about, while one is
+/// kept: by the address of the body and of the array, both borrowed for as long. An error is the
+/// reason of an [`Error::InvalidQuery`], the one kind that waits for the other members
+/// ([`Error::is_deferrable`]).
+///
+/// A path of digits can lead to an array and to one inside it, a body with such a path in it
+/// again to two inside each, and so on: the ways to an array are exponential in how many bodies
+/// are inside each other, and the bodies times the arrays are few.
+type Answers = HashMap<(usize, usize), std::result::Result<bool, String>>;
+
+thread_local! {
+    static SEARCHED: RefCell<Option<Answers>> = const { RefCell::new(None) };
+}
+
+/// Keeps what is found out about each array until it is dropped, if nothing around it does.
+struct Searched {
+    outermost: bool,
+}
+
+impl Searched {
+    fn keep() -> Self {
+        SEARCHED.with_borrow_mut(|kept| {
+            let outermost = kept.is_none();
+            kept.get_or_insert_default();
+            Searched { outermost }
+        })
+    }
+}
+
+impl Drop for Searched {
+    fn drop(&mut self) {
+        if self.outermost {
+            SEARCHED.set(None);
+        }
+    }
+}
+
+/// Whether a member of `array`, whose members are `items`, satisfies the body of an `$elemMatch`.
+fn elem_match_array(
+    inner: &Filter,
+    array: &Bson,
+    items: &[Bson],
+    vars: &[expr::Binding<'_>],
+) -> Result<bool> {
+    let key = (std::ptr::from_ref(inner).addr(), std::ptr::from_ref(array).addr());
+    let known = SEARCHED.with_borrow(|kept| kept.as_ref().map(|kept| kept.get(&key).cloned()));
+    if let Some(Some(answer)) = known {
+        return answer.map_err(Error::InvalidQuery);
+    }
+    let answer = any_of(items, |item| elem_match_member(inner, item, vars));
+    if known.is_some() {
+        let answer = match &answer {
+            Ok(held) => Ok(*held),
+            Err(Error::InvalidQuery(reason)) => Err(reason.clone()),
+            // The end of the request, and not an answer about this array.
+            Err(_) => return answer,
+        };
+        SEARCHED.with_borrow_mut(|kept| kept.get_or_insert_default().insert(key, answer));
+    }
+    answer
+}
+
+/// [`evaluate`] for a member of an array that is an array itself, which the document form of an
+/// `$elemMatch` reads as the document of its positions. That document is only made for what needs
+/// one whole; the rest reads the array where it is.
+fn evaluate_positions(
+    filter: &Filter,
+    members: &[Bson],
+    vars: &[expr::Binding<'_>],
+) -> Result<bool> {
+    match filter {
+        Filter::AlwaysTrue => Ok(true),
+        Filter::And(branches) => all_of(branches, |f| evaluate_positions(f, members, vars)),
+        Filter::Or(branches) => any_of(branches, |f| evaluate_positions(f, members, vars)),
+        Filter::Nor(branches) => Ok(!any_of(branches, |f| evaluate_positions(f, members, vars))?),
+        Filter::Field { path, conditions } => {
+            let values = path::read_positions(members, path);
+            all_of(conditions, |c| condition_matches(c, &values, vars))
+        }
+        Filter::Expr(_) | Filter::JsonSchema(_) | Filter::SampleRate(_) => {
+            evaluate(filter, &position_document(members), vars)
+        }
+    }
 }
 
 /// An array read as a document: `[a, b]` is `{"0": a, "1": b}`, what an `$elemMatch` on fields
@@ -2060,7 +2147,7 @@ fn elem_match_member(inner: &Filter, item: &Bson, vars: &[expr::Binding<'_>]) ->
         // The document form reads an array member as the document of its positions,
         // `{"0": first, "1": second, ...}` (q7s3f 18, 19, 332, 334, 335; q7s3g 143, 147), and
         // the empty body holds for it as for a document.
-        Bson::Array(members) => evaluate(inner, &position_document(members), vars),
+        Bson::Array(members) => evaluate_positions(inner, members, vars),
         // The empty body holds for a document or an array member and for no other (r0059).
         _ if matches!(inner, Filter::AlwaysTrue) => Ok(false),
         // A scalar member is tested by wrapping it so that `{$elemMatch: {$gt: 5}}` works on an

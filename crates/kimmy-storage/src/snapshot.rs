@@ -2438,7 +2438,7 @@ impl Engine {
         let mut out = Vec::new();
         for row in collections.iter()? {
             let (_, value) = row?;
-            let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+            let meta: CollectionMeta = crate::codec::from_row(value.value())?;
             out.push(CollectionState::from(meta));
         }
         Ok(out)
@@ -2500,7 +2500,7 @@ impl Engine {
             let mut live = std::collections::BTreeSet::new();
             for row in collections.iter()? {
                 let (_, value) = row?;
-                let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+                let meta: CollectionMeta = crate::codec::from_row(value.value())?;
                 if scope.is_none_or(|id| id == meta.id) {
                     live.insert(meta.id.0);
                 }

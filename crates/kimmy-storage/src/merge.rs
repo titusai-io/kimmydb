@@ -12,7 +12,8 @@
 //! # Chunks, and what a failure leaves
 //!
 //! The documents are written in transactions of at most
-//! [`Engine::multi_chunk_docs`], the way a `multi` update is: a failure aborts
+//! [`Engine::multi_chunk_docs`], or fewer whose index entries come to
+//! [`index::ENTRY_BYTES_ENDING_A_COMMIT`], the way a `multi` update is: a failure aborts
 //! the chunk it is in and leaves the earlier ones committed, published and
 //! replicating. Once one chunk has committed the request goes on waiting for
 //! the writer without a budget, and any failure after it is
@@ -99,7 +100,7 @@ pub struct SinkOutcome {
 }
 
 impl Engine {
-    /// Write `docs` into `coll` as `mode` says, in chunks of
+    /// Write `docs` into `coll` as `mode` says, in chunks of up to
     /// [`Engine::multi_chunk_docs`] documents; see the module documentation.
     pub fn write_documents(
         &self,
@@ -117,8 +118,7 @@ impl Engine {
         let mut outcome = SinkOutcome::default();
         let mut rest = docs.into_iter();
         loop {
-            let part: Vec<Document> = rest.by_ref().take(chunk).collect();
-            if part.is_empty() {
+            if rest.as_slice().is_empty() {
                 return Ok(outcome);
             }
             #[cfg(test)]
@@ -132,7 +132,7 @@ impl Engine {
             let _suspended = (outcome.commits > 0).then(kimmy_core::deadline::Deadline::suspend);
             let written = kimmy_core::deadline::check()
                 .map_err(|e| (StorageError::from(e), 0))
-                .and_then(|()| self.write_chunk(outcome.commits > 0, coll, part, mode));
+                .and_then(|()| self.write_chunk(outcome.commits > 0, coll, &mut rest, chunk, mode));
             match written {
                 Ok((counts, entries)) => {
                     outcome.counts.add(&counts);
@@ -310,14 +310,17 @@ impl Engine {
         refuse_duplicate_ids(docs)
     }
 
-    /// One transaction of [`Self::write_documents`]: the counts of the
+    /// One transaction of [`Self::write_documents`], which takes up to `chunk` documents
+    /// from `rest`, or fewer when they have added
+    /// [`index::ENTRY_BYTES_ENDING_A_COMMIT`] to the indexes: the counts of the
     /// decisions taken and the entries to publish. A failure comes with the
     /// number of documents whose commit is in doubt, as in `modify_chunk`.
     fn write_chunk(
         &self,
         continuing: bool,
         coll: &CollectionMeta,
-        part: Vec<Document>,
+        rest: &mut std::vec::IntoIter<Document>,
+        chunk: usize,
         mode: SinkMode,
     ) -> std::result::Result<(SinkCounts, Vec<OplogEntry>), (StorageError, u64)> {
         fn none(e: impl Into<StorageError>) -> (StorageError, u64) {
@@ -331,11 +334,14 @@ impl Engine {
         .map_err(none)?;
 
         let mut counts = SinkCounts::default();
-        let mut entries = Vec::with_capacity(part.len());
-        for doc in part {
+        let mut entries = Vec::with_capacity(rest.len().min(chunk));
+        for doc in rest.take(chunk) {
             if let Err(e) = self.write_one(&txn, coll, doc, mode, &mut counts, &mut entries) {
                 txn.abort().map_err(none)?;
                 return Err(none(e));
+            }
+            if txn.entry_bytes() >= index::ENTRY_BYTES_ENDING_A_COMMIT {
+                break;
             }
         }
         if entries.is_empty() {

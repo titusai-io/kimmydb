@@ -169,7 +169,7 @@ fn routes(state: SharedState, limits: RequestLimits) -> Router {
         .layer(axum::middleware::from_fn_with_state(limits, crate::limits::enforce_timeout));
     Router::new()
         .merge(timed)
-        .merge(streaming_routes())
+        .merge(streaming_routes().layer(axum::Extension(limits)))
         // Over the whole REST table, timed and streaming alike, and applied
         // here rather than in `router_with_limits` so that `/mcp` — merged
         // there, afterwards — stays outside it: MCP is a separate transport

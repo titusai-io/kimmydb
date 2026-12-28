@@ -10,9 +10,11 @@ use kimmy_core::{Error, Result};
 use super::docops::{merge_objects_within, set_field_within};
 use super::sizes::{ArrayBudget, bson_bytes, check_array_within};
 use super::{
-    Expr, MAX_ARRAY_BYTES, Scope, array_to_object_within, concat_arrays_within, eval_object,
-    merge_budget, merge_into, object_to_array_within, range_bytes, range_within, split_within,
+    Expr, Holding, MAX_ARRAY_BYTES, Scope, array_to_object_within, concat_arrays_within,
+    eval_object, merge_budget, merge_into, object_to_array_within, range_bytes, range_within,
+    split_within,
 };
+use crate::budget::ExpressionMemory;
 
 fn ev(expr: Document, d: &Document) -> Result<Bson> {
     Expr::parse(&Bson::Document(expr))?.eval(d)
@@ -184,13 +186,13 @@ fn split_counts_the_pieces_as_it_cuts_them() {
 #[test]
 fn object_to_array_counts_each_pair_before_it_builds_it() {
     let fields = doc! {"a": 1, "bb": "x", "c": {"d": [1, 2]}};
-    let Bson::Array(pairs) = object_to_array_within(&fields, usize::MAX).unwrap() else {
+    let Bson::Array(pairs) = object_to_array_within(fields.clone(), usize::MAX).unwrap() else {
         panic!("an array")
     };
     let size = bson_bytes(&Bson::Array(pairs.clone()));
     assert_eq!(pairs.len(), 3);
-    assert!(object_to_array_within(&fields, size).is_ok());
-    let (bytes, max, text) = refusal(object_to_array_within(&fields, size - 1));
+    assert!(object_to_array_within(fields.clone(), size).is_ok());
+    let (bytes, max, text) = refusal(object_to_array_within(fields.clone(), size - 1));
     assert_eq!((bytes, max), (size, size - 1));
     assert!(text.starts_with("the array $objectToArray builds is "), "{text}");
     // A document of small fields becomes an array several times its size.
@@ -199,7 +201,7 @@ fn object_to_array_counts_each_pair_before_it_builds_it() {
 }
 
 fn size_of_pairs(fields: &Document) -> usize {
-    let Bson::Array(pairs) = object_to_array_within(fields, usize::MAX).unwrap() else {
+    let Bson::Array(pairs) = object_to_array_within(fields.clone(), usize::MAX).unwrap() else {
         panic!("an array")
     };
     bson_bytes(&Bson::Array(pairs))
@@ -353,6 +355,16 @@ fn doubling(body: Document, steps: i32) -> Result<Bson> {
 /// not gigabytes (the reference shares the copies; this server cannot).
 fn doubling_is_refused_at_16_mib(body: Document) {
     assert!(matches!(doubling(body.clone(), 12).unwrap(), Bson::Document(_)));
+    // Two fields to a document make some seventy bytes in memory of each of BSON: with half a
+    // gigabyte that is what ends it, long before the 16 MiB.
+    {
+        let _memory = ExpressionMemory::new(512 << 20).scope();
+        let (bytes, max, text) = refusal(doubling(body.clone(), 30));
+        assert_eq!(max, 512 << 20);
+        assert!(bytes > max && bytes < 2 * max, "{bytes}");
+        assert!(text.contains("aggregate.expression_memory_bytes"), "{text}");
+    }
+    let _memory = ExpressionMemory::new(16 << 30).scope();
     let (bytes, max, text) = refusal(doubling(body, 30));
     assert_eq!(max, MAX_ARRAY_BYTES);
     assert!(bytes > MAX_ARRAY_BYTES && bytes < 2 * MAX_ARRAY_BYTES + 1024, "{bytes}");
@@ -377,6 +389,10 @@ fn a_reduce_that_doubles_with_set_field_stops_at_16_mib() {
     );
 }
 
+fn merged_within(args: &[Bson], max: usize) -> kimmy_core::Result<Bson> {
+    merge_objects_within(&mut args.to_vec(), &mut Holding::default(), max)
+}
+
 #[test]
 fn merge_objects_counts_a_replaced_key_once() {
     // Each argument sets `a` to 100 bytes. A thousand of them leave a document of
@@ -384,21 +400,21 @@ fn merge_objects_counts_a_replaced_key_once() {
     let one = doc! {"a": "x".repeat(100)};
     let size = bson_bytes(&Bson::Document(one.clone()));
     let many = vec![Bson::Document(one.clone()); 1000];
-    assert_eq!(merge_objects_within(&many, size).unwrap(), Bson::Document(one.clone()));
-    let (bytes, max, text) = refusal(merge_objects_within(&many, size - 1));
+    assert_eq!(merged_within(&many, size).unwrap(), Bson::Document(one.clone()));
+    let (bytes, max, text) = refusal(merged_within(&many, size - 1));
     assert_eq!((bytes, max), (size, size - 1));
     assert!(text.starts_with("the document $mergeObjects builds is "), "{text}");
     // A shorter value for the same key makes room: the old one is taken off.
     let args = [Bson::Document(one), Bson::Document(doc! {"a": "y"}), Bson::Null];
-    assert_eq!(merge_objects_within(&args, size).unwrap(), Bson::Document(doc! {"a": "y"}));
+    assert_eq!(merged_within(&args, size).unwrap(), Bson::Document(doc! {"a": "y"}));
     // Distinct keys add up, and the refusal comes at the field that passes.
     let args: Vec<Bson> = (0..50).map(|i| Bson::Document(doc! {format!("k{i:02}"): 1})).collect();
-    let all = bson_bytes(&merge_objects_within(&args, usize::MAX).unwrap());
-    assert!(merge_objects_within(&args, all).is_ok());
-    let (bytes, _, _) = refusal(merge_objects_within(&args, all - 1));
+    let all = bson_bytes(&merged_within(&args, usize::MAX).unwrap());
+    assert!(merged_within(&args, all).is_ok());
+    let (bytes, _, _) = refusal(merged_within(&args, all - 1));
     assert_eq!(bytes, all);
     // A value that is not a document is the type error, in argument order.
-    let err = merge_objects_within(&[Bson::Int32(1)], 5).unwrap_err();
+    let err = merged_within(&[Bson::Int32(1)], 5).unwrap_err();
     assert!(matches!(err, Error::InvalidQuery(_)), "{err:?}");
 }
 
@@ -406,31 +422,23 @@ fn merge_objects_counts_a_replaced_key_once() {
 fn set_field_counts_the_document_it_leaves() {
     let input = doc! {"a": "x".repeat(50), "b": 1};
     let size = bson_bytes(&Bson::Document(input.clone()));
+    let set = |field: &str, value: Option<Bson>, max: usize| {
+        set_field_within(input.clone(), field, || Ok(value), max)
+    };
     // Replacing a field with one of the same size leaves the size as it was.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", Some(text_of(50)), size).unwrap();
-    assert_eq!(doc, input);
+    assert_eq!(set("a", Some(text_of(50)), size).unwrap(), Bson::Document(input.clone()));
     // A new field is counted on top.
     let extra = 2 + 1 + 4;
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "c", Some(Bson::Int32(1)), size + extra).unwrap();
-    assert_eq!(doc.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
-    let mut doc = input.clone();
-    let err = set_field_within(&mut doc, "c", Some(Bson::Int32(1)), size + extra - 1);
-    let (bytes, max, text) = refusal(err.map(|()| Bson::Null));
+    let made = set("c", Some(Bson::Int32(1)), size + extra).unwrap();
+    assert_eq!(made.as_document().unwrap().keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+    let (bytes, max, text) = refusal(set("c", Some(Bson::Int32(1)), size + extra - 1));
     assert_eq!((bytes, max), (size + extra, size + extra - 1));
     assert!(text.starts_with("the document $setField builds is "), "{text}");
-    // The refusal came before the store.
-    assert_eq!(doc, input);
     // A value that grows an existing field is counted for the difference.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", Some(text_of(60)), size + 10).unwrap();
-    let mut doc = input.clone();
-    assert!(set_field_within(&mut doc, "a", Some(text_of(61)), size + 10).is_err());
+    set("a", Some(text_of(60)), size + 10).unwrap();
+    assert!(set("a", Some(text_of(61)), size + 10).is_err());
     // A missing value removes the field, whatever the limit.
-    let mut doc = input.clone();
-    set_field_within(&mut doc, "a", None, 5).unwrap();
-    assert_eq!(doc, doc! {"b": 1});
+    assert_eq!(set("a", None, 5).unwrap(), Bson::Document(doc! {"b": 1}));
 }
 
 #[test]

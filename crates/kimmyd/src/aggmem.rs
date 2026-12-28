@@ -225,6 +225,39 @@ impl Resolved {
     }
 }
 
+/// What the expressions, filters and sort keys of all requests may have in hand together, and
+/// where the figure came from (ADR-314).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpressionBytes {
+    pub bytes: usize,
+    pub source: Source,
+}
+
+impl ExpressionBytes {
+    /// The startup line.
+    pub fn describe(&self) -> String {
+        format!(
+            "memory of the values in hand of expressions: {} bytes ({})",
+            self.bytes, self.source
+        )
+    }
+}
+
+/// Resolve the memory of expressions: as set, or a quarter of the memory the process runs under.
+///
+/// A quarter, because what is counted is not all there is: the documents that are read, and one
+/// copy of a part of each, are beside it. Two requests that take all they can then leave a member
+/// a half for those, and for what it holds without them.
+pub fn resolve_expressions(set: Option<usize>, memory: &Memory) -> ExpressionBytes {
+    match set {
+        Some(bytes) => ExpressionBytes { bytes, source: Source::Explicit },
+        None => ExpressionBytes {
+            bytes: usize::try_from(memory.bytes / 4).unwrap_or(usize::MAX).max(MIN_LIMIT_BYTES),
+            source: Source::Derived(memory.clone()),
+        },
+    }
+}
+
 /// Resolve the limit and the pool from what the operator set (`None` is unset) and the memory
 /// the process runs under. The pool is a tenth of it (at least [`MIN_DERIVED_POOL_BYTES`])
 /// and a request may hold half the pool (at least [`MIN_LIMIT_BYTES`], at most the pool).
@@ -316,6 +349,21 @@ mod tests {
         assert_eq!(r.limit_source, Source::Derived(memory));
         assert!(r.describe().contains("the cgroup memory limit in /sys/fs/cgroup/memory.max"));
         assert!(r.describe().contains("214748364"), "{}", r.describe());
+    }
+
+    #[test]
+    fn expressions_get_a_quarter_of_the_memory_and_an_explicit_figure_wins() {
+        let machine = Machine::with_ram(32);
+        machine.file(SELF_CGROUP, "0::/\n").file("sys/fs/cgroup/memory.max", "2147483648\n");
+        let memory = machine.detect();
+        let r = resolve_expressions(None, &memory);
+        assert_eq!(r.bytes, 512 << 20);
+        assert!(r.describe().contains("the cgroup memory limit in /sys/fs/cgroup/memory.max"));
+        assert!(r.describe().contains("536870912"), "{}", r.describe());
+        let set = resolve_expressions(Some(5 << 20), &memory);
+        assert_eq!(set, ExpressionBytes { bytes: 5 << 20, source: Source::Explicit });
+        let ram = resolve_expressions(None, &Machine::with_ram(8).detect());
+        assert_eq!(ram.bytes, 2 << 30);
     }
 
     #[test]

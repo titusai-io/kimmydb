@@ -18,8 +18,8 @@ use bson::{Bson, Document};
 use kimmy_core::{Error, Result};
 
 use super::{
-    Declared, DocBudget, Expr, MAX_ARRAY_BYTES, Op, Scope, bson_bytes, field_path, truthy,
-    value_path,
+    Declared, DocBudget, DocInHand, Expr, Holding, MAX_ARRAY_BYTES, Op, Scope, bson_bytes,
+    field_path, truthy,
 };
 
 /// A document or type operator.
@@ -151,7 +151,8 @@ impl DocExpr {
             DocExpr::GetField { field, input } => Ok(match input {
                 None => scope.root().get(field).cloned(),
                 Some(i) => match eval_opt(i, scope)? {
-                    Some(Bson::Document(d)) => d.get(field).cloned(),
+                    // The document is a copy: the field is taken out of it.
+                    Some(Bson::Document(mut d)) => d.remove(field),
                     // Null answers null.
                     Some(v) if nullish(&v) => Some(Bson::Null),
                     // A missing input and one that is not a document are missing.
@@ -160,7 +161,7 @@ impl DocExpr {
             }),
             DocExpr::SetField { field, input, value } => {
                 let op = if value.is_some() { "$setField" } else { "$unsetField" };
-                let mut doc = match eval_opt(input, scope)? {
+                let doc = match eval_opt(input, scope)? {
                     None => return Ok(Some(Bson::Null)),
                     Some(v) if nullish(&v) => return Ok(Some(Bson::Null)),
                     Some(Bson::Document(d)) => d,
@@ -171,37 +172,40 @@ impl DocExpr {
                         )));
                     }
                 };
-                let value = match value {
-                    Some(v) => eval_opt(v, scope)?,
-                    None => None,
-                };
-                set_field_within(&mut doc, field, value, MAX_ARRAY_BYTES)?;
-                Ok(Some(Bson::Document(doc)))
+                match value {
+                    Some(v) => set_field_within(doc, field, || eval_opt(v, scope), MAX_ARRAY_BYTES)
+                        .map(Some),
+                    None => {
+                        let mut doc = doc;
+                        doc.remove(field);
+                        Ok(Some(Bson::Document(doc)))
+                    }
+                }
             }
         }
     }
 }
 
-/// Set `field` of `doc` to `value`, or remove it when `value` is missing. A new
-/// field goes last; an existing one keeps its place. The document `doc` becomes is
-/// counted before the value is stored, and refused when it passes `max` bytes.
+/// `doc` with `field` set to what `value` answers, or without it when that is missing. A new
+/// field goes last; an existing one keeps its place. The document is counted while the value is
+/// worked out, and with it before the value is stored, and refused when it passes `max` bytes.
 pub(super) fn set_field_within(
-    doc: &mut Document,
+    mut doc: Document,
     field: &str,
-    value: Option<Bson>,
+    value: impl FnOnce() -> Result<Option<Bson>>,
     max: usize,
-) -> Result<()> {
-    match value {
+) -> Result<Bson> {
+    let mut budget = DocInHand::of("the document $setField builds", max, &doc)?;
+    match value()? {
         Some(v) => {
-            let mut budget = DocBudget::of_document("the document $setField builds", max, doc)?;
-            budget.set(field, doc.get(field).map(bson_bytes), &v)?;
+            budget.set(&doc, field, &v)?;
             doc.insert(field, v);
         }
         None => {
             doc.remove(field);
         }
     }
-    Ok(())
+    budget.done(doc)
 }
 
 /// The field name of `$getField`, `$setField` or `$unsetField`, which must be a
@@ -244,12 +248,6 @@ fn constant_field(op: &str, raw: &Bson, declared: &mut Declared) -> Result<Strin
 pub(super) fn eval_opt(expr: &Expr, scope: &Scope<'_>) -> Result<Option<Bson>> {
     match expr {
         Expr::Field(p) => Ok(field_path(scope.root(), p)),
-        Expr::Var { name, path: Some(p) } if name != "REMOVE" => {
-            // Read through the ordinary evaluation for the variable, then walk
-            // the path, so that an unbound name fails as it does there.
-            let whole = Expr::Var { name: name.clone(), path: None }.eval_in(scope)?;
-            Ok(value_path(&whole, p))
-        }
         Expr::Doc(d) => d.eval_opt(scope),
         Expr::Op(Op::Cond, args) => match args.as_slice() {
             [cond, then, otherwise] => {
@@ -283,12 +281,24 @@ pub(super) fn eval_opt(expr: &Expr, scope: &Scope<'_>) -> Result<Option<Bson>> {
 /// place. Anything else is refused. `budget` counts `into` as it grows, and
 /// refuses a field before it is copied when the document would pass the limit.
 pub(crate) fn merge_into(into: &mut Document, budget: &mut DocBudget, value: &Bson) -> Result<()> {
+    merge_counted(into, value, |into, k, v| {
+        budget.set(k, into.get(k).map(bson_bytes), v)?;
+        budget.account_held(into.len(), k, into.get(k), v);
+        Ok(())
+    })
+}
+
+/// [`merge_into`], each field given to `count` before it is copied.
+fn merge_counted(
+    into: &mut Document,
+    value: &Bson,
+    mut count: impl FnMut(&Document, &str, &Bson) -> Result<()>,
+) -> Result<()> {
     match value {
         v if nullish(v) => Ok(()),
         Bson::Document(d) => {
             for (k, v) in d {
-                budget.set(k, into.get(k).map(bson_bytes), v)?;
-                budget.account_held(into.len(), k, into.get(k), v);
+                count(into, k, v)?;
                 into.insert(k.clone(), v.clone());
             }
             Ok(())
@@ -302,21 +312,36 @@ pub(crate) fn merge_into(into: &mut Document, budget: &mut DocBudget, value: &Bs
 
 /// The budget of the document `$mergeObjects` builds, empty.
 pub(crate) fn merge_budget(max: usize) -> DocBudget {
-    DocBudget::new("the document $mergeObjects builds", max)
+    DocBudget::new(MERGED, max)
 }
 
-pub(super) fn merge_objects(args: &[Bson]) -> Result<Bson> {
-    merge_objects_within(args, MAX_ARRAY_BYTES)
+const MERGED: &str = "the document $mergeObjects builds";
+
+/// `$mergeObjects` of the values of its operands, which `held` counts.
+pub(super) fn merge_objects(args: &mut [Bson], held: &mut Holding) -> Result<Bson> {
+    merge_objects_within(args, held, MAX_ARRAY_BYTES)
 }
 
-/// [`merge_objects`] within `max` bytes.
-pub(super) fn merge_objects_within(args: &[Bson], max: usize) -> Result<Bson> {
-    let mut out = Document::new();
-    let mut budget = merge_budget(max);
-    for a in args {
-        merge_into(&mut out, &mut budget, a)?;
+/// [`merge_objects`] within `max` bytes. The first document is the operator's own already, so the
+/// others are merged into it, and there is no second copy of it.
+pub(super) fn merge_objects_within(
+    args: &mut [Bson],
+    held: &mut Holding,
+    max: usize,
+) -> Result<Bson> {
+    let first = args.iter().position(|a| !nullish(a)).unwrap_or(0);
+    let (mut out, mut budget, rest) = match args.get_mut(first) {
+        Some(Bson::Document(doc)) => {
+            let doc = std::mem::take(doc);
+            let budget = DocInHand::of_operand(MERGED, max, &doc, held)?;
+            (doc, budget, first + 1)
+        }
+        _ => (Document::new(), DocInHand::new(MERGED, max), 0),
+    };
+    for a in &args[rest..] {
+        merge_counted(&mut out, a, |into, k, v| budget.set(into, k, v))?;
     }
-    Ok(Bson::Document(out))
+    budget.done(out)
 }
 
 pub(super) fn is_number(arg: &Bson) -> Bson {

@@ -92,6 +92,10 @@ fn seed_from(filter: &Filter, out: &mut Document, claimed: &mut Vec<String>) -> 
                 ));
             }
             for value in conditions.iter().filter_map(pinned) {
+                // Every name of the path becomes a document of the seed.
+                kimmy_core::limits::check_path_names(path).map_err(|why| {
+                    format!("cannot infer the fields an upsert seeds from the filter: {why}")
+                })?;
                 for taken in claimed.iter() {
                     let inside = |outer: &str, inner: &str| {
                         inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'))

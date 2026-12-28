@@ -3,12 +3,14 @@
 
 use bson::{Bson, Document};
 use kimmy_core::cmp::canonical_cmp;
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::aggregate::{self, Limits};
 use crate::budget::{Lease, held_bytes, held_bytes_bson};
+use crate::expr::Holding;
 use crate::filter::{self, ArrayPosition, Filter};
 use crate::path;
 use crate::update::Update;
@@ -54,6 +56,7 @@ pub fn parse_sort(doc: &Document) -> Result<Vec<SortKey>> {
                     "sort direction for {path:?} must be 1 or -1"
                 )));
             };
+            check_path_names(path).map_err(|why| Error::InvalidQuery(format!("sort: {why}")))?;
             Ok(SortKey::new(path.clone(), descending))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -89,10 +92,11 @@ pub fn direction_of(direction: &Bson) -> Option<bool> {
 /// keys eagerly with [`sort_keys`], and this is for the ones that do not (and for the tests'
 /// oracle).
 pub fn compare(keys: &[SortKey], a: &Document, b: &Document) -> Ordering {
-    let va = sort_vector(keys, a, path::OnAmbiguous::Ignore, false)
-        .unwrap_or_else(|_| vec![Bson::Null; keys.len()]);
-    let vb = sort_vector(keys, b, path::OnAmbiguous::Ignore, false)
-        .unwrap_or_else(|_| vec![Bson::Null; keys.len()]);
+    let vector = |doc| {
+        sort_vector(keys, doc, path::OnAmbiguous::Ignore, false, None)
+            .unwrap_or_else(|_| vec![Bson::Null; keys.len()])
+    };
+    let (va, vb) = (vector(a), vector(b));
     compare_keys(keys, &va, &vb)
 }
 
@@ -112,7 +116,16 @@ pub fn compare(keys: &[SortKey], a: &Document, b: &Document) -> Ordering {
 /// refuses whenever the reference does. A position past the end of the array never refuses
 /// (q7s3j 157-186).
 pub fn sort_keys(keys: &[SortKey], doc: &Document) -> Result<Vec<Bson>> {
-    sort_vector(keys, doc, path::OnAmbiguous::Error, true)
+    sort_vector(keys, doc, path::OnAmbiguous::Error, true, Some(&mut Holding::default()))
+}
+
+/// [`sort_keys`] of a document that will be compared by [`compare`], which takes the keys of two
+/// documents again each time and cannot be refused: there has to be the memory for both now.
+pub fn check_comparable(keys: &[SortKey], doc: &Document) -> Result<()> {
+    let mut held = Holding::default();
+    let sort = sort_vector(keys, doc, path::OnAmbiguous::Error, true, Some(&mut held))?;
+    held.hold_read(&sort)?;
+    held.hold_read(&sort)
 }
 
 /// The values a document sorts by, one per key: each key's own value ([`key_value`]) unless two
@@ -130,9 +143,20 @@ fn sort_vector(
     doc: &Document,
     on_ambiguous: path::OnAmbiguous,
     refuse: bool,
+    mut held: Option<&mut Holding>,
 ) -> Result<Vec<Bson>> {
-    let own: Vec<Bson> =
-        keys.iter().map(|key| key_value(doc, key, on_ambiguous)).collect::<Result<_>>()?;
+    let mut own: Vec<Bson> = Vec::with_capacity(keys.len());
+    // Each key holds a copy of its value, and a document of documents has a field at each level
+    // that holds most of it: a key for each would be a hundred copies of the document.
+    for (n, key) in keys.iter().enumerate() {
+        let value = key_value(doc, key, on_ambiguous)?;
+        if n + 1 < keys.len()
+            && let Some(held) = held.as_deref_mut()
+        {
+            held.hold_read(std::slice::from_ref(&value))?;
+        }
+        own.push(value);
+    }
     if keys.len() < 2 || keys.iter().any(|key| key.whole) {
         return Ok(own);
     }
@@ -147,17 +171,16 @@ fn sort_vector(
             whole: false,
         })
         .collect();
-    match walk_tuples(states, keys.len()) {
+    let mut walk = Walk { keys, least: None, coupled: false };
+    match walk_tuples(states, &mut walk) {
         Err(Parallel) if refuse => {
             Err(Error::InvalidQuery("cannot sort with keys that are parallel arrays".into()))
         }
         Err(Parallel) => Ok(own),
-        Ok(walk) if walk.coupled => Ok(walk
-            .tuples
-            .into_iter()
-            .min_by(|a, b| compare_keys(keys, a, b))
-            .expect("a walk yields a tuple")),
-        Ok(_) => Ok(own),
+        Ok(()) if walk.coupled => {
+            Ok(walk.least.expect("a walk yields a tuple").into_iter().cloned().collect())
+        }
+        Ok(()) => Ok(own),
     }
 }
 
@@ -209,11 +232,36 @@ struct PathState<'d, 's> {
 /// Two keys met different arrays.
 struct Parallel;
 
-struct Walk {
-    /// Every tuple of the document, one value per key.
-    tuples: Vec<Vec<Bson>>,
+struct Walk<'k, 'd> {
+    keys: &'k [SortKey],
+    /// The tuple that sorts first of those met so far, one value of the document per key, and
+    /// the first of those that tie. There is a tuple for each element of the array the keys read
+    /// together, and each holds the values of the keys beside it too: they are not copied, or a
+    /// large field beside a long array would take the memory of the node.
+    least: Option<Vec<&'d Bson>>,
     /// Two keys expanded one array together.
     coupled: bool,
+}
+
+impl<'d> Walk<'_, 'd> {
+    fn meet(&mut self, tuple: Vec<&'d Bson>) {
+        let before = |least: &[&Bson]| {
+            for ((key, new), held) in self.keys.iter().zip(&tuple).zip(least) {
+                // The value of a key that is not in the array is one value in every tuple.
+                if std::ptr::eq(*new, *held) {
+                    continue;
+                }
+                let ordering = sort_cmp(new, held);
+                if ordering != Ordering::Equal {
+                    return (ordering == Ordering::Less) != key.descending;
+                }
+            }
+            false
+        };
+        if self.least.as_deref().is_none_or(before) {
+            self.least = Some(tuple);
+        }
+    }
 }
 
 impl<'d, 's> PathState<'d, 's> {
@@ -291,10 +339,10 @@ impl<'d, 's> PathState<'d, 's> {
 /// meet **one** array are expanded together, element by element, and the walk goes on inside each
 /// element with what is left of them: arrays in different elements are not parallel
 /// (q7s4k (b) to (g)).
-fn walk_tuples(
-    mut states: Vec<PathState<'_, '_>>,
-    width: usize,
-) -> std::result::Result<Walk, Parallel> {
+fn walk_tuples<'d>(
+    mut states: Vec<PathState<'d, '_>>,
+    walk: &mut Walk<'_, 'd>,
+) -> std::result::Result<(), Parallel> {
     for state in &mut states {
         state.descend();
     }
@@ -309,15 +357,17 @@ fn walk_tuples(
         }
     }
     let (Some(array), Some(Bson::Array(items))) = (met, met) else {
-        let mut tuple = vec![Bson::Null; width];
+        static EMPTY: std::sync::LazyLock<Bson> = std::sync::LazyLock::new(empty_array_key);
+        let mut tuple = vec![&Bson::Null; walk.keys.len()];
         for state in &states {
             tuple[state.idx] = match state.node {
-                Node::Missing => Bson::Null,
-                Node::Empty => empty_array_key(),
-                Node::At(value) => value.clone(),
+                Node::Missing => &Bson::Null,
+                Node::Empty => &EMPTY,
+                Node::At(value) => value,
             };
         }
-        return Ok(Walk { tuples: vec![tuple], coupled: false });
+        walk.meet(tuple);
+        return Ok(());
     };
     let on: Vec<usize> = (0..states.len())
         .filter(|&at| states[at].array().is_some_and(|other| std::ptr::eq(other, array)))
@@ -325,7 +375,7 @@ fn walk_tuples(
     let expanding = on.iter().any(|&at| states[at].expands());
     let elements: Vec<Option<&Bson>> =
         if expanding && !items.is_empty() { items.iter().map(Some).collect() } else { vec![None] };
-    let mut walk = Walk { tuples: Vec::new(), coupled: expanding && on.len() >= 2 };
+    walk.coupled |= expanding && on.len() >= 2;
     for element in elements {
         let next: Vec<PathState<'_, '_>> = states
             .iter()
@@ -336,11 +386,9 @@ fn walk_tuples(
                 },
             )
             .collect();
-        let inner = walk_tuples(next, width)?;
-        walk.coupled |= inner.coupled;
-        walk.tuples.extend(inner.tuples);
+        walk_tuples(next, walk)?;
     }
-    Ok(walk)
+    Ok(())
 }
 
 /// The value one key sorts a document by: [`sort_value`], or the whole `_id` for a key marked
@@ -363,11 +411,14 @@ fn key_value(doc: &Document, key: &SortKey, on_ambiguous: path::OnAmbiguous) -> 
 /// stage's only. One function serves `$sortArray` and `$push`, and both are recorded: q7s4p 1 to
 /// 16 (an empty array, `null` and a missing key, and nested empties, both directions; the ties
 /// keep their input order, as the stable sorts with a reversed comparison do).
-pub fn element_sort_keys(keys: &[SortKey], doc: &Document) -> Vec<Bson> {
+///
+/// The values are the element's own and not copies, which many keys into one large value would
+/// be many of.
+pub fn element_sort_keys<'a>(keys: &[SortKey], doc: &'a Document) -> Vec<&'a Bson> {
     keys.iter().map(|key| element_sort_value(doc, &key.path)).collect()
 }
 
-fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
+fn element_sort_value<'a>(doc: &'a Document, field_path: &str) -> &'a Bson {
     let mut segments = field_path.split('.');
     let mut current: Option<&Bson> = segments.next().and_then(|first| doc.get(first));
     for segment in segments {
@@ -379,10 +430,7 @@ fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
             _ => None,
         };
     }
-    match current {
-        None => Bson::Null,
-        Some(value) => value.clone(),
-    }
+    current.unwrap_or(&Bson::Null)
 }
 
 /// [`compare`], over values already taken by [`sort_keys`].
@@ -391,10 +439,10 @@ fn element_sort_value(doc: &Document, field_path: &str) -> Bson {
 /// key in turn, reversed where the key is descending, `Equal` when every key
 /// agrees. A vector shorter than `keys` — which nothing this crate produces
 /// can be — compares as though the missing keys were absent from both sides.
-pub fn compare_keys(keys: &[SortKey], a: &[Bson], b: &[Bson]) -> Ordering {
+pub fn compare_keys<T: std::borrow::Borrow<Bson>>(keys: &[SortKey], a: &[T], b: &[T]) -> Ordering {
     for (i, key) in keys.iter().enumerate() {
         let (Some(va), Some(vb)) = (a.get(i), b.get(i)) else { break };
-        let ordering = sort_cmp(va, vb);
+        let ordering = sort_cmp(va.borrow(), vb.borrow());
         if ordering != Ordering::Equal {
             return if key.descending { ordering.reverse() } else { ordering };
         }
@@ -557,14 +605,14 @@ fn sort_keyed(
     for doc in docs {
         ticker.tick()?;
         let refuse = matches!(on_ambiguous, path::OnAmbiguous::Error);
-        let sort = sort_vector(keys, &doc, on_ambiguous, refuse)?;
+        let sort = sort_vector(keys, &doc, on_ambiguous, refuse, Some(&mut Holding::default()))?;
         if let Some(held) = held.as_deref_mut() {
             held.charge(keys_bytes(&sort))?;
         }
         keyed.push((sort, doc));
     }
-    sort_runs(keys, &mut keyed)?;
-    Ok(merge_runs(keys, keyed, SORT_RUN)?.into_iter().map(|(_, doc)| doc).collect())
+    let sorted = sort_by_until_deadline(keyed, |a, b| compare_keys(keys, &a.0, &b.0))?;
+    Ok(sorted.into_iter().map(|(_, doc)| doc).collect())
 }
 
 /// What the sort keys of one document are charged: the vector and the values in it.
@@ -573,27 +621,43 @@ fn keys_bytes(sort: &[Bson]) -> usize {
         .fold(std::mem::size_of::<Vec<Bson>>(), |sum, key| sum.saturating_add(held_bytes_bson(key)))
 }
 
-/// Sort `keyed` in runs of [`SORT_RUN`], a look at the clock before each.
-fn sort_runs(keys: &[SortKey], keyed: &mut [(Vec<Bson>, Document)]) -> Result<()> {
-    for run in keyed.chunks_mut(SORT_RUN) {
+/// Sort `items` by `order`, stably, as the standard sort does, and stop with
+/// `Err(DeadlineExceeded)` once this thread's deadline has passed: in runs of [`SORT_RUN`], a
+/// look at the clock before each, and then the runs merged ([`merge_runs`]). For whatever is as
+/// long as a stage's input.
+pub fn sort_by_until_deadline<T>(
+    mut items: Vec<T>,
+    order: impl Fn(&T, &T) -> Ordering,
+) -> Result<Vec<T>> {
+    sort_runs(&mut items, &order)?;
+    merge_runs(items, SORT_RUN, order)
+}
+
+/// Sort `items` in runs of [`SORT_RUN`], a look at the clock before each.
+fn sort_runs<T>(items: &mut [T], order: impl Fn(&T, &T) -> Ordering) -> Result<()> {
+    for run in items.chunks_mut(SORT_RUN) {
         kimmy_core::deadline::check()?;
-        run.sort_by(|a, b| compare_keys(keys, &a.0, &b.0));
+        run.sort_by(&order);
     }
     Ok(())
 }
 
-/// Merge the sorted runs of `width` documents that `keyed` is made of, pairwise and
-/// stably, until it is one run; a tick per document merged.
-fn merge_runs(
-    keys: &[SortKey],
-    mut keyed: Vec<(Vec<Bson>, Document)>,
+/// Merge the sorted runs of `width` items that `items` is made of, pairwise and stably, until
+/// it is one run; a tick per item merged. Runs that follow one another in order already (an
+/// input that arrived sorted) are one run as they are.
+fn merge_runs<T>(
+    mut items: Vec<T>,
     mut width: usize,
-) -> Result<Vec<(Vec<Bson>, Document)>> {
+    order: impl Fn(&T, &T) -> Ordering,
+) -> Result<Vec<T>> {
     let mut ticker = kimmy_core::deadline::Ticker::new();
-    let total = keyed.len();
+    let total = items.len();
+    if (width..total).step_by(width).all(|at| order(&items[at - 1], &items[at]).is_le()) {
+        return Ok(items);
+    }
     while width < total {
         let mut merged = Vec::with_capacity(total);
-        let mut rest = keyed.into_iter();
+        let mut rest = items.into_iter();
         loop {
             let left: Vec<_> = rest.by_ref().take(width).collect();
             if left.is_empty() {
@@ -604,9 +668,9 @@ fn merge_runs(
             loop {
                 ticker.tick()?;
                 // The right side goes first only when strictly less: ties keep the
-                // left (earlier) document first, which is what makes the sort stable.
+                // left (earlier) item first, which is what makes the sort stable.
                 let take_right = match (left.peek(), right.peek()) {
-                    (Some(l), Some(r)) => compare_keys(keys, &r.0, &l.0) == Ordering::Less,
+                    (Some(l), Some(r)) => order(r, l) == Ordering::Less,
                     (None, Some(_)) => true,
                     (Some(_), None) => false,
                     (None, None) => break,
@@ -615,10 +679,10 @@ fn merge_runs(
                 merged.extend(next);
             }
         }
-        keyed = merged;
+        items = merged;
         width = width.saturating_mul(2);
     }
-    Ok(keyed)
+    Ok(items)
 }
 
 /// The first documents of a sort, taken as the documents arrive (ADR-270): a `$sort` followed
@@ -1053,7 +1117,12 @@ pub fn parse_find_projection(doc: &Document) -> Result<Option<FindProjection>> {
 /// `what` names the place in the message (`projection field`, `$sort key`): the stage parsers of
 /// `aggregate` refuse the same names (q7s4d0020 to d0022, d0030, d0031, d0052, d0053, d0057,
 /// d0063).
+///
+/// A path of too many names is refused first ([`check_path_names`]): the limit on the nesting of
+/// a request does not see one, being one string, and what is made of it is as deep as it is long
+/// (a [`PathTree`], and the documents a stage writes along it).
 pub(crate) fn check_field_path(what: &str, name: &str) -> Result<()> {
+    check_path_names(name).map_err(|why| Error::InvalidQuery(format!("{what}: {why}")))?;
     let refuse = |why: &str| Err(Error::InvalidQuery(format!("{what} {name:?}: {why}")));
     if name.is_empty() {
         return refuse("FieldPath cannot be constructed with empty string");
@@ -1362,19 +1431,56 @@ mod tests {
         (0..n).rev().map(|i| (vec![Bson::Int64(i)], doc! { "_id": i })).collect()
     }
 
-    fn by_v() -> Vec<SortKey> {
-        vec![SortKey::new("v", false)]
+    fn by_v(a: &(Vec<Bson>, Document), b: &(Vec<Bson>, Document)) -> Ordering {
+        compare_keys(&[SortKey::new("v", false)], &a.0, &b.0)
+    }
+
+    #[test]
+    fn a_sort_the_deadline_can_stop_is_the_stable_sort() {
+        // Lengths around the runs and the merges of them, of few values, so most items tie and
+        // only their places tell them apart; and inputs that are in order, or in reverse.
+        let order = |a: &(u64, usize), b: &(u64, usize)| a.0.cmp(&b.0);
+        let mut state = 7u64;
+        for len in [0, 1, SORT_RUN - 1, SORT_RUN, SORT_RUN + 1, 3 * SORT_RUN, 5 * SORT_RUN + 17] {
+            let mut random = || {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_041);
+                (state >> 33) % 50
+            };
+            let shuffled: Vec<(u64, usize)> = (0..len).map(|at| (random(), at)).collect();
+            let rising: Vec<(u64, usize)> = (0..len).map(|at| (at as u64 / 7, at)).collect();
+            let falling: Vec<(u64, usize)> = (0..len).map(|at| ((len - at) as u64, at)).collect();
+            for items in [shuffled, rising, falling] {
+                let mut expected = items.clone();
+                expected.sort_by(order);
+                assert!(sort_by_until_deadline(items, order).unwrap() == expected, "{len}");
+            }
+        }
+    }
+
+    /// Two keys go through one array together and one of them on into an array inside it. The
+    /// values are those of one element still: 1 with 9, and not 1 with the 0 of another.
+    #[test]
+    fn keys_through_one_array_stay_together_when_one_goes_on_into_another() {
+        let docs = vec![
+            doc! { "_id": 1, "a": [{ "b": 2, "c": 0 }, { "b": [5, 1], "c": 9 }] },
+            doc! { "_id": 2, "a": [{ "b": 1, "c": 5 }] },
+        ];
+        let ids = |spec: Document| -> Vec<i32> {
+            sorted(spec, docs.clone()).iter().map(|d| d.get_i32("_id").unwrap()).collect()
+        };
+        assert_eq!(ids(doc! { "a.b": 1, "a.c": 1 }), [2, 1]);
+        assert_eq!(ids(doc! { "a.b": 1, "a.c": -1 }), [1, 2]);
     }
 
     #[test]
     fn the_runs_of_a_sort_are_sorted_with_a_look_at_the_deadline_before_each() {
         let mut rows = keyed(5);
-        sort_runs(&by_v(), &mut rows).unwrap();
+        sort_runs(&mut rows, by_v).unwrap();
         let ids: Vec<i64> = rows.iter().map(|(_, d)| d.get_i64("_id").unwrap()).collect();
         assert_eq!(ids, [0, 1, 2, 3, 4]);
         let _expired = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
         let mut rows = keyed(5);
-        assert!(matches!(sort_runs(&by_v(), &mut rows), Err(Error::DeadlineExceeded)));
+        assert!(matches!(sort_runs(&mut rows, by_v), Err(Error::DeadlineExceeded)));
     }
 
     #[test]
@@ -1386,11 +1492,11 @@ mod tests {
         };
         let mut rows = run(&[(1, 10), (3, 11)]);
         rows.extend(run(&[(1, 20), (2, 21)]));
-        let merged = merge_runs(&by_v(), rows.clone(), 2).unwrap();
+        let merged = merge_runs(rows.clone(), 2, by_v).unwrap();
         let ids: Vec<i64> = merged.iter().map(|(_, d)| d.get_i64("_id").unwrap()).collect();
         assert_eq!(ids, [10, 20, 21, 11]);
         let _expired = kimmy_core::deadline::Deadline::scope(Some(std::time::Duration::ZERO));
-        assert!(matches!(merge_runs(&by_v(), rows, 2), Err(Error::DeadlineExceeded)));
+        assert!(matches!(merge_runs(rows, 2, by_v), Err(Error::DeadlineExceeded)));
     }
 
     #[test]

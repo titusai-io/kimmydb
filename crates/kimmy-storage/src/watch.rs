@@ -3277,7 +3277,7 @@ impl Engine {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
                 Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
-                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    Some(raw) => Some(crate::codec::from_row::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
                 None => self.row_by_id_in(&rows, txn.seen(), entry.collection)?,
@@ -3319,7 +3319,7 @@ impl Engine {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
                 Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
-                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    Some(raw) => Some(crate::codec::from_row::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
                 None => self.row_by_id_in(&rows, txn.seen(), entry.collection)?,
@@ -3616,7 +3616,7 @@ impl Engine {
             let rows = txn.open_table(tables::COLLECTIONS)?;
             match named {
                 Some((db, name)) => match rows.get((db.as_str(), name.as_str()))? {
-                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    Some(raw) => Some(crate::codec::from_row::<CollectionMeta>(raw.value())?),
                     None => None,
                 },
                 None => self.row_by_id_in(&rows, txn.seen(), id)?,

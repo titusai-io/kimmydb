@@ -902,7 +902,7 @@ fn read_standing_collections_by_db(
     };
     for row in collections.iter()? {
         let (_, value) = row?;
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        let meta: CollectionMeta = crate::codec::from_row(value.value())?;
         by_db.entry(meta.db.clone()).or_default().insert(meta.name.clone(), meta);
     }
     Ok(by_db)
@@ -1170,7 +1170,7 @@ fn snapshot_pull_part_applied(txn: &redb::ReadTransaction) -> Result<bool> {
     let Ok(table) = txn.open_table(tables::SNAPSHOT_PROGRESS) else { return Ok(false) };
     for row in table.iter()? {
         let (_, raw) = row?;
-        match serde_json::from_slice::<crate::snapshot::SnapshotProgress>(raw.value()) {
+        match crate::codec::from_row::<crate::snapshot::SnapshotProgress>(raw.value()) {
             Ok(progress) if progress.pages() == 0 => {}
             _ => return Ok(true),
         }
@@ -1679,7 +1679,7 @@ impl Engine {
                 .get((db, name))?
                 .map(|row| row.value().to_vec())
                 .ok_or_else(|| StorageError::Corrupt(format!("no collection {db}.{name}")))?;
-            let mut meta: CollectionMeta = serde_json::from_slice(&raw)?;
+            let mut meta: CollectionMeta = crate::codec::from_row(&raw)?;
             meta.definition_floor = floor;
             collections.insert((db, name), serde_json::to_vec(&meta)?.as_slice())?;
         }

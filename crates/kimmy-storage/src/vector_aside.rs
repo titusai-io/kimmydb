@@ -270,7 +270,7 @@ fn shadow_by_id_in(txn: &WriteTxn<'_>, id: u64) -> Result<Option<CollectionMeta>
     let collections = txn.open_table(tables::COLLECTIONS)?;
     for row in collections.iter()? {
         let (_, value) = row?;
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        let meta: CollectionMeta = crate::codec::from_row(value.value())?;
         if meta.id == CollectionId(id) && kimmy_core::vector_meta::is_shadow(&meta.name) {
             return Ok(Some(meta));
         }
@@ -451,7 +451,7 @@ impl crate::Engine {
             let shadow = {
                 let collections = txn.open_table(tables::COLLECTIONS)?;
                 match collections.get((db.as_str(), name.as_str()))? {
-                    Some(raw) => Some(serde_json::from_slice::<CollectionMeta>(raw.value())?),
+                    Some(raw) => Some(crate::codec::from_row::<CollectionMeta>(raw.value())?),
                     None => None,
                 }
             };
@@ -843,7 +843,7 @@ impl crate::Engine {
         let name = kimmy_core::vector_meta::shadow_name(&parent.name);
         let shadow =
             match txn.open_table(tables::COLLECTIONS)?.get((parent.db.as_str(), name.as_str()))? {
-                Some(raw) => serde_json::from_slice::<CollectionMeta>(raw.value())?,
+                Some(raw) => crate::codec::from_row::<CollectionMeta>(raw.value())?,
                 None => return Ok(()),
             };
         let held = self.read_run_in(txn, &shadow, source)?;

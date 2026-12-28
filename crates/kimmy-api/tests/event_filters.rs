@@ -33,6 +33,10 @@ struct Res {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with(Duration::from_secs(3600)).await
+    }
+
+    async fn start_with(request_timeout: Duration) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).expect("open"));
         let users = kimmy_auth::UserStore::open(&engine).expect("open users");
@@ -47,10 +51,8 @@ impl Server {
         )
         .expect("state");
 
-        let limits = kimmy_api::RequestLimits {
-            request_timeout: Duration::from_secs(3600),
-            ..kimmy_api::RequestLimits::default()
-        };
+        let limits =
+            kimmy_api::RequestLimits { request_timeout, ..kimmy_api::RequestLimits::default() };
         let app = kimmy_api::router_with_limits(Arc::clone(&state), None, limits);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1114,4 +1116,134 @@ async fn watch_and_webhook_filter_evaluation_parity() {
         .find(|w| w["id"] == "wh_legacy_no_filter")
         .expect("legacy webhook listed");
     assert!(legacy.get("filter").is_none());
+}
+
+/// Matches a document whose `n` is 2 or more. For a million of it the evaluation would take hours,
+/// with an array of a million numbers in hand.
+fn takes_the_square_of_n() -> Value {
+    let turns = json!({"$range": [0, "$n"]});
+    json!({"$expr": {"$gte": [{"$reduce": {
+        "input": turns, "initialValue": 0, "in": {"$add": ["$$value", {"$size": turns}]},
+    }}, 4]}})
+}
+
+/// Three documents: one the filter leaves out, one it has no time for and one it lets through.
+fn insert_around_a_slow_one(server: &Server) {
+    let coll = server.engine.get_collection("shop", "orders").unwrap();
+    for (id, n) in [(1, 1), (2, 1_000_000), (3, 2)] {
+        server.engine.insert(&coll, doc! { "_id": id, "n": n }).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_whose_filter_runs_out_of_time_is_sent_marked_and_the_stream_goes_on() {
+    let server = Server::start_with(Duration::from_secs(1)).await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    let filter = pct_encode(&takes_the_square_of_n().to_string());
+    let mut open = Vec::new();
+    for (scope, full) in [("coll/orders/", "true"), ("coll/orders/", "false"), ("", "true")] {
+        let path = format!("/v1/db/shop/{scope}watch?filter={filter}&full_document={full}");
+        open.push((server.open_watch(&path, &root).await, full));
+    }
+    insert_around_a_slow_one(&server);
+    for (socket, full) in &mut open {
+        let slow = read_event(socket).await;
+        assert_eq!(slow["documentKey"]["_id"], 2, "{slow}");
+        assert_eq!(slow["operationType"], "insert", "{slow}");
+        assert_eq!(slow["fullDocumentOmitted"], true, "{slow}");
+        assert_eq!(slow["omittedReason"], "filterNotEvaluated", "{slow}");
+        assert!(slow.get("fullDocument").is_none(), "{slow}");
+        assert!(slow["resumeToken"].is_string(), "{slow}");
+        let next = read_event(socket).await;
+        assert_eq!(next["documentKey"]["_id"], 3, "{next}");
+        assert!(next.get("fullDocumentOmitted").is_none(), "{next}");
+        assert_eq!(next["fullDocument"]["n"] == 2, *full == "true", "{next}");
+    }
+}
+
+/// The same where it is memory that is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_whose_filter_runs_out_of_memory_is_sent_marked() {
+    let server = Server::start().await;
+    let memory = kimmy_api::AggregateMemory::new(1 << 30, 2 << 30).with_expressions(4 << 20);
+    server.state.set_aggregate_memory(memory);
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    let filter = pct_encode(&takes_the_square_of_n().to_string());
+    let path = format!("/v1/db/shop/coll/orders/watch?filter={filter}");
+    let mut socket = server.open_watch(&path, &root).await;
+    insert_around_a_slow_one(&server);
+    let large = read_event(&mut socket).await;
+    assert_eq!(large["documentKey"]["_id"], 2, "{large}");
+    assert_eq!(large["omittedReason"], "filterNotEvaluated", "{large}");
+    assert_eq!(read_event(&mut socket).await["documentKey"]["_id"], 3);
+}
+
+/// The server's own time for a request is an hour here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_evaluation_of_a_filter_ends_when_the_client_leaves() {
+    let server = Server::start().await;
+    let memory = kimmy_api::AggregateMemory::new(1 << 30, 2 << 30).with_expressions(1 << 30);
+    server.state.set_aggregate_memory(memory);
+    let in_hand = || server.state.aggregate_memory().expressions().used();
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    let filter = pct_encode(&takes_the_square_of_n().to_string());
+    let path = format!("/v1/db/shop/coll/orders/watch?filter={filter}");
+    let socket = server.open_watch(&path, &root).await;
+    insert_around_a_slow_one(&server);
+    let until = async |there: bool| {
+        let started = std::time::Instant::now();
+        while (in_hand() > 0) != there {
+            assert!(started.elapsed() < Duration::from_secs(20), "{} in hand", in_hand());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    until(true).await;
+    // Past what it is given on the worker, it is evaluated apart and has its memory all along.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    until(true).await;
+    drop(socket);
+    until(false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(in_hand(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_sends_an_event_marked_whose_filter_runs_out_of_time_and_goes_on() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.post("/v1/db/shop/collections", Some(&root), json!({"name": "orders"})).await;
+    let (addr, seen, _) = webhook_receiver().await;
+    let mut backoff = dispatch::Backoff::default();
+    let created = server
+        .post(
+            "/v1/db/shop/coll/orders/webhooks",
+            Some(&root),
+            json!({
+                "url": format!("http://{addr}/hook"), "filter": takes_the_square_of_n(),
+                "receiverToken": true,
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 200, "{:?}", created.body);
+    run_dispatch(&server.state, &mut backoff).await;
+    seen.lock().clear();
+    insert_around_a_slow_one(&server);
+    let events = || -> Vec<Value> {
+        seen.lock().iter().flat_map(|sent| sent["events"].as_array().cloned().unwrap()).collect()
+    };
+    let started = std::time::Instant::now();
+    while events().len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", seen.lock());
+        run_dispatch(&server.state, &mut backoff).await;
+    }
+    let events = events();
+    let ids: Vec<&Value> = events.iter().map(|event| &event["documentKey"]["_id"]).collect();
+    assert_eq!(ids, [2, 3], "{events:?}");
+    assert_eq!(events[0]["fullDocumentOmitted"], true, "{events:?}");
+    assert_eq!(events[0]["omittedReason"], "filterNotEvaluated", "{events:?}");
+    assert!(events[0].get("fullDocument").is_none(), "{events:?}");
+    assert_eq!(events[1]["fullDocument"]["n"], 2, "{events:?}");
 }

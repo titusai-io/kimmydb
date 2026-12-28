@@ -1042,8 +1042,25 @@ fn envelope(e: &ApiError) -> Value {
     body
 }
 
+/// The most levels of a result that is printed with a line for each value.
+const PRETTY_LEVELS: usize = 32;
+
+/// Whether `value` is nested deeper than `levels`.
+fn deeper_than(value: &Value, levels: usize) -> bool {
+    let inside = |v: &Value| deeper_than(v, levels - 1);
+    match value {
+        Value::Array(items) => levels == 0 || items.iter().any(inside),
+        Value::Object(fields) => levels == 0 || fields.values().any(inside),
+        _ => false,
+    }
+}
+
 pub(crate) fn ok(value: Value) -> CallToolResult {
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    // A line begins with two spaces for each level it is in, so an array of many numbers 250
+    // levels down would be a hundred times its size.
+    let pretty =
+        (!deeper_than(&value, PRETTY_LEVELS)).then(|| serde_json::to_string_pretty(&value));
+    let text = pretty.and_then(Result::ok).unwrap_or_else(|| value.to_string());
     let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
     result.structured_content = Some(value);
     result
@@ -1112,6 +1129,27 @@ mod tests {
         let data = fault.data.expect("the envelope rides in data");
         assert_eq!(data["error"], "snapshot");
         assert_eq!(data["message"], "the snapshot could not be read");
+    }
+
+    /// A deep result is printed on one line, and any other with a line for each value.
+    #[test]
+    fn a_deep_result_is_not_indented() {
+        let within = |levels: usize| {
+            (1..levels).fold(serde_json::json!([1, 2]), |inside, _| serde_json::json!([inside]))
+        };
+        let text = |value: Value| {
+            let result = ok(value);
+            serde_json::to_value(&result.content[0]).unwrap()["text"].as_str().unwrap().to_string()
+        };
+        assert!(!deeper_than(&within(PRETTY_LEVELS), PRETTY_LEVELS));
+        assert!(text(within(PRETTY_LEVELS)).lines().count() > 2 * PRETTY_LEVELS);
+        assert_eq!(text(within(PRETTY_LEVELS + 1)), within(PRETTY_LEVELS + 1).to_string());
+        let mut object = serde_json::json!({"a": 1});
+        for _ in 1..=PRETTY_LEVELS {
+            object = serde_json::json!({"a": object, "b": []});
+        }
+        assert_eq!(text(object.clone()), object.to_string());
+        assert_eq!(text(serde_json::json!({"a": [1]})), "{\n  \"a\": [\n    1\n  ]\n}");
     }
 
     /// A write that could not take the writer is a tool result the model reads, with REST's

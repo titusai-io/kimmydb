@@ -43,6 +43,8 @@ pub mod version;
 
 #[cfg(test)]
 mod json_schema_tests;
+#[cfg(test)]
+mod path_walk_tests;
 
 pub use cmp::{canonical_cmp, holds_decimal128, same_type_group};
 pub use conflict::{UniqueViolationDetail, UnkeyedDocumentDetail};

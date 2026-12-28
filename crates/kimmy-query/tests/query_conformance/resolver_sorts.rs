@@ -413,7 +413,7 @@ fn an_element_path_sort_never_refuses_and_compares_the_value_whole() {
     let keys = shape::parse_sort(&doc! { "x": 1 }).unwrap();
     let a = shape::element_sort_keys(&keys, &clash);
     let b = shape::element_sort_keys(&keys, &plain);
-    assert_eq!(a, vec![Bson::Array(vec![Bson::Document(doc! { "0": 2 }), Bson::Int32(1)])]);
+    assert_eq!(a, vec![&Bson::Array(vec![Bson::Document(doc! { "0": 2 }), Bson::Int32(1)])]);
     // `[3]` is below `[{"0":2},1]`: the arrays compare by their first elements, a number
     // against a document, whole (j:202-205), where a sort key would take the least element.
     assert_eq!(shape::compare_keys(&keys, &b, &a), std::cmp::Ordering::Less);
@@ -421,11 +421,11 @@ fn an_element_path_sort_never_refuses_and_compares_the_value_whole() {
     let keys = shape::parse_sort(&doc! { "x.0": 1 }).unwrap();
     assert_eq!(
         shape::element_sort_keys(&keys, &clash),
-        vec![Bson::Document(doc! { "0": 2 })],
+        vec![&Bson::Document(doc! { "0": 2 })],
         "the element at 0, not the field named 0 of an element"
     );
     let keys = shape::parse_sort(&doc! { "x.b": 1 }).unwrap();
-    assert_eq!(shape::element_sort_keys(&keys, &doc! { "x": [{ "b": 1 }] }), vec![Bson::Null]);
+    assert_eq!(shape::element_sort_keys(&keys, &doc! { "x": [{ "b": 1 }] }), vec![&Bson::Null]);
     // The sort key of the `$sort` stage on the same path refuses.
     let keys = shape::parse_sort(&doc! { "x.0": 1 }).unwrap();
     let err = shape::sort_keys(&keys, &doc! { "x": [{ "0": 2 }, 1] }).unwrap_err();

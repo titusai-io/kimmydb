@@ -446,7 +446,7 @@ impl Engine {
 
         let plain_view = || -> Result<WebhookCollectionView> {
             let row: Option<CollectionMeta> = match collections.get((db, name))? {
-                Some(value) => Some(serde_json::from_slice(value.value())?),
+                Some(value) => Some(crate::codec::from_row(value.value())?),
                 None => None,
             };
             let physicals = vec![ServedPhysical {
@@ -600,7 +600,7 @@ impl Engine {
         if let Visible::Bound { physical, .. } | Visible::Created { physical, .. } = &visible
             && let Some(raw) = collections.get((db, physical.as_str()))?
         {
-            let row: CollectionMeta = serde_json::from_slice(raw.value())?;
+            let row: CollectionMeta = crate::codec::from_row(raw.value())?;
             vector_fingerprint = row.vector.as_ref().map(kimmy_core::VectorConfig::fingerprint);
             for at in [record(row.id)?, database].into_iter().flatten() {
                 if row.created <= at {
@@ -2828,7 +2828,7 @@ fn read_collection(
 ) -> Result<Option<CollectionMeta>> {
     let collections = txn.open_table(tables::COLLECTIONS)?;
     match collections.get((db, name))? {
-        Some(value) => Ok(Some(serde_json::from_slice(value.value())?)),
+        Some(value) => Ok(Some(crate::codec::from_row(value.value())?)),
         None => Ok(None),
     }
 }

@@ -48,7 +48,11 @@ mod decimal_arith_tests;
 #[cfg(test)]
 mod densify_tests;
 #[cfg(test)]
+mod depth_tests;
+#[cfg(test)]
 mod documents_tests;
+#[cfg(test)]
+mod elem_match_tests;
 #[cfg(test)]
 mod expr_deadline_tests;
 #[cfg(test)]
@@ -93,8 +97,13 @@ mod update_effects_tests;
 mod update_pipeline_effects_tests;
 #[cfg(test)]
 mod update_pipeline_tests;
+mod update_places;
+#[cfg(test)]
+mod update_places_tests;
 #[cfg(test)]
 mod update_upsert_effects_tests;
+#[cfg(test)]
+mod wide_tests;
 #[cfg(test)]
 mod window_deadline_tests;
 #[cfg(test)]

@@ -545,7 +545,7 @@ fn find_standing_parent_for_shadow(
 ) -> Result<Option<CollectionMeta>> {
     for row in collections.iter()? {
         let (_, value) = row?;
-        let meta: CollectionMeta = serde_json::from_slice(value.value())?;
+        let meta: CollectionMeta = crate::codec::from_row(value.value())?;
         if kimmy_core::vector_meta::is_shadow(&meta.name)
             || meta.stage.is_some()
             || kimmy_core::is_hidden_name(&meta.name)

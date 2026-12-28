@@ -10,6 +10,8 @@ use bson::{Bson, Document};
 use kimmy_core::{DocId, Error, Result};
 
 use crate::aggregate::{self, Limits, Stage};
+use crate::budget::BufferBudget;
+use crate::expr::Holding;
 
 /// The stage names a pipeline update may use.
 pub const ALLOWED_STAGES: [&str; 6] =
@@ -92,7 +94,10 @@ impl UpdatePipeline {
     /// seed of an upsert) may not gain one. An empty pipeline changes nothing.
     pub fn apply(&self, doc: &mut Document) -> Result<()> {
         let original = doc.get(ID_FIELD).cloned();
-        let limits = Limits::default();
+        // One document: what it takes is counted here, to what the request's expressions hold,
+        // and not by the stages, whose budget is an aggregation's.
+        let limits = Limits { buffer: BufferBudget::new(usize::MAX), ..Limits::default() };
+        let mut held = Holding::default();
         let mut current = std::mem::take(doc);
         for stage in &self.stages {
             let mut out = aggregate::apply(stage, vec![current], &limits)?;
@@ -104,6 +109,7 @@ impl UpdatePipeline {
                     ));
                 }
             };
+            held.hold_to(crate::budget::held_bytes(&current))?;
         }
         let immutable = || Error::InvalidUpdate("_id is immutable and cannot be updated".into());
         match (original, current.get(ID_FIELD)) {

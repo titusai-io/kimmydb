@@ -32,7 +32,9 @@ other filter passes the event through whenever its operation is included in
 Filtered-out events are not delivered, while delivery progress still advances
 past them without sending empty batches. A filtered webhook is a notification
 feed, not a materialized view: an update that causes a document to stop matching
-is simply skipped.
+is simply skipped. An event whose filter could not be evaluated, for want of time (two seconds
+for the events of one delivery) or of memory (`aggregate.expression_memory_bytes`), is not skipped: it is sent [without its
+document](#when-the-filter-could-not-be-evaluated).
 
 An existing subscription's `url`, `operations`, `filter`, `semantic`,
 `maxAttempts`, or `deadLetterCollection` can be updated in place without
@@ -883,6 +885,25 @@ The change is still delivered — only the copy of the document is not, and the
 receiver can read it from the collection. Dropping the event instead would
 leave a gap the receiver could never detect, which is the whole reason
 a receiver behind retention is told to read again rather than silently resumed.
+
+### When the filter could not be evaluated
+
+An event is sent the same way, to a receiver that is sent no documents as well, when the
+subscription's `filter` ran out of time or memory over its document:
+
+```json
+{
+  "eventId": "1754923010455.0-9f2c…",
+  "operationType": "update",
+  "documentKey": { "_id": 42 },
+  "fullDocumentOmitted": true,
+  "omittedReason": "filterNotEvaluated"
+}
+```
+
+The document may match the filter or not. Read it from the collection and
+decide. The events behind it are delivered as always. A `semanticMatch` event is marked the same
+way and has no `document`. New in 0.76.0.
 
 ---
 

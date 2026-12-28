@@ -16,9 +16,10 @@
 //! `$fill` with only `value` fields buffers nothing and keeps the order of its input.
 
 use bson::{Bson, Document};
+use kimmy_core::limits::check_path_names;
 use kimmy_core::{Error, Result, path};
 
-use crate::aggregate::{Limits, check_built_document};
+use crate::aggregate::{Limits, check_built_document, set_path};
 use crate::budget::held_frame_growth;
 use crate::deadline;
 use crate::expr::{Binding, Expr, Scope, type_name};
@@ -74,6 +75,11 @@ pub fn parse(spec: &Document, vars: &[String]) -> Result<FillSpec> {
         };
         let mut fields = Vec::with_capacity(items.len());
         for item in items {
+            if let Bson::String(f) = item
+                && let Err(why) = check_path_names(f)
+            {
+                return bad(format!("$fill `partitionByFields`: {why}"));
+            }
             match item {
                 Bson::String(f)
                     if !f.is_empty()
@@ -208,7 +214,15 @@ pub fn apply(
                 continue;
             }
             match expr.eval_field(&Scope::with_bindings(doc, vars))? {
-                Some(value) => fills.push((name, Some(value))),
+                Some(value) => {
+                    // Charged before the next is read, so values that pass the limit stop the
+                    // stage at this document. The whole element is counted, which over-counts
+                    // by the few bytes of a null it replaces.
+                    lease.charge(
+                        element_bytes(name, &value).saturating_add(held_frame_growth(doc.len(), 1)),
+                    )?;
+                    fills.push((name, Some(value)));
+                }
                 // A value that reaches nothing fills nothing: a missing field stays
                 // missing, and a field that holds an explicit null is removed, as the
                 // reference does (`$$REMOVE`, or a path that finds no field).
@@ -219,16 +233,7 @@ pub fn apply(
         let wrote = fills.iter().any(|(_, value)| value.is_some());
         for (name, value) in fills {
             match value {
-                Some(value) => {
-                    // Charged before it is written, so a value that passes the limit stops
-                    // the stage at this document. The whole element is counted, which
-                    // over-counts by the few bytes of a null it replaces.
-                    lease.charge(
-                        element_bytes(name, &value).saturating_add(held_frame_growth(doc.len(), 1)),
-                    )?;
-                    path::set(doc, name, value)
-                        .map_err(|e| Error::InvalidQuery(format!("cannot set {name:?}: {e}")))?;
-                }
+                Some(value) => set_path(doc, name, value)?,
                 None => {
                     path::unset(doc, name);
                 }

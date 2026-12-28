@@ -35,6 +35,9 @@ use std::time::{Duration, Instant};
 use bson::{Bson, Document};
 use kimmy_core::{Error, Result};
 
+pub use crate::expr::held::{ExpressionScope, NoWait};
+use crate::expr::turns::{Share, Turns};
+
 /// What a `Default` budget may hold at once: 1 GiB. A fallback for tests and for code that
 /// embeds the library; **a member does not run on it**: `kimmyd` derives
 /// `aggregate.memory_limit_bytes` and `aggregate.memory_pool_bytes` from the memory it runs
@@ -74,6 +77,60 @@ pub const AGGREGATION: Wording = Wording {
                 reduce what later stages hold",
 };
 
+/// What expressions hold in a process nobody has told otherwise: 1 GiB for each thread that
+/// evaluates one. A fallback for tests and for code that embeds the library, as
+/// [`DEFAULT_MEMORY_LIMIT_BYTES`] is; `kimmyd` derives `aggregate.expression_memory_bytes`.
+pub const DEFAULT_EXPRESSION_MEMORY_BYTES: usize = DEFAULT_MEMORY_LIMIT_BYTES;
+
+/// The memory all the expressions a node evaluates may hold together
+/// (`aggregate.expression_memory_bytes`): in the filter of a `find`, an update or a change stream,
+/// in an update pipeline and in the stages of an aggregation, whose documents and results have a
+/// pool of their own.
+///
+/// One request may have all of it while no other needs any: what an expression holds is a few
+/// copies of parts of one document, and the largest documents need most of what a small member
+/// has. Over it alone is `413`. Requests that need most of it have it one after the other
+/// ([`Turns`]), and one whose turn does not come is refused `503`.
+///
+/// It is ambient, as the deadline is ([`kimmy_core::deadline`]): the handler puts it in force on
+/// its thread with [`Self::scope`] for the synchronous work, and the evaluation finds it there.
+#[derive(Clone, Debug, Default)]
+pub struct ExpressionMemory(Option<Arc<Turns>>);
+
+impl ExpressionMemory {
+    /// `bytes` in all.
+    pub fn new(bytes: usize) -> Self {
+        ExpressionMemory(Some(Arc::new(Turns::new(bytes))))
+    }
+
+    /// What is drawn from now on by an expression on this thread is drawn from this, until the
+    /// guard drops.
+    pub fn scope(&self) -> ExpressionScope {
+        ExpressionScope::enter(self)
+    }
+
+    /// The bytes in all.
+    pub fn limit(&self) -> usize {
+        self.0.as_ref().map_or(DEFAULT_EXPRESSION_MEMORY_BYTES, |turns| turns.cap())
+    }
+
+    /// The bytes drawn now.
+    pub fn used(&self) -> usize {
+        self.0.as_ref().map_or(0, |turns| turns.used())
+    }
+
+    /// Whether this is the fallback of a thread that was given none.
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The account of one request.
+    pub(crate) fn share(&self) -> Share {
+        let fallback = || Arc::new(Turns::new(DEFAULT_EXPRESSION_MEMORY_BYTES));
+        Share::new(self.0.clone().unwrap_or_else(fallback))
+    }
+}
+
 /// The BSON size of `doc`, worked out without encoding it. What the 16 MiB per-value bounds
 /// are held in; the budget charges [`held_bytes`].
 pub fn doc_bytes(doc: &Document) -> usize {
@@ -96,7 +153,7 @@ pub fn doc_bytes(doc: &Document) -> usize {
 
 /// What the allocator really takes for a request of `n` bytes (glibc's rule: an 8-byte
 /// header and 16-byte rounding, 32 bytes at least; a large block is mapped in whole pages).
-fn heap_block(n: usize) -> usize {
+pub(crate) fn heap_block(n: usize) -> usize {
     match n {
         0 => 0,
         1..=131_071 => ((n + 8 + 15) & !15).max(32),
@@ -122,7 +179,7 @@ fn table_capacity(buckets: usize) -> usize {
 /// The heap a document of `n` fields takes for its table and its entries, whatever the
 /// fields hold: `indices` (a `usize` and a control byte for each bucket, and a group of
 /// control bytes) and the entries, reserved up to the table's capacity.
-fn doc_frame(n: usize) -> usize {
+pub(crate) fn doc_frame(n: usize) -> usize {
     let buckets = table_buckets(n);
     if buckets == 0 {
         return 0;
@@ -187,6 +244,46 @@ pub fn held_bytes_bson(value: &Bson) -> usize {
     with_margin(std::mem::size_of::<Bson>().saturating_add(value_heap(value)))
 }
 
+/// The block of an array of `len` elements that was copied or built to its length: what an
+/// expression holds is counted so, where [`held_bytes_bson`] is for an array that grew by doubling.
+pub(crate) fn slots(len: usize) -> usize {
+    heap_block(len.saturating_mul(std::mem::size_of::<Bson>()))
+}
+
+/// The estimate for a value an expression has in hand: its slot and what it holds, its arrays as
+/// long as they are ([`slots`]).
+pub(crate) fn in_hand_bytes(value: &Bson) -> usize {
+    in_hand_of_heap(in_hand_heap(value))
+}
+
+/// The estimate for the elements of an array an expression walks.
+pub(crate) fn in_hand_array_bytes(items: &[Bson]) -> usize {
+    in_hand_of_heap(in_hand_items(items))
+}
+
+/// [`in_hand_bytes`] of a value whose heap is known.
+pub(crate) fn in_hand_of_heap(heap: usize) -> usize {
+    with_margin(std::mem::size_of::<Bson>().saturating_add(heap))
+}
+
+fn in_hand_heap(value: &Bson) -> usize {
+    match value {
+        Bson::Array(items) => in_hand_items(items),
+        Bson::Document(d) => d.iter().fold(doc_frame(d.len()), |sum, (key, value)| {
+            sum.saturating_add(heap_block(key.len())).saturating_add(in_hand_heap(value))
+        }),
+        other => value_heap(other),
+    }
+}
+
+fn in_hand_items(items: &[Bson]) -> usize {
+    items.iter().fold(slots(items.len()), |sum, v| match v {
+        // Most elements hold nothing.
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Null => sum,
+        v => sum.saturating_add(in_hand_heap(v)),
+    })
+}
+
 /// The estimate of the heap a field `name` holding `value` adds to a document: its key and
 /// what its value holds. Its bucket is in the document's table, which is
 /// [`held_frame_growth`]'s.
@@ -220,6 +317,32 @@ pub fn held_doc_id(id: &kimmy_core::DocId) -> usize {
         DocId::ObjectId(_) | DocId::Int64(_) | DocId::Decimal128(_) => 0,
     };
     with_margin((std::mem::size_of::<DocId>() + 1) * 16 / 7 + heap)
+}
+
+/// The estimate of the block of a list with room for `n` values of `T`: what a list made to that
+/// length takes, whatever its values hold beyond it.
+pub fn held_slots<T>(n: usize) -> usize {
+    with_margin(heap_block(n.saturating_mul(std::mem::size_of::<T>())))
+}
+
+/// The estimate of a value of `T` in a list, or a queue, that grows by doubling: two slots, since
+/// such a list has room for twice what it holds just after it grew.
+pub fn held_grown<T>() -> usize {
+    2 * std::mem::size_of::<T>()
+}
+
+/// The estimate of an entry of `T` (a map's key and value together) in a hash table, whatever
+/// the entry holds beyond it: its bucket and control byte at the 16/7 buckets an entry has in
+/// a table that has just doubled.
+pub fn held_entry<T>() -> usize {
+    (std::mem::size_of::<T>() + 1) * 16 / 7
+}
+
+/// The estimate of a list of values some of which may be missing, made to its length: the slots
+/// and what each value holds.
+pub fn held_options(values: &[Option<Bson>]) -> usize {
+    let heap = values.iter().flatten().fold(0usize, |sum, v| sum.saturating_add(value_heap(v)));
+    held_slots::<Option<Bson>>(values.len()).saturating_add(with_margin(heap))
 }
 
 /// The estimate for a byte buffer of `len` bytes kept beside a document: the stored body a
@@ -605,6 +728,8 @@ impl Lease {
                         bytes: want,
                         pool: pool.cap(),
                         in_use: pool.used(),
+                        memory: "aggregation memory",
+                        setting: "aggregate.memory_pool_bytes",
                         remedy: self.wording.pool_busy,
                     });
                 }
@@ -648,6 +773,22 @@ impl Lease {
     pub fn renamed(mut self, what: &'static str) -> Lease {
         self.what = what;
         self
+    }
+
+    /// What this account is named in a refusal.
+    pub(crate) fn what(&self) -> &'static str {
+        self.what
+    }
+
+    /// Another account on the same budget, named `what` in a refusal.
+    pub(crate) fn beside(&self, what: &'static str) -> Lease {
+        self.budget.lease_worded(what, self.wording)
+    }
+
+    /// What the budget has left before its limit.
+    pub(crate) fn room(&self) -> usize {
+        let inner = self.budget.inner();
+        inner.cap.saturating_sub(inner.used)
     }
 
     /// The bytes this lease holds.

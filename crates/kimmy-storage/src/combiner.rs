@@ -38,7 +38,7 @@ use crate::engine::{
 };
 use crate::error::{Result, StorageError};
 use crate::field_write;
-use crate::index::{PlannedInsertIndexes, ReadyKeys};
+use crate::index::{PlannedInsertIndexes, ReadyKeys, RequestEntries};
 use crate::meta::CollectionMeta;
 
 /// Maximum number of logical operations drained into a single combined transaction.
@@ -57,6 +57,19 @@ pub(crate) const MAX_ADAPTIVE_COMBINED_DOCS: usize = 3_200;
 /// Hard payload byte cap per combined wave (4 MiB) so large documents cannot bloat a single
 /// transaction's dirty-page footprint or hold duration (ADR-299).
 pub(crate) const MAX_COMBINED_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many bytes of index keys count for one of a document in [`MAX_COMBINED_BYTES`], where the
+/// keys are more than that: a wave of many operations writes 64 MiB of them at most, what ends a
+/// commit of a request that is made in several ([`crate::index::ENTRY_BYTES_ENDING_A_COMMIT`]).
+/// The keys of ordinary documents never come to it.
+const KEY_BYTES_FOR_ONE: usize = 16;
+
+/// What an operation counts for in the bytes of a wave. One whose keys were not all made off the
+/// lock has more of them than many operations may have together, and gets a wave of its own.
+fn wave_bytes(bodies: usize, room_left: usize) -> usize {
+    let keys = crate::index::MAX_READY_KEY_BYTES - room_left;
+    bodies.max(if room_left == 0 { MAX_COMBINED_BYTES } else { keys / KEY_BYTES_FOR_ONE })
+}
 
 /// EWMA wave lock-hold ceiling below which the adaptive doc cap may scale above
 /// [`MAX_COMBINED_DOCS`]. Slow/rotational disks stay above this threshold and remain pinned at
@@ -787,12 +800,14 @@ struct Spent {
 }
 
 /// Prepare a single document off-lock (steps 1–6 of `check_insert`, plus `Field` compact
-/// template when `field_writer` is `Some`).
+/// template when `field_writer` is `Some`), with its index keys as long as there is `room` for
+/// those of its operation.
 fn prepare_doc_off_lock(
     coll: &CollectionMeta,
     caps_apply: bool,
     field_writer: Option<WriterId>,
     doc: Document,
+    room: &mut usize,
 ) -> Result<PreparedDoc> {
     let (id, id_value) = match doc.get(ID_FIELD) {
         Some(value) => (DocId::try_from_bson(value)?, value.clone()),
@@ -814,7 +829,7 @@ fn prepare_doc_off_lock(
     let field_template =
         field_writer.and_then(|writer| MergeState::prepare_fresh_template(writer, &doc).ok());
     let hash = WaveIds::hash(coll.id, &key);
-    let index_keys = crate::index::ready_keys(&coll.indexes, &doc);
+    let index_keys = crate::index::ready_keys(&coll.indexes, &doc, room);
     Ok(PreparedDoc { id, key, hash, doc, body, field_template, index_keys })
 }
 
@@ -826,10 +841,11 @@ fn prepare_docs_off_lock(
     caps_apply: bool,
     field_writer: Option<WriterId>,
     docs: Vec<Document>,
+    room: &mut usize,
 ) -> Vec<Result<PreparedDoc>> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
-        match prepare_doc_off_lock(coll, caps_apply, field_writer, doc) {
+        match prepare_doc_off_lock(coll, caps_apply, field_writer, doc, room) {
             Ok(prepared) => out.push(Ok(prepared)),
             Err(e) => {
                 out.push(Err(e));
@@ -962,8 +978,10 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_doc_off_lock(coll, self.caps_apply(), field_writer, doc);
-        let payload_bytes = prepared.as_ref().map_or(0, |p| p.body.len());
+        let mut room = crate::index::MAX_READY_KEY_BYTES;
+        let prepared = prepare_doc_off_lock(coll, self.caps_apply(), field_writer, doc, &mut room);
+        let bodies = prepared.as_ref().map_or(0, |p| p.body.len());
+        let payload_bytes = wave_bytes(bodies, room);
         Slot::new(
             OpPayload::Single { coll: coll.clone(), doc: Box::new(prepared) },
             1,
@@ -977,9 +995,11 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_docs_off_lock(coll, self.caps_apply(), field_writer, docs);
-        let payload_bytes: usize =
-            prepared.iter().map(|r| r.as_ref().map_or(0, |p| p.body.len())).sum();
+        let mut room = crate::index::MAX_READY_KEY_BYTES;
+        let prepared =
+            prepare_docs_off_lock(coll, self.caps_apply(), field_writer, docs, &mut room);
+        let bodies = prepared.iter().map(|r| r.as_ref().map_or(0, |p| p.body.len())).sum();
+        let payload_bytes = wave_bytes(bodies, room);
         Slot::new(
             OpPayload::Bulk { coll: coll.clone(), docs: prepared },
             doc_count,
@@ -1796,6 +1816,7 @@ impl Engine {
 
             let _deadline = Deadline::adopt(mutation.deadline);
             txn.take_mutated();
+            let entries_before = txn.entry_bytes();
             let run = mutation.run;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 mutation.span.in_scope(|| run(self, txn))
@@ -1807,7 +1828,8 @@ impl Engine {
                 Ok(Ok(Combined::Done { entry, .. })) => {
                     debug_assert_eq!(entry.is_some(), changed, "a mutation logs what it changes");
                     if let Some(entry) = entry {
-                        bytes += entry.body.as_ref().map_or(0, Vec::len);
+                        let keys = (txn.entry_bytes() - entries_before) / KEY_BYTES_FOR_ONE;
+                        bytes += entry.body.as_ref().map_or(0, Vec::len).max(keys);
                         wave.entries.push(entry);
                         wave.succeeded_ops += 1;
                         wave.wrote = true;
@@ -1865,6 +1887,7 @@ impl Engine {
             Some((&places, &mut prepared.index_keys)),
             Some(wave_unique_keys),
             None,
+            &mut RequestEntries::default(),
         )?;
         let field_template = if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
@@ -1916,6 +1939,7 @@ impl Engine {
         // Phase 1a (READ-ONLY): pure-input errors, validation, DOCS + wave + intra-batch `_id`
         // uniqueness, and secondary index keyability + uniqueness.
         let mut stage1: Vec<ValidatedWaveDoc> = Vec::with_capacity(len);
+        let mut entries = RequestEntries::default();
         for (index, item) in prepared_docs.into_iter().enumerate() {
             let mut prepared =
                 item.map_err(|source| BulkInsertError { index: Some(index), source })?;
@@ -1937,6 +1961,7 @@ impl Engine {
                         Some((&places, &mut prepared.index_keys)),
                         Some(wave_unique_keys),
                         seen_unique_keys.as_mut(),
+                        &mut entries,
                     )
                     .map_err(|source| BulkInsertError { index: Some(index), source })?
             } else {
@@ -2238,8 +2263,8 @@ mod tests {
     };
 
     use crate::combiner::{
-        AcceptedWaveOp, MAX_COMBINED_DOCS, PreparedDoc, ValidatedWaveDoc, WaveIds, panic_hook,
-        prepare_doc_off_lock,
+        AcceptedWaveOp, KEY_BYTES_FOR_ONE, MAX_COMBINED_BYTES, MAX_COMBINED_DOCS, PreparedDoc,
+        ValidatedWaveDoc, WaveIds, panic_hook, prepare_doc_off_lock, wave_bytes,
     };
     use crate::docs::CheckedInsert;
     use crate::meta::CollectionMeta;
@@ -2254,6 +2279,22 @@ mod tests {
         let engine = Arc::new(Engine::open(&path).unwrap());
         engine.set_durability(DurabilityClass::Coalesced, Duration::from_millis(500));
         (engine, dir, path)
+    }
+
+    /// The keys of ordinary documents do not come to what their bodies do. Many large keys take a
+    /// wave's room, and an operation that has more of them than are made before the writer has all
+    /// of it.
+    #[test]
+    fn an_operation_counts_for_its_index_keys_in_a_wave() {
+        let all = crate::index::MAX_READY_KEY_BYTES;
+        assert_eq!(wave_bytes(100, all), 100);
+        assert_eq!(wave_bytes(100, all - 1600), 100);
+        assert_eq!(wave_bytes(100, all - 16_000), 1000);
+        assert_eq!(wave_bytes(100, 1), (all - 1) / 16);
+        assert_eq!(wave_bytes(100, 0), MAX_COMBINED_BYTES);
+        assert_eq!(wave_bytes(MAX_COMBINED_BYTES + 1, 0), MAX_COMBINED_BYTES + 1);
+        // What all the operations of a wave may have in keys: what ends a commit of a request.
+        assert_eq!(MAX_COMBINED_BYTES * KEY_BYTES_FOR_ONE, 64 << 20);
     }
 
     #[test]
@@ -3459,7 +3500,7 @@ mod tests {
         let coll = engine.create_collection("app", "ids").unwrap();
         let elsewhere = engine.create_collection("app", "elsewhere").unwrap();
         let prepared = |id: i64, hash: u64| {
-            let doc = prepare_doc_off_lock(&coll, true, None, doc! { "_id": id }).unwrap();
+            let doc = prepare_doc_off_lock(&coll, true, None, doc! { "_id": id }, &mut 0).unwrap();
             PreparedDoc { hash, ..doc }
         };
         let validated = |doc: PreparedDoc| ValidatedWaveDoc {
