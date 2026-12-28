@@ -989,18 +989,21 @@ remove it. There are two ways out:
 
 | | Delete the document | Restore the member |
 |---|---|---|
-| What is lost | That document | What only this member has: all that it wrote after the document, until you write it again |
+| What is lost | That document, or its collection if you drop that | What only this member has: all that it wrote after the document, until you write it again |
 | Who does not answer meanwhile | **The other members**, all at about the same time, each until it has taken a snapshot of the whole database. This one answers | This member. The others answer |
 
-If several members hold such an entry, do one after the other, and go on when every member answers again.
+In both, a member has caught up when `/readyz` is `200` **without `catching_up`**. One whose snapshot has not moved
+for a while answers `200` as well, with `"catching_up": "unknown"`, and lacks a part.
+
+If several members hold such an entry, do one after the other, and go on when every member has caught up.
 Members that all catch up at the same moment have nobody to clear them, and then you have to
 ([The operator's clear](#a-member-that-is-catching-up)).
 
 **Delete the document.** The entry goes when retention removes it, and the others then take a snapshot, as
 after any absence that was longer than retention.
 
-1. Copy what you need out of the document. Only this member has it. It can be inserted again in a shape that
-   [the limit](http-api.md) admits, or into a collection with the merge policy `document`.
+1. Copy what you need out of the document. Only this member has it as it is now. It can be inserted again in a
+   shape that [the limit](http-api.md) admits, or into a collection with the merge policy `document`.
 2. Delete it on this member, or drop its collection. Removing its fields does not help. If `bytes` is above
    190,000,000, drop the collection: what a delete leaves is up to a third of it, and has to be sent as well.
 3. Wait until the entry is older than `storage.oplog_retention_secs`, 24 hours by default, and one
@@ -1016,15 +1019,18 @@ after any absence that was longer than retention.
    start, or as soon as it is ten minutes old. While it runs so, a change stream or a webhook that is more
    than ten minutes behind on this member has to read again, and a backup of it reaches ten minutes back.
 4. The others now log that they catch up and answer `503 catching_up` until they have the snapshot. Keep this
-   member running until each of them answers `/readyz` with `200`. They hold everything then.
+   member running until each of them has caught up. They hold everything then.
 5. Start this member again with its own settings.
 
 **Do not put it off.** What this member deleted since comes back from the others if the delete is
 older than `storage.tombstone_retention_secs` (24 hours and 5 minutes) when they take the snapshot, as after
 [any absence that long](time-and-conflicts.md). With step 3 brought forward on the day of the write, none is.
+Without that, one of the first minutes after the write can be, because retention runs only every
+`storage.gc_interval_secs`.
 
-**If the entry was already removed when the document was still there**, the others are waiting for the
-snapshot and it fails at this document: they answer `503`, and this member logs
+**If retention removed the entry while the document was still there**, the snapshot has begun and fails at this
+document. The others answer `503 catching_up`, and after `cluster.catch_up_wait_secs` from what they have, as
+[`unknown`](#a-member-that-is-catching-up); this member logs
 [`a snapshot page cannot be served`](#a-snapshot-page-cannot-be-served) at `WARN`. Steps 1 and 2 are enough
 then.
 
@@ -1038,11 +1044,17 @@ then.
    `kimmyd restore --from before.backup`. Never one of another member, which would give this one the
    other's identity ([The identity comes back with it](#the-identity-comes-back-with-it)). If there is none, leave
    the directory empty: the member then joins as a new one.
-5. Start it. It takes from the others what they hold, and answers when it has it. It replicates again from here.
+5. Start it. It takes from the others what they hold. When it has caught up, it replicates again, and clients can
+   use it.
 6. Restore the backup of step 2 into another directory, and start it on another port with `cluster.enabled =
-   false`. **Never let it join the cluster**: it is the same member a second time. Compare it with the cluster and
-   write again what is missing: the documents that were inserted, changed or deleted on this member
-   after it wrote the large one. Then stop it. The large document is in there too.
+   false`. **Never let it join the cluster**: it is the same member a second time. **Start it where it reaches no
+   receiver of a webhook**: it delivers events by itself, also ones that were delivered before, and it expires
+   documents of collections with a TTL index.
+7. Compare it with the cluster and write again what is missing: the documents that were inserted, changed or
+   deleted on this member after it wrote the large one. **Where a document was changed on both sides, write only the
+   change that this member made.** A whole document put back undoes what clients wrote to the others since.
+   Collections, indexes, validators, webhooks, users and roles that were made or changed on this member after the
+   large document are missing as well, so make them again. Then stop the copy. The large document is in there too.
 
 #### A start that rebuilds the live document counts
 
