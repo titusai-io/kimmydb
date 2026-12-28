@@ -4335,9 +4335,6 @@ where
     // What the peer's block says of its catching-up marker, read before the block
     // is handed on: the count half's gate below defers on it.
     let peer_catching_up = their_facts.as_ref().is_some_and(|facts| facts.catching_up);
-    let peer_takes_a_snapshot = their_facts.as_ref().is_some_and(|facts| {
-        facts.catching_up && facts.catching_up_reason == Some(crate::facts::CatchUpReason::Snapshot)
-    });
     let processed = &their_witnessed;
     // What the peer says it holds and has processed is believed up to the clock bound and no further
     // by what only reads it: the lag gauge and the catching-up judgement. A component far ahead would
@@ -5126,6 +5123,9 @@ where
                 // check, no position, and the peer is not counted as reached for
                 // the catching-up marker: what this contact read of it is dropped.
                 stalls.reached_candidates.clear();
+                if let Some(catch_up) = &stalls.catch_up {
+                    catch_up.answer_set_aside();
+                }
                 return Ok(SyncOutcome {
                     peer: Some(their_node),
                     horizon_deferred: true,
@@ -5143,9 +5143,9 @@ where
                     let marked = if !begins {
                         catch_up.mark_again_if_unwritten(now).map(|()| true)
                     } else if repair.is_some() {
-                        catch_up.pull_begins(now).map(|()| true)
+                        catch_up.pull_begins(their_node, now).map(|()| true)
                     } else {
-                        catch_up.sent_to_a_snapshot(their_node, peer_takes_a_snapshot, now)
+                        catch_up.sent_to_a_snapshot(their_node, peer_catching_up, now)
                     };
                     match marked {
                         Ok(true) => {}
@@ -5249,6 +5249,9 @@ where
             // apply it too, and the member is gated until then.)
             if let Some(catch_up) = &stalls.catch_up {
                 apply_kept(engine, catch_up);
+                if pulled.complete && scope.is_none() {
+                    catch_up.pull_ended(their_node);
+                }
             }
             window_exhausted = pulled.complete;
             if pulled.complete {
@@ -10181,7 +10184,7 @@ where
         let catch_up = stalls.catch_up.clone().filter(|_| scope.is_none());
         let arriving = match catch_up.as_ref() {
             Some(catch_up) => {
-                let (mut arriving, marked) = catch_up.page_arrives(std::time::Instant::now());
+                let (mut arriving, marked) = catch_up.page_arrives(node, std::time::Instant::now());
                 if let Err(e) = marked {
                     arriving.end(PageEnd::FailedHere);
                     drop(arriving);

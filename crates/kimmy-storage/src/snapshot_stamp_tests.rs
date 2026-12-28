@@ -274,6 +274,35 @@ fn a_stamp_the_senders_coverage_does_not_name_moves_nothing() {
     assert!(b.clock_last() < far.hlc, "the clock followed a stamp nothing vouched for");
 }
 
+/// The list of drops rides every page, so one that is ignored is said once for the pull and not once for each page.
+#[test]
+fn a_drop_that_is_ignored_is_said_once_for_the_pull() {
+    let (a, _da) = engine();
+    let (b, _db) = engine();
+    let orders = a.create_collection("shop", "orders").unwrap();
+    for n in 0..40 {
+        a.insert(&orders, doc! { "_id": n, "s": "x".repeat(500) }).unwrap();
+    }
+    a.set_snapshot_page_bytes_for_test(Some(4096));
+    let far = Stamp::new(Hlc::new(crate::physical_now_ms() + AHEAD_MS, 0), a.node_id(), a.epoch());
+    let mut progress = SnapshotProgress::whole_database();
+    let mut pages = 0;
+    let logs = crate::log_capture::logs_of(|| {
+        while !progress.is_complete() {
+            pages += 1;
+            assert!(pages < 100);
+            let mut page = a.snapshot_page(progress.after().cloned(), None).unwrap();
+            for name in ["other", "third"] {
+                page.dropped_collections.push((CollectionId::derive("shop", name), far));
+            }
+            b.apply_snapshot_page(a.node_id(), &mut progress, &page).unwrap();
+        }
+    });
+    assert!(pages > 2, "premise: {pages}");
+    let said: Vec<_> = logs.lines().filter(|line| line.contains("denied a collection")).collect();
+    assert!(said.len() == 1 && said[0].contains("collections=2"), "{logs}");
+}
+
 /// A local drop is minted above the life it buries, whatever the clock says (ADR-236). A
 /// creation a page stored without witnessing it (a scoped page from a relay whose own
 /// coverage does not name it, ADR-233's trade) stands above this member's clock, and a

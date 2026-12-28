@@ -3072,7 +3072,7 @@ impl Engine {
         if progress.scope.is_none() {
             // C5: database tombstones are recorded here, while the database sweep runs ONCE after
             // the staged register is applied with the grant on the final page.
-            self.apply_carried_drops(page)?;
+            self.apply_carried_drops(page, progress.pages == 0)?;
         }
         // And the indexes it dropped, on both routes, before the definitions for the
         // reason above: an index dropped and recreated arrives as the new
@@ -4698,7 +4698,7 @@ impl Engine {
     /// tombstone recorded concurrently costs at worst a redundant batch write,
     /// which is idempotent, and one collected by GC costs at worst
     /// re-recording something already past retention.
-    fn apply_carried_drops(&self, page: &SnapshotPage) -> Result<()> {
+    fn apply_carried_drops(&self, page: &SnapshotPage, first_page: bool) -> Result<()> {
         if page.dropped_collections.is_empty() {
             return Ok(());
         }
@@ -4747,19 +4747,24 @@ impl Engine {
         for (id, dropped) in &database_drops {
             self.record_database_tombstone_by_id(*id, *dropped)?;
         }
+        // A peer may only deny what its own coverage names (ADR-163). The list rides every page, so what it denies beside
+        // that is said once for the pull, with the first.
+        let (named, unnamed): (Vec<_>, Vec<_>) = page
+            .dropped_collections
+            .iter()
+            .partition(|(_, dropped)| dropped.hlc <= page.versions.get(dropped.origin()));
+        if let Some((id, dropped)) = unnamed.first().filter(|_| first_page) {
+            warn!(
+                collections = unnamed.len(),
+                first = %id,
+                stamp = ?dropped,
+                covered_to = ?page.versions.get(dropped.origin()),
+                "a whole-database page denied a collection with a stamp its sender's own \
+                 coverage does not name; ignored"
+            );
+        }
         let mut absent = Vec::new();
-        for (id, dropped) in &page.dropped_collections {
-            // A peer may only deny what its own coverage names (ADR-163).
-            if dropped.hlc > page.versions.get(dropped.origin()) {
-                warn!(
-                    collection = %id,
-                    stamp = ?dropped,
-                    covered_to = ?page.versions.get(dropped.origin()),
-                    "a whole-database page denied a collection with a stamp its sender's own \
-                     coverage does not name; ignored"
-                );
-                continue;
-            }
+        for (id, dropped) in &named {
             // Named by the sender's coverage, so safe to fold into the clock: the
             // floor this node restores from the tombstone is this stamp.
             self.witness(dropped);

@@ -1,18 +1,26 @@
 //! Which member may send which other to a snapshot of the whole database (ADR-311).
 //!
-//! A member that takes one is catching up until it has it ([`crate::catchup`]): it answers no client, and its marker
-//! clears only by a peer that is not catching up. Two members that each lack what the other can give only by a snapshot
-//! could send each other at the same moment. Then no member answers, and no marker ever clears. So:
+//! A member that takes one is catching up until it has it ([`crate::catchup`]): it answers no client. Two members that
+//! each lack what the other can give only by a snapshot could send each other at the same moment, and then no member
+//! answers. So:
 //!
 //! 1. A member that is catching up sends only a peer that is catching up as well. One that is not is the peer it needs.
+//!    For history alone, one that cannot count on that peer (it was restored, began empty, or serves as `unknown`) sends
+//!    every peer.
 //! 2. A member that sent a peer during a contact of its own does not act on being sent in that contact. It asks again.
+//! 3. A member that is not catching up leaves the snapshot of a peer that is for a later contact, for twice the wait at
+//!    most. It does no owner work meanwhile, since it knows that it lacks something.
 //!
-//! **At least one member is therefore not catching up.** Suppose that all are, and go from each to the one that sent it.
-//! X sent P when X was not catching up (1). So X was marked later, and in a contact that began later (2), and what marked
-//! X was answered in that contact. So each answer on this way is later than the one before it, and a way through finitely
-//! many members comes back to where it began.
+//! **While nobody goes the ways that 1 and 3 leave open, at least one member is not catching up.** Suppose that all are,
+//! and go from each to the one that sent it. X sent P when X was not catching up (1). So X was marked later, and in a
+//! contact that began later (2), and what marked X was answered in that contact. So each answer on this way is later than
+//! the one before it, and a way through finitely many members comes back to where it began.
 //!
-//! **And every member gets what the others hold.** Each answer that is acted on brings a member something it lacked, so
+//! **Where they do, or the last one that is not is stopped, all can be marked, and that ends too.** They all send each
+//! other then, so each gets what the others hold, and one that was not catching up when it was sent clears by its own
+//! standing ([`CatchUp::evaluate`]). It is the peer that the others clear by.
+//!
+//! **Every member gets what the others hold.** Each answer that is acted on brings a member something it lacked, so
 //! there are finitely many. Between them members could go on giving way to each other, so one that gave way sends no
 //! member with a lower id during its contacts until it has been sent. The highest of such members is then sent next.
 
@@ -25,6 +33,7 @@ use parking_lot::Mutex;
 
 use crate::catchup::CatchUp;
 use crate::facts::CatchUpReason;
+use crate::health::NOT_YET;
 
 /// What a peer lacks that this member can give it only by a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,10 +116,19 @@ impl CatchUp {
         true
     }
 
+    /// The peer of this member's contact sent it to a snapshot, and the answer waits for the tick's other contacts (ADR-224).
+    /// It was sent all the same: what it knows of having given way to that peer stands.
+    pub(crate) fn answer_set_aside(&self) {
+        if let Some(contact) = &mut self.turn.0.lock().contact {
+            contact.sent = true;
+        }
+    }
+
     /// `peer` sent this member to a snapshot: mark it and say so, or leave the snapshot for a later contact.
-    /// `catching_up` is whether the peer said that it is taking one itself.
+    /// `catching_up` is whether the peer said that it is catching up itself, for whatever reason.
     ///
-    /// One that is not catching up puts such a peer off for [`Self::wait`] at most, in case that peer cannot end.
+    /// One that is not catching up puts such a peer off for twice [`Self::wait`] at most, in case that peer cannot end.
+    /// Twice, so that the peers' hold for members that are away, a wait from their first contact, is over before.
     pub(crate) fn sent_to_a_snapshot(
         &self,
         peer: NodeId,
@@ -126,28 +144,33 @@ impl CatchUp {
             });
             if sends {
                 turn.gave_way_to = Some(peer);
+                self.note_a_snapshot_left(Some(now));
                 return Ok(false);
             }
             if catching_up {
                 let (first, last) = turn.put_off.entry(peer).or_insert((now, now));
-                if now.saturating_duration_since(*last) > self.wait() {
+                // Not told for longer than the longest time between two contacts: this is another time.
+                if now.saturating_duration_since(*last) > self.wait().max(2 * NOT_YET) {
                     *first = now;
                 }
                 *last = now;
-                if now.saturating_duration_since(*first) < self.wait() {
+                if now.saturating_duration_since(*first) < 2 * self.wait() {
+                    self.note_a_snapshot_left(Some(now));
                     return Ok(false);
                 }
             }
         }
         turn.gave_way_to = None;
         turn.put_off.remove(&peer);
-        self.pull_begins(now)?;
+        self.pull_begins(peer, now)?;
+        self.note_a_snapshot_left(None);
         Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use kimmy_core::{Epoch, Hlc, Origin, VersionVector};
@@ -198,22 +221,67 @@ mod tests {
     }
 
     #[test]
-    fn a_member_puts_off_a_peer_that_is_catching_up_for_the_wait() {
+    fn a_member_puts_off_a_peer_that_is_catching_up_for_twice_the_wait() {
         let (_dir, x) = catch_up();
         let t0 = Instant::now();
         let secs = |n| t0 + Duration::from_secs(n);
         let sent = |catching_up, at| x.sent_to_a_snapshot(node(1), catching_up, secs(at)).unwrap();
         assert!(!sent(true, 0) && !x.is_set());
         assert!(!sent(true, 119));
+        // Longer than the wait that the peer's hold for members that are away can take.
+        assert!(!sent(true, 239));
         // An hour later it is another time.
         assert!(!sent(true, 3_600));
         assert!(!sent(true, 3_700));
-        assert!(sent(true, 3_720) && x.is_set(), "the peer has not ended in the wait");
-        assert!(sent(true, 3_721), "and one that is marked puts nobody off");
+        assert!(!sent(true, 3_820));
+        assert!(sent(true, 3_840) && x.is_set(), "the peer has not ended in twice the wait");
+        assert!(sent(true, 3_841), "and one that is marked puts nobody off");
 
         let (_dir, x) = catch_up();
         assert!(!x.sent_to_a_snapshot(node(1), true, t0).unwrap());
         assert!(x.sent_to_a_snapshot(node(1), false, t0).unwrap() && x.is_set());
+    }
+
+    /// With a wait that is shorter than the time between two contacts, one that is told in each of them gives in as well.
+    #[test]
+    fn a_short_wait_does_not_put_a_peer_off_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = CatchUp::open(dir.path(), Duration::from_secs(5));
+        let t0 = Instant::now();
+        let sent = |at| x.sent_to_a_snapshot(node(1), true, t0 + at).unwrap();
+        assert!(!sent(Duration::ZERO));
+        assert!(sent(NOT_YET + Duration::from_secs(5)));
+    }
+
+    /// A member that was sent to a snapshot and is not marked yet knows that it lacks something: it does no owner work, until
+    /// it has not been sent for the wait.
+    #[test]
+    fn a_member_that_leaves_a_snapshot_does_no_owner_work() {
+        let wait = Duration::from_millis(300);
+        let one = || {
+            let dir = tempfile::tempdir().unwrap();
+            let x = CatchUp::open(dir.path(), wait);
+            assert!(!x.holds_owner_work(), "premise");
+            (dir, x)
+        };
+        let (_dir, x) = one();
+        assert!(!x.sent_to_a_snapshot(node(1), true, Instant::now()).unwrap());
+        assert!(x.holds_owner_work() && !x.is_set(), "the peer is catching up");
+        std::thread::sleep(2 * wait);
+        assert!(!x.holds_owner_work(), "it is not sent any more");
+
+        let (_dir, x) = one();
+        let _contact = x.contact_begins(node(1));
+        assert!(x.sends_to_a_snapshot(node(2), node(3), false, Lacks::History, Instant::now()));
+        assert!(!x.sent_to_a_snapshot(node(1), false, Instant::now()).unwrap());
+        assert!(x.holds_owner_work() && !x.is_set(), "it had just sent another");
+
+        // Once it takes one, its marker says so, and nothing is left when that is cleared.
+        let (_dir, x) = one();
+        assert!(!x.sent_to_a_snapshot(node(1), true, Instant::now()).unwrap());
+        assert!(x.sent_to_a_snapshot(node(1), false, Instant::now()).unwrap() && x.is_set());
+        x.clear("test");
+        assert!(!x.holds_owner_work());
     }
 
     /// The members ask in a ring, all at the same moment, again and again.
@@ -265,6 +333,26 @@ mod tests {
         assert!(sends(&x));
     }
 
+    /// The note of having given way ends with the snapshot that the member is sent to at last.
+    #[test]
+    fn a_member_that_was_sent_sends_as_before() {
+        let (_dir, x) = catch_up();
+        let now = Instant::now();
+        let sends_lower =
+            || x.sends_to_a_snapshot(node(2), node(1), false, Lacks::AnEntryTooLarge, now);
+        let contact = x.contact_begins(node(3));
+        assert!(sends_lower());
+        assert!(!x.sent_to_a_snapshot(node(3), false, now).unwrap(), "premise: it gives way");
+        drop(contact);
+        let contact = x.contact_begins(node(3));
+        assert!(!sends_lower(), "premise: it waits to be sent");
+        assert!(x.sent_to_a_snapshot(node(3), false, now).unwrap());
+        drop(contact);
+        x.clear("test");
+        let _contact = x.contact_begins(node(4));
+        assert!(sends_lower());
+    }
+
     /// Where a member is with what it lacks.
     enum Doing {
         Nothing,
@@ -273,7 +361,7 @@ mod tests {
         /// It read those, and whether the peer is catching up, and waits for the peer's answer.
         Pulls(usize, UnderWay, bool, MarksSeen, VersionVector, bool),
         Sent(usize, UnderWay, bool),
-        Takes(VersionVector),
+        Takes(usize, VersionVector),
     }
 
     struct Member {
@@ -288,6 +376,17 @@ mod tests {
     /// order: at every moment one is not catching up, and it ends with all of them equal and none marked.
     #[test]
     fn in_any_order_one_member_is_not_catching_up_and_all_get_everything() {
+        in_any_order(false);
+    }
+
+    /// The same where each member begins with a snapshot that another sent it to, as members of 0.75.0 among them, or the
+    /// end of the last one that was not catching up, can leave it: every mark is cleared, and nobody deletes a file.
+    #[test]
+    fn members_that_are_all_catching_up_end_by_themselves() {
+        in_any_order(true);
+    }
+
+    fn in_any_order(all_marked: bool) {
         let origin = |n: usize| Origin::new(node(n as u8 + 1), Epoch::ZERO);
         let at = Hlc::new(5, 0);
         for seed in 0..240u64 {
@@ -309,6 +408,14 @@ mod tests {
                 })
                 .collect();
             let now = Instant::now();
+            let ids: BTreeSet<NodeId> = members.iter().map(|m| m.id).collect();
+            if all_marked {
+                for i in 0..n {
+                    let p = (i + 1 + pick(n - 1)) % n;
+                    members[i].catch_up.pull_begins(members[p].id, now).unwrap();
+                    members[i].doing = Doing::Takes(p, members[p].holds.clone());
+                }
+            }
             let mut steps = 0;
             while members.iter().any(|m| m.catch_up.is_set() || m.holds.iter().count() < n) {
                 steps += 1;
@@ -345,7 +452,7 @@ mod tests {
                                 mine_servable: &me.holds,
                                 snapshot_pending: false,
                                 stalled: &[],
-                                live: None,
+                                live: Some(&ids),
                                 expected_members: None,
                                 now,
                                 since,
@@ -373,20 +480,21 @@ mod tests {
                             me.catch_up.sent_to_a_snapshot(peer.id, catching_up, now).unwrap();
                         drop(contact);
                         match takes {
-                            true => Doing::Takes(peer.holds.clone()),
+                            true => Doing::Takes(p, peer.holds.clone()),
                             false => Doing::Nothing,
                         }
                     }
-                    Doing::Takes(brought) => {
+                    Doing::Takes(p, brought) => {
                         for (origin, hlc) in brought.iter() {
                             members[i].holds.insert(origin, hlc);
                         }
+                        members[i].catch_up.pull_ended(members[p].id);
                         Doing::Nothing
                     }
                 };
                 members[i].doing = next;
                 assert!(
-                    members.iter().any(|m| !m.catch_up.is_set()),
+                    all_marked || members.iter().any(|m| !m.catch_up.is_set()),
                     "seed {seed}, step {steps}: every member is catching up"
                 );
             }

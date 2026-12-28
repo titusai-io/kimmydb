@@ -331,6 +331,7 @@ fn ticks(seen: &[Seen]) -> Vec<Tick> {
             Seen::Round(round) => tick.rounds.push(*round),
             Seen::Judged { at, stalled } => tick.judged = Some((*at, stalled.clone())),
             Seen::TurnMissed { node } => tick.missed.push(*node),
+            Seen::BacksOff { .. } => {}
             Seen::Tick { .. } => unreachable!("taken above"),
         }
     }

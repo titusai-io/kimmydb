@@ -321,6 +321,57 @@ fn the_documents_are_measured_a_part_at_each_ask_until_all_are() {
     assert_eq!(ask(Duration::from_secs(60)), InPlace::Snapshot);
 }
 
+/// A write of a client waits behind a read, so the measure makes many short ones in the time that it is given.
+#[test]
+fn the_measure_reads_for_a_short_time_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let c = field(&e, "c");
+    for id in 0..12i64 {
+        e.insert(&c, doc! { "_id": id }).unwrap();
+    }
+    e.measure_takes_for_test(Duration::from_millis(26));
+    assert!(!e.measure_more(Duration::from_secs(600)).unwrap(), "to the end");
+    // Two documents take longer than a read may.
+    let reads = e.measured_documents.reads();
+    assert!(reads >= 6, "{reads}");
+}
+
+/// One that finds another at work does not say that all is measured: whoever measures beside the asks would end then.
+#[test]
+fn a_measure_that_finds_another_says_that_there_is_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let another = e.measured_documents.runs();
+    assert!(e.measure_more(Duration::from_secs(60)).unwrap());
+    assert_eq!(e.in_place_of_entries(&[], Duration::ZERO).unwrap(), InPlace::Measuring);
+    drop(another);
+    assert!(!e.measure_more(Duration::from_secs(60)).unwrap());
+}
+
+/// A row takes more on a page than its document and its state, so the quick look leaves room for that.
+#[test]
+fn a_row_that_fills_a_page_without_what_goes_with_it_does_not_fit() {
+    use crate::snapshot::{cursor_reserve, document_wire_len};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let c = field(&e, "c");
+    // The state of a document that was changed is stored whole, so what the quick look says of it is exact.
+    e.insert(&c, doc! { "_id": 1i64 }).unwrap();
+    e.replace(&c, &ID, doc! { "_id": 1i64, "n": "x".repeat(100_000) }, false).unwrap();
+    let key = crate::docs::doc_key(&ID).unwrap();
+    let txn = e.db().begin_read().unwrap();
+    let docs = txn.open_table(crate::tables::DOCS).unwrap();
+    let row = docs.get((c.id.0, key.as_slice())).unwrap().unwrap();
+    let record = codec::decode_doc_record_with_meta(row.value()).unwrap();
+    let state = record.meta.as_ref().map_or(0, Vec::len);
+    let takes = document_wire_len(record.body.len(), state, &ID) + cursor_reserve(key.len(), 0);
+    let at_most = codec::sent_len_at_most(row.value()).unwrap();
+    assert!(at_most < takes, "premise: {at_most} of {takes}");
+    let fits = |room| crate::unsendable::fits_a_page(&key, row.value(), room).unwrap();
+    assert!(!fits(at_most) && !fits(takes - 1) && fits(takes));
+}
+
 /// A peer that has begun a snapshot goes on with it while the documents are measured again, which the asks leave to
 /// others. Only a document that is too large ends it, whichever of the two finds it.
 #[tokio::test]
@@ -412,6 +463,70 @@ fn only_a_delete_ends_the_names_of_fields_that_were_removed() {
     retention();
     e.insert(&c, doc! { "_id": 1i64 }).unwrap();
     assert!(last_sent(&e) < 1_000, "{}", last_sent(&e));
+}
+
+/// What a delete left counts for a small insert over it as well, which is not measured where nothing was before it. It is
+/// refused before it has a stamp, as any other.
+#[test]
+fn a_small_insert_over_a_large_tombstone_is_measured() {
+    let small = doc! { "_id": 1i64, "s".repeat(4_000): numbers(600) };
+    let body = bson::serialize_to_vec(&small).unwrap().len();
+    assert!(crate::field_write::always_admitted(0, body), "premise: {body}");
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let c = field(&e, "c");
+    e.lift_admission_caps_for_test();
+    for name in ["a", "b"] {
+        e.insert(&c, doc! { "_id": 1i64, name.repeat(100_000): numbers(190) }).unwrap();
+        e.delete(&c, &ID).unwrap();
+    }
+    let left = last_sent(&e);
+    assert!((MAX_SENT_BYTES - 5_000_000..MAX_SENT_BYTES).contains(&left), "premise: {left}");
+    drop(e);
+    let e = open(&dir);
+    let c = e.get_collection("shop", "c").unwrap();
+    let clock = e.clock_last();
+    assert_refused(e.insert(&c, small));
+    assert_eq!(e.clock_last(), clock);
+    e.insert(&c, doc! { "_id": 1i64 }).unwrap();
+}
+
+/// An upsert that creates its document is held to the limit where its paths alone, once each, are within it.
+#[test]
+fn an_upsert_is_held_to_what_its_state_takes() {
+    /// Sets as many fields of one map by their paths.
+    struct Create(usize);
+    impl crate::ModifySpec for Create {
+        fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+            Ok(false)
+        }
+        fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+            std::cmp::Ordering::Equal
+        }
+        fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+            Ok(Some(doc.clone()))
+        }
+        fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+            Some(Ok(doc! { "_id": 1i64, "n".repeat(100_000): numbers(self.0) }))
+        }
+        fn upsert_effects(
+            &self,
+            _: &Document,
+        ) -> Option<std::result::Result<kimmy_core::effects::UpsertEffects, String>> {
+            let map = Path::flat(&"n".repeat(100_000)).unwrap();
+            let field = |i: usize| (map.child(&i.to_string()).unwrap(), Value::Int32(1));
+            let set = (0..self.0).map(field).collect();
+            Some(Ok(kimmy_core::effects::UpsertEffects { set, ..Default::default() }))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir);
+    let c = field(&e, "c");
+    let create = |fields| e.find_and_modify(&c, &crate::Candidates::Scan, &Create(fields));
+    let before = e.version_vector().unwrap();
+    assert_refused(create(400));
+    assert_eq!(e.version_vector().unwrap(), before);
+    create(100).unwrap();
 }
 
 /// An insert of 18 KB can take 60 MB of state. Smaller ones are not measured, so what says which those are must be right.

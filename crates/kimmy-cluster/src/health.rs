@@ -230,6 +230,12 @@ impl PeerHealth {
         }
     }
 
+    /// When `peer` may be dialled again.
+    #[cfg(test)]
+    pub(crate) fn next_attempt(&self, peer: SocketAddr) -> Option<Instant> {
+        self.state.get(&peer).map(|s| s.next_attempt)
+    }
+
     /// Consecutive failures recorded for a peer.
     pub fn failures(&self, peer: SocketAddr) -> u32 {
         self.state.get(&peer).map_or(0, |s| s.failures)

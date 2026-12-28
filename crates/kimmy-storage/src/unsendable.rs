@@ -61,6 +61,9 @@ pub(crate) struct Measured {
     measuring: Mutex<()>,
     /// There is more to measure than the ask had time for, or it is time to do it again.
     more: tokio::sync::Notify,
+    /// What each document takes longer to measure in a test, and the reads that the measure has made.
+    #[cfg(any(test, feature = "test-hooks"))]
+    slow: Mutex<(Duration, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -79,8 +82,25 @@ impl Known {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+impl Engine {
+    /// Each document takes `time` longer to measure from now on.
+    pub fn measure_takes_for_test(&self, time: Duration) {
+        self.measured_documents.slow.lock().0 = time;
+    }
+}
+
 #[cfg(test)]
 impl Measured {
+    pub(crate) fn reads(&self) -> usize {
+        self.slow.lock().1
+    }
+
+    /// As if another measure ran, until it is dropped.
+    pub(crate) fn runs(&self) -> impl Drop + '_ {
+        self.measuring.lock()
+    }
+
     pub(crate) fn forget(&self) {
         *self.known.lock() = Known::default();
     }
@@ -293,6 +313,12 @@ impl Engine {
         let txn = self.db().begin_read()?;
         let docs = open_walk_table(&txn, tables::DOCS, self.walk(WalkScope::Background))?;
         let from = after.as_ref().map_or(0, |(id, _)| *id);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let slow = {
+            let mut slow = self.measured_documents.slow.lock();
+            slow.1 += 1;
+            slow.0
+        };
         for &id in collections.range(from..) {
             let start = match &after {
                 Some((at, key)) if *at == id => Bound::Excluded((id, key.as_slice())),
@@ -308,6 +334,8 @@ impl Engine {
                 if !fits_a_page(key, value.value(), room)? {
                     return Ok(Stretch::Over((id, key.to_vec())));
                 }
+                #[cfg(any(test, feature = "test-hooks"))]
+                std::thread::sleep(slow);
                 if Instant::now() >= until {
                     return Ok(Stretch::Paused((id, key.to_vec())));
                 }
@@ -318,7 +346,7 @@ impl Engine {
 }
 
 /// Whether a page with `room` for its rows can hold the row `stored` at `key`.
-fn fits_a_page(key: &[u8], stored: &[u8], room: usize) -> Result<bool> {
+pub(crate) fn fits_a_page(key: &[u8], stored: &[u8], room: usize) -> Result<bool> {
     if codec::sent_len_at_most(stored)? + ROW_MARGIN <= room {
         return Ok(true);
     }

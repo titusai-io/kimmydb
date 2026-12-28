@@ -71,7 +71,9 @@ impl CatchUpReason {
     }
 
     /// How few clear rules apply: `restored` clears only by dominance or the
-    /// operator, `snapshot` by dominance, `seeded_empty` also by the mutual clear.
+    /// operator, the others also by the mutual clear, a `snapshot` one never
+    /// beside a member that is `restored` and a `seeded_empty` one only among
+    /// its like.
     pub(crate) const fn strength(self) -> u8 {
         match self {
             Self::SeededEmpty => 0,
@@ -169,7 +171,7 @@ pub struct Facts {
     #[serde(default)]
     pub catching_up: bool,
     /// Why, when `catching_up`: the mutual clear needs every reached peer to be
-    /// `seeded_empty`.
+    /// `seeded_empty`, or for a `snapshot` member not `restored`.
     #[serde(default)]
     pub catching_up_reason: Option<CatchUpReason>,
     #[serde(default)]
