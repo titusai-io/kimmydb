@@ -22210,28 +22210,49 @@ async fn an_aggregation_over_its_memory_limit_is_a_413_at_a_bounded_size() {
 async fn a_count_over_documents_it_cannot_hold_is_answered_in_constant_memory() {
     // The pipeline Z1 was first aimed at: forty strings of 1 MiB, then `$count`. It held the
     // whole input and was refused at the limit; the counter holds nothing, so it is answered
-    // under a limit of 64 KiB, which one of the strings is sixteen times over.
-    let server = Server::start().await;
-    server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(64 << 10, 64 << 20));
-    let token = server.root().await;
-    zmem_collection(&server, &token, 40).await;
-    let big = json!({ "$addFields": { "big": { "$reduce": {
-        "input": { "$range": [0, 10] },
-        "initialValue": "x".repeat(1024),
-        "in": { "$concat": ["$$value", "$$value"] },
-    } } } });
-    let pipeline = json!({ "pipeline": [big.clone(), { "$count": "n" }] });
-    let ok = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), pipeline).await;
+    // under a limit of 1.5 MiB, which one of the strings fits and two do not.
+    async fn under(limit: usize) -> (Server, String) {
+        let server = Server::start().await;
+        server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(limit, 64 << 20));
+        let token = server.root().await;
+        zmem_collection(&server, &token, 40).await;
+        (server, token)
+    }
+    let made = |doublings: i64| {
+        json!({ "$addFields": { "big": { "$reduce": {
+            "input": { "$range": [0, doublings] },
+            "initialValue": "x".repeat(1024),
+            "in": { "$concat": ["$$value", "$$value"] },
+        } } } })
+    };
+    let counted = json!({ "pipeline": [made(10), { "$count": "n" }] });
+    let sorted = |doublings: i64| {
+        let sort = json!({ "$sort": { "_id": -1 } });
+        json!({ "pipeline": [made(doublings), sort, { "$count": "n" }] })
+    };
+    let (server, token) = under(3 << 19).await;
+    let ok = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), counted.clone()).await;
     assert_eq!(ok.status, 200, "{:?}", ok.body);
     assert_eq!(ok.body["documents"], json!([{ "n": 40 }]));
-    // Nothing was refused and nothing is held afterwards. A stage that keeps what it is given
-    // is still refused at the same limit.
+    // Nothing was refused and nothing is held afterwards.
     let pool = server.state.aggregate_memory().pool();
     assert_eq!((pool.used(), pool.limit_refusals(), pool.pool_refusals()), (0, 0, 0));
-    let sorted = json!({ "pipeline": [big, { "$sort": { "_id": -1 } }, { "$count": "n" }] });
-    let refused = server.post("/v1/db/kx/coll/zmem/aggregate", Some(&token), sorted).await;
-    assert_eq!(refused.status, 413, "{:?}", refused.body);
-    assert!(refused.body["message"].as_str().unwrap().contains("the input of $sort is "));
+    // A stage that keeps what it is given is still refused at the same limit: at the second
+    // document, which is counted on its way to it (ADR-315), or when they are of 32 KiB, which
+    // are not, at the first the stage has no room for. Under a limit that one document of 1 MiB
+    // is over, that one is refused.
+    let (small, small_token) = under(64 << 10).await;
+    let on_its_way = "what the pipeline holds with the document it works on is ";
+    let refusals = [
+        (&server, &token, sorted(10), on_its_way),
+        (&small, &small_token, sorted(5), "the input of $sort is "),
+        (&small, &small_token, counted, on_its_way),
+    ];
+    for (server, token, pipeline, who) in refusals {
+        let refused = server.post("/v1/db/kx/coll/zmem/aggregate", Some(token), pipeline).await;
+        assert_eq!(refused.status, 413, "{:?}", refused.body);
+        assert!(refused.body["message"].as_str().unwrap().contains(who), "{:?}", refused.body);
+    }
 }
 
 /// A collection `name` of `n` documents `{_id, m: i % 3, k: i % 3, pad}` with `pad` bytes of

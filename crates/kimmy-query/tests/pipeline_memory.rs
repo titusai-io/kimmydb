@@ -272,6 +272,17 @@ fn cases() -> Vec<Case> {
             }}]),
         ),
         case(
+            "a wide document through the stages that stream",
+            tiny,
+            1,
+            stage([
+                doc! {"$project": {"a": {"$range": [0, 100_000]}, "b": {"$range": [0, 100_000]}}},
+                doc! {"$addFields": {"z": 1}},
+                doc! {"$addFields": {"y": 1}},
+                doc! {"$project": {"n": {"$size": "$a"}}},
+            ]),
+        ),
+        case(
             "$redact after a stage that blocks",
             tiny,
             ENDLESS,
@@ -307,7 +318,8 @@ fn no_stage_holds_many_times_the_memory_it_is_given() {
         if case.name.contains("to a billion") && times > 0.1 {
             wrong.push(format!("{}: held {times:.2} times its budget", case.name));
         }
-        if case.count == ENDLESS && !matches!(outcome.ended, Err(Error::ValueTooLarge { .. })) {
+        let must_be = case.count == ENDLESS || case.name.starts_with("a wide document");
+        if must_be && !matches!(outcome.ended, Err(Error::ValueTooLarge { .. })) {
             wrong.push(format!("{}: was not refused ({ended})", case.name));
         }
     }

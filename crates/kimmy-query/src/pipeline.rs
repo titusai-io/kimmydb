@@ -45,7 +45,8 @@
 //! beside it: the fans of `$unwind` that keep their input (the document and the elements still
 //! to come, one fan to a level, charged while the fan stands), and a `Vec` pushed whole to it,
 //! which it charges on arrival as the input of its first stage and gives back as it takes each
-//! document.
+//! document. The one document is charged while the sink has it when it is a wide one
+//! ([`OneDocument`]), and so is the one a `$group` reads.
 //!
 //! A fused sink charges what its state holds as it grows, to a lease named for the state
 //! ([`crate::budget::state_of`]): the buckets of a `$group` and the values they keep, and a
@@ -76,7 +77,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bson::Document;
+use bson::{Bson, Document};
 use kimmy_core::Error;
 
 use crate::aggregate::{self, Fan, Limits, Stage, UnwindSpec};
@@ -383,6 +384,7 @@ fn build_by<'a, E: From<Error> + 'a>(
                     limits,
                     state: Some(fusion.state),
                     held,
+                    one: OneDocument::new(limits),
                     next: Some(head),
                 })
             }
@@ -500,6 +502,89 @@ impl<'a> Collected<'a> {
     }
 }
 
+/// The document a sink has in its hands and does not keep, charged while it has it (ADR-315): it
+/// may be of 16 MiB as BSON and take ten times that in memory, and a run of stages may take
+/// seconds over it. Most are small, and one that takes less than [`Self::UNCHARGED`] is not
+/// charged, so that the budget is not asked for each document of a large collection, nor each
+/// document measured ([`is_small`]).
+struct OneDocument {
+    lease: Lease,
+}
+
+/// Whether `doc` takes less than [`OneDocument::UNCHARGED`] for certain, at a fraction of the work
+/// that [`held_bytes`] is: no value takes more than [`VALUE`] and twice its texts, in a document
+/// or in an array. One with more values than that lets pass is not said to be small, and is
+/// measured.
+fn is_small(doc: &Document) -> bool {
+    const VALUE: usize = 768;
+    fn spend(room: &mut usize, bytes: usize) -> bool {
+        room.checked_sub(bytes).is_some_and(|left| {
+            *room = left;
+            true
+        })
+    }
+    fn fields(doc: &Document, room: &mut usize) -> bool {
+        doc.len() <= *room / VALUE
+            && doc.iter().all(|(name, value)| spend(room, 2 * name.len()) && fits(value, room))
+    }
+    fn fits(value: &Bson, room: &mut usize) -> bool {
+        let text = match value {
+            Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => s.len(),
+            Bson::Binary(b) => b.bytes.len(),
+            Bson::RegularExpression(r) => r.pattern.as_str().len() + r.options.as_str().len(),
+            Bson::Document(doc) => return spend(room, VALUE) && fields(doc, room),
+            Bson::Array(items) => {
+                return spend(room, VALUE)
+                    && items.len() <= *room / VALUE
+                    && items.iter().all(|item| fits(item, room));
+            }
+            Bson::JavaScriptCodeWithScope(c) => {
+                return spend(room, VALUE + 2 * c.code.len()) && fields(&c.scope, room);
+            }
+            _ => 0,
+        };
+        spend(room, VALUE + 2 * text)
+    }
+    fields(doc, &mut (OneDocument::UNCHARGED - VALUE))
+}
+
+impl OneDocument {
+    const UNCHARGED: usize = 64 * 1024;
+
+    fn new(limits: &Limits) -> Self {
+        Self { lease: limits.buffer.lease("what the pipeline holds with the document it works on") }
+    }
+
+    /// What `doc` takes, as [`Self::holds`] is told it: nothing for a small one.
+    fn bytes_of(doc: &Document) -> usize {
+        if is_small(doc) { 0 } else { held_bytes(doc) }
+    }
+
+    /// The sink has `bytes` in its hands now, and not what it had.
+    fn holds(&mut self, bytes: usize) -> Result<(), Error> {
+        let bytes = if bytes > Self::UNCHARGED { bytes } else { 0 };
+        match self.lease.bytes() {
+            before if before == bytes => Ok(()),
+            before => self.lease.resize(before, bytes),
+        }
+    }
+
+    /// A stage has made `made` of `doc`, which takes `bytes`: both are held until `made` takes the
+    /// place of `doc`.
+    fn replace(
+        &mut self,
+        doc: &mut Document,
+        bytes: &mut usize,
+        made: Document,
+    ) -> Result<(), Error> {
+        let of_made = Self::bytes_of(&made);
+        self.holds(bytes.saturating_add(of_made))?;
+        *doc = made;
+        *bytes = of_made;
+        self.holds(of_made)
+    }
+}
+
 /// A run of stages that stream, as one sink. A document goes through the steps in a loop; an
 /// `$unwind` stands a [`Fan`] on `fans` and the loop takes its documents on from the step
 /// after it, one at a time, so that a `Done` ends the fan-out in the middle of an array and
@@ -516,6 +601,8 @@ struct Streaming<'a, E: From<Error>> {
     /// still to come, one fan to a level of `$unwind`, so that a run of them over a large
     /// document is held to the request's budget (ADR-269) as it descends.
     held: Lease,
+    /// The document that is on its way through the steps.
+    one: OneDocument,
     /// The index of the last step that is a `$limit` with none left to take: everything
     /// before it is no longer needed, and a fan made by a step before it is dropped.
     full: Option<usize>,
@@ -565,6 +652,7 @@ impl<'a, E: From<Error>> Streaming<'a, E> {
             ticker: Ticker::new(),
             fans: Vec::new(),
             held: limits.buffer.lease(input_of("$unwind")),
+            one: OneDocument::new(limits),
             full,
             next: Some(next),
         }
@@ -576,7 +664,15 @@ impl<'a, E: From<Error>> Streaming<'a, E> {
 
     /// Take `doc` through the steps from `from`: out of the end, or dropped, or into a fan.
     fn walk(&mut self, mut doc: Document, from: usize) -> Result<Walk, Error> {
+        if from == self.steps.len() {
+            return Ok(Walk::Out(doc));
+        }
         let vars = self.vars;
+        let mut bytes = OneDocument::bytes_of(&doc);
+        // One that an `$unwind` takes first is the fan's at once, which charges it.
+        if !matches!(self.steps[from].stage, Stage::Unwind { .. }) {
+            self.one.holds(bytes)?;
+        }
         for at in from..self.steps.len() {
             let step = &mut self.steps[at];
             match step.stage {
@@ -586,16 +682,21 @@ impl<'a, E: From<Error>> Streaming<'a, E> {
                     }
                 }
                 Stage::Project { projection, computed } => {
-                    doc = aggregate::project_doc(projection.as_ref(), computed, &doc, vars)?;
+                    let made = aggregate::project_doc(projection.as_ref(), computed, &doc, vars)?;
+                    self.one.replace(&mut doc, &mut bytes, made)?;
                 }
                 Stage::AddFields(computed) => {
-                    doc = aggregate::add_fields_doc(computed, &doc, vars)?;
+                    // It begins with a copy of the document.
+                    self.one.holds(bytes.saturating_mul(2))?;
+                    let made = aggregate::add_fields_doc(computed, &doc, vars)?;
+                    self.one.replace(&mut doc, &mut bytes, made)?;
                 }
                 Stage::ReplaceRoot(expr) => {
-                    doc = aggregate::replace_root_doc(expr, &doc, vars)?;
+                    let made = aggregate::replace_root_doc(expr, &doc, vars)?;
+                    self.one.replace(&mut doc, &mut bytes, made)?;
                 }
                 Stage::Redact(expr) => match stages::redact_doc(&doc, expr, vars)? {
-                    Some(kept) => doc = kept,
+                    Some(kept) => self.one.replace(&mut doc, &mut bytes, kept)?,
                     None => return Ok(Walk::Dropped),
                 },
                 Stage::Skip(_) => {
@@ -616,6 +717,8 @@ impl<'a, E: From<Error>> Streaming<'a, E> {
                 Stage::Unwind { .. } => {
                     let spec = unwind_spec(step.stage, self.limits);
                     let fan = Fan::start(&spec, doc)?;
+                    // The document is the fan's now, and charged as what the fan holds.
+                    self.one.holds(0)?;
                     let bytes = fan.held_bytes();
                     self.held.charge(bytes)?;
                     self.fans.push((at, fan, bytes));
@@ -686,7 +789,10 @@ impl<'a, E: From<Error>> Sink<'a, E> for Streaming<'a, E> {
                     None => break,
                 },
             };
-            if let Walk::Out(doc) = self.walk(doc, from)? {
+            let walked = self.walk(doc, from)?;
+            // Dropped, or the next sink's, which charges what it keeps.
+            self.one.holds(0)?;
+            if let Walk::Out(doc) = walked {
                 // The fans end with the run: nothing is wanted past a `Done`.
                 if self.next_sink().push(doc)? == Flow::Done {
                     self.fans.clear();
@@ -754,6 +860,12 @@ fn drain<E: From<Error>>(
 trait State {
     /// One more document. A state that loops ticks the request's deadline.
     fn add(&mut self, doc: Document, held: &mut Lease) -> Result<(), Error>;
+
+    /// Whether a document is read, by expressions that may take long over one, and then dropped:
+    /// it is held while it is, and what is kept of it is all that is charged by [`Self::add`].
+    fn reads(&self) -> bool {
+        false
+    }
 
     /// Whether the stage answers nothing whatever it is given (a heap that keeps no document),
     /// so that a source need not read any.
@@ -849,6 +961,10 @@ impl State for aggregate::GroupState<'_> {
         aggregate::GroupState::add(self, &doc, held)
     }
 
+    fn reads(&self) -> bool {
+        true
+    }
+
     fn finish(self: Box<Self>) -> Result<Vec<Document>, Error> {
         aggregate::GroupState::finish(*self)
     }
@@ -933,6 +1049,8 @@ struct Fused<'a, E: From<Error>> {
     state: Option<Box<dyn State + 'a>>,
     /// What the state holds, named for it ([`state_of`]).
     held: Lease,
+    /// The document that the state reads.
+    one: OneDocument,
     /// `None` only once [`Sink::detach`] has taken it.
     next: Option<Link<'a, E>>,
 }
@@ -947,7 +1065,11 @@ impl<'a, E: From<Error>> Sink<'a, E> for Fused<'a, E> {
 
     fn push(&mut self, doc: Document) -> Result<Flow, E> {
         if let Some(state) = self.state.as_mut() {
+            if state.reads() {
+                self.one.holds(OneDocument::bytes_of(&doc))?;
+            }
             state.add(doc, &mut self.held)?;
+            self.one.holds(0)?;
         }
         Ok(Flow::More)
     }
@@ -1070,7 +1192,7 @@ fn take_or_extend(held: &mut Vec<Document>, docs: Vec<Document>) {
 mod tests {
     use std::cell::RefCell;
 
-    use bson::{Bson, doc};
+    use bson::doc;
 
     use super::*;
     use crate::budget::{BufferBudget, held_docs_bytes};
@@ -1563,6 +1685,118 @@ mod tests {
         assert_eq!(chain.push(doc! {"_id": 1, "a": long}).unwrap(), Flow::More);
         assert_eq!(chain.finish().unwrap().len(), 1);
         assert!(started.elapsed().as_secs() < 30, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_wide_document_is_charged_while_the_stages_that_stream_have_it() {
+        const WORKS_ON: &str = "what the pipeline holds with the document it works on is ";
+        // One tiny document that the first stage makes a wide one of, which the next ones copy.
+        let wide = [doc! {"$set": {"a": {"$range": [0, 20_000]}, "b": {"$range": [0, 20_000]}}}];
+        let one = {
+            let limits = Limits::default();
+            let stages = parsed(&wide);
+            let mut chain = build(&stages, &unused, &limits, &[]);
+            assert_eq!(chain.push(doc! {"_id": 1}).unwrap(), Flow::More);
+            held_docs_bytes(&chain.finish().unwrap())
+        };
+        assert!(one > 40_000 * std::mem::size_of::<Bson>(), "{one}");
+        let through = |then: &[Document], source: Document, cap: usize| {
+            let limits = Limits { buffer: BufferBudget::new(cap), ..Default::default() };
+            let stages = parsed(then);
+            let mut chain = build(&stages, &unused, &limits, &[]);
+            let ended = chain.push(source).and_then(|_| chain.finish()).map(|out| out.len());
+            assert!(ended.is_err() || limits.buffer.used() == 0, "given back");
+            ended.map_err(|e| e.to_string())
+        };
+        let size = doc! {"$project": {"n": {"$size": "$a"}}};
+        let steps: [(Document, usize); 5] = [
+            // Held with its copy, or with what is made of it.
+            (doc! {"$addFields": {"z": 1}}, 2),
+            (doc! {"$project": {"_id": 0}}, 2),
+            (doc! {"$replaceRoot": {"newRoot": "$$ROOT"}}, 2),
+            (doc! {"$redact": "$$KEEP"}, 2),
+            (doc! {"$match": {"b": {"$size": 20_000}}}, 1),
+        ];
+        for (step, times) in steps {
+            let pipeline = [&wide[..], &[step.clone(), size.clone()]].concat();
+            let ended = through(&pipeline, doc! {"_id": 1}, times * one - one / 10);
+            let refused = ended.expect_err(&format!("{step} within {times} documents"));
+            assert!(refused.starts_with(WORKS_ON), "{step}: {refused}");
+            assert_eq!(
+                through(&pipeline, doc! {"_id": 1}, times * one + one / 10),
+                Ok(1),
+                "{step}"
+            );
+        }
+
+        // A stored one is, from the first stage on, and so is one that a `$group` reads.
+        let numbers = || Bson::Array((0..40_000).map(Bson::Int32).collect());
+        let stored = || doc! {"_id": 1, "a": numbers()};
+        let group = doc! {"$group": {"_id": null, "n": {"$sum": {"$size": "$a"}}}};
+        for pipeline in
+            [vec![size.clone()], vec![group.clone()], vec![doc! {"$unwind": "$_id"}, group]]
+        {
+            let refused = through(&pipeline, stored(), held_bytes(&stored()) - 1);
+            let refused = refused.expect_err("less than the document");
+            assert!(refused.contains(WORKS_ON), "{pipeline:?}: {refused}");
+            assert_eq!(
+                through(&pipeline, stored(), 2 * held_bytes(&stored())),
+                Ok(1),
+                "{pipeline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_said_to_be_small_takes_less_than_is_charged() {
+        let text = |n: usize| "x".repeat(n);
+        let nested = |levels: usize, array: bool| {
+            (0..levels).fold(Bson::Null, |inner, _| {
+                if array { Bson::Array(vec![inner]) } else { Bson::Document(doc! {"a": inner}) }
+            })
+        };
+        let shapes: [&dyn Fn(usize) -> Document; 9] = [
+            &|n| (0..n).map(|i| (format!("f{i}"), Bson::Int32(1))).collect(),
+            &|n| (0..n).map(|i| (format!("f{i}"), Bson::String(text(1)))).collect(),
+            &|n| (0..n).map(|i| (format!("{i}{}", text(500)), Bson::Null)).collect(),
+            &|n| doc! {"a": vec![Bson::Int32(1); n]},
+            &|n| doc! {"a": vec![Bson::Document(doc! {"b": 1}); n]},
+            &|n| doc! {"a": vec![Bson::Array(vec![Bson::Null]); n]},
+            &|n| doc! {"a": text(512 * n)},
+            &|n| doc! {"a": nested(n, false)},
+            &|n| doc! {"a": nested(n, true)},
+        ];
+        for (at, shape) in shapes.iter().enumerate() {
+            let small = (0..400).take_while(|n| is_small(&shape(*n))).count();
+            assert!((20..200).contains(&small), "{at}: {small}");
+            for n in 0..small {
+                let held = held_bytes(&shape(n));
+                assert!(held <= OneDocument::UNCHARGED, "{at}, {n}: {held}");
+            }
+        }
+        let binary =
+            bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![0; 70_000] };
+        assert!(!is_small(&doc! {"a": binary}));
+    }
+
+    #[test]
+    fn a_small_document_on_its_way_is_not_charged() {
+        // A budget of one byte: nothing is asked of it for a document that is not kept.
+        let limits = Limits { buffer: BufferBudget::new(1), ..Default::default() };
+        let stages = parsed(&[
+            doc! {"$set": {"z": 1}},
+            doc! {"$project": {"z": 1}},
+            doc! {"$match": {"z": 2}},
+        ]);
+        let mut chain = build(&stages, &unused, &limits, &[]);
+        // Small at a glance, and small once it is measured.
+        let text = doc! {"_id": 1, "t": "x".repeat(10_000)};
+        let fields: Document = (0..90).map(|i| (format!("f{i}"), Bson::Int32(i))).collect();
+        assert!(is_small(&text) && !is_small(&fields));
+        for doc in [text, fields] {
+            assert_eq!(chain.push(doc).unwrap(), Flow::More);
+        }
+        assert_eq!(chain.finish().unwrap(), Vec::<Document>::new());
     }
 
     #[test]
