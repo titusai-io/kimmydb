@@ -14,7 +14,7 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 ### Changed
 
-- **A start that reads the whole oplog takes a fraction of the time on a disk that seeks ([ADR-313](docs/decisions.md#adr-313--the-walk-of-a-first-start-reads-the-file-in-its-order)).** The first start after a schema step and the first after a restore check the version vector against the oplog, in the order of its keys, which is not the order of the file. The pages are now read ahead in the order of the file. With 2.19 million entries (2.3 GB) on one spinning disk and nothing cached, that is 103 s for one member, where it was 210 s, and 5 minutes for three that start at once, where it was up to 27. Such a start uses up to some 400 MiB of file cache, and works with less, slower. An upgrade from 0.75.0 has no such start.
+- **A start that reads the whole oplog takes a fraction of the time on a disk that seeks ([ADR-313](docs/decisions.md#adr-313--the-walk-of-a-first-start-reads-the-file-in-its-order)).** The first start after a schema step and the first after a restore check the version vector against the oplog, in the order of its keys, which is not the order of the file. The pages are now read ahead in the order of the file. With 2.19 million entries (2.3 GB) on one spinning disk and nothing cached, that is 103 s for one member, where it was 210 s, and 5 minutes for three that start at once, where it was up to 27. It takes some 600 MiB of file cache beside the 300 MiB of the member itself. With less a start takes about as long as with 0.75.0. An upgrade from 0.75.0 has no such start.
 
 ## 0.75.0 - 2026-12-27
 

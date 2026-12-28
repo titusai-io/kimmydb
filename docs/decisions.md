@@ -20601,7 +20601,7 @@ The last row belongs to the spawn lint (ADR-184). That walk ends a `#[cfg(test)]
 
 **Decision.** The first I/O error the storage backend returns, of any kind, marks the engine failed, and the daemon stops the process with status 70 so that it is restarted. On restart redb repairs the file before the node serves. This applies the ruling that a poisoned engine exits rather than failing liveness: exiting is the restart that works in every deployment, and compose consumes no health signal. It uses ADR-184's exit path.
 
-- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). One kind of read is left out: those that plan the drop purger's way through the file ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)). They are advice, and nothing rests on what they return.
+- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). The reads that plan a way through the file are left out: the drop purger's ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)) and those of the walk of a first start ([ADR-313](#adr-313--the-walk-of-a-first-start-reads-the-file-in-its-order)). They are advice, and nothing rests on what they return.
 - **What reads it:** `Engine::storage_failed`. `/readyz` answers 503 on it before it touches the engine.
 - **What acts on it:** the one reaction `Engine::on_storage_failure` installs. In `kimmyd` that is a structured `ERROR`, a line on stderr, the exit marker `storage_failed` with the call and error as its cause, a flush of both streams, and `exit(70)`. The next start announces the marker at `WARN`.
 - **A repair is logged:** a start that repairs an existing file logs `repairing the database after an unclean stop` and how long the repair took. redb repairs silently otherwise. Since ADR-204 the line also says whether the repair rolled back the latest commit, and `kimmy_store_repairs_total{rolled_back}` counts it.
@@ -34188,6 +34188,6 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 - *A stretch as long as memory allows.* It made no start faster where 2 GiB were there, and would ask how much there is.
 
 **Costs.**
-- What lies in the gaps is read as well: 6.0 GB where it was 2.8 for one member.
-- A stretch is in the file cache at once. A member with less memory than some 400 MiB to spare loses pages before the walk is there, and reads them again one by one.
+- What lies in the gaps is read as well: 6.0 GB for one member, where 0.75.0 read 3.7 and this change without gaps 2.8.
+- A stretch is in the file cache at once, its gaps with it: some 600 MiB on these stores, beside the 300 MiB that the member itself takes at the default `storage.cache_bytes`. A member with less loses pages before the walk is there and reads them again one by one. In containers without room for a stretch it read up to 1.6 times the bytes of a walk that does not read ahead, in about as many reads, which is some 5 % slower.
 - A few megabytes for a plan while the start checks.
