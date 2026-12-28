@@ -146,6 +146,7 @@ pub mod tables;
 #[doc(hidden)]
 pub mod test_pull;
 mod tombstone_horizon;
+mod unsendable;
 pub mod validator;
 pub mod vector_aside;
 mod vector_removal;
@@ -693,6 +694,7 @@ pub use sync::{
     coverage_up_to, is_delivered_to_consumers, lacks_collected, lag_behind_ms,
     lag_beyond_horizon_ms,
 };
+pub use unsendable::InPlace;
 pub use vector_source::{
     SourceMetaRead, SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,
 };
@@ -771,6 +773,8 @@ mod st_repair_tests;
 mod st_s2_tests;
 #[cfg(test)]
 mod st_v1_tests;
+#[cfg(test)]
+mod unsendable_tests;
 #[cfg(test)]
 mod vector_aside_tests;
 #[cfg(test)]

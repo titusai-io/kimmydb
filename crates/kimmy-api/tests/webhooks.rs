@@ -2787,6 +2787,41 @@ async fn a_document_too_deep_for_a_dead_letter_is_left_out_and_holds_nothing_up(
     }
 }
 
+/// A document that would take too much merge state in its dead letter to be sent to a peer is left out as well (ADR-311),
+/// and what comes after it is not held up.
+#[tokio::test]
+async fn a_document_with_too_large_a_state_for_a_dead_letter_is_left_out_and_holds_nothing_up() {
+    use kimmy_core::MergePolicy::{Document, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_for(&dir);
+    let e = &state.engine;
+    let orders = e.create_collection_with_policy("shop", "orders", Document, None).unwrap();
+    e.create_collection_with_policy("shop", "orders_dlq", Field, None).unwrap();
+    let (addr, status, seen, _) = switchable_receiver(500).await;
+    let req = registration(serde_json::json!({
+        "url": format!("http://{addr}/hook"),
+        "maxAttempts": 1,
+        "deadLetterCollection": "orders_dlq"
+    }))
+    .unwrap();
+    register_through_the_api(&state, &req).await;
+
+    let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+    e.insert(&orders, doc! { "_id": "wide", "n".repeat(240_000): numbers }).unwrap();
+    let mut backoff = dispatch::Backoff::default();
+    assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 1);
+    let dead = dlq_docs(&state, "shop", "orders_dlq");
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].get("document"), Some(&bson::Bson::Null));
+    assert_eq!(dead[0].get_str("omittedReason").unwrap(), "documentTooLarge");
+
+    status.store(200, Ordering::SeqCst);
+    seen.lock().clear();
+    e.insert(&orders, doc! { "_id": "after", "v": 1 }).unwrap();
+    assert_eq!(pass_with(&state, &mut backoff).await.delivered, 1);
+    assert!(seen.lock()[0].body.contains("after"));
+}
+
 #[tokio::test]
 async fn replicated_conflict_resolved_deduplicates_to_one_dlq_document_by_canonical_event_id() {
     let dir_a = tempfile::tempdir().unwrap();

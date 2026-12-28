@@ -47,7 +47,8 @@ search for the ids its filter admits); narrow the query. An aggregation, or a `f
 vector search of that kind, that the node's aggregation memory pool is in use for is `timeout`
 (`503`, retry `wait`, with `Retry-After: 1`; for a write, at once and with nothing written).
 `document_too_large` and `id_too_large` (`413`, retry `no`) refuse a write whose
-document encodes to more than 16 MiB or whose `_id` is over 4096 bytes; resending
+document encodes to more than 16 MiB, or takes more than 40 MiB with its merge state
+in a collection with the merge policy `field`, or whose `_id` is over 4096 bytes; resending
 it fails the same way ([ADR-250](decisions.md#adr-250--size-caps-at-client-admission)).
 `validation_failed` (`422`, retry `no`) refuses a write whose document fails its
 collection's validator under `validationAction: "error"`; the message names the keyword
