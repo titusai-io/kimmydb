@@ -2490,6 +2490,22 @@ fn the_sort_keys_taken_are_charged() {
 }
 
 #[test]
+fn the_table_of_the_partitions_is_charged() {
+    let input: Vec<Document> = (0..8).map(|i| doc! {"p": i.to_string().repeat(10_000)}).collect();
+    let held: usize = input.iter().map(size).sum();
+    // Beside the documents it has the value of each partition twice: as it is, for their order,
+    // and as what the partition is found by.
+    let values = 8 * 10_000;
+    let spec = spec_of(set(doc! {"partitionBy": "$p", "output": {"n": {"$count": {}}}}));
+    let refused = window::apply(&spec, input.clone(), &capped(held + 2 * values), &[]);
+    assert!(matches!(refused, Err(Error::ValueTooLarge { .. })), "{refused:?}");
+    // The rest of the table, and the outputs after it, take less than they do once.
+    let limits = capped(held + 3 * values);
+    assert_eq!(window::apply(&spec, input, &limits, &[]).unwrap().len(), 8);
+    assert_eq!(limits.buffer.used(), 0);
+}
+
+#[test]
 fn the_stages_of_one_pipeline_and_the_branches_of_a_facet_share_one_budget() {
     let input = series(&[1, 2, 3, 4, 5]);
     let held: usize = input.iter().map(size).sum();

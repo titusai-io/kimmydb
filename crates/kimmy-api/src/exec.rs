@@ -1236,7 +1236,8 @@ async fn find_response_inner(
     }
 
     // Bound concurrent blocking scans via `walk_permits`. Primary-key lookups
-    // (`IdLookup`) run inline without `blocking(...)` and bypass the semaphore.
+    // (`IdLookup`) bypass the semaphore, and run inline without `blocking(...)`
+    // where the filter asks for nothing but a few `_id`s.
     let _permit = if plan::choose_primary_key(&prepared.filter).is_none() {
         Some(
             state

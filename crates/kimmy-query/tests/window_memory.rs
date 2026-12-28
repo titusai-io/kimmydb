@@ -193,7 +193,8 @@ fn cases() -> Vec<Case> {
     case(
         "$setWindowFields, columns of values that are missing",
         empty,
-        DOCS,
+        // Few enough that their sort keys fit.
+        40_000,
         doc! {"$setWindowFields": {"sortBy": {"t": 1}, "output": gone}},
     );
     case(
