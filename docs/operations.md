@@ -842,7 +842,7 @@ minutes, and `kimmy_sync_unsendable_total` counts every ask. It ends in one of f
 
 - **`each member that lacks it is told to take a snapshot of the whole database in its place`**.
   Nothing to do. The document is small enough by now, or gone. Every member that lacks the entry
-  pulls the whole database: at least once, and once for each member that holds such an entry. Until it has
+  pulls the whole database: at least once, and about once for each other member that holds such an entry. Until it has
   it, it answers `503 catching_up`, as one does that was away for longer than retention. Its log says the
   same words for both, `behind the peer's retention horizon; falling back to a snapshot`. **Members that lack
   the entry do so at about the same time**, and the one that holds it answers. Where several hold one, they take
@@ -873,8 +873,8 @@ that lacks such an entry says there, about every five minutes, `sync round faile
 entry at or after … cannot replicate`, and `peer` is the member that holds it. If no member says so, no snapshot
 comes of the upgrade. If one does, and the document was deleted or its collection dropped already, **the upgrade
 of the member that holds the entry begins the snapshots**, at once and in the middle of a rolling upgrade: plan it
-for a time when the other members may be out for as long as one pull of the whole database takes, and that once for
-each member that holds an entry. Upgrade the next member when the ones before it are ready, as always. If the
+for a time when the other members may be out for as long as one pull of the whole database takes, and that about
+once for each other member that holds an entry. Upgrade the next member when the ones before it are ready, as always. If the
 document is still there, nothing begins until you delete it.
 
 A document that was put together from writes of several members can come to be larger than a frame
