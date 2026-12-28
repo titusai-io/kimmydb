@@ -1797,19 +1797,12 @@ async fn the_aggregate_tool_runs_a_pipeline_as_the_calling_principal() {
     assert_eq!(docs[1]["n"], 2);
 }
 
-/// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
-/// it has been sent, as it does over REST (ADR-315): the answers of clients that do not read them
-/// would otherwise be held by nothing, and thirty of them ended a node of 2 GiB.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_answer_of_an_aggregation_is_charged_until_it_has_been_sent() {
-    use http_body_util::BodyExt;
+/// The response to a call of `aggregate` that answers 500 documents with a text of 1,000 times
+/// `character`, not read yet.
+async fn call_for_texts_of(server: &Server, character: &str) -> http::Response<axum::body::Body> {
     use tower::ServiceExt;
 
-    let server = Server::start().await;
-    seed(&server);
-    let token = server.root();
-    let app = kimmy_mcp::mcp_router(Arc::clone(&server.state), Vec::new(), unhurried());
-    let text = "x".repeat(1_000);
+    let text = json!({ "$literal": character.repeat(1_000) });
     let pipeline = json!([
         { "$limit": 1 }, { "$project": { "n": { "$range": [0, 500] }, "text": text } },
         { "$unwind": "$n" },
@@ -1818,29 +1811,64 @@ async fn the_answer_of_an_aggregation_is_charged_until_it_has_been_sent() {
         "name": "aggregate",
         "arguments": { "database": "sales", "collection": "orders", "pipeline": pipeline },
     }});
-    let call = async || {
-        let request = http::Request::post("/mcp")
-            .header("host", "127.0.0.1")
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("authorization", format!("Bearer {token}"))
-            .body(axum::body::Body::from(body.to_string()))
-            .unwrap();
-        app.clone().oneshot(request).await.unwrap()
-    };
-    let pool = server.state.aggregate_memory().pool();
+    let request = http::Request::post("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("authorization", format!("Bearer {}", server.root()))
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let app = kimmy_mcp::mcp_router(Arc::clone(&server.state), Vec::new(), unhurried());
+    app.oneshot(request).await.unwrap()
+}
 
-    // Answered and not yet read: charged for no less than what is waiting to be sent.
-    let answer = call().await;
-    assert_eq!(answer.status(), 200);
-    let held = pool.used();
-    let sent = answer.into_body().collect().await.unwrap().to_bytes();
-    assert!(sent.len() > 1_000_000, "the text twice, as text and structured: {}", sent.len());
-    assert!(held >= sent.len(), "{held} bytes charged for an answer of {}", sent.len());
-    // Sent, and then dropped unread: given back both times.
-    assert_eq!((pool.used(), pool.holders()), (0, 0));
-    drop(call().await);
-    assert_eq!((pool.used(), pool.holders()), (0, 0));
+/// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
+/// it has been sent, as it does over REST (ADR-315): the answers of clients that do not read them
+/// would otherwise be held by nothing, and thirty of them ended a node of 2 GiB. It is what is
+/// waiting to be sent that is charged, the text twice, as structured content and as a text that is
+/// JSON inside of JSON, however long each character of it is written; the value it was written
+/// from is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_an_aggregation_is_charged_until_it_has_been_sent() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    let pool = server.state.aggregate_memory().pool();
+    for (character, written) in [("x", 2), ("\"", 6), ("\n", 5), ("\u{1}", 13)] {
+        let answer = call_for_texts_of(&server, character).await;
+        assert_eq!(answer.status(), 200);
+        let held = pool.used();
+        let sent = answer.into_body().collect().await.unwrap().to_bytes();
+        assert!(sent.len() > written * 500_000, "{character:?}: {}", sent.len());
+        assert_eq!(held, sent.len(), "{character:?}");
+        // Sent, and then dropped unread: given back both times.
+        assert_eq!((pool.used(), pool.holders()), (0, 0));
+        drop(call_for_texts_of(&server, character).await);
+        assert_eq!((pool.used(), pool.holders()), (0, 0));
+    }
+}
+
+/// What is written of an answer is charged before it is written: a limit that takes the documents,
+/// the value and three times its text is too small for a text that is written at thirteen times
+/// its length, and that is a refusal and not an answer nobody counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_refused_for_the_length_its_texts_have_once_they_are_escaped() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    server.state.set_aggregate_memory(kimmy_api::AggregateMemory::new(4 << 20, 64 << 20));
+    for (character, answered) in [("x", true), ("\u{1}", false)] {
+        let answer = call_for_texts_of(&server, character).await;
+        let answer = answer.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        let count = &answer["result"]["structuredContent"]["count"];
+        assert_eq!(count == &json!(500), answered, "{character:?}");
+        if !answered {
+            assert_eq!(answer["error"]["data"]["error"], "answer_too_large", "{character:?}");
+        }
+    }
 }
 
 /// `$sum` over a `Decimal128` is exact through the tool as over REST (ADR-252):

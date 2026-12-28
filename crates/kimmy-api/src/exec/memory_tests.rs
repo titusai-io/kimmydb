@@ -548,7 +548,7 @@ fn the_body_the_route_sends_is_the_bytes_serde_json_gives_for_the_value() {
 }
 
 #[test]
-fn a_value_that_is_sent_is_charged_what_it_holds_and_then_the_texts_it_is_sent_as() {
+fn a_value_that_is_sent_is_charged_what_it_holds_and_then_what_is_written_from_it() {
     // 20,000 documents of one number each: 10 bytes of JSON or so, and a value of many times
     // that. What the lease holds once the documents are gone is the value, not its JSON.
     let dir = tempfile::tempdir().unwrap();
@@ -560,17 +560,40 @@ fn a_value_that_is_sent_is_charged_what_it_holds_and_then_the_texts_it_is_sent_a
             conclude(&state, (docs, None), &limits, None, None, shape).unwrap().into_ready();
         (answer.into_value(), hold.unwrap().bytes())
     };
-    let (value, sent) = held(small.clone(), Shape::ValueSent);
-    let (same, json) = held(small, Shape::Value);
+    let (value, sent) = held(small.clone(), Shape::ValueSent(|_| 0));
+    let (same, json) = held(small.clone(), Shape::Value);
     assert_eq!(value, same);
     let slot = std::mem::size_of::<Value>();
     assert!(json < 20_000 * 20, "{json}");
     assert!(sent > 20_000 * 3 * slot, "{sent}: a value for the document, one for its field");
 
-    // A text is held once in the value and twice more in what is written from it.
-    let (_, sent) = held(padded(10, 100_000), Shape::ValueSent);
-    let texts = 10 * (kimmy_query::budget::held_blob(100_000) + 2 * 100_000);
+    // What the caller writes from each document is charged beside the value, to the byte.
+    let (_, written) = held(small, Shape::ValueSent(|doc| 100 + json_len(doc)));
+    assert_eq!(written, sent + 20_000 * 100 + json);
+
+    // A text is held once in the value.
+    let (_, sent) = held(padded(10, 100_000), Shape::ValueSent(|_| 0));
+    let texts = 10 * kimmy_query::budget::held_blob(100_000);
     assert!((texts..texts + 20_000).contains(&sent), "{sent} for {texts}");
+}
+
+#[test]
+fn an_answer_that_is_sent_is_refused_for_what_would_be_written_from_it() {
+    // The value fits a limit that what is written from it does not: refused before the caller
+    // has the value to write it from.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with(&dir, padded(10, 1_000), vec![]);
+    state.set_aggregate_memory(AggregateMemory::new(200_000, 64 << 20));
+    let run = |written: fn(&Value) -> usize| {
+        block_on(aggregate_value_held(&state, &root(), "app", "orders", &json!([]), written))
+    };
+    let (value, lease) = run(|_| 1_000).unwrap();
+    assert_eq!(value["count"], 10);
+    assert!(lease.unwrap().bytes() > 10 * 2_000);
+    let err = run(|_| 20_000).unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{}", err.message);
+    names(&err, "the answer");
+    assert_eq!(state.aggregate_memory().pool().used(), 0);
 }
 
 #[test]

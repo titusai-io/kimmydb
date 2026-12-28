@@ -116,8 +116,14 @@ async fn authenticate(
     if fired.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(kimmy_api::ApiError::timeout(limits.request_timeout));
     }
-    let Some(lease) = hold.take() else { return Ok(response) };
+    let Some(mut lease) = hold.take() else { return Ok(response) };
     let (parts, body) = response.into_parts();
+    // The response has been written: the value and the text it was written from are gone, and what
+    // waits for the client is the body.
+    if let Some(left) = http_body::Body::size_hint(&body).exact() {
+        let left = usize::try_from(left).unwrap_or(usize::MAX);
+        lease.release(lease.bytes().saturating_sub(left));
+    }
     let body = kimmy_api::hold_until_sent(body, lease).await.map_err(|e| {
         kimmy_api::ApiError::new(
             http::StatusCode::INTERNAL_SERVER_ERROR,
