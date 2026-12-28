@@ -1779,7 +1779,7 @@ line says otherwise; a value of the wrong type is a `400` naming the operator.
 | `$trim` `$ltrim` `$rtrim` | `{input, chars}` | `chars` is a **set of code points** to strip, not a prefix. Without it: NUL, space, U+0009 to U+000D, U+00A0, U+1680 and U+2000 to U+200A (not U+0085, U+2028, U+2029, U+202F, U+205F, U+3000). `chars: ""` strips nothing; a null `chars` gives null |
 | `$indexOfCP` `$indexOfBytes` | `[string, substring, start?, end?]` | Position of the first match, or `-1`; counted in code points or in bytes. `start` and `end` must be non-negative whole numbers. A null string is null; the substring must be a string. **`end` means different things.** `$indexOfBytes` searches the bytes `[start, end)` and finds the substring only when it lies wholly inside them. `$indexOfCP` bounds where a match may *start*: it tries each position from `start` up to, not including, `end` or the end of the string, and the match may run past `end`. So `["abcabc", "bc", 0, 2]` is `1` for `$indexOfCP` and `-1` for `$indexOfBytes`. An empty substring is found at `start` only while `start` is before `end` and before the end of the string for `$indexOfCP` (`["abc", "", 2]` is `2`, `["abc", "", 3]` and `["abc", "", 1, 1]` are `-1`), and up to the end for `$indexOfBytes` (`["abc", "", 3]` is `3`); `["", ""]` is `0` for both |
 | `$regexMatch` | `{input, regex, options}` | `true`/`false`; null input or regex is `false` |
-| `$regexFind` | same | `{match, idx, captures}` or null; `idx` in **code points**, `captures` one string per group (null for a group that took no part) |
+| `$regexFind` | same | `{match, idx, captures}` or null; `idx` in **code points**, `captures` one string per group (null for a group that took no part). The answer is refused (`413`) when it passes 64 MiB as BSON |
 | `$regexFindAll` | same | An array of those documents, left to right, not overlapping; null input or regex is `[]`. After an empty match the search resumes one code point on, and the search stops when the next one would start at the end of the input, so an empty match at the end is found only when the search that found it began earlier: `a*` over `"abc"` finds `"a"` at 0 and empty matches at 1 and 2 (not 3), `a*` over `"aaa"` finds `"aaa"` only, `b*` over `"ab"` finds empty at 0 and `"b"` at 1, `\b` over `"ab cd"` is 0, 2, 3 and 5, and an empty pattern over `""` finds one empty match. The answer is refused (`413`) when its documents pass 64 MiB as BSON |
 | `$replaceOne` `$replaceAll` | `{input, find, replacement}` | `find` is literal text, not a pattern. Any of the three null gives null; an empty `find` matches before the first code point (`$replaceAll`: between every one and at both ends). A result of 16 MiB or more is refused (`413`), worked out before anything is built |
 | `$strcasecmp` | `[a, b]` | `-1`, `0` or `1`. **Folds ASCII only**, to upper case: `é` and `É` differ, and `_` sorts above `a`. Null is `""`; a number is read as its text, an integer in full and a double with **six significant digits** as C's `%g` prints it (`1e+21`, `0.3` for `0.1 + 0.2`, `1.23457e+11`, `nan`, `inf`), which is not what `$toString` prints |
@@ -1807,7 +1807,8 @@ string at each step stops at the limit. `$concatArrays` (and so a `$reduce` that
 doubles an array), `$map`, `$zip`, an array literal, `$split` and `$objectToArray`
 count what they collect and answer the same `413` past 16 MiB. `$regexFindAll`
 answers `413` past 64 MiB of match documents (counted as BSON), the reference's
-own limit. The message names what hit which limit, for example `the array $map
+own limit, and so does `$regexFind`: each group of its one match can be a copy of
+the whole text. The message names what hit which limit, for example `the array $map
 builds is 20971520 bytes, over the 16 MiB array limit`. `$range` is bounded by its
 bytes, which are worked out before it builds anything; `$zip` is also bounded by
 its cells (1,000,000), a `400`.
@@ -1836,7 +1837,10 @@ operands of an operator before its last, the variables of a `$let` and of a `$lo
 `$map`, `$filter`, `$reduce` and `$zip` walk and what has been built so far are counted together,
 over all the expressions that stand in each other, and refused with a `413`: `what the expression
 holds beside its first three values is N bytes, over the 32 MiB limit of an expression`. A value
-is at most 16 MiB, so five of the largest may be in hand.
+is at most 16 MiB, so five of the largest may be in hand. `$regexFind` and `$regexFindAll` count here
+what a search for the groups of their pattern takes, before they search: it grows with the square of
+the groups, and a pattern of a few groups takes some kilobytes
+([ADR-317](decisions.md#adr-317--the-work-of-one-small-update-is-not-the-product-of-its-parts-and-ends-at-the-deadline)).
 
 **No value a query builds is deeper than 256 levels** of documents and arrays within each other.
 A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass
