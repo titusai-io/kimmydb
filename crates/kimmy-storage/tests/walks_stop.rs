@@ -1099,7 +1099,7 @@ const IN_WRITE_SITES: &[&str] = &[
 /// as `(file under crates/, function)`.
 const CHECKED_LOOPS: &[(&str, &str)] = &[
     // The HNSW insert loop, over vectors already read.
-    ("kimmy-vector/src/index.rs", "HnswIndex::build_once"),
+    ("kimmy-vector/src/index.rs", "insert"),
     // A local model's embedding, which holds the worker's engine while it runs.
     ("kimmy-vector/src/worker.rs", "EmbeddingWorker::call_provider"),
 ];
