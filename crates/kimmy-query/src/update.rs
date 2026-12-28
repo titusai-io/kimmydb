@@ -18,7 +18,7 @@ use crate::aggregate::group_key;
 use crate::expr::Expr;
 use crate::filter::{self, ArrayPosition, Filter, type_name_of as type_name};
 use crate::path::{self, FEW_REMOVALS};
-use crate::shape::{self, SortKey};
+use crate::shape::{self, SortKey, goes_through};
 use crate::update_pipeline::UpdatePipeline;
 use crate::update_places::{Places, places_of};
 
@@ -1176,9 +1176,10 @@ struct Made {
     /// The fields the operations of one operator remove, if the update removes many: taken out
     /// before an operation of another operator is applied, so that it reads the document as if
     /// each had gone at its turn. The operations of `$unset` read nothing. Those of `$rename` read
-    /// their own two places, which the update writes to nowhere else, and the ways to them through
-    /// documents, and show in a refusal only a value that is no document and has none renamed out
-    /// of it.
+    /// their own two places, which no other operation of the update writes to, and the ways to them
+    /// through documents, and show in a refusal only a value that is no document and has none renamed
+    /// out of it. The two places of one `$rename` can meet, and then its field is not one to take out
+    /// (see [`Made::rename`]).
     removals: Option<path::Removals>,
     removing: Option<std::mem::Discriminant<OpKind>>,
 }
@@ -1192,6 +1193,29 @@ impl Made {
         path::set_checked(doc, path, value, &mut self.created).map_err(Error::InvalidUpdate)?;
         // A position past the end of an array fills it with nulls up to there.
         self.check()
+    }
+
+    /// Move `value`, which is at `from`, to `to`: it is taken out first, and then written.
+    ///
+    /// The parser lets the two places be one, or one inside the other, and a collection whose
+    /// documents are merged whole takes that. Then what is written is where the source was, so the
+    /// source cannot be taken out later.
+    fn rename(&mut self, doc: &mut Document, from: &str, to: &str, value: Bson) -> Result<()> {
+        match &mut self.removals {
+            None => {
+                path::unset_checked(doc, from);
+            }
+            // It goes with all that is at the target.
+            Some(_) if goes_through(from, to) => {}
+            Some(removals) if from != to && !goes_through(to, from) => removals.unset(doc, from)?,
+            Some(removals) => {
+                // What a value counts for is that of a positional path, which no `$rename` has.
+                debug_assert!(!self.repeated);
+                removals.move_inside(doc, from, to, value, &mut self.created)?;
+                return self.check();
+            }
+        }
+        self.set(doc, to, value)
     }
 
     fn remove(&mut self, doc: &mut Document, path: &str) -> Result<()> {
@@ -1469,8 +1493,7 @@ fn apply_one(
                         )));
                     }
                 }
-                made.remove(doc, path)?;
-                made.set(doc, target, value)?;
+                made.rename(doc, path, target, value)?;
             }
         }
 

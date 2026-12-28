@@ -5224,6 +5224,56 @@ async fn a_document_too_deep_for_a_field_collection_is_refused_with_the_limit() 
     assert_eq!(res.status, 200, "{:?}", res.body);
 }
 
+/// A `$rename` whose two places are one, or one inside the other, among so many others that their
+/// fields are taken out together: a collection with the merge policy `document` keeps the value where
+/// it was sent, and one with `field` refuses the update and writes nothing.
+#[tokio::test]
+async fn a_rename_whose_places_meet_loses_nothing_among_many_others() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for policy in ["field", "document"] {
+        let made = json!({ "name": policy, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+    }
+    let there = json!({ "a": { "a": 1, "b": 2 }, "c": 3 });
+    let cases = [
+        ("x", "x", there.clone()),
+        ("x", "x.b", json!({ "b": there })),
+        ("x.a", "x.a.b", json!({ "a": { "b": { "a": 1, "b": 2 } }, "c": 3 })),
+        ("x.a", "x", json!({ "a": 1, "b": 2 })),
+    ];
+    for others in [31, 32, 33, 50] {
+        for (at, (from, to, want)) in cases.iter().enumerate() {
+            let id = format!("{others}-{at}");
+            let mut doc = json!({ "_id": id, "x": there });
+            let mut names = json!({ *from: to });
+            for i in 0..others {
+                doc[format!("f{i}")] = json!(i);
+                names[format!("f{i}")] = json!(format!("g{i}"));
+            }
+            for policy in ["field", "document"] {
+                let coll = format!("/v1/db/shop/coll/{policy}");
+                server.post(&format!("{coll}/docs"), Some(&token), doc.clone()).await;
+                let update = json!({ "filter": { "_id": id }, "update": { "$rename": names } });
+                let res = server.post(&format!("{coll}/update"), Some(&token), update).await;
+                let now = server.get(&format!("{coll}/docs/{id}"), Some(&token)).await.body;
+                let now = now.get("document").cloned().unwrap_or(now);
+                if policy == "field" {
+                    assert_eq!(res.status, 400, "{from} to {to}: {:?}", res.body);
+                    let text = res.body["message"].as_str().unwrap();
+                    assert!(text.contains("the update names both"), "{from} to {to}: {text}");
+                    assert_eq!(now["x"], there, "{from} to {to}");
+                    assert_eq!(now["f0"], 0);
+                } else {
+                    assert_eq!(res.body["modified"], 1, "{from} to {to}: {:?}", res.body);
+                    assert_eq!(now["x"], *want, "{from} to {to}, {others} others");
+                    assert_eq!((&now["g0"], now.get("f0")), (&json!(0), None));
+                }
+            }
+        }
+    }
+}
+
 /// `describe` of a `field` collection names what it keeps of the conflicts its merge settled (Step 4): `R`, `K` and the cut,
 /// the creator's, fixed at creation; a `document` collection names none.
 #[tokio::test]

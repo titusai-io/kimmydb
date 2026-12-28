@@ -991,9 +991,18 @@ pub fn unset_checked(doc: &mut Document, path: &str) -> bool {
 /// taking many out of a wide document one by one is the square of its fields.
 #[derive(Debug, Default)]
 pub struct Removals {
-    /// The names, by the way to the document they are in: its segments, a position as its number.
-    by_document: std::collections::BTreeMap<Vec<String>, std::collections::HashSet<String>>,
+    /// By the way to the document the fields are in: its segments, a position as its number.
+    by_document: std::collections::BTreeMap<Vec<String>, Leaving>,
     names: usize,
+}
+
+/// The fields of one document that leave their place in it.
+#[derive(Debug, Default)]
+struct Leaving {
+    /// Those that go.
+    gone: std::collections::HashSet<String>,
+    /// Those that were written anew: they have their value, and go to the end.
+    anew: Vec<String>,
 }
 
 /// The most names [`Removals`] holds before it takes them out.
@@ -1036,22 +1045,80 @@ impl Removals {
                 }
             }
             Place::Document(held) if held.contains_key(*name) => {
-                let names = self.by_document.entry(at).or_default();
-                self.names += usize::from(names.insert((*name).to_string()));
+                let leaving = self.by_document.entry(at).or_default();
+                self.names += usize::from(leaving.gone.insert((*name).to_string()));
             }
             Place::Document(_) => {}
         }
+        self.settle_if_many(doc)
+    }
+
+    /// Take the field at `from` out and write `value` at `to`, which is the same place or one inside
+    /// it, as [`unset_checked`] and then [`set_checked`] do: what was there is gone, and the field
+    /// is a new one of its document, which stands at the end. It has its value at once, and goes to
+    /// its place with those that are taken out. The way to `from` leads through documents alone.
+    pub fn move_inside(
+        &mut self,
+        doc: &mut Document,
+        from: &str,
+        to: &str,
+        value: Bson,
+        created: &mut Created,
+    ) -> crate::Result<()> {
+        let refused = crate::Error::InvalidUpdate;
+        crate::limits::check_path_names(to).map_err(refused)?;
+        let (from, to) = (segments(from), segments(to));
+        let (name, way) = from.split_last().expect("a path has a segment");
+        let mut trail = Trail::default();
+        let mut held = &mut *doc;
+        for seg in way {
+            let Some(Bson::Document(child)) = held.get_mut(*seg) else {
+                return Err(crate::Error::Internal(format!("no document at {seg:?} of {from:?}")));
+            };
+            trail.way.push((*seg).into());
+            held = child;
+        }
+        // Written as into a document that does not have the field.
+        let mut alone = Document::new();
+        write_in_document(&mut alone, &to[way.len()..], value, &mut trail, created)
+            .map_err(refused)?;
+        held.extend(alone);
+        let way: Vec<String> = way.iter().map(|seg| (*seg).to_string()).collect();
+        self.by_document.entry(way).or_default().anew.push((*name).to_string());
+        self.names += 1;
+        self.settle_if_many(doc)
+    }
+
+    fn settle_if_many(&mut self, doc: &mut Document) -> crate::Result<()> {
         if self.names >= MOST_REMOVALS { self.settle(doc) } else { Ok(()) }
     }
 
-    /// Take out what is held: the fields that stay keep their order.
+    /// Take out what is held: the fields that stay keep their order, and those written anew follow
+    /// them. If the update makes other fields in the same document, [`settle_created`] puts all of
+    /// them in the one order they have.
     pub fn settle(&mut self, doc: &mut Document) -> crate::Result<()> {
         self.names = 0;
-        for (way, names) in std::mem::take(&mut self.by_document) {
+        for (way, Leaving { mut gone, anew }) in std::mem::take(&mut self.by_document) {
             let way: Vec<&str> = way.iter().map(String::as_str).collect();
             let Some(held) = document_at(doc, &way) else { continue };
             crate::deadline::tick_n(1 + held.len())?;
-            remove_fields(held, &names);
+            if anew.is_empty() {
+                remove_fields(held, &gone);
+                continue;
+            }
+            gone.extend(anew.iter().cloned());
+            let mut values: HashMap<String, Bson> = HashMap::with_capacity(anew.len());
+            let mut stay = Document::new();
+            for (name, value) in std::mem::take(held) {
+                if !gone.contains(&name) {
+                    stay.insert(name, value);
+                } else {
+                    values.insert(name, value);
+                }
+            }
+            let back = anew.into_iter().filter_map(|name| values.remove_entry(&name));
+            stay.extend(back);
+            *held = stay;
         }
         Ok(())
     }

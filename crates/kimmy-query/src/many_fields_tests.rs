@@ -94,6 +94,56 @@ fn fields_taken_out_together_leave_what_they_leave_one_by_one() {
     }
 }
 
+/// `$rename`s one after the other, each source taken out before its target is written, and the new
+/// fields put in order at the end.
+fn renamed_one_by_one(doc: &Document, renames: &[(String, String)]) -> Document {
+    let mut out = doc.clone();
+    let mut created = crate::path::Created::new();
+    for (from, to) in renames {
+        let Some(value) = crate::path::get_checked(&out, from).cloned() else { continue };
+        crate::path::unset_checked(&mut out, from);
+        crate::path::set_checked(&mut out, to, value, &mut created).unwrap();
+    }
+    crate::path::settle_created(&mut out, &created);
+    out
+}
+
+fn renamed(doc: &Document, renames: &[(String, String)]) -> Document {
+    let names: Document = renames.iter().map(|(a, b)| (a.clone(), b.clone().into())).collect();
+    updated(&doc! { "$rename": names }, doc)
+}
+
+/// The two places of a `$rename` can be one, or one inside the other: what was there goes before
+/// the value is written, among any number of others.
+#[test]
+fn a_rename_onto_itself_its_parent_or_its_child_keeps_its_value() {
+    let one = doc! { "a": { "a": 1, "b": 2 }, "c": 3 };
+    let cases = [
+        ("x", "x", one.clone()),
+        ("x", "x.b", doc! { "b": one.clone() }),
+        ("x", "x.b.c", doc! { "b": { "c": one.clone() } }),
+        ("x.a", "x.a", doc! { "c": 3, "a": { "a": 1, "b": 2 } }),
+        ("x.a", "x.a.b", doc! { "c": 3, "a": { "b": { "a": 1, "b": 2 } } }),
+        ("x.a", "x", doc! { "a": 1, "b": 2 }),
+        ("x.c", "x", doc! {}),
+    ];
+    for (from, to, want) in cases {
+        for others in [0, 1, 30, 31, 32, 33, 34, 100, 300] {
+            let mut doc = doc! { "_id": 1, "x": one.clone(), "last": 1 };
+            doc.extend(fields(others));
+            let mut renames: Vec<(String, String)> =
+                (0..others).map(|i| (format!("f{i}"), format!("g{i}"))).collect();
+            renames.insert(others / 2, (from.into(), to.into()));
+            let got = renamed(&doc, &renames);
+            // `==` of documents does not look at the order of their fields.
+            let want = if want.is_empty() { Bson::Int32(3) } else { want.clone().into() };
+            assert_eq!(format!("{:?}", got.get("x")), format!("{:?}", Some(&want)), "{others}");
+            let whole = renamed_one_by_one(&doc, &renames);
+            assert_eq!(format!("{got:?}"), format!("{whole:?}"), "{from} to {to}, {others} others");
+        }
+    }
+}
+
 #[test]
 fn many_fields_are_taken_out_in_one_pass() {
     let doc = fields(120_000);
@@ -108,6 +158,18 @@ fn many_fields_are_taken_out_in_one_pass() {
     let out = soon("$rename", || updated(&doc! { "$rename": renames }, &doc));
     assert_eq!(out.len(), 120_000);
     assert_eq!(out.keys().nth(60_000).unwrap(), "rf0");
+
+    // Onto itself, and into itself.
+    let renames: Document = every_other()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), if i % 2 == 0 { n } else { format!("{n}.x") }.into()))
+        .collect();
+    let nested: Document = doc.keys().map(|n| (n.clone(), doc! { "k": 1 }.into())).collect();
+    let out = soon("$rename onto itself", || updated(&doc! { "$rename": renames }, &nested));
+    assert_eq!(out.len(), 120_000);
+    assert_eq!(out.keys().nth(60_000).unwrap(), "f0");
+    assert_eq!(out.get_document("f0").unwrap(), &doc! { "k": 1 });
+    assert_eq!(out.get_document("f2").unwrap(), &doc! { "x": { "k": 1 } });
 
     let gone: Document = every_other().map(|n| (n, Bson::String("$$REMOVE".into()))).collect();
     let stage = vec![Bson::Document(doc! { "$set": gone })];
@@ -257,7 +319,50 @@ fn a_name() -> impl Strategy<Value = String> {
     prop::collection::vec(part, 1..4).prop_map(|parts| parts.join("."))
 }
 
+/// Two places of one `$rename` over `x{at}`, which is a document of documents.
+fn a_rename(at: usize) -> impl Strategy<Value = (String, String)> {
+    let part = || prop::sample::select(vec!["", ".a", ".a.b", ".a.b.c", ".d", ".n.m", ".9", ".10"]);
+    (part(), part(), any::<bool>()).prop_map(move |(from, to, away)| {
+        let to = if away { format!("y{at}{to}") } else { format!("x{at}{to}") };
+        (format!("x{at}{from}"), to)
+    })
+}
+
 proptest! {
+    /// Any `$rename`s, few or many, that the parser takes: the document is that of one after the
+    /// other, in the same order.
+    #[test]
+    fn renames_are_as_one_after_the_other(
+        mut renames in (0usize..12).prop_flat_map(|n| (0..n).map(a_rename).collect::<Vec<_>>()),
+        others in prop::sample::select(vec![0usize, 25, 31, 32, 33, 40]),
+        inside in any::<bool>(),
+        turn in any::<prop::sample::Index>(),
+    ) {
+        let x = |i: usize| doc! {
+            "d": i as i32, "a": { "k": 1, "b": { "c": { "z": 1 }, "e": 2 } }, "10": 3, "9": 4,
+        };
+        let mut doc = doc! { "_id": 1 };
+        for i in 0..renames.len() {
+            doc.insert(format!("x{i}"), x(i));
+            doc.insert(format!("k{i}"), 0);
+        }
+        doc.extend(fields(others));
+        doc.insert("in", fields(others));
+        let way = if inside { "in." } else { "" };
+        renames.extend((0..others).map(|i| (format!("{way}f{i}"), format!("{way}g{i}"))));
+        if !renames.is_empty() {
+            let at = turn.index(renames.len());
+            renames.rotate_left(at);
+        }
+        // A way that leads through a number is refused, by either.
+        let names: Document = renames.iter().map(|(a, b)| (a.clone(), b.clone().into())).collect();
+        let mut got = doc.clone();
+        let done = apply(&update::parse(&doc! { "$rename": names }).unwrap(), &mut got, 0);
+        prop_assume!(done.is_ok());
+        let want = renamed_one_by_one(&doc, &renames);
+        prop_assert_eq!(format!("{got:?}"), format!("{want:?}"), "{:?}", &renames);
+    }
+
     /// What `$unset` and the seed of an upsert refuse, and what the seed is, are those of one name
     /// after the other.
     #[test]
