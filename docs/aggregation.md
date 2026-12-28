@@ -1830,12 +1830,13 @@ limit is earlier (see [Deviations](deviations.md)).
 as it is completed and refused `413` at the one that passes the limit, as `$addFields` refuses it:
 `the document the stage builds is N bytes, over the 16 MiB document limit`.
 
-**No expression holds more than 64 MiB while it is evaluated.** An operator has all its operands
+**No expression holds more than 32 MiB beside its first three values while it is evaluated.** An operator has all its operands
 before it begins, so `{$sum: ["$items", "$items", ...]}` holds a copy of the field for each. The
 operands of an operator before its last, the variables of a `$let` and of a `$lookup`, what
 `$map`, `$filter`, `$reduce` and `$zip` walk and what has been built so far are counted together,
 over all the expressions that stand in each other, and refused with a `413`: `what the expression
-holds at once is N bytes, over the 64 MiB limit of an expression`.
+holds beside its first three values is N bytes, over the 32 MiB limit of an expression`. A value
+is at most 16 MiB, so five of the largest may be in hand.
 
 **No value a query builds is deeper than 256 levels** of documents and arrays within each other.
 A `$reduce` that nests its value (`{v: "$$value"}`, `["$$value"]`) stops at the step that would pass

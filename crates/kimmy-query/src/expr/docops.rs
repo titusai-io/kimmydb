@@ -175,7 +175,7 @@ impl DocExpr {
                     Some(v) => {
                         let mut held = Holding::default();
                         if !matches!(v, Expr::Literal(_)) {
-                            held.hold_to(super::document_bytes(&doc))?;
+                            held.hold_document(&doc)?;
                         }
                         eval_opt(v, scope)?
                     }
