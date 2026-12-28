@@ -2791,6 +2791,19 @@ async fn a_document_too_deep_for_a_dead_letter_is_left_out_and_holds_nothing_up(
 /// and what comes after it is not held up.
 #[tokio::test]
 async fn a_document_with_too_large_a_state_for_a_dead_letter_is_left_out_and_holds_nothing_up() {
+    let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+    a_dead_letter_leaves_out(doc! { "_id": "wide", "n".repeat(240_000): numbers }, None).await;
+}
+
+/// And so is one whose state would take more of the member's memory than one write may (ADR-318).
+#[tokio::test]
+async fn a_document_with_a_state_too_large_for_the_memory_is_left_out_of_a_dead_letter() {
+    let mut wide = doc! { "_id": "wide" };
+    wide.extend((0..3_000).map(|i| (format!("f{i}"), bson::Bson::Int32(1))));
+    a_dead_letter_leaves_out(wide, Some(1_000_000)).await;
+}
+
+async fn a_dead_letter_leaves_out(wide: bson::Document, memory: Option<usize>) {
     use kimmy_core::MergePolicy::{Document, Field};
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(&dir);
@@ -2806,8 +2819,10 @@ async fn a_document_with_too_large_a_state_for_a_dead_letter_is_left_out_and_hol
     .unwrap();
     register_through_the_api(&state, &req).await;
 
-    let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
-    e.insert(&orders, doc! { "_id": "wide", "n".repeat(240_000): numbers }).unwrap();
+    if let Some(memory) = memory {
+        e.set_merge_state_memory(memory);
+    }
+    e.insert(&orders, wide).unwrap();
     let mut backoff = dispatch::Backoff::default();
     assert_eq!(pass_with(&state, &mut backoff).await.dead_lettered, 1);
     let dead = dlq_docs(&state, "shop", "orders_dlq");

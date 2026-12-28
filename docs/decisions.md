@@ -34327,3 +34327,52 @@ Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 M
 - What lies in the gaps is read as well: 6.0 GB for one member, where 0.75.0 read 3.7 and this change without gaps 2.8.
 - A stretch is in the file cache at once, its gaps with it: some 600 MiB on these stores, beside the 300 MiB that the member itself takes at the default `storage.cache_bytes`. With less, pages are lost before the walk is there and read again one by one, and the gain gets smaller. In containers on another store it was whole down to 768 MiB for the member, partly there at 640 MiB, and gone at 512 MiB: 1.6 times the bytes of a walk that does not read ahead, in about as many reads, some 5 % slower.
 - A few megabytes for a plan while the start checks.
+
+---
+
+## ADR-318 — The merge state of a wide document does not end a member
+
+**Status:** accepted, for 0.76.0. Adds a second limit beside [ADR-311](#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused-and-a-member-that-holds-one-can-replicate-again), which stays, and changes how a write uses the state ([ADR-148](#adr-148--a-window-is-trusted-only-up-to-the-vector-that-introduced-it-and-a-stamp-is-minted-only-under-the-writer), [ADR-208](#adr-208--a-document-an-update-leaves-as-it-was-is-not-written-and-modified-counts-changes)). The bytes that are stored and sent are the same as before. Nothing changes in the store or the protocol.
+
+**The problem.** A write of a document in a `field` collection decodes the merge state of the document, and decoded a state takes some 30 times what it takes stored: each field is a register and a place in the order of its document, each under a path of its own. An update of 150 bytes can make 200,000 fields, and two of them a document of 400,000, which is 2.7 MB with 25 MB of state and so under every limit there was. From then on each small `$set` of it took 2.8 GB and held the writer for 19 s. A grant to write one collection was enough to end a member of 2 GB, again and again.
+
+**Decision.**
+
+1. **What a write will take is worked out before the state is decoded**, from the state as it is stored and the document that the write leaves: 825 bytes for each register, counter slot and order entry, 110 for each name in their paths, 260 for each element of an array and each field of a document in one, 700 more for each such document, 5 for each byte of the state and 8 for each byte of the document. The stored state is walked for it and nothing of it is built. A field that the document did not have counts as one that is written.
+2. **A client's write that would take more than a quarter of the member's memory is refused** with `413 document_too_large`, at every door, before a stamp is minted. The memory is the one that the pool of aggregations follows ([ADR-269](#adr-269--one-memory-budget-for-an-aggregation-and-a-pool-for-the-node)): the limit of the container, or the RAM. So nothing is fixed: a member of 1 GB takes a document of about 110,000 short fields, one of 2 GB 220,000, and from about 6 GB up the 40 MiB of ADR-311 are met first. The start says the figure, and there is no setting.
+3. **A write that adds no field may take twice that.** The join of what two members took apart can be larger than either would have taken, and a member can have less memory than the one that took the document. The document can then still be changed. Its state does not get smaller by that, because the state keeps the fields that are removed; a delete and a new insert make it so. **A delete is never refused**: it decodes the state without its fields, because it has seen all of them and keeps none.
+4. **Nothing that a peer sends is refused**, because a join that is refused is a write lost. It takes less now, as the rest does.
+5. **The write decodes the state once and has it once.** Before, it was copied, written with a stamp that stands in for the real one to see what the write leaves, and written a second time with the stamp that was minted. Now the first result is kept and the stamp is put into it. That gives the same bytes where stamps are only compared, which is the case for a document of one life that has no delete and no loss record. The others are written twice as before, but one that is over 64 KiB is decoded again in place of being copied.
+6. **What only asks what a state has seen reads its version vector** and decodes nothing: the digest, the live counts, the clock bound of an entry, the confirmation of a read. The others who read a state without the writer (vectors, the news of a conflict) decode those over 64 KiB one at a time.
+
+**Why a refusal and not to wait for memory.** Writes have the writer one after the other, so there is one state at a time and waiting would not make it smaller: the same write would take the same memory later. `503` would have the client send it for ever. It is the document that is too large for the member, and `413` says so and what helps.
+
+**Why the figure is true.** It is measured, not reasoned: `tests/memory_of_a_wide_document.rs` runs an update and a replace of documents of eleven shapes under a counting allocator, and holds the figure within a factor of two of what they took, both ways. Counted are the state, the documents before and after, and the bytes to be stored.
+
+**Why the stamp can be put in.** The stand-in and the real stamp are of the same writer and both above everything that the state has seen. So each comparison of either with another stamp ends the same way, and with it every order. Stamps are not only compared but measured in one place: the join retention, which ends deletes, dead lives and loss records. A state of one life with none of those has none after an update or a replace either. Two tests write random histories both ways, and byte for byte they are the same.
+
+**Measured** on a server on a workstation, against the build before this change. Other work ran beside it, so the times are rough:
+
+| A document of 200,000 short fields | Before | Now |
+|---|---:|---:|
+| An update that adds them | 16 s, 860 MB | 8.5 s, 520 MB |
+| A `$set` of one field after it | 15 to 16 s, 1,400 MB | 6 s, 600 MB |
+| A peer that joins a `$set` | 1,900 MB | 770 MB |
+
+A member of 2 GB that was sent a document of 400,000 fields by a larger one was ended by it, and now takes it with 1.1 GB, and joins a write into it with 1.5 GB.
+
+**Alternatives rejected.**
+- *A fixed number of fields, or of bytes.* It would be too small for a large member or too large for a small one.
+- *A pool that all requests share.* The writer is one, so there is nothing to share. What the readers hold is bounded by their turns.
+- *A setting.* It would have to be known to be set, and there is no good value but the one that the memory gives.
+- *A smaller decoded state.* The paths of the fields are the largest part of it, and they are another change.
+
+**Costs.**
+- A document over the figure takes no more fields on that member. One that was stored by an earlier release or came from a larger member may be closed to all but its delete.
+- An insert is held to the figure although it builds no state, because every later write of the document does.
+- **A peer can still be ended by a state that is much too large for it.** A join has what is stored and what arrives in memory at once, and nothing that is sent may be refused. Members of one cluster should have the same memory.
+- The count walks the stored state and the document once more, for documents over some tens of KB on a small member and larger ones on a large one. Ordinary documents are passed by their length.
+- An insert over a deleted document, and an upsert that creates one, still build the state twice, one after the other.
+- A `multi` update holds up to `storage.multi_chunk_docs` matched documents at once, whatever the merge policy. The figure is for the state of one document and does not bound that.
+- What is left of the time goes into comparing and copying the paths of the fields.
+- The digest reads less of a stored state, so it no longer notices one whose fields do not decode. A write and a join do.

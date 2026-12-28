@@ -1,5 +1,6 @@
 //! The join of two merge states (the model's `join`).
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -552,7 +553,7 @@ pub fn join_counted(
     t: &MergeState,
     o: &JoinOptions,
 ) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
-    join_into_counted(s.clone(), t, o)
+    join_into_counted(s.clone(), Cow::Borrowed(t), o)
 }
 
 /// [`join()`] with the first state handed over: the result is built in it, so a caller that does
@@ -567,15 +568,30 @@ pub(super) fn join_into(
     t: &MergeState,
     o: &JoinOptions,
 ) -> (MergeState, BTreeSet<LossKey>) {
-    let (out, fresh, _) = join_into_counted(out, t, o);
+    let (out, fresh, _) = join_into_counted(out, Cow::Borrowed(t), o);
     (out, fresh)
 }
 
+/// The entries of a map, to keep or to copy.
+fn entries<K: Clone, V: Clone>(
+    m: Cow<'_, BTreeMap<K, V>>,
+    mut each: impl FnMut(Cow<'_, K>, Cow<'_, V>),
+) {
+    match m {
+        Cow::Borrowed(m) => m.iter().for_each(|(k, v)| each(Cow::Borrowed(k), Cow::Borrowed(v))),
+        Cow::Owned(m) => m.into_iter().for_each(|(k, v)| each(Cow::Owned(k), Cow::Owned(v))),
+    }
+}
+
+/// [`join_into`] with what the cap and the cut did. What is owned of `t` is moved: a member that
+/// takes in a document it does not have, or one with new fields, holds them once.
 pub(super) fn join_into_counted(
     mut out: MergeState,
-    t: &MergeState,
+    t: Cow<'_, MergeState>,
     o: &JoinOptions,
 ) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
+    let taken = t;
+    let t = &*taken;
     let ret = o.retention;
     let h0 = sub_ret(out.max_vv().max(t.max_vv()), ret);
     let hf = o.horizon_first();
@@ -815,23 +831,42 @@ pub(super) fn join_into_counted(
         }
     }
 
+    // From here on `t` is taken apart, a map at a time, each gone when it is done with.
+    let (t_regs, t_slots, t_gens, t_ords, t_vv, t_losses) = match taken {
+        Cow::Borrowed(t) => (
+            Cow::Borrowed(&t.regs),
+            Cow::Borrowed(&t.slots),
+            Cow::Borrowed(&t.gens),
+            Cow::Borrowed(&t.ords),
+            Cow::Borrowed(&t.vv),
+            Cow::Borrowed(&t.losses),
+        ),
+        Cow::Owned(t) => (
+            Cow::Owned(t.regs),
+            Cow::Owned(t.slots),
+            Cow::Owned(t.gens),
+            Cow::Owned(t.ords),
+            Cow::Owned(t.vv),
+            Cow::Owned(t.losses),
+        ),
+    };
     // The cells: the higher stamp wins. A cell of a life that is not alive is dropped, as the
     // model drops it after the union.
-    for (k, r) in &t.regs {
-        if alive.has(&k.0) && out.regs.get(k).is_none_or(|x| r.stamp > x.stamp) {
-            out.regs.insert(k.clone(), r.clone());
+    entries(t_regs, |k, r| {
+        if alive.has(&k.0) && out.regs.get(&*k).is_none_or(|x| r.stamp > x.stamp) {
+            out.regs.insert(k.into_owned(), r.into_owned());
         }
-    }
+    });
     // A slot: the higher stamp wins; its absorbed pairs join on their own, by writing life, the higher
     // stamp per life winning (the pairs of the slot that lost are kept). A pair of a life that is not
     // alive goes after the union, below, with the slot of a life that is not alive.
-    for (k, v) in &t.slots {
+    entries(t_slots, |k, v| {
         if !alive.has(&k.0) {
-            continue;
+            return;
         }
-        match out.slots.get_mut(k) {
+        match out.slots.get_mut(&*k) {
             None => {
-                out.slots.insert(k.clone(), v.clone());
+                out.slots.insert(k.into_owned(), v.into_owned());
             }
             Some(x) => {
                 let absorbed = Slot::join_pairs(&x.absorbed, &v.absorbed);
@@ -841,35 +876,37 @@ pub(super) fn join_into_counted(
                 let (wide_at, decimal_at) =
                     (x.wide_at.max(v.wide_at), x.decimal_at.max(v.decimal_at));
                 if v.stamp > x.stamp {
-                    *x = v.clone();
+                    *x = v.into_owned();
                 }
                 x.absorbed = absorbed;
                 x.wide_at = wide_at;
                 x.decimal_at = decimal_at;
             }
         }
-    }
-    for (k, g) in &t.gens {
-        if alive.has(&k.0) && out.gens.get(k).is_none_or(|x| g.0 > x.0) {
-            out.gens.insert(k.clone(), g.clone());
+    });
+    entries(t_gens, |k, g| {
+        if alive.has(&k.0) && out.gens.get(&*k).is_none_or(|x| g.0 > x.0) {
+            out.gens.insert(k.into_owned(), g.into_owned());
         }
-    }
+    });
     // The order state: the entries of one path join; an entry only `t` has is normalised, as the
     // model's `ord_join(None, o)` does.
-    for (k, x) in &t.ords {
-        if alive.has(&k.0) {
-            let joined = match out.ords.get(k) {
-                Some(mine) => ord_join(mine, x, o),
-                None => {
-                    let mut x = x.clone();
-                    x.normalise(o);
-                    x
-                }
-            };
-            out.ords.insert(k.clone(), joined);
+    entries(t_ords, |k, x| {
+        if !alive.has(&k.0) {
+            return;
         }
-    }
-    for (w, h) in &t.vv {
+        match out.ords.get_mut(&*k) {
+            // (the join of a normal entry with itself is that entry)
+            Some(mine) if *mine == *x && mine.is_normal(o) => {}
+            Some(mine) => *mine = ord_join(mine, &x, o),
+            None => {
+                let mut x = x.into_owned();
+                x.normalise(o);
+                out.ords.insert(k.into_owned(), x);
+            }
+        }
+    });
+    for (w, h) in &*t_vv {
         let e = out.vv.entry(*w).or_insert(Hlc::ZERO);
         *e = (*e).max(*h);
     }
@@ -923,7 +960,7 @@ pub(super) fn join_into_counted(
         out.losses.insert(k.clone(), v);
         incoming.insert(k);
     };
-    for (k, v) in &t.losses {
+    for (k, v) in &*t_losses {
         if !out.losses.contains_key(k) {
             consider(k.clone(), v.clone(), &mut out);
         }

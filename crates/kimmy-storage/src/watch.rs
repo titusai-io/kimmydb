@@ -3393,31 +3393,26 @@ impl Engine {
         // field (`vector_source::oldest_counted_cell`, whose contract names that read): a change to one is a change to
         // the other. And H's term (H-R): the vector of the state the document is made from, the record's own; with no
         // record, or a record whose state names no writer, the term with no record.
-        let (stored, oldest, term) = match txn
-            .open_table(tables::DOCS)?
-            .get((row.id.0, key.as_slice()))?
-        {
-            Some(raw) => {
-                let record = codec::decode_doc_record_with_meta(raw.value())?;
-                let document = record.document()?;
-                let state = match record.meta.as_deref() {
-                    Some(meta) => Some(crate::field_write::load(Some(meta))?),
-                    None => None,
-                };
-                let oldest = match (&document, &state) {
-                    (Some(_), Some(state)) => crate::vector_source::oldest_counted_cell(state, &[]),
-                    _ => None,
-                };
-                let term = match &state {
-                    Some(state) if !state.vv.is_empty() => {
-                        state.vv.iter().map(|(writer, hlc)| (*writer, *hlc)).collect()
-                    }
-                    _ => no_record()?,
-                };
-                (document, oldest, term)
-            }
-            None => (None, None, no_record()?),
-        };
+        let (stored, oldest, term) =
+            match txn.open_table(tables::DOCS)?.get((row.id.0, key.as_slice()))? {
+                Some(raw) => {
+                    let record = codec::decode_doc_record_with_meta(raw.value())?;
+                    let document = record.document()?;
+                    let state = match record.meta.as_deref() {
+                        Some(meta) => Some(self.read_state(Some(meta), |state| {
+                            let oldest = document.as_ref().and_then(|_| {
+                                crate::vector_source::oldest_counted_cell(state, &[])
+                            });
+                            (oldest, state.vv.clone())
+                        })?),
+                        None => None,
+                    };
+                    let (oldest, vv) = state.unwrap_or_default();
+                    let term = if vv.is_empty() { no_record()? } else { vv.into_iter().collect() };
+                    (document, oldest, term)
+                }
+                None => (None, None, no_record()?),
+            };
         let Some(operation) = operation_of(entry.kind) else {
             return Ok((Told::Shown(None, None, None), found));
         };

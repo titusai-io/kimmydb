@@ -23,14 +23,15 @@
 use bson::Document;
 use kimmy_core::effects::{CellTag, CreationCell, Effects, Outcome, UpsertEffects};
 use kimmy_core::limits::check_sent;
-use kimmy_core::merge_state::bridge::{bson_to_value, document_to_fields, ordered_to_document};
+use kimmy_core::merge_state::bridge::{bson_to_value, document_to_fields};
 use kimmy_core::merge_state::{
     InvalidValue, JoinOptions, MStamp, MergeState, Path, PreparedFreshInsert, StampError,
-    UpdateError, UpdateRefused, Writer, WriterId, Written, paths_len,
+    StampPlaces, UpdateError, UpdateRefused, Writer, WriterId, Written, paths_len,
 };
 use kimmy_core::{Error as CoreError, Hlc, Origin, Stamp};
 
 use crate::error::{Result, StorageError};
+use crate::state_memory::{Before, ORDINARY_STATE_BYTES, StateMemory};
 
 /// What a field write leaves for the caller to store.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,9 +65,9 @@ pub(crate) struct FieldWriter {
     pub retention_ms: u64,
     /// `K` and the cut of the collection's loss records, carried from its creation like `R`.
     pub loss: kimmy_core::LossLimits,
-    /// Whether an insert, a replace or an update is held to [`kimmy_core::limits::MAX_SENT_BYTES`]
-    /// (always, outside a test).
-    pub capped: bool,
+    /// What an insert, a replace or an update is held to: [`kimmy_core::limits::MAX_SENT_BYTES`], and this
+    /// much memory for the merge state ([`crate::state_memory`]). `None`, in a test, for neither.
+    pub held_to: Option<StateMemory>,
 }
 
 impl FieldWriter {
@@ -81,16 +82,30 @@ impl FieldWriter {
     }
 
     /// Refuse what a write left if it could not be sent as one.
-    fn admitted(&self, image: Option<Image>) -> Result<Option<Image>> {
-        if let Some(image) = image.as_ref().filter(|_| self.capped) {
-            check_sent(image.meta.len(), image.body.len())?;
+    fn admitted(&self, meta: &[u8], body: &[u8]) -> Result<()> {
+        if self.held_to.is_some() {
+            check_sent(meta.len(), body.len())?;
         }
-        Ok(image)
+        Ok(())
     }
 
     /// [`admit_paths`], if this writer is held to the limit.
     pub(crate) fn admit_paths(&self, doc: &Document) -> Result<()> {
-        if self.capped { admit_paths(doc) } else { Ok(()) }
+        if self.held_to.is_some() { admit_paths(doc) } else { Ok(()) }
+    }
+
+    /// Refuse a write that is to leave `next`, `body` bytes of it, over the record of `before` before the state is
+    /// built, if building it takes more memory than one write may take.
+    pub(crate) fn admit_memory(
+        &self,
+        before: Before<'_>,
+        next: &Document,
+        body: usize,
+    ) -> Result<()> {
+        match self.held_to {
+            Some(memory) => memory.admit(before, next, body),
+            None => Ok(()),
+        }
     }
 }
 
@@ -103,7 +118,7 @@ impl From<WriterId> for FieldWriter {
             writer,
             retention_ms: JoinOptions::default().retention,
             loss: kimmy_core::LossLimits::DEFAULT,
-            capped: true,
+            held_to: Some(StateMemory::UNSET),
         }
     }
 }
@@ -118,12 +133,21 @@ pub(crate) fn load(meta: Option<&[u8]>) -> Result<MergeState> {
         .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))
 }
 
+/// [`load`] for a delete, which needs none of the fields ([`MergeState::decode_without_cells`]).
+pub(crate) fn load_to_delete(meta: Option<&[u8]>) -> Result<MergeState> {
+    let meta = meta.ok_or_else(|| {
+        StorageError::Corrupt("a record of a field collection carries no merge state".into())
+    })?;
+    MergeState::decode_without_cells(meta)
+        .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))
+}
+
 /// The newest wall time any origin of an entry's merged state has written: what U1 holds the entry's state to
 /// (`max(vv)`). `None` for an empty version vector.
 pub(crate) fn vv_max_wall_ms(meta: &[u8]) -> Result<Option<u64>> {
-    let state = MergeState::decode_compact(meta)
+    let vv = MergeState::vv_of(meta)
         .map_err(|e| StorageError::Corrupt(format!("the merge state of an entry: {e:?}")))?;
-    Ok(state.vv.values().map(|hlc| hlc.wall_ms).max())
+    Ok(vv.values().map(|hlc| hlc.wall_ms).max())
 }
 
 /// The holes a state applied as state (a page document, a carried delete) leaves: the newest write each
@@ -169,8 +193,30 @@ fn write(
     ) -> std::result::Result<Option<Written>, StampError>,
 ) -> Result<Option<Image>> {
     let writer = writer.into();
-    let opts = writer.options();
-    let mut w = Writer::from_state(writer.writer, prior.unwrap_or_default(), opts.clone());
+    let Some((state, stamp)) = change(writer, prior, mint, body)? else { return Ok(None) };
+    let (alive, body) = rendered(&state, &writer.options())?;
+    Ok(Some(Image { meta: state.encode_compact(), body, alive, stamp, hash: None }))
+}
+
+/// The document `state` renders, and whether it renders one.
+fn rendered(state: &MergeState, opts: &JoinOptions) -> Result<(bool, Vec<u8>)> {
+    match state.ordered_body(opts) {
+        Some(body) => Ok((true, body.map_err(|e| refused("the document", e))?)),
+        None => Ok((false, Vec::new())),
+    }
+}
+
+/// [`write`] without the image: the state that the write leaves, and the stamp it used.
+fn change(
+    writer: FieldWriter,
+    prior: Option<MergeState>,
+    mint: &mut dyn FnMut() -> Stamp,
+    body: impl FnOnce(
+        &mut Writer,
+        &mut dyn FnMut() -> MStamp,
+    ) -> std::result::Result<Option<Written>, StampError>,
+) -> Result<Option<(MergeState, Option<Stamp>)>> {
+    let mut w = Writer::from_state(writer.writer, prior.unwrap_or_default(), writer.options());
     let mut minted: Option<Stamp> = None;
     let written = body(&mut w, &mut || {
         let s = mint();
@@ -186,15 +232,7 @@ fn write(
             Ok(None)
         };
     };
-    let rendered = w.state.ordered_document(&opts);
-    let alive = rendered.is_some();
-    let body = match rendered {
-        Some(level) => bson::serialize_to_vec(
-            &ordered_to_document(&level).map_err(|e| refused("the document", e))?,
-        )?,
-        None => Vec::new(),
-    };
-    Ok(Some(Image { meta: w.state.encode_compact(), body, alive, stamp: minted, hash: None }))
+    Ok(Some((w.state, minted)))
 }
 
 /// What joining a remote entry's state into the stored one leaves for the caller to store.
@@ -220,44 +258,44 @@ pub(crate) struct Joined {
 /// into `prior` (the stored state, or `None` for a document never held). Pure, and a semilattice
 /// join: the same entries in any order, with repeats, give the same state. Loss records the join
 /// reports are not kept here (records are converged by Step 4).
+///
+/// Both states are taken apart into the merged one: a join of two wide states takes the memory of the
+/// two and no more. `stored` is what `prior` was read from. One state has one form, so whether the
+/// join changed it is told by the bytes, and no copy of it is kept to compare.
 pub(crate) fn join(
     writer: impl Into<FieldWriter>,
+    stored: Option<&[u8]>,
     prior: Option<MergeState>,
-    other: &MergeState,
+    other: MergeState,
 ) -> Result<Joined> {
     let writer = writer.into();
     let opts = writer.options();
     let mut w = Writer::from_state(writer.writer, prior.unwrap_or_default(), opts.clone());
-    let received = w.receive_report(other);
-    let rendered = w.state.ordered_document(&opts);
-    let alive = rendered.is_some();
-    let body = match rendered {
-        Some(level) => bson::serialize_to_vec(
-            &ordered_to_document(&level).map_err(|e| refused("the document", e))?,
-        )?,
-        None => Vec::new(),
-    };
-    let fresh = received
-        .fresh
+    let (fresh, loss_counts) = w.absorb(other);
+    let (alive, body) = rendered(&w.state, &opts)?;
+    let fresh = fresh
         .into_iter()
         .filter_map(|key| w.state.losses.get(&key).cloned().map(|value| (key, value)))
         .collect();
-    Ok(Joined {
-        meta: w.state.encode_compact(),
-        body,
-        alive,
-        changed: received.changed,
-        fresh,
-        loss_counts: received.counts,
-    })
+    let meta = w.state.encode_compact();
+    let changed = match stored {
+        Some(stored) => stored != meta,
+        None => w.state != MergeState::default(),
+    };
+    Ok(Joined { meta, body, alive, changed, fresh, loss_counts })
+}
+
+/// The newest write `state` has seen.
+fn newest(state: &MergeState) -> Hlc {
+    state.vv.values().copied().max().unwrap_or(Hlc::ZERO)
 }
 
 /// A stamp for a dry run: strictly above everything `prior` has seen, so the writer accepts it,
 /// and never minted by the engine. A replace is run once with it to learn what it would store
 /// (the validator and the indexes need the post-image before the engine mints the real stamp,
 /// ADR-148), and once more with the real one.
-pub(crate) fn provisional(writer: WriterId, prior: &MergeState) -> Stamp {
-    let top = prior.vv.values().copied().max().unwrap_or(Hlc::ZERO);
+pub(crate) fn provisional(writer: WriterId, prior: Option<&MergeState>) -> Stamp {
+    let top = prior.map_or(Hlc::ZERO, newest);
     Stamp::new(Hlc::new(top.wall_ms.saturating_add(1), 0), writer.node, writer.epoch)
 }
 
@@ -272,7 +310,11 @@ pub(crate) fn insert(
     let writer = writer.into();
     writer.admit_paths(doc)?;
     let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    writer.admitted(write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))?)
+    let image = write(writer, prior, mint, |w, stamp| w.insert_stamped(&fields, stamp))?;
+    if let Some(image) = &image {
+        writer.admitted(&image.meta, &image.body)?;
+    }
+    Ok(image)
 }
 
 /// Refuse `doc`, what a write is to leave, if the paths of its fields are over the limit alone. The write itself builds
@@ -300,14 +342,19 @@ pub(crate) fn always_admitted(prior: usize, body: usize) -> bool {
     most <= kimmy_core::limits::MAX_SENT_BYTES
 }
 
-/// `doc`, `body` bytes of it, prepared to be inserted fresh. If `capped`, refused if it could not be sent, and before
-/// the work that takes long for one that is far from it: its paths are sorted, and one of 1 MB is compared to the next.
+/// `doc`, `body` bytes of it, prepared to be inserted fresh by a writer that is `held_to` a limit, or to none. Refused if
+/// it could not be sent, and before the work that takes long for one that is far from it: its paths are sorted, and one of
+/// 1 MB is compared to the next. Refused too if its merge state would take more memory than one write may: the insert
+/// itself does not build it, but every later write of the document does.
 pub(crate) fn prepare_fresh(
-    capped: bool,
+    held_to: Option<StateMemory>,
     doc: &Document,
     body: usize,
 ) -> Result<std::result::Result<PreparedFreshInsert<'_>, InvalidValue>> {
-    let measured = capped && !always_admitted(0, body);
+    if let Some(memory) = held_to {
+        memory.admit(Before::NONE, doc, body)?;
+    }
+    let measured = held_to.is_some() && !always_admitted(0, body);
     if measured {
         admit_paths(doc)?;
     }
@@ -335,7 +382,7 @@ pub(crate) fn validate_insert<'a>(
 ) -> Result<Option<PreparedFreshInsert<'a>>> {
     let writer = writer.into();
     match prior_meta {
-        None => match prepare_fresh(writer.capped, doc, body)? {
+        None => match prepare_fresh(writer.held_to, doc, body)? {
             Ok(prepared) => Ok(Some(prepared)),
             Err(_) => {
                 // Surface the exact error message `insert` would produce on refused values.
@@ -344,8 +391,9 @@ pub(crate) fn validate_insert<'a>(
             }
         },
         Some(meta) => {
+            writer.admit_memory(Before { state: meta, document: None }, doc, body)?;
             let prior = load(Some(meta))?;
-            let probe = provisional(writer.writer, &prior);
+            let probe = provisional(writer.writer, Some(&prior));
             let _ = insert(writer, Some(prior), doc, &mut || probe)?.ok_or_else(|| {
                 StorageError::Corrupt("an insert over a live field document".into())
             })?;
@@ -422,36 +470,42 @@ pub(crate) fn insert_fresh(
     encode_prepared_fresh(writer, prepared, body, mint)
 }
 
-/// A replace: the fields that changed are set, the ones that are gone are unset, as one write.
-/// `None` when nothing would change: no stamp is minted and nothing is stored. The caller has held
-/// `doc` to [`FieldWriter::admit_paths`], unless it is the stored one.
-pub(crate) fn replace(
-    writer: impl Into<FieldWriter>,
-    prior: MergeState,
-    doc: &Document,
-    mint: &mut dyn FnMut() -> Stamp,
-) -> Result<Option<Image>> {
-    let writer = writer.into();
-    let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
-    let image =
-        write(writer, Some(prior), mint, |w, stamp| w.write_replace_stamped(&fields, stamp))?;
-    writer.admitted(image)
+/// What a write makes of a document that stands.
+#[derive(Clone, Copy)]
+pub(crate) enum Change<'a> {
+    /// A replace: the fields that changed are set, the ones that are gone are unset, as one write.
+    Replace(&'a Document),
+    /// An operator update as effects: the writer applies them as one write at one stamp, so a
+    /// concurrent write of another field, or another member's increment, is kept by the join.
+    Update(&'a Effects),
 }
 
-/// An operator update as effects: the writer applies them as one write at one stamp, so a
-/// concurrent write of another field, or another member's increment, is kept by the join. `None`
-/// when nothing changes (no stamp is minted). A refusal of the writer is an error here; W6 maps it.
-/// The caller has held the document that results to [`FieldWriter::admit_paths`].
-pub(crate) fn update(
-    writer: impl Into<FieldWriter>,
+impl<'a> Change<'a> {
+    /// The update that `effects` are, or without any the replace that leaves `doc`.
+    pub(crate) fn of(effects: Option<&'a Effects>, doc: &'a Document) -> Self {
+        effects.map_or(Self::Replace(doc), Self::Update)
+    }
+}
+
+/// [`change`] for one that `how` describes.
+fn made(
+    writer: FieldWriter,
     prior: MergeState,
-    effects: &Effects,
+    how: Change<'_>,
     mint: &mut dyn FnMut() -> Stamp,
-) -> Result<Option<Image>> {
-    let writer = writer.into();
+) -> Result<Option<(MergeState, Option<Stamp>)>> {
+    let effects = match how {
+        Change::Replace(doc) => {
+            let fields = document_to_fields(doc).map_err(|e| refused("the document", e))?;
+            return change(writer, Some(prior), mint, |w, stamp| {
+                w.write_replace_stamped(&fields, stamp)
+            });
+        }
+        Change::Update(effects) => effects,
+    };
     let mut refusal = None;
-    let image =
-        write(writer, Some(prior), mint, |w, stamp| match effects.apply_stamped(w, stamp) {
+    let left =
+        change(writer, Some(prior), mint, |w, stamp| match effects.apply_stamped(w, stamp) {
             Ok(Outcome::Modified(written)) => Ok(Some(*written)),
             Ok(Outcome::Unchanged) => Ok(None),
             Ok(Outcome::Refused(r)) | Err(UpdateError::Refused(r)) => {
@@ -462,7 +516,107 @@ pub(crate) fn update(
         })?;
     match refusal {
         Some(r) => Err(update_refused(r)),
-        None => writer.admitted(image),
+        None => Ok(left),
+    }
+}
+
+/// [`Change::Replace`] made at once. `None` when nothing would change: no stamp is minted and nothing is stored.
+#[cfg(test)]
+pub(crate) fn replace(
+    writer: impl Into<FieldWriter>,
+    prior: MergeState,
+    doc: &Document,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<Image>> {
+    let writer = writer.into();
+    let Some((state, stamp)) = made(writer, prior, Change::Replace(doc), mint)? else {
+        return Ok(None);
+    };
+    let (alive, body) = rendered(&state, &writer.options())?;
+    Ok(Some(Image { meta: state.encode_compact(), body, alive, stamp, hash: None }))
+}
+
+/// A write of a stored document that is made but for its stamp: what it leaves is known, and nothing
+/// is minted yet (ADR-148).
+pub(crate) struct DryRun {
+    /// The document it leaves.
+    pub body: Vec<u8>,
+    rest: Rest,
+}
+
+/// What is left to do of a [`DryRun`].
+enum Rest {
+    /// The stamp is put into the state it leaves, whose newest write until then is `top`.
+    Stamp { meta: Vec<u8>, places: StampPlaces, top: Hlc },
+    /// It is made again, into the state it found; `None` for one to be decoded again.
+    All(Option<MergeState>),
+}
+
+/// Make the write `how` into the stored state `meta`, up to its stamp. `None` when nothing would
+/// change: no stamp is to be minted and nothing to be stored. A refusal of the writer is an error
+/// here. The caller has held the document that results to [`FieldWriter::admit_paths`] and
+/// [`FieldWriter::admit_memory`]; `sent` is a replace's document as it came, encoded.
+pub(crate) fn dry_run(
+    writer: FieldWriter,
+    meta: Option<&[u8]>,
+    how: Change<'_>,
+    sent: &[u8],
+) -> Result<Option<DryRun>> {
+    let prior = load(meta)?;
+    let probe = provisional(writer.writer, Some(&prior));
+    let top = newest(&prior);
+    let once = prior.stamps_are_only_compared();
+    // To copy a state takes less than to decode it again, and twice the memory.
+    let copied = !once && meta.is_some_and(|meta| meta.len() <= ORDINARY_STATE_BYTES);
+    let copy = copied.then(|| prior.clone());
+    let Some((state, _)) = made(writer, prior, how, &mut || probe)? else { return Ok(None) };
+    let (_, body) = rendered(&state, &writer.options())?;
+    // A replace whose document is not kept as it was sent is made again with the one that is kept.
+    let once = once && (matches!(how, Change::Update(_)) || body == sent);
+    let (meta, places) = state.encode_to_stamp(probe.hlc);
+    writer.admitted(&meta, &body)?;
+    let rest = if once { Rest::Stamp { meta, places, top } } else { Rest::All(copy) };
+    Ok(Some(DryRun { body, rest }))
+}
+
+impl DryRun {
+    /// The merge state that the write leaves, with the stamp that `mint` gives, and that stamp. `meta` is the state it
+    /// was made into, and `how` the write; for a replace, of the document that [`DryRun::body`] is.
+    pub(crate) fn finish(
+        self,
+        writer: FieldWriter,
+        meta: Option<&[u8]>,
+        how: Change<'_>,
+        mint: &mut dyn FnMut() -> Stamp,
+    ) -> Result<(Stamp, Vec<u8>)> {
+        let prior = match self.rest {
+            Rest::Stamp { mut meta, places, top } => {
+                let stamp = mint();
+                let made = m_stamp(stamp);
+                if made.writer != writer.writer {
+                    let (writer, stamp) = (writer.writer, made.writer);
+                    return Err(stamp_error(StampError::OtherWriter { writer, stamp }));
+                }
+                if made.hlc <= top {
+                    return Err(stamp_error(StampError::NotAbove { top, stamp: made.hlc }));
+                }
+                places.put(made.hlc, &mut meta);
+                return Ok((stamp, meta));
+            }
+            Rest::All(Some(prior)) => prior,
+            Rest::All(None) => load(meta)?,
+        };
+        let again = || StorageError::Corrupt("a write the dry run made was refused".into());
+        let (state, stamp) = made(writer, prior, how, mint)?.ok_or_else(again)?;
+        let (_, body) = rendered(&state, &writer.options())?;
+        if body != self.body {
+            return Err(StorageError::Corrupt(
+                "the stored image differs from the image of the dry run".into(),
+            ));
+        }
+        let meta = state.encode_compact();
+        writer.admitted(&meta, &body)?;
+        Ok((stamp.expect("a write that changes mints a stamp"), meta))
     }
 }
 
@@ -519,10 +673,13 @@ pub(crate) fn upsert(
             }
             Err(UpdateError::Stamp(e)) => Err(e),
         })?;
-    match refusal {
-        Some(r) => Err(update_refused(r)),
-        None => writer.admitted(image),
+    if let Some(r) = refusal {
+        return Err(update_refused(r));
     }
+    if let Some(image) = &image {
+        writer.admitted(&image.meta, &image.body)?;
+    }
+    Ok(image)
 }
 
 /// A delete: the state keeps the delete and its context, so the record is a tombstone that
@@ -738,5 +895,136 @@ mod tests {
             insert_fresh(w, &good, bytes(&good), &mut zero),
             Err(StorageError::Corrupt(_))
         ));
+    }
+
+    /// A write that is made but for its stamp, and given the stamp then, leaves what the same write leaves that is made
+    /// with it: over random histories of two writers, into states of one life and of several, long ones and short ones.
+    #[test]
+    fn a_write_that_gets_its_stamp_later_is_the_write_that_is_made_with_it() {
+        use bson::Bson;
+        use kimmy_core::merge_state::Value;
+
+        let writer = FieldWriter::from(wid(1));
+        let opts = writer.options();
+        let (mut stamped, mut copied, mut decoded, mut unchanged, mut refused) = (0, 0, 0, 0, 0);
+        for seed in 1u64..300 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let filler = if seed % 10 == 0 { ORDINARY_STATE_BYTES } else { 10 };
+            let value = |r: u64| match r % 5 {
+                0 => Bson::from(doc! { "x": r as i32, "y": { "z": r as i64 } }),
+                1 => Bson::from(vec![r as i32, 1]),
+                2 => Bson::from(format!("text {r}")),
+                _ => Bson::from(r as i32),
+            };
+            let first = doc! { "_id": 1, "a": 1, "b": "x", "filler": "x".repeat(filler) };
+            let wall = std::cell::Cell::new(100);
+            let next = |by| {
+                wall.set(wall.get() + by);
+                Stamp::new(Hlc::new(wall.get(), (by % 3) as u16), wid(1).node, wid(1).epoch)
+            };
+            let mut meta = insert(writer, None, &first, &mut || next(1)).unwrap().unwrap().meta;
+            for _ in 0..12 {
+                let prior = load(Some(&meta)).unwrap();
+                let (alive, body) = rendered(&prior, &opts).unwrap();
+                if !alive || below(12) == 0 {
+                    // Another life of the document.
+                    if alive {
+                        let gone = delete(writer, prior, &mut || next(1)).unwrap().unwrap();
+                        meta = gone.meta;
+                    }
+                    let prior = load(Some(&meta)).unwrap();
+                    meta =
+                        insert(writer, Some(prior), &first, &mut || next(1)).unwrap().unwrap().meta;
+                    continue;
+                }
+                let mut doc = kimmy_core::document_of_body(&body).unwrap();
+                if below(8) == 0 {
+                    // A write of another member, over the same state.
+                    let at = Hlc::new(wall.get() + below(3), 7);
+                    let at = Stamp::new(at, wid(2).node, wid(2).epoch);
+                    let mut theirs = doc.clone();
+                    theirs.insert("theirs", value(below(1000)));
+                    let other = replace(wid(2), prior.clone(), &theirs, &mut || at).unwrap();
+                    if below(2) == 0 {
+                        doc.insert("ours", value(below(1000)));
+                        let ours = replace(writer, prior, &doc, &mut || next(1)).unwrap();
+                        meta = ours.map_or(meta, |image| image.meta);
+                    }
+                    if let Some(other) = other {
+                        let (prior, other) = (load(Some(&meta)).unwrap(), state_of(&other));
+                        meta = join(writer, Some(&meta), Some(prior), other).unwrap().meta;
+                        next(5);
+                    }
+                    continue;
+                }
+                let name = ["a", "b", "c", "d"][below(4) as usize];
+                let mut effects = Effects::new();
+                let by_effects = below(2) == 0;
+                match below(5) {
+                    0 => {
+                        doc.remove(name);
+                        effects.unset(Path::flat(name).unwrap());
+                    }
+                    1 => {
+                        // Moved to the end, or for effects one more.
+                        let moved = doc.remove(name).unwrap_or(Bson::Null);
+                        doc.insert(name, moved);
+                        effects.inc(Path::flat(name).unwrap(), Value::Int32(1));
+                    }
+                    2 => {}
+                    _ => {
+                        let value = value(below(1000));
+                        effects.set(Path::flat(name).unwrap(), bson_to_value(&value).unwrap());
+                        doc.insert(name, value);
+                    }
+                }
+                let effects = by_effects.then_some(&effects);
+                let sent = bytes(&doc);
+                let probe = provisional(writer.writer, Some(&prior));
+                let made_with = |how, stamp| {
+                    let made = made(writer, load(Some(&meta)).unwrap(), how, &mut || stamp)?;
+                    Ok::<_, StorageError>(made.map(|(state, _)| {
+                        (state.encode_compact(), rendered(&state, &opts).unwrap().1)
+                    }))
+                };
+                let dry = dry_run(writer, Some(&meta), Change::of(effects, &doc), &sent);
+                let left = match (made_with(Change::of(effects, &doc), probe), dry) {
+                    (Err(at_once), Err(dry)) => {
+                        assert_eq!(dry.to_string(), at_once.to_string());
+                        refused += 1;
+                        continue;
+                    }
+                    (Ok(None), Ok(None)) => {
+                        unchanged += 1;
+                        continue;
+                    }
+                    (Ok(Some((_, body))), Ok(Some(dry))) => {
+                        assert_eq!(dry.body, body);
+                        match &dry.rest {
+                            Rest::Stamp { .. } => stamped += 1,
+                            Rest::All(Some(_)) => copied += 1,
+                            Rest::All(None) => decoded += 1,
+                        }
+                        dry
+                    }
+                    (at_once, dry) => panic!("{at_once:?}, {}", dry.is_ok()),
+                };
+                let kept = kimmy_core::document_of_body(&left.body).unwrap();
+                let how = Change::of(effects, &kept);
+                let stamp = next(1 + below(1 << 20));
+                let (at, state) = left.finish(writer, Some(&meta), how, &mut || stamp).unwrap();
+                assert_eq!(at, stamp);
+                assert_eq!(Some(state.clone()), made_with(how, stamp).unwrap().map(|made| made.0));
+                meta = state;
+            }
+        }
+        let seen = [stamped, copied, decoded, unchanged, refused];
+        assert!(seen.iter().all(|n| *n > 20), "premise: {seen:?}");
     }
 }

@@ -1,0 +1,223 @@
+//! What a client's write of a document of a `field` collection may take of the member's memory (ADR-318).
+
+use bson::{Bson, Document, doc};
+use kimmy_core::effects::Effects;
+use kimmy_core::merge_state::Path;
+use kimmy_core::{DocId, Error as CoreError, MergePolicy};
+
+use crate::error::StorageError;
+use crate::state_memory::{Before, at_most, takes};
+use crate::{Candidates, CollectionMeta, Engine, ModifySpec};
+
+const ID: DocId = DocId::Int64(1);
+
+fn open(dir: &tempfile::TempDir) -> (Engine, CollectionMeta) {
+    let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let c = e.create_collection_with_policy("shop", "c", MergePolicy::Field, None).unwrap();
+    (e, c)
+}
+
+fn numbers(n: usize) -> Document {
+    let mut d = doc! { "_id": 1i64 };
+    d.extend((0..n).map(|i| (format!("f{i}"), Bson::Int32(1))));
+    d
+}
+
+/// An update that sets or unsets one field, or without one the removal of the document.
+enum One {
+    Set(&'static str),
+    Unset(&'static str),
+    Remove,
+}
+
+impl ModifySpec for One {
+    fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+        Ok(true)
+    }
+    fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+        let mut next = doc.clone();
+        match self {
+            Self::Set(name) => drop(next.insert(*name, "set")),
+            Self::Unset(name) => drop(next.remove(name)),
+            Self::Remove => return Ok(None),
+        }
+        Ok(Some(next))
+    }
+    fn effects(&self, _: &Document) -> Option<std::result::Result<Effects, String>> {
+        let mut effects = Effects::new();
+        match self {
+            Self::Set(name) => {
+                effects.set(
+                    Path::flat(name).unwrap(),
+                    kimmy_core::merge_state::Value::String("set".into()),
+                );
+            }
+            Self::Unset(name) => {
+                effects.unset(Path::flat(name).unwrap());
+            }
+            Self::Remove => return None,
+        }
+        Some(Ok(effects))
+    }
+    fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+        None
+    }
+}
+
+fn update(e: &Engine, c: &CollectionMeta, one: &One) -> crate::Result<crate::ModifyManyOutcome> {
+    e.modify_where(c, &Candidates::Scan, one, None)
+}
+
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: crate::Result<T>, share: usize) -> usize {
+    match result {
+        Err(StorageError::Core(CoreError::MergeStateMemory { memory, max })) if max == share => {
+            memory
+        }
+        other => panic!("not refused for its memory: {other:?}"),
+    }
+}
+
+/// What a write of the stored document takes, as it is counted.
+fn counted(e: &Engine, c: &CollectionMeta) -> usize {
+    e.set_merge_state_memory(1);
+    let counted = assert_refused(update(e, c, &One::Unset("f1")), 1);
+    e.set_merge_state_memory(usize::MAX);
+    counted
+}
+
+/// A document that takes more than its share, as the join of two members' writes can leave one: it takes no field more,
+/// and every write that adds none up to twice the share. Beyond that it can be deleted.
+#[test]
+fn a_document_over_its_share_takes_no_field_more_and_can_be_made_smaller_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, c) = open(&dir);
+    e.insert(&c, numbers(500)).unwrap();
+    let share = counted(&e, &c) * 2 / 3;
+    e.set_merge_state_memory(share);
+    let vector = e.version_vector().unwrap();
+    let more = assert_refused(update(&e, &c, &One::Set("more")), share);
+    assert!(share < more && more <= 2 * share, "premise: {more} over {share}");
+    assert_refused(e.replace(&c, &ID, numbers(501), false), share);
+    // As many fields, one of them another.
+    let mut other = numbers(500);
+    other.remove("f7");
+    other.insert("other", 1);
+    assert_refused(e.replace(&c, &ID, other, false), share);
+    assert_eq!(e.version_vector().unwrap(), vector, "a refused write mints no stamp");
+
+    assert_eq!(update(&e, &c, &One::Set("f1")).unwrap().modified, 1);
+    assert_eq!(update(&e, &c, &One::Unset("f1")).unwrap().modified, 1);
+    let mut smaller = numbers(10);
+    assert_refused(e.replace(&c, &ID, smaller.clone(), false), share);
+    smaller.remove("f1");
+    assert!(e.replace(&c, &ID, smaller.clone(), false).unwrap().modified);
+    assert_eq!(e.get(&c, &ID).unwrap(), Some(smaller));
+
+    for by_filter in [true, false] {
+        e.set_merge_state_memory(usize::MAX);
+        e.replace(&c, &ID, numbers(500), true).unwrap();
+        let share = counted(&e, &c) / 3;
+        e.set_merge_state_memory(share);
+        assert!(assert_refused(update(&e, &c, &One::Unset("f1")), share) > 2 * share);
+        assert_refused(e.replace(&c, &ID, numbers(10), false), share);
+        if by_filter {
+            assert_eq!(update(&e, &c, &One::Remove).unwrap().modified, 1);
+        } else {
+            assert!(e.delete(&c, &ID).unwrap());
+        }
+        assert_eq!(e.get(&c, &ID).unwrap(), None);
+        // And over its tombstone an insert is held to what it brings.
+        assert_refused(e.insert(&c, numbers(500)), share);
+        e.insert(&c, numbers(10)).unwrap();
+        e.delete(&c, &ID).unwrap();
+    }
+}
+
+/// What a peer sends is taken whatever it takes.
+#[test]
+fn what_a_peer_sends_is_not_held_to_a_share() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, c) = open(&da);
+    let b = Engine::open(&db.path().join("kimmy.redb")).unwrap();
+    b.set_merge_state_memory(1);
+    a.insert(&c, numbers(500)).unwrap();
+    update(&a, &c, &One::Set("f1")).unwrap();
+    update(&a, &c, &One::Set("more")).unwrap();
+    let entries = a.entries_for_peer(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
+    b.apply_batch(&entries.unwrap().entries).unwrap();
+    assert_eq!(b.get(&c, &ID).unwrap(), a.get(&c, &ID).unwrap());
+    assert!(b.get(&c, &ID).unwrap().unwrap().contains_key("more"));
+    assert!(b.delete(&c, &ID).unwrap());
+}
+
+/// The quick look passes nothing that the count would refuse.
+#[test]
+fn the_quick_look_is_never_under_the_count() {
+    let deep = |levels: usize, value: Bson| {
+        (0..levels).fold(value, |inner, _| Bson::Document(doc! { "": inner }))
+    };
+    let short = |n: usize| -> Document {
+        (0..n).map(|i| (char::from(b'0' + (i % 75) as u8).to_string(), Bson::Null)).collect()
+    };
+    let nulls = Bson::Array(vec![Bson::Null; 5_000]);
+    let shapes = [
+        doc! {},
+        short(75),
+        doc! { "a": deep(97, Bson::Document(short(75))) },
+        doc! { "a": deep(97, nulls.clone()) },
+        doc! { "a": nulls },
+        doc! { "a": vec![Bson::Document(short(75)); 50] },
+        numbers(3_000),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (e, c) = open(&dir);
+    for (n, shape) in shapes.into_iter().enumerate() {
+        let id = n as i64;
+        let mut document = shape;
+        document.insert("_id", id);
+        let body = bson::serialize_to_vec(&document).unwrap().len();
+        let (fresh, adds) = takes(Before::NONE, &document, body).unwrap();
+        assert!(adds && fresh <= at_most(0, body), "{n}: {fresh}");
+        e.insert(&c, document.clone()).unwrap();
+        // Written again by a second write, so that each field has a stamp and a place of its own.
+        document.insert("more", 1);
+        e.replace(&c, &DocId::Int64(id), document.clone(), false).unwrap();
+        let entries = e.entries_for_peer(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
+        let state = entries.unwrap().entries.pop().unwrap().meta.unwrap();
+        let before = Before { state: &state, document: Some(&document) };
+        let body = bson::serialize_to_vec(&document).unwrap().len();
+        let (again, adds) = takes(before, &document, body).unwrap();
+        assert!(!adds && again <= at_most(state.len(), body), "{n}: {again}");
+        let over = Before { state: &state, document: None };
+        let (over, _) = takes(over, &document, body).unwrap();
+        assert!(over <= at_most(state.len(), body), "{n}: {over}");
+    }
+}
+
+/// Who reads a wide state without the writer waits for its turn, and a read of an ordinary one does not.
+#[test]
+fn a_wide_state_is_read_by_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, c) = open(&dir);
+    let read = |id: i64| e.read_sources_meta(&c, &[DocId::Int64(id)], &[]).unwrap()[0].is_some();
+    for (id, fields) in [(1, 5_000), (2, 5)] {
+        let mut document = numbers(fields);
+        document.insert("_id", id);
+        e.insert(&c, document.clone()).unwrap();
+        document.insert("more", 1);
+        e.replace(&c, &DocId::Int64(id), document, false).unwrap();
+    }
+    let turn = e.wide_state_turn.lock();
+    assert!(read(2));
+    std::thread::scope(|scope| {
+        let wide = scope.spawn(|| read(1));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!wide.is_finished(), "it waits for its turn");
+        drop(turn);
+        assert!(wide.join().unwrap());
+    });
+}

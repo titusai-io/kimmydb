@@ -234,8 +234,8 @@ impl RawState<'_> {
         }
     }
 
-    /// Whether the record stored at `stamp` has seen each write in `asked`. The state is decoded only when something is
-    /// asked.
+    /// Whether the record stored at `stamp` has seen each write in `asked`. The version vector of the state is read only
+    /// when something is asked.
     pub fn covers(&self, stamp: &Stamp, asked: &[Stamp]) -> Result<Vec<bool>> {
         if asked.is_empty() {
             return Ok(Vec::new());
@@ -246,11 +246,11 @@ impl RawState<'_> {
                 asked.iter().map(|s| s.origin() == stamp.origin() && stamp.hlc >= s.hlc).collect()
             }
             Self::Stored(state) => {
-                let state = MergeState::decode_compact(state)
+                let vv = MergeState::vv_of(state)
                     .map_err(|e| corrupt(&format!("the merge state of a record: {e:?}")))?;
                 let seen = |s: &Stamp| {
                     let writer = WriterId { node: s.node, epoch: s.epoch };
-                    state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                    vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
                 };
                 asked.iter().map(seen).collect()
             }
@@ -615,7 +615,7 @@ impl RecordView {
 }
 
 /// [`RecordView`] of an encoded record. A version 1 record is read from its header alone, as
-/// [`doc_record_header`] does; a version 2 record's merged state is decoded. A version 3 record is read from its header
+/// [`doc_record_header`] does; of a version 2 record's merged state the version vector is read. A version 3 record is read from its header
 /// and its hash: its state has seen the write that made it and no other.
 pub fn doc_record_view(input: &[u8]) -> Result<RecordView> {
     let RawRecord { stamp, deleted, state: raw, .. } = RawRecord::read(input)?;
@@ -629,16 +629,12 @@ pub fn doc_record_view(input: &[u8]) -> Result<RecordView> {
         }
         RawState::Stored(meta) => meta,
     };
-    let state = MergeState::decode_compact(meta)
+    let vv = MergeState::vv_of(meta)
         .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?;
-    // Without its loss records: read from the header, no second encoding (the state was decoded above, which
-    // checked the header's hash).
+    // Without its loss records: read from the header.
     let hash = raw.hash()?;
-    let origins = state
-        .vv
-        .iter()
-        .map(|(w, h)| (kimmy_core::Origin { node: w.node, epoch: w.epoch }, *h))
-        .collect();
+    let origins =
+        vv.iter().map(|(w, h)| (kimmy_core::Origin { node: w.node, epoch: w.epoch }, *h)).collect();
     Ok(RecordView { stamp, live, state: hash, origins })
 }
 

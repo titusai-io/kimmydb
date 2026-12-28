@@ -1,12 +1,13 @@
 //! A writer incarnation: local write operations over its own [`MergeState`]
 //! (the model's `Member` with the `Node.finish` normalisation).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::counter::{self, Inc, Kind, Num};
 #[cfg(test)]
 use super::join::join;
-use super::join::{JoinOptions, LossCounts, join_counted, join_into};
+use super::join::{JoinOptions, LossCounts, join_counted, join_into, join_into_counted};
 use super::ord::{OrdAt, OrdEvent, OrdMode, OrderedValue, ord_events};
 use super::state::{
     Gen, Life, LifeKind, MAX_CONTRIBUTORS, MAX_TOTAL, MAX_WRITERS, MergeState, ObsKey, Reg, Slot,
@@ -1652,6 +1653,8 @@ impl Writer {
         if eff.len() == 0 && !self.replace_reorders(doc) {
             return None;
         }
+        // (every field of the document, and the state is about to grow)
+        drop(vis);
         self.commit(eff, &items, m)
     }
 
@@ -1686,6 +1689,16 @@ impl Writer {
         let changed = merged != self.state;
         self.state = merged;
         Received { changed, fresh: fresh.into_iter().collect(), counts }
+    }
+
+    /// [`Writer::receive_report`] without the answer whether anything changed, for who can tell it by
+    /// the encoded states: neither this state nor `other` is held twice.
+    pub fn absorb(&mut self, other: MergeState) -> (Vec<LossKey>, LossCounts) {
+        let mine = std::mem::take(&mut self.state);
+        let (merged, fresh, counts) = join_into_counted(mine, Cow::Owned(other), &self.opts);
+        self.clock = merged.vv.values().copied().chain([self.clock]).max().unwrap_or(Hlc::ZERO);
+        self.state = merged;
+        (fresh.into_iter().collect(), counts)
     }
 
     /// [`Writer::receive_report`] returning only the fresh loss keys.
@@ -1974,6 +1987,8 @@ impl Writer {
                 }
             }
         }
+        // (every field of the document, and the state is about to grow)
+        drop(vis);
         if !changed {
             return Ok(None);
         }

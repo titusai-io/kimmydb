@@ -40,6 +40,7 @@ use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::index::{PlannedInsertIndexes, ReadyKeys};
 use crate::meta::CollectionMeta;
+use crate::state_memory::StateMemory;
 
 /// Maximum number of logical operations drained into a single combined transaction.
 pub(crate) const MAX_COMBINED_OPS: usize = 256;
@@ -790,7 +791,7 @@ struct Spent {
 /// template when `field_writer` is `Some`).
 fn prepare_doc_off_lock(
     coll: &CollectionMeta,
-    caps_apply: bool,
+    held_to: Option<StateMemory>,
     field_writer: Option<WriterId>,
     doc: Document,
 ) -> Result<PreparedDoc> {
@@ -802,19 +803,19 @@ fn prepare_doc_off_lock(
             (id, value)
         }
     };
-    if caps_apply {
+    if held_to.is_some() {
         kimmy_core::limits::check_id(&id)?;
     }
     let doc = with_id_first(doc, id_value);
     let key = doc_key(&id)?;
     let body = bson::serialize_to_vec(&doc)?;
-    if caps_apply {
+    if held_to.is_some() {
         kimmy_core::limits::check_document(&body)?;
     }
     let mut field_template = None;
     // What the merge state cannot hold is left to the check in the transaction, which names it.
     if let Some(writer) = field_writer
-        && let Ok(prepared) = field_write::prepare_fresh(caps_apply, &doc, body.len())?
+        && let Ok(prepared) = field_write::prepare_fresh(held_to, &doc, body.len())?
     {
         field_template = Some(prepared.build_template(writer));
     }
@@ -828,13 +829,13 @@ fn prepare_doc_off_lock(
 /// checked against stored state inside the transaction to preserve exact error-index ordering).
 fn prepare_docs_off_lock(
     coll: &CollectionMeta,
-    caps_apply: bool,
+    held_to: Option<StateMemory>,
     field_writer: Option<WriterId>,
     docs: Vec<Document>,
 ) -> Vec<Result<PreparedDoc>> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
-        match prepare_doc_off_lock(coll, caps_apply, field_writer, doc) {
+        match prepare_doc_off_lock(coll, held_to, field_writer, doc) {
             Ok(prepared) => out.push(Ok(prepared)),
             Err(e) => {
                 out.push(Err(e));
@@ -967,7 +968,7 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_doc_off_lock(coll, self.caps_apply(), field_writer, doc);
+        let prepared = prepare_doc_off_lock(coll, self.held_to(), field_writer, doc);
         let payload_bytes = prepared.as_ref().map_or(0, |p| p.body.len());
         Slot::new(
             OpPayload::Single { coll: coll.clone(), doc: Box::new(prepared) },
@@ -982,7 +983,7 @@ impl Engine {
         // Off-lock parallel CPU prep on caller's own thread.
         let field_writer =
             (coll.merge_policy == MergePolicy::Field).then(|| self.field_writer_id());
-        let prepared = prepare_docs_off_lock(coll, self.caps_apply(), field_writer, docs);
+        let prepared = prepare_docs_off_lock(coll, self.held_to(), field_writer, docs);
         let payload_bytes: usize =
             prepared.iter().map(|r| r.as_ref().map_or(0, |p| p.body.len())).sum();
         Slot::new(
@@ -3470,7 +3471,8 @@ mod tests {
         let coll = engine.create_collection("app", "ids").unwrap();
         let elsewhere = engine.create_collection("app", "elsewhere").unwrap();
         let prepared = |id: i64, hash: u64| {
-            let doc = prepare_doc_off_lock(&coll, true, None, doc! { "_id": id }).unwrap();
+            let held_to = engine.held_to();
+            let doc = prepare_doc_off_lock(&coll, held_to, None, doc! { "_id": id }).unwrap();
             PreparedDoc { hash, ..doc }
         };
         let validated = |doc: PreparedDoc| ValidatedWaveDoc {

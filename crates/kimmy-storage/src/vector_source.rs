@@ -8,7 +8,7 @@
 //! against the shadow's floor and record, which stays as it is.
 
 use bson::Document;
-use kimmy_core::merge_state::{MergeState, Path};
+use kimmy_core::merge_state::{JoinOptions, MergeState, Path};
 use kimmy_core::{
     CollectionId, DocId, Epoch, Hlc, MergePolicy, NodeId, OplogEntry, SourceVersion, Stamp,
     Unstamped, VectorConfig, VectorRecord, database_drop_id,
@@ -230,6 +230,16 @@ fn source_oldest(state: &MergeState, paths: &[String]) -> Option<Hlc> {
             .map(|(_, register)| register.stamp.hlc)
             .min()
     })
+}
+
+/// What a vector made from `state` over `paths` carries: its `source_oldest`, and the lives that are alive.
+fn source_of(
+    state: &MergeState,
+    paths: &[String],
+    options: &JoinOptions,
+) -> (Option<Hlc>, Vec<Stamp>) {
+    let lives = state.alive(options).into_iter().map(life_stamp).collect();
+    (source_oldest(state, paths), lives)
 }
 
 /// Whether something made from cells as old as `oldest` is history under `bound`: a time at or before it, the tie being
@@ -786,10 +796,10 @@ impl Engine {
             }
             MergePolicy::Field => {
                 let record = codec::decode_doc_record_with_meta(raw.value())?;
-                let state = field_write::load(record.meta.as_deref())?;
-                let oldest = source_oldest(&state, paths);
                 let options = self.field_writer(coll)?.options();
-                let lives = state.alive(&options).into_iter().map(life_stamp).collect();
+                let (oldest, lives) = self.read_state(record.meta.as_deref(), |state| {
+                    source_of(state, paths, &options)
+                })?;
                 (record, oldest, lives)
             }
         };
@@ -829,10 +839,10 @@ impl Engine {
                 }
                 MergePolicy::Field => {
                     let record = codec::decode_doc_record_with_meta(raw.value())?;
-                    let state = field_write::load(record.meta.as_deref())?;
-                    let oldest = source_oldest(&state, paths);
                     let options = field_options.as_ref().expect("field policy options");
-                    let lives = state.alive(options).into_iter().map(life_stamp).collect();
+                    let (oldest, lives) = self.read_state(record.meta.as_deref(), |state| {
+                        source_of(state, paths, options)
+                    })?;
                     (record, oldest, lives)
                 }
             };
@@ -875,11 +885,8 @@ impl Engine {
                 MergePolicy::Document => (Some(stamp.hlc), Vec::new()),
                 MergePolicy::Field => {
                     let meta = codec::doc_record_meta(bytes)?;
-                    let state = field_write::load(meta.as_deref())?;
-                    let oldest = source_oldest(&state, paths);
                     let options = field_options.as_ref().expect("field policy options");
-                    let lives = state.alive(options).into_iter().map(life_stamp).collect();
-                    (oldest, lives)
+                    self.read_state(meta.as_deref(), |state| source_of(state, paths, options))?
                 }
             };
             out.push(Some(SourceMetaRead { stamp, live, oldest, lives }));

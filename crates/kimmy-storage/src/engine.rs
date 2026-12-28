@@ -340,6 +340,10 @@ pub struct Engine {
     /// (ADR-086). Set from configuration at startup; the storage default
     /// stands for a bare engine.
     multi_chunk_docs: std::sync::atomic::AtomicUsize,
+    /// The memory that a client's write of a document of a `field` collection may take, in bytes ([`crate::state_memory`]).
+    pub(crate) merge_state_memory: std::sync::atomic::AtomicUsize,
+    /// Held to decode a merge state that is no ordinary one, by who does not have the writer ([`Engine::read_state`]).
+    pub(crate) wide_state_turn: parking_lot::Mutex<()>,
     /// Whether a test has lifted the caps of a client write (ADR-250), to store a row
     /// a peer could have carried that no client could write.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2652,6 +2656,8 @@ impl Engine {
             multi_chunk_docs: std::sync::atomic::AtomicUsize::new(
                 crate::modify::DEFAULT_MULTI_CHUNK_DOCS,
             ),
+            merge_state_memory: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            wide_state_turn: parking_lot::Mutex::new(()),
             #[cfg(any(test, feature = "test-hooks"))]
             caps_lifted_for_test: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]

@@ -138,6 +138,9 @@ mod side_by_side;
 pub mod snapshot;
 #[cfg(test)]
 mod source_files;
+mod state_memory;
+#[cfg(test)]
+mod state_memory_tests;
 mod store_lock;
 pub mod summaries;
 pub mod sync;

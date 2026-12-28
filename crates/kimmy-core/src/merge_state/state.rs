@@ -1298,13 +1298,14 @@ impl MergeState {
             }
         }
         let cx = Tree { st: self, al: &al, o, idx: &idx, kids: &kids };
-        let mut out = BTreeMap::new();
+        let mut out = Vec::new();
         for t in tops {
             if let Some(n) = cx.node(t) {
                 n.emit(t, &mut out);
             }
         }
-        Some(out)
+        // (a map made of what is in order already has no node half empty)
+        Some(out.into_iter().collect())
     }
 
     /// Everything the read side needs of each path that has a cell in an alive life, from one
@@ -1381,17 +1382,17 @@ struct Node<'a> {
 
 enum Shape<'a> {
     Leaf(Value),
-    Map(BTreeMap<&'a Path, Node<'a>>),
+    /// The visible children, in the order of their paths.
+    Map(Vec<(&'a Path, Node<'a>)>),
 }
 
 impl Node<'_> {
-    fn emit(self, at: &Path, out: &mut BTreeMap<Path, Value>) {
+    /// The visible paths of the subtree, in their order: a path comes before those below it.
+    fn emit(self, at: &Path, out: &mut Vec<(Path, Value)>) {
         match self.shape {
-            Shape::Leaf(v) => {
-                out.insert(at.clone(), v);
-            }
+            Shape::Leaf(v) => out.push((at.clone(), v)),
             Shape::Map(kids) => {
-                out.insert(at.clone(), Value::Map);
+                out.push((at.clone(), Value::Map));
                 for (c, n) in kids {
                     n.emit(c, out);
                 }
@@ -1412,7 +1413,7 @@ struct Tree<'a> {
 impl<'a> Tree<'a> {
     /// The node of `q`, `None` when `q` is absent.
     fn node(&self, q: &'a Path) -> Option<Node<'a>> {
-        let ks: BTreeMap<&Path, Node> = self
+        let ks: Vec<(&Path, Node)> = self
             .kids
             .get(q.segments())
             .into_iter()
@@ -1424,10 +1425,10 @@ impl<'a> Tree<'a> {
             self.st.cell_with(q, self.al, c.win, c.slots.iter().copied(), self.o).map(|c| c.0)
         });
         let own_n = cells.map(|c| c.newest);
-        let top = |v: &BTreeMap<&Path, Node>| v.values().map(|n| n.newest).max();
+        let top = |v: &[(&Path, Node)]| v.iter().map(|(_, n)| n.newest).max();
         if ks.is_empty() {
             let v = own?;
-            let shape = if v.is_marker() { Shape::Map(BTreeMap::new()) } else { Shape::Leaf(v) };
+            let shape = if v.is_marker() { Shape::Map(Vec::new()) } else { Shape::Leaf(v) };
             return Some(Node { newest: own_n?, shape });
         }
         match own {
@@ -1438,8 +1439,8 @@ impl<'a> Tree<'a> {
                     Some(r) if r.value.is_plain() => r.stamp,
                     _ => own_n?,
                 };
-                let shown: BTreeMap<&Path, Node> = if self.o.type_ignores_recency() {
-                    BTreeMap::new()
+                let shown: Vec<(&Path, Node)> = if self.o.type_ignores_recency() {
+                    Vec::new()
                 } else {
                     ks.into_iter().filter(|(_, n)| n.newest > rs).collect()
                 };
@@ -1450,7 +1451,7 @@ impl<'a> Tree<'a> {
                 Some(Node { newest, shape: Shape::Map(shown) })
             }
             Some(_) if self.o.marker_hides() => {
-                Some(Node { newest: own_n?, shape: Shape::Map(BTreeMap::new()) })
+                Some(Node { newest: own_n?, shape: Shape::Map(Vec::new()) })
             }
             // a map marker, an unset or no cell at all: a map of every visible child
             _ => {

@@ -27,6 +27,7 @@ use crate::field_write;
 use crate::index;
 use crate::meta::CollectionMeta;
 use crate::replicated_tables::ReplicatedTables;
+use crate::state_memory::Before;
 use crate::tables;
 use crate::walk::{WalkScope, open_walk_table};
 
@@ -465,7 +466,7 @@ impl Engine {
             writer: self.field_writer_id(),
             retention_ms,
             loss,
-            capped: self.caps_apply(),
+            held_to: self.held_to(),
         })
     }
 
@@ -752,13 +753,14 @@ impl Engine {
                 let covers = if asked.is_empty() {
                     Vec::new()
                 } else {
-                    let state = field_write::load(Some(meta))?;
+                    let vv = kimmy_core::merge_state::MergeState::vv_of(meta)
+                        .map_err(|e| StorageError::Corrupt(format!("the merge state: {e:?}")))?;
                     asked
                         .iter()
                         .map(|s| {
                             let writer =
                                 kimmy_core::merge_state::WriterId { node: s.node, epoch: s.epoch };
-                            state.vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
+                            vv.get(&writer).is_some_and(|seen| *seen >= s.hlc)
                         })
                         .collect()
                 };
@@ -1169,9 +1171,10 @@ impl Engine {
             let prior_meta = checked.prior_meta.as_deref();
             match creation {
                 Some(effects) => {
+                    let before = Before { state: prior_meta.unwrap_or_default(), document: None };
+                    writer.admit_memory(before, &doc, checked.body.len())?;
                     let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
-                    let mut probe =
-                        field_write::provisional(writer.writer, &prior.clone().unwrap_or_default());
+                    let mut probe = field_write::provisional(writer.writer, prior.as_ref());
                     // The creation takes a stamp, and the increments beside it a later one.
                     let mut mint = || {
                         probe.hlc.wall_ms += 1;
@@ -1701,31 +1704,6 @@ impl Engine {
                 None => (None, None, false),
             };
             let existed = previous.is_some();
-            // The state the write starts from: the live document's, or what a tombstone still
-            // holds. A dry run says what the write would store before anything is minted: the
-            // stored image of a field document is what its merge state renders, which is not
-            // always the document sent (a replace keeps the order of the fields that stay).
-            let prior = match (&existing, field) {
-                (Some(record), true) => Some(field_write::load(record.meta.as_deref())?),
-                _ => None,
-            };
-            if field && existed && expected.is_none_or(|e| current == Some(e)) {
-                let state = prior.clone().expect("a field record has a state");
-                let writer = self.field_writer(coll)?;
-                let probe = field_write::provisional(writer.writer, &state);
-                // The stored document sent again changes nothing, so it is held to no cap (see below).
-                if existing.as_ref().is_some_and(|record| record.body != body) {
-                    writer.admit_paths(&doc)?;
-                }
-                match field_write::replace(writer, state, &doc, &mut || probe)? {
-                    None => unchanged = true,
-                    Some(image) => {
-                        body = image.body;
-                        doc = kimmy_core::document_of_body(&body)?;
-                    }
-                }
-            }
-
             if expected.is_some() && current != expected {
                 return Err(StorageError::Stale { current });
             }
@@ -1743,6 +1721,33 @@ impl Engine {
                     version: None,
                 };
                 return Ok((unmatched, None));
+            }
+            // The state the write starts from: the live document's, or what a tombstone still holds.
+            let prior_meta = existing.as_ref().and_then(|record| record.meta.as_deref());
+            // A dry run says what the write would store before anything is minted: the stored image
+            // of a field document is what its merge state renders, which is not always the document
+            // sent (a replace keeps the order of the fields that stay).
+            let mut made = None;
+            if field && existed {
+                let writer = self.field_writer(coll)?;
+                // The stored document sent again changes nothing, so it is held to no cap (see below).
+                if existing.as_ref().is_some_and(|record| record.body != body) {
+                    writer.admit_paths(&doc)?;
+                }
+                let state = prior_meta.unwrap_or_default();
+                let before = Before { state, document: previous.as_ref() };
+                writer.admit_memory(before, &doc, body.len())?;
+                let how = field_write::Change::Replace(&doc);
+                match field_write::dry_run(writer, prior_meta, how, &body)? {
+                    None => unchanged = true,
+                    Some(dry) => {
+                        if dry.body != body {
+                            body.clone_from(&dry.body);
+                            doc = kimmy_core::document_of_body(&body)?;
+                        }
+                        made = Some(dry);
+                    }
+                }
             }
             if unchanged {
                 // Byte for byte what is stored: no stamp, no record, no
@@ -1772,7 +1777,6 @@ impl Engine {
             // above). Asked before the indexes are touched, so a refusal leaves nothing
             // behind in the transaction (ADR-301).
             if field && !existed {
-                let prior_meta = existing.as_ref().and_then(|record| record.meta.as_deref());
                 let writer = self.field_writer(coll)?;
                 field_write::validate_insert(writer, prior_meta, &doc, body.len())?;
             }
@@ -1788,24 +1792,28 @@ impl Engine {
             // the writer (ADR-148).
             let (stamp, meta, entered) = if field {
                 let writer = self.field_writer(coll)?;
-                let image = match (existed, prior) {
-                    (true, Some(state)) => {
-                        field_write::replace(writer, state, &doc, &mut || self.next_stamp())?
+                let mut mint = || self.next_stamp();
+                let (stamp, meta) = match made {
+                    Some(dry) => {
+                        let how = field_write::Change::Replace(&doc);
+                        dry.finish(writer, prior_meta, how, &mut mint)?
                     }
-                    (_, prior) => {
-                        field_write::insert(writer, prior, &doc, &mut || self.next_stamp())?
+                    None => {
+                        let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
+                        let image = field_write::insert(writer, prior, &doc, &mut mint)?
+                            .ok_or_else(|| {
+                                StorageError::Corrupt("a write the dry run made was refused".into())
+                            })?;
+                        if image.body != body {
+                            return Err(StorageError::Corrupt(
+                                "the stored image differs from the image of the dry run".into(),
+                            ));
+                        }
+                        (image.stamp.expect("a write that changes mints a stamp"), image.meta)
                     }
-                }
-                .ok_or_else(|| {
-                    StorageError::Corrupt("a write the dry run made was refused".into())
-                })?;
-                if image.body != body {
-                    return Err(StorageError::Corrupt(
-                        "the stored image differs from the image of the dry run".into(),
-                    ));
-                }
-                let (meta, entered) = self.fold_parked_records(txn, coll, &key, image.meta)?;
-                (image.stamp.expect("a write that changes mints a stamp"), Some(meta), entered)
+                };
+                let (meta, entered) = self.fold_parked_records(txn, coll, &key, meta)?;
+                (stamp, Some(meta), entered)
             } else {
                 (self.next_stamp(), None, Vec::new())
             };
@@ -2075,7 +2083,7 @@ impl Engine {
                         return Err(StorageError::Stale { current: Some(record.stamp) });
                     }
                     let state = if field && record.is_live() {
-                        Some(field_write::load(record.meta.as_deref())?)
+                        Some(field_write::load_to_delete(record.meta.as_deref())?)
                     } else {
                         None
                     };
@@ -3230,7 +3238,8 @@ impl Engine {
                 }
                 None => Default::default(),
             });
-            let joined = field_write::join(self.field_writer(coll)?, prior, &other)?;
+            let stored = existing.as_ref().and_then(|record| record.meta.as_deref());
+            let joined = field_write::join(self.field_writer(coll)?, stored, prior, other)?;
             self.count_loss_refusals(&crate::loss_pending::Refusals::of_join(&joined.loss_counts));
             if !joined.changed && !prior_thinned && existing.is_some() {
                 return self.field_entry_kept(tables, entry, position, false);
@@ -3265,7 +3274,7 @@ impl Engine {
             )?;
             let ends_a_life = match &dead_before {
                 Some((dead, deletes)) if joined.changed => {
-                    let after = field_write::load(Some(&joined.meta))?;
+                    let after = field_write::load_to_delete(Some(&joined.meta))?;
                     after.dead.iter().any(|life| !dead.contains(life))
                         && after.deletes.keys().all(|delete| deletes.contains(delete))
                 }

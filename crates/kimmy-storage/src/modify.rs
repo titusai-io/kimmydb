@@ -53,6 +53,7 @@ use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::meta::CollectionMeta;
+use crate::state_memory::Before;
 use crate::{Engine, codec, index, tables};
 
 /// How many matching documents may be held inside the write transaction.
@@ -1059,13 +1060,12 @@ impl Engine {
         // record's state (one more lookup of a page this transaction holds), and whether
         // anything changed is the writer's answer, not a comparison of bytes.
         let field = coll.merge_policy == MergePolicy::Field;
-        let state = if field {
+        let stored = if field {
             let docs = txn.open_table(tables::DOCS)?;
             let raw = docs.get((coll.id.0, key.as_slice()))?.ok_or_else(|| {
                 StorageError::Corrupt("a document matched in this transaction is not stored".into())
             })?;
-            let record = codec::decode_doc_record_with_meta(raw.value())?;
-            Some(field_write::load(record.meta.as_deref())?)
+            codec::decode_doc_record_with_meta(raw.value())?.meta
         } else {
             None
         };
@@ -1073,30 +1073,30 @@ impl Engine {
         let writer = if field { Some(self.field_writer(coll)?) } else { None };
         // What the writer stores, which is what the validator and the indexes look at.
         let mut rendered: Option<Document> = None;
-        match (&state, next) {
-            (Some(state), Some(doc)) => {
-                let writer = writer.expect("a field document has a writer");
-                let probe = field_write::provisional(writer.writer, state);
+        // The write, made but for its stamp.
+        let mut made = None;
+        let how = |doc| field_write::Change::of(effects, doc);
+        match (writer, next, &mut body) {
+            (Some(writer), Some(doc), Some(body)) => {
                 // The stored document again changes nothing, so it is held to no cap.
-                if body.as_deref() != Some(found.body.as_slice()) {
+                if *body != found.body {
                     writer.admit_paths(doc)?;
                 }
-                let image = match effects {
-                    Some(effects) => {
-                        field_write::update(writer, state.clone(), effects, &mut || probe)?
-                    }
-                    None => field_write::replace(writer, state.clone(), doc, &mut || probe)?,
+                let state = stored.as_deref().unwrap_or_default();
+                let before = Before { state, document: Some(&found.doc) };
+                writer.admit_memory(before, doc, body.len())?;
+                let Some(dry) = field_write::dry_run(writer, stored.as_deref(), how(doc), body)?
+                else {
+                    return Ok(None);
                 };
-                match image {
-                    None => return Ok(None),
-                    Some(image) => {
-                        rendered = Some(kimmy_core::document_of_body(&image.body)?);
-                        body = Some(image.body);
-                    }
+                if dry.body != *body {
+                    body.clone_from(&dry.body);
+                    rendered = Some(kimmy_core::document_of_body(body)?);
                 }
+                made = Some(dry);
             }
-            (Some(_), None) => {}
-            (None, _) => {
+            (Some(_), ..) => {}
+            (None, ..) => {
                 if body.as_deref() == Some(found.body.as_slice()) {
                     return Ok(None);
                 }
@@ -1121,29 +1121,21 @@ impl Engine {
 
         // Minted only once there is something to write, under the writer
         // (ADR-148): an unchanged document must not advance the clock.
-        let (stamp, meta) = match (state, next) {
-            (Some(state), Some(doc)) => {
-                let writer = writer.expect("a field document has a writer");
-                let image = match effects {
-                    Some(effects) => {
-                        field_write::update(writer, state, effects, &mut || self.next_stamp())?
-                    }
-                    None => field_write::replace(writer, state, doc, &mut || self.next_stamp())?,
-                }
-                .ok_or_else(|| {
-                    StorageError::Corrupt("a write the dry run made was refused".into())
-                })?;
-                (image.stamp.expect("a write that changes mints a stamp"), Some(image.meta))
+        let (stamp, meta) = match (writer, next, made) {
+            (Some(writer), Some(doc), Some(dry)) => {
+                let mut mint = || self.next_stamp();
+                let (stamp, meta) = dry.finish(writer, stored.as_deref(), how(doc), &mut mint)?;
+                (stamp, Some(meta))
             }
-            (Some(state), None) => {
-                let writer = writer.expect("a field document has a writer");
+            (Some(writer), ..) => {
+                let state = field_write::load_to_delete(stored.as_deref())?;
                 let image = field_write::delete(writer, state, &mut || self.next_stamp())?
                     .ok_or_else(|| {
                         StorageError::Corrupt("a live field document has no life to delete".into())
                     })?;
                 (image.stamp.expect("a delete mints a stamp"), Some(image.meta))
             }
-            (None, _) => (self.next_stamp(), None),
+            (None, ..) => (self.next_stamp(), None),
         };
 
         let (mut record, kind) = match &body {
