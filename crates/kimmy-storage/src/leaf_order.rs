@@ -54,24 +54,39 @@ pub(crate) struct Most {
     pub leaves: usize,
     /// The bytes of its keys, but for the last one.
     pub keys: usize,
+    /// The bytes of its leaves, but for the last one.
+    pub bytes: u64,
 }
 
 /// A larger collection takes several plans, and goes through the file once for each: 256 MB of leaves
 /// of small documents.
-pub(crate) const MOST: Most = Most { leaves: 64 * 1024, keys: 8 << 20 };
+pub(crate) const MOST: Most = Most { leaves: 64 * 1024, keys: 8 << 20, bytes: u64::MAX };
 
 /// How many bytes are read ahead of the purger at a time, and the most that one chunk's leaves have,
 /// but for a single longer one. They have to be in the file cache until the purger reads them.
 pub(crate) const AHEAD: u64 = 8 << 20;
 
-/// How many reads, and how many bytes, are asked for before one is waited for: enough for the disk to
-/// put them in order, and few enough that neither a stop nor somebody else's read waits for long.
-const IN_FLIGHT: usize = 32;
-const BYTES_IN_FLIGHT: u64 = 1 << 20;
+/// How leaves are read ahead.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+    /// How many reads, and how many bytes, are asked for before one is waited for.
+    pub reads: usize,
+    pub bytes: u64,
+    /// What one read asks for at most. Of a longer one the system may leave out the end: Linux brings in
+    /// what the disk's readahead is, 128 KiB as it comes.
+    pub one_read: u64,
+    /// Leaves that are no farther apart are read in one go, with what lies between them.
+    pub gap: u64,
+}
 
-/// What one read asks for at most. Of a longer one the system may leave out the end: Linux brings in
-/// what the disk's readahead is, 128 KiB as it comes.
-const ONE_READ: u64 = 128 << 10;
+/// Beside clients: enough for the disk to put them in order, and few enough that neither a stop nor
+/// somebody else's read waits for long.
+const BESIDE_CLIENTS: Pace = Pace { reads: 32, bytes: 1 << 20, one_read: 128 << 10, gap: 0 };
+
+/// Before there are any clients. To read 64 KiB takes a disk that seeks no longer than to pass over them, and a longer gap,
+/// more bytes or longer reads made a start no faster.
+pub(crate) const BEFORE_CLIENTS: Pace =
+    Pace { reads: 64, bytes: 8 << 20, one_read: 128 << 10, gap: 64 << 10 };
 
 /// A longer page above the leaves is not read. One has the keys of a few children at least, and a key
 /// that long is no reason to hold more memory than a plan does.
@@ -101,6 +116,13 @@ pub(crate) trait Planned: redb::Key + 'static {
 impl Planned for (u64, &'static [u8]) {
     fn is_one(bytes: &[u8]) -> bool {
         bytes.len() >= size_of::<u64>()
+    }
+}
+
+/// Of the oplog and of its arrival index by stamp: the stamp.
+impl Planned for &'static [u8] {
+    fn is_one(_: &[u8]) -> bool {
+        true
     }
 }
 
@@ -179,7 +201,7 @@ impl Plan {
             if self.next == self.brought_in {
                 let from = self.brought_in;
                 self.brought_in = from + ahead(&self.leaves[from..]);
-                bring_in(file, &self.leaves[from..self.brought_in], go_on);
+                bring_in(file, &self.leaves[from..self.brought_in], BESIDE_CLIENTS, go_on);
             }
             if !go_on() {
                 break;
@@ -213,7 +235,7 @@ impl Plan {
 
     /// Bring all of its leaves into the file cache, for whoever reads them in another order.
     pub(crate) fn bring_in(&self, file: &impl Pages, go_on: &mut dyn FnMut() -> bool) {
-        bring_in(file, &self.leaves, go_on);
+        bring_in(file, &self.leaves, BESIDE_CLIENTS, go_on);
     }
 
     /// Where its leaves lie, how long they are, and which in the order of the keys.
@@ -240,6 +262,18 @@ impl Plan {
     }
 }
 
+/// Bring the leaves of all of `plans` into the file cache in one pass over the file, for whoever reads them side by side.
+pub(crate) fn bring_in_together(
+    file: &impl Pages,
+    plans: &[&Plan],
+    pace: Pace,
+    go_on: &mut dyn FnMut() -> bool,
+) {
+    let mut leaves: Vec<Leaf> = plans.iter().flat_map(|plan| &plan.leaves).copied().collect();
+    leaves.sort_unstable();
+    bring_in(file, &leaves, pace, go_on);
+}
+
 /// The first key there can be after `key` ([`Planned`]).
 fn after(key: &[u8]) -> Vec<u8> {
     [key, &[0]].concat()
@@ -260,8 +294,9 @@ struct Walk<'a, P> {
     height: usize,
     leaves: Vec<Leaf>,
     keys: Vec<Vec<u8>>,
-    /// The bytes of `keys`.
+    /// The bytes of `keys`, and those of `leaves`.
     bytes: usize,
+    long: u64,
     most: Most,
     go_on: &'a mut dyn FnMut() -> bool,
 }
@@ -306,6 +341,7 @@ pub(crate) fn plan<K: Planned, V: redb::Value + 'static>(
         leaves: Vec::new(),
         keys: Vec::new(),
         bytes: 0,
+        long: 0,
         most,
         go_on,
     };
@@ -319,36 +355,32 @@ pub(crate) fn plan<K: Planned, V: redb::Value + 'static>(
 }
 
 /// Bring `leaves`, which are in the file's order, into the file cache.
-fn bring_in(file: &impl Pages, leaves: &[Leaf], go_on: &mut dyn FnMut() -> bool) {
+fn bring_in(file: &impl Pages, leaves: &[Leaf], pace: Pace, go_on: &mut dyn FnMut() -> bool) {
     crate::hold_meter::not_in_a_hold();
-    let mut reads: Vec<(u64, u64)> = Vec::new();
+    // From where to where the file is read.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     for leaf in leaves {
         // What is longer than all of it is read by whoever needs it.
-        let (mut at, mut left) = (leaf.at, leaf.len.min(AHEAD));
-        while left > 0 {
-            let (from, len) = match reads.pop() {
-                Some((from, len)) if from.checked_add(len) == Some(at) && len < ONE_READ => {
-                    (from, len)
-                }
-                before => {
-                    reads.extend(before);
-                    (at, 0)
-                }
-            };
-            let more = left.min(ONE_READ - len);
-            reads.push((from, len + more));
-            let Some(end) = at.checked_add(more) else { return };
-            (at, left) = (end, left - more);
+        let Some(end) = leaf.at.checked_add(leaf.len.min(AHEAD)) else { return };
+        match runs.last_mut() {
+            Some((_, to)) if leaf.at <= to.saturating_add(pace.gap) => *to = end.max(*to),
+            _ => runs.push((leaf.at, end)),
         }
     }
-    let mut reads = reads.into_iter().peekable();
+    let mut reads = runs
+        .into_iter()
+        .flat_map(|(from, to)| {
+            let starts = std::iter::successors(Some(from), move |at| at.checked_add(pace.one_read));
+            starts.take_while(move |at| *at < to).map(move |at| (at, (to - at).min(pace.one_read)))
+        })
+        .peekable();
     while reads.peek().is_some() {
         if !go_on() {
             return;
         }
         let (mut last, mut bytes) = (0, 0);
-        for _ in 0..IN_FLIGHT {
-            let Some((at, len)) = reads.next_if(|read| bytes + read.1 <= BYTES_IN_FLIGHT) else {
+        for _ in 0..pace.reads {
+            let Some((at, len)) = reads.next_if(|read| bytes + read.1 <= pace.bytes) else {
                 break;
             };
             file.will_need(at, len);
@@ -555,10 +587,13 @@ impl<P: Pages> Walk<'_, P> {
                 pages.push(Leaf { at, len, nth });
             }
             pages.sort_unstable();
-            bring_in(self.file, &pages[..ahead(&pages)], &mut *self.go_on);
+            bring_in(self.file, &pages[..ahead(&pages)], BESIDE_CLIENTS, &mut *self.go_on);
         }
         for (i, child) in (start..=end).zip(children) {
-            if self.leaves.len() >= self.most.leaves || self.bytes >= self.most.keys {
+            if self.leaves.len() >= self.most.leaves
+                || self.bytes >= self.most.keys
+                || self.long >= self.most.bytes
+            {
                 return None;
             }
             let last = if i < branch.keys() { Some(self.key(&branch, i)?) } else { last };
@@ -571,6 +606,7 @@ impl<P: Pages> Walk<'_, P> {
             let last = last.filter(|last| (self.compare)(last, self.to).is_lt());
             let last = last.unwrap_or(self.to).to_vec();
             self.bytes += last.len();
+            self.long += len;
             self.keys.push(last);
         }
         Some(())

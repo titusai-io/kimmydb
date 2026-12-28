@@ -10,6 +10,12 @@ Versioning follows the pre-1.0 policy in
 [docs/compatibility.md](docs/compatibility.md): a `0.MINOR` bump may carry
 breaking changes and says so here; a `0.x.PATCH` bump never does.
 
+## Unreleased
+
+### Changed
+
+- **A start that reads the whole oplog takes a fraction of the time on a disk that seeks ([ADR-313](docs/decisions.md#adr-313--the-walk-of-a-first-start-reads-the-file-in-its-order)).** The first start after a schema step and the first after a restore check the version vector against the oplog, in the order of its keys, which is not the order of the file. The pages are now read ahead in the order of the file. With 2.19 million entries (2.3 GB) on one spinning disk and nothing cached, that is 103 s for one member, where it was 210 s, and 5 minutes for three that start at once, where it was up to 27. Such a start uses up to some 400 MiB of file cache, and works with less, slower. An upgrade from 0.75.0 has no such start.
+
 ## 0.75.0 - 2026-12-27
 
 Under the default merge policy `field`, bulk inserts from 8 clients or more run at about twice the rate of 0.74.0 and write about half as much to the disk for each document. The upgrade is in place, with every member stopped, and **there is no way back without the copy made before it**.

@@ -2484,7 +2484,7 @@ impl Engine {
         // version bump: there is no state here that the oplog does not already
         // determine.
         Self::rebuild_arrival_index_if_stale(&db)?;
-        Self::verify_version_vector_at_open(&db)?;
+        Self::verify_version_vector_at_open(&db, &*ordered)?;
         Self::seed_collected_if_untracked(&db)?;
         // After the arrival index, whose end the counts' mark is compared
         // against: a repaired index appends positions, and the counts are
@@ -4551,8 +4551,12 @@ impl Engine {
     ///
     /// What it still does is repair a vector that has fallen behind: a database
     /// written before the vector existed, or one an older build appended to.
+    ///
+    /// Both tables are read side by side in the order of their keys, which is not the order they lie in the file:
+    /// `file` is read ahead of the walk ([`crate::log_walk_ahead`]).
     pub(crate) fn rebuild_version_vector_if_stale(
         db: &Database,
+        file: &impl crate::leaf_order::Pages,
     ) -> Result<(bool, crate::verified::VerifiedWalk, bool)> {
         let started = std::time::Instant::now();
         let mut walk = crate::verified::VerifiedWalk::default();
@@ -4593,8 +4597,10 @@ impl Engine {
                 crate::open_progress::OpenPhase::Verifying,
                 oplog.len()?,
             );
+            let mut ahead = crate::log_walk_ahead::Ahead::of(file);
             for row in oplog.iter()? {
                 let (key, value) = row?;
+                ahead.reach(key.value());
                 match arrival.next().transpose()? {
                     Some((other, _)) if other.value() == key.value() => {}
                     _ => arrival_differs = true,
@@ -4732,7 +4738,10 @@ impl Engine {
     /// difference is repaired in this open**: both arrival tables are rebuilt
     /// from the oplog, and only then is the record written, so a store that
     /// was found damaged is never recorded verified while it is.
-    fn verify_version_vector_at_open(db: &Database) -> Result<()> {
+    fn verify_version_vector_at_open(
+        db: &Database,
+        file: &impl crate::leaf_order::Pages,
+    ) -> Result<()> {
         let schema = Self::current_schema(db)?;
         if !crate::verified::forced()
             && let Some(walk) = crate::verified::read_db(db, schema)?
@@ -4768,7 +4777,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let (raised, walk, arrival_differs) = Self::rebuild_version_vector_if_stale(db)?;
+        let (raised, walk, arrival_differs) = Self::rebuild_version_vector_if_stale(db, file)?;
         // A stop asked for during the open ended the walk, which leaves the vector
         // unverified and the next start walking again: nothing was checked, and
         // nothing is said to have been.
