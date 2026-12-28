@@ -423,6 +423,12 @@ impl ArrayInHand {
         Self { budget: ArrayBudget::new(what, max), held: Holding::default() }
     }
 
+    /// The array `what` builds of what is in `fields`, which it takes over.
+    pub(crate) fn of_fields(what: &'static str, max: usize, fields: &Document) -> Self {
+        put_in(|| place_of_document(fields));
+        Self::new(what, max)
+    }
+
     /// Count `value` as the next element.
     #[inline]
     pub(crate) fn add(&mut self, value: &Bson) -> Result<()> {
@@ -476,6 +482,23 @@ impl DocInHand {
     /// one out of, whatever `doc` has.
     pub(crate) fn of(what: &'static str, max: usize, doc: &Document) -> Result<Self> {
         let (budget, levels) = DocBudget::of_document(what, max, doc);
+        let mut this = Self { budget, held: Holding::default(), levels };
+        put_in(|| place_of_document(doc));
+        this.grown()?;
+        Ok(this)
+    }
+
+    /// [`Self::of`] an operand of the operator, which `operands` counts until now, and that is
+    /// judged as if each of its fields had been put in.
+    pub(crate) fn of_operand(
+        what: &'static str,
+        max: usize,
+        doc: &Document,
+        operands: &mut Holding,
+    ) -> Result<Self> {
+        let (budget, levels) = DocBudget::of_document(what, max, doc);
+        budget.fits(levels)?;
+        operands.hold_to(operands.bytes().saturating_sub(budget.in_hand()))?;
         let mut this = Self { budget, held: Holding::default(), levels };
         put_in(|| place_of_document(doc));
         this.grown()?;

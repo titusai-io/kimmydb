@@ -298,6 +298,26 @@ fn a_field_that_is_only_read_is_not_in_hand() {
     assert!(!held_too_much(doc! { "$let": { "vars": vars, "in": { "$add": read } } }, &doc));
 }
 
+/// A document that takes most of the memory can be added to and turned over: the operator goes on
+/// with the copy it was given and has no other beside it.
+#[test]
+fn an_operator_that_changes_a_document_has_one_copy_of_it() {
+    let doc = doc! { "_id": 1, "v": vec![Bson::from(doc! { "a": 1 }); 100_000] };
+    let all = in_hand_bytes(&doc.clone().into());
+    assert!((MEMORY / 2 + MEMORY / 20..MEMORY * 9 / 10).contains(&all), "{all}");
+    let more = doc! { "$mergeObjects": ["$$ROOT", { "z": "$_id" }] };
+    for expr in [
+        more.clone(),
+        doc! { "$mergeObjects": ["$gone", "$$ROOT", { "z": "$_id" }, { "y": "$_id" }] },
+        doc! { "$size": { "$objectToArray": more } },
+        doc! { "$setField": { "field": "z", "input": "$$ROOT", "value": "$_id" } },
+    ] {
+        assert!(!held_too_much(expr.clone(), &doc), "{expr}");
+    }
+    // Two copies are two.
+    assert!(held_too_much(doc! { "$mergeObjects": [{ "a": "$$ROOT" }, { "b": "$$ROOT" }] }, &doc));
+}
+
 /// Each expression holds one value while it evaluates the one inside it. The frames of a debug
 /// build are large, and this is about the values.
 #[test]

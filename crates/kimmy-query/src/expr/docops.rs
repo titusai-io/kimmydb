@@ -18,8 +18,8 @@ use bson::{Bson, Document};
 use kimmy_core::{Error, Result};
 
 use super::{
-    Declared, DocBudget, DocInHand, Expr, MAX_ARRAY_BYTES, Op, Scope, bson_bytes, field_path,
-    truthy,
+    Declared, DocBudget, DocInHand, Expr, Holding, MAX_ARRAY_BYTES, Op, Scope, bson_bytes,
+    field_path, truthy,
 };
 
 /// A document or type operator.
@@ -317,15 +317,28 @@ pub(crate) fn merge_budget(max: usize) -> DocBudget {
 
 const MERGED: &str = "the document $mergeObjects builds";
 
-pub(super) fn merge_objects(args: &[Bson]) -> Result<Bson> {
-    merge_objects_within(args, MAX_ARRAY_BYTES)
+/// `$mergeObjects` of the values of its operands, which `held` counts.
+pub(super) fn merge_objects(args: &mut [Bson], held: &mut Holding) -> Result<Bson> {
+    merge_objects_within(args, held, MAX_ARRAY_BYTES)
 }
 
-/// [`merge_objects`] within `max` bytes.
-pub(super) fn merge_objects_within(args: &[Bson], max: usize) -> Result<Bson> {
-    let mut out = Document::new();
-    let mut budget = DocInHand::new(MERGED, max);
-    for a in args {
+/// [`merge_objects`] within `max` bytes. The first document is the operator's own already, so the
+/// others are merged into it, and there is no second copy of it.
+pub(super) fn merge_objects_within(
+    args: &mut [Bson],
+    held: &mut Holding,
+    max: usize,
+) -> Result<Bson> {
+    let first = args.iter().position(|a| !nullish(a)).unwrap_or(0);
+    let (mut out, mut budget, rest) = match args.get_mut(first) {
+        Some(Bson::Document(doc)) => {
+            let doc = std::mem::take(doc);
+            let budget = DocInHand::of_operand(MERGED, max, &doc, held)?;
+            (doc, budget, first + 1)
+        }
+        _ => (Document::new(), DocInHand::new(MERGED, max), 0),
+    };
+    for a in &args[rest..] {
         merge_counted(&mut out, a, |into, k, v| budget.set(into, k, v))?;
     }
     budget.done(out)

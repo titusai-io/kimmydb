@@ -10,8 +10,9 @@ use kimmy_core::{Error, Result};
 use super::docops::{merge_objects_within, set_field_within};
 use super::sizes::{ArrayBudget, bson_bytes, check_array_within};
 use super::{
-    Expr, MAX_ARRAY_BYTES, Scope, array_to_object_within, concat_arrays_within, eval_object,
-    merge_budget, merge_into, object_to_array_within, range_bytes, range_within, split_within,
+    Expr, Holding, MAX_ARRAY_BYTES, Scope, array_to_object_within, concat_arrays_within,
+    eval_object, merge_budget, merge_into, object_to_array_within, range_bytes, range_within,
+    split_within,
 };
 use crate::budget::ExpressionMemory;
 
@@ -185,13 +186,13 @@ fn split_counts_the_pieces_as_it_cuts_them() {
 #[test]
 fn object_to_array_counts_each_pair_before_it_builds_it() {
     let fields = doc! {"a": 1, "bb": "x", "c": {"d": [1, 2]}};
-    let Bson::Array(pairs) = object_to_array_within(&fields, usize::MAX).unwrap() else {
+    let Bson::Array(pairs) = object_to_array_within(fields.clone(), usize::MAX).unwrap() else {
         panic!("an array")
     };
     let size = bson_bytes(&Bson::Array(pairs.clone()));
     assert_eq!(pairs.len(), 3);
-    assert!(object_to_array_within(&fields, size).is_ok());
-    let (bytes, max, text) = refusal(object_to_array_within(&fields, size - 1));
+    assert!(object_to_array_within(fields.clone(), size).is_ok());
+    let (bytes, max, text) = refusal(object_to_array_within(fields.clone(), size - 1));
     assert_eq!((bytes, max), (size, size - 1));
     assert!(text.starts_with("the array $objectToArray builds is "), "{text}");
     // A document of small fields becomes an array several times its size.
@@ -200,7 +201,7 @@ fn object_to_array_counts_each_pair_before_it_builds_it() {
 }
 
 fn size_of_pairs(fields: &Document) -> usize {
-    let Bson::Array(pairs) = object_to_array_within(fields, usize::MAX).unwrap() else {
+    let Bson::Array(pairs) = object_to_array_within(fields.clone(), usize::MAX).unwrap() else {
         panic!("an array")
     };
     bson_bytes(&Bson::Array(pairs))
@@ -388,6 +389,10 @@ fn a_reduce_that_doubles_with_set_field_stops_at_16_mib() {
     );
 }
 
+fn merged_within(args: &[Bson], max: usize) -> kimmy_core::Result<Bson> {
+    merge_objects_within(&mut args.to_vec(), &mut Holding::default(), max)
+}
+
 #[test]
 fn merge_objects_counts_a_replaced_key_once() {
     // Each argument sets `a` to 100 bytes. A thousand of them leave a document of
@@ -395,21 +400,21 @@ fn merge_objects_counts_a_replaced_key_once() {
     let one = doc! {"a": "x".repeat(100)};
     let size = bson_bytes(&Bson::Document(one.clone()));
     let many = vec![Bson::Document(one.clone()); 1000];
-    assert_eq!(merge_objects_within(&many, size).unwrap(), Bson::Document(one.clone()));
-    let (bytes, max, text) = refusal(merge_objects_within(&many, size - 1));
+    assert_eq!(merged_within(&many, size).unwrap(), Bson::Document(one.clone()));
+    let (bytes, max, text) = refusal(merged_within(&many, size - 1));
     assert_eq!((bytes, max), (size, size - 1));
     assert!(text.starts_with("the document $mergeObjects builds is "), "{text}");
     // A shorter value for the same key makes room: the old one is taken off.
     let args = [Bson::Document(one), Bson::Document(doc! {"a": "y"}), Bson::Null];
-    assert_eq!(merge_objects_within(&args, size).unwrap(), Bson::Document(doc! {"a": "y"}));
+    assert_eq!(merged_within(&args, size).unwrap(), Bson::Document(doc! {"a": "y"}));
     // Distinct keys add up, and the refusal comes at the field that passes.
     let args: Vec<Bson> = (0..50).map(|i| Bson::Document(doc! {format!("k{i:02}"): 1})).collect();
-    let all = bson_bytes(&merge_objects_within(&args, usize::MAX).unwrap());
-    assert!(merge_objects_within(&args, all).is_ok());
-    let (bytes, _, _) = refusal(merge_objects_within(&args, all - 1));
+    let all = bson_bytes(&merged_within(&args, usize::MAX).unwrap());
+    assert!(merged_within(&args, all).is_ok());
+    let (bytes, _, _) = refusal(merged_within(&args, all - 1));
     assert_eq!(bytes, all);
     // A value that is not a document is the type error, in argument order.
-    let err = merge_objects_within(&[Bson::Int32(1)], 5).unwrap_err();
+    let err = merged_within(&[Bson::Int32(1)], 5).unwrap_err();
     assert!(matches!(err, Error::InvalidQuery(_)), "{err:?}");
 }
 

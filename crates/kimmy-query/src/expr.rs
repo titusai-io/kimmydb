@@ -2368,8 +2368,8 @@ impl Expr {
                 eval_reading(*op, &mut values)
             }
             Expr::Op(op, args) => {
-                let (mut values, _held) = held::operands(args, scope, op.copies())?;
-                eval_op(*op, &mut values)
+                let (mut values, mut held) = held::operands(args, scope, op.copies())?;
+                eval_op(*op, &mut values, &mut held)
             }
         }
     }
@@ -3068,7 +3068,8 @@ fn charge_text(bytes: usize) -> Result<()> {
     if weight >= 32 && deadline::Deadline::is_set() { deadline::tick_n(weight) } else { Ok(()) }
 }
 
-fn eval_op(op: Op, args: &mut [Bson]) -> Result<Bson> {
+/// The value of `op`, whose operands `held` counts.
+fn eval_op(op: Op, args: &mut [Bson], held: &mut Holding) -> Result<Bson> {
     charge_bulk(args)?;
     match op {
         Op::Add => arithmetic_add(args),
@@ -3116,9 +3117,9 @@ fn eval_op(op: Op, args: &mut [Bson]) -> Result<Bson> {
         Op::SetUnion => set_union(args),
         Op::SetIntersection => set_intersection(args),
         Op::SetDifference => set_difference(args),
-        Op::ObjectToArray => object_to_array(&args[0]),
+        Op::ObjectToArray => object_to_array(&mut args[0]),
         Op::ArrayToObject => array_to_object(&args[0]),
-        Op::MergeObjects => docops::merge_objects(args),
+        Op::MergeObjects => docops::merge_objects(args, held),
         Op::TsSecond | Op::TsIncrement => values::timestamp_part(op, &args[0]),
         Op::Rand => Ok(Bson::Double(random::unit())),
 
@@ -4400,10 +4401,10 @@ fn eval_object(fields: &[(String, Expr)], scope: &Scope<'_>, max: usize) -> Resu
 
 /// A document as `[{k, v}, ...]`, in the document's field order. Only the top
 /// level is turned over; a value that is itself a document stays one.
-fn object_to_array(value: &Bson) -> Result<Bson> {
+fn object_to_array(value: &mut Bson) -> Result<Bson> {
     match value {
         Bson::Null | Bson::Undefined => Ok(Bson::Null),
-        Bson::Document(fields) => object_to_array_within(fields, MAX_ARRAY_BYTES),
+        Bson::Document(fields) => object_to_array_within(std::mem::take(fields), MAX_ARRAY_BYTES),
         other => Err(Error::InvalidQuery(format!(
             "$objectToArray needs a document, found {}",
             type_name(other)
@@ -4411,14 +4412,14 @@ fn object_to_array(value: &Bson) -> Result<Bson> {
     }
 }
 
-/// Each pair `{k, v}` is counted before it is built: a document of small fields
-/// turns into an array a few times its size.
-fn object_to_array_within(fields: &Document, max: usize) -> Result<Bson> {
-    let mut budget = ArrayInHand::new("the array $objectToArray builds", max);
+/// Every pair `{k, v}` is counted before the first is built: a document of small fields
+/// turns into an array a few times its size. The names and values go from the document into
+/// the pairs.
+fn object_to_array_within(fields: Document, max: usize) -> Result<Bson> {
+    let mut budget = ArrayInHand::of_fields("the array $objectToArray builds", max, &fields);
     // A document of the two names `k` and `v`.
     let pair_frame = crate::budget::doc_frame(2) + 2 * crate::budget::heap_block(1);
-    let mut out = Vec::with_capacity(fields.len());
-    for (k, v) in fields {
+    for (k, v) in &fields {
         // `{k: <string>, v: <value>}`: framing, then the two elements. The pair is a level
         // around the value.
         let value = extent(v);
@@ -4427,9 +4428,12 @@ fn object_to_array_within(fields: &Document, max: usize) -> Result<Bson> {
             levels: value.levels + 1,
             heap: pair_frame.saturating_add(crate::budget::heap_block(k.len())) + value.heap,
         })?;
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
         let mut pair = Document::new();
-        pair.insert("k", k.as_str());
-        pair.insert("v", v.clone());
+        pair.insert("k", k);
+        pair.insert("v", v);
         out.push(Bson::Document(pair));
     }
     budget.done(out)
