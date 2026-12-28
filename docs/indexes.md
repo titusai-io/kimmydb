@@ -261,7 +261,8 @@ Three shapes give an index no finite, exact set of keys for a document:
   refused as well where the document's keys in one index would take **more than 64 MiB**: a
   compound index has a key for each element of an array, and each holds the document's other
   indexed fields whole. A document that a peer sends, or that is stored already, is keyed
-  whatever its keys take;
+  whatever its keys take. All the entries that one commit adds are limited as well, to 256 MiB for
+  what cannot be divided ([the HTTP reference](http-api.md));
 - **a position beside a field of that name** (`ambiguous_position`) — an index path
   with a position (`a.0`) over an array that is that long or longer, one of whose
   direct elements is a document holding a field of that name (`{a: [{"0": 9}]}`): the
@@ -659,7 +660,8 @@ one tenth. Through 0.50.x `createIndex` refused it, because the canonical order
 ranked a `Decimal128` equal to every other number. Since 0.53.0 such an index is always allowed
 ([ADR-238](decisions.md), [ADR-249](decisions.md)).
 
-The expression may be nested at most 123 levels deep, itself included; a deeper one is refused
+The expression may be nested at most 123 levels deep, itself included, where its deepest value is a number
+(124 for a string, a boolean or a null, 122 for a date or binary data); a deeper one is refused
 with `400`, because the metadata of a collection is read back to 127 levels
 ([ADR-314](decisions.md#adr-314--what-one-request-may-nest-name-and-repeat)).
 

@@ -1423,6 +1423,9 @@ pub(crate) struct WriteTxn<'a> {
     /// the oplog just before their first change, so a combined wave can tell a request that was
     /// refused with nothing written from one that failed part way (ADR-301).
     mutated: std::sync::atomic::AtomicBool,
+    /// The bytes of index entries that clients' writes have added and removed through this
+    /// transaction: a request that is made in several commits ends one by it.
+    entry_bytes: std::sync::atomic::AtomicUsize,
     /// The call that began this transaction, for the report of [`crate::capture::equivalence`].
     #[cfg(any(test, feature = "test-hooks"))]
     begun_at: &'static std::panic::Location<'static>,
@@ -1437,6 +1440,16 @@ impl WriteTxn<'_> {
     /// Whether anything was changed since the last call, and forget it.
     pub(crate) fn take_mutated(&self) -> bool {
         self.mutated.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Note that a client's write adds and removes `bytes` of index entries.
+    pub(crate) fn note_entry_bytes(&self, bytes: usize) {
+        self.entry_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The bytes noted so far ([`Self::note_entry_bytes`]).
+    pub(crate) fn entry_bytes(&self) -> usize {
+        self.entry_bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Mark this transaction as a combined multi-writer batch of `ops` logical commits
@@ -6764,6 +6777,7 @@ impl Engine {
             unbound_stages_touched: Default::default(),
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             mutated: std::sync::atomic::AtomicBool::new(false),
+            entry_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             begun_at: std::panic::Location::caller(),
         })
@@ -11362,6 +11376,8 @@ pub(crate) struct BulkWriteTables<'txn> {
     pub(crate) loss_pending_empty: bool,
     indexes_cache: Vec<((String, String), Vec<crate::meta::IndexMeta>)>,
     pending_multikey: Vec<((String, String), Vec<u32>)>,
+    /// What [`Self::maintain_indexes_for_insert`] has added for the request these were opened for.
+    request_entries: crate::index::RequestEntries,
     max_stamp: Option<Stamp>,
     appended_any: bool,
 }
@@ -11394,6 +11410,7 @@ impl<'txn> BulkWriteTables<'txn> {
             loss_pending_empty,
             indexes_cache: Vec::new(),
             pending_multikey: Vec::new(),
+            request_entries: crate::index::RequestEntries::default(),
             max_stamp: None,
             appended_any: false,
         })
@@ -11463,6 +11480,7 @@ impl<'txn> BulkWriteTables<'txn> {
         ready: Option<(&[Option<usize>], &mut [crate::index::ReadyKeys])>,
         wave_unique: Option<&crate::index::WaveUniqueKeys>,
         intra_batch_unique: Option<&mut std::collections::HashSet<(u32, Vec<u8>)>>,
+        entries: &mut crate::index::RequestEntries,
     ) -> Result<Option<(usize, crate::index::PlannedInsertIndexes)>> {
         let pos = self.ensure_indexes_cached(txn, coll)?;
         if self.indexes_cache[pos].1.is_empty() {
@@ -11486,6 +11504,7 @@ impl<'txn> BulkWriteTables<'txn> {
             ready,
             wave_unique,
             intra_batch_unique,
+            entries,
         )?;
         Ok(Some((pos, planned)))
     }
@@ -11664,10 +11683,24 @@ impl<'txn> BulkWriteTables<'txn> {
         doc: &bson::Document,
         doc_key: &[u8],
     ) -> Result<()> {
-        if let Some((pos, planned)) =
-            self.plan_indexes_for_insert(engine, txn, coll, doc, doc_key, None, None, None)?
-        {
+        let mut entries = std::mem::take(&mut self.request_entries);
+        let before = entries.bytes();
+        let planned = self.plan_indexes_for_insert(
+            engine,
+            txn,
+            coll,
+            doc,
+            doc_key,
+            None,
+            None,
+            None,
+            &mut entries,
+        );
+        let added = entries.bytes() - before;
+        self.request_entries = entries;
+        if let Some((pos, planned)) = planned? {
             txn.note_mutation();
+            txn.note_entry_bytes(added);
             self.apply_planned_indexes_for_insert(coll, pos, doc_key, planned)?;
         }
         Ok(())

@@ -69,6 +69,8 @@ mod fresh_record_tests;
 pub mod health;
 pub mod hold_meter;
 pub mod index;
+#[cfg(test)]
+mod index_entries_tests;
 mod join;
 #[cfg(feature = "lab-hooks")]
 pub mod lab_hooks;

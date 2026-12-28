@@ -284,6 +284,17 @@ pub struct ModifyOutcome {
     pub version: Option<kimmy_core::DocVersion>,
 }
 
+/// What one commit of a filtered write did ([`Engine::modify_chunk`]).
+struct ModifiedChunk {
+    matched: usize,
+    /// To publish. None means every match was unchanged.
+    entries: Vec<OplogEntry>,
+    /// The key the next chunk resumes after.
+    last_key: Vec<u8>,
+    /// It ended with matches left.
+    cut: bool,
+}
+
 /// What a filtered write did, counted inside the transaction that did it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModifyManyOutcome {
@@ -393,7 +404,7 @@ impl Engine {
                     outcome.examined += examined;
                     break;
                 }
-                Ok((examined, Some((matched, entries, last_key)))) => {
+                Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut }))) => {
                     outcome.examined += examined;
                     outcome.matched += matched as u64;
                     // A chunk whose matches were all unchanged wrote nothing
@@ -411,7 +422,7 @@ impl Engine {
                     }
 
                     after = Some(last_key);
-                    if matched < budget {
+                    if matched < budget && !cut {
                         break;
                     }
                 }
@@ -444,10 +455,12 @@ impl Engine {
     }
 
     /// One chunk of [`Self::modify_where`]: match up to `budget` documents
-    /// strictly after `after`, change them, and commit. `None` when nothing
-    /// (more) matched, which commits nothing. Otherwise how many matched, the
-    /// entries to publish, and the key the next chunk resumes after; with,
-    /// either way, how many documents the scan examined. No entries means
+    /// strictly after `after`, change them, and commit. The chunk ends early,
+    /// and is `cut`, when its documents have moved
+    /// [`crate::index::ENTRY_BYTES_ENDING_A_COMMIT`] of index entries: the
+    /// matches behind that are found again by the next one. `None` when nothing
+    /// (more) matched, which commits nothing. With, either way, how many
+    /// documents the scan examined. No entries means
     /// every match was unchanged: the chunk is aborted, not committed, and
     /// the next one still resumes after its last match (ADR-208).
     ///
@@ -465,8 +478,7 @@ impl Engine {
         spec: &dyn ModifySpec,
         budget: usize,
         after: Option<&[u8]>,
-    ) -> std::result::Result<(u64, Option<(usize, Vec<OplogEntry>, Vec<u8>)>), (StorageError, u64)>
-    {
+    ) -> std::result::Result<(u64, Option<ModifiedChunk>), (StorageError, u64)> {
         fn none(e: impl Into<StorageError>) -> (StorageError, u64) {
             (e.into(), 0)
         }
@@ -485,21 +497,15 @@ impl Engine {
                 }
             };
 
-        let Some(last) = matches.last() else {
+        if matches.is_empty() {
             // Nothing (more) matched: a no-op must not commit, mint or
             // publish.
             txn.abort().map_err(none)?;
             return Ok((examined, None));
-        };
-        let last_key = match extract_id(&last.doc).and_then(|id| crate::docs::doc_key(&id)) {
-            Ok(key) => key,
-            Err(e) => {
-                txn.abort().map_err(none)?;
-                return Err(none(e));
-            }
-        };
+        }
 
         let mut entries = Vec::with_capacity(matches.len());
+        let mut matched = 0;
         for found in &matches {
             match self.modify_in_txn(&txn, coll, found, spec) {
                 Ok((_, entry)) => entries.extend(entry),
@@ -508,17 +514,30 @@ impl Engine {
                     return Err(none(e));
                 }
             }
+            matched += 1;
+            if txn.entry_bytes() >= crate::index::ENTRY_BYTES_ENDING_A_COMMIT {
+                break;
+            }
         }
+        let last = &matches[matched - 1].doc;
+        let last_key = match extract_id(last).and_then(|id| crate::docs::doc_key(&id)) {
+            Ok(key) => key,
+            Err(e) => {
+                txn.abort().map_err(none)?;
+                return Err(none(e));
+            }
+        };
+        let cut = matched < matches.len();
 
         if entries.is_empty() {
             // Matched, and nothing changed: the same rule as nothing
             // matched, since the transaction holds no write (ADR-208).
             txn.abort().map_err(none)?;
-            return Ok((examined, Some((matches.len(), entries, last_key))));
+            return Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut })));
         }
 
         match txn.commit() {
-            Ok(()) => Ok((examined, Some((matches.len(), entries, last_key)))),
+            Ok(()) => Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut }))),
             Err(e @ StorageError::OutcomeUnknown(_)) => Err((e, entries.len() as u64)),
             Err(e) => Err(none(e)),
         }

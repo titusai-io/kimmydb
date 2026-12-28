@@ -835,6 +835,7 @@ const BOUNDED_READS: &[(&str, &str)] = &[
         "test code reading a store of a few dozen rows it wrote itself",
     ),
     ("revc_break_tests::rows_of", "test code reading a store of a few dozen rows it wrote itself"),
+    ("index_entries_tests::entries", "test code counting the few hundred rows it wrote itself"),
     (
         "parked_stop_tests::physical",
         "test code reading the stored rows of one collection of a store it wrote itself: a handful",
