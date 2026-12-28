@@ -73,7 +73,7 @@ fn refused<T>(what: &str, got: Result<T>) {
 fn refused_path<T>(what: &str, got: Result<T>) {
     match got {
         Err(Error::InvalidQuery(why) | Error::InvalidUpdate(why)) => assert!(
-            why.contains("a path of 257 names is over the limit of 256 levels")
+            why.contains("a dotted path may have at most 256 names, this one has 257")
                 && !why.contains("a.a"),
             "{what}: {why}"
         ),
@@ -357,6 +357,48 @@ fn a_path_has_256_names_at_most_wherever_one_is_given() {
 // In a child process: what would end this one
 // ---------------------------------------------------------------------------
 
+/// JavaScript code has a document of its own, its scope, whose levels are the value's.
+#[test]
+fn the_scope_of_code_is_a_level() {
+    let code = |scope: Document| {
+        Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope { code: "f".into(), scope })
+    };
+    assert_eq!(crate::expr::extent(&Bson::JavaScriptCode("f".into())).levels, 0);
+    assert_eq!(crate::expr::extent(&code(doc! {})).levels, 1);
+    assert_eq!(crate::expr::extent(&code(doc! { "s": [[1]] })).levels, 3);
+    // In a document, `MAX - 2` documents around the code's own scope are as deep as may be.
+    let held = |n: usize| vec![doc! { "v": nested(code(doc! {}), n) }];
+    let stage = [doc! { "$project": { "v": { "w": "$v" } } }];
+    assert_eq!(run(&stage, held(MAX - 3)).unwrap().len(), 1);
+    refused("code with scope", run(&stage, held(MAX - 2)));
+}
+
+/// `$$REMOVE` writes no value, and makes the documents around where it would be all the same.
+#[test]
+fn the_documents_made_around_nothing_are_levels() {
+    // A document in `n` arrays: a name goes through them all.
+    let held = |n: usize| {
+        let v = (0..n).fold(Bson::Document(doc! {}), |inside, _| Bson::Array(vec![inside]));
+        vec![doc! { "v": v }]
+    };
+    let stage = [doc! { "$set": { "v.a.b": "$$REMOVE" } }];
+    let out = run(&stage, held(MAX - 3)).unwrap();
+    assert_eq!(levels_of(&out), MAX);
+    refused("$$REMOVE", run(&stage, held(MAX - 2)));
+}
+
+/// What `$fill` and `$setWindowFields` write is refused before it is written: the document is as
+/// it was, and never as deep as the names and the value together.
+#[test]
+fn a_value_too_deep_for_its_path_is_not_written() {
+    let mut doc = doc! { "_id": 1 };
+    let written = aggregate::set_path(&mut doc, &names(200), nested(1, 57));
+    refused("a path and a value", written);
+    assert_eq!(doc, doc! { "_id": 1 });
+    aggregate::set_path(&mut doc, &names(200), nested(1, 56)).unwrap();
+    assert_eq!(levels_of(&[doc]), MAX);
+}
+
 /// The stack the tests below run on. A worker of the server has 2 MiB, the standard library's
 /// default for a thread. This is a quarter of it, so that what passes here has room to stand on
 /// the frames of a request; and it is not so small that a value of 256 levels does not fit,
@@ -458,7 +500,7 @@ fn a_path_of_any_length_is_refused() {
         let p = long.as_str();
         let too_long = |what: &str, got: Result<Vec<Document>>| {
             let why = got.expect_err(what).to_string();
-            assert!(why.contains("a path of 400000 names is over the limit of 256"), "{what}");
+            assert!(why.contains("at most 256 names, this one has 400000"), "{what}");
         };
         for stage in [
             doc! {"$project": {p: 1}},

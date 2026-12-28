@@ -26,10 +26,12 @@ pub const MAX_DOCUMENT_LEVELS: usize = 128;
 ///
 /// Whatever takes such a value (counting its size, copying, comparing, encoding, dropping it) goes down it by recursion, and
 /// a query of a few bytes can nest one a level deeper for every element of an array. So a builder counts the levels of what it
-/// is about to build and refuses before it builds one that is deeper: none is ever there that a thread's stack could not take.
+/// is about to build and refuses before it builds one that is deeper. The one value that is deeper for a moment is the
+/// document of an update: its operators write by paths of as many names into what is there already, and it is refused, at
+/// [`MAX_DOCUMENT_LEVELS`], when it is complete. That is some 640 levels at the most, once, and a thread's stack takes it.
 ///
-/// A dotted path has at most as many names. One with more could name nothing in such a value, and writing to it would make a
-/// document for every name.
+/// A dotted path that something is computed, written or sorted by has at most as many names. One with more could name nothing
+/// in such a value, and writing to it would make a document for every name.
 pub const MAX_QUERY_LEVELS: usize = 2 * MAX_DOCUMENT_LEVELS;
 
 /// The most levels of a document that a collection with the merge policy `field` takes whatever they are made of: a path in
@@ -119,8 +121,7 @@ pub fn check_path_names(path: &str) -> std::result::Result<(), String> {
     let names = path.bytes().filter(|b| *b == b'.').count() + 1;
     if names > MAX_QUERY_LEVELS {
         return Err(format!(
-            "a path of {names} names is over the limit of {MAX_QUERY_LEVELS} levels a value in a \
-             query may be nested"
+            "a dotted path may have at most {MAX_QUERY_LEVELS} names, this one has {names}"
         ));
     }
     Ok(())

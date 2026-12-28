@@ -257,7 +257,11 @@ Three shapes give an index no finite, exact set of keys for a document:
 - **arrays at two of a compound index's paths** — the keys would be the
   cartesian product, `|a| × |b|` entries for one document;
 - **more than 1,000 keys for one document** — the backstop behind that rule,
-  and the ceiling for a single-field index over one very large array;
+  and the ceiling for a single-field index over one very large array. A client's write is
+  refused as well where the document's keys in one index would take **more than 64 MiB**: a
+  compound index has a key for each element of an array, and each holds the document's other
+  indexed fields whole. A document that a peer sends, or that is stored already, is keyed
+  whatever its keys take;
 - **a position beside a field of that name** (`ambiguous_position`) — an index path
   with a position (`a.0`) over an array that is that long or longer, one of whose
   direct elements is a document holding a field of that name (`{a: [{"0": 9}]}`): the
@@ -654,6 +658,10 @@ compared by its exact value like any number: `{balance: {$gt:
 one tenth. Through 0.50.x `createIndex` refused it, because the canonical order
 ranked a `Decimal128` equal to every other number. Since 0.53.0 such an index is always allowed
 ([ADR-238](decisions.md), [ADR-249](decisions.md)).
+
+The expression may be nested at most 123 levels deep, itself included; a deeper one is refused
+with `400`, because the metadata of a collection is read back to 127 levels
+([ADR-314](decisions.md#adr-314--what-one-request-may-nest-name-and-repeat)).
 
 **There is no separate `sparse` flag.** A sparse index is exactly
 `{field: {$exists: true}}`, which is where MongoDB has been steering people for

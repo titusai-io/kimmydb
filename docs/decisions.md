@@ -26493,13 +26493,16 @@ of the same question failed.
   overflow, with a margin under two, and a debug build, whose frames are about ten
   times larger, overflowed 2 MiB from four `$let`s. A stack overflow aborts the
   process. So each evaluation of a variable runs under `stacker::maybe_grow`,
-  which, when less than 256 KiB of stack is left, runs it on a fresh 1 MiB
+  which, when less than 512 KiB of stack is left, runs it on a fresh 1 MiB
   segment from the heap. The depth stays bounded by the same 128 levels, so the
   growth does: the worst chain above takes at most two or three segments, about
   3 MiB of heap for as long as the evaluation lasts, and the segments are
-  released when it returns. Nothing is refused for depth, and the 256 KiB is twice
-  the most one evaluation uses between two such checks (a debug build's constants
-  are ten times larger, by the same proportion). `stacker`, and `psm` under it,
+  released when it returns. An expression is refused for no depth of its own; the
+  **value** it builds is since 0.76.0, at 256 levels
+  ([ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat)). The most one evaluation
+  uses between two such checks was measured at 300 KiB for a value of that depth,
+  and at 1.2 MiB in a debug build, which checks for 2 MiB; until 0.75.0 the check
+  was for 256 KiB. `stacker`, and `psm` under it,
   assemble a few instructions per target with the `cc` that `ring` already brings
   to the build, so `scripts/allowed-native-deps.txt` does not change.
 - **`$lookup`'s `let` is not changed.** Its values are bound once per input
@@ -34159,3 +34162,38 @@ Three runs of 5 s each, in turns. In memory shows what the code costs, with noth
 - A wave's entries are held in memory once more until the commit, and its decoded documents and their rows until it is over, where they were freed earlier. Requests share a wave up to 4 MiB of documents, but a single one is always taken whole. With `server.max_body_bytes` raised above its 2 MiB, one request of 40 MB took the node to 616 MB, 496 before; one of 10 MB made no difference.
 - Index keys that were made for a definition that has changed are thrown away.
 - Ids in no order cost up to four lookups of about twice the price before the wave goes back to plain ones, and again after each stretch that spared one.
+
+---
+
+## ADR-314 — What one request may nest, name and repeat
+
+**Status:** accepted, for 0.76.0. Amends [ADR-219](#adr-219--a-let-variable-is-evaluated-when-its-body-first-reads-it) in what it says about depth, and [ADR-267](#adr-267--the-documents-an-expression-builds-are-held-to-16-mib-an-accumulator-takes-one-expression-a-regex-as-a-fields-value-is-a-pattern) in when a stage's document is counted. The storage schema, the protocol and the error codes do not change.
+
+**The problem.** A request of a few hundred bytes could end a node, from a user who may only read, in three ways. It could nest a value until something that goes down it by recursion used up its stack. It could name a path that was walked once for each way through a value, and the ways doubled with every level. And it could write one value to every element of an array, which was measured when it was done. A definition that was nested too deeply was worse: it was stored, and the store did not open again.
+
+**Decision.**
+
+1. **A value that a query builds has at most 256 levels**, documents and arrays within each other, itself included: twice what a stored document may have, so that a stage can put one stored document inside another. Each builder counts the levels of what it is about to build, in the walk that counts its bytes already, and refuses with a `400`. The counting is not deferred by `$and` and `$or`, as no limit of a request is.
+2. **A dotted path has at most 256 names** where something is made along it or read by an expression. The paths of filters, indexes and joins are not limited, because nothing is made along them; point 3 is what bounds them.
+3. **The walk of a path reads an array once for each number of names that are left.** A segment of digits over an array is a position in it *and* a field of its documents, and both are followed. Over `[{"0": [{"0": ...}]}]` that is two ways at every level, and they meet again: after both, the same array is read by the same rest of the path. The walk therefore remembers, by the address of the array and the names left, what it has read. It begins to remember only when a segment has gone both ways, so a path without such a place costs nothing more. What is read a second time is read again while that is little (65,536 elements in one walk), because a value that is found twice is listed twice, and the text of an embedding is made from that list. Past it an array is not read again, so a value can be listed fewer times than there are ways to it, and never none. Nothing else depends on how often a value is listed.
+4. **`$elemMatch` within `$elemMatch` remembers its answer for each array** in the same case: its body is asked of every member, and the arrays that a path of digits reaches in one body are reached again in the next.
+5. **A definition is refused where its row could not be read back.** The metadata of a collection is a row of JSON, and the reader takes 127 levels. A validator, a partial index filter and the output schema of a summary stand two or three levels down in it, and a number adds one. The door that takes a definition from a client writes the row it would become, counts its levels, and refuses with a `400` above 127. That is one place for the HTTP routes, MCP and a collection created with options.
+6. **A row that is there already is read to 256 levels.** 0.75.0 and earlier stored up to about 130. Such a store opens, and its definitions can be listed, replaced and removed. So a definition that comes from a peer, in an entry or in a snapshot, or from a backup, is applied as it was sent and not refused: refusing it would leave this member without what the others hold, and it would ask for it again for ever.
+7. **A value is counted as often as it is written.** A computed name that goes through an array writes to each element; the places, what they replace and what the names add are found by going along the name before anything is written, and the document's size after the write is known to the byte. An update's `$[]` and `$[<identifier>]` count what they have written as they go: no two operators write to one place and none takes away what another wrote, so all of it is in the document that would be stored. A key of a compound index holds the other fields whole for each element of an array; a client's write may have 64 MiB of them in one index. The values one document sorts by may take 64 MiB. Each is refused in the words and with the code that the size limits have.
+8. **The places of a positional path are held as positions and not as paths**, 65,536 of them at most; past that they are found again in a copy of the document as they are written. Whether two operators write to one place is found by following their paths through the document together. Before, every place was a text with all its prefixes, which for a path of a few kilobytes over a long array was more than a node has.
+
+**Why 256 levels.** The deepest thing a release build does with a value of 256 levels takes 600 KiB of stack, and a thread of the server has 2 MiB. It has to be more than the 128 of a stored document, or a stage could not wrap one. It is checked before a value is built, because dropping a value that is too deep takes the stack as well.
+
+**Alternatives rejected.**
+- *A limit on the names of a filter's path.* About 25 would be needed to bound the doubling, and longer ones are in use.
+- *To follow a digit one way only.* It answers other documents than the reference does, which reads both.
+- *To list every value once.* It would change the text of embeddings that are stored, and with it their fingerprint, so they would all be made again.
+- *A deadline inside the walk.* It would bound the time and not the memory, which was gone in less than three seconds.
+- *Metadata in another format, without a limit on depth.* It is a change of the storage schema for a definition nobody needs.
+- *To refuse a peer's definition or a document whose keys are over the limit.* The members would differ, and the keys of a stored document are made again to be removed: a limit there would leave them in the index.
+
+**Costs.**
+- A document deeper than 256 levels, which releases before 0.75.0 could store by updates in a collection with the merge policy `document`, is refused by the stages that copy its nested field into what they build. `find` returns it, and `$unset` and a delete remove what is too deep.
+- A path that has gone both ways pays for a lookup at each array after that.
+- An update with positional paths over more than 65,536 places copies the document once more and applies its array filters twice.
+- A definition of 125 levels from a member of an earlier release stands in the metadata here until someone replaces it. A backup of it can be restored by this release and later ones only.
