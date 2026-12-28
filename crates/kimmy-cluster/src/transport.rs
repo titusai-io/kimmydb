@@ -32,7 +32,7 @@ use kimmy_storage::{Engine, SnapshotPage, SnapshotProgress, SyncOutcome};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use kimmy_core::oplog::OplogEntry;
 
@@ -95,6 +95,28 @@ pub(crate) fn how_many_fit(entries: &[OplogEntry]) -> Fits {
         total += size;
     }
     Fits::All
+}
+
+/// Count an ask of `peer` whose first entry no frame holds, and name the entry's document at `ERROR` once per
+/// [`crate::health::WARN_INTERVAL`] (ADR-311).
+fn say_unsendable(engine: &Engine, entry: &OplogEntry, peer: NodeId) {
+    static SAID: crate::said_once::SaidOnce = crate::said_once::SaidOnce::new();
+    engine.note_unsendable();
+    let stamp = entry.stamp;
+    let subject = format!("{} {stamp:?}", engine.node_id());
+    if !SAID.due(&subject, std::time::Instant::now(), crate::health::WARN_INTERVAL) {
+        return;
+    }
+    let bytes = entry.body.as_ref().map_or(0, Vec::len) + entry.meta.as_ref().map_or(0, Vec::len);
+    let (collection, id) = kimmy_storage::blocking(|| engine.name_of_entry(entry))
+        .unwrap_or_else(|e| (format!("{} ({e})", entry.collection), "unknown".into()));
+    error!(
+        %collection, %id, ?stamp, bytes, %peer,
+        "the oplog entry of the document with {id} of {collection} is too large to be sent to another member; one \
+         that lacks it receives nothing that this member wrote after it, until retention has removed the entry. \
+         Delete the document or drop its collection, and see \"An oplog entry is too large to be sent\" in the \
+         operations guide"
+    );
 }
 
 /// How long a peer has to complete the handshake.
@@ -1699,6 +1721,9 @@ where
                         .await?
                     }
                     Fits::Only(fits) => {
+                        if fits == 0 {
+                            say_unsendable(engine, &window.entries[0], peer);
+                        }
                         warn!(%limit, %fits, "batch does not fit in a frame; asking the peer for fewer");
                         write_frame(&mut stream, &Message::BatchTooLarge { fits }).await?;
                     }
@@ -1728,6 +1753,9 @@ where
                         e @ (kimmy_storage::StorageError::SnapshotRowTooLarge { .. }
                         | kimmy_storage::StorageError::SnapshotRegisterCarryTooLarge { .. }),
                     ) => {
+                        if matches!(e, kimmy_storage::StorageError::SnapshotRowTooLarge { .. }) {
+                            engine.note_unsendable();
+                        }
                         // The row is asked for again every round: said once per
                         // interval and row, and the text names an `_id` by a prefix.
                         use crate::said_once::SaidOnce;
@@ -15243,6 +15271,60 @@ mod tests {
             })
             .count();
         assert_eq!(warned, 1, "the refusal of the row is said once for two rounds");
+    }
+
+    /// The listener names the document of an entry no frame holds, and its collection, at `ERROR` once per interval,
+    /// and counts every ask (ADR-311).
+    #[tokio::test]
+    async fn an_entry_no_frame_holds_is_named_once_per_interval_and_counted_at_every_ask() {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = Engine::open(&b_dir.path().join("kimmy.redb")).unwrap();
+        b.lift_admission_caps_for_test();
+        let policy = kimmy_core::MergePolicy::Field;
+        let coll = b.create_collection_with_policy("shop", "wide", policy, None).unwrap();
+        let before = b.version_vector().unwrap();
+        // The state has the long name three times for each of the numbers under it: 72 MB.
+        let numbers: bson::Document = (0..99).map(|i| (format!("f{i}"), 1i32.into())).collect();
+        b.insert(&coll, bson::doc! { "_id": 7i64, "n".repeat(240_000): numbers }).unwrap();
+
+        let lines = Lines::default();
+        let seen = Arc::clone(&lines.0);
+        let _not_alone = a_second_dispatcher();
+        let _recording = tracing::subscriber::set_default(lines);
+        let a_dir = tempfile::tempdir().unwrap();
+        let a = Engine::open(&a_dir.path().join("kimmy.redb")).unwrap();
+        let ask = async || {
+            const SECRET: &str = "an-unsendable-test-secret";
+            const BINDING: &[u8] = b"an-unsendable-test-binding";
+            let (mut ours, theirs) = tokio::io::duplex(1024 * 1024);
+            let serving = async {
+                serve_peer(&b, theirs, SECRET, BINDING, None, ServeBudgets::serving(), None).await
+            };
+            let asking = async {
+                open_handshake(&a, &mut ours, SECRET, BINDING).await.unwrap();
+                let (from, held) = (before.get(b.origin()), Some(before.clone()));
+                let marked = Vec::new();
+                let ask = Message::AskEntries { from, limit: 1, held, marked, partial: true };
+                write_frame(&mut ours, &ask).await.unwrap();
+                let answer = read_frame(&mut ours).await.unwrap();
+                drop(ours);
+                answer
+            };
+            tokio::join!(serving, asking).1
+        };
+        let errors = || -> Vec<String> {
+            let seen = seen.lock().unwrap();
+            let said = seen.iter().filter(|(level, ..)| *level == tracing::Level::ERROR);
+            said.map(|(_, message, _)| message.clone()).collect()
+        };
+        for asks in 1..=3 {
+            let answer = ask().await;
+            assert!(matches!(answer, Message::BatchTooLarge { fits: 0 }), "{answer:.300?}");
+            assert_eq!(b.unsendable(), asks);
+        }
+        let said = errors();
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("the document with _id Int64(7) of shop.wide"), "{said:#?}");
     }
 
     /// The same through the listener with binary `_id`s of 4 KiB, which cross as

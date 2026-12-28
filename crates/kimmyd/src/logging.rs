@@ -2086,6 +2086,13 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.sync.unsendable",
+            "{ask}",
+            "Asks of a peer not answered with what was asked for, because an oplog entry or a document with its merge state is larger than a frame.",
+            sync_unsendable
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.tls.reloads.ok",
             "{reload}",
             "Certificate reloads that succeeded.",
