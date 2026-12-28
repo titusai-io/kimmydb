@@ -20601,7 +20601,7 @@ The last row belongs to the spawn lint (ADR-184). That walk ends a `#[cfg(test)]
 
 **Decision.** The first I/O error the storage backend returns, of any kind, marks the engine failed, and the daemon stops the process with status 70 so that it is restarted. On restart redb repairs the file before the node serves. This applies the ruling that a poisoned engine exits rather than failing liveness: exiting is the restart that works in every deployment, and compose consumes no health signal. It uses ADR-184's exit path.
 
-- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). One kind of read is left out: those that plan the drop purger's way through the file ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)). They are advice, and nothing rests on what they return.
+- **Where:** at `MeteredBackend`, the one backend every byte of the engine passes through. It records the first error's call, kind and text before returning it (`kimmy_storage::health`). The reads that plan a way through the file are left out: the drop purger's ([ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file)) and those of the walk of a first start ([ADR-313](#adr-313--the-walk-of-a-first-start-reads-the-file-in-its-order)). They are advice, and nothing rests on what they return.
 - **What reads it:** `Engine::storage_failed`. `/readyz` answers 503 on it before it touches the engine.
 - **What acts on it:** the one reaction `Engine::on_storage_failure` installs. In `kimmyd` that is a structured `ERROR`, a line on stderr, the exit marker `storage_failed` with the call and error as its cause, a flush of both streams, and `exit(70)`. The next start announces the marker at `WARN`.
 - **A repair is logged:** a start that repairs an existing file logs `repairing the database after an unclean stop` and how long the repair took. redb repairs silently otherwise. Since ADR-204 the line also says whether the repair rolled back the latest commit, and `kimmy_store_repairs_total{rolled_back}` counts it.
@@ -34160,6 +34160,8 @@ Three runs of 5 s each, in turns. In memory shows what the code costs, with noth
 - Index keys that were made for a definition that has changed are thrown away.
 - Ids in no order cost up to four lookups of about twice the price before the wave goes back to plain ones, and again after each stretch that spared one.
 
+---
+
 ## ADR-312 — A new document from a peer is applied as it came
 
 **Status:** accepted, for 0.76.0. Amends [ADR-302](#adr-302--a-replicated-run-keeps-its-tables-open-from-one-entry-to-the-next) (the path of an entry over a run's tables) and builds on [ADR-308](#adr-308--the-merge-state-of-a-document-as-it-was-inserted-is-not-stored) (the proof that a merge state is a fresh insert's). Nothing changes in the store, the commit log or the protocol, and no guarantee changes.
@@ -34210,3 +34212,35 @@ After such loads the digests of all three members were equal, also where members
 - An entry whose state looks like a fresh insert's and that finds the document here pays for the proof and then for the join.
 - A window takes up to four processors for a few milliseconds, on the member that serves it and on the one that applies it.
 - The documents that are read ahead of the apply are held in memory until their turn: some 30 MB for 1 MiB of documents of many small values.
+
+---
+
+## ADR-313 — The walk of a first start reads the file in its order
+
+**Status:** accepted, for 0.76.0. Uses the plans of [ADR-307](#adr-307--the-purge-of-a-large-collection-goes-in-the-order-of-the-file). What the walk checks, repairs and records is what it was (the addendum of 2026-09-26 to [ADR-173](#adr-173--a-resume-token-carries-its-issuing-members-delivered-vector-and-resumes-on-any-member)).
+
+**Decision.** A start that has to check the version vector against the oplog goes through two tables side by side in the order of their keys, the oplog and its arrival index. The leaves of both are now read ahead of it in the order in which they lie in the file:
+
+1. **A stretch is 256 MiB of the oplog's leaves and what the arrival index has of the same keys.** The pages above the leaves say where they are. When the walk comes to the first key of a stretch, the leaves of both tables are asked for in one pass over the file, and the walk then finds them in the file cache.
+2. **Leaves that are no more than 64 KiB apart are read in one go**, with what lies between them, and up to 8 MiB are asked for before one read is waited for. The drop purger, which works beside clients, reads no gaps and has 1 MiB on its way, as before.
+3. **What was read ahead is advice.** The walk still reads every row through the storage engine. It finds the same, and repairs the same, where a plan is wrong, cut short or cannot be made; that costs time. A stop ends the reading ahead as it ends the walk.
+
+**Why.** The leaves of both tables lie in the file in the order in which they were written, between everything else that was written then. In the order of the keys nearly every page was a seek, on a disk that takes some milliseconds for each.
+
+**Measured** on stores of 3.6 to 3.9 GB with 2.19 million oplog entries (2.3 GB), on one spinning disk that other work used too, nothing cached, members of 2 GiB:
+
+| | 0.75.0 | This, no gaps read | This |
+|---|---:|---:|---:|
+| One member | 210 s | 142 s | 103 s |
+| Three members at once | 1,632 s | 492 s | 306 s |
+
+Longer gaps (256 KiB, 1 MiB), more on its way (16 and 32 MiB), longer reads (1 MiB) and stretches of 512 MiB took 309 to 339 s for the three.
+
+**Alternatives rejected.**
+- *To check the rows in the order of the file.* Every page would be needed once and never kept. But the walk compares the two tables row by row, and that check would have to become a comparison of sums.
+- *A stretch as long as memory allows.* It made no start faster where 2 GiB were there, and would ask how much there is.
+
+**Costs.**
+- What lies in the gaps is read as well: 6.0 GB for one member, where 0.75.0 read 3.7 and this change without gaps 2.8.
+- A stretch is in the file cache at once, its gaps with it: some 600 MiB on these stores, beside the 300 MiB that the member itself takes at the default `storage.cache_bytes`. With less, pages are lost before the walk is there and read again one by one, and the gain gets smaller. In containers on another store it was whole down to 768 MiB for the member, partly there at 640 MiB, and gone at 512 MiB: 1.6 times the bytes of a walk that does not read ahead, in about as many reads, some 5 % slower.
+- A few megabytes for a plan while the start checks.
