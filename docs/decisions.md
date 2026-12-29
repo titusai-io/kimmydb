@@ -34611,7 +34611,11 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 
 1. **The ranges of a plan hold what they all begin with once** (`KeyRanges`), and each range only what is its own. An encoded value is never the beginning of another, so the order of the values is the order of the whole keys, and the ranges are the same ones in the same order. A scan writes one range out at a time, and compares the keys it reads without writing any out. A read, a count, an update, a delete and a `$lookup` have the plan from one place.
 
-   A read in the order of `_id`, and a write, merge the probes of a `$in`, and kept a range of the store open for each. An open range has its own copy of its lower end, so the merge held the equality once for each value again. Where these copies would come to more than 4 MiB, no range is kept open: the next entry of a probe is looked up behind its last one. The entries read, their order and what `explain` says are the same. In the same place, a write that gathers its candidates from several ranges read the documents that the index has no key for once for each range, and now reads them once.
+   A read in the order of `_id`, and a write, merge the probes of a `$in`, and kept a range of the store open for each. An open range has its own copy of its lower end, so the merge held the equality once for each value again. Where these copies would come to more than 4 MiB, no range is kept open: the next entry of a probe is looked up behind its last one. The same is done for more than 32,000 probes, however short, because an open range also holds the page of the index that it is at. The entries read, their order and what `explain` says are the same.
+
+   Each value was looked up in the index by its whole key, whether an entry was there or not, so the time went with the values times the length of the equality: 140,000 numbers behind 1 MB took more than the 30 seconds of a request, and a write had the writer until then. Above the same 4 MiB, a scan now looks first which of its ranges hold an entry, in its own transaction (`with_entries`). It goes from entry to entry: the one found for a range is past every range that ends below it, and those are passed over. So there is at most one lookup for each entry in the ranges or between them, and one more, and the scan reads the ranges that are left. `explain` still says the probes of the plan. This is one step before every kind of scan, and not a rule in each.
+
+   In the same place, a write that gathers its candidates from several ranges read the documents that the index has no key for once for each range, and now reads them once.
 2. **An `arrayFilters` entry is shared** by the operations that name it, and is found by its name and not by a walk of all entries for every path.
 3. **What is nested is borrowed from the request** while it is parsed. What is kept of it is made once, where it stands. The names in scope are one list, to which a `$lookup` adds its own and takes them off again.
 4. **The answers to `covers` are charged** to the request's memory limit and the node's pool before the answer is written from them: a byte for each that is held, and the six that it can take in the answer. The rest is as for an aggregation: `413` over the limit, `503` while others have the pool, and the bytes are given back when the answer has been sent. Up to 64 KiB of them are not charged, which is 90 stamps against a page of 100, so an ordinary read does not depend on the pool.
@@ -34626,7 +34630,7 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 |---|---:|---:|
 | a `find`, `$in` of 10,000 numbers behind a text of 100,000 characters | 5,024 MiB | under 10 MiB |
 | an update by the same filter | 4,681 MiB | under 10 MiB |
-| a `find`, `$in` of 140,000 numbers behind 1 MB | over 9 GB, ended | 89 MiB |
+| a `find` or an update, `$in` of 140,000 numbers behind 1 MB, none stored | over 9 GB, ended | 95 MiB, in 0.2 s |
 | an update of 1,000 paths by one `arrayFilters` entry with 100,000 numbers | over 9 GB, ended | 44 MiB |
 | 100 `$not` around 100,000 numbers | 1,130 MiB | 65 MiB |
 | the same in `restrictSearchWithMatch` | 1,124 MiB | 44 MiB |
@@ -34635,11 +34639,12 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 | 35 `$unionWith` around them | 429 MiB | 50 MiB |
 | `covers` of 30,000 stamps, a page of 10,000 | 3,074 MiB | 70 MiB, and `413` |
 
-**Tests.** `crates/kimmy-query/tests/parts_of_a_request_memory.rs` parses and plans under a counting allocator, one level and many, one path and many. The ranges of a plan are compared with those made from whole keys, for every mixture of directions; a scan, a count and a write over them with the same ranges written out, in every order and from every position. `crates/kimmy-api/tests/long_bounds_memory.rs` measures a find, the writes and the deletes over an index that holds entries, and `long_bounds.rs` compares what they answer and leave behind a long equality and a short one, page by page. The charges of `covers` are held to the byte on each way that a page is made.
+**Tests.** `crates/kimmy-query/tests/parts_of_a_request_memory.rs` parses and plans under a counting allocator, one level and many, one path and many. The ranges of a plan are compared with those made from whole keys, for every mixture of directions; a scan, a count and a write over them with the same ranges written out, in every order and from every position. `crates/kimmy-api/tests/long_bounds_memory.rs` measures a find, the writes and the deletes over an index that holds entries, and `long_bounds.rs` compares what they answer and leave behind a long equality and a short one, page by page, and stops a request at the thousandth row that it looks at, of 100,000 values with ten entries. The charges of `covers` are held to the byte on each way that a page is made.
 
 **Costs.**
 - A merge of probes with a long equality looks each entry up on its own. A page of 10,000 documents from 1,000 values behind 4,400 characters took 0.27 s, and 0.13 s before. Below 4 MiB of copies nothing changes.
-- The time still goes with the values times the length of the equality, because each value is looked up. 140,000 numbers behind 1 MB do not end within the 30 seconds of a request: it is refused with `503`, and a write has the writer until then.
+- Where most of the values do have entries, a scan above 4 MiB looks each of them up twice. With 1,000 values behind 4,400 characters a page of 100 documents took 0.02 s, and 0.01 s without the look.
+- A merge of more than 32,000 probes takes less memory and a little more time. With 100,000 short numbers, all of them stored, a page of 10,000 documents took 41 MiB and 0.37 s, and 79 MiB and 0.26 s with every range open.
 - A `find` whose answers to `covers` pass the memory limit of an aggregation is refused, where a member with enough memory sent it. Fewer stamps at a time or a smaller `limit` answer it.
 - A `find` with `covers` still answers for each document that it reads, before the filter is asked, so the time goes with the stamps times the documents read. It ends with the time of the request, as any read does.
 - **The documents of a page are not counted**, with `covers` or without. A page of 10,000 large documents takes what they take.

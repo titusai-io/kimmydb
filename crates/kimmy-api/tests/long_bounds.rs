@@ -1,14 +1,16 @@
 //! A `$in` behind a long equality, over an index that holds entries (ADR-320): what is read, in
 //! which order, and what is written is what it is behind a short one, whose probes are all held
-//! open. `long_bounds_memory.rs` measures the same requests.
+//! open; and the values without an entry are not looked up one by one. `long_bounds_memory.rs`
+//! measures the same requests.
 
 use bson::{Bson, Document, doc};
 use kimmy_api::exec::{self, FindParams};
 use kimmy_core::{DocId, Epoch, Hlc, NodeId, OpKind, OplogEntry, Stamp};
+use kimmy_storage::IndexField;
 use serde_json::{Value, json};
 
 mod long_bounds_requests;
-use long_bounds_requests::{ALL, ask, collection, root, state};
+use long_bounds_requests::{ALL, ask, collection, root, state, text_and_number};
 
 /// The documents of the comparison with `text` for the one value of `t` that is asked for:
 /// several to a value of `a`, lists of values, and others.
@@ -92,24 +94,23 @@ fn a_long_equality_and_a_short_one_are_answered_alike() {
     let asks = |text: &str| json!({ "t": text, "a": { "$in": values } });
     // A write of the document without a key would be refused, so it is a candidate and no match.
     let writes = |text: &str| json!({ "t": text, "a": { "$in": values }, "b": { "$ne": 9 } });
-    for direction in ["", "d"] {
+    for descending in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
         // A write of several goes over the index again for each chunk.
         state.engine.set_multi_chunk_docs(7);
-        let sides = [("short", "k"), ("long", long.as_str())]
-            .map(|(name, text)| (format!("{name}{direction}"), text));
+        let sides = [("short", "k"), ("long", long.as_str())];
         let everything = |coll: &str| {
             let params = FindParams { limit: Some(1_000), ..Default::default() };
             plain(&exec::find(&state, &root(), "app", coll, params).unwrap())
         };
         for (coll, text) in &sides {
-            collection(&state, coll, documents(text));
+            collection(&state, coll, &text_and_number(descending), documents(text));
             without_a_key(&state, coll, text);
         }
         let both = |answers: [Vec<Value>; 2], what: &str| {
             let [short, long] = answers;
-            assert_eq!(short, long, "{what} {direction}");
+            assert_eq!(short, long, "{what}, descending: {descending}");
             short
         };
 
@@ -135,8 +136,33 @@ fn a_long_equality_and_a_short_one_are_answered_alike() {
                 both(sides.each_ref().map(|(c, _)| vec![everything(c)]), "what is left");
             }
         }
-        let left = everything(&sides[0].0);
+        let left = everything(sides[0].0);
         // Eight of another `t`, thirteen whose `a` is not listed, and the one without a key.
         assert_eq!(left["count"], 22, "{left}");
+    }
+}
+
+#[test]
+fn a_scan_looks_up_no_more_than_the_entries_that_there_are() {
+    const LONG: usize = 50_000;
+    const VALUES: i32 = 100_000;
+    let text = "x".repeat(LONG);
+    let filter = json!({ "t": text, "a": { "$in": (0..VALUES).collect::<Vec<_>>() } });
+    // By complete keys, which a write streams, and by their beginning, which it gathers.
+    for further in [vec![], vec![IndexField::ascending("b")]] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let fields = [text_and_number(false).to_vec(), further].concat();
+        let docs = (0..500).map(|i| doc! { "_id": i, "t": "x", "a": i, "b": 0 });
+        // Ten of the values have a document.
+        let long = (500..510).map(|i| doc! { "_id": i, "t": &text, "a": i * 100, "b": 0 });
+        collection(&state, "c", &fields, docs.chain(long).collect());
+        for what in ALL {
+            // The node stops at the thousandth row that the walks of a request look at.
+            state.engine.set_stopping_after_rows(1_000);
+            let answer = ask(&state, "c", what, &filter);
+            let found = ["count", "matched", "deleted"].iter().find_map(|n| answer[n].as_u64());
+            assert!(found > Some(0), "{what:?} finds documents: {answer}");
+        }
     }
 }

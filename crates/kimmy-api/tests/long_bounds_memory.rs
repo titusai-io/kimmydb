@@ -11,7 +11,7 @@ use bson::doc;
 use serde_json::json;
 
 mod long_bounds_requests;
-use long_bounds_requests::{ALL, ask, collection, state};
+use long_bounds_requests::{ALL, ask, collection, state, text_and_number};
 
 struct Counting;
 
@@ -62,7 +62,7 @@ fn a_scan_does_not_hold_the_equality_for_each_value_behind_it() {
     let text = "x".repeat(LONG);
     let docs = (0..500).map(|i| doc! { "_id": i, "t": "x", "a": i, "b": 0 });
     let long = (500..510).map(|i| doc! { "_id": i, "t": &text, "a": i, "b": 0 });
-    collection(&state, "c", docs.chain(long).collect());
+    collection(&state, "c", &text_and_number(false), docs.chain(long).collect());
 
     // The numbers of the documents and of none of them.
     let filter = json!({ "t": text, "a": { "$in": (500..500 + VALUES).collect::<Vec<_>>() } });

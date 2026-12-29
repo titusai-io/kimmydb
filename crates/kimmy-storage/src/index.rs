@@ -1498,7 +1498,8 @@ where
             held.push(sentinel);
         }
     }
-    let runs = Runs { sentinels: &held, ranges };
+    let ranges = with_entries(&table, coll, index_id, ranges)?;
+    let runs = Runs { sentinels: &held, ranges: &ranges };
     if runs.len() == 1 {
         exact_one_run_in_write(&table, coll, index_id, &runs.at(0).0, after, visit)
     } else {
@@ -1506,9 +1507,77 @@ where
     }
 }
 
-/// What the bytes that the probes of a merge begin with may take in its open ranges, all copies
-/// together. Small in this crate's tests, whose stores are small.
-const MERGE_REPEATS: usize = if cfg!(test) { 64 } else { 4 * 1024 * 1024 };
+/// What the bytes that all ranges of a scan begin with may take where a bound of each range is
+/// written out, all copies together: past it [`with_entries`] comes before the scan, and a merge
+/// does not keep its ranges open. Small in this crate's tests, whose stores are small.
+const REPEATED_BYTES: usize = if cfg!(test) { 64 } else { 4 * 1024 * 1024 };
+
+/// The most ranges of the store that a merge keeps open: each holds the page of the index that it
+/// is at. A list of ten thousand values is well below it. Small in this crate's tests.
+const OPEN_RUNS: usize = if cfg!(test) { 32 } else { 32_000 };
+
+/// The ranges of a scan that hold an entry of the index, or all of them where what they begin
+/// with is short.
+///
+/// A range is looked up by its lower end, so a hundred thousand numbers behind a long string are
+/// as many comparisons of the string, and copies of it, whether anything is stored under it or
+/// not (ADR-320). This goes from entry to entry instead: the one found for a range is past every
+/// range that ends below it. So it looks up no more ranges than there are entries within them
+/// and between them, and one. The scan has the same entries in the ranges that are left.
+///
+/// Never none: a scan without a range reads nothing, and one whose ranges are empty still has
+/// the documents that the index has no key for.
+fn with_entries<'r, T>(
+    table: &WalkTable<'_, T>,
+    coll: CollectionId,
+    index_id: u32,
+    ranges: &'r KeyRanges,
+) -> Result<Cow<'r, KeyRanges>>
+where
+    T: ReadableTable<tables::IndexKey<'static>, ()>
+        + TableTypes<K = tables::IndexKey<'static>, V = ()>,
+{
+    use std::ops::Bound;
+
+    if ranges.repeated() <= REPEATED_BYTES {
+        return Ok(Cow::Borrowed(ranges));
+    }
+    let mut kept = Vec::new();
+    let mut at = 0;
+    while at < ranges.len() {
+        let lower = ranges.lower(at);
+        let start = Bound::Included((coll.0, index_id, &*lower, [].as_slice()));
+        let Some((found, _)) = table.range((start, Bound::Unbounded))?.next().transpose()? else {
+            break;
+        };
+        let (c, i, key, _) = found.value();
+        if c != coll.0 || i != index_id {
+            break;
+        }
+        // Not before `at`, whose lower end is not above the entry.
+        at = ranges.first_reaching(key);
+        if at < ranges.len() && ranges.compare_lower(at, key).is_ge() {
+            kept.push(at);
+            at += 1;
+        }
+    }
+    if kept.is_empty() {
+        kept.push(0);
+    }
+    Ok(Cow::Owned(ranges.only(&kept)))
+}
+
+/// [`with_entries`] in the write transaction of a filtered write.
+pub(crate) fn with_entries_in_write<'r>(
+    engine: &crate::Engine,
+    txn: &crate::capture::Txn,
+    coll: CollectionId,
+    index_id: u32,
+    ranges: &'r KeyRanges,
+) -> Result<Cow<'r, KeyRanges>> {
+    let table = open_walk_table_in(txn, tables::INDEX_ENTRIES, engine.walk(WalkScope::Request))?;
+    with_entries(&table, coll, index_id, ranges)
+}
 
 /// The ranges a scan reads, in key order: the sentinel runs that hold anything, and then the
 /// planner's, whose lower ends are raised to [`ABOVE_SENTINELS`] where they are unbounded.
@@ -1552,9 +1621,10 @@ impl<'t> Runs<'t> {
     /// Whether a merge of the runs keeps a range of the store open for each of them. An open
     /// range has a copy of its lower end, and with it of what the planner's ranges all begin
     /// with: a hundred thousand numbers behind a long string are as many copies of the string
-    /// (ADR-320). Past [`MERGE_REPEATS`] a run is looked up again for each of its entries.
+    /// (ADR-320). Past [`REPEATED_BYTES`] of them, or [`OPEN_RUNS`] runs, a run is looked up
+    /// again for each of its entries.
     fn stay_open(self) -> bool {
-        self.ranges.repeated() <= MERGE_REPEATS
+        self.ranges.repeated() <= REPEATED_BYTES && self.len() <= OPEN_RUNS
     }
 
     fn iter(self) -> impl DoubleEndedIterator<Item = (Cow<'t, [u8]>, Cow<'t, [u8]>)> {
@@ -3987,7 +4057,8 @@ impl crate::Engine {
                 }
             }
         }
-        let runs = Runs { sentinels: &held, ranges: scan.ranges };
+        let ranges = with_entries(&entries, coll.id, scan.index_id, scan.ranges)?;
+        let runs = Runs { sentinels: &held, ranges: &ranges };
         let mut walk = Walk {
             coll: coll.id,
             index: &index,
@@ -4010,7 +4081,11 @@ impl crate::Engine {
             CandidateOrder::IndexOrder { reverse, after, .. } => {
                 walk.in_index_order_flip_ties(reverse, after)?;
             }
-            CandidateOrder::ById { after, .. } if scan.exact && runs.len() == 1 => {
+            // By the ranges of the plan, not those that are left of them: a merge reads one entry
+            // ahead, and what is said of the entries read is the same with and without that look.
+            CandidateOrder::ById { after, .. }
+                if scan.exact && held.len() + scan.ranges.len() == 1 =>
+            {
                 walk.one_run(after)?;
             }
             CandidateOrder::ById { after, .. } if scan.exact => walk.merged_runs(after)?,
@@ -4077,7 +4152,7 @@ impl crate::Engine {
             }
         }
         let mut total = 0usize;
-        for (lower, upper) in scan.ranges.iter() {
+        for (lower, upper) in with_entries(&entries, coll.id, scan.index_id, scan.ranges)?.iter() {
             if lower >= upper {
                 continue;
             }
@@ -6688,10 +6763,14 @@ mod tests {
             fn by_id(after: Option<&[u8]>, want: Option<usize>) -> CandidateOrder<'_> {
                 CandidateOrder::ById { after, want }
             }
-            let mut visited = 0;
+            let (mut visited, mut looked_for, mut read_as_they_are, mut too_many) = (0, 0, 0, 0);
             // With arrays and documents the index cannot key, and with neither: an index in
-            // order, and a count from the index alone, are for the second only.
-            for arrays in [true, false] {
+            // order, and a count from the index alone, are for the second only. Behind a short
+            // equality, and behind one that is long enough for only the ranges with entries to
+            // be read, and for none of them to stay open.
+            for (arrays, long) in [(true, false), (false, false), (true, true), (false, true)] {
+                let pad = if long { "x".repeat(70) } else { String::new() };
+                let long_xx = format!("{pad}xx");
                 let (engine, _, _dir) = engine();
                 for (name, fields) in [("ab", vec!["a", "b"]), ("abc", vec!["a", "b", "c"])] {
                     let fields = fields
@@ -6709,7 +6788,8 @@ mod tests {
                         true => Bson::Array(vec![Bson::Int64(i % 5), Bson::Int64(i % 7)]),
                         false => Bson::Int64(i % 5),
                     };
-                    let a = ["x", "xx", "y"][i as usize % 3];
+                    let a = format!("{pad}{}", ["x", "xx", "y"][i as usize % 3]);
+                    // No more than ten of the values have entries.
                     engine.insert(&coll, doc! { "_id": i, "a": a, "b": b, "c": i % 2 }).unwrap();
                 }
                 if arrays {
@@ -6717,18 +6797,43 @@ mod tests {
                         replicate(
                             &engine,
                             &coll,
-                            doc! { "_id": -i, "a": ["xx", "z"], "b": [2, i], "c": 1 },
+                            doc! { "_id": -i, "a": [&long_xx, "z"], "b": [2, i], "c": 1 },
                         );
                     }
                 }
                 let coll = engine.get_collection("app", "docs").unwrap();
-                for index in ["ab", "abc"] {
+                // Some values that have entries, and lists of many that do not.
+                let mut lists = vec![bson::bson!([4, 0, 2, 9, 2.0]), bson::bson!([50, 60, 70])];
+                let mut state = 7u64;
+                for length in [1, 3, 12, 60] {
+                    let list = (0..length).map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        Bson::Int64((state >> 33) as i64 % (length * 2) - length / 2)
+                    });
+                    lists.push(Bson::Array(list.collect()));
+                }
+                for (index, list) in
+                    ["ab", "abc"].into_iter().flat_map(|i| lists.iter().map(move |l| (i, l)))
+                {
                     let only = std::slice::from_ref(coll.index(index).unwrap());
-                    let query = doc! { "a": "xx", "b": { "$in": [4, 0, 2, 9, 2.0] } };
+                    let query = doc! { "a": &long_xx, "b": { "$in": list } };
                     let filter = kimmy_query::filter::parse(&query).unwrap();
                     let shared = kimmy_query::plan::choose(&filter, only).unwrap();
                     let whole = written(&shared);
-                    assert_eq!((shared.ranges.len(), shared.exact), (4, index == "ab"));
+                    assert_eq!(shared.exact, index == "ab");
+                    if list == &lists[0] {
+                        assert_eq!(shared.ranges.len(), 4);
+                    }
+                    let apart = shared.ranges.repeated() > REPEATED_BYTES;
+                    assert!(apart || !long, "the premise: the equality is long enough");
+                    assert_eq!(whole.ranges.repeated(), 0, "which these do not have");
+                    let runs = Runs { sentinels: &[], ranges: &whole.ranges };
+                    assert_eq!(runs.stay_open(), runs.len() <= OPEN_RUNS, "{}", runs.len());
+                    too_many += usize::from(!runs.stay_open());
+                    looked_for += usize::from(apart);
+                    read_as_they_are += usize::from(!apart);
                     assert_ne!(shared.ranges, whole.ranges, "the premise: held in another way");
 
                     let same = |order: CandidateOrder<'_>, stop: usize| {
@@ -6845,6 +6950,8 @@ mod tests {
                 }
             }
             assert!(visited > 50, "the ranges hold documents: {visited}");
+            assert!(looked_for >= 20 && read_as_they_are >= 10, "both ways are compared");
+            assert!(too_many >= 4, "more runs than stay open: {too_many}");
         }
 
         #[test]
