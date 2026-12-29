@@ -365,7 +365,9 @@ mod tests {
         assert_eq!(taken.len(), ANSWER_CHUNK_BYTES);
 
         // Nor of one that was sent.
-        let mut body = axum::body::Body::new(HeldBody::new(held.clone(), ()));
+        room = memory.lease();
+        room.charge(100).unwrap();
+        let mut body = memory.send(HeldBody::from_chunks(vec![held.clone()], None), room, None);
         let sent: Vec<_> = (0..3).map(|_| piece(&mut body)).collect();
         drop(body);
         assert!(sent.iter().all(Result::is_ok) && held.is_unique());
