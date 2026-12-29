@@ -1981,7 +1981,7 @@ which the second confirms:
 | `bulk/batch_size/10` | 0.138 ms | **0.128 ms** | 1.08× |
 | `bulk/batch_size/100` | 0.583 ms | **0.498 ms** | 1.17× |
 | `bulk/batch_size/1000` | 5.72 ms | **4.74 ms** | 1.21× |
-| `bulk_new` (a peer's inserts) | 6.14 ms | **5.28 ms** | 1.16× |
+| `bulk_new` (1,000 inserts into a large store) | 6.14 ms | **5.28 ms** | 1.16× |
 | `insert/field/20` | 0.095 ms | **0.086 ms** | 1.11× |
 | `insert/field/5` | 0.080 ms | **0.075 ms** | 1.06× |
 | `replace_one_field/field/100` | 2.80 ms | 2.83 ms | 0.99× |
@@ -2091,8 +2091,8 @@ The p99 of `replace one` at 32 clients falls from 20.4 to 13.0 ms.
 
 **`bulk insert 100` with one client is a little slower**: 2% over plaintext and 5% over TLS
 (244 → 233 req/s, with all three runs of `0.76.0` below all three of `0.75.0`). With 8
-clients it is 1 to 2% slower and with 32 level, where its p95 goes from 34 to 37 ms over
-plaintext and from 35 to 37 ms over TLS.
+clients it is 1 to 2% slower and with 32 level. There its p95 goes from 34 to 38 ms over
+plaintext and from 35 to 37 ms over TLS, and its p99 from 48 to 59 ms and from 49 to 48 ms.
 
 Otherwise the ratios over TLS are those of the table within 0.03, except with one client
 for `replace one` and for `three point reads to one replace`, 1.12× each.
