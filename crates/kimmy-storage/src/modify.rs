@@ -135,9 +135,21 @@ struct Scan<'a> {
     keep: Keep,
     /// With [`Keep::First`], the scan also ends at the match with which they [take](of_a_match) this much.
     until_bytes: usize,
-    after: Option<&'a [u8]>,
+    /// For a chunk that is not the first of its request.
+    rest: Option<&'a Rest>,
     keep_bodies: bool,
     examine_at_most: Option<u64>,
+}
+
+/// What a filtered write of several chunks still has to look at: the document keys past `after`, up to `end`.
+struct Rest {
+    /// The last one that was written.
+    after: Vec<u8>,
+    /// The last one of the collection when the first chunk was written, so every document that
+    /// was there is at or before it. What lies behind was added since: clients that go on adding
+    /// as many documents in a turn of the writer as a chunk takes would keep the write from
+    /// ending, and once it has committed neither its deadline nor its client ends it (ADR-192).
+    end: Vec<u8>,
 }
 
 /// Which of the documents that match [`Engine::collect_matches`] keeps.
@@ -329,10 +341,8 @@ struct ModifiedChunk {
     matched: usize,
     /// To publish. None means every match was unchanged.
     entries: Vec<OplogEntry>,
-    /// The key the next chunk resumes after.
-    last_key: Vec<u8>,
-    /// It ended with matches left.
-    cut: bool,
+    /// Where the next chunk goes on, `None` where there is nothing left to look at.
+    rest: Option<Rest>,
 }
 
 /// What a filtered write did, counted inside the transaction that did it.
@@ -403,7 +413,7 @@ impl Engine {
         // before the match is known.
         let holder = if stop_after == Some(1) { WriterHolder::Write } else { WriterHolder::Bulk };
         let mut outcome = ModifyManyOutcome::default();
-        let mut after: Option<Vec<u8>> = None;
+        let mut rest: Option<Rest> = None;
 
         loop {
             // This chunk's budget: the chunk size, or what is left of
@@ -436,7 +446,7 @@ impl Engine {
                         candidates,
                         spec,
                         budget,
-                        after.as_deref(),
+                        rest.as_ref(),
                     )
                 });
             match chunked {
@@ -444,7 +454,7 @@ impl Engine {
                     outcome.examined += examined;
                     break;
                 }
-                Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut }))) => {
+                Ok((examined, Some(ModifiedChunk { matched, entries, rest: left }))) => {
                     outcome.examined += examined;
                     outcome.matched += matched as u64;
                     // A chunk whose matches were all unchanged wrote nothing
@@ -461,10 +471,10 @@ impl Engine {
                         self.publish(entries);
                     }
 
-                    after = Some(last_key);
-                    if matched < budget && !cut {
+                    if left.is_none() {
                         break;
                     }
+                    rest = left;
                 }
                 // Before the first commit a failure is the request's whole
                 // answer: nothing of it was written.
@@ -495,8 +505,8 @@ impl Engine {
     }
 
     /// One chunk of [`Self::modify_where`]: match up to `budget` documents
-    /// strictly after `after`, change them, and commit. The chunk ends early,
-    /// and is `cut`, where the documents take [`Engine::memory_of_a_commit`], as
+    /// of the `rest`, or of all in the first chunk, change them, and commit. The chunk ends early
+    /// where the documents take [`Engine::memory_of_a_commit`], as
     /// they are matched or as they are written, or their index entries end the
     /// commit ([`WriteTxn::ends_a_commit`]): the
     /// matches behind that are found by the next one. `None` when nothing
@@ -518,7 +528,7 @@ impl Engine {
         candidates: &Candidates,
         spec: &dyn ModifySpec,
         budget: usize,
-        after: Option<&[u8]>,
+        rest: Option<&Rest>,
     ) -> std::result::Result<(u64, Option<ModifiedChunk>), (StorageError, u64)> {
         fn none(e: impl Into<StorageError>) -> (StorageError, u64) {
             (e.into(), 0)
@@ -531,7 +541,7 @@ impl Engine {
         let scan = Scan {
             keep: Keep::First(budget),
             until_bytes: self.memory_of_a_commit(),
-            after,
+            rest,
             keep_bodies: true,
             examine_at_most: None,
         };
@@ -555,8 +565,8 @@ impl Engine {
         let mut matched = 0;
         let mut last_key = Ok(Vec::new());
         // Each is let go of when it is written: what is kept of it from then on is its entry.
-        let mut rest = matches.into_iter();
-        while let Some(found) = rest.next() {
+        let mut unwritten = matches.into_iter();
+        while let Some(found) = unwritten.next() {
             match self.modify_in_txn(&txn, coll, &found, spec) {
                 Ok((_, entry)) => entries.extend(entry),
                 Err(e) => {
@@ -565,29 +575,39 @@ impl Engine {
                 }
             }
             matched += 1;
-            if rest.as_slice().is_empty() || txn.ends_a_commit() {
+            if unwritten.as_slice().is_empty() || txn.ends_a_commit() {
                 last_key = extract_id(&found.doc).and_then(|id| crate::docs::doc_key(&id));
                 break;
             }
         }
-        let last_key = match last_key {
-            Ok(key) => key,
+        // A write of one document has no next chunk, and does not pay for the question.
+        let goes_on = holder == WriterHolder::Bulk
+            && (matched == budget || filled || !unwritten.as_slice().is_empty());
+        let left = last_key.and_then(|after| {
+            let end = match rest {
+                _ if !goes_on => return Ok(None),
+                Some(rest) => rest.end.clone(),
+                None => last_doc_key(&txn, coll)?,
+            };
+            Ok((after < end).then_some(Rest { after, end }))
+        });
+        let rest = match left {
+            Ok(rest) => rest,
             Err(e) => {
                 txn.abort().map_err(none)?;
                 return Err(none(e));
             }
         };
-        let cut = filled || !rest.as_slice().is_empty();
 
         if entries.is_empty() {
             // Matched, and nothing changed: the same rule as nothing
             // matched, since the transaction holds no write (ADR-208).
             txn.abort().map_err(none)?;
-            return Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut })));
+            return Ok((examined, Some(ModifiedChunk { matched, entries, rest })));
         }
 
         match txn.commit() {
-            Ok(()) => Ok((examined, Some(ModifiedChunk { matched, entries, last_key, cut }))),
+            Ok(()) => Ok((examined, Some(ModifiedChunk { matched, entries, rest }))),
             Err(e @ StorageError::OutcomeUnknown(_)) => Err((e, entries.len() as u64)),
             Err(e) => Err(none(e)),
         }
@@ -635,7 +655,7 @@ impl Engine {
         let scan = Scan {
             keep: Keep::First(1),
             until_bytes: usize::MAX,
-            after: None,
+            rest: None,
             keep_bodies: true,
             examine_at_most: Some(MAX_COMBINED_EXAMINED),
         };
@@ -906,13 +926,8 @@ impl Engine {
     ) -> Result<Choice> {
         // Without its stored body, which only the one that is chosen needs.
         let keep = if spec.sorts() { Keep::Best } else { Keep::First(1) };
-        let scan = Scan {
-            keep,
-            until_bytes: usize::MAX,
-            after: None,
-            keep_bodies: false,
-            examine_at_most,
-        };
+        let scan =
+            Scan { keep, until_bytes: usize::MAX, rest: None, keep_bodies: false, examine_at_most };
         let Found { mut matches, gave_up, unsortable, .. } =
             self.collect_matches(txn, coll, candidates, spec, scan)?;
 
@@ -945,10 +960,10 @@ impl Engine {
     /// [`Keep::First`] stops the scan once that many have matched — what a
     /// single-document `update` wants, and what a chunk of a `multi` one
     /// wants. [`Keep::Best`] looks at every candidate, which is what a sort needs, and holds
-    /// one of them. `after` resumes strictly
+    /// one of them. `rest` resumes strictly
     /// past an encoded document key, which is how one chunk follows another
-    /// without revisiting anything — every candidate path delivers keys in
-    /// order, so it is a bound, not a filter. `keep_bodies` keeps each
+    /// without revisiting anything, and ends at another — every candidate path
+    /// delivers keys in order, so these are bounds, not filters. `keep_bodies` keeps each
     /// match's stored body for the unchanged comparison (ADR-208); without
     /// it the body is left empty, for the caller to read for the one match
     /// it writes. `examine_at_most` ends the scan at the document past that
@@ -961,7 +976,9 @@ impl Engine {
         spec: &dyn ModifySpec,
         scan: Scan<'_>,
     ) -> Result<Found> {
-        let Scan { keep, until_bytes, after, keep_bodies, examine_at_most } = scan;
+        let Scan { keep, until_bytes, rest, keep_bodies, examine_at_most } = scan;
+        let after = rest.map(|rest| rest.after.as_slice());
+        let past_the_end = |key: &[u8]| rest.is_some_and(|rest| key > rest.end.as_slice());
         let mut bytes = 0usize;
         let mut filled = false;
         let mut matches: Vec<Match> = Vec::new();
@@ -1023,7 +1040,7 @@ impl Engine {
 
         // Direct lookups share one body: a `$in` union of index ranges and a
         // list of primary keys can both offer one document twice. Keys are
-        // sorted first so the walk is in key order, which `after` relies on.
+        // sorted first so the walk is in key order, which `rest` relies on.
         let mut lookup = |keys: Vec<Vec<u8>>, matches: &mut Vec<Match>| -> Result<()> {
             let mut keys = keys;
             keys.sort();
@@ -1031,6 +1048,9 @@ impl Engine {
             for key in keys {
                 if after.is_some_and(|bound| key.as_slice() <= bound) {
                     continue;
+                }
+                if past_the_end(&key) {
+                    break;
                 }
                 let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
                     continue;
@@ -1064,6 +1084,9 @@ impl Engine {
                         ranges,
                         after,
                         |key| {
+                            if past_the_end(key) {
+                                return Ok(false);
+                            }
                             let Some(raw) = docs.get((coll.id.0, key))? else {
                                 return Ok(true);
                             };
@@ -1109,12 +1132,12 @@ impl Engine {
                         filled: false,
                     });
                 } else {
-                    scan_until(&docs, coll, after, &mut |record, doc| {
+                    scan_until(&docs, coll, rest, &mut |record, doc| {
                         consider(record, doc, &mut matches)
                     })?;
                 }
             }
-            Candidates::Scan => scan_until(&docs, coll, after, &mut |record, doc| {
+            Candidates::Scan => scan_until(&docs, coll, rest, &mut |record, doc| {
                 consider(record, doc, &mut matches)
             })?,
         }
@@ -1319,15 +1342,27 @@ struct Match {
     body: Vec<u8>,
 }
 
+/// The last document key of a collection that a chunk of a write found documents in, that of a
+/// deleted document included.
+fn last_doc_key(txn: &crate::capture::Txn, coll: &CollectionMeta) -> Result<Vec<u8>> {
+    let docs = txn.open_table(tables::DOCS)?;
+    let last = docs.range(doc_range_after(coll.id, None))?.next_back().transpose()?;
+    Ok(last.map_or(Vec::new(), |(key, _)| key.value().1.to_vec()))
+}
+
 /// Every live document in the collection strictly after `after`, inside the
 /// caller's transaction, until `f` answers `false`.
 fn scan_until(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     coll: &CollectionMeta,
-    after: Option<&[u8]>,
+    rest: Option<&Rest>,
     f: &mut impl FnMut(DocRecord, Document) -> Result<bool>,
 ) -> Result<()> {
-    for entry in docs.range(doc_range_after(coll.id, after))? {
+    let mut range = doc_range_after(coll.id, rest.map(|rest| rest.after.as_slice()));
+    if let Some(rest) = rest {
+        range.1 = std::ops::Bound::Included((coll.id.0, rest.end.as_slice()));
+    }
+    for entry in docs.range(range)? {
         let (_, value) = entry?;
         let record = codec::decode_doc_record(value.value())?;
         if record.deleted {

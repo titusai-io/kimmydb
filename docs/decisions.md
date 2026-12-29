@@ -4330,6 +4330,22 @@ holds what its body holds, which
 [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) counts. The
 expiry of documents reads and deletes them one by one.
 
+**A request ends where the collection ended when it began.** A chunk of large
+documents can be as small as what other clients insert in one turn of the
+writer. With rising `_id`s they insert behind the last document, where the
+request goes next, so it went on for as long as they did, and after its first
+commit neither its deadline nor its client ends it
+([ADR-192](#adr-192--a-request-that-commits-more-than-once-keeps-going-after-its-first-commit-and-a-failure-after-it-says-what-landed)).
+The first chunk now takes the last document key of the collection in its own
+transaction, and no later chunk goes beyond it. Every way in which candidates
+are found (a scan, the keys of an index, gathered ranges, a list of `_id`s)
+gives them in the order of the document keys, so one bound serves them all.
+Every document that was there when the request began is at or before that key,
+also where the last one is updated or deleted meanwhile. One that arrives with
+an `_id` below it may still be taken, as before. A request that ends in one
+chunk does not read the key, and one whose last chunk reaches it does not take
+the writer again to find nothing.
+
 Before, on a member of 1 GB with 200 documents of 1 MB, the update of a list,
 the update of a long string, the delete, and an update that makes 1,000 small
 documents that large each ended the member. Now all are answered:

@@ -1,5 +1,9 @@
 //! A request that is made in several commits ends one by the bytes of its documents (ADR-086, addendum): every document
-//! is written once, whatever finds it, and the counts are right when a later commit fails.
+//! is written once, whatever finds it, and the counts are right when a later commit fails. And the request ends, whatever
+//! others add meanwhile.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use bson::{Document, doc};
 use kimmy_core::{DocId, IndexField, MergePolicy};
@@ -190,4 +194,144 @@ fn a_thousand_ordinary_documents_are_one_commit_on_a_member_of_a_gigabyte() {
     let out = engine.modify_where(&coll, &Candidates::Scan, &large, Some(20)).unwrap();
     assert_eq!(out.matched, 20);
     assert!(out.commits > 1 && out.commits <= 20, "{out:?}");
+}
+
+/// Every way in which a write of many documents finds them, in a collection of [`store`] with `n` below [`DOCS`].
+const PATHS: [&str; 6] = [
+    "scan",
+    "keys",
+    "one index key",
+    "several index keys",
+    "an index range",
+    "an index that was dropped",
+];
+
+fn found_by(path: &str, engine: &Engine, coll: &CollectionMeta) -> Candidates {
+    match path {
+        "scan" => Candidates::Scan,
+        // Those that are there, and those that others add.
+        "keys" => Candidates::Keys(
+            (0..2 * DOCS).map(|i| crate::docs::doc_key(&DocId::Int64(i)).unwrap()).collect(),
+        ),
+        "one index key" => planned(coll, &doc! { "g": 1 }),
+        "several index keys" => {
+            planned(coll, &doc! { "n": { "$in": (0..DOCS).collect::<Vec<_>>() } })
+        }
+        "an index range" => planned(coll, &doc! { "n": { "$gte": 0 } }),
+        _ => {
+            let fields = vec![IndexField::ascending("gone")];
+            engine.create_index("app", "docs", fields, false, Some("gone".into())).unwrap();
+            let with = engine.get_collection("app", "docs").unwrap();
+            let of_the_dropped = planned(&with, &doc! { "gone": bson::Bson::Null });
+            engine.drop_index("app", "docs", "gone").unwrap();
+            of_the_dropped
+        }
+    }
+}
+
+/// `other` runs on another thread in each gap between two commits of a write, up to [`GAPS`]. How many there were.
+fn in_each_gap(
+    engine: &Arc<Engine>,
+    other: impl Fn(&Engine, i64) + Send + Sync + 'static,
+) -> Arc<AtomicI64> {
+    fn arm(engine: &Arc<Engine>, gap: Arc<dyn Fn(&Engine) + Send + Sync>) {
+        let write = Arc::downgrade(engine);
+        engine.before_next_continuing_write(move || {
+            let engine = write.upgrade().unwrap();
+            std::thread::scope(|s| s.spawn(|| gap(&engine)).join()).unwrap();
+            arm(&engine, gap);
+        });
+    }
+    let gaps = Arc::new(AtomicI64::new(0));
+    let count = Arc::clone(&gaps);
+    let gap = move |engine: &Engine| {
+        let gap = count.fetch_add(1, Ordering::SeqCst);
+        if gap < GAPS {
+            other(engine, gap);
+        }
+    };
+    arm(engine, Arc::new(gap));
+    gaps
+}
+
+/// More than the writes below have, so that one that follows the others ends as well, and is seen to have done so.
+const GAPS: i64 = 20;
+
+#[test]
+fn a_write_does_not_follow_what_others_add_behind_the_end_of_the_collection() {
+    const THERE: i64 = 12;
+    const CHUNK: i64 = 4;
+    for policy in [MergePolicy::Document, MergePolicy::Field] {
+        for removes in [false, true] {
+            for path in PATHS {
+                let what = format!("{path}, {policy:?}, removes: {removes}");
+                let (engine, coll, _dir) = store(policy, THERE, "");
+                engine.set_multi_chunk_docs(CHUNK as usize);
+                let candidates = found_by(path, &engine, &coll);
+                let engine = Arc::new(engine);
+                let of = coll.clone();
+                // As many as a commit takes, in every gap.
+                let gaps = in_each_gap(&engine, move |engine, gap| {
+                    let from = THERE + gap * CHUNK;
+                    let more =
+                        (from..from + CHUNK).map(|i| doc! { "_id": i, "g": 1, "n": i % DOCS });
+                    engine.insert_many(&of, more.collect()).unwrap();
+                });
+
+                let spec = Move { removes, ..MOVE };
+                let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+                assert_eq!((out.matched, out.modified, out.commits), (12, 12, 3), "{what}");
+                assert_eq!(gaps.load(Ordering::SeqCst), 2, "{what}: no turn after the last commit");
+                for id in 0..THERE {
+                    let n = stored(&engine, &coll, id).map(|doc| doc.get_i64("n").unwrap());
+                    assert_eq!(n, (!removes).then_some(id + 1_000), "{what}: {id}");
+                }
+                for id in THERE..THERE + 2 * CHUNK {
+                    let n = stored(&engine, &coll, id).unwrap().get_i64("n").unwrap();
+                    assert_eq!(n, id, "{what}: {id} came after the write began");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_write_leaves_out_nothing_that_was_there_whatever_happens_to_the_end_of_the_collection() {
+    const THERE: i64 = 12;
+    for removes in [false, true] {
+        for path in PATHS {
+            for deleted in [false, true] {
+                let what = format!("{path}, removes: {removes}, the last one deleted: {deleted}");
+                let (engine, coll, _dir) = store(MergePolicy::Document, THERE, "");
+                engine.set_multi_chunk_docs(4);
+                let candidates = found_by(path, &engine, &coll);
+                let engine = Arc::new(engine);
+                let of = coll.clone();
+                in_each_gap(&engine, move |engine, gap| {
+                    let last = DocId::Int64(THERE - 1);
+                    if deleted {
+                        assert_eq!(engine.delete(&of, &last).unwrap(), gap == 0);
+                    } else {
+                        let next = doc! { "_id": THERE - 1, "g": 1, "n": THERE - 1, "gap": gap };
+                        engine.replace(&of, &last, next, false).unwrap();
+                    }
+                    engine.insert(&of, doc! { "_id": THERE + gap, "g": 1, "n": 1i64 }).unwrap();
+                });
+
+                let spec = Move { removes, ..MOVE };
+                let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+                let n = THERE as u64 - u64::from(deleted);
+                assert_eq!((out.matched, out.modified, out.commits), (n, n, 3), "{what}");
+                for id in 0..THERE {
+                    let doc = stored(&engine, &coll, id);
+                    let here = !removes && !(deleted && id == THERE - 1);
+                    let n = doc.as_ref().map(|doc| doc.get_i64("n").unwrap());
+                    assert_eq!(n, here.then_some(id + 1_000), "{what}: {id}");
+                    if here && id == THERE - 1 {
+                        assert_eq!(doc.unwrap().get_i64("gap").unwrap(), 1, "{what}: as it is now");
+                    }
+                }
+            }
+        }
+    }
 }
