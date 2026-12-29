@@ -649,3 +649,97 @@ async fn a_client_can_tell_a_page_that_was_ended_from_a_whole_one() {
         assert!(!got.ends_with(b"\r\n0\r\n\r\n"), "a text of chunks that ends is a whole one");
     }
 }
+
+/// Where the connection has as much waiting to be sent as it may, a read waits for its turn on every
+/// path and is answered then, as without it. What is small is answered at once if it is read by
+/// `_id` or by the key of an index, and other connections go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_waits_while_its_connection_has_too_much_that_is_not_sent() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let large = "x".repeat(200_000);
+    let docs: Vec<_> = (0..24)
+        .map(|i| doc! { "_id": i, "t": i / 4, "s": if i < 8 { large.as_str() } else { "small" } })
+        .collect();
+    let (state, _) = stored(&dir, &docs);
+    // A connection may have 1 MiB that waits.
+    let state = with_pages(&state, 8 * MIB);
+    let permits = state.walk_permits.available_permits();
+    let client = |port: u16| Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    let find = |asked: Value, port| {
+        let state = state.clone();
+        async move {
+            let of = client(port);
+            find_response(&state, &root(), "app", "orders", params(&asked), of).await.unwrap()
+        }
+    };
+    let get = |id: &'static str, port| {
+        let state = state.clone();
+        async move {
+            get_doc_response(&state, &root(), "app", "orders", id, None, client(port))
+                .await
+                .unwrap()
+        }
+    };
+    let text = |of: axum::response::Response| async move {
+        axum::body::to_bytes(of.into_body(), usize::MAX).await.unwrap()
+    };
+    // By a scan, a sort, many `_id`s with more asked of the document, one, and the key of an index.
+    let reads = [
+        json!({ "filter": { "s": { "$ne": "small" } }, "limit": 4 }),
+        json!({ "sort": { "s": -1 }, "limit": 4 }),
+        json!({ "filter": { "_id": { "$in": [0, 1, 2, 3] }, "s": { "$ne": 1 } } }),
+        json!({ "filter": { "_id": 1 } }),
+        json!({ "filter": { "t": 0 }, "limit": 4 }),
+    ];
+    let mut expected = Vec::new();
+    for asked in &reads {
+        expected.push(text(find(asked.clone(), 9).await).await);
+    }
+    expected.push(text(get("0", 9).await).await);
+    assert!(expected.iter().all(|page| page.len() > 200_000));
+
+    let unread = [find(reads[0].clone(), 1).await, find(reads[0].clone(), 1).await];
+    let mut waits: Vec<_> = reads
+        .iter()
+        .map(|asked| {
+            let read = find(asked.clone(), 1);
+            tokio::spawn(async move { text(read.await).await })
+        })
+        .collect();
+    let read = get("0", 1);
+    waits.push(tokio::spawn(async move { text(read.await).await }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(waits.iter().all(|read| !read.is_finished()), "they wait");
+    assert_eq!(state.walk_permits.available_permits(), permits, "and hold no permit");
+
+    // Small ones beside them, and the same read for another client.
+    let small = [json!({ "filter": { "_id": 9 } }), json!({ "filter": { "t": 3 }, "limit": 4 })];
+    let beside = async {
+        for asked in small {
+            let page = text(find(asked, 1).await).await;
+            assert!(page.starts_with(br#"{"documents":[{"_id":"#), "{page:?}");
+        }
+        assert!(text(get("9", 1).await).await.ends_with(br#""s":"small"}"#));
+        assert_eq!(text(find(reads[0].clone(), 2).await).await, expected[0]);
+    };
+    let soon = std::time::Duration::from_secs(20);
+    tokio::time::timeout(soon, beside).await.expect("they do not wait");
+    assert!(waits.iter().all(|read| !read.is_finished()), "they wait still");
+
+    drop(unread);
+    for (read, expected) in waits.into_iter().zip(expected) {
+        let answered = tokio::time::timeout(soon, read);
+        assert_eq!(answered.await.expect("its turn").unwrap(), expected);
+    }
+
+    // Documents that are read one by one count as pages do, until they are sent or their client is gone.
+    let mut alone = Vec::new();
+    for _ in 0..6 {
+        alone.push(get("0", 3).await);
+    }
+    let unsent = state.page_memory().unsent();
+    assert!(!unsent.has_room(client(3)) && unsent.has_room(client(4)));
+    drop(alone);
+    assert!(unsent.has_room(client(3)));
+}

@@ -476,8 +476,15 @@ pages, or the write of a very large document, have the memory, it is
 one that has not been read for 30 s is ended while another request needs the memory.
 The connection closes before the length that `Content-Length` says, or before the last
 chunk, and in HTTP/2 the request is reset. A page of up to 1 MiB, which is 100 documents of
-10 KB, is not counted and not ended ([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers),
+10 KB, is not counted and never refused for it ([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers),
 [Operations](operations.md#memory-of-pages-of-documents)).
+
+**Read the answers as they come.** Those of more than 64 KiB, of a `find` or of one document, have a bound
+for each connection until they have been sent: 21 MiB with 1 GiB of memory, 69 MiB with 2 GiB, 150 MiB with 4 GiB.
+The next large read on that connection is not refused. It waits until the client has read some of them, and
+small reads by `_id` go past it. All connections together have four times that, and when others wait for it, an
+answer of more than 64 KiB that has not been read for 30 s is ended as a large page is
+([ADR-326](decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
 
 ### Count, update, delete by filter
 

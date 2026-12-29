@@ -227,6 +227,8 @@ pub struct PageMemory {
     beside: usize,
     /// Those that are being sent. One that is not read gives its room to who needs it.
     unread: Arc<crate::unread::Unread>,
+    /// What waits to be sent and is not counted here, since it is too small for it.
+    unsent: crate::unsent::Unsent,
 }
 
 /// How a page words a refusal.
@@ -248,7 +250,8 @@ const LARGE_WRITE_REMEDY: &str = "keep the parts of a large document in document
 
 impl PageMemory {
     /// `bytes` for all pages, which one page may have while no other needs any, and `beside` them
-    /// what a write may take without asking.
+    /// what a write may take without asking. The pages that are not counted here may have half as much
+    /// waiting to be sent, and those of one connection an eighth (ADR-326).
     pub fn new(bytes: usize, beside: usize) -> Self {
         let named = kimmy_query::budget::Named {
             memory: "memory for pages of documents and large writes",
@@ -259,7 +262,8 @@ impl PageMemory {
         let of = Arc::clone(&unread);
         let take_back: kimmy_query::budget::TakeBack = Box::new(move |bytes| of.take_back(bytes));
         let pool = kimmy_query::budget::MemoryPool::named(bytes, named, Some(take_back));
-        Self { pool, beside, unread }
+        let unsent = crate::unsent::Unsent::new(bytes / 2, bytes / 8);
+        Self { pool, beside, unread, unsent }
     }
 
     /// `body` as one that has `room`, which is of this account, until it has been sent, or until
@@ -275,13 +279,19 @@ impl PageMemory {
 
     /// How many pages lost their room because their clients did not read them.
     pub fn taken_back(&self) -> u64 {
-        self.unread.taken_back()
+        self.unread.taken_back() + self.unsent.taken_back()
     }
 
     /// Let a page count as not read `after` this time, and not the usual one: for a test.
     #[doc(hidden)]
     pub fn set_unread_after(&self, after: Duration) {
         self.unread.set_after(after);
+        self.unsent.set_unread_after(after);
+    }
+
+    /// The answers that wait to be sent and are not counted here.
+    pub(crate) fn unsent(&self) -> &crate::unsent::Unsent {
+        &self.unsent
     }
 
     /// From how many bytes on a page is a large one.
@@ -594,8 +604,13 @@ impl<H> HeldBody<H> {
 
     /// The same with copies for the pieces of a longer chunk. Hyper keeps the whole of that for as
     /// long as it has a slice of it, and here it is to be gone when this is dropped.
-    fn in_copies(self) -> Self {
+    pub(crate) fn in_copies(self) -> Self {
         Self { copies: true, ..self }
+    }
+
+    /// The bytes that are left.
+    pub(crate) fn len(&self) -> usize {
+        self.left
     }
 }
 

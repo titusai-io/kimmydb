@@ -18,6 +18,7 @@ use http_body::{Frame, SizeHint};
 use kimmy_query::budget::Lease;
 
 use crate::limits::HeldBody;
+use crate::unsent;
 
 /// How long a connection may take nothing of a page before the page counts as not read.
 ///
@@ -27,6 +28,36 @@ use crate::limits::HeldBody;
 /// time. It is not the time that a request may take: a node that gives its requests less would end
 /// the pages of such clients.
 pub(crate) const UNREAD_AFTER: Duration = Duration::from_secs(30);
+
+/// What a page has of an account until it has been sent.
+#[derive(Debug)]
+pub(crate) enum Room {
+    /// Of the account of the pages.
+    Large(Lease),
+    /// Of what may wait to be sent beside that.
+    Small(unsent::Room),
+}
+
+impl Room {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Large(lease) => lease.bytes(),
+            Self::Small(room) => room.bytes(),
+        }
+    }
+}
+
+impl From<Lease> for Room {
+    fn from(lease: Lease) -> Self {
+        Self::Large(lease)
+    }
+}
+
+impl From<unsent::Room> for Room {
+    fn from(room: unsent::Room) -> Self {
+        Self::Small(room)
+    }
+}
 
 /// All pages that are being sent.
 #[derive(Debug)]
@@ -53,10 +84,10 @@ impl Unread {
     pub(crate) fn send(
         &self,
         body: HeldBody<Option<Lease>>,
-        room: Lease,
+        room: impl Into<Room>,
         client: Option<SocketAddr>,
     ) -> PageBody {
-        let left = Left { body, room, since: Instant::now() };
+        let left = Left { body, room: room.into(), since: Instant::now() };
         let page =
             Arc::new(Page { state: State { left: Some(left), ended: false }.into(), client });
         let mut pages = lock(&self.pages);
@@ -131,7 +162,7 @@ struct State {
 #[derive(Debug)]
 struct Left {
     body: HeldBody<Option<Lease>>,
-    room: Lease,
+    room: Room,
     /// When the connection took the last piece, or the page was made.
     since: Instant,
 }
