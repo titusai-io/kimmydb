@@ -467,7 +467,57 @@ impl Engine {
             retention_ms,
             loss,
             held_to: self.held_to(),
+            drops_spent_lives: self.drops_spent_lives(),
         })
+    }
+
+    /// Drop the spent lives of `field` documents from now on, or keep them (ADR-321): a write then drops them from the
+    /// state it leaves, and a join from the state it makes. The daemon says so while every member it knows of says that
+    /// it can. A member that drops them beside one that does not loses nothing, but the two hold different states of a
+    /// document that was deleted and made again, and each check of the replicas finds them so. Kept until this is
+    /// called.
+    pub fn drop_spent_lives(&self, on: bool) {
+        self.spent_lives_dropped.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether spent lives are dropped ([`Self::drop_spent_lives`]).
+    pub fn drops_spent_lives(&self) -> bool {
+        self.spent_lives_dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Write down whether spent lives are dropped, where the store does not say so already: a member then starts with
+    /// the answer it had when it stopped, and not beside the others with another one. It takes the writer, so it is
+    /// called from outside a contact.
+    pub fn persist_drops_spent_lives(&self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let on = self.drops_spent_lives();
+        if self.spent_lives_written.load(Relaxed) == on {
+            return Ok(());
+        }
+        let txn = self.begin_write(WriterHolder::Ddl)?;
+        {
+            let mut meta = txn.open_table(tables::META)?;
+            if on {
+                meta.insert(tables::META_SPENT_LIVES_DROPPED, self.epoch().0.as_slice())?;
+            } else {
+                meta.remove(tables::META_SPENT_LIVES_DROPPED)?;
+            }
+        }
+        txn.commit()?;
+        self.spent_lives_written.store(on, Relaxed);
+        Ok(())
+    }
+
+    /// Load that answer at the end of an open: in force only when the row names this store's own epoch.
+    pub(crate) fn load_drops_spent_lives(&self) -> Result<()> {
+        let txn = self.db().begin_read()?;
+        let meta = txn.open_table(tables::META)?;
+        let held = meta.get(tables::META_SPENT_LIVES_DROPPED)?.map(|v| v.value().to_vec());
+        if held.as_deref() == Some(self.epoch().0.as_slice()) {
+            self.drop_spent_lives(true);
+            self.spent_lives_written.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

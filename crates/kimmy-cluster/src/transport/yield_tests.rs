@@ -458,3 +458,86 @@ async fn a_yield_over_loopback_tls_is_confirmed_by_the_next_request_and_not_the_
     assert!(a.yields_effectively());
     serving.abort();
 }
+
+/// A peer's word on the spent lives of merge states (ADR-321) acts before the data of the same contact is applied: a
+/// member that has no answer yet takes what the peer shortened as one that drops them, and both hold one state.
+#[tokio::test]
+async fn a_word_on_spent_lives_acts_before_the_data_of_its_contact() {
+    use crate::spent_lives::{SpentLives, begin};
+    use bson::doc;
+
+    let (a_engine, _a) = engine();
+    let (p_engine, _p) = engine();
+    let p_engine = Arc::new(p_engine);
+    let (a_node, p_node) = (a_engine.node_id(), p_engine.node_id());
+    let a = member(0xA, 1_000, p_node, addr(2));
+    let open = Members::default();
+    open.set_facts_source(Arc::new(|| Facts {
+        boot: vec![0xA; 16],
+        spent_lives: Some(SpentLives::Open),
+        ..Facts::default()
+    }));
+    a_engine.drop_spent_lives(true);
+    let orders = a_engine
+        .create_collection_with_policy("shop", "orders", kimmy_core::MergePolicy::Field, None)
+        .unwrap();
+    let make = || a_engine.insert(&orders, doc! { "_id": 1i64, "text": "words" }).unwrap();
+    make();
+
+    let p = member(0xB, 1_000, a_node, addr(1));
+    let mut stalls = stalls_for(&p);
+    round(&a_engine, &a.members, &p_engine, &mut stalls).await.unwrap();
+    let digest = |engine: &Engine| engine.digest_row(orders.id).unwrap().unwrap().digest;
+    assert_eq!(digest(&a_engine), digest(&p_engine), "premise: it has the document");
+
+    assert!(a_engine.delete(&orders, &kimmy_core::DocId::Int64(1)).unwrap());
+    make();
+    begin(&p_engine, &p.members, None);
+    assert!(!p_engine.drops_spent_lives(), "premise: it has heard no word");
+    let mut stalls = stalls_for(&p);
+    round(&a_engine, &open, &p_engine, &mut stalls).await.unwrap();
+    assert!(p_engine.drops_spent_lives(), "the word was in the reply");
+    assert_eq!(digest(&a_engine), digest(&p_engine), "one state, without the life that ended");
+}
+
+/// A member opens of itself only once it has met each node that wrote within the retention: one in the version vector of
+/// its own store, from before it started, or in that of a member it has met. (The members' own words are in
+/// `spent_lives_tests.rs`, over stores that stay empty.)
+#[tokio::test]
+async fn a_node_that_is_in_a_version_vector_and_was_not_met_is_waited_for() {
+    use crate::spent_lives::{SpentLives, begin};
+    use bson::doc;
+
+    let undecided = || Facts { spent_lives: Some(SpentLives::Undecided), ..Facts::default() };
+    let said_by = |boot: u8| {
+        let members = Members::default();
+        members.set_facts_source(Arc::new(move || Facts { boot: vec![boot; 16], ..undecided() }));
+        members
+    };
+    let [(a_engine, _a), (p_engine, _p), (q_engine, _q)] = [engine(), engine(), engine()];
+    let (p_engine, q_engine) = (Arc::new(p_engine), Arc::new(q_engine));
+    let (a_node, p_node, q_node) = (a_engine.node_id(), p_engine.node_id(), q_engine.node_id());
+    let orders = a_engine.create_collection("shop", "orders").unwrap();
+    a_engine.insert(&orders, doc! { "_id": 1i64 }).unwrap();
+
+    let p = member(0xB, 1_000, a_node, addr(1));
+    round(&a_engine, &said_by(0xA), &p_engine, &mut stalls_for(&p)).await.unwrap();
+
+    // `p` starts again while `a` is down; `q` comes with an empty store. Each has met the other, and no more are expected
+    let p = member(0xB, 2_000, q_node, addr(3));
+    begin(&p_engine, &p.members, Some(2));
+    round(&q_engine, &said_by(0xC), &p_engine, &mut stalls_for(&p)).await.unwrap();
+    assert!(!p_engine.drops_spent_lives(), "`a` is in its own version vector");
+    let q = member(0xC, 1_000, p_node, addr(2));
+    begin(&q_engine, &q.members, Some(2));
+    round(&p_engine, &said_by(0xB), &q_engine, &mut stalls_for(&q)).await.unwrap();
+    assert!(!q_engine.drops_spent_lives(), "`a` is in the version vector of `p`");
+
+    // `q` meets it, and for `p` its writes get as old as the retention: no contact is needed for that
+    round(&a_engine, &said_by(0xA), &q_engine, &mut stalls_for(&q)).await.unwrap();
+    assert!(q_engine.drops_spent_lives());
+    p_engine.set_default_join_retention(Duration::from_millis(1));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    p.members.weigh_spent_lives(None);
+    assert!(p_engine.drops_spent_lives());
+}

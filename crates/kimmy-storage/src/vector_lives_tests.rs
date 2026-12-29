@@ -80,7 +80,7 @@ pub(crate) fn the_life_of(m: &Member) -> Stamp {
 
 /// The set of two chunks that names `lives` and is made from the version `from`, as another member wrote it, arriving as
 /// rows.
-fn a_set_that_names(x: &Member, lives: Vec<Stamp>, from: Stamp) -> Vec<OplogEntry> {
+pub(crate) fn a_set_that_names(x: &Member, lives: Vec<Stamp>, from: Stamp) -> Vec<OplogEntry> {
     let set = Hlc::new(crate::physical_now_ms(), 7);
     [(0u32, "zero"), (1, "one")]
         .into_iter()
@@ -206,7 +206,7 @@ fn a_cleanup_keeps_a_set_that_names_a_life_the_member_has_not_heard_of() {
 }
 
 /// How many records of the document `m` holds aside.
-fn set_aside(m: &Member) -> usize {
+pub(crate) fn set_aside(m: &Member) -> usize {
     m.engine.vector_records_aside(&shadow(&m.engine), &one()).unwrap().len()
 }
 

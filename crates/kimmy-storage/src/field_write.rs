@@ -68,6 +68,8 @@ pub(crate) struct FieldWriter {
     /// What an insert, a replace or an update is held to: [`kimmy_core::limits::MAX_SENT_BYTES`], and this
     /// much memory for the merge state ([`crate::state_memory`]). `None`, in a test, for neither.
     pub held_to: Option<StateMemory>,
+    /// Whether the spent lives of a state are dropped ([`crate::Engine::drop_spent_lives`]).
+    pub drops_spent_lives: bool,
 }
 
 impl FieldWriter {
@@ -77,6 +79,7 @@ impl FieldWriter {
     pub(crate) fn options(&self) -> JoinOptions {
         JoinOptions::default()
             .with_retention(self.retention_ms)
+            .with_spent_lives_dropped(self.drops_spent_lives)
             .with_loss_limits(usize::from(self.loss.cap), self.loss.cut_bytes as usize)
             .expect("the limits of a collection are validated where it is created or taken")
     }
@@ -119,6 +122,7 @@ impl From<WriterId> for FieldWriter {
             retention_ms: JoinOptions::default().retention,
             loss: kimmy_core::LossLimits::DEFAULT,
             held_to: Some(StateMemory::UNSET),
+            drops_spent_lives: false,
         }
     }
 }

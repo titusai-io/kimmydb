@@ -991,6 +991,10 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
             queue,
         ))
     });
+    // Whether spent lives are dropped follows what the members say (ADR-321).
+    let _spent_lives = config.members.as_ref().map(|members| {
+        crate::spent_lives::Gate::start(&engine, members.clone(), config.expected_members)
+    });
     // Best-effort outbound push-notify driver: runs beside this loop and is
     // aborted with it. Disabled when `push_notify_enabled` is false.
     let _push_notify = config.push_notify_enabled.then(|| {
