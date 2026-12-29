@@ -34635,7 +34635,7 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 | 35 `$unionWith` around them | 429 MiB | 50 MiB |
 | `covers` of 30,000 stamps, a page of 10,000 | 3,074 MiB | 70 MiB, and `413` |
 
-**Tests.** `crates/kimmy-query/tests/parts_of_a_request_memory.rs` parses and plans under a counting allocator, one level and many, one path and many. The ranges of a plan are compared with those made from whole keys, for every mixture of directions; a scan, a count and a write over them with the same ranges written out, in every order and from every position. `crates/kimmy-api/tests/long_bounds.rs` measures a find, the writes and the deletes over an index that holds entries, and compares what they answer and leave behind a long equality and a short one, page by page. The charges of `covers` are held to the byte on each way that a page is made.
+**Tests.** `crates/kimmy-query/tests/parts_of_a_request_memory.rs` parses and plans under a counting allocator, one level and many, one path and many. The ranges of a plan are compared with those made from whole keys, for every mixture of directions; a scan, a count and a write over them with the same ranges written out, in every order and from every position. `crates/kimmy-api/tests/long_bounds_memory.rs` measures a find, the writes and the deletes over an index that holds entries, and `long_bounds.rs` compares what they answer and leave behind a long equality and a short one, page by page. The charges of `covers` are held to the byte on each way that a page is made.
 
 **Costs.**
 - A merge of probes with a long equality looks each entry up on its own. A page of 10,000 documents from 1,000 values behind 4,400 characters took 0.27 s, and 0.13 s before. Below 4 MiB of copies nothing changes.
