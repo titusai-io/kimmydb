@@ -3671,7 +3671,14 @@ refuses an upgraded store or backup as a newer build's and writes nothing to it.
 refuses an upgraded store or backup as a newer build's and writes nothing to it. The handshake says
 `this member keeps storage schema 19 (KimmyDB 0.75.0)` to a peer that keeps 18.
 
-**Upgrading from 0.75.0 to 0.76.0: what a rolling upgrade shows of documents that are made again.** Members of 0.75.0 and
+**Upgrading from 0.75.0 to 0.76.0: one member after the other, soon after one another.** A member that is still on 0.75.0 can
+fall behind while those on 0.76.0 take more writes than it can apply, above all where the same `_id`s are deleted and inserted
+over and over. It then logs `a sync tick took longer than cluster.sync_interval_secs` again and again, and the comparison of the
+document counts can log `divergence confirmed; planned a repair from this peer on the next round with it` on any member; the
+finding ends by itself once that member has caught up and the repair has read the oplog of the peer again. So upgrade the
+members soon after one another, and wait until `/readyz` of the one you upgraded answers without `catching_up` before the next.
+
+**What a rolling upgrade to 0.76.0 shows of documents that are made again.** Members of 0.75.0 and
 0.76.0 replicate with each other. Until the last member is upgraded, and whenever one goes back to 0.75.0, the members of 0.76.0
 write the merge states as 0.75.0 does
 ([above](#documents-that-are-made-and-deleted-over-and-over)). Members change over a moment apart, when the last one is upgraded and
