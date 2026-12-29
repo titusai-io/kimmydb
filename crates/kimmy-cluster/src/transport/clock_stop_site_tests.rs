@@ -122,6 +122,8 @@ async fn a_repair_replay_stopped_at_a_clock_refused_entry_does_not_skip_it_and_a
     let theirs = a.version_vector().unwrap();
     let (b, _db, orders) = receiver();
     let mut stalls = PeerStalls::new();
+    // The documents lie below its position, as what a repair is for does, so the pull has nothing to ask for.
+    b.absorb_witnessed(&theirs).unwrap();
     assert!(stalls.plan_repair(node(9), orders.id, Repair::Replay { from: floor }));
 
     let (outcome, asked) = round(&b, &mut stalls, &theirs, &documents).await;

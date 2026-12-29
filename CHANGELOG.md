@@ -16,6 +16,11 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **A member says for whom it waits before it drops the dead lives of documents that are made and deleted over and over ([ADR-321](docs/decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)).** `GET /v1/topology` names the nodes and the reason in `spentLivesWaitFor`, and the metric `kimmy_spent_lives_waits_for` counts them. Until now a node that was gone for good, and still counted, showed in nothing but the size of such documents.
 
+### Fixed
+
+- **A repair no longer holds up what a member writes meanwhile ([ADR-324](docs/decisions.md#adr-324--a-repair-of-a-count-does-not-hold-up-what-is-new)).** Where two members differ in the number of documents of a collection, one replays the oplog of the other from the start of that collection. Until it was through, nothing new came from that member, 44 s for 38,500 entries in one case, and `kimmy_replication_lag_seconds` rose with it. Now each round takes what is new first and then a part of the repair, and a repair ends although the other member goes on writing. The same holds for a repair that takes the snapshot of a collection.
+- **A member that is only behind is no longer taken for one that has stopped ([ADR-324](docs/decisions.md#adr-324--a-repair-of-a-count-does-not-hold-up-what-is-new)).** Its peers counted three contacts without progress, which with `cluster.sync_interval_secs = 1` are three seconds, so an index build was enough for a finding in `kimmy_sync_divergent_collections` and a repair that had nothing to repair. It takes a minute as well now. And a repair whose two members turn out to hold the same documents ends early, with the `INFO` line `repair ended early`.
+
 ## 0.76.0 - 2026-12-29
 
 Many requests that could end a node are refused or bounded now, a write that could never be sent to the other members is refused, and a peer keeps up with a bulk load. What needs more memory than a member has is refused, and the bounds follow the memory of the member.

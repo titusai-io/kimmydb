@@ -73,7 +73,7 @@ async fn side() -> Side {
         node: engine.node_id(),
         engine,
         addr,
-        stalls: PeerStalls::new(),
+        stalls: PeerStalls::by_contacts(),
         divergence: DivergenceTracker::new(),
         members,
         tick: 0,
@@ -487,7 +487,7 @@ async fn the_check_after_a_pull_defers_against_a_member_catching_up() {
     b_part_way_through_a_snapshot_of(&a, &b);
     let own = b.engine.create_collection("shop", "own").unwrap();
     let live = kimmy_core::CollectionId::derive("shop", "live");
-    let mut stalls = PeerStalls::new();
+    let mut stalls = PeerStalls::by_contacts();
     async fn contact(
         a: &Side,
         b: &Side,

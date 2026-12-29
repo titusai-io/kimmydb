@@ -1605,6 +1605,8 @@ async fn d44_and_fb6_hidden_physical_count_whole_pull_multi_round_cooldown_and_g
         CatchingUp::default(),
     );
     assert_eq!(planned, 1, "D44: replay planned first");
+    // The premise of a count finding: this member's position covers the peer's, so no pull brings what is missing.
+    member.engine.absorb_witnessed(&peer_a.engine.witnessed_vector().unwrap()).unwrap();
     // Round 1: Replay hits BeyondHorizon -> escalates to HiddenPhysicalWhole (NOT scoped Snapshot!).
     sync_once_with(&member.engine, peer_a.addr, SECRET, None, &mut stalls).await.unwrap();
     assert_eq!(

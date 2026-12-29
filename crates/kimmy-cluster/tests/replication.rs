@@ -4373,6 +4373,8 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
         SECRET.into(),
         healthy.addr,
     );
+    // The contacts alone, or the test would take a minute.
+    config.frozen_after = Duration::ZERO;
     config.sync_interval = Duration::from_millis(100);
     config.discovery_interval = Duration::from_millis(100);
     config.on_round = Some(Arc::new(move |report| {
@@ -4446,6 +4448,78 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
     assert!(failed >= 1, "the freeze is a run of failed rounds");
     assert_eq!(skips, failed, "every failed round is counted as a skip, and only those");
     frozen_loop.abort();
+}
+
+/// A document that is really missing, through the loop (ADR-324): the count finds it, a replay of ten windows brings it, and
+/// what the peer writes while that goes on is here two ticks after it was written at the latest. Each contact of the
+/// repair still counts one check or one skip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhile() {
+    use kimmy_cluster::{ReplicationConfig, RoundReport, SeedSource, replicate};
+    const LOST: i64 = 1_000_000;
+    let (a, b) = (node().await, node().await);
+    let orders = a.engine.create_collection("shop", "orders").unwrap();
+    for chunk in (0..10 * 1024).collect::<Vec<i64>>().chunks(512) {
+        let documents = chunk.iter().map(|i| doc! { "_id": *i }).collect();
+        a.engine.insert_many(&orders, documents).unwrap();
+    }
+    let all = a.engine.witnessed_vector().unwrap();
+    while b.engine.witnessed_vector().unwrap().behind(&all).is_some() {
+        sync_once(&b.engine, a.addr, SECRET, None).await.unwrap();
+    }
+    a.engine.insert(&orders, doc! { "_id": LOST }).unwrap();
+    b.engine.absorb_witnessed(&a.engine.witnessed_vector().unwrap()).unwrap();
+    let holds = |id: i64| {
+        let here = b.engine.get_collection("shop", "orders").unwrap();
+        b.engine.get(&here, &kimmy_core::DocId::Int64(id)).unwrap().is_some()
+    };
+    assert!(!holds(LOST), "premise");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
+    let mut config =
+        ReplicationConfig::new(vec![SeedSource::Static(vec![a.addr])], SECRET.into(), b.addr);
+    config.sync_interval = Duration::from_millis(50);
+    config.discovery_interval = Duration::from_millis(50);
+    config.record_rounds_for_tests = true;
+    config.divergence_repair = false;
+    config.on_round = Some(Arc::new(move |report| {
+        let _ = tx.send(report);
+    }));
+    let looping = tokio::spawn(replicate(Arc::clone(&b.engine), config));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (mut planned, mut tick, mut repairing, mut checked) = (false, 0usize, 0usize, 0usize);
+    let mut written: Vec<(usize, i64)> = Vec::new();
+    loop {
+        let report = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not repaired: planned={planned} rounds={repairing}"))
+            .expect("the loop must keep reporting");
+        tick += 1;
+        planned |= !report.repairs_planned.is_empty();
+        if report.repair_rounds > 0 {
+            repairing += 1;
+            checked += report.divergence_checks;
+            assert_eq!(report.divergence_checks + report.divergence_skips, 1, "{report:?}");
+        }
+        for (at, id) in &written {
+            assert!(
+                at + 2 > tick || holds(*id),
+                "written after tick {at}, and not here after tick {tick}"
+            );
+        }
+        if planned && report.repair_rounds == 0 && report.divergent_collections == 0 && holds(LOST)
+        {
+            break;
+        }
+        if planned {
+            let id = 2_000_000 + tick as i64;
+            a.engine.insert(&orders, doc! { "_id": id }).unwrap();
+            written.push((tick, id));
+        }
+    }
+    looping.abort();
+    assert!(repairing >= 3, "premise: the repair took more than a tick or two: {repairing}");
+    assert!(checked >= repairing / 2, "checked beside the repair: {checked} of {repairing}");
 }
 
 /// The pre-existing defect ADR-146 corrects, end to end through two real
@@ -5938,6 +6012,8 @@ async fn a_self_side_held_still_is_compared_and_its_real_difference_found() {
     a.engine.insert(&ca, doc! { "_id": 2 }).unwrap();
 
     let mut stalls = kimmy_cluster::transport::PeerStalls::new();
+    // The contacts of this test take no time.
+    stalls.set_frozen_after(Duration::ZERO);
     for contact in 1..=kimmy_cluster::FROZEN_CONTACTS {
         stalls.tick_opened();
         let outcome =
