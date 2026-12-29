@@ -1872,6 +1872,41 @@ async fn the_page_of_a_find_is_charged_until_it_has_been_sent() {
     }
 }
 
+/// A page that the client of the `find` tool does not read gives its room to who needs it, as one
+/// over REST does (ADR-322), and does not end as a whole one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_find_that_nobody_reads_gives_up_its_room() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    server.state.set_page_memory(8 << 20, 0);
+    let memory = server.state.page_memory();
+    memory.set_unread_after(std::time::Duration::ZERO);
+    server.engine.create_collection("sales", "texts").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let text = "x".repeat(1_000);
+    let docs = (0..1_000).map(|i| bson::doc! { "_id": i, "text": &text }).collect();
+    server.engine.insert_many(&meta, docs).unwrap();
+    // Each of them has more than 2 MB of the 8.
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        answers.push(call_unread(&server, "find", "texts", json!({ "limit": 1_000 })).await);
+    }
+    let ended = memory.taken_back() as usize;
+    assert!((1..4).contains(&ended), "{ended}");
+    for (nth, answer) in answers.into_iter().enumerate() {
+        assert_eq!(answer.status(), 200);
+        let read = answer.into_body().collect().await;
+        assert_eq!(read.is_err(), nth < ended, "{nth} of {ended}");
+        if let Ok(read) = read {
+            let read = String::from_utf8(read.to_bytes().to_vec()).unwrap();
+            assert!(read.contains("\"count\":1000"), "a page and no refusal");
+        }
+    }
+    assert_eq!((memory.pool().used(), memory.pool().holders()), (0, 0));
+}
+
 /// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
 /// it has been sent, as it does over REST (ADR-315): the answers of clients that do not read them
 /// would otherwise be held by nothing, and thirty of them ended a node of 2 GiB. It is what is

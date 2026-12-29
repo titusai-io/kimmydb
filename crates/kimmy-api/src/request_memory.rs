@@ -486,6 +486,11 @@ impl Connection {
         Self { client, http2: version == Version::HTTP_2 }
     }
 
+    /// The address of the client.
+    pub fn client(self) -> Option<SocketAddr> {
+        self.client
+    }
+
     /// What there can be in memory of a body of `bytes` before any of it has been read.
     fn unread(self, bytes: usize) -> usize {
         if self.http2 { bytes.min(HTTP2_BODY_WINDOW as usize) } else { bytes }

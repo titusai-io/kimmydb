@@ -47,6 +47,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -224,6 +225,8 @@ impl Default for AggregateMemory {
 pub struct PageMemory {
     pool: kimmy_query::budget::MemoryPool,
     beside: usize,
+    /// Those that are being sent. One that is not read gives its room to who needs it.
+    unread: Arc<crate::unread::Unread>,
 }
 
 /// How a page words a refusal.
@@ -252,7 +255,33 @@ impl PageMemory {
             limit: "a share of the memory of the member",
             size: "a share of the memory of the member",
         };
-        Self { pool: kimmy_query::budget::MemoryPool::named(bytes, named), beside }
+        let unread = Arc::new(crate::unread::Unread::default());
+        let of = Arc::clone(&unread);
+        let take_back: kimmy_query::budget::TakeBack = Box::new(move |bytes| of.take_back(bytes));
+        let pool = kimmy_query::budget::MemoryPool::named(bytes, named, Some(take_back));
+        Self { pool, beside, unread }
+    }
+
+    /// `body` as one that has `room`, which is of this account, until it has been sent, or until
+    /// somebody else needs that and `client` has not read for a while.
+    pub(crate) fn send(
+        &self,
+        body: HeldBody<Option<kimmy_query::budget::Lease>>,
+        room: kimmy_query::budget::Lease,
+        client: Option<std::net::SocketAddr>,
+    ) -> axum::body::Body {
+        axum::body::Body::new(self.unread.send(body, room, client))
+    }
+
+    /// How many pages lost their room because their clients did not read them.
+    pub fn taken_back(&self) -> u64 {
+        self.unread.taken_back()
+    }
+
+    /// Let a page count as not read `after` this time, and not the usual one: for a test.
+    #[doc(hidden)]
+    pub fn set_unread_after(&self, after: Duration) {
+        self.unread.set_after(after);
     }
 
     /// From how many bytes on a page is a large one.
@@ -523,18 +552,21 @@ pub const ANSWER_CHUNK_BYTES: usize = 64 * 1024;
 /// being sent counts against the node's pool, and is given back when the body ends, when
 /// the response is dropped unsent, and when the client disconnects (hyper drops the body).
 ///
-/// The answer is handed over in pieces of [`ANSWER_CHUNK_BYTES`], slices of the one
-/// buffer (nothing is copied), and the hold goes back only when the last piece has been
-/// taken. A body yielded whole would be taken by hyper at the first poll, and the hold
-/// would go back while the bytes still sat in hyper's write queue; hyper polls the next
-/// piece only when its write buffer has room, that is when the socket has taken the
-/// ones before. What is left uncounted at the end is what hyper holds then: its write
-/// buffer (400 KiB by default) and the last piece.
+/// The answer is handed over in pieces of [`ANSWER_CHUNK_BYTES`], and the hold goes back
+/// only when the last piece has been taken. A piece of a longer buffer is copied, or hyper
+/// would keep the whole of that for as long as it has the piece. A body yielded whole would
+/// be taken by hyper at the first poll, and the hold would go back while the bytes still sat
+/// in hyper's write queue; hyper polls the next piece only when its write buffer has room,
+/// that is when the socket has taken the ones before. What is left uncounted at the end is
+/// what hyper holds then: its write buffer (400 KiB by default) and the last piece.
+#[derive(Debug)]
 pub(crate) struct HeldBody<H> {
     /// What is left to hand over, front first.
     chunks: VecDeque<Bytes>,
     /// Its length, kept so the size hint is exact without a walk.
     left: usize,
+    /// Whether the front is what is left of a longer chunk.
+    cut: bool,
     hold: Option<H>,
 }
 
@@ -545,13 +577,13 @@ impl<H> HeldBody<H> {
     }
 
     /// `chunks`, in order, as a response body that keeps `hold` until it is done with. Each
-    /// is handed to hyper as it is (a chunk over [`ANSWER_CHUNK_BYTES`] is cut into slices of
-    /// that size): nothing is concatenated or copied.
+    /// is handed to hyper as it is, and one over [`ANSWER_CHUNK_BYTES`] in copies of that size.
     pub(crate) fn from_chunks(chunks: Vec<Bytes>, hold: H) -> Self {
         let left = chunks.iter().map(Bytes::len).sum();
         Self {
             chunks: chunks.into_iter().filter(|c| !c.is_empty()).collect(),
             left,
+            cut: false,
             hold: Some(hold),
         }
     }
@@ -571,11 +603,14 @@ impl<H: Unpin> HttpBody for HeldBody<H> {
             this.hold = None;
             return Poll::Ready(None);
         };
-        let piece = if front.len() > ANSWER_CHUNK_BYTES {
-            front.split_to(ANSWER_CHUNK_BYTES)
-        } else {
+        let whole = front.len() <= ANSWER_CHUNK_BYTES;
+        let piece = if whole {
             this.chunks.pop_front().unwrap_or_default()
+        } else {
+            front.split_to(ANSWER_CHUNK_BYTES)
         };
+        let of_a_longer = std::mem::replace(&mut this.cut, !whole) || !whole;
+        let piece = if of_a_longer { Bytes::copy_from_slice(&piece) } else { piece };
         this.left -= piece.len();
         Poll::Ready(Some(Ok(Frame::data(piece))))
     }
@@ -591,10 +626,13 @@ impl<H: Unpin> HttpBody for HeldBody<H> {
 
 /// `body`, which is complete already, as one that keeps `hold` until it has been sent or is
 /// dropped ([`HeldBody`]): for a response that another crate has made out of what `hold` is
-/// charged for, as the MCP service does.
-pub async fn hold_until_sent<H: Send + Unpin + 'static>(
+/// charged for, as the MCP service does. A page of documents is one here too, and is ended as one if
+/// `client` does not read it ([`PageMemory`]).
+pub async fn hold_until_sent(
+    state: &crate::state::AppState,
     mut body: axum::body::Body,
-    hold: H,
+    hold: kimmy_query::budget::Lease,
+    client: Option<std::net::SocketAddr>,
 ) -> Result<axum::body::Body, axum::Error> {
     let mut chunks = Vec::new();
     while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
@@ -602,7 +640,12 @@ pub async fn hold_until_sent<H: Send + Unpin + 'static>(
             chunks.push(data);
         }
     }
-    Ok(axum::body::Body::new(HeldBody::from_chunks(chunks, hold)))
+    let pages = state.page_memory();
+    Ok(if hold.draws_on(pages.pool()) {
+        pages.send(HeldBody::from_chunks(chunks, None), hold, client)
+    } else {
+        axum::body::Body::new(HeldBody::from_chunks(chunks, hold))
+    })
 }
 
 /// An answer's body held as chunks of [`ANSWER_CHUNK_BYTES`], each allocated once at its full

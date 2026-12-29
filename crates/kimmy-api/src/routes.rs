@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use opentelemetry_semantic_conventions::attribute as semconv;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1277,20 +1277,24 @@ struct FindQuery {
 async fn find_docs(
     State(state): State<SharedState>,
     auth: Auth,
+    client: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((db, coll)): Path<(String, String)>,
     QueryParams(q): QueryParams<FindQuery>,
 ) -> Result<Response, ApiError> {
     let params = exec::FindParams { limit: q.limit, skip: q.skip, ..Default::default() };
-    exec::find_response(&state, &auth, &db, &coll, params).await
+    let client = client.map(|Extension(ConnectInfo(client))| client);
+    exec::find_response(&state, &auth, &db, &coll, params, client).await
 }
 
 async fn find_docs_post(
     State(state): State<SharedState>,
     auth: Auth,
+    client: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<FindRequest>,
 ) -> Result<Response, ApiError> {
-    exec::find_response(&state, &auth, &db, &coll, body.into()).await
+    let client = client.map(|Extension(ConnectInfo(client))| client);
+    exec::find_response(&state, &auth, &db, &coll, body.into(), client).await
 }
 
 async fn count_docs(
