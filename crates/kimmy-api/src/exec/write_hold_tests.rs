@@ -420,9 +420,17 @@ fn the_documents_a_chunk_matches_are_charged_on_the_lease_by_the_byte() {
         // `x` makes each document larger, and a delete holds that.
         let one = bytes_of(&doc! { "_id": 5_i64, "t": 5_i64, "u": 5_i64, "x": 5_i64 }, true);
         let answered = deleted(&state, matching(0)).unwrap();
-        let room = (limit - keys) / one;
+        // The range is gathered again after each thousand, and has the keys of those that are left:
+        // the more are gone, the more documents have room beside them.
+        let (mut left, mut commits) = (10_101, 0);
+        while left > 0 {
+            let room = ((limit - key_bytes(left)) / one).min(1_000);
+            let gathered_for = 1_000_usize.div_ceil(room);
+            commits += gathered_for.min(left.div_ceil(room));
+            left = left.saturating_sub(gathered_for * room);
+        }
         assert_eq!(answered["deleted"], 10_101);
-        assert_eq!(answered["commits"], 10_101_usize.div_ceil(room));
+        assert_eq!(answered["commits"], commits);
         assert_eq!((pool_of(&state).limit_refusals(), pool_of(&state).used()), (0, 0));
     }
 
