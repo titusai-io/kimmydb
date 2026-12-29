@@ -8502,6 +8502,9 @@ async fn an_earlier_epoch_of_this_node_rising_is_coverage_raised() {
     assert!(outcome.coverage_raised, "this node's earlier epoch rose: {outcome:?}");
 }
 
+/// When a fake peer was asked for entries.
+type AskedAt = Arc<std::sync::Mutex<Vec<std::time::Instant>>>;
+
 /// [`wedged_fake`], with every `AskEntries` answer delayed: a wedged peer
 /// whose own cost, against a short sync interval, is large enough that
 /// `Contact::fits_before` (ADR-157) refuses a second pull well short of
@@ -8510,7 +8513,9 @@ async fn an_earlier_epoch_of_this_node_rising_is_coverage_raised() {
 /// has to get right: `ended == Budget` alone is not enough to reset and
 /// carry a peer forward, `outcome.advanced` has to hold too, and a wedged
 /// peer's `advanced` never does.
-async fn wedged_fake_slow(b: &Node, delay: Duration) -> std::net::SocketAddr {
+///
+/// The second value has the instant of each `AskEntries` as it came in.
+async fn wedged_fake_slow(b: &Node, delay: Duration) -> (std::net::SocketAddr, AskedAt) {
     use kimmy_cluster::protocol::prove;
     let coll = b
         .engine
@@ -8531,11 +8536,13 @@ async fn wedged_fake_slow(b: &Node, delay: Duration) -> std::net::SocketAddr {
     theirs.insert(origin, Hlc::new(1_000_000, 0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fake = listener.local_addr().unwrap();
+    let asked = AskedAt::default();
+    let asks = Arc::clone(&asked);
     tokio::spawn(async move {
         let tls = kimmy_cluster::tls::ClusterTls::new().unwrap();
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = tls.acceptor();
-            let (theirs, entry) = (theirs.clone(), entry.clone());
+            let (theirs, entry, asks) = (theirs.clone(), entry.clone(), Arc::clone(&asks));
             tokio::spawn(async move {
                 let Ok(mut stream) = acceptor.accept(tcp).await else { return };
                 let binding = kimmy_cluster::tls::binding(stream.get_ref().1).unwrap();
@@ -8567,6 +8574,7 @@ async fn wedged_fake_slow(b: &Node, delay: Duration) -> std::net::SocketAddr {
                             newest_epochs: Vec::new(),
                         },
                         Message::AskEntries { .. } => {
+                            asks.lock().unwrap().push(std::time::Instant::now());
                             tokio::time::sleep(delay).await;
                             Message::Entries {
                                 entries: vec![entry.clone()],
@@ -8584,7 +8592,7 @@ async fn wedged_fake_slow(b: &Node, delay: Duration) -> std::net::SocketAddr {
             });
         }
     });
-    fake
+    (fake, asked)
 }
 
 /// ADR-195's carry-forward gate needs `advanced`, not `ContactEnd::Budget`
@@ -8595,10 +8603,14 @@ async fn wedged_fake_slow(b: &Node, delay: Duration) -> std::net::SocketAddr {
 /// slowly enough that every tick ends `Budget`, and if the gate carried it
 /// forward anyway, the next tick would be a reset and say so in its report.
 /// A loop that rescheduled without saying so would show only in the timing,
-/// rounds landing back-to-back instead of one sync interval apart, so that
-/// is read too: a tick that overran its interval (a stalled host) makes the
-/// ticker fire the next at once (`MissedTickBehavior::Delay`), so one short
-/// gap is no spin, and two in a row are.
+/// contacts beginning back-to-back instead of one sync interval apart, so
+/// that is read too, from when the peer is asked. A contact begins with its
+/// tick, at least an interval after the one before it, however long either
+/// of them takes. The end of a round moves with what its contact cost: on a
+/// loaded host whose contacts get quicker, the ends come close together with
+/// no spin. What is left is how long a contact takes to get to its question,
+/// which shortens a gap or two. A spin has every gap short, so most of the
+/// gaps decide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     let b = node().await;
@@ -8607,7 +8619,7 @@ async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     // ADR-157), so every tick ends `Budget`, comfortably short of the
     // ceiling, exactly the case ADR-195's addendum has to be judged
     // against.
-    let fake = wedged_fake_slow(&b, Duration::from_millis(280)).await;
+    let (fake, asked) = wedged_fake_slow(&b, Duration::from_millis(280)).await;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<kimmy_cluster::RoundReport>();
     let mut config = kimmy_cluster::ReplicationConfig::new(
@@ -8622,22 +8634,22 @@ async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     }));
     let looping = tokio::spawn(kimmy_cluster::replicate(Arc::clone(&b.engine), config));
 
-    let mut seen: Vec<(std::time::Instant, kimmy_cluster::RoundReport)> = Vec::new();
+    let mut seen: Vec<kimmy_cluster::RoundReport> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while seen.len() < 6 {
+    while asked.lock().unwrap().len() < 8 {
         let Ok(Some(report)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
             looping.abort();
             panic!("the loop stalled; only {} rounds seen", seen.len());
         };
-        seen.push((std::time::Instant::now(), report));
+        seen.push(report);
     }
     looping.abort();
 
     let budget_ends: u64 =
-        seen.iter().map(|(_, r)| r.pulls.contacts[kimmy_cluster::ContactEnd::Budget.slot()]).sum();
+        seen.iter().map(|r| r.pulls.contacts[kimmy_cluster::ContactEnd::Budget.slot()]).sum();
     assert!(budget_ends > 0, "premise: the wedged peer must actually end on Budget");
     let ceiling_ends: u64 =
-        seen.iter().map(|(_, r)| r.pulls.contacts[kimmy_cluster::ContactEnd::Ceiling.slot()]).sum();
+        seen.iter().map(|r| r.pulls.contacts[kimmy_cluster::ContactEnd::Ceiling.slot()]).sum();
     assert_eq!(
         ceiling_ends, 0,
         "premise: the delay must keep every tick well short of the ceiling"
@@ -8648,7 +8660,7 @@ async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     // tick that overran its interval on a loaded host makes the ticker fire
     // the next one at once (`MissedTickBehavior::Delay`, ADR-154), a gap of
     // one pull's own cost with no reset anywhere in it.
-    for (_, report) in &seen {
+    for report in &seen {
         assert!(
             !report.reset,
             "a round was a reset tick against a peer that never advances, so its contact was \
@@ -8657,18 +8669,18 @@ async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     }
 
     // Comfortably above the wedged peer's own 280 ms and comfortably below
-    // the 500 ms interval a spinning loop would skip. After an overrun the
-    // next gap is one pull's cost, and the one after it an interval again.
+    // the 500 ms interval a spinning loop would skip.
     let threshold = Duration::from_millis(420);
+    let asked = asked.lock().unwrap().clone();
     let gaps: Vec<Duration> =
-        seen.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0)).collect();
-    for pair in gaps.windows(2) {
-        assert!(
-            pair[0] >= threshold || pair[1] >= threshold,
-            "two gaps in a row shorter than the sync interval ({gaps:?}) against a peer that \
-             never advances: the loop is spinning on it"
-        );
-    }
+        asked.windows(2).map(|pair| pair[1].duration_since(pair[0])).collect();
+    let short = gaps.iter().filter(|gap| **gap < threshold).count();
+    assert!(
+        2 * short < gaps.len(),
+        "{short} of {} contacts began less than a sync interval after the one before ({gaps:?}) \
+         against a peer that never advances: the loop is spinning on it",
+        gaps.len()
+    );
 }
 
 /// ADR-195's addendum: carried peers take `fanout`'s slots first
