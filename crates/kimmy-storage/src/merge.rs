@@ -373,11 +373,11 @@ impl Engine {
         let stored = match doc.get(ID_FIELD) {
             Some(value) => {
                 let id = DocId::try_from_bson(value)?;
-                stored_document(txn, coll, &id)?.map(|stored| (id, stored))
+                stored_document(txn, coll, &id)?.map(|(stored, body)| (id, stored, body))
             }
             None => None,
         };
-        let Some((id, stored)) = stored else {
+        let Some((id, stored, body)) = stored else {
             if insert_unmatched {
                 entries.push(self.insert_in_txn(txn, coll, doc)?.1);
                 counts.inserted += 1;
@@ -393,17 +393,21 @@ impl Engine {
                 return Ok(());
             }
             WhenMatched::Replace => {
+                drop(stored);
                 counts.replaced += 1;
                 doc
             }
             WhenMatched::Merge => {
                 counts.merged += 1;
+                // The write reads the document once more, so it is in memory as it was and as this leaves it.
+                let admitted = self.admit_update(coll.merge_policy, &stored, body)?;
                 let mut next = stored;
                 for (field, value) in doc {
                     if field != ID_FIELD {
                         next.insert(field, value);
                     }
                 }
+                admitted.admit(&next)?;
                 next
             }
         };
@@ -414,17 +418,20 @@ impl Engine {
     }
 }
 
-/// The live document with `id`, read in the write transaction so that an
+/// The live document with `id` and the length of its body, read in the write transaction so that an
 /// earlier write of the same chunk is seen.
 fn stored_document(
     txn: &crate::engine::WriteTxn<'_>,
     coll: &CollectionMeta,
     id: &DocId,
-) -> Result<Option<Document>> {
+) -> Result<Option<(Document, usize)>> {
     let key = doc_key(id)?;
     let docs = txn.open_table(tables::DOCS)?;
     match docs.get((coll.id.0, key.as_slice()))? {
-        Some(raw) => Ok(codec::decode_doc_record(raw.value())?.document()?),
+        Some(raw) => {
+            let record = codec::decode_doc_record(raw.value())?;
+            Ok(record.document()?.map(|doc| (doc, record.body.len())))
+        }
         None => Ok(None),
     }
 }

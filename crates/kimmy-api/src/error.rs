@@ -1258,7 +1258,8 @@ impl From<CoreError> for ApiError {
             // sent is too big, and sending it again changes nothing.
             CoreError::DocumentTooLarge { .. }
             | CoreError::MergeStateTooLarge { .. }
-            | CoreError::MergeStateMemory { .. } => ApiError::new(
+            | CoreError::MergeStateMemory { .. }
+            | CoreError::UpdateMemory { .. } => ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ErrorCode::DocumentTooLarge,
                 e.to_string(),

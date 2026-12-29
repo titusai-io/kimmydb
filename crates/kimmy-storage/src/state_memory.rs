@@ -15,11 +15,16 @@
 //! that make it smaller. A delete decodes no field, and is held to nothing.
 //!
 //! What a peer sends is not held to this: no join may be refused.
+//!
+//! A `document` collection has no merge state, but an update changes a copy, so the document is in memory twice, and an array
+//! of small documents takes some 40 times there what it takes stored. The two may take four times the share, all
+//! that the store leaves, and an eighth less if the update adds something ([`crate::Engine::admit_update`]).
 
 use std::sync::OnceLock;
 
 use bson::{Bson, Document};
 use kimmy_core::Error as CoreError;
+use kimmy_core::MergePolicy;
 use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
 use kimmy_core::merge_state::{Extent, MergeState};
 
@@ -65,6 +70,12 @@ static GIVE_BACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// not in the figure, and an allocator that keeps it for a while would have the member hold both.
 pub fn before_a_large_write(give_back: impl Fn() + Send + Sync + 'static) {
     let _ = GIVE_BACK.set(Box::new(give_back));
+}
+
+fn give_back() {
+    if let Some(give_back) = GIVE_BACK.get() {
+        give_back();
+    }
 }
 
 /// The memory that one write may take, in bytes.
@@ -138,12 +149,79 @@ impl StateMemory {
         if memory > may {
             return Err(StorageError::Core(CoreError::MergeStateMemory { memory, max: self.0 }));
         }
-        if memory > self.0 / 8
-            && let Some(give_back) = GIVE_BACK.get()
-        {
+        if memory > self.0 / 8 {
             give_back();
         }
         Ok(())
+    }
+}
+
+/// What a document takes in memory beside its bytes, and how many fields and elements there are in it.
+#[derive(Clone, Copy)]
+struct Held {
+    bytes: usize,
+    items: usize,
+}
+
+impl Held {
+    fn of(doc: &Document) -> Self {
+        let mut of = Extent { items: doc.len(), ..Extent::default() };
+        doc.values().for_each(|value| count(value, true, &mut of));
+        Self {
+            bytes: ITEM * of.items + DOCUMENT * of.documents + ARRAY * of.arrays,
+            items: of.items,
+        }
+    }
+}
+
+/// An update of a document of a `document` collection that may be made, for what it leaves to be judged as well.
+pub(crate) struct AdmittedUpdate {
+    /// Its share, the document as it was and the bytes of that; `None` where no cap applies.
+    held: Option<(StateMemory, Held, usize)>,
+}
+
+impl crate::Engine {
+    /// Refuse an update that changes a copy of `doc`, `body` bytes of it, if the two would take more than one that adds
+    /// nothing may. It is asked before the copy is made. A `field` collection is not looked at here: there the document
+    /// is judged with its merge state.
+    pub(crate) fn admit_update(
+        &self,
+        policy: MergePolicy,
+        doc: &Document,
+        body: usize,
+    ) -> Result<AdmittedUpdate> {
+        let share = if policy == MergePolicy::Document { self.held_to() } else { None };
+        let held = share.map(|share| (share, Held::of(doc), body));
+        if let Some((share, was, body)) = held {
+            let memory = share.admit_copies(was, was, body)?;
+            if memory > share.0 / 8 {
+                give_back();
+            }
+        }
+        Ok(AdmittedUpdate { held })
+    }
+}
+
+impl AdmittedUpdate {
+    /// Refuse the update if what it leaves, `next`, takes too much beside what was there.
+    pub(crate) fn admit(&self, next: &Document) -> Result<()> {
+        if let Some((share, was, body)) = self.held {
+            share.admit_copies(was, Held::of(next), body)?;
+        }
+        Ok(())
+    }
+}
+
+impl StateMemory {
+    /// What the two copies of an update take, if it is no more than they may.
+    fn admit_copies(self, was: Held, is: Held, body: usize) -> Result<usize> {
+        let (memory, all) = (was.bytes + is.bytes + BODY_BYTE * body, self.0.saturating_mul(4));
+        // What adds nothing may take a little more, so that a document which grew as far as it may can still be changed.
+        let max = if is.items > was.items { all - all / 8 } else { all };
+        if memory > max {
+            return Err(StorageError::Core(CoreError::UpdateMemory { memory, max }));
+        }
+        Ok(memory)
     }
 }
 

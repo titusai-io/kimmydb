@@ -3091,6 +3091,10 @@ impl kimmy_storage::ModifySpec for Modify {
         !self.sort.is_empty()
     }
 
+    fn changes_a_copy(&self) -> bool {
+        self.update.as_ref().is_some_and(|by| !matches!(by, update::Update::Replace(_)))
+    }
+
     /// The keys of a match, taken before it is compared: refused with the reference's
     /// 16746 when the sort reads a position beside a field of that name.
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
@@ -3198,6 +3202,10 @@ impl kimmy_storage::ModifySpec for Gathering<'_> {
 
     fn sorts(&self) -> bool {
         self.modify.sorts()
+    }
+
+    fn changes_a_copy(&self) -> bool {
+        self.modify.changes_a_copy()
     }
 
     fn check_sortable(&self, doc: &Document) -> kimmy_core::Result<()> {
