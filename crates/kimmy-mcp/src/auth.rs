@@ -138,7 +138,8 @@ async fn authenticate(
         let left = usize::try_from(left).unwrap_or(usize::MAX);
         lease.release(lease.bytes().saturating_sub(left));
     }
-    let body = kimmy_api::hold_until_sent(body, lease).await.map_err(|e| {
+    let sent = kimmy_api::hold_until_sent(&state, body, lease, from.client());
+    let body = sent.await.map_err(|e| {
         kimmy_api::ApiError::new(
             http::StatusCode::INTERNAL_SERVER_ERROR,
             kimmy_api::error::ErrorCode::Internal,

@@ -406,10 +406,14 @@ struct Order {
     holders: BTreeSet<u64>,
 }
 
-#[derive(Debug)]
+/// What gives a pool bytes back that a holder has no more use for: at least as many as it is asked for,
+/// or none. Whether it did.
+pub type TakeBack = Box<dyn Fn(usize) -> bool + Send + Sync>;
+
 struct PoolInner {
     cap: usize,
     named: Named,
+    take_back: Option<TakeBack>,
     used: AtomicUsize,
     /// Who holds a reservation, oldest first, and the wake-up for a request that waits.
     order: Mutex<Order>,
@@ -424,6 +428,13 @@ struct PoolInner {
     pool_refusals: AtomicU64,
 }
 
+impl std::fmt::Debug for PoolInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let used = self.used.load(Ordering::Relaxed);
+        write!(f, "{used} of {} bytes of {}", self.cap, self.named.memory)
+    }
+}
+
 /// A byte total shared by every request of a kind on a node: the aggregations, or the pages of
 /// documents. Cloning shares it.
 #[derive(Clone, Debug)]
@@ -432,14 +443,16 @@ pub struct MemoryPool(Arc<PoolInner>);
 impl MemoryPool {
     /// The pool of the aggregations, of `cap` bytes, none reserved.
     pub fn new(cap: usize) -> Self {
-        Self::named(cap, AGGREGATIONS)
+        Self::named(cap, AGGREGATIONS, None)
     }
 
-    /// A pool of `cap` bytes, none reserved, that refusals call `named`.
-    pub fn named(cap: usize, named: Named) -> Self {
+    /// A pool of `cap` bytes, none reserved, that refusals call `named`. Where there is no room for a
+    /// charge, `take_back` is asked for it before the charge waits or is refused.
+    pub fn named(cap: usize, named: Named, take_back: Option<TakeBack>) -> Self {
         MemoryPool(Arc::new(PoolInner {
             cap,
             named,
+            take_back,
             used: AtomicUsize::new(0),
             order: Mutex::new(Order::default()),
             freed: Condvar::new(),
@@ -487,6 +500,14 @@ impl MemoryPool {
                 Err(now) => used = now,
             }
         }
+    }
+
+    /// Have as much given back as there has to be for `want` bytes. Whether it is worth another try.
+    fn take_back(&self, want: usize) -> bool {
+        self.0.take_back.as_ref().is_some_and(|take_back| {
+            let free = self.0.cap.saturating_sub(self.used());
+            want <= free || take_back(want - free)
+        })
     }
 
     fn release(&self, bytes: usize) {
@@ -731,6 +752,10 @@ impl Lease {
             // alone would pass the whole pool is refused at once: waiting cannot help it.
             let give_up = inner.wait_until.unwrap_or_else(|| Instant::now() + POOL_WAIT_DEFAULT);
             while !pool.try_reserve(want) {
+                // Before the youngest is refused, and at every wake-up of one that waits.
+                if pool.take_back(want) {
+                    continue;
+                }
                 // The wait is a synchronous sleep, which the request's deadline cannot cut
                 // from outside: it looks at the deadline itself at every wake-up, and at the
                 // node's stop (which `check` sees under a deadline scope, and this sees
@@ -818,6 +843,11 @@ impl Lease {
     pub(crate) fn room(&self) -> usize {
         let inner = self.budget.inner();
         inner.cap.saturating_sub(inner.used)
+    }
+
+    /// Whether what this lease holds is reserved from `pool`.
+    pub fn draws_on(&self, pool: &MemoryPool) -> bool {
+        self.budget.inner().pool.as_ref().is_some_and(|of| Arc::ptr_eq(&of.0, &pool.0))
     }
 
     /// The bytes this lease holds.

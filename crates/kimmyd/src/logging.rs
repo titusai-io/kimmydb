@@ -1402,6 +1402,27 @@ impl TelemetryGuard {
         );
         observe!(
             u64_observable_counter,
+            "kimmy.page.memory_refusals",
+            "{request}",
+            "Finds of a large page and updates of a very large document refused with 503 because other pages and such updates had the memory.",
+            page_memory_refusals
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.page.memory_held_bytes",
+            "By",
+            "The memory held for the pages of documents that are written or sent now, and for the updates of very large documents.",
+            page_memory_held_bytes
+        );
+        observe!(
+            u64_observable_counter,
+            "kimmy.page.memory_taken_back",
+            "{page}",
+            "Pages of documents that were ended before their end because their clients had not read for 30 s and another request needed the memory.",
+            page_memory_taken_back
+        );
+        observe!(
+            u64_observable_counter,
             "kimmy.sync.serve_walk_path.serve.keys",
             "{window}",
             "Windows served by a peer pull that were read by the `keys` path.",
