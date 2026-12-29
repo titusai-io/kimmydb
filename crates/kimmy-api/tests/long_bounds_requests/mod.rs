@@ -19,20 +19,30 @@ pub fn state(dir: &tempfile::TempDir) -> kimmy_api::SharedState {
     kimmy_api::state(engine, tokens.unwrap(), true, kimmy_api::RateLimits::disabled()).unwrap()
 }
 
-/// A collection of `docs` under an index on `t` and `a`, in both directions of `a`.
-pub fn collection(state: &kimmy_api::SharedState, name: &str, docs: Vec<Document>) {
+/// The index of the tests: a text, and the numbers behind it.
+pub fn text_and_number(descending: bool) -> [IndexField; 2] {
+    [IndexField::ascending("t"), IndexField { path: "a".into(), descending }]
+}
+
+/// A collection of `docs` under an index on `fields`.
+pub fn collection(
+    state: &kimmy_api::SharedState,
+    name: &str,
+    fields: &[IndexField],
+    docs: Vec<Document>,
+) {
     let engine = &state.engine;
     engine.create_collection("app", name).unwrap();
-    let index =
-        |descending| vec![IndexField::ascending("t"), IndexField { path: "a".into(), descending }];
-    engine.create_index("app", name, index(name.ends_with('d')), false, None).unwrap();
+    engine.create_index("app", name, fields.to_vec(), false, None).unwrap();
     engine.insert_many(&engine.get_collection("app", name).unwrap(), docs).unwrap();
 }
 
-/// The requests that read by `_id` or write over an index.
+/// The requests that read or write over an index.
 #[derive(Clone, Copy, Debug)]
 pub enum Ask {
     Find,
+    FindInOrder,
+    Count,
     Update { multi: bool },
     FindAndModify,
     FindAndModifySorted,
@@ -53,9 +63,15 @@ pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value
             .map(|answer| serde_json::from_str(&answer).unwrap())
     };
     match what {
-        Ask::Find => {
-            let params = FindParams { filter, limit: Some(5), explain: true, ..Default::default() };
+        Ask::Find | Ask::FindInOrder => {
+            let sort = matches!(what, Ask::FindInOrder).then(|| json!({ "t": 1, "a": 1 }));
+            let params =
+                FindParams { filter, sort, limit: Some(5), explain: true, ..Default::default() };
             exec::find(state, &root(), "app", coll, params)
+        }
+        Ask::Count => {
+            let params = FindParams { filter, explain: true, ..Default::default() };
+            exec::count(state, &root(), "app", coll, params)
         }
         Ask::Update { multi } => {
             let params = WriteParams { filter, multi, ..Default::default() };
@@ -71,8 +87,10 @@ pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value
     .unwrap_or_else(|e| panic!("{what:?} on {coll}: {}", e.message))
 }
 
-pub const ALL: [Ask; 7] = [
+pub const ALL: [Ask; 9] = [
     Ask::Find,
+    Ask::FindInOrder,
+    Ask::Count,
     Ask::Update { multi: true },
     Ask::Update { multi: false },
     Ask::FindAndModify,

@@ -83,6 +83,18 @@ impl KeyRanges {
         self.compare(key, &self.ends[i].1)
     }
 
+    /// The first range that does not end below `key`: the one that holds it, or that begins
+    /// above it. `len` when there is none.
+    pub fn first_reaching(&self, key: &[u8]) -> usize {
+        self.ends.partition_point(|(_, upper)| self.compare(key, upper).is_gt())
+    }
+
+    /// The ranges at `kept` alone, which are in order.
+    pub fn only(&self, kept: &[usize]) -> Self {
+        let ends = kept.iter().map(|&i| self.ends[i].clone()).collect();
+        Self { shared: self.shared.clone(), ends }
+    }
+
     /// Whether `key` is in one of the ranges, their upper bounds included.
     pub fn hold(&self, key: &[u8]) -> bool {
         // Between two keys that begin with the shared bytes there is none that does not.

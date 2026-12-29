@@ -78,6 +78,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "index::exact_one_run_in_write",
     "index::has_entries_at",
     "index::holders_of",
+    "index::with_entries",
     "index::scan_table",
     // The page of an index's unkeyed run behind `GET …/indexes/{name}/unkeyed`.
     "index::Engine::unkeyed_documents",

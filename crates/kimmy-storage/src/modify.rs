@@ -1056,6 +1056,8 @@ impl Engine {
                     let mut keys = Vec::new();
                     // The documents without a key are candidates of the scan, not of each range.
                     let mut unkeyed = index::Unkeyed::Include;
+                    let ranges =
+                        index::with_entries_in_write(self, txn, coll.id, *index_id, ranges)?;
                     for (lower, upper) in ranges.iter() {
                         keys.extend(index::scan_range_in_write(
                             self,

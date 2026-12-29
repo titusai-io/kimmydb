@@ -1024,6 +1024,13 @@ mod tests {
                 let by_id = crate::CandidateOrder::ById { after: None, want: None };
                 candidates(e, c, doc! { "_id": { "$in": [2, 5, 8] } }, by_id)
             }),
+            // The look for the ranges that hold entries, before the walk of those.
+            // covers: index::with_entries
+            ("a merge behind a long equality", |e, c| {
+                let by_id = crate::CandidateOrder::ById { after: None, want: None };
+                let long = "x".repeat(100);
+                candidates(e, c, doc! { "a": long, "b": { "$in": [1, 5, 9] } }, by_id)
+            }),
             // covers: index::has_entries_at, index::Walk::in_key_order
             ("in_key_order", |e, c| {
                 let by_id = crate::CandidateOrder::ById { after: None, want: None };
