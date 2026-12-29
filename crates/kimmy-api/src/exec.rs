@@ -817,6 +817,7 @@ fn execute_find(
     prepared: &PreparedFind,
     made: Made,
     covers_written: usize,
+    held: Held<'_>,
 ) -> Result<FindOutput, ApiError> {
     let meta = &resolved.meta;
     let PreparedFind {
@@ -839,7 +840,6 @@ fn execute_find(
     // and what is left of the document is written there too, so that neither a stored document
     // (ADR-150) nor a decoded one (ADR-322) is ever held for the page. How many documents each path
     // shapes to fill it differs, and each branch says which.
-    let held = Held::new(state.page_memory());
     let mut page = Page::new(&held, made, limit);
 
     // The `_id` of the last document put into an `_id`-ordered page, kept
@@ -1154,7 +1154,8 @@ pub fn find_value_held(
     let (stamps, explain) = (params.stamps, params.explain);
     drop(params);
     let made = Made::Values(written);
-    let output = execute_find(state, &resolved, &prepared, made, std::mem::size_of::<Value>())?;
+    let (held, covers_written) = (Held::new(state.page_memory()), std::mem::size_of::<Value>());
+    let output = execute_find(state, &resolved, &prepared, made, covers_written, held)?;
 
     let mut body = json!({ "documents": [], "count": output.count });
     // Moved: `json!` would copy them.
@@ -1270,7 +1271,13 @@ async fn find_response_inner(
         && !covers_are_charged(asked.len(), limit)
     {
         let continuable = skip == 0;
-        let held = Held::new(state.page_memory());
+        // Where its connection has no room, only a small page is made here.
+        let over = std::cell::Cell::new(false);
+        let held = if state.page_memory().unsent().has_room(client) {
+            Held::new(state.page_memory())
+        } else {
+            Held::small(state.page_memory(), &over)
+        };
         let mut page = Page::new(&held, Made::Text, limit);
         let page_params = kimmy_storage::CoveredExactPageParams {
             after: id_cursor.as_ref().map(|c| c.key()),
@@ -1309,11 +1316,20 @@ async fn find_response_inner(
                     Ok(())
                 },
             )
-        }
-        .map_err(|e| map_collection_err(state, db, coll, e))?;
+        };
+        let outcome = match outcome {
+            // It is made below, in its turn.
+            Err(_) if over.get() => None,
+            outcome => Some(outcome.map_err(|e| map_collection_err(state, db, coll, e))?),
+        };
 
         match outcome {
-            kimmy_storage::CoveredExactPageOutcome::Served { resolved, count, last_doc_key } => {
+            None => {}
+            Some(kimmy_storage::CoveredExactPageOutcome::Served {
+                resolved,
+                count,
+                last_doc_key,
+            }) => {
                 let next = last_doc_key.map(|key| {
                     kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
                         key,
@@ -1329,9 +1345,9 @@ async fn find_response_inner(
                     explain: None,
                 };
                 behind.write(&mut text)?;
-                return Ok(find_text_response(state, text, held.into_lease()?, None, client));
+                return Ok(find_text_response(state, text, held.into_lease()?, None, None, client));
             }
-            kimmy_storage::CoveredExactPageOutcome::Fallback(resolved) => {
+            Some(kimmy_storage::CoveredExactPageOutcome::Fallback(resolved)) => {
                 if state
                     .engine
                     .vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)?
@@ -1360,22 +1376,54 @@ async fn find_response_inner(
     // Bound concurrent blocking scans via `walk_permits`. Primary-key lookups
     // (`IdLookup`) bypass the semaphore, and run inline without `blocking(...)`
     // where the filter asks for nothing but a few `_id`s.
-    let _permit = if plan::choose_primary_key(&prepared.filter).is_none() {
-        Some(
-            state
-                .walk_permits
-                .acquire()
-                .await
-                .map_err(|_| ApiError::internal("walk permit semaphore closed"))?,
-        )
-    } else {
-        None
+    //
+    // What waits to be sent has a bound as well (ADR-326), and is asked for with the permit in hand:
+    // no more pages are made past it than there are permits. Who waits for that has no permit.
+    let (unsent, mut room) = (state.page_memory().unsent(), None);
+    let by_id = plan::choose_primary_key(&prepared.filter);
+    let _permit = loop {
+        if let Some(keys) = &by_id {
+            // On a worker there are as many at one time as there are workers.
+            if !is_read_inline(keys, &prepared.filter, prepared.asked.len()) {
+                room = unsent.room_now(client);
+            }
+            break None;
+        }
+        let permit = state
+            .walk_permits
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal("walk permit semaphore closed"))?;
+        if room.is_some() || unsent.has_room(client) {
+            break Some(permit);
+        }
+        drop(permit);
+        room = Some(unsent.turn(client).await);
     };
 
     let (stamps, explain) = (params.stamps, params.explain);
     // The JSON is not needed any more, and the read may go on for long.
     drop(params);
-    let output = execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY)?;
+    let find = |held: Held<'_>| {
+        execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY, held)
+    };
+    let small = if by_id.is_some() && room.is_none() && !unsent.has_room(client) {
+        // A few documents by their `_id`: they are small as a rule, and then nothing waits.
+        let over = std::cell::Cell::new(false);
+        match find(Held::small(state.page_memory(), &over)) {
+            Err(_) if over.get() => None,
+            found => Some(found?),
+        }
+    } else {
+        Some(find(Held::new(state.page_memory()))?)
+    };
+    let output = match small {
+        Some(output) => output,
+        None => {
+            room = Some(unsent.turn(client).await);
+            find(Held::new(state.page_memory()))?
+        }
+    };
     let FindOutput { mut text, count, page_stamps, stats, next, page, mut covers, .. } = output;
     let behind = Behind {
         count,
@@ -1390,20 +1438,26 @@ async fn find_response_inner(
         drop(page_stamps);
         covers.release(listed);
     }
-    Ok(find_text_response(state, text, page, covers, client))
+    Ok(find_text_response(state, text, page, covers, room, client))
 }
 
 /// The answer of a `find`. It is in pieces, and what it takes is held until it has been sent, as
-/// the answer of an aggregation is.
+/// the answer of an aggregation is. `room` is what its read waited for ([`crate::unsent`]).
 fn find_text_response(
     state: &SharedState,
     text: crate::limits::ChunkWriter,
     page: Option<Lease>,
     covers: Option<Lease>,
+    room: Option<crate::unsent::Room>,
     client: Option<std::net::SocketAddr>,
 ) -> axum::response::Response {
     let body = text.finish();
     match (page, body.chunks()) {
+        (None, _) if crate::unsent::Unsent::counts(body.len()) => {
+            let length = body.len();
+            let body = crate::limits::HeldBody::from_chunks(body.into_chunks(), covers);
+            json_response_of(length, state.page_memory().unsent().send(body, room, client))
+        }
         (None, [one]) if covers.is_none() => json_bytes_response(one.clone()),
         (None, _) => json_chunks_response(body, covers),
         (Some(room), _) => {
@@ -1788,16 +1842,33 @@ pub fn parse_covers(raw: &str) -> Result<Vec<kimmy_core::Stamp>, ApiError> {
 /// bytes directly into Extended JSON v2 via [`crate::json::RawDocJson`] without
 /// decoding a `bson::Document`, `MergeState` (when `asked` is empty), or
 /// intermediate `serde_json::Value` DOM.
-pub fn get_doc_response(
+///
+/// Where the connection of `client` has no room for more that waits to be sent, a document of more
+/// than one piece is let go and read again in its turn ([`crate::unsent`]).
+pub async fn get_doc_response(
     state: &SharedState,
     auth: &Auth,
     db: &str,
     coll: &str,
     id: &str,
-    covers_present: bool,
-    asked: &[kimmy_core::Stamp],
+    covers: Option<&[kimmy_core::Stamp]>,
+    client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
-    let _span = op_span("get_doc", db, Some(coll)).entered();
+    use tracing::Instrument;
+    get_doc_response_inner(state, auth, db, coll, id, covers, client)
+        .instrument(op_span("get_doc", db, Some(coll)))
+        .await
+}
+
+async fn get_doc_response_inner(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    id: &str,
+    covers: Option<&[kimmy_core::Stamp]>,
+    client: Option<std::net::SocketAddr>,
+) -> Result<axum::response::Response, ApiError> {
     auth.require(Action::Read, db, Some(coll))?;
     if kimmy_core::is_hidden_name(coll) {
         return Err(kimmy_core::Error::CollectionNotFound {
@@ -1817,10 +1888,38 @@ pub fn get_doc_response(
         }
     };
 
-    let mut rendered: Option<(String, Vec<u8>, Vec<bool>)> = None;
+    let unsent = state.page_memory().unsent();
+    let asked = covers.unwrap_or_default();
+    if let Some(answer) = read_doc(state, db, coll, (id, &doc_id), asked, unsent.has_room(client))?
+    {
+        return doc_response(state, answer, covers.is_some(), None, client);
+    }
+    let room = unsent.turn(client).await;
+    let answer = read_doc(state, db, coll, (id, &doc_id), asked, true)?
+        .ok_or_else(|| ApiError::internal("a read with room found none"))?;
+    doc_response(state, answer, covers.is_some(), Some(room), client)
+}
+
+/// The version of a document, its text, and what it answers to `covers`.
+type DocAnswer = (String, Vec<u8>, Vec<bool>);
+
+/// The document `id`, or `None` if it is more than one piece and there is no `room` for that.
+fn read_doc(
+    state: &SharedState,
+    db: &str,
+    coll: &str,
+    (id, doc_id): (&str, &kimmy_core::DocId),
+    asked: &[kimmy_core::Stamp],
+    room: bool,
+) -> Result<Option<DocAnswer>, ApiError> {
+    let fits = |bytes: usize| room || !crate::unsent::Unsent::counts(bytes);
+    let mut rendered: Option<DocAnswer> = None;
     let outcome = state
         .engine
-        .read_versioned_covering_raw(db, coll, &doc_id, asked, |version, body_bytes, covers| {
+        .read_versioned_covering_raw(db, coll, doc_id, asked, |version, body_bytes, covers| {
+            if !fits(body_bytes.len()) {
+                return Ok(());
+            }
             let raw_doc = bson::RawDocument::from_bytes(body_bytes).map_err(|e| {
                 kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
             })?;
@@ -1833,10 +1932,8 @@ pub fn get_doc_response(
         })
         .map_err(|e| map_collection_err(state, db, coll, e))?;
 
-    let (stamp, buf, covers) = match outcome {
-        kimmy_storage::RawDocReadOutcome::Found => {
-            rendered.expect("callback populates rendered on Found")
-        }
+    let answer = match outcome {
+        kimmy_storage::RawDocReadOutcome::Found => rendered,
         kimmy_storage::RawDocReadOutcome::NotFound => {
             return Err(ApiError::not_found(format!("no document with _id {id}")));
         }
@@ -1844,20 +1941,35 @@ pub fn get_doc_response(
             if state.engine.vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)? {
                 return Err(ApiError::vectors_settling(db, coll));
             }
-            match state.engine.get_versioned_covering(&resolved.meta, &doc_id, asked)? {
+            match state.engine.get_versioned_covering(&resolved.meta, doc_id, asked)? {
                 Some((version, doc, answers)) => {
                     let mut buf = Vec::with_capacity(256);
                     serde_json::to_writer(&mut buf, &crate::json::DocJson(&doc)).map_err(|e| {
                         ApiError::internal(format!("could not write the answer: {e}"))
                     })?;
-                    (version.encode(), buf, answers)
+                    Some((version.encode(), buf, answers))
                 }
                 None => return Err(ApiError::not_found(format!("no document with _id {id}"))),
             }
         }
     };
+    Ok(answer.filter(|(_, text, _)| fits(text.len())))
+}
 
-    let mut response = json_bytes_response(buf);
+fn doc_response(
+    state: &SharedState,
+    (stamp, buf, covers): DocAnswer,
+    covers_present: bool,
+    room: Option<crate::unsent::Room>,
+    client: Option<std::net::SocketAddr>,
+) -> Result<axum::response::Response, ApiError> {
+    let length = buf.len();
+    let mut response = if crate::unsent::Unsent::counts(length) {
+        let body = crate::limits::HeldBody::new(buf.into(), None);
+        json_response_of(length, state.page_memory().unsent().send(body, room, client))
+    } else {
+        json_bytes_response(buf)
+    };
     response.headers_mut().insert(
         axum::http::header::ETAG,
         axum::http::HeaderValue::from_str(&format!("\"{stamp}\""))
@@ -2265,6 +2377,13 @@ where
 /// The most documents that a read by `_id` takes on the runtime's own worker: a few page reads.
 const IDS_READ_INLINE: usize = 16;
 
+/// Whether a read by the `_id`s `keys` stays on the runtime's own worker.
+fn is_read_inline(keys: &plan::PrimaryKeyPlan, filter: &filter::Filter, covers: usize) -> bool {
+    keys.keys.len() <= IDS_READ_INLINE
+        && names_ids_only(filter)
+        && !covers_are_charged(covers, keys.keys.len())
+}
+
 /// Whether all that `filter` asks of a document is its `_id`: an equality or an `$in`, which is a
 /// comparison of keys and no work on the document.
 fn names_ids_only(filter: &filter::Filter) -> bool {
@@ -2354,9 +2473,7 @@ where
         // One worker waits for the sockets and the timers of the whole runtime. If it is this one,
         // the node answers nobody until the filter is done.
         // Many ids are as many reads, each compared with the list again.
-        let short = pk.keys.len() <= IDS_READ_INLINE
-            && names_ids_only(filter)
-            && !covers_are_charged(asked.len(), pk.keys.len());
+        let short = is_read_inline(pk, filter, asked.len());
         let done = if short { read() } else { kimmy_storage::blocking(read) };
         done?;
         return Ok(QueryStats {

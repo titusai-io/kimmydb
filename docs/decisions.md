@@ -35001,7 +35001,7 @@ What is over the memory of the member ended it. The figures there are from one w
 **Costs.**
 - A page of more than three eighths of what the store leaves is refused. Before, it ended the member. Large pages at one time are held to that together.
 - A client that reads less than some 70 KB in a second can lose a large page while others need the room. The connection takes the next pieces when it has sent the last ones, and with the buffer that Linux gives a socket by itself, up to 4 MB, 1.5 to 2 MB go by between. Clients that read 75 and 100 KB in a second after 60 MB at full speed kept a page of 160 MB while another asked for its room each second. One with 50 KB lost it, and kept it where it had read slowly from the start. One of HTTP/2 that opens the window of a request by more than 3 MB at a time has to read faster than 100 KB in a second, or to open it in smaller steps.
-- **Open:** the first MiB of each page is not counted, so a page of up to 1 MiB is not ended either, and many that nobody reads add up. One client that asked for 1,000 pages of 1 MB on two connections of HTTP/2, and read none, ended a member with 1 GiB. 0.75.0 came through that with 1,061 MB, because a connection could have 200 requests at one time there and can have 512 now (ADR-319). With more connections it should have the same limit, which was not measured.
+- **Open:** the first MiB of each page is not counted, so a page of up to 1 MiB is not ended either, and many that nobody reads add up. One client that asked for 1,000 pages of 1 MB on two connections of HTTP/2, and read none, ended a member with 1 GiB. 0.75.0 came through that with 1,061 MB, because a connection could have 200 requests at one time there and can have 512 now (ADR-319). With more connections it should have the same limit, which was not measured. Closed for 0.77.0 by [ADR-326](#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection).
 - A client that takes a piece of its page every 29 s keeps it, and its room.
 - The answers of aggregations are held in the same way, in an account of their own (ADR-269), and are not ended when they are not read. That is as it was. Where a page is one long text, as over MCP, its pieces are copies: the connection keeps the whole of a text for as long as it has a piece of it, and that would be room given to two. The answer of an aggregation over MCP is one long text too, and there the connection keeps all of it until the last pieces are sent, also after it stopped counting. That did not change either.
 - Slow readers of large pages can have the writes of the largest documents answered `503` until they have read, or have not read for 30 s. With 1 GiB of memory these are writes that take more than 126 MiB, such as a `$set` in a list of some 13,000 order lines or more.
@@ -35076,3 +35076,52 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 - A reader that is far behind on large documents makes more reads, a stream one for each 4 MiB, and a peer more windows, each in a transaction of its own.
 - The bound is on what is read ahead. A stream still has the event that it is sending, with its document, until the client has taken it.
 - A page of a snapshot is still up to 63 MiB, since it has been bounded by its bytes from the start.
+
+---
+
+## ADR-326 — What waits to be sent has a bound for each connection
+
+**Status:** accepted, for 0.77.0. Closes what [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers) left open: many pages that are each too small to be counted. Nothing changes in the store or the protocol.
+
+**The problem.** The first MiB of a page is not counted to the account of the pages, so that an ordinary page is answered whatever large ones hold. A connection of HTTP/2 may have 512 requests at one time since 0.76.0 ([ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member)), and the answer of each waits in memory until the client reads it. A client that asked for 1,000 pages of 1 MB on two connections and read none ended a member of 1 GiB within a second and a half. So did one that read 1,000 documents of 1 MB by their `_id`, which were counted nowhere.
+
+**Decision.** The bytes that wait to be sent have a bound, and the number of requests has none beside the 512.
+
+1. **An answer of more than 64 KiB counts from the moment it is there until it has been sent** or its client has left, as a page in ADR-322 does. That goes for `find` and for a document read by its `_id`. A page of more than 1 MiB is in the account of the pages and is not counted twice.
+2. **One connection may have an eighth of what the pages may take, and all together half of it**, beside that account:
+
+| Memory | The pages (ADR-322) | Waiting to be sent, all connections | One connection |
+|---|---:|---:|---:|
+| 1 GiB | 168 MiB | 84 MiB | 21 MiB |
+| 2 GiB | 552 MiB | 276 MiB | 69 MiB |
+| 4 GiB | 1,200 MiB | 600 MiB | 150 MiB |
+
+   With 16 GiB of memory a connection may have all of its 512 requests answered with pages of 1 MiB, and nothing waits.
+3. **A read past the bound waits before it does its work, and is not refused.** It goes on when enough was sent, in the order in which the reads came, and those whose own connection has no room are passed over. While it waits it holds neither documents nor one of the permits of the scans. It waits as long as its request may take, and is then answered as every request that takes too long is.
+4. **The bound is asked for with the permit of the scan in hand.** There are as many of those as processors, so no more pages than that are made past the bound, however many requests come at one time. A read by many `_id`s has no such permit. It takes the room of a page before it begins.
+5. **A small answer does not wait.** A read by a few `_id`s or by the key of an index is begun without room, and if its answer stays under 64 KiB it is sent. Only when it comes to more is it let go, and made again in its turn. So a client that leaves large pages unread on a connection still has its small reads answered there, and a member with every byte of the bound taken still answers them.
+6. **Who waits because all connections together have no room takes it from answers that nobody reads**, by the rule of ADR-322: those unread for 30 s, the oldest first, and only if that is enough. The log line and the metric are the same. For the bound of its own connection nothing is ended: the client has only to read.
+
+**Measured** with members of 1 GB without swap, their stores in a file system in memory that is not counted towards the limit, and a client that asks for 1,000 answers of 1 MB on two connections and reads none for 8 s:
+
+| 1,000 answers of 1 MB | 0.76.0 | Now, before and at the most |
+|---|---|---|
+| Pages of a scan | ended after 1.4 s | 129 to 197 MB |
+| Pages by one `_id` | ended after 1.5 s | 143 to 277 MB |
+| Pages by many `_id`s | ended after 0.8 s | 132 to 301 MB |
+| Single documents | ended after 1.1 s | 137 to 201 MB |
+| 2,000 pages of a scan on ten connections | not measured | 128 to 238 MB |
+
+One run each. Meanwhile 512 small reads at one time on another connection were all answered within 0.1 s, and a small read by `_id` on each of the connections with the unread answers was answered too. Then the client read, and got every answer whole; the member took 451 MB at the most.
+
+**Speed.** With 32 clients, both versions in turns, a request takes about the instructions that it took: a document by its `_id` 0.3 to 0.5 % more, a page of 20 or of 100 documents of 1 KB 0.3 to 1.1 % more, and one of 95 documents of 10 KB 0.4 to 0.7 % less. The times were taken on a busy machine and say no more than that. Of finds by `_id` the new version answered 1.0 % more in a second (medians of 20 rounds), where two copies of the old one differed by 1.5 %.
+
+**Rejected.** *Fewer requests on a connection where there is less memory*: that holds back 512 small requests for the sake of a client that reads no large ones, and on a small member it would undo ADR-319. *To count the first MiB of a page to the account of the pages*: an ordinary page would be refused with `413` or `503` because of what others hold, where it only has to wait. *To take room for each read before it begins*: nothing says how large an answer will be, and with the room of a page for each, small reads would wait for the number of others after all.
+
+**Tests.** `unsent.rs` has the order of those that wait, the bound of one connection beside that of all, a request that gives up before and after its turn, and an answer that is not read any more. `a_read_waits_while_its_connection_has_too_much_that_is_not_sent` compares the answer of each path with the one that it gives without waiting, and has the small reads beside them. `pages_that_are_not_read_have_a_bound_and_small_requests_go_past_them` does it over HTTP/2 with 512 requests at one time.
+
+**Costs.**
+- A client that stops reading 21 MiB of answers with 1 GiB of memory has its next large reads on that connection wait, up to the time of a request. One that wants the later answer before it reads the first ones waits for itself. Small reads by `_id` or by the key of an index go on. A small read that has to scan waits with the large ones.
+- Four connections that nobody reads can keep the others from pages of more than 64 KiB for up to 30 s, and longer if they are asked again. That is what the bound for all of them costs. Without it such connections ended the member.
+- A page between 64 KiB and 1 MiB can be ended now too when it has not been read for 30 s and others wait.
+- **Open:** the `find` tool of MCP is counted from 1 MiB on, as before, and so is not held by this bound. The document that `findAndModify` answers with is not counted either: it is a write, which would have to wait before it is made, or be made and then wait.

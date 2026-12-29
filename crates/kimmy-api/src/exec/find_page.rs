@@ -49,12 +49,21 @@ pub(super) struct Held<'m> {
     lease: RefCell<Option<Lease>>,
     /// The decoded documents of a sort, which are apart from the bytes.
     decoded: Cell<usize>,
+    /// Set where a page that has to be a small one was not ([`Self::small`]).
+    over: Option<&'m Cell<bool>>,
 }
 
 impl<'m> Held<'m> {
     pub(super) fn new(memory: &'m PageMemory) -> Self {
         let (bytes, charged, decoded) = Default::default();
-        Self { memory, bytes, charged, until: UNCOUNTED.into(), lease: None.into(), decoded }
+        let (until, lease, over) = (UNCOUNTED.into(), None.into(), None);
+        Self { memory, bytes, charged, until, lease, decoded, over }
+    }
+
+    /// For a page that is let go when it comes to more than one piece, because its connection has no
+    /// room for more than that ([`crate::unsent`]). It says so in `over`, and the error is nobody's.
+    pub(super) fn small(memory: &'m PageMemory, over: &'m Cell<bool>) -> Self {
+        Self { until: ANSWER_CHUNK_BYTES.into(), over: Some(over), ..Self::new(memory) }
     }
 
     #[inline]
@@ -64,6 +73,10 @@ impl<'m> Held<'m> {
     }
 
     fn charge(&self) -> kimmy_core::Result<()> {
+        if let Some(over) = self.over {
+            over.set(true);
+            return Err(Error::DeadlineExceeded);
+        }
         let (was, large) = (self.charged.get(), self.memory.large());
         let more = self.bytes.get() - was;
         self.is_charged();

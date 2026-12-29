@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **A member says for whom it waits before it drops the dead lives of documents that are made and deleted over and over ([ADR-321](docs/decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)).** `GET /v1/topology` names the nodes and the reason in `spentLivesWaitFor`, and the metric `kimmy_spent_lives_waits_for` counts them. Until now a node that was gone for good, and still counted, showed in nothing but the size of such documents.
 
+### Fixed
+
+- **Many answers that a client does not read do not end a member any more.** 1,000 pages of 1 MB, asked for on two HTTP/2 connections and not read, ended one with 1 GiB of memory, and so did 1,000 single documents of 1 MB. Answers of more than 64 KiB have a bound for each connection now, and one for all: 21 and 84 MiB with 1 GiB, 69 and 276 MiB with 2 GiB. A read past it waits before it does its work and is not refused, and small reads by `_id` or by the key of an index do not wait. **An answer of more than 64 KiB that its client has not read for 30 s can be ended** when others wait for the room. That was so for pages of more than 1 MiB only ([ADR-326](docs/decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
+
 ## 0.76.0 - 2026-12-29
 
 Many requests that could end a node are refused or bounded now, a write that could never be sent to the other members is refused, and a peer keeps up with a bulk load. What needs more memory than a member has is refused, and the bounds follow the memory of the member.

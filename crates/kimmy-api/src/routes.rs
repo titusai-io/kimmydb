@@ -1413,6 +1413,7 @@ struct GetDocQuery {
 async fn get_doc(
     State(state): State<SharedState>,
     auth: Auth,
+    client: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((db, coll, id)): Path<(String, String, String)>,
     QueryParams(q): QueryParams<GetDocQuery>,
 ) -> Result<Response, ApiError> {
@@ -1421,7 +1422,9 @@ async fn get_doc(
     // id pairs with a conditional write by id without a `find`. The body stays the document exactly
     // as stored — a version is not one of its fields (ADR-084). `Kimmy-Covers` answers `covers`,
     // one `true` or `false` per stamp asked, in order, from the same record as the body.
-    exec::get_doc_response(&state, &auth, &db, &coll, &id, q.covers.is_some(), &asked)
+    let client = client.map(|Extension(ConnectInfo(client))| client);
+    let covers = q.covers.is_some().then_some(&asked[..]);
+    exec::get_doc_response(&state, &auth, &db, &coll, &id, covers, client).await
 }
 
 #[derive(Deserialize, Default)]

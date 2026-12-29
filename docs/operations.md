@@ -612,7 +612,13 @@ them all of it (three eighths of what the store leaves of .., .. bytes)`. There 
 | 2 GiB | 578,813,952 | 434,110,464 |
 | 4 GiB | 1,258,291,200 | 943,718,400 |
 
-- **An ordinary page is not counted**: up to 1 MiB, which is the default page of 100 documents of 10 KB.
+- **An ordinary page is not counted there**: up to 1 MiB, which is the default page of 100 documents of 10 KB.
+- **What waits to be sent has its own bound, for each connection and for all**: an eighth of the figure for the pages, and half of it. With
+  1 GiB of memory these are 21 and 84 MiB, with 2 GiB 69 and 276. Answers of more than 64 KiB to a `find` or to a read of one document count
+  until they have been sent, and those over 1 MiB in the account above instead. **A read past the bound is not refused. It waits before it does
+  its work**, for as long as a request may take. Small reads by `_id` or by the key of an index go past it. A client that has many large answers
+  under way on one HTTP/2 connection and does not read them holds up itself, so read them as they come, or take fewer at one time
+  ([ADR-326](decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
 - **`413 answer_too_large`** that names `the page of documents` is for one page over the limit. A smaller `limit` with `nextCursor`
   reads the same documents, and a `projection` leaves out what is not needed. A sort that no index serves holds the documents that `skip`
   passes over as well. The `find` tool of MCP writes each page more than once, and what it makes of a page is counted.
@@ -620,7 +626,8 @@ them all of it (three eighths of what the store leaves of .., .. bytes)`. There 
   write. Large pages that clients read slowly are the usual cause.
 - **A page that its client has not read for 30 s gives its room to who needs it.** The log has a line at `WARN` for each, `a page of documents
   that its client did not read any more was ended`, with `client`, `bytes` and `unread_secs`. The client sees a connection that ends in the
-  middle of the answer. If nobody needs the room, no page is ended.
+  middle of the answer. If nobody needs the room, no page is ended. Answers of more than 64 KiB are ended in the same way when others
+  wait because all connections together have no room to send.
 - **The 30 s are fixed, and are not `server.request_timeout_secs`**: with a shorter time, clients that do read would lose their pages. The
   member sees only when the connection takes more, and up to 2 MB go by between. For a client that slows down after a fast beginning the 30 s
   come to some 70 KB in a second. One that reads 100 KB in a second does not lose its page.
@@ -2066,7 +2073,7 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_request_body_memory_held_bytes` | The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them (a gauge, 0 when there are only small ones). It is at most the figure in the startup log. On the OTLP bridge, `kimmy.request.body_memory_held_bytes` |
 | `kimmy_page_memory_refusals_total` | Requests this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because large pages of documents, or updates of very large documents, had the memory that theirs takes ([Memory of pages of documents](#memory-of-pages-of-documents)). A refused update wrote nothing. A rise is clients that read large pages slowly, or many of them at one time. On the OTLP bridge, `kimmy.page.memory_refusals` |
 | `kimmy_page_memory_held_bytes` | The memory held for the pages of documents that are written or sent now, and for the updates of very large documents (a gauge, 0 when there are only pages of up to 1 MiB). It is at most the figure in the startup log. One that stays high is a client that does not read its page. On the OTLP bridge, `kimmy.page.memory_held_bytes` |
-| `kimmy_page_memory_taken_back_total` | Pages of documents that were ended before their end, because their clients had not read for 30 s and another request needed the memory. Each has a line at `WARN` with the address of the client. On the OTLP bridge, `kimmy.page.memory_taken_back` |
+| `kimmy_page_memory_taken_back_total` | Pages of documents that were ended before their end, because their clients had not read for 30 s and another request needed the memory, those of 64 KiB to 1 MiB among them. Each has a line at `WARN` with the address of the client. On the OTLP bridge, `kimmy.page.memory_taken_back` |
 | `kimmy_ownership_peers{state}` | Live peers as **this member** sees them by the block each last sent on the replication contact ([ADR-201](decisions.md)): `eligible`, `ineligible_catching_up` (the catching-up marker is set; no class overrides it), `ineligible_yielding` (at least one class given up), `unknown` (no block yet: an older version, or not yet heard; after a member comes up or restarts, or this member rejoins, about one contact, since each side asks the other for its block at once, at most once per member per sync interval, and at the interval's end for one that came within it, [ADR-247](decisions.md)) and `stale` (a block past its lease, which keeps saying what it last said: not hearing from a member is not evidence that it recovered). Every state is always present. Views differ while blocks converge, so compare members after a lease, never a single scrape. The lease is `ceil(peers / cluster.fanout) + 2` sync intervals. On the OTLP bridge, `kimmy.ownership.peers.<state>` |
 | `kimmy_yield_unconfirmed_peers{class}` | Live peers that have not confirmed this member's yield of `class` (`ttl`, `webhooks`, `embeddings`, `summaries`): those that do not echo the block back and those whose echo is below the generation that set the bit. A member that yields a class keeps owning it until every live peer has echoed the block that says so and its live set has held still for a lease, so a peer that never does keeps it owning; alert on a value that stays above 0. 0 while no class yields. On the OTLP bridge, `kimmy.yield.unconfirmed_peers.<class>` |
 | `kimmy_owner_class_state{class,state,cause}` | How this member's own class of owned work stands, one-hot over `ok`, `idle`, `suspect` and `stalled`; only the `stalled` series carries a `cause` (`local`, `runtime`, `probation`). The state last decided, so read it beside `kimmy_task_progress_age_seconds{task="yield_evaluator"}`. On the OTLP bridge, `kimmy.owner.class_state.<class>.<state>` and `.stalled.<cause>` ([ADR-213](decisions.md)) |

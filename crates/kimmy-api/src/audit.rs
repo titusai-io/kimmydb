@@ -548,15 +548,11 @@ mod tests {
             let err = tracing::subscriber::with_default(subscriber, || {
                 let previous = mode();
                 set_mode(AuditMode::All);
-                let out = crate::exec::get_doc_response(
-                    &state,
-                    &auth,
-                    "shop",
-                    coll,
-                    &huge_id,
-                    false,
-                    &[],
+                let read = crate::exec::get_doc_response(
+                    &state, &auth, "shop", coll, &huge_id, None, None,
                 );
+                let out =
+                    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(read);
                 set_mode(previous);
                 out.unwrap_err()
             });

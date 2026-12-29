@@ -1,5 +1,5 @@
-//! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319), and
-//! the answer of one whose client does not read it (ADR-322).
+//! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319), the
+//! answer of one whose client does not read it (ADR-322), and many of those (ADR-326).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -300,4 +300,47 @@ async fn a_page_that_is_not_read_is_reset_and_does_not_end() {
     assert_eq!((next.ended, next.reset), (true, None));
     let page: serde_json::Value = serde_json::from_slice(&next.answer).unwrap();
     assert_eq!(page["count"], 20);
+}
+
+/// A client that asks for many pages at one time and reads none gets as many made as may wait on its
+/// connection. The others are not refused: they are made when it reads. As many small requests as a
+/// connection may have beside them are answered meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_that_are_not_read_have_a_bound_and_small_requests_go_past_them() {
+    const PAGES: usize = 60;
+    let (state, addr, token, _dir) = node().await;
+    // One connection may have 1 MiB that waits to be sent.
+    state.set_page_memory(8 << 20, 0);
+    let coll = state.engine.create_collection("app", "c").unwrap();
+    let docs = (0..5).map(|i| bson::doc! { "_id": i, "s": "x".repeat(100_000) });
+    let small = (5..1_000).map(|i| bson::doc! { "_id": i });
+    state.engine.insert_many(&coll, docs.chain(small).collect()).unwrap();
+
+    let mut client = Client::connect(addr, token).await;
+    // It takes all that comes on the connection, and of one answer what its window has at first.
+    client.frame(8, 0, 0, &(1u32 << 30).to_be_bytes()).await;
+    for _ in 0..PAGES {
+        client.post(FIND, r#"{"limit":5}"#.into()).await;
+    }
+    client.send_what_may_go().await;
+    let first = client.requests.len();
+    let more = client.most_at_once as usize - PAGES;
+    assert!(more > 400);
+    for i in 0..more {
+        client.post(FIND, format!(r#"{{"filter":{{"_id":{}}}}}"#, 5 + i)).await;
+    }
+    assert_eq!(client.answers(first..first + more).await, vec![true; more]);
+    let begun = client.requests[..PAGES].iter().filter(|of| of.ok).count();
+    // Three of half a megabyte are over the bound, with one more for each read at work.
+    let at_work = std::thread::available_parallelism().map_or(4, usize::from).max(2);
+    assert!((3..=3 + at_work).contains(&begun), "{begun} pages were made");
+
+    for page in 0..PAGES as u32 {
+        client.frame(8, 0, page * 2 + 1, &(1u32 << 20).to_be_bytes()).await;
+    }
+    assert_eq!(client.answers(0..PAGES).await, [true; PAGES]);
+    let whole = |of: &Exchange| {
+        serde_json::from_slice::<serde_json::Value>(&of.answer).unwrap()["count"] == 5
+    };
+    assert!(client.requests[..PAGES].iter().all(whole));
 }
