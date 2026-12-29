@@ -557,9 +557,10 @@ read holds nothing of what is written meanwhile
 
 **What a stream holds** is the event that it sends and what it has read ahead: at
 most 1,024 entries, and no more than 4 MiB of documents and the entry that
-passes it. All streams of a member together read ahead no more than about an
-eighth of the memory that the store leaves (56 MiB with 1 GB), and with more
-streams than that each reads less.
+passes it. All streams of a member that read at the same time read ahead about
+an eighth of the memory that the store leaves (56 MiB with 1 GB), and with more
+streams than that each reads less. A stream whose client does not read keeps the
+batch that it has, also when more streams are opened after it.
 
 ```mermaid
 graph TB

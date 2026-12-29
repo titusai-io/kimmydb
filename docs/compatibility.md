@@ -118,7 +118,10 @@ does not have.
 ## A cluster is one version
 
 Cluster protocol 2 makes a member refuse a peer of another release at the
-handshake, so every member of a cluster answers `/v1/version` alike. A request
+handshake, so every member of a cluster answers `/v1/version` alike. **0.75.0 and 0.76.0 are the
+exception**: both speak protocol 8 and keep storage schema 19, and they replicate with each
+other, so that a cluster can be upgraded one member after the other
+([Operations](operations.md#upgrades)). A request
 that uses a field a node does not know is refused with `422` and `bad_request`,
 as every request body rejects unknown fields ([ADR-121](decisions.md)); a query
 string is held to the same rule at `400` ([ADR-124](decisions.md)).
