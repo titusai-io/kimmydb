@@ -563,8 +563,11 @@ A shorter retention for the collection makes it smaller too, but it is also how 
 
 **In a cluster the members do this once all of them can,** and until then the state also keeps the lives that have ended, as
 0.75.0 does, and grows with the square of the rounds: 2 MB after 600. The members agree on it by what each says in its contacts
-with the others. Each logs a line when its answer changes: `every member can drop the spent lives of merge states: this one drops
-them now`, or `a member runs a build before 0.76.0, which cannot drop the spent lives of merge states: this one keeps them too`.
+with the others. Each logs a line when its answer changes, and when it starts with the answer that it drops them: `every member can drop the
+spent lives of merge states: this one drops them now`, or `a member runs a build before 0.76.0, which cannot drop the spent lives of
+merge states: this one keeps them too`. One that has only heard of such a member from another writes `a member says that another one runs a
+build before 0.76.0, …`; when the last member has been upgraded, that line can appear for a moment, with the first one right after it. A node with
+`cluster.enabled = false` drops them from its start and logs nothing.
 Once they drop them, a member that stops, starts, joins, or comes with an empty store or a restored one changes nothing. They keep them
 
 - while a member runs 0.75.0, also one that is down or was taken away for good. **After such a member is removed for good,** take its
@@ -579,12 +582,12 @@ Once they drop them, a member that stops, starts, joins, or comes with an empty 
 
 **Set `cluster.expected_members` before the upgrade.** The members find out for themselves who is missing from the writes they hold. They
 cannot know of a member that is down, that no seed names (a DNS name does not list it), and that wrote nothing within the retention, or
-never. If it comes back on 0.75.0 after the others began to drop the lives, they stop when they meet it, with a finding of the digest as
+never, or whose writes had not reached any other member. If it comes back on 0.75.0 after the others began to drop the lives, they stop when they meet it, with a finding of the digest as
 below.
 
-Where two members are both up and can never reach each other, one of them can drop the lives and the other keep them, for as long as a
-member of 0.75.0 runs that only one of them hears of: the digest finds such documents different until the last member is upgraded, and no
-document is lost.
+Where two members are both up and can never reach each other, one of them can drop the lives and the other keep them, for as long as only
+one of them has heard from a member of 0.75.0, also when that one is down since. The digest finds such documents different until that member is
+upgraded, or, while it is down, the one that has heard from it is restarted. No document is lost.
 
 ### Refused at startup
 
@@ -3691,13 +3694,16 @@ for one to seven seconds. The repair follows at once: `a divergence repair ended
 is 0 again. `kimmy_sync_digest_repairs_total{outcome="applied"}` rises by as many, and `kimmy_sync_digest_repair_rows_total{result="applied"}` by
 the documents, 5 to 120 in our runs. Do not let a member go back and forth more than once in an hour: more than three findings that come back in an
 hour stop the repair of the collection ([the cut digest](#the-cut-digest)).
+**After all members went back and are upgraded a second time,** a member can start with the answer of the first time, that it drops the lives. It
+keeps them again when the first member of 0.75.0 reaches it, and then one such finding for each other member is possible once more.
 **It is not harmless** when the repair does not end with `applied`, when `a divergence repair did not clear the finding` or
 `a divergence recurs after repair` follows, or when the finding comes back while no member changes its version: then read
 [the cut digest](#the-cut-digest). If the finding stays after a member went back, the collection can have more documents than
 `cluster.repair_max_documents` lets a repair go through, and the next write of each document settles it.
 
 **Do not run `kimmyd restore --until` of 0.75.0 once a member of 0.76.0 has logged that it drops the spent lives,** on no member and with no
-backup, for as long as `storage.tombstone_retention_secs` after that. Use the `kimmyd` of 0.76.0 for it. The rewind of 0.75.0 does not know the
+backup, until `storage.tombstone_retention_secs` have passed since the last one that dropped them was stopped or logged that it keeps them too.
+The same holds for the store of a node with `cluster.enabled = false` that ran on 0.76.0. Use the `kimmyd` of 0.76.0 for it. The rewind of 0.75.0 does not know the
 shorter states: it can take away a document that stood at the target, and then says `1 removed` and ends with exit code 0. The member then differs from the
 others, and the repair of the digest does not bring the document back in every case. This is so for each member of 0.75.0 that was in contact
 with one that drops them, not only for one that went back. Everything else of 0.75.0 reads the shorter states, also from a backup of 0.76.0.

@@ -207,13 +207,18 @@ impl Members {
         }
         engine.drop_spent_lives(!open);
         agreement.changed.notify_one();
-        if open {
+        if !open {
+            info!("every member can drop the spent lives of merge states: this one drops them now");
+        } else if now == SpentLives::Old {
             info!(
                 "a member runs a build before 0.76.0, which cannot drop the spent lives of merge states: this one keeps \
                  them too"
             );
         } else {
-            info!("every member can drop the spent lives of merge states: this one drops them now");
+            info!(
+                "a member says that another one runs a build before 0.76.0, which cannot drop the spent lives of merge \
+                 states: this one keeps them too"
+            );
         }
     }
 }
@@ -265,7 +270,8 @@ impl Drop for Gate {
 }
 
 /// Follow the others from now, beginning with the answer the store has, and with who is in its version vector: one read of
-/// it, as each answer to a peer makes.
+/// it, as each answer to a peer makes. A member that begins with *open* says so in the words of one that opens: after them
+/// a rewind by a build before 0.76.0 can take a document away, and operations.md tells the operator to look for them.
 pub(crate) fn begin(engine: &Arc<Engine>, members: &Members, expected_members: Option<usize>) {
     let agreement = members.agreement();
     let word = if engine.drops_spent_lives() { SpentLives::Open } else { SpentLives::Undecided };
@@ -282,7 +288,11 @@ pub(crate) fn begin(engine: &Arc<Engine>, members: &Members, expected_members: O
     // Once: a loop that is started again in this process has the same engine.
     let started =
         Started { engine: Arc::downgrade(engine), store_read: vector.is_ok(), expected_members };
-    let _ = agreement.started.set(started);
+    if agreement.started.set(started).is_ok() && word == SpentLives::Open {
+        info!(
+            "every member can drop the spent lives of merge states: this one drops them now, as its store says"
+        );
+    }
     members.weigh_spent_lives(None);
 }
 

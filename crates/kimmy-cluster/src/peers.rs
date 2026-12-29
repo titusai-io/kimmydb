@@ -6091,7 +6091,7 @@ mod tests {
 /// module's tests, so a callsite first hit by another test thread is not cached
 /// as unwanted.
 #[cfg(test)]
-mod fold_logs {
+pub(crate) mod fold_logs {
     use std::cell::RefCell;
     use std::io::Write;
     use std::sync::Once;
@@ -6119,7 +6119,7 @@ mod fold_logs {
 
     /// What `body` logs on this thread: one global subscriber, so a callsite
     /// first hit by another test thread is not cached as unwanted.
-    pub(super) fn logs_of(body: impl FnOnce()) -> String {
+    pub(crate) fn logs_of(body: impl FnOnce()) -> String {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             let subscriber =

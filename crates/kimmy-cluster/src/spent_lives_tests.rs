@@ -6,6 +6,7 @@ use super::SpentLives::{Old, Open, Undecided};
 use super::*;
 use crate::discovery::SeedSource;
 use crate::facts::{Facts, next_decoded_seq};
+use crate::peers::fold_logs::logs_of;
 use kimmy_core::{Epoch, Hlc, Origin};
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -744,6 +745,46 @@ fn an_old_that_is_heard_is_not_passed_on() {
     lab.contact(3, 1);
     lab.contact(3, 2);
     lab.all_are_after_meeting(true, "all have its new word");
+}
+
+/// operations.md forbids a rewind by a build before 0.76.0 from the time that a member logs that it drops the lives. So
+/// each time that a member begins to is in its log, also where it starts with that answer.
+#[test]
+fn a_member_logs_each_time_that_it_begins_to_drop_them_and_each_time_that_it_stops() {
+    let drops = "every member can drop the spent lives of merge states: this one drops them now";
+    let keeps = "runs a build before 0.76.0, which cannot drop the spent lives of merge states: this one keeps them too";
+    let mut lab = Lab::of_older(3);
+    let mut said = |what: &str, step: &mut dyn FnMut(&mut Lab)| {
+        let logs = logs_of(|| step(&mut lab));
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("spent lives")).count(),
+            logs.matches(what).count(),
+            "{logs}"
+        );
+        logs.matches(what).count()
+    };
+    assert_eq!(
+        said(drops, &mut |lab| (0..3).for_each(|i| lab.start(i))),
+        0,
+        "none has met another"
+    );
+    assert_eq!(said(drops, &mut Lab::all_meet), 3);
+    assert_eq!(said(drops, &mut |lab| lab.restart(0)), 1, "its store says so");
+    assert_eq!(said(drops, &mut Lab::all_meet), 0, "nothing changes");
+    let met = said(&format!("a member {keeps}"), &mut |lab| {
+        lab.downgrade(2);
+        lab.contact(2, 0);
+    });
+    assert_eq!(met, 1);
+    let heard =
+        said(&format!("a member says that another one {keeps}"), &mut |lab| lab.contact(0, 1));
+    assert_eq!(heard, 1);
+    assert_eq!(said(drops, &mut |lab| lab.restart(1)), 0, "it starts with no");
+    assert_eq!(
+        said(drops, &mut |lab| lab.start(2)),
+        1,
+        "a second upgrade: its store still says so"
+    );
 }
 
 /// A member of an older build that is taken away for good counts until the others are started without it, its address no
