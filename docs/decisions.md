@@ -34573,7 +34573,9 @@ An ordinary update of a small document takes the same time over HTTP. The part t
    leaves, and to two and a half times if the update adds no field and no element, so that a document that grew as far as it may can
    still be changed. The rest is for what else is in memory meanwhile: the other requests and their answers, and
    what the allocator has not given back yet. With all of it given to the update, a member of 1 GB was ended by four `$set` at
-   once, sent again and again. It is asked before the copy is made, and again for what the update leaves. A replacement makes no copy. A `$merge` that merges into a stored document has the same two copies and is held to the same. An insert, a replace
+   once, sent again and again. It is asked before the copy is made, and again for what the update leaves. A replacement makes no copy. The answer of a
+   `find_and_modify` of a long document is made in the writer's turn, as the text that is sent, of the one image that it returns, so the next write
+   does not have those images beside its own. A `$merge` that merges into a stored document has the same two copies and is held to the same. An insert, a replace
    and a delete are not: they have one of the document that is stored and none to change.
 
 **Why a refusal and not to wait for memory.** Writes have the writer one after the other, so there is one state at a time and waiting would not make it smaller: the same write would take the same memory later. `503` would have the client send it for ever. It is the document that is too large for the member, and `413` says so and what helps.

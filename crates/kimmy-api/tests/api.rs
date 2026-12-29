@@ -3690,6 +3690,60 @@ async fn a_replacement_answers_alike_through_every_door() {
     }
 }
 
+/// A `find_and_modify` of a long document makes its answer before it is committed. It is the answer that a short one gets.
+#[tokio::test]
+async fn a_find_and_modify_of_a_long_document_answers_as_of_a_short_one() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for policy in ["field", "document"] {
+        let made = json!({ "name": policy, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+        let coll = format!("/v1/db/shop/coll/{policy}");
+        let index = json!({ "keys": { "l.x": 1 } });
+        server.post(&format!("{coll}/indexes"), Some(&token), index).await;
+        let answers = async |text: &str| {
+            let was = json!({ "_id": "k", "t": text, "l": [{ "x": 1 }, { "x": 2 }], "y": 0 });
+            let mut answers = Vec::new();
+            for (filter, change) in [
+                (json!({ "_id": "k", "l.x": 2 }), json!({ "update": { "$inc": { "y": 1 } } })),
+                (json!({ "l.x": { "$gt": 1 } }), json!({ "update": { "$set": { "y": 0 } } })),
+                (json!({ "l.x": 2 }), json!({ "update": { "$set": { "t": text.repeat(2) } } })),
+                (json!({ "l.x": 2 }), json!({ "update": { "y": 1 } })),
+                (json!({ "l.x": 2 }), json!({ "remove": true })),
+            ] {
+                for image in ["before", "after"] {
+                    for shape in [json!({}), json!({ "l.$": 1 }), json!({ "t": 0, "_id": 0 })] {
+                        let path = format!("{coll}/docs/k?upsert=true");
+                        let put = server.put(&path, Some(&token), was.clone()).await;
+                        assert_eq!(put.status, 200, "{:?}", put.body);
+                        let mut request = change.clone();
+                        request["filter"] = filter.clone();
+                        request["returnDocument"] = json!(image);
+                        request["projection"] = shape;
+                        let res = server
+                            .post(&format!("{coll}/find_and_modify"), Some(&token), request)
+                            .await;
+                        let mut body = res.body;
+                        let stands = body["modified"] == 1 && change["remove"] != true;
+                        assert_eq!(body["stamp"].is_string(), stands, "{body}");
+                        for version in ["stamp", "etag"] {
+                            body.as_object_mut().unwrap().remove(version);
+                        }
+                        answers.push(format!("{} {body}", res.status));
+                    }
+                }
+            }
+            answers
+        };
+        let (short, long) = ("ab", "ab".repeat(50_000));
+        let of_short = answers(short).await;
+        assert!(of_short[0].contains(r#"200 {"document":{"_id":"k","t":"ab""#), "{}", of_short[0]);
+        let of_long: Vec<String> =
+            answers(&long).await.iter().map(|answer| answer.replace(&long, short)).collect();
+        assert_eq!(of_long, of_short, "{policy}");
+    }
+}
+
 /// `modified` counts changes to documents that were there. A document an
 /// upsert creates is `upserted`, and `modified: 0`, on every route.
 #[tokio::test]

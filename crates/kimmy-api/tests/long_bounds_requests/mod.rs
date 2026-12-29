@@ -42,11 +42,15 @@ pub enum Ask {
 pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value) -> Value {
     let filter = Some(filter.clone());
     let update = json!({ "$inc": { "n": 1 } });
-    let modify = |sort| FindAndModifySpec {
-        filter: filter.clone(),
-        update: Some(update.clone()),
-        sort,
-        ..Default::default()
+    let found_and_modified = |sort| {
+        let spec = FindAndModifySpec {
+            filter: filter.clone(),
+            update: Some(update.clone()),
+            sort,
+            ..Default::default()
+        };
+        exec::find_and_modify(state, &root(), "app", coll, spec)
+            .map(|answer| serde_json::from_str(&answer).unwrap())
     };
     match what {
         Ask::Find => {
@@ -57,11 +61,8 @@ pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value
             let params = WriteParams { filter, multi, ..Default::default() };
             exec::update(state, &root(), "app", coll, &update, params)
         }
-        Ask::FindAndModify => exec::find_and_modify(state, &root(), "app", coll, modify(None)),
-        Ask::FindAndModifySorted => {
-            let sort = json!({ "b": 1, "_id": -1 });
-            exec::find_and_modify(state, &root(), "app", coll, modify(Some(sort)))
-        }
+        Ask::FindAndModify => found_and_modified(None),
+        Ask::FindAndModifySorted => found_and_modified(Some(json!({ "b": 1, "_id": -1 }))),
         Ask::Delete { multi } => {
             let params = WriteParams { filter, multi, ..Default::default() };
             exec::delete(state, &root(), "app", coll, params)

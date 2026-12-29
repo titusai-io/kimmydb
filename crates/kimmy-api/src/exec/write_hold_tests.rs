@@ -19,6 +19,18 @@ use super::*;
 use crate::error::{ErrorCode, Retry};
 use crate::limits::AggregateMemory;
 
+/// The answer of [`super::find_and_modify`], read again.
+fn find_and_modify(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    spec: FindAndModifySpec,
+) -> Result<Value, ApiError> {
+    let answer = super::find_and_modify(state, auth, db, coll, spec)?;
+    Ok(serde_json::from_str(&answer).unwrap())
+}
+
 /// The keys a write may gather without asking the pool.
 const FREE: usize = kimmy_storage::MAX_CHUNK_DOCS;
 
