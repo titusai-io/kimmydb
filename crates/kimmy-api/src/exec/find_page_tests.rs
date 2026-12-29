@@ -363,6 +363,21 @@ fn a_document_that_is_refused_is_not_written_to_its_end() {
     }
 }
 
+/// Of the documents that are written as they are stored, the small ones are written apart from the
+/// large ones, and both count.
+#[test]
+fn small_documents_count_beside_a_large_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |i: i32| "x".repeat(if i == 10 { UNCOUNTED } else { 100 });
+    let docs: Vec<Document> = (0..20).map(|i| doc! { "_id": i, "t": 1, "s": text(i) }).collect();
+    let all: usize = docs.iter().map(|doc| text_of(doc).len()).sum();
+    let (state, _) = stored(&dir, &docs);
+    let one_key = json!({ "filter": { "t": 1 } });
+    let (_, held) = sent(&with_pages(&state, all), &one_key).unwrap();
+    assert_eq!(held, all);
+    assert!(sent(&with_pages(&state, all - 1), &one_key).is_err());
+}
+
 #[test]
 fn an_ordinary_page_asks_the_account_for_nothing() {
     let dir = tempfile::tempdir().unwrap();
