@@ -35,8 +35,10 @@ fn numbers(n: usize) -> Document {
 
 /// The bytes that the last write's state and document take in its oplog entry, as it is sent.
 fn last_sent(e: &Engine) -> usize {
-    let entries = e.entries_for_peer(kimmy_core::Hlc::ZERO, 10_000, crate::WalkScope::Request);
-    let last = entries.unwrap().entries.pop().unwrap();
+    // The whole log: a window for a peer ends by its bytes before the last of several large entries.
+    let entries = e.read_oplog_from(kimmy_core::Hlc::ZERO, usize::MAX, crate::WalkScope::Request);
+    let last = entries.unwrap().pop().unwrap();
+    assert!(last.kind.is_document(), "{:?}", last.kind);
     last.body.map_or(0, |b| b.len()) + last.meta.map_or(0, |m| m.len())
 }
 

@@ -72,8 +72,9 @@ impl Node {
         last.body.map_or(0, |b| b.len()) + last.meta.map_or(0, |m| m.len())
     }
 
+    /// The whole log: a window for a peer ends by its bytes before the last of several large entries.
     fn entries(&self) -> Vec<OplogEntry> {
-        self.engine.entries_for_peer(Hlc::ZERO, 5_000, WalkScope::Background).unwrap().entries
+        self.engine.read_oplog_from(Hlc::ZERO, usize::MAX, WalkScope::Background).unwrap()
     }
 }
 
@@ -201,9 +202,12 @@ async fn two_writes_joined_above_the_limit_are_kept_and_hold_up_only_a_snapshot(
     a.engine.insert(&c, doc! { "_id": 2i64 }).unwrap();
     pull(&b, &a).await.unwrap();
     assert!(b.holds("big", 2));
-    // A new member has it by the entries of the two writes.
+    // A new member has it by the entries of the two writes, each large enough to end a window.
     let by_entries = node().await;
-    pull(&by_entries, &a).await.unwrap();
+    while !by_entries.holds("big", 2) {
+        let brought = pull(&by_entries, &a).await.unwrap();
+        assert!(brought.applied > 0, "{brought:?}");
+    }
     assert!(equal(&by_entries, &a, c.id).await);
     assert_eq!(a.engine.unsendable(), 0);
 

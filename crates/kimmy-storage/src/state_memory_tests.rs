@@ -280,8 +280,10 @@ fn the_quick_look_is_never_under_the_count_and_what_is_let_in_can_be_written() {
         // Written again by a second write, so that each field has a stamp and a place of its own.
         document.insert("more", 1);
         e.replace(&c, &DocId::Int64(id), document.clone(), false).unwrap();
-        let entries = e.entries_for_peer(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
-        let state = entries.unwrap().entries.pop().unwrap().meta.unwrap();
+        let entries = e.read_oplog_from(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
+        let last = entries.unwrap().pop().unwrap();
+        assert_eq!(last.doc_id, Some(DocId::Int64(id)));
+        let state = last.meta.unwrap();
         let body = bson::serialize_to_vec(&document).unwrap().len();
         let before = Before { state: &state, document: Some(&document), body };
         let (again, grows) = takes(before, &document, body).unwrap();

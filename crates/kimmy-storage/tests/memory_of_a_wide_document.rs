@@ -173,8 +173,8 @@ fn a_write_takes_what_it_is_said_to_and_the_rest_takes_little() {
 
         // A peer that takes the document in, one that joins a write into it, and a look at it.
         let peer = open(dir.path(), "b.redb");
-        let entries = || e.entries_for_peer(kimmy_core::Hlc::ZERO, 100, WalkScope::Request);
-        let mut entries = entries().unwrap().entries;
+        let entries = e.read_oplog_from(kimmy_core::Hlc::ZERO, 100, WalkScope::Request);
+        let mut entries = entries.unwrap();
         let last = entries.pop().unwrap();
         peer.apply_batch(&entries).unwrap();
         let (join, _) = peak_of(|| peer.apply_batch(std::slice::from_ref(&last)).unwrap());

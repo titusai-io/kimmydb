@@ -2074,7 +2074,7 @@ pub(crate) enum KeyWalkFallback {
 }
 
 /// Where a window is full: at so many entries, or with the entry with which their documents and merge states come to so
-/// many bytes. It holds one entry at the least, however large that is, and one past where it began.
+/// many bytes. It holds one entry at the least, however large that is, and one two stamps past where it began.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowRoom {
     pub entries: usize,
@@ -2088,11 +2088,15 @@ impl From<usize> for WindowRoom {
 }
 
 impl WindowRoom {
-    /// Whether a window that began at `from` ends with the last entry it was given, with `held` bytes in it. A reader
-    /// that names the last stamp it has is given the entries of that stamp again. These alone never end a window by their
-    /// bytes: its reader would come no further.
+    /// Whether a window that began at `from` ends with the last entry it was given, with `held` bytes in it.
+    ///
+    /// The bytes end it only above the stamp after `from`, the floor that the budget of a serve walk has (ADR-194), and
+    /// for the same reason. The end raises its reader's place for each member that sorts after the member of the last
+    /// entry only to the stamp before it ([`crate::coverage_up_to`]). One stamp above `from` that is `from` itself, where
+    /// the next window would begin again, with the same entries.
     fn is_full(self, from: Hlc, window: &OplogWindow, held: usize) -> bool {
-        window.entries.len() >= self.entries || (held >= self.bytes && window.scanned_to > from)
+        window.entries.len() >= self.entries
+            || (held >= self.bytes && window.scanned_to > from.successor())
     }
 }
 
@@ -5011,6 +5015,8 @@ mod tests {
         for id in 0..9 {
             let text = if (3..6).contains(&id) { large.as_str() } else { "" };
             engine.insert(&coll, doc! { "_id": id, "text": text }).unwrap();
+            // No two of them at stamps that follow each other: see the next test.
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let room = WindowRoom { entries: 100, bytes: 20_000 };
         let (mut from, mut given, mut windows) = (Hlc::ZERO, Vec::new(), Vec::new());
@@ -5036,6 +5042,30 @@ mod tests {
         }
         assert_eq!(given, (0..9).map(kimmy_core::DocId::Int64).collect::<Vec<_>>());
         assert_eq!(windows, [4, 2, 2, 2, 3], "each begins with the last of the one before");
+    }
+
+    /// The bytes end a window two stamps above where it began, and no sooner: whose place is raised only to the stamp before
+    /// the end would stay where it was. The number of entries ends it anywhere, as before.
+    #[test]
+    fn a_window_ends_by_its_bytes_two_stamps_above_where_it_began() {
+        let (engine, coll, _dir) = setup();
+        engine.insert_many(&coll, (0..7).map(|id| doc! { "_id": id }).collect()).unwrap();
+        let read = |from: Hlc, room: WindowRoom| {
+            let scope = WalkScope::Background;
+            let dropped = |entry: &OplogEntry| !entry.kind.is_document();
+            engine
+                .entries_for_delivery_passing(from, room, scope, |_| false, dropped, |_| true)
+                .unwrap()
+        };
+        let all: Vec<Hlc> =
+            read(Hlc::ZERO, 100.into()).entries.iter().map(|e| e.stamp.hlc).collect();
+        assert!(all.windows(2).all(|two| two[1] == two[0].successor()), "premise: {all:?}");
+        for (nth, from) in all.iter().enumerate() {
+            let window = read(*from, WindowRoom { entries: 100, bytes: 1 });
+            assert_eq!(window.entries.len(), 3.min(all.len() - nth), "{nth}");
+            assert_eq!(window.exhausted, nth > all.len() - 3, "{nth}");
+            assert_eq!(read(*from, WindowRoom { entries: 1, bytes: 1 }).entries.len(), 1, "{nth}");
+        }
     }
 
     /// What is read to be counted comes without the documents.

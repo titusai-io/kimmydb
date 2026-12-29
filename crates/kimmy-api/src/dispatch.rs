@@ -4878,7 +4878,9 @@ async fn dispatch_round_owned(
                 //
                 // **The document of a change is held where [`assemble`] needs it**: for a receiver that keeps a token, for
                 // a filter on more than the `_id`, and for a dead letter. What the subscription does not take is counted
-                // without it. An entry of vectors is scored from what it holds, and a lost write is in no other place.
+                // without it, and so is what its place covers, as the entry that the window begins with: were its bytes
+                // counted, a large one would end each window right behind it. An entry of vectors is scored from what it
+                // holds, and a lost write is in no other place.
                 let shows = job.keeps_token
                     || job.dead_letter_collection.is_some()
                     || job.filter.as_ref().is_some_and(|filter| !filter.reads_only_id());
@@ -4895,7 +4897,9 @@ async fn dispatch_round_owned(
                     |entry| {
                         !entry.kind.is_document()
                             || shadow_id == Some(entry.collection)
-                            || (shows && taken(entry))
+                            || (shows
+                                && taken(entry)
+                                && progress.get(entry.stamp.origin()) < entry.stamp.hlc)
                     },
                 );
                 let window = match read {
@@ -16785,6 +16789,80 @@ pub(crate) mod tests {
             assert!(rest.is_sorted_by(|a, b| a.0 >= b.0), "{id}: {of:?}");
             // Documents of two collections alternate, and of `clicks` it holds none.
             assert!(of[0].0 > 2 * (WINDOW_BYTES / one), "{id}: {of:?}");
+        }
+    }
+
+    /// The end of a window is a stamp of one member, and raises the place of each member that sorts after it only to the
+    /// stamp before. So a window that began at a large write of one member and ended with the next stamp, of a member that
+    /// sorts before it, would leave the first where it was, and every pass after it would read the same. All that the
+    /// members wrote goes out, in order and once, also where several have a write at each of the two stamps.
+    #[tokio::test]
+    async fn a_window_of_large_writes_of_several_members_does_not_end_where_the_next_begins_with_it()
+     {
+        const LATER: u64 = 1_000;
+        let members = [node(0x11), node(0x22), node(0x33), node(0x44)];
+        for (at_first, at_next) in [
+            // The second member writes a large document, the first one has the next stamp.
+            (vec![1], vec![0]),
+            (vec![1, 2, 3], vec![0]),
+            (vec![0, 1, 2, 3], vec![0, 1, 2, 3]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = crate::state::tests::a_state(&dir);
+            let orders = state.engine.create_collection("shop", "orders").unwrap();
+            let (keep_addr, keep_rx) = a_keeping_receiver().await;
+            let (filter_addr, filter_rx) = a_telling_receiver().await;
+            let (dead_addr, dead_rx) = a_telling_receiver().await;
+            register_seeded(&state, "wh_keep", a_hook_listing(keep_addr, &["insert"]));
+            let mut filtered = a_tokenless_hook_listing(filter_addr, &["insert"]);
+            filtered.insert("filter", bson::doc! { "tier": "vip" });
+            register_seeded(&state, "wh_filter", filtered);
+            let mut dead_letters = a_tokenless_hook_listing(dead_addr, &["insert"]);
+            dead_letters.insert("maxAttempts", 3);
+            dead_letters.insert("deadLetterCollection", "undelivered");
+            register_seeded(&state, "wh_dead", dead_letters);
+
+            let first = Hlc::new(kimmy_storage::physical_now_ms() - 600_000, 0);
+            let later = Hlc::new(first.wall_ms + LATER, 0);
+            let mut all = Vec::new();
+            let mut write = |member: usize, hlc: Hlc, large: bool| {
+                let id = all.len() as i64;
+                all.push(id);
+                let text = "x".repeat(if large { WINDOW_BYTES } else { 1 });
+                let body = bson::doc! { "_id": id, "tier": "vip", "text": text };
+                let entry = kimmy_core::OplogEntry {
+                    stamp: Stamp::new(hlc, members[member], Epoch::ZERO),
+                    kind: OpKind::Insert,
+                    collection: orders.id,
+                    doc_id: Some(DocId::Int64(id)),
+                    body: Some(bson::serialize_to_vec(&body).unwrap()),
+                    meta: None,
+                };
+                assert!(state.engine.apply_remote(&orders, &entry).unwrap(), "premise: applied");
+            };
+            for &member in &at_first {
+                write(member, first, true);
+            }
+            for &member in &at_next {
+                write(member, first.successor(), false);
+            }
+            for member in 0..members.len() {
+                write(member, later, false);
+            }
+
+            let mut backoff = Backoff::default();
+            for _ in 0..all.len() + 2 {
+                let limits =
+                    Limits { tick_drain_budget: Duration::from_secs(2), ..Limits::default() };
+                a_tick_under(&state, node(0xAA), &mut backoff, limits).await;
+            }
+            let ids = |events: Vec<Value>| -> Vec<i64> {
+                events.iter().map(|e| e["documentKey"]["_id"].as_i64().unwrap()).collect()
+            };
+            let got = [keep_rx.applied(), filter_rx.told_from(0), dead_rx.told_from(0)].map(ids);
+            for (who, got) in ["keep", "filter", "dead"].iter().zip(got) {
+                assert_eq!(got, all, "{who}: {at_first:?}, then {at_next:?}");
+            }
         }
     }
 

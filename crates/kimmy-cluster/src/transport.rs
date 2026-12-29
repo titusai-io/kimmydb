@@ -1703,7 +1703,9 @@ where
 
                 // The window ends by bytes too (`kimmy_storage::SERVED_WINDOW_BYTES`),
                 // with the entry that passes them. One from before the limit on what a
-                // client may write (ADR-311) can still put it over a frame. Failing the
+                // client may write (ADR-311) can still put it over a frame, and so can
+                // several at the two stamps it begins with, where it does not end.
+                // Failing the
                 // write would drop the connection, and the same oversized batch is the
                 // next thing to send on every round — so replication would never
                 // recover. Answer with the count that fits instead, and let the
