@@ -19,13 +19,14 @@
 //! not require a replica set.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use kimmy_core::{
     CollectionId, Hlc, MergePolicy, OpKind, OplogEntry, Origin, ResumeToken, Stamp, VersionVector,
 };
 use redb::{ReadableDatabase, ReadableTable};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::codec;
@@ -638,6 +639,7 @@ impl Engine {
         };
 
         Ok(ChangeStream {
+            turn: None,
             rx,
             buried,
             spares_documents_from,
@@ -1489,6 +1491,17 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// The turns of the streams (ADR-327): as many work at one time as there are processors, and no more than have a
+    /// whole batch each in what the documents of one commit may take. The others wait, in the order in which they came.
+    /// Counted once, when the first stream reads.
+    fn stream_turns(&self) -> &Arc<Semaphore> {
+        self.stream_turns.get_or_init(|| {
+            let processors = std::thread::available_parallelism().map_or(1, usize::from);
+            let batches = self.memory_of_a_commit() / REPLAY_BATCH_BYTES;
+            Arc::new(Semaphore::new(batches.clamp(1, processors)))
+        })
     }
 
     /// With how many bytes a stream's batch ends: [`REPLAY_BATCH_BYTES`], and less where so many streams are open that
@@ -2486,8 +2499,37 @@ pub(crate) fn told_name_of(db: String, name: &str) -> Option<(String, String)> {
     Some((db, logical.to_owned()))
 }
 
+/// The turn of a stream whose reader works on each event before it asks for the next ([`ChangeStream::keep_turns`]).
+///
+/// The read of a batch costs a task its place in the runtime, and until it waits for something the task goes on beside the
+/// others: it reads what the event shows, and makes a text of it. Of large documents that is some megabytes for each stream,
+/// so the turn to read lasts as long as this does, and no longer: a stream whose client does not read has none.
+#[derive(Clone, Debug, Default)]
+pub struct Turn(Arc<parking_lot::Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl Turn {
+    /// Do `work`, which reads the stream and sends its events, and leave the turn to others whenever it waits, whatever for.
+    pub async fn during<W: Future>(self, work: W) -> W::Output {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            let polled = work.as_mut().poll(cx);
+            if polled.is_pending() {
+                self.leave();
+            }
+            polled
+        })
+        .await
+    }
+
+    fn leave(&self) {
+        drop(self.0.lock().take());
+    }
+}
+
 /// A gap-free stream of changes.
 pub struct ChangeStream {
+    /// Where the turn of the last read is kept, for a reader that says when it is over. Otherwise it ends with the read.
+    turn: Option<Turn>,
     /// Told of each publication, and of nothing that is in it (see [`Self::next`]).
     rx: broadcast::Receiver<()>,
     /// For a stream of one collection: the notices of collections buried with no
@@ -2612,6 +2654,12 @@ pub struct ChangeStream {
 }
 
 impl ChangeStream {
+    /// Keep the turn of each read until the next one, for a reader that does all it does with this stream in
+    /// [`Turn::during`].
+    pub fn keep_turns(&mut self) -> Turn {
+        self.turn.get_or_insert_default().clone()
+    }
+
     /// The storage error that ended the stream, if a failed read did: what a caller that
     /// gets `None` from [`ChangeStream::next`] can say about why. `None` while the stream
     /// is open, and for a stream that ended with no read failing.
@@ -2621,10 +2669,11 @@ impl ChangeStream {
 
     /// The next change, or `None` once the engine is dropped.
     ///
-    /// Safe to abandon at either of its awaits, the wake-up channel and the
-    /// budget point before each replay read, and to call again: every event is
-    /// read from the arrival index, and at both awaits the last batch read has
-    /// been handed over in full and where to read next is kept on the stream.
+    /// Safe to abandon at each of its awaits, and to call again: every event is
+    /// read from the arrival index, and at the wake-up channel, at the budget
+    /// point before each replay read and in the wait for its turn to read, the
+    /// last batch read has been handed over in full and where to read next is
+    /// kept on the stream.
     /// An abandoned call costs a wake-up, which the next call makes up by
     /// reading the index again (see below).
     ///
@@ -2724,7 +2773,12 @@ impl ChangeStream {
             // So each read runs off the worker (ADR-153), and each counts
             // against the task's budget, so that a caller racing this against
             // its client in a `select!` sees the client go between batches.
+            if let Some(kept) = &self.turn {
+                kept.leave();
+            }
             tokio::task::consume_budget().await;
+            // One that waits for its turn holds no entry. The semaphore is never closed.
+            let turn = Arc::clone(engine.stream_turns()).acquire_owned().await.ok();
             let since = self.chain_pass;
             let mark_of = self.chain.as_ref().map(|chain| chain.row.clone());
             let concerning = feature.map(|feature| Concerning { feature, ceased: self.ceased });
@@ -2797,6 +2851,9 @@ impl ChangeStream {
                             self.spares_documents_from.is_some_and(|boundary| from >= boundary);
                         self.replay = batch.into_iter();
                         self.pending = witnessed;
+                        if let Some(kept) = &self.turn {
+                            *kept.0.lock() = turn;
+                        }
                         continue;
                     }
                     // Nothing left below the boundary and more past it: read on, with nothing to wait for.
@@ -2817,7 +2874,8 @@ impl ChangeStream {
                 }
             }
 
-            // Phase 3: nothing new on disk. Wait to be told to look again.
+            // Phase 3: nothing new on disk. Wait to be told to look again, and leave the turn to others.
+            drop(turn);
             self.next_replay_from.get_or_insert(from);
             #[cfg(test)]
             wait_seam::entering();
@@ -5004,6 +5062,109 @@ mod tests {
         }
         open.clear();
         assert_eq!(of_a_batch(), 11, "a stream that is closed counts no more");
+    }
+
+    /// Of many streams that are all behind no more make an event at one time than have a turn, though each does it on a
+    /// thread of its own, where the read of its batch left it.
+    #[test]
+    fn many_streams_that_are_behind_work_in_their_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const STREAMS: usize = 40;
+        const ENTRIES: usize = 6;
+        const TURNS: usize = 3;
+        let (engine, coll, _dir) = setup();
+        let docs = (0..ENTRIES as i64).map(|id| doc! { "_id": id }).collect();
+        engine.insert_many(&coll, docs).unwrap();
+        // Among so many streams a batch is one entry.
+        engine.set_merge_state_memory(2 * TURNS * REPLAY_BATCH_BYTES);
+        let turns = engine.stream_turns().available_permits();
+        assert_eq!(turns, TURNS.min(std::thread::available_parallelism().unwrap().get()));
+        let (at_work, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let shared = Arc::new((engine, at_work, most));
+        let of = Arc::clone(&shared);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let streams: Vec<_> = (0..STREAMS)
+                .map(|_| {
+                    let of = Arc::clone(&of);
+                    let options = WatchOptions { start_at: Some(Hlc::ZERO), ..Default::default() };
+                    let scope = WatchScope::Collection(coll.id);
+                    let mut stream = of.0.watch(scope, options).unwrap();
+                    tokio::spawn(stream.keep_turns().during(async move {
+                        let (engine, at_work, most) = &*of;
+                        let mut ids = Vec::new();
+                        while ids.len() < ENTRIES {
+                            let event = stream.next(engine).await.unwrap();
+                            // What the member does with an event before it waits for the client.
+                            most.fetch_max(at_work.fetch_add(1, SeqCst) + 1, SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            at_work.fetch_sub(1, SeqCst);
+                            ids.extend(doc_ids(&[event]));
+                        }
+                        ids
+                    }))
+                })
+                .collect();
+            for stream in streams {
+                assert_eq!(stream.await.unwrap(), (0..ENTRIES as i64).collect::<Vec<_>>());
+            }
+        });
+        let most = shared.2.load(SeqCst);
+        assert!(most <= turns, "{most} streams made an event at one time");
+        assert_eq!(shared.0.stream_turns().available_permits(), turns);
+    }
+
+    /// A stream reads in its turn, and has none while it waits at the end of the log. Its reader does what it likes with the
+    /// batch: the turn is over, or, where the reader keeps it, ends when that waits for anything.
+    #[tokio::test]
+    async fn a_stream_has_a_turn_only_while_it_reads() {
+        let (engine, coll, _dir) = setup();
+        let all = engine.stream_turns().available_permits();
+        assert!(all > 0);
+        engine.insert_many(&coll, (0..3).map(|id| doc! { "_id": id }).collect()).unwrap();
+        let options = || WatchOptions { start_at: Some(Hlc::ZERO), ..Default::default() };
+        let scope = WatchScope::Collection(coll.id);
+        let mut stream = engine.watch(scope.clone(), options()).unwrap();
+        let mut other = engine.watch(scope, options()).unwrap();
+
+        // The others have every turn: it waits, and an abandoned call loses nothing.
+        let turns = engine.stream_turns().acquire_many(all as u32).await.unwrap();
+        for _ in 0..2 {
+            let waits = std::time::Duration::from_millis(30);
+            assert!(tokio::time::timeout(waits, stream.next(&engine)).await.is_err());
+        }
+        drop(turns);
+        // One of a batch taken, and the rest not.
+        assert_eq!(doc_ids(&take(&engine, &mut stream, 1).await), [0]);
+        assert_eq!(engine.stream_turns().available_permits(), all);
+        assert_eq!(doc_ids(&take(&engine, &mut stream, 2).await), [1, 2]);
+        // At the end of the log.
+        {
+            let mut waits = std::pin::pin!(stream.next(&engine));
+            let soon = std::time::Duration::from_millis(30);
+            assert!(tokio::time::timeout(soon, &mut waits).await.is_err());
+            assert_eq!(engine.stream_turns().available_permits(), all);
+        }
+        // This one's client reads one event and no more.
+        let (sent, mut client) = tokio::sync::mpsc::channel(1);
+        let mut slow = Box::pin(other.keep_turns().during(async {
+            loop {
+                let event = other.next(&engine).await.unwrap();
+                assert_eq!(engine.stream_turns().available_permits(), all - 1, "it has a turn");
+                sent.send(event).await.unwrap();
+            }
+        }));
+        let soon = std::time::Duration::from_millis(30);
+        assert!(tokio::time::timeout(soon, &mut slow).await.is_err());
+        assert_eq!(engine.stream_turns().available_permits(), all, "and none while it waits");
+        assert!(client.try_recv().is_ok());
+        drop(slow);
+        engine.insert(&coll, doc! { "_id": 3 }).unwrap();
+        assert_eq!(doc_ids(&take(&engine, &mut stream, 1).await), [3]);
     }
 
     /// Whoever reads the log window after window names the last stamp it has, and is given that entry again. An entry that is

@@ -562,6 +562,13 @@ an eighth of the memory that the store leaves (56 MiB with 1 GB), and with more
 streams than that each reads less. A stream whose client does not read keeps the
 batch that it has, also when more streams are opened after it.
 
+**Streams that are behind take turns.** As many work at one time as the member has
+processors, and no more than one for each 4 MiB of those 56 (14 with 1 GB). A stream has
+its turn from the read of a batch until it waits for something, such as a client that
+does not read or the end of the log, and stands at the end of the line for the next
+batch. None is refused, and one that has caught up needs no turn
+([ADR-327](decisions.md#adr-327--streams-that-are-behind-take-turns)).
+
 ```mermaid
 graph TB
     L["broadcast::recv()"] --> R["read from the arrival index<br/>at the stream's position"]

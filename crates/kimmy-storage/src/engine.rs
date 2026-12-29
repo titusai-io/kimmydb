@@ -156,6 +156,8 @@ pub struct Engine {
     events: broadcast::Sender<Arc<OplogEntry>>,
     /// Wakes the change streams after each publication. They read the entries from the log.
     pub(crate) published: broadcast::Sender<()>,
+    /// The turns of the change streams that read ([`Engine::stream_turns`]).
+    pub(crate) stream_turns: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
     /// Collections buried without an entry of their own, one notice per burial
     /// or per sweep (ADR-229): what ends a collection-scope change stream and
     /// makes the vector cache forget a graph when no `DropCollection` entry
@@ -2624,6 +2626,7 @@ impl Engine {
             clock: Mutex::new(clock),
             events,
             published: broadcast::channel(EVENT_BUFFER).0,
+            stream_turns: std::sync::OnceLock::new(),
             buried: broadcast::channel(EVENT_BUFFER).0,
             swept: Mutex::new(Default::default()),
             collections_generation: std::sync::atomic::AtomicU64::new(0),

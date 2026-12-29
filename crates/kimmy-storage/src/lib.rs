@@ -711,7 +711,7 @@ pub use vectors::{
 };
 pub use watch::{
     ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, Met, OplogWindow,
-    Reader, ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,
+    Reader, ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, Turn, WatchOptions, WatchScope,
     WindowRoom, set_test_serve_walk_budget, set_test_serve_walk_linear,
 };
 #[cfg(test)]
