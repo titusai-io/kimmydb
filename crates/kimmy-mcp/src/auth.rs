@@ -23,6 +23,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
+use kimmy_api::request_memory::{self, Door};
 use kimmy_api::state::Auth;
 use kimmy_api::{RequestLimits, SharedState};
 use kimmy_auth::Principal;
@@ -58,6 +59,8 @@ pub fn mcp_router(state: SharedState, allowed_hosts: Vec<String>, limits: Reques
     // real hostname, which is the normal case. Operators who want the check can
     // still ask for it by naming their hosts.
     let config = config.with_allowed_hosts(allowed_hosts);
+    // The most that rmcp reads of a body.
+    let most = config.max_request_body_bytes;
 
     let service = StreamableHttpService::new(
         {
@@ -70,7 +73,10 @@ pub fn mcp_router(state: SharedState, allowed_hosts: Vec<String>, limits: Reques
 
     Router::new()
         .route_service("/mcp", service)
-        .layer(axum::middleware::from_fn_with_state((Arc::clone(&state), limits), authenticate))
+        .layer(axum::middleware::from_fn_with_state(
+            (Arc::clone(&state), limits, most),
+            authenticate,
+        ))
         .with_state(state)
 }
 
@@ -80,7 +86,7 @@ pub fn mcp_router(state: SharedState, allowed_hosts: Vec<String>, limits: Reques
 /// header: token parsing, the `insecure_no_auth` escape hatch, and the shape of
 /// a 401 are all decided in one place, and this is not a second one.
 async fn authenticate(
-    State((state, limits)): State<(SharedState, RequestLimits)>,
+    State((state, limits, most)): State<(SharedState, RequestLimits, usize)>,
     request: Request,
     next: Next,
 ) -> Result<Response, kimmy_api::ApiError> {
@@ -96,6 +102,7 @@ async fn authenticate(
     parts.extensions.insert(ArrivalStart(started));
     let hold = AnswerHold::default();
     parts.extensions.insert(hold.clone());
+    let until = started + limits.request_timeout;
 
     // rmcp reads its own bodies, with no time bound of its own that this server can see
     // (it takes the stream and reads it in its service); a client that sends the headers
@@ -104,12 +111,18 @@ async fn authenticate(
     // only, not the call: once the body is in, the call runs under the deadline its tool
     // handler sets (`tools::within_deadline`).
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let body = axum::body::Body::new(TimedBody::new(
-        body,
-        started + limits.request_timeout,
-        Arc::clone(&fired),
-    ));
+    let body = axum::body::Body::new(TimedBody::new(body, until, Arc::clone(&fired)));
+    // What parsing and answering the body takes is taken from the node's account before rmcp has
+    // the end of it (ADR-319). A call runs in a task of its own and goes on where the client has
+    // left, so the share is with what rmcp gives the call as well as here, and goes back when both
+    // are done.
+    let (body, share) =
+        request_memory::weigh(state.request_memory(), Door::Other, body, Some(until), most);
+    parts.extensions.insert(share.clone());
     let response = next.run(Request::from_parts(parts, body)).await;
+    if let Some(refusal) = share.refusal() {
+        return Err(refusal);
+    }
     // rmcp answers a body that failed to read with a plain-text 500. A body that did not
     // arrive in time is the request deadline, and is answered as REST answers it: `503`,
     // `timeout`, `retry: wait` (ADR-099).

@@ -8,10 +8,14 @@
 //! Plain JSON still works for everything expressible in it, so a caller who
 //! does not care about the distinction never has to see this.
 
+use std::time::Instant;
+
 use bson::{Bson, Document};
 use serde_json::{Map, Value};
 
 use crate::error::ApiError;
+use crate::request_memory::{self, Door, LoggedIn};
+use crate::state::SharedState;
 
 /// A JSON request body whose refusals are the API's error envelope.
 ///
@@ -37,17 +41,34 @@ use crate::error::ApiError;
 /// lists the ones the route takes, and `From<JsonRejection>` keeps it.
 pub struct JsonBody<T>(pub T);
 
-impl<T, S> axum::extract::FromRequest<S> for JsonBody<T>
-where
-    axum::Json<T>:
-        axum::extract::FromRequest<S, Rejection = axum::extract::rejection::JsonRejection>,
-    S: Send + Sync,
-{
+/// The memory that parsing and answering the body takes is taken from the node's account before it
+/// is parsed ([`crate::request_memory`], ADR-319), for a caller that has logged in: a route takes
+/// its [`Auth`](crate::state::Auth) before its body.
+impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<SharedState> for JsonBody<T> {
     type Rejection = ApiError;
 
-    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        let axum::Json(value) = axum::Json::<T>::from_request(req, state).await?;
-        Ok(Self(value))
+    async fn from_request(
+        req: axum::extract::Request,
+        state: &SharedState,
+    ) -> Result<Self, Self::Rejection> {
+        if req.extensions().get::<LoggedIn>().is_none() {
+            let axum::Json(value) = axum::Json::<T>::from_request(req, state).await?;
+            return Ok(Self(value));
+        }
+        let door = Door::of(req.extensions().get::<axum::extract::MatchedPath>());
+        let until = crate::limits::request_time_left().map(|left| Instant::now() + left);
+        let limits = req.extensions().get::<crate::limits::RequestLimits>();
+        let most = limits.map_or(crate::limits::DEFAULT_MAX_BODY_BYTES, |of| of.max_body_bytes);
+        let (parts, body) = req.into_parts();
+        let (body, share) = request_memory::weigh(state.request_memory(), door, body, until, most);
+        let req = axum::extract::Request::from_parts(parts, body);
+        match axum::Json::<T>::from_request(req, state).await {
+            Ok(axum::Json(value)) => {
+                request_memory::keep(&share);
+                Ok(Self(value))
+            }
+            Err(rejection) => Err(share.refusal().unwrap_or_else(|| rejection.into())),
+        }
     }
 }
 
@@ -247,7 +268,13 @@ pub fn json_to_bson(value: &Value) -> Result<Bson, ApiError> {
         Value::String(s) => Bson::String(s.clone()),
         Value::Number(n) => number_to_bson(n)?,
         Value::Array(items) => {
-            Bson::Array(items.iter().map(json_to_bson).collect::<Result<_, _>>()?)
+            // At its length: collected into a `Result` it has room for four values at least, which
+            // for a list of short lists is most of what it takes.
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_bson(item)?);
+            }
+            Bson::Array(out)
         }
         Value::Object(map) => {
             if let Some(bson) = extended_json(map)? {

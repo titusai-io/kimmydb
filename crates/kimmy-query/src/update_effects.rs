@@ -329,6 +329,22 @@ fn dotted(p: &str) -> Result<Path> {
     to_path(&path::segments(p))
 }
 
+/// What [`plan_upsert`] says to a `filter` with an equality on a path deeper than a merge state
+/// holds, before anything is made of it: each name of such a path is a document in the seed and in
+/// every copy of it, so a filter of 2 MB would take 2 GB to be refused.
+pub fn refuse_deep_seed(filter: &Filter) -> Result<()> {
+    let mut paths = Vec::new();
+    crate::seed::seeded_paths(filter, &mut paths);
+    // A path that no filter may have is refused by the seed itself, in its own words.
+    if paths.iter().any(|path| kimmy_core::limits::check_path_names(path).is_err()) {
+        return Ok(());
+    }
+    paths
+        .into_iter()
+        .filter(|path| path.split('.').next() != Some("_id"))
+        .try_for_each(|path| dotted(path).map(drop))
+}
+
 /// Plan the creation of an upsert whose `filter` matched nothing, for a `field` collection ONLY
 /// (see the module docs): it can refuse where [`crate::update::apply_on_insert`] succeeds. The
 /// engine builds the inserted

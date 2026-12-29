@@ -1363,6 +1363,17 @@ async fn start_and_serve(
     );
     state.engine.set_merge_state_memory(limit_bytes);
     kimmy_storage::before_a_large_write(crate::allocator::give_back);
+    // What the bodies of requests may take together once they are parsed (ADR-319): the same share,
+    // an account of its own.
+    info!(
+        limit_bytes,
+        source = %memory.origin,
+        "request body memory: all requests together may take {limit_bytes} bytes for their bodies \
+         (a quarter of what the store leaves of {}, {} bytes)",
+        memory.origin,
+        memory.bytes
+    );
+    state.set_request_memory(limit_bytes);
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here

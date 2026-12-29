@@ -19,6 +19,7 @@
 //! float arrays that would consume an enormous amount of context and say
 //! nothing the source collection does not.
 
+use kimmy_api::request_memory;
 use kimmy_auth::Action;
 use rmcp::model::{
     ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
@@ -58,17 +59,23 @@ impl ServerHandler for KimmyMcp {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        let sent = context.extensions.get::<http::request::Parts>().map(|parts| &parts.extensions);
         // What the body left of the request's time: one deadline over body and call.
-        let left = context
-            .extensions
-            .get::<http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<crate::auth::ArrivalStart>())
+        let left = sent
+            .and_then(|sent| sent.get::<crate::auth::ArrivalStart>())
             .map_or(self.limits.request_timeout, |start| {
                 self.limits.request_timeout.saturating_sub(start.0.elapsed())
             });
+        // What the body holds of the node's memory is the call's now, which goes on where the client
+        // has left, and gives a part of it back when it begins to read (ADR-319).
+        let share = sent.and_then(|sent| sent.get::<request_memory::Share>()).cloned();
         let tool_context =
             rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        crate::tools::within_deadline(self.limits, left, self.tool_router.call(tool_context)).await
+        let call = request_memory::give_back_after(async {
+            share.iter().for_each(request_memory::keep);
+            self.tool_router.call(tool_context).await
+        });
+        crate::tools::within_deadline(self.limits, left, call).await
     }
 
     async fn list_resources(

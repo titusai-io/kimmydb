@@ -79,6 +79,22 @@ pub fn implied_equalities(
     Ok(())
 }
 
+/// The paths that [`implied_equalities`] seeds, in the order of the filter.
+pub(crate) fn seeded_paths<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
+    match filter {
+        Filter::And(branches) => branches.iter().for_each(|branch| seeded_paths(branch, out)),
+        Filter::Or(branches) => {
+            if let [only] = &branches[..] {
+                seeded_paths(only, out);
+            }
+        }
+        Filter::Field { path, conditions } => {
+            out.extend(conditions.iter().filter_map(pinned).map(|_| path.as_str()));
+        }
+        _ => {}
+    }
+}
+
 /// `paths` holds the paths seeded so far, in the order of the filter, and `taken` the same ones to
 /// look a path up in.
 fn seed_from<'a>(
