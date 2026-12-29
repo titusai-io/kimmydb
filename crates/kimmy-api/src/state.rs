@@ -178,6 +178,8 @@ pub struct AppState {
     /// What the bodies of requests may take together once they are parsed (ADR-319). Set once at
     /// startup from the memory the process runs under; unset reads as the default.
     pub(crate) request_memory: std::sync::OnceLock<Arc<crate::request_memory::RequestMemory>>,
+    /// What the pages of documents of all `find`s may take together (ADR-322).
+    pub(crate) page_memory: std::sync::OnceLock<crate::limits::PageMemory>,
     /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a
     /// request whose time is short or long next to the bind's own look at the clock. Unset in a running node.
     pub(crate) out_stage_budget: parking_lot::Mutex<Option<std::time::Duration>>,
@@ -529,6 +531,21 @@ impl AppState {
     /// The account the bodies of requests are taken from.
     pub fn request_memory(&self) -> &Arc<crate::request_memory::RequestMemory> {
         self.request_memory.get_or_init(Default::default)
+    }
+
+    /// Choose what the pages of documents may take together, and what a write may take `beside` them
+    /// before it needs room in the same account (ADR-322). Called once, at startup; a second call is
+    /// ignored.
+    pub fn set_page_memory(&self, bytes: usize, beside: usize) {
+        let memory = crate::limits::PageMemory::new(bytes, beside);
+        if self.page_memory.set(memory.clone()).is_ok() {
+            self.engine.set_room_of_large_writes(move |bytes| memory.room_of_a_write(bytes));
+        }
+    }
+
+    /// The account the pages of documents and the room of a large write are taken from.
+    pub fn page_memory(&self) -> &crate::limits::PageMemory {
+        self.page_memory.get_or_init(Default::default)
     }
 
     /// The limits of one aggregation request, with a fresh memory budget that draws on

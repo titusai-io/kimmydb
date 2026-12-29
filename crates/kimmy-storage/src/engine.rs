@@ -344,6 +344,8 @@ pub struct Engine {
     multi_chunk_docs: std::sync::atomic::AtomicUsize,
     /// The memory that a client's write of a document of a `field` collection may take, in bytes ([`crate::state_memory`]).
     pub(crate) merge_state_memory: std::sync::atomic::AtomicUsize,
+    /// The room of the write that has the writer, if it is a large one.
+    pub(crate) write_room: crate::state_memory::WriteRoom,
     /// Held to decode a merge state that is no ordinary one, by who does not have the writer ([`Engine::read_state`]).
     pub(crate) wide_state_turn: parking_lot::Mutex<()>,
     /// Whether a test has lifted the caps of a client write (ADR-250), to store a row
@@ -1673,6 +1675,7 @@ impl WriteTxn<'_> {
         if self.gate.is_some() {
             // Cleared while the gate is still held (ADR-220).
             self.engine.writer_hold.clear();
+            let was_large = self.engine.write_room.leave();
             drop(self.gate.take());
             let released = std::time::Instant::now();
             let from = self.held_from;
@@ -1684,6 +1687,10 @@ impl WriteTxn<'_> {
                 self.meter.take(),
                 [commit_from - from, counted_at - commit_from, released - counted_at],
             );
+            if was_large {
+                // What it freed is on this thread, which may not write again for long.
+                crate::state_memory::give_back();
+            }
         }
     }
 
@@ -2687,6 +2694,7 @@ impl Engine {
                 crate::modify::DEFAULT_MULTI_CHUNK_DOCS,
             ),
             merge_state_memory: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            write_room: Default::default(),
             wide_state_turn: parking_lot::Mutex::new(()),
             #[cfg(any(test, feature = "test-hooks"))]
             caps_lifted_for_test: std::sync::atomic::AtomicBool::new(false),

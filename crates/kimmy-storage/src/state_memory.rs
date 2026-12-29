@@ -21,6 +21,9 @@
 //! update adds something, half of what the store leaves, and two and a half times if it does not
 //! ([`crate::Engine::admit_update`]). The rest is for what other requests hold meanwhile, their answers and what the
 //! allocator has not given back.
+//!
+//! The pages of documents that clients read are the other large thing in that rest. So a write that is no small one says
+//! what it takes, and is refused if there is no room for it beside them ([`WriteRoom`], ADR-322).
 
 use std::sync::OnceLock;
 
@@ -28,11 +31,11 @@ use bson::{Bson, Document};
 use kimmy_core::Error as CoreError;
 use kimmy_core::MergePolicy;
 use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
-use kimmy_core::merge_state::{Extent, MergeState};
+use kimmy_core::merge_state::{Extent, MergeState, PreparedFreshInsert};
 
 use crate::engine::WriteTxn;
 use crate::error::{Result, StorageError};
-use crate::field_write::state_of_any_insert;
+use crate::field_write::{FieldWriter, state_of_any_insert};
 use crate::index::ENTRY_BYTES_ENDING_A_COMMIT;
 
 /// What a write takes for each register, counter slot and order entry of the state, and for each name in their paths; for
@@ -86,7 +89,8 @@ pub fn before_a_large_write(give_back: impl Fn() + Send + Sync + 'static) {
     let _ = GIVE_BACK.set(Box::new(give_back));
 }
 
-fn give_back() {
+/// Give freed memory back now: before a large write, and for who is about to hold as much in another way.
+pub fn give_back() {
     if let Some(give_back) = GIVE_BACK.get() {
         give_back();
     }
@@ -95,6 +99,36 @@ fn give_back() {
 /// The memory that one write may take, in bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StateMemory(pub usize);
+
+/// Room that was taken: it is given back when this is dropped.
+pub type Room = Box<dyn std::any::Any + Send>;
+
+type TakeRoom = dyn Fn(usize) -> kimmy_core::Result<Room> + Send + Sync;
+
+/// The room of the write that has the writer, in an account that this crate does not know: there is one writer, so there
+/// is one. A write takes it when its document has been measured and holds it until it lets the writer go.
+#[derive(Default)]
+pub(crate) struct WriteRoom {
+    take: OnceLock<Box<TakeRoom>>,
+    held: parking_lot::Mutex<Option<Room>>,
+}
+
+impl WriteRoom {
+    /// Room for `bytes`, in the place of what the writer has: it has one document at a time.
+    fn hold(&self, bytes: usize) -> Result<()> {
+        if let Some(take) = self.take.get() {
+            let mut held = self.held.lock();
+            drop(held.take());
+            *held = Some(take(bytes)?);
+        }
+        Ok(())
+    }
+
+    /// The writer is let go. Whether it had room.
+    pub(crate) fn leave(&self) -> bool {
+        self.held.lock().take().is_some()
+    }
+}
 
 /// The record that a write is made over.
 #[derive(Clone, Copy)]
@@ -111,6 +145,36 @@ impl crate::Engine {
     /// may take any.
     pub fn set_merge_state_memory(&self, bytes: usize) {
         self.merge_state_memory.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Have a write that takes much of what one write may take its room with `take` first, and be refused with what that
+    /// says if there is none (ADR-322). It has the writer when it asks, so `take` must not wait.
+    pub fn set_room_of_large_writes(
+        &self,
+        take: impl Fn(usize) -> kimmy_core::Result<Room> + Send + Sync + 'static,
+    ) {
+        let _ = self.write_room.take.set(Box::new(take));
+    }
+
+    /// Make room for a write that has the writer and takes `memory` bytes, as [`StateMemory::admit`] says. A small one asks
+    /// for nothing.
+    pub(crate) fn make_room(&self, memory: usize) -> Result<()> {
+        if memory > self.memory_of_a_write() / 8 { self.write_room.hold(memory) } else { Ok(()) }
+    }
+
+    /// [`crate::field_write::validate_insert`], with room for the state that a tombstone holds. An insert over nothing
+    /// builds none.
+    pub(crate) fn validate_insert<'a>(
+        &self,
+        writer: FieldWriter,
+        prior: Option<&[u8]>,
+        doc: &'a Document,
+        body: usize,
+    ) -> Result<Option<PreparedFreshInsert<'a>>> {
+        if let Some(state) = prior {
+            self.make_room(writer.admit_memory(Before { state, ..Before::NONE }, doc, body)?)?;
+        }
+        crate::field_write::validate_insert(writer, prior, doc, body)
     }
 
     /// [`Self::set_merge_state_memory`], as it was set.
@@ -175,11 +239,13 @@ impl StateMemory {
     /// What a member may take that was never told: a tool or a test, which has one document at a time.
     pub(crate) const UNSET: Self = Self(usize::MAX);
 
-    /// Refuse a write that is to leave `next`, `body` bytes of it, over `before`, if it would take more than it may.
-    pub(crate) fn admit(self, before: Before<'_>, next: &Document, body: usize) -> Result<()> {
+    /// Refuse a write that is to leave `next`, `body` bytes of it, over `before`, if it would take more than it may. If
+    /// not, this is what it takes, or 0 for an ordinary one: a state and the two documents take less than an eighth of
+    /// [`at_most`], since a field or an element is several bytes there and the figure is for each one.
+    pub(crate) fn admit(self, before: Before<'_>, next: &Document, body: usize) -> Result<usize> {
         // Nothing is counted for an ordinary document.
         if at_most(before, body) <= self.0 {
-            return Ok(());
+            return Ok(0);
         }
         let (memory, grows) = takes(before, next, body)?;
         let may = if grows { self.0 } else { self.0.saturating_mul(2) };
@@ -189,7 +255,7 @@ impl StateMemory {
         if memory > self.0 / 8 {
             give_back();
         }
-        Ok(())
+        Ok(memory)
     }
 }
 
@@ -234,6 +300,7 @@ impl crate::Engine {
             if memory > share.0 / 8 {
                 give_back();
             }
+            self.make_room(memory)?;
         }
         Ok(AdmittedUpdate { held })
     }
@@ -241,9 +308,9 @@ impl crate::Engine {
 
 impl AdmittedUpdate {
     /// Refuse the update if what it leaves, `next`, takes too much beside what was there.
-    pub(crate) fn admit(&self, next: &Document) -> Result<()> {
+    pub(crate) fn admit(&self, engine: &crate::Engine, next: &Document) -> Result<()> {
         if let Some((share, was, body)) = self.held {
-            share.admit_copies(was, Held::of(next), body)?;
+            engine.make_room(share.admit_copies(was, Held::of(next), body)?)?;
         }
         Ok(())
     }

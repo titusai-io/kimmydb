@@ -1222,7 +1222,7 @@ impl Engine {
             match creation {
                 Some(effects) => {
                     let before = Before { state: prior_meta.unwrap_or_default(), ..Before::NONE };
-                    writer.admit_memory(before, &doc, checked.body.len())?;
+                    self.make_room(writer.admit_memory(before, &doc, checked.body.len())?)?;
                     let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
                     let mut probe = field_write::provisional(writer.writer, prior.as_ref());
                     // The creation takes a stamp, and the increments beside it a later one.
@@ -1233,7 +1233,7 @@ impl Engine {
                     field_write::upsert(writer, prior, effects, &doc, &mut mint)?;
                 }
                 None => {
-                    field_write::validate_insert(writer, prior_meta, &doc, checked.body.len())?;
+                    self.validate_insert(writer, prior_meta, &doc, checked.body.len())?;
                 }
             }
         }
@@ -1265,7 +1265,11 @@ impl Engine {
         if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
             let (state, body) = (prior_meta.unwrap_or_default(), checked.body.len());
-            writer.admit_memory(Before { state, ..Before::NONE }, &doc, body)?;
+            let memory = writer.admit_memory(Before { state, ..Before::NONE }, &doc, body)?;
+            // An insert over nothing builds no state.
+            if !state.is_empty() {
+                self.make_room(memory)?;
+            }
             // What is written builds the state again, so only a document that could be over the limit is measured here.
             if !field_write::always_admitted(state.len(), body) {
                 field_write::validate_insert(writer, prior_meta, &doc, body)?;
@@ -1789,7 +1793,7 @@ impl Engine {
                 let state = prior_meta.unwrap_or_default();
                 let stored = existing.as_ref().map_or(0, |record| record.body.len());
                 let before = Before { state, document: previous.as_ref(), body: stored };
-                writer.admit_memory(before, &doc, body.len())?;
+                self.make_room(writer.admit_memory(before, &doc, body.len())?)?;
                 let how = field_write::Change::Replace(&doc);
                 match field_write::dry_run(writer, prior_meta, how, &body)? {
                     None => unchanged = true,
@@ -1831,7 +1835,7 @@ impl Engine {
             // behind in the transaction (ADR-301).
             if field && !existed {
                 let writer = self.field_writer(coll)?;
-                field_write::validate_insert(writer, prior_meta, &doc, body.len())?;
+                self.validate_insert(writer, prior_meta, &doc, body.len())?;
             }
             // Same transaction as the document write, so the index cannot
             // describe a state that never existed. A unique violation returns
