@@ -49,6 +49,15 @@ impl Node {
         node
     }
 
+    /// The time stands still from here on, and passes at once where all wait. Not from before the
+    /// start, which takes seconds on a busy machine: the time that a call over MCP has is counted on
+    /// the clock on the wall, so it would be longer by them.
+    async fn start_and_pause() -> Self {
+        let node = Self::start().await;
+        tokio::time::pause();
+        node
+    }
+
     async fn send(&self, path: &str, body: String, logged_in: bool) -> Answer {
         self.send_body(path, Body::from(body), logged_in).await
     }
@@ -101,9 +110,9 @@ fn heavy_requests() -> [(&'static str, String); 4] {
 
 /// The time is paused, so a wait takes none; a request that had to wait is refused after nine tenths
 /// of the 30 seconds it has, and one that did not is answered.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_heavy_body_waits_and_is_refused_for_now_and_the_others_are_answered() {
-    let node = Node::start().await;
+    let node = Node::start_and_pause().await;
     let all = node.state.request_memory().take(Door::Insert, ACCOUNT, None).await.unwrap();
 
     for (path, body) in heavy_requests() {
@@ -250,12 +259,12 @@ impl http_body::Body for Never {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_body_over_rest_has_its_room_for_the_time_of_its_request() {
     a_body_that_never_ends_gives_its_room_back_when_its_time_is_over(DOCS).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_body_over_mcp_has_its_room_for_the_time_of_its_request() {
     a_body_that_never_ends_gives_its_room_back_when_its_time_is_over("/mcp").await;
 }
@@ -263,7 +272,7 @@ async fn a_slow_body_over_mcp_has_its_room_for_the_time_of_its_request() {
 /// Those who send slowly have the room that bodies arrive in until their time is over and no longer.
 /// The next one waits for it and is answered.
 async fn a_body_that_never_ends_gives_its_room_back_when_its_time_is_over(of_slow: &'static str) {
-    let node = Arc::new(Node::start().await);
+    let node = Arc::new(Node::start_and_pause().await);
     let slow = tokio::spawn({
         let node = Arc::clone(&node);
         async move { node.send_body(of_slow, Body::new(Never(ACCOUNT / 2)), true).await }
@@ -275,9 +284,7 @@ async fn a_body_that_never_ends_gives_its_room_back_when_its_time_is_over(of_slo
     let answer = node.send(path, body, true).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     let waited = started.elapsed().as_secs_f64();
-    // The time of a call over MCP is that of the clock on the wall, which goes on beside the paused
-    // one while the node starts.
-    assert!((24.0..27.0).contains(&waited), "{of_slow}: {waited} s");
+    assert!((24.0..26.0).contains(&waited), "{of_slow}: {waited} s");
     assert_eq!(slow.await.unwrap().status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(node.state.request_memory().refusals(), 0);
 }
