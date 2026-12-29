@@ -1862,7 +1862,7 @@ to 3%. During a bulk load the peers of a cluster fall further behind than before
 | Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), NVMe ext4 under disk encryption without discard, `schedutil` CPU governor |
 | Date | 2026-12-27 |
 | Comparison | `0.74.0` (`775296db`) vs `0.75.0` (`e5c1acb9`, whose code is that of the release), nothing else running, in alternating runs. Both were driven by the `0.75.0` harnesses |
-| Suites | `kimmyd` (`http`, 10,000 docs, 3 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable`, and all with the merge policy `field`, the default, except the benchmarks named `document` |
+| Suites | `kimmyd` (`http`, 10,000 docs, 3 to 5 s/cell after 200 warm-up requests), as an ordinary release build; `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`). All with `coalesced` durability, the default, except the `writers` group of Criterion, which has `durable`, and the merge policy `field`, the default, over HTTP and in the Criterion benchmarks named `field`. All others of Criterion have `document` |
 
 The HTTP suites ran twice: with the data on the drive, which had rested for an
 hour and for one minute before each run, and with the data in memory (`tmpfs`),
@@ -2011,6 +2011,158 @@ A disk with rotating heads, a drive with power-loss protection, members on
 separate machines, bulk inserts into a collection with the merge policy
 `document`, `durable` durability over HTTP, and vector search, whose code
 did not change.
+
+---
+
+## 0.76.0 performance baseline
+
+Before-and-after measurements comparing `0.75.0` against `0.76.0` on the same
+machine with identical fixtures. `0.76.0` is a release about memory: what one
+request, one reader or one document may take of a node. What changed the times is
+how a peer applies a new document
+([ADR-312](decisions.md#adr-312--a-new-document-from-a-peer-is-applied-as-it-came)),
+how often the merge state of a document is decoded and copied for one write
+([ADR-318](decisions.md#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member))
+and that a page of `find` writes each document as it is read and no longer holds all of
+them decoded
+([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers)).
+A member that was away catches up about three times as fast, replacing a document is
+1.5 times as fast at 32 clients, and a page of `find` 1.2 times. Point reads, counts and
+single inserts are level over HTTP. A bulk insert is 2 to 5% slower with one client and
+level with 32. Inside the storage engine, inserting a document of 100 fields takes 6%
+longer.
+
+| | |
+|---|---|
+| Machine | Linux, AMD Ryzen 7 PRO 4750U (8C/16T), `schedutil` CPU governor |
+| Date | 2026-12-29 |
+| Comparison | `0.75.0` (`ad118236`) vs `0.76.0` (`71da7497`), nothing else running, in alternating runs. Both were driven by the `0.76.0` harnesses |
+| Suites | As for `0.75.0`: `kimmyd` (`http`, 10,000 docs, 3 s/cell after 200 warm-up requests, and three members) and `kimmy-storage` (`concurrent_writes`, `field_policy_cost`, `query_path`, `write_path`), `coalesced` durability except the `writers` group of Criterion, which has `durable`. The merge policy is `field`, the default, over HTTP and in the Criterion benchmarks named `field`, and `document` in all others of Criterion |
+
+**The data was in memory (`tmpfs`) for all of them,** so these figures show what the
+code costs and nothing of a drive. The drive of this machine, encrypted and without
+discard, was much slower than two days before: the same `0.75.0`
+loaded 8,000 to 19,000 documents a second where it had loaded 68,000. Compare the
+absolute figures with the tables of `0.75.0` that say "in memory", not with those on
+the drive.
+
+### Members that are behind
+
+Three nodes on one host, their peer traffic over TLS as always, three runs of each
+version in turns:
+
+| | `0.75.0` | `0.76.0` |
+|---|---:|---:|
+| A member that was killed and started again 100,000 documents behind held them all after | 9.6, 9.7 and 9.7 s | **2.8**, **3.0** and **3.1 s** |
+| A write readable on both peers after its answer, p50 / p95 / p99 | 2.96 / 4.01 / 5.13 ms | 2.69 / 3.95 / 5.74 ms |
+| The same after the request was sent | 4.37 / 5.34 / 7.73 ms | 4.13 / 5.28 / 7.87 ms |
+
+The time of the start is included in the first row. The other two are the medians of
+three runs with 300 spaced writes each.
+
+**During a bulk load the peers keep up better than before**, which `0.75.0` had made
+worse. Measured as for `0.75.0`, with two members on one host and 32 clients that
+insert into one of them for 10 s, three runs of each version in turns, here with the
+released binaries:
+
+| | `0.75.0` | `0.76.0` |
+|---|---:|---:|
+| Documents loaded | 348,000, 352,000 and 766,000 | 443,000, 985,000 and 992,000 |
+| The peer had them all after another | 24, 24 and 67 s | **8**, **31** and **32 s** |
+| CPU of the peer for each document | 90 µs | **50 µs** |
+
+Counted with the 10 s of the load, the peer took over some 24,000 documents a second where
+it took over 10,000. A load at full speed still goes faster than one peer applies it.
+
+### HTTP writes
+
+Each figure is the median of three runs.
+
+| Scenario, plaintext | Clients | `0.75.0` req/s | `0.76.0` req/s | Ratio |
+|---|---:|---:|---:|---:|
+| `replace one` | 1 / 8 / 32 | 686 / 1,719 / 2,315 | **815** / **2,265** / **3,562** | **1.19×** / **1.32×** / **1.54×** |
+| `replace one`, always the same document | 1 / 8 / 32 | 705 / 1,731 / 2,339 | **815** / **2,377** / **3,679** | **1.16×** / **1.37×** / **1.57×** |
+| three point reads to one replace | 1 / 8 / 32 | 1,727 / 6,105 / 8,009 | 1,779 / **8,288** / **12,306** | 1.03× / **1.36×** / **1.54×** |
+| `delete one` | 1 / 8 / 32 | 976 / 3,148 / 5,439 | 1,037 / **3,529** / **6,466** | 1.06× / **1.12×** / **1.19×** |
+| `insert one` | 1 / 8 / 32 | 1,138 / 5,605 / 16,731 | 1,117 / 5,632 / 17,159 | 0.98× / 1.00× / 1.03× |
+| `bulk insert 100` | 1 / 8 / 32 | 247 / 920 / 1,142 | 242 / 898 / 1,143 | 0.98× / 0.98× / 1.00× |
+
+The p99 of `replace one` at 32 clients falls from 20.4 to 13.0 ms.
+
+**`bulk insert 100` with one client is a little slower**: 2% over plaintext and 5% over TLS
+(244 → 233 req/s, with all three runs of `0.76.0` below all three of `0.75.0`). With 8
+clients it is 1 to 2% slower and with 32 level, where its p95 goes from 34 to 37 ms over
+plaintext and from 35 to 37 ms over TLS.
+
+Otherwise the ratios over TLS are those of the table within 0.03, except with one client
+for `replace one` and for `three point reads to one replace`, 1.12× each.
+
+The published images, with 4 cores and 4 GiB, in four longer comparisons in turns of
+bulk inserts by 32 clients: 77,100 to 79,000 documents a second with `0.75.0`, 76,200
+to 79,200 with `0.76.0`, at 39 to 40 and 40 to 41 µs of CPU for each document.
+
+### HTTP reads
+
+| Scenario | Transport | Clients | `0.75.0` req/s | `0.76.0` req/s | Ratio |
+|---|---|---:|---:|---:|---:|
+| `find`, page of 100 | Plaintext | 1 / 8 / 32 | 895 / 9,437 / 13,130 | 919 / **10,894** / **16,061** | 1.03× / **1.15×** / **1.22×** |
+| `find`, page of 100 | TLS | 1 / 8 / 32 | 802 / 8,552 / 12,212 | **891** / **9,955** / **14,774** | **1.11×** / **1.16×** / **1.21×** |
+| `point read` | Plaintext | 8 / 32 | 38,254 / 66,891 | 38,245 / 67,531 | 1.00× / 1.01× |
+| `point read` | TLS | 8 / 32 | 33,094 / 59,933 | 32,947 / 59,794 | 1.00× / 1.00× |
+| `count` | Plaintext | 8 / 32 | 35,189 / 59,283 | 35,422 / 59,212 | 1.01× / 1.00× |
+| `count` | TLS | 8 / 32 | 31,868 / 53,679 | 32,190 / 53,405 | 1.01× / 0.99× |
+
+Why a page is faster was not measured. The number of instructions for one is about what it
+was (ADR-322), and the gain grows with the clients.
+
+With one client `point read` and `count` are left out: a cell of the same version
+differed by up to 1.9 times from run to run, as in earlier releases.
+
+### Storage engine (`kimmy-storage`, Criterion medians)
+
+The mean of two rounds of each version, in turns:
+
+| Benchmark | `0.75.0` | `0.76.0` | Ratio |
+|---|---:|---:|---:|
+| `replace_one_field/field/100` | 2.82 ms | **0.84 ms** | 3.4× |
+| `replace_one_field/field/20` | 0.586 ms | **0.233 ms** | 2.5× |
+| `replace_one_field/field/5` | 0.193 ms | **0.122 ms** | 1.6× |
+| `replace_one_field/document/100` | 0.131 ms | 0.130 ms | 1.01× |
+| `point_read/field/100` | 0.028 ms | 0.026 ms | 1.07× |
+| `put_vectors/chunks/32` | 2.93 ms | 2.73 ms | 1.07× |
+| `count_10k/unfiltered_scan` | 7.52 ms | 7.04 ms | 1.07× |
+| `find_10k/scan/1000` | 8.40 ms | 8.36 ms | 1.00× |
+| `find_10k/indexed/1000` | 1.155 ms | 1.127 ms | 1.02× |
+| `bulk/batch_size/1000` | 4.77 ms | 4.77 ms | 1.00× |
+| `insert/field/5` | 0.075 ms | 0.076 ms | 0.99× |
+| `insert/field/20` | 0.086 ms | 0.088 ms | 0.97× |
+| `insert/field/100` | 0.140 ms | 0.149 ms | 0.94× |
+
+- **A changed field costs much less in a wide document.** The merge state is decoded
+  once for a write and not copied.
+- **An insert of a wide document takes a little longer**, 9 µs with 100 fields, 3 µs
+  with 20. Both rounds show it.
+- **`batch_new` is level (10.1 → 9.9 ms), although a peer applies new documents much
+  faster.** The collection of that benchmark has the merge policy `document`, which has
+  no merge state to save. The gain is in the catch-up times above and in the
+  measurement of the apply alone in ADR-312.
+- **A scan with a filter is level.** The changelog of `0.76.0` first said that reading
+  whole documents takes 4 to 5% less time. In the finished release that holds for a
+  point read inside the engine and for a scan without a filter, not for `find_10k/scan`.
+
+`scripts/bench-baseline.json` was brought up to date for the 61 of the 87 benchmarks of
+`kimmy-storage` that a run of `0.76.0` on the drive reached before it was stopped. Each
+has the lower of two figures now: the one it had, from `0.75.0`, and the one of this run.
+A drive that is slow for a time only adds to a figure, so what became faster is recorded
+and what the drive added is not. What became a few percent slower is not recorded either,
+such as `insert/field/100`; the check allows 50%. The others, `batch_new` and
+`put_vectors` among them, and the 20 of `kimmy-vector` stay as they were.
+
+### What was not measured
+
+Writes on a drive in good order, a disk with rotating heads, a drive with power-loss
+protection, members on separate machines, a dataset larger than the page cache,
+`durable` durability over HTTP, and the benchmarks of `kimmy-vector`.
 
 ---
 
