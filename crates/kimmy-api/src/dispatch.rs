@@ -94,6 +94,10 @@ pub const PROGRESS_COLLECTION: &str = "__webhook_progress";
 /// is a cheap retry.
 const BATCH: usize = 64;
 
+/// A window of the log also ends with the entry with which the documents in it come to this much (ADR-323). It holds the
+/// documents only that the events or the filter need.
+const WINDOW_BYTES: usize = 4 << 20;
+
 /// How long a delivery may take before it counts as failed.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -110,6 +114,12 @@ const _: () = {
         DELIVERY_TIMEOUT.as_millis() == kimmy_cluster::yielding::tied::DELIVERY_TIMEOUT.as_millis()
     );
 };
+
+#[cfg(test)]
+thread_local! {
+    /// The entries and the bytes of documents of each window read for a subscription.
+    static WINDOWS: std::cell::RefCell<Vec<(String, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Backoff bounds for an endpoint that is failing.
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
@@ -4865,25 +4875,29 @@ async fn dispatch_round_owned(
                 // **Internal progress records are also skipped without consuming window capacity** for non-system
                 // subscriptions: otherwise >= 256 quiet subscriptions writing to `__kimmy.__webhook_progress` would
                 // fill each other's 256-row windows and enter a self-amplifying write loop on idle ticks.
-                let read = if covered_elsewhere_through.is_empty() && skip_progress_coll.is_none() {
-                    state.engine.entries_for_delivery(
-                        from,
-                        BATCH * 4,
-                        kimmy_storage::WalkScope::Background,
-                    )
-                } else {
-                    let has_elsewhere = !covered_elsewhere_through.is_empty();
-                    state.engine.entries_for_delivery_passing(
-                        from,
-                        BATCH * 4,
-                        kimmy_storage::WalkScope::Background,
-                        |stamp| has_elsewhere && progress.get(stamp.origin()) >= stamp.hlc,
-                        |entry| {
-                            skip_progress_coll.is_some_and(|id| entry.collection == id)
-                                || covered_elsewhere(entry)
-                        },
-                    )
-                };
+                //
+                // **The document of a change is held where [`assemble`] needs it**: for a receiver that keeps a token, for
+                // a filter on more than the `_id`, and for a dead letter. What the subscription does not take is counted
+                // without it. An entry of vectors is scored from what it holds, and a lost write is in no other place.
+                let shows = job.keeps_token
+                    || job.dead_letter_collection.is_some()
+                    || job.filter.as_ref().is_some_and(|filter| !filter.reads_only_id());
+                let has_elsewhere = !covered_elsewhere_through.is_empty();
+                let read = state.engine.entries_for_delivery_passing(
+                    from,
+                    kimmy_storage::WindowRoom { entries: BATCH * 4, bytes: WINDOW_BYTES },
+                    kimmy_storage::WalkScope::Background,
+                    |stamp| has_elsewhere && progress.get(stamp.origin()) >= stamp.hlc,
+                    |entry| {
+                        skip_progress_coll.is_some_and(|id| entry.collection == id)
+                            || (has_elsewhere && covered_elsewhere(entry))
+                    },
+                    |entry| {
+                        !entry.kind.is_document()
+                            || shadow_id == Some(entry.collection)
+                            || (shows && taken(entry))
+                    },
+                );
                 let window = match read {
                     Ok(window) => window,
                     // The node is stopping: the pass ends quietly, and the next
@@ -4900,6 +4914,12 @@ async fn dispatch_round_owned(
                         continue 'jobs;
                     }
                 };
+                #[cfg(test)]
+                WINDOWS.with(|windows| {
+                    let bytes = window.entries.iter().flat_map(|e| &e.body).map(Vec::len).sum();
+                    let read = (job.id.clone(), window.entries.len(), bytes);
+                    windows.borrow_mut().push(read);
+                });
                 #[cfg(test)]
                 if keeping.is_some()
                     && let Some(hook) = backoff.after_window.take()
@@ -16704,6 +16724,68 @@ pub(crate) mod tests {
             .map(|e| e["documentKey"]["_id"].as_i64().unwrap())
             .collect();
         assert_eq!(bare_ids, expected, "tokenless receiver must get all events in order, once");
+    }
+
+    /// A window of the log holds the documents that the events need, those of a receiver that keeps a token and of a dead
+    /// letter, and ends by their bytes; every event still goes out once, in order. For a receiver that is sent no document
+    /// it holds none, so large ones leave it its 256 entries, and what a subscription does not take is held for none.
+    #[tokio::test]
+    async fn a_window_holds_the_documents_that_the_events_need_and_ends_by_their_bytes() {
+        const DOCS: i64 = 300;
+        const TEXT: usize = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let orders = state.engine.create_collection("shop", "orders").unwrap();
+        let clicks = state.engine.create_collection("shop", "clicks").unwrap();
+        let (keep_addr, keep_rx) = a_keeping_receiver().await;
+        let (bare_addr, bare_rx) = a_telling_receiver().await;
+        let (dead_addr, dead_rx) = a_telling_receiver().await;
+        register_seeded(&state, "wh_keep", a_hook_listing(keep_addr, &["insert"]));
+        register_seeded(&state, "wh_bare", a_tokenless_hook_listing(bare_addr, &["insert"]));
+        let mut dead_letters = a_tokenless_hook_listing(dead_addr, &["insert"]);
+        dead_letters.insert("maxAttempts", 3);
+        dead_letters.insert("deadLetterCollection", "undelivered");
+        register_seeded(&state, "wh_dead", dead_letters);
+        for i in 0..DOCS {
+            let text = "x".repeat(TEXT);
+            state.engine.insert(&orders, bson::doc! { "_id": i, "text": &text }).unwrap();
+            state.engine.insert(&clicks, bson::doc! { "_id": i, "text": text }).unwrap();
+        }
+        WINDOWS.take();
+        let outcome =
+            a_tick_under(&state, node(0xAA), &mut Backoff::default(), throughput_limits()).await;
+        assert_eq!((outcome.failed, outcome.delivered), (0, 3 * DOCS as usize), "{outcome:?}");
+        let ids = |events: Vec<Value>| -> Vec<i64> {
+            events.iter().map(|e| e["documentKey"]["_id"].as_i64().unwrap()).collect()
+        };
+        let all: Vec<i64> = (0..DOCS).collect();
+        let kept = keep_rx.applied();
+        assert!(kept.iter().all(|e| e["fullDocument"]["text"].as_str().unwrap().len() == TEXT));
+        assert_eq!(ids(kept), all);
+        assert_eq!(ids(bare_rx.told_from(0)), all);
+        assert_eq!(ids(dead_rx.told_from(0)), all);
+
+        let windows = WINDOWS.take();
+        let of = |id: &str| -> Vec<(usize, usize)> {
+            let of = windows.iter().filter(|(of, _, _)| of == id);
+            of.map(|(_, entries, bytes)| (*entries, *bytes)).collect()
+        };
+        let bare = of("wh_bare");
+        assert!(bare.iter().all(|(_, bytes)| *bytes == 0), "{bare:?}");
+        assert_eq!(bare[0].0, BATCH * 4);
+        let one = TEXT + 200;
+        for id in ["wh_keep", "wh_dead"] {
+            let of = of(id);
+            assert!(of.iter().all(|(_, bytes)| *bytes < WINDOW_BYTES + one), "{id}: {of:?}");
+            // Each is ended by the bytes, or by the 256 entries, until one comes to the end of the log. A request takes a part
+            // of a window, so more follow, with what is left.
+            let last = of.iter().position(|(n, bytes)| *bytes < WINDOW_BYTES && *n < BATCH * 4);
+            let (full, rest) = of.split_at(last.unwrap());
+            assert!(full.iter().any(|(_, bytes)| *bytes >= WINDOW_BYTES), "{id}: {of:?}");
+            assert!(rest.is_sorted_by(|a, b| a.0 >= b.0), "{id}: {of:?}");
+            // Documents of two collections alternate, and of `clicks` it holds none.
+            assert!(of[0].0 > 2 * (WINDOW_BYTES / one), "{id}: {of:?}");
+        }
     }
 
     /// Per-subscription round cap and wall-clock tick drain budget bound work per tick so a
