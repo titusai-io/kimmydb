@@ -699,9 +699,9 @@ pub use snapshot::{
 pub use state_memory::before_a_large_write;
 pub use summaries::{SummariesOff, SummaryGuard, SummaryWriteOutcome};
 pub use sync::{
-    EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,
-    coverage_up_to, is_delivered_to_consumers, lacks_collected, lag_behind_ms,
-    lag_beyond_horizon_ms,
+    EntryWait, MarkedRange, PeerWindow, PullTiming, SERVED_WINDOW_BYTES, SyncOutcome,
+    UnknownCollection, WindowEnd, coverage_up_to, is_delivered_to_consumers, lacks_collected,
+    lag_behind_ms, lag_beyond_horizon_ms,
 };
 pub use vector_source::{
     SourceMetaRead, SourceRead, extract_text, oldest_counted_cell, source_version, text_fingerprint,

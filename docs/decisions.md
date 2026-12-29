@@ -34928,3 +34928,38 @@ The proof needs that no life has seen a delete at or above its own stamp. Every 
 - **The rewind of 0.75.0 does not know the shorter states.** On any member of 0.75.0 that has taken one, one that went back or one that never was upgraded, a rewind can take away a document that stood at the target, and says no more than that it removed one. The digests that then differ were not repaired within three minutes.
 - A repair that gives a dead life back, or takes one away, changes the version of a document that is itself the same. A write that names the version it read (`if_stamp`) is then refused once, as after any repair.
 - **For a lock that is taken very often, update a field of one document, or use the merge policy `document`.** Neither grows.
+
+---
+
+## ADR-323 — A reader of the log that is behind does not end a member
+
+**Status:** accepted, for 0.76.0. Follows [ADR-086](#adr-086--a-multi-write-commits-in-bounded-chunks), which bounds a commit by its bytes, and [ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress), which bounds what a window reads. Nothing changes in the store, in the protocol between members or in what a client is sent.
+
+**The problem.** Whoever reads the log for somebody else reads ahead, and it read a number of entries, each with its document: 1,024 for a change stream, and as many for the window that a peer is served; 256 for a webhook; up to 1,000 to say how far a durable cursor is behind. It kept them for as long as the other side took. Of documents of 1 MB these are gigabytes. With 1,000 of them in the log:
+
+- one watch that resumed ended a member of 1 GB within three seconds and before its first event, whether its client read or not, and four ended one of 2 GB. The right to watch one collection was enough;
+- a peer that had been away for that long ended the member that it caught up from, and did it again after each restart. A member of 2 GB survived one such peer and not two;
+- an embedding provider that did not answer ended a member of 2 GB while the documents were written.
+
+A change stream also stood in the ring of the last 1,024 published entries, which holds an entry until each of its readers has come for it. A stream whose client did not read did not come. It had no use for the entries: it has read every one from the log since it was made, and took the ring for a sign that there is something to read.
+
+**Decision.** What is read ahead is bounded by its bytes, and what is not needed is not held.
+
+1. **A stream's batch also ends with the entry with which its documents come to 1 MiB**, which is what 1,024 documents of 1 KB take, so of small documents a batch is as long as it was. All streams of a member together are held to what the documents of one commit may take ([ADR-086](#adr-086--a-multi-write-commits-in-bounded-chunks), first addendum of 0.76.0: 56 MiB with 1 GB): with more than 56 of them open there, each reads that much less ahead, down to one entry. The embedding worker and the summary worker read the same way.
+2. **A stream is woken by a signal that carries nothing.** It is sent once for each publication, after the commit. The stream subscribes before it reads, so what is written between a read and the wait after it has left a signal, and the wait ends at once, as before. The ring of entries stays for the three tasks inside a member that never wait for anybody.
+3. **A webhook's window ends at 4 MiB, and holds only the documents that are needed**: those of a receiver that keeps a token, of a filter on more than the `_id` and of a dead letter, and of these only what the subscription takes. A receiver that is sent no document costs none, and has its 256 entries. The windows of all subscriptions are read one after the other, so a member holds one at a time, and of each subscription the request that is made of it, which its payload cap bounds as before.
+4. **What is only counted is counted without its documents**: how far a durable cursor is behind, for a client and for the metrics.
+5. **A window for a peer also ends with the entry with which its documents and merge states come to 16 MiB**, in the pull, in the replay of a member's own writes and in the push that confirms a schema change. The peer sees what it sees when a window is full by its number: that it is not the end of the log, and which stamp it reached ([ADR-127](#adr-127--the-peer-reports-where-its-window-ended-the-receiver-never-infers-it)). So a member of 0.75.0 takes it as it takes any other, claims what it was sent and no more, and asks for the next one at once. Before, a member read up to 1,024 entries, found that they do not fit in a frame of 64 MiB, said so, and read them again. With this bound they do: what a client writes takes at most 40 MiB with its merge state ([ADR-311](#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused)), so only an entry from before that limit is still answered so.
+
+**At least one entry is always taken**, however large, so nothing that could be sent before is stuck now. A reader that names the last stamp it has is given the entry of that stamp again, and a window does not end by its bytes before it is past it: it would come no further. An entry that no frame can hold is still named and counted ([ADR-311](#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused)). A commit can be split over two batches or two windows, as it could be by their number. The resume token of each event is made from the event and from what the stream had taken when it last reached the end of the log, and a batch says itself whether it did, so a shorter one claims less and never more.
+
+**How many streams at once.** With 1 GB, 56 streams have their whole MiB. With 200 of them open each reads 286 KiB ahead, or one entry if that is larger. No stream is refused for it. So where the documents are larger than such a share, the memory grows with the number of streams again, but by two documents for each and not by a thousand: the one that is read ahead and the one that is being sent.
+
+**Rejected.** A limit on the number of watches: it would be right for one size of document. A batch in the memory pool of aggregations: a stream would then have to wait, or to end, because of somebody else's query. To give a slow stream's batch back and read it again: the reads go with the number of streams that are slow, and the batch is small now.
+
+**Tests.** `a_batch_ends_by_the_bytes_of_its_entries_and_shows_no_seam` cuts one commit of ten documents into batches and resumes from the token of every event; `the_batches_of_many_streams_share_what_one_commit_may_take`; `a_stream_that_does_not_come_for_its_entries_holds_none_of_them`; `what_is_written_between_a_streams_read_and_its_wait_is_not_waited_for`; `a_window_of_large_entries_ends_by_their_bytes_and_a_peer_gets_every_one`, for both merge policies and both ways to read the window; `a_window_comes_past_an_entry_that_is_larger_than_it`; `a_window_holds_the_documents_that_the_events_need_and_ends_by_their_bytes`; `a_window_that_is_counted_holds_no_documents`.
+
+**Costs.**
+- A reader that is far behind on large documents makes more reads, one for each MiB, and a peer more windows. Each is a transaction of its own that takes microseconds beside the documents.
+- The bound is on what is read ahead. A stream still has the event that it is sending, with its document, until the client has taken it.
+- A page of a snapshot is still up to 63 MiB, since it has been bounded by its bytes from the start.

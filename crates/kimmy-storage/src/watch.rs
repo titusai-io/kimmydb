@@ -1861,7 +1861,7 @@ impl Engine {
         &self,
         txn: &redb::ReadTransaction,
         from: Hlc,
-        limit: usize,
+        room: impl Into<WindowRoom>,
         scope: WalkScope,
         skip: impl Fn(&Stamp) -> bool,
         keep: impl Fn(&OplogEntry) -> bool,
@@ -1869,14 +1869,7 @@ impl Engine {
     ) -> Result<OplogWindow> {
         let decode = codec::decode_oplog_entry;
         let keep = |entry: &mut OplogEntry| keep(entry);
-        self.read_oplog_linear_decoding(
-            txn,
-            (from, limit.into(), scope),
-            skip,
-            keep,
-            budget,
-            decode,
-        )
+        self.read_oplog_linear_decoding(txn, (from, room.into(), scope), skip, keep, budget, decode)
     }
 
     /// [`Self::read_oplog_linear_in`] with the function that makes an entry of a row: [`codec::decode_oplog_entry`], or
@@ -1966,7 +1959,7 @@ impl Engine {
         &self,
         txn: &redb::ReadTransaction,
         from: Hlc,
-        limit: usize,
+        room: impl Into<WindowRoom>,
         scope: WalkScope,
         skip: impl Fn(&Stamp) -> bool,
         keep: impl Fn(&OplogEntry) -> bool,
@@ -1979,6 +1972,8 @@ impl Engine {
         }
         let lower = codec::oplog_key_lower_bound(from);
 
+        let room = room.into();
+        let mut held = 0;
         let mut window = OplogWindow { exhausted: true, ..OplogWindow::default() };
         // The entries whose rows leave out the merge state, by their place in the window, and the bytes of their bodies.
         let (mut left_out, mut bytes) = (Vec::new(), 0);
@@ -2003,12 +1998,13 @@ impl Engine {
                         left_out.push((window.entries.len(), hash));
                         bytes += entry.body.as_ref().map_or(0, Vec::len);
                     }
+                    held += bytes_of(&entry);
                     window.entries.push(entry);
                     if bytes >= STATES_AT_ONCE {
-                        build_the_states(&mut window.entries, &mut left_out)?;
+                        held += build_the_states(&mut window.entries, &mut left_out)?;
                         bytes = 0;
                     }
-                    if window.entries.len() >= limit {
+                    if room.is_full(from, &window, held) {
                         window.exhausted = false;
                         break;
                     }
@@ -2033,11 +2029,12 @@ impl Engine {
 /// budget and the stop again after each part, and what it builds after the last one is no more than a part.
 const STATES_AT_ONCE: usize = 1 << 20;
 
-/// Build the merge states that the rows of these entries leave out ([`codec::state_left_out`]), and forget them.
+/// Build the merge states that the rows of these entries leave out ([`codec::state_left_out`]), and forget them. The bytes
+/// of these states.
 fn build_the_states(
     entries: &mut [OplogEntry],
     left_out: &mut Vec<(usize, [u8; 16])>,
-) -> Result<()> {
+) -> Result<usize> {
     #[cfg(test)]
     BUILT_AT_ONCE.with(|built| {
         let bytes = left_out.iter().map(|(nth, _)| entries[*nth].body.as_ref().map_or(0, Vec::len));
@@ -2046,10 +2043,13 @@ fn build_the_states(
     let states = crate::side_by_side::each(left_out, |(nth, hash)| {
         codec::state_left_out(&entries[*nth], hash)
     });
+    let mut bytes = 0;
     for ((nth, _), state) in left_out.drain(..).zip(states) {
-        entries[nth].meta = Some(state?);
+        let state = state?;
+        bytes += state.len();
+        entries[nth].meta = Some(state);
     }
-    Ok(())
+    Ok(bytes)
 }
 
 #[cfg(test)]

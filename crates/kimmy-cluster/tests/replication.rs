@@ -342,9 +342,24 @@ async fn a_batch_of_large_entries_still_replicates() {
     // quiet slackening that leaves a regression test measuring nothing.
     let ca = a.engine.create_collection("shop", "big").unwrap();
     let payload = "x".repeat(1024 * 1024);
+    // A window ends by its bytes long before a frame is full, but with a whole entry. So one of
+    // them is what makes the first window too large for a frame. It is from before the limit on what
+    // a client may write (ADR-311): its merge state has the long name three times for each of the
+    // numbers under it, 58 MB.
+    a.engine.lift_admission_caps_for_test();
+    let policy = kimmy_core::MergePolicy::Field;
+    let wide = a.engine.create_collection_with_policy("shop", "wide", policy, None).unwrap();
     for i in 0..70 {
+        if i == 12 {
+            let numbers: bson::Document = (0..80).map(|i| (format!("f{i}"), 1i32.into())).collect();
+            a.engine.insert(&wide, doc! { "_id": 7i64, "n".repeat(240_000): numbers }).unwrap();
+        }
         a.engine.insert(&ca, doc! { "_id": format!("d{i}"), "blob": &payload }).unwrap();
     }
+    let first = a.engine.entries_for_peer(Hlc::ZERO, 1024, kimmy_storage::WalkScope::Background);
+    let held = first.unwrap().entries.into_iter().flat_map(|e| [e.body, e.meta]).flatten();
+    let held: usize = held.map(|bytes| bytes.len()).sum();
+    assert!(held > 64 << 20, "the premise: the first window, of {held} bytes, does not fit");
 
     // Several rounds, because a batch this heavy is deliberately not served in one.
     // The point is that it converges at all, rather than the peer refusing the same
@@ -359,6 +374,8 @@ async fn a_batch_of_large_entries_still_replicates() {
         .filter(|i| b.engine.get(&cb, &DocId::String(format!("d{i}"))).unwrap().is_none())
         .collect();
     assert!(missing.is_empty(), "these never replicated: {missing:?}");
+    let wide = b.engine.get_collection("shop", "wide").unwrap();
+    assert!(b.engine.get(&wide, &DocId::Int64(7)).unwrap().is_some());
 }
 
 #[tokio::test]
