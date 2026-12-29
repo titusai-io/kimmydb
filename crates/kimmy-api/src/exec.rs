@@ -2920,7 +2920,7 @@ impl Modify {
         answered: &Document,
     ) -> std::result::Result<(), String> {
         if let Some((projection, _)) = &self.answer {
-            projection.project_returned(&self.filter, matched, answered).map_err(|e| match e {
+            projection.check_returned(&self.filter, matched, answered).map_err(|e| match e {
                 kimmy_core::Error::InvalidQuery(reason) => reason,
                 other => other.to_string(),
             })?;
@@ -2969,7 +2969,7 @@ impl kimmy_storage::ModifySpec for Modify {
             return Ok(None);
         };
         let _writing = self.writing();
-        let mut next = doc.clone();
+        let mut next = update.starts_from(doc);
         // The engine reports this string as an `InvalidQuery`, so a refusal
         // that already is one gives its reason alone, rather than
         // `invalid query: invalid query: …`.
@@ -3260,7 +3260,7 @@ pub fn find_and_modify(
     deadline::check()?;
     // As `update`'s: a scan walks the collection in the write transaction
     // (ADR-199).
-    let outcome = kimmy_storage::blocking(|| {
+    let mut outcome = kimmy_storage::blocking(|| {
         if let Some(gathering) = Gathering::of(state, &candidates, &modify) {
             return state.engine.find_and_modify(&meta, &candidates, &gathering);
         }
@@ -3276,21 +3276,27 @@ pub fn find_and_modify(
     // projection, which reads the deadline; it is built whatever the clock says.
     let _written = deadline::Deadline::suspend();
 
-    let returned = match spec.return_document {
-        ReturnDocument::Before => outcome.before.clone(),
-        ReturnDocument::After => outcome.after.clone(),
-    };
     // A positional projection reads the element the filter matched in the
     // document it matched, which is the image from before the write. It was
     // checked against the image to return before the write, so it holds here.
+    let at = match (projection.as_ref(), outcome.before.as_ref()) {
+        (Some(projection), Some(matched)) => projection.position(&filter, matched)?,
+        _ => None,
+    };
+    // Of the two images only the one that is returned is held while the answer is made of it.
+    let stands = outcome.after.is_some();
+    let stored_id =
+        outcome.after.as_ref().and_then(|doc| doc.get(kimmy_storage::ID_FIELD)).cloned();
+    let returned = match spec.return_document {
+        ReturnDocument::Before => outcome.before.take(),
+        ReturnDocument::After => outcome.after.take(),
+    };
+    (outcome.before, outcome.after) = (None, None);
     let document = match returned {
         Some(doc) => {
             let shaped = match projection.as_ref() {
                 None => doc,
-                Some(projection) => {
-                    let matched = outcome.before.as_ref().unwrap_or(&doc);
-                    projection.project_returned(&filter, matched, &doc)?
-                }
+                Some(projection) => projection.project_owned(at.as_ref(), doc)?,
             };
             document_to_json(&shaped)
         }
@@ -3310,16 +3316,14 @@ pub fn find_and_modify(
     if let Some(id) = outcome.upserted {
         // The created document's own `_id`, as `insertedId` is (a binary's
         // subtype included): `after` is the image the engine stored.
-        let stored = outcome.after.as_ref().and_then(|doc| doc.get(kimmy_storage::ID_FIELD));
-        body["upsertedId"] =
-            crate::json::bson_to_json(&stored.map_or_else(|| id.to_bson(), Clone::clone));
+        body["upsertedId"] = crate::json::bson_to_json(&stored_id.unwrap_or_else(|| id.to_bson()));
     }
     if let Some(version) = outcome.version {
         // The version the write produced — what the next conditional write
         // names. A removal produces a tombstone's stamp, which nothing can
         // be conditional on, so it is reported only for a document that
         // still exists.
-        if outcome.after.is_some() {
+        if stands {
             put_version(&mut body, version);
         }
     }

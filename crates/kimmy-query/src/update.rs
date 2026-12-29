@@ -348,6 +348,17 @@ impl Update {
         }
     }
 
+    /// What the update is applied to where `doc` must stay as it is: a copy of it. A replacement reads nothing of it but
+    /// the `_id`, and is given no more, so that the document is not in memory twice.
+    pub fn starts_from(&self, doc: &Document) -> Document {
+        match self {
+            Update::Replace(_) => {
+                doc.get(ID_FIELD).map(|id| (ID_FIELD.to_string(), id.clone())).into_iter().collect()
+            }
+            Update::Operators(_) | Update::Pipeline(_) => doc.clone(),
+        }
+    }
+
     /// The first path this update writes that is not confined to the matched
     /// element of `array` and not unrelated to it (ADR-256), or `None`.
     ///
