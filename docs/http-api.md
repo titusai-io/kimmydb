@@ -195,9 +195,9 @@ fields. What other members send is always taken.
 
 In a collection with the merge policy `document` there is no such state, and any document under 16 MiB can be inserted and
 replaced. **An update, though, has the document in memory twice**, as it was and as it leaves it, and a long array of small
-documents takes some 40 times there what it takes stored. So an update may take the memory that the store leaves, and one that
-adds a field or an element an eighth less. An array of `{"x": 1}` can grow to about 180,000 of them with 1 GB and 600,000 with
-2 GB, and be changed when it is a little longer. Over it is `413 document_too_large`. A `$merge` that merges into a stored
+documents takes some 40 times there what it takes stored. So an update that adds a field or an element may take half of the memory
+that the store leaves, and one that adds none five eighths. An array of `{"x": 1}` can grow to about 100,000 of them with 1 GB
+and 340,000 with 2 GB, and be changed when it is a little longer. Over it is `413 document_too_large`. A `$merge` that merges into a stored
 document counts as an update. A replace and a delete are never refused for it, whichever door they come through.
 
 A stored document is also **at most 128 levels deep**, itself

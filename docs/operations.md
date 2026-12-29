@@ -508,8 +508,8 @@ what a member can send is met first. Longer names and deeper paths make a field 
   memory when it takes the document over. A member of 2 GB took 1.3 GB to join a write into a document of 400,000 fields.
 - Writes and joins take this memory one at a time. A `find`, an aggregation, a backup and a start do not decode the state.
 - **A collection with the merge policy `document` has no merge state, but an update there has the document in memory twice.**
-  It may take four times the figure of one write, which is all that the store leaves, and an eighth less if it adds a field or
-  an element of an array. That matters for long arrays of small documents: `{"x": 1}` takes 19 bytes stored and about 740 in
+  It may take twice the figure of one write, half of what the store leaves, and two and a half times if it adds no field and no
+  element of an array. That matters for long arrays of small documents: `{"x": 1}` takes 19 bytes stored and about 740 in
   memory. Over it is `413 document_too_large` as well. An insert, a replace, a delete and what a peer sends are not refused.
   To read such a document takes one copy of it.
 
