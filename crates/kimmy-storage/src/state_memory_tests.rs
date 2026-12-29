@@ -1,5 +1,8 @@
 //! What a client's write of a document of a `field` collection may take of the member's memory (ADR-318).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
 use bson::{Bson, Document, doc};
 use kimmy_core::effects::Effects;
 use kimmy_core::merge_state::Path;
@@ -346,5 +349,148 @@ fn freed_memory_is_given_back_before_a_large_write_only() {
         let before = GIVEN.get();
         assert_eq!(update(&e, &d, &One::Set("more")).unwrap().modified, 1);
         assert_eq!(GIVEN.get() - before, times, "{elements} elements");
+    }
+
+    // One that has room for it gives back what it freed itself as well, once it has let the writer go.
+    let _rooms = Rooms::of(&e);
+    let before = GIVEN.get();
+    assert_eq!(update(&e, &d, &One::Set("again")).unwrap().modified, 1);
+    assert_eq!(GIVEN.get() - before, 2);
+}
+
+/// The room that the large writes of a store have, and what was asked of it.
+#[derive(Default)]
+struct Rooms {
+    used: AtomicUsize,
+    asked: AtomicUsize,
+    none: AtomicBool,
+}
+
+struct Taken(usize, Arc<Rooms>);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.1.used.fetch_sub(self.0, SeqCst);
+    }
+}
+
+impl Rooms {
+    fn of(e: &Engine) -> Arc<Self> {
+        let rooms = Arc::<Self>::default();
+        let of = Arc::clone(&rooms);
+        e.set_room_of_large_writes(move |bytes| {
+            of.asked.fetch_add(1, SeqCst);
+            assert_eq!(of.used.fetch_add(bytes, SeqCst), 0, "one document at a time");
+            let room = Taken(bytes, Arc::clone(&of));
+            if of.none.load(SeqCst) { Err(CoreError::DeadlineExceeded) } else { Ok(Box::new(room)) }
+        });
+        rooms
+    }
+}
+
+/// [`One`], which looks whether there is room when it makes its result.
+struct Looks<'a>(One, &'a Rooms, AtomicBool);
+
+impl ModifySpec for Looks<'_> {
+    fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+        self.0.matches(doc)
+    }
+    fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
+        self.0.compare(a, b)
+    }
+    fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+        self.2.store(self.1.used.load(SeqCst) > 0, SeqCst);
+        self.0.apply(doc)
+    }
+    fn changes_a_copy(&self) -> bool {
+        self.0.changes_a_copy()
+    }
+    fn effects(&self, doc: &Document) -> Option<std::result::Result<Effects, String>> {
+        self.0.effects(doc)
+    }
+    fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+        None
+    }
+}
+
+/// A write that is no small one takes its room before it builds what the room is for, has it for as long as it has the
+/// writer, and gives it back however it ends. Where there is none, the write is refused and has changed nothing.
+#[test]
+fn a_large_write_has_room_for_as_long_as_it_has_the_writer() {
+    type Write = fn(&Engine, &CollectionMeta, usize) -> crate::Result<()>;
+    let update_one: Write = |e, c, _| update(e, c, &One::Set("more")).map(drop);
+    let replace: Write = |e, c, n| {
+        let mut next = numbers(n);
+        next.insert("more", 1);
+        e.replace(c, &ID, next, false).map(drop)
+    };
+    let insert: Write = |e, c, n| e.insert(c, numbers(n)).map(drop);
+    let bulk: Write =
+        |e, c, n| e.insert_many(c, vec![numbers(n)]).map(drop).map_err(|bulk| bulk.source);
+    let (field, document) = (MergePolicy::Field, MergePolicy::Document);
+    let writes = [
+        ("an update by field", field, true, update_one),
+        ("a replace by field", field, true, replace),
+        ("an update of a document", document, true, update_one),
+        ("an insert over a tombstone", field, false, insert),
+        ("inserts over a tombstone", field, false, bulk),
+    ];
+    for (name, policy, stands, write) in writes {
+        for (n, large) in [(10, false), (12_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+            e.set_merge_state_memory(80 << 20);
+            let c = e.create_collection_with_policy("shop", "c", policy, None).unwrap();
+            let rooms = Rooms::of(&e);
+            let mut document = numbers(n);
+            if policy == MergePolicy::Document {
+                document.insert("l", vec![doc! {}; 2 * n]);
+            }
+            e.insert(&c, document.clone()).unwrap();
+            if !stands {
+                assert!(e.delete(&c, &ID).unwrap());
+            }
+            assert_eq!(rooms.asked.load(SeqCst), 0, "{name}: nothing is built for an insert");
+            let vector = e.version_vector().unwrap();
+            rooms.none.store(true, SeqCst);
+            let done = write(&e, &c, n);
+            assert_eq!(rooms.used.load(SeqCst), 0, "{name}");
+            if !large {
+                done.unwrap();
+                assert_eq!(rooms.asked.load(SeqCst), 0, "{name}: an ordinary one asks for nothing");
+                continue;
+            }
+            assert!(
+                matches!(done, Err(StorageError::Core(CoreError::DeadlineExceeded))),
+                "{name}: {done:?}"
+            );
+            assert_eq!(
+                e.version_vector().unwrap(),
+                vector,
+                "{name}: a refused write mints no stamp"
+            );
+            rooms.none.store(false, SeqCst);
+            write(&e, &c, n).unwrap();
+            assert_eq!(rooms.used.load(SeqCst), 0, "{name}: it has let the writer go");
+            if stands {
+                let looks = Looks(One::Set("again"), &rooms, AtomicBool::new(false));
+                assert_eq!(
+                    e.modify_where(&c, &Candidates::Scan, &looks, None).unwrap().modified,
+                    1
+                );
+                // The merge state is built behind the update, and the copy of a document in it.
+                assert_eq!(looks.2.load(SeqCst), policy == MergePolicy::Document, "{name}");
+                assert_eq!(rooms.used.load(SeqCst), 0, "{name}");
+            }
+            if policy == MergePolicy::Document {
+                // Two in one commit have the room of one, first as they were and then as they are left.
+                document.insert("_id", 2i64);
+                e.insert(&c, document).unwrap();
+                rooms.asked.store(0, SeqCst);
+                let done = update(&e, &c, &One::Set("both")).unwrap();
+                assert_eq!((done.modified, rooms.asked.load(SeqCst)), (2, 4));
+                assert_eq!(rooms.used.load(SeqCst), 0, "{name}");
+            }
+        }
     }
 }

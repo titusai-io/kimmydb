@@ -77,6 +77,26 @@ pub const AGGREGATION: Wording = Wording {
                 reduce what later stages hold",
 };
 
+/// What a pool is, in the refusals of the requests that draw on it: an operator reads there what
+/// decides its size.
+#[derive(Clone, Copy, Debug)]
+pub struct Named {
+    /// What it is a pool of, in "the node's pool of {memory}".
+    pub memory: &'static str,
+    /// What the limit of one request is, in "the limit of N bytes one aggregation may hold at
+    /// once ({limit})".
+    pub limit: &'static str,
+    /// What its size is, in "({size}, N bytes, ..".
+    pub size: &'static str,
+}
+
+/// The pool of aggregations, and of what else is held to it (ADR-269).
+const AGGREGATIONS: Named = Named {
+    memory: "aggregation memory",
+    limit: "aggregate.memory_limit_bytes",
+    size: "aggregate.memory_pool_bytes",
+};
+
 /// What expressions hold in a process nobody has told otherwise: 1 GiB for each thread that
 /// evaluates one. A fallback for tests and for code that embeds the library, as
 /// [`DEFAULT_MEMORY_LIMIT_BYTES`] is; `kimmyd` derives `aggregate.expression_memory_bytes`.
@@ -389,6 +409,7 @@ struct Order {
 #[derive(Debug)]
 struct PoolInner {
     cap: usize,
+    named: Named,
     used: AtomicUsize,
     /// Who holds a reservation, oldest first, and the wake-up for a request that waits.
     order: Mutex<Order>,
@@ -403,15 +424,22 @@ struct PoolInner {
     pool_refusals: AtomicU64,
 }
 
-/// A byte total shared by every aggregation on a node. Cloning shares it.
+/// A byte total shared by every request of a kind on a node: the aggregations, or the pages of
+/// documents. Cloning shares it.
 #[derive(Clone, Debug)]
 pub struct MemoryPool(Arc<PoolInner>);
 
 impl MemoryPool {
-    /// A pool of `cap` bytes, none reserved.
+    /// The pool of the aggregations, of `cap` bytes, none reserved.
     pub fn new(cap: usize) -> Self {
+        Self::named(cap, AGGREGATIONS)
+    }
+
+    /// A pool of `cap` bytes, none reserved, that refusals call `named`.
+    pub fn named(cap: usize, named: Named) -> Self {
         MemoryPool(Arc::new(PoolInner {
             cap,
+            named,
             used: AtomicUsize::new(0),
             order: Mutex::new(Order::default()),
             freed: Condvar::new(),
@@ -681,13 +709,14 @@ impl Lease {
             if let Some(pool) = &inner.pool {
                 pool.0.limit_refusals.fetch_add(1, Ordering::Relaxed);
             }
+            let named = inner.pool.as_ref().map_or(AGGREGATIONS, |pool| pool.0.named);
             return Err(Error::ValueTooLarge {
                 what: self.what,
                 bytes: inner.used,
                 max: inner.cap,
                 limit: format!(
-                    "limit of {} bytes {} may hold at once (aggregate.memory_limit_bytes)",
-                    inner.cap, self.wording.holder
+                    "limit of {} bytes {} may hold at once ({})",
+                    inner.cap, self.wording.holder, named.limit
                 ),
                 remedy: self.wording.over_limit,
             });
@@ -728,8 +757,8 @@ impl Lease {
                         bytes: want,
                         pool: pool.cap(),
                         in_use: pool.used(),
-                        memory: "aggregation memory",
-                        setting: "aggregate.memory_pool_bytes",
+                        memory: pool.0.named.memory,
+                        setting: pool.0.named.size,
                         remedy: self.wording.pool_busy,
                     });
                 }

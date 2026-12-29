@@ -1800,16 +1800,28 @@ async fn the_aggregate_tool_runs_a_pipeline_as_the_calling_principal() {
 /// The response to a call of `aggregate` that answers 500 documents with a text of 1,000 times
 /// `character`, not read yet.
 async fn call_for_texts_of(server: &Server, character: &str) -> http::Response<axum::body::Body> {
-    use tower::ServiceExt;
-
     let text = json!({ "$literal": character.repeat(1_000) });
     let pipeline = json!([
         { "$limit": 1 }, { "$project": { "n": { "$range": [0, 500] }, "text": text } },
         { "$unwind": "$n" },
     ]);
+    call_unread(server, "aggregate", "orders", json!({ "pipeline": pipeline })).await
+}
+
+/// The response to a call of `tool` over `collection`, not read yet.
+async fn call_unread(
+    server: &Server,
+    tool: &str,
+    collection: &str,
+    more: Value,
+) -> http::Response<axum::body::Body> {
+    use tower::ServiceExt;
+
+    let mut arguments = json!({ "database": "sales", "collection": collection });
+    arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "aggregate",
-        "arguments": { "database": "sales", "collection": "orders", "pipeline": pipeline },
+        "name": tool,
+        "arguments": arguments,
     }});
     let request = http::Request::post("/mcp")
         .header("host", "127.0.0.1")
@@ -1820,6 +1832,44 @@ async fn call_for_texts_of(server: &Server, character: &str) -> http::Response<a
         .unwrap();
     let app = kimmy_mcp::mcp_router(Arc::clone(&server.state), Vec::new(), unhurried());
     app.oneshot(request).await.unwrap()
+}
+
+/// The page that the `find` tool answers counts against the account of the pages until it has been
+/// sent, as it does over REST (ADR-322), and is refused where it is more than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_find_is_charged_until_it_has_been_sent() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    server.state.set_page_memory(8 << 20, 0);
+    let pool = server.state.page_memory().pool();
+    server.engine.create_collection("sales", "texts").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let text = "x".repeat(1_000);
+    let docs = (0..4_000).map(|i| bson::doc! { "_id": i, "u": -i, "text": &text }).collect();
+    server.engine.insert_many(&meta, docs).unwrap();
+    for sort in [json!({ "_id": 1 }), json!({ "u": 1 })] {
+        let page = |limit: usize| json!({ "limit": limit, "sort": sort });
+        let answer = call_unread(&server, "find", "texts", page(1_000)).await;
+        assert_eq!(answer.status(), 200);
+        let held = pool.used();
+        let sent = answer.into_body().collect().await.unwrap().to_bytes();
+        assert!(sent.len() > 2_000_000, "{sort}: {}", sent.len());
+        assert_eq!(held, sent.len(), "{sort}");
+        assert_eq!((pool.used(), pool.holders()), (0, 0));
+        drop(call_unread(&server, "find", "texts", page(1_000)).await);
+        assert_eq!((pool.used(), pool.holders()), (0, 0));
+        // An ordinary one is not counted.
+        let answer = call_unread(&server, "find", "texts", page(100)).await;
+        assert_eq!((answer.status().as_u16(), pool.used()), (200, 0));
+
+        let answer = call_unread(&server, "find", "texts", page(4_000)).await;
+        let answer = answer.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["error"]["data"]["error"], "answer_too_large", "{sort}");
+        assert_eq!((pool.used(), pool.holders()), (0, 0));
+    }
 }
 
 /// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until

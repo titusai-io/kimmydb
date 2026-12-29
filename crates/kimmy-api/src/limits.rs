@@ -214,6 +214,85 @@ impl Default for AggregateMemory {
     }
 }
 
+/// What the pages of documents of all `find`s may hold together, and any one of them (ADR-322): an
+/// account of its own, so that neither a page nor an aggregation takes what the other needs.
+///
+/// A page is held for as long as its client takes to read it, and the write of a very large document
+/// can need more than half of what the store leaves. The two must not meet, so such a write takes
+/// from this account what it needs more than there is `beside` the pages.
+#[derive(Clone, Debug)]
+pub struct PageMemory {
+    pool: kimmy_query::budget::MemoryPool,
+    beside: usize,
+}
+
+/// How a page words a refusal.
+const PAGE: kimmy_query::budget::Wording = kimmy_query::budget::Wording {
+    holder: "one find",
+    over_limit: "use a smaller `limit` and go on with `nextCursor`, or ask for fewer fields with \
+                 `projection`; a sort that no index serves holds the documents of `skip` too",
+    pool_busy: "use a smaller `limit` and go on with `nextCursor`, or ask for fewer fields with \
+                `projection`",
+};
+
+/// How a write words one.
+const LARGE_WRITE: kimmy_query::budget::Wording = kimmy_query::budget::Wording {
+    holder: "one write",
+    over_limit: LARGE_WRITE_REMEDY,
+    pool_busy: LARGE_WRITE_REMEDY,
+};
+const LARGE_WRITE_REMEDY: &str = "keep the parts of a large document in documents of their own";
+
+impl PageMemory {
+    /// `bytes` for all pages, which one page may have while no other needs any, and `beside` them
+    /// what a write may take without asking.
+    pub fn new(bytes: usize, beside: usize) -> Self {
+        let named = kimmy_query::budget::Named {
+            memory: "memory for pages of documents and large writes",
+            limit: "a share of the memory of the member",
+            size: "a share of the memory of the member",
+        };
+        Self { pool: kimmy_query::budget::MemoryPool::named(bytes, named), beside }
+    }
+
+    /// From how many bytes on a page is a large one.
+    pub(crate) fn large(&self) -> usize {
+        self.pool.cap() / 12
+    }
+
+    /// What all of them draw on.
+    pub fn pool(&self) -> &kimmy_query::budget::MemoryPool {
+        &self.pool
+    }
+
+    /// Room for a write of `bytes`, which has the writer and so does not wait
+    /// ([`kimmy_storage::Engine::set_room_of_large_writes`]). It takes what it needs more than
+    /// there is beside the pages, and most writes nothing.
+    pub(crate) fn room_of_a_write(&self, bytes: usize) -> kimmy_core::Result<kimmy_storage::Room> {
+        let budget = kimmy_query::budget::BufferBudget::pooled(self.pool.cap(), &self.pool);
+        budget.wait_until(std::time::Instant::now());
+        let mut room = budget.lease_worded("the write of a large document", LARGE_WRITE);
+        room.charge(bytes.saturating_sub(self.beside))?;
+        Ok(Box::new(room))
+    }
+
+    /// The account of one page. It waits for others no longer than the request has left.
+    pub(crate) fn lease(&self) -> kimmy_query::budget::Lease {
+        let budget = kimmy_query::budget::BufferBudget::pooled(self.pool.cap(), &self.pool);
+        if let Some(left) = request_time_left() {
+            budget.wait_until(std::time::Instant::now() + left);
+        }
+        budget.lease_worded("the page of documents", PAGE)
+    }
+}
+
+impl Default for PageMemory {
+    /// For a state nobody has given a figure (tests and embedders).
+    fn default() -> Self {
+        Self::new(DEFAULT_AGGREGATE_MEMORY_LIMIT_BYTES, 0)
+    }
+}
+
 tokio::task_local! {
     /// When the request this task serves must be answered by: set by
     /// [`enforce_timeout`] for the handler it wraps, or by
@@ -548,7 +627,8 @@ impl ChunkedBody {
         self.len == 0
     }
 
-    /// The chunks, in order: all of [`ANSWER_CHUNK_BYTES`] but the last, which is what is left.
+    /// The chunks, in order: all of [`ANSWER_CHUNK_BYTES`] but the last, which is what is left, and
+    /// one before each body that was put in whole ([`ChunkWriter::append`]).
     pub fn chunks(&self) -> &[Bytes] {
         &self.chunks
     }
@@ -571,8 +651,12 @@ impl ChunkedBody {
     }
 }
 
+/// What the first chunk of a body is allocated at. It doubles up to [`ANSWER_CHUNK_BYTES`], so that
+/// one document does not cost a whole chunk.
+const FIRST_CHUNK_BYTES: usize = 1024;
+
 /// Writes into a [`ChunkedBody`]: a [`std::io::Write`] that fills a chunk allocated at its full
-/// size, then starts the next.
+/// size, then starts the next. Only the first grows.
 #[derive(Debug, Default)]
 pub struct ChunkWriter {
     done: ChunkedBody,
@@ -582,6 +666,12 @@ pub struct ChunkWriter {
 impl ChunkWriter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// With a first chunk of `bytes`, for who knows about how much there will be.
+    pub fn with_room(bytes: usize) -> Self {
+        let current = Vec::with_capacity(bytes.min(ANSWER_CHUNK_BYTES));
+        Self { current, ..Self::default() }
     }
 
     /// The bytes written so far.
@@ -596,36 +686,79 @@ impl ChunkWriter {
 
     /// End the body: the last chunk is cut to what it holds.
     pub fn finish(mut self) -> ChunkedBody {
+        self.end_chunk();
+        self.done
+    }
+
+    fn end_chunk(&mut self) {
         if !self.current.is_empty() {
             self.current.shrink_to_fit();
             self.done.len += self.current.len();
             self.done.chunks.push(Bytes::from(std::mem::take(&mut self.current)));
         }
-        self.done
     }
-}
 
-impl std::io::Write for ChunkWriter {
-    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
-        let written = buf.len();
+    /// Put `body` behind what has been written: copied where it is less than a chunk, and else
+    /// as its chunks are, so that a large one is not there twice.
+    pub fn append(&mut self, body: ChunkedBody) {
+        if body.len < ANSWER_CHUNK_BYTES {
+            body.chunks.iter().for_each(|chunk| self.put(chunk));
+            return;
+        }
+        self.end_chunk();
+        self.done.len += body.len;
+        self.done.chunks.extend(body.chunks);
+    }
+
+    /// Room for `more` bytes in the chunk that is written, as far as a chunk goes.
+    fn grow(&mut self, more: usize) {
+        let (len, full) = (self.current.len(), ANSWER_CHUNK_BYTES);
+        let first = self.done.chunks.is_empty();
+        let twice = if first { (2 * self.current.capacity()).max(FIRST_CHUNK_BYTES) } else { full };
+        self.current.reserve_exact(twice.max(len + more).min(full) - len);
+    }
+
+    #[inline]
+    fn put(&mut self, buf: &[u8]) {
+        // Most of what is written is a name, a comma or a number.
+        if buf.len() < self.current.capacity().min(ANSWER_CHUNK_BYTES) - self.current.len() {
+            self.current.extend_from_slice(buf);
+        } else {
+            self.put_over(buf);
+        }
+    }
+
+    /// [`Self::put`] where the chunk is full or has to grow.
+    fn put_over(&mut self, mut buf: &[u8]) {
         while !buf.is_empty() {
-            if self.current.capacity() == 0 {
-                self.current = Vec::with_capacity(ANSWER_CHUNK_BYTES);
-            }
-            let room = ANSWER_CHUNK_BYTES - self.current.len();
-            let take = room.min(buf.len());
+            let take = (ANSWER_CHUNK_BYTES - self.current.len()).min(buf.len());
             // A chunk with no room left is pushed below before the next pass: if it is not, this
             // fails rather than loops for ever.
             assert!(take > 0, "the chunk writer made no progress");
+            if self.current.capacity() - self.current.len() < take {
+                self.grow(take);
+            }
             let (now, later) = buf.split_at(take);
             self.current.extend_from_slice(now);
             buf = later;
             if self.current.len() == ANSWER_CHUNK_BYTES {
-                self.done.len += ANSWER_CHUNK_BYTES;
-                self.done.chunks.push(Bytes::from(std::mem::take(&mut self.current)));
+                self.end_chunk();
             }
         }
-        Ok(written)
+    }
+}
+
+impl std::io::Write for ChunkWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.put(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.put(buf);
+        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1095,6 +1228,38 @@ mod tests {
         exact.write_all(&vec![9u8; 2 * ANSWER_CHUNK_BYTES]).unwrap();
         assert_eq!(exact.finish().chunks().len(), 2);
         assert!(ChunkWriter::new().finish().chunks().is_empty());
+    }
+
+    #[test]
+    fn the_chunk_writer_copies_a_small_body_and_takes_a_large_one_as_it_is() {
+        use std::io::Write as _;
+        let body = |bytes: usize, with: u8| {
+            let mut writer = ChunkWriter::new();
+            writer.write_all(&vec![with; bytes]).unwrap();
+            writer.finish()
+        };
+        let mut writer = ChunkWriter::new();
+        writer.write_all(b"[").unwrap();
+        writer.append(body(300, 1));
+        let large = body(ANSWER_CHUNK_BYTES + 5, 2);
+        let pointers: Vec<_> = large.chunks().iter().map(|chunk| chunk.as_ptr()).collect();
+        writer.append(large);
+        writer.append(body(0, 3));
+        writer.append(body(ANSWER_CHUNK_BYTES - 1, 4));
+        writer.write_all(b"]]").unwrap();
+        assert_eq!(writer.len(), 2 * ANSWER_CHUNK_BYTES + 307);
+        let whole = writer.finish();
+        let sizes: Vec<usize> = whole.chunks().iter().map(Bytes::len).collect();
+        assert_eq!(sizes, [301, ANSWER_CHUNK_BYTES, 5, ANSWER_CHUNK_BYTES, 1]);
+        assert_eq!(whole.chunks()[1].as_ptr(), pointers[0], "not copied");
+        let expected = [
+            &b"["[..],
+            &[1; 300],
+            &[2; ANSWER_CHUNK_BYTES + 5],
+            &[4; ANSWER_CHUNK_BYTES - 1],
+            b"]]",
+        ];
+        assert_eq!(whole.to_vec(), expected.concat());
     }
 
     #[test]

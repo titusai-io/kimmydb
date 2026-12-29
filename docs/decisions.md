@@ -34874,7 +34874,7 @@ All of these were answered. Of 64 clients with such filters at 1 GiB 26 were ref
 - A merge of more than 32,000 probes takes less memory and a little more time. With 100,000 short numbers, all of them stored, a page of 10,000 documents took 41 MiB and 0.37 s, and 79 MiB and 0.26 s with every range open.
 - A `find` whose answers to `covers` pass the memory limit of an aggregation is refused, where a member with enough memory sent it. Fewer stamps at a time or a smaller `limit` answer it.
 - A `find` with `covers` still answers for each document that it reads, before the filter is asked, so the time goes with the stamps times the documents read. It ends with the time of the request, as any read does.
-- **The documents of a page are not counted**, with `covers` or without. A page of 10,000 large documents takes what they take.
+- The documents of the page are counted apart ([ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers)).
 - An expression that stands inside a `$lookup` goes through the names in scope once when it is parsed, so the time to parse many expressions under many names goes with both.
 
 ## ADR-321 — A document that is made and deleted over and over keeps its deletes and not its dead lives
@@ -34932,3 +34932,64 @@ The proof needs that no life has seen a delete at or above its own stamp. Every 
 - **The rewind of 0.75.0 does not know the shorter states.** On any member of 0.75.0 that has taken one, one that went back or one that never was upgraded, a rewind can take away a document that stood at the target, and says no more than that it removed one. The digests that then differ were not repaired within three minutes.
 - A repair that gives a dead life back, or takes one away, changes the version of a document that is itself the same. A write that names the version it read (`if_stamp`) is then refused once, as after any repair.
 - **For a lock that is taken very often, update a field of one document, or use the merge policy `document`.** Neither grows.
+
+---
+
+## ADR-322 — A page of documents costs once what it answers
+
+**Status:** accepted, for 0.76.0. Completes [ADR-150](#adr-150--a-page-holds-what-it-returns-the-projection-is-applied-where-a-match-is-visited), after which a page held what it returns, and follows [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member) and [ADR-320](#adr-320--one-request-does-not-hold-one-of-its-parts-times-another). Answers are the same, byte for byte. Nothing changes in the store or the protocol.
+
+**The problem.** A `find` held every document of its page decoded until the last was there, and then wrote them all. In memory a decoded document is a multiple of its text: twice for a long text, about 15 times for a list of order lines. The default limit of 100, over documents of 1 MB with such lines, took 1.3 GB, and with a limit of 300 it was 4.3 GB. One request, for which the grant to read is enough, ended a member of 1, 2 or 4 GB.
+
+**Decision.**
+
+1. **A document is written when it is visited, and let go.** Every path that makes a page puts a document into it the same way: it is written into the text of the answer, or made a value for a caller in the process, and only then is the next one read. The text is in pieces of 64 KiB, so it is not copied when it grows, and its pieces are what is sent.
+2. **A sort in memory keeps its documents in the form of the answer.** It has to hold `skip + limit` of them until the end. The first 8 MiB, as decoded, stay as they are, because a document that a later one displaces would have been written for nothing, and an ordinary page is under that. What is over it is written when it is kept.
+3. **What a page holds is counted while it is written** and until it has been sent, or its client has left. All pages together may take three eighths of what the store leaves of the member's memory, found as in ADR-318, and one page all of it while no other needs any. Over that the answer is `413 answer_too_large`, which names a smaller `limit` with `nextCursor`, and `projection`. The first 1 MiB is not counted, so a page of 100 documents of 10 KB is answered whatever other requests hold.
+4. **A page is not cut short for its bytes.** A short page means that there is no more: clients end a walk on it.
+5. **The write of a very large document takes room from the same account.** Such a write can take five eighths of what the store leaves (ADR-318), and a page is there for as long as its client takes to read it, so the two would meet sooner or later. The share of a write is a quarter. One and an eighth of it is there beside the pages at all times. A write that was counted for more takes the rest from the account of the pages, before it makes its copy or builds the merge state, and has it until it lets the writer go. Of several documents in one commit it is the one that is written that counts, and what a commit keeps of the others is under half a share. The largest leaves the pages an eighth of a share, so that pages of some megabytes do not keep it out. It does not wait, because the other writes wait for it: where pages have the memory it is answered `503 timeout`, with nothing written. A page that finds such a write there waits if it is the older of the two, and is answered `503` if not. All other writes ask for nothing.
+6. **What was freed is given back to the system** when a page becomes a large one, and by the thread of such a write when it has let the writer go. The allocator would keep it for the thread that freed it, beside what is counted.
+7. **A caller in the process is held to the same.** The `find` tool of MCP gets values, not text. They are counted with the texts that the tool makes of them, until those have been sent.
+
+**Why this figure.** No answer over HTTP should be refused that a member of the same size could give before. A page held each document decoded and then the text beside them, so an answer cost at least twice its bytes, and the largest that an idle member could give is one of long texts. The limit of one aggregation would refuse such answers: it is 53 MB with 1 GB of memory. Half of what the store leaves was tried too, which is 224 MiB with 1 GiB. Read slowly, beside bodies of requests that fill their account, such a page took the member 7 MB over its memory, and 50 MB with an update of a very large document.
+
+| Memory | The largest page answered by 0.75.0, on an idle member | The pages may take | A write takes beside them, without asking |
+|---|---:|---:|---:|
+| 1 GiB | 160 MiB | 168 MiB | 126 MiB |
+| 2 GiB | 480 MiB | 552 MiB | 414 MiB |
+| 4 GiB | 1,000 MiB | 1,200 MiB | 900 MiB |
+
+**Considered.** *A page that ends at a number of bytes, with a `nextCursor`*: a client that ends its walk on a short page, as [HTTP API](http-api.md) says it may, would lose the rest without a sign. *An answer that is sent while it is read*: a failure behind the first document could no longer have a status, and a slow client would hold the snapshot of the store open. *Keeping the stored bytes for a sort*: a projection would be applied twice, and for the documents where it matters they are no smaller than the text.
+
+**Measured** on a workstation, at a member's peak with other work beside it. The answers are documents of 1 MB, of order lines unless it says otherwise:
+
+| Memory | A page of | 0.75.0 | Now |
+|---|---|---:|---:|
+| 1 GiB | 60 documents | 1,740 MB | 470 MB |
+| 1 GiB | 200 documents | over 1,700 MB | `413` |
+| 1 GiB | 100 documents, sorted in memory | over 1,700 MB | 490 MB |
+| 1 GiB | 160 documents of one long text each | 990 MB | 620 MB |
+| 2 GiB | 100 documents | 2,680 MB | 500 MB |
+| 4 GiB | 100 documents | 2,750 MB | 770 MB |
+| 4 GiB | 300 documents | over 6,400 MB | 960 MB |
+
+What is over the memory of the member ended it. The figures there are from one with a higher limit and otherwise the same. An idle member with a full page cache has 420 to 550 MB of that. The CPU time of ordinary pages, of documents of 835 bytes, went down by 5 to 10 % for 100 and 1,000 documents by `_id`, by an index, with stamps and with a projection. For ten documents of one key and for a sort in memory it is within 4 % of what it was.
+
+**Tests.** `find_page_tests.rs` asks 100 random `find`s over every path and compares each answer to a text made of the documents alone, and what is counted to the length of it. It has the refusals of each path at the byte where they begin, a sort that displaces, and a page and a write that meet in both orders. `tests/memory.rs` measures a page under the counting allocator. `state_memory_tests.rs` has the room of a write on each way that a document is written again.
+
+**Costs.**
+- A page of more than three eighths of what the store leaves is refused. Before, it ended the member. Large pages at one time are held to that together.
+- Slow readers of large pages can have the writes of the largest documents answered `503` until they have read. With 1 GiB of memory these are writes that take more than 126 MiB, such as a `$set` in a list of some 13,000 order lines or more.
+- Over MCP a page is refused sooner than before: the tool writes it three times, and all of that counts. With 1 GiB of memory it takes pages of up to 42 MB, where 80 MB were answered on an idle member.
+- A sort in memory holds the documents that `skip` passes over too, and they count.
+- The bodies of requests have their own account beside this one (ADR-319), and so do aggregations. With 1 GiB of memory a member that has all of them full at one time, and a full page cache, comes near to its memory. Of the 1,010 MB that such a member has, with a database file that takes 5 s for a sync:
+
+| At one time | Before | Now |
+|---|---:|---:|
+| Four clients with updates at the bound of one write | 870 to 980 MB | 590 to 910 MB |
+| A page of 167 MB, right after them | 990 MB for one of 160 MB alone | 580 to 850 MB |
+| The updates and large bodies | 860 to 910 MB | 720 to 760 MB |
+| The updates, large bodies and two aggregations | 880 to 1,080 MB | 820 to 1,000 MB |
+| The updates, large bodies, two aggregations and a page of 167 MB | the same | 830 MB, the updates `503` |
+
+With 2 GiB none of them took more than 1,540 of 2,034 MB. On a disk so busy that an append to the commit log took seconds, the updates and large bodies ended the member with 1 GiB in two of four runs, as they had before in one of two.

@@ -591,10 +591,15 @@ impl KimmyMcp {
             stamps: false,
             covers: None,
         };
-        render(
-            &self.state,
-            exec::find(&self.state, &auth, &args.database, &args.collection, params),
-        )
+        let (db, coll) = (&args.database, &args.collection);
+        let answer = exec::find_value_held(&self.state, &auth, db, coll, params, written);
+        // What the documents take, and what is made of them, is held until the answer has been
+        // sent.
+        let answer = answer.map(|(answer, lease)| {
+            AnswerHold::keep(&ctx, lease);
+            answer
+        });
+        render(&self.state, answer)
     }
 
     /// Count matching documents.

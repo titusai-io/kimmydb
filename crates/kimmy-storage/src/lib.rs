@@ -696,7 +696,7 @@ pub use snapshot::{
     SNAPSHOT_PAGE_BYTES, ScopedRegisterAnswer, ServeVerdict, SnapshotApplied, SnapshotCursor,
     SnapshotDoc, SnapshotPage, SnapshotPolicy, SnapshotProgress, SnapshotTombstone,
 };
-pub use state_memory::before_a_large_write;
+pub use state_memory::{Room, before_a_large_write, give_back};
 pub use summaries::{SummariesOff, SummaryGuard, SummaryWriteOutcome};
 pub use sync::{
     EntryWait, MarkedRange, PeerWindow, PullTiming, SyncOutcome, UnknownCollection, WindowEnd,

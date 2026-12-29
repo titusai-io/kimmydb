@@ -591,6 +591,32 @@ Where two members are both up and can never reach each other, one of them can dr
 one of them has heard from a member of 0.75.0, also when that one is down since. The digest finds such documents different until that member is
 upgraded, or, while it is down, the one that has heard from it is restarted. No document is lost.
 
+### Memory of pages of documents
+
+A `find` writes each document into its answer when it reads it, so a page takes the bytes of its answer and not a multiple of
+them. **All pages together may take three eighths of the memory that the store leaves, and one page all of that**, over which it is
+refused ([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers)). A page is counted until the answer has been
+sent, or the client has left. The startup log says the figure: `page memory: the pages of all finds together may take .. bytes, and one of
+them all of it (three eighths of what the store leaves of .., .. bytes)`. There is no setting for it, but a larger page cache makes it less.
+
+| Container memory | Pages | A write beside them, without asking |
+|---|---|---|
+| 1 GiB | 176,160,768 | 132,120,576 |
+| 2 GiB | 578,813,952 | 434,110,464 |
+| 4 GiB | 1,258,291,200 | 943,718,400 |
+
+- **An ordinary page is not counted**: up to 1 MiB, which is the default page of 100 documents of 10 KB.
+- **`413 answer_too_large`** that names `the page of documents` is for one page over the limit. A smaller `limit` with `nextCursor`
+  reads the same documents, and a `projection` leaves out what is not needed. A sort that no index serves holds the documents that `skip`
+  passes over as well. The `find` tool of MCP writes each page more than once, and what it makes of a page is counted.
+- **`503 timeout`** that names `memory for pages of documents and large writes` is for a page while others have the memory, or for a
+  write. Large pages that clients read slowly are the usual cause.
+- **An update or a replace of a very large document takes room there too**, for what it takes more than the figure on the right, and is
+  answered `503` at once where there is none. That is an update of a list of some 13,000 order lines or more with 1 GiB of memory, and a
+  change of a document that is over [what one write may take](#memory-of-the-merge-state-of-a-wide-document). Nothing was written, and it can
+  be sent again. (A `multi` update that has committed a part before is `500 partially_applied`, as with any failure there.) Other writes never
+  ask.
+
 ### Refused at startup
 
 These are configuration errors, caught before serving rather than surfacing as

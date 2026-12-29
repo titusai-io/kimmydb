@@ -239,6 +239,49 @@ fn an_unsorted_page_of_ids_holds_the_ids_and_not_the_documents() {
     );
 }
 
+/// A page of whole documents holds its text once (ADR-322), whichever way it is made: a hundred
+/// documents that are seven times their text once they are decoded.
+#[test]
+fn a_page_of_whole_documents_holds_its_answer_and_not_the_decoded_documents() {
+    let _measuring = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    const PAGE: usize = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let state = fixture(&dir);
+    let index = vec![kimmy_storage::IndexField::ascending("n")];
+    state.engine.create_index("app", "docs", index, false, None).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+    let ids: Vec<usize> = (0..PAGE).collect();
+    for (way, sorts) in [
+        (json!({}), false),
+        (json!({ "_id": { "$in": ids } }), false),
+        // The least element of `x` is the `_id`: each document displaces another.
+        (json!({}), true),
+    ] {
+        let page = || FindParams {
+            filter: Some(way.clone()),
+            sort: sorts.then(|| json!({ "x": -1 })),
+            limit: Some(PAGE),
+            ..Default::default()
+        };
+        let answer = || rt.block_on(exec::find_response(&state, &root(), "app", "docs", page()));
+        drop(answer().unwrap());
+        let before = live();
+        reset_peak();
+        let response = answer().unwrap();
+        let held = peak().saturating_sub(before);
+        let body = rt.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+        let count = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["count"].clone();
+        assert_eq!(count, PAGE);
+        // Beside the text: what a page of ids may hold, a chunk, and the documents that a sort
+        // leaves as they are.
+        let decoded = if sorts { 8 << 20 } else { 0 };
+        let bound = body.len() + 8 * decoded_bytes() + (1 << 20) + decoded;
+        println!("{way} {sorts}: {held} bytes for an answer of {}, at most {bound}", body.len());
+        assert!(bound < PAGE * decoded_bytes() / 2, "the bound tells the two apart: {bound}");
+        assert!(held < bound, "{way} {sorts}: {held} bytes for an answer of {}", body.len());
+    }
+}
+
 #[test]
 fn a_sorted_page_of_ids_holds_its_sort_keys_and_not_the_documents() {
     let _measuring = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -918,7 +918,7 @@ impl Engine {
             ),
         })?;
         if let (Some(admitted), Some(next)) = (admitted, &next) {
-            admitted.admit(next)?;
+            admitted.admit(self, next)?;
         }
         // The last guard (ADR-111) for a store keyed by `_id`: whatever a spec answers, a
         // post-image under another key is not written. `update::apply_matched` judges
@@ -1265,7 +1265,7 @@ impl Engine {
                 }
                 let state = stored.as_deref().unwrap_or_default();
                 let before = Before { state, document: Some(&found.doc), body: found.body.len() };
-                writer.admit_memory(before, doc, body.len())?;
+                self.make_room(writer.admit_memory(before, doc, body.len())?)?;
                 let Some(dry) = field_write::dry_run(writer, stored.as_deref(), how(doc), body)?
                 else {
                     return Ok(None);
