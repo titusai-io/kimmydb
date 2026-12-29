@@ -154,6 +154,8 @@ pub struct Engine {
     /// must never be held across a redb commit.
     clock: Mutex<HlcClock>,
     events: broadcast::Sender<Arc<OplogEntry>>,
+    /// Wakes the change streams after each publication. They read the entries from the log.
+    pub(crate) published: broadcast::Sender<()>,
     /// Collections buried without an entry of their own, one notice per burial
     /// or per sweep (ADR-229): what ends a collection-scope change stream and
     /// makes the vector cache forget a graph when no `DropCollection` entry
@@ -2614,6 +2616,7 @@ impl Engine {
             repairs_at_open,
             clock: Mutex::new(clock),
             events,
+            published: broadcast::channel(EVENT_BUFFER).0,
             buried: broadcast::channel(EVENT_BUFFER).0,
             swept: Mutex::new(Default::default()),
             collections_generation: std::sync::atomic::AtomicU64::new(0),
@@ -4259,9 +4262,10 @@ impl Engine {
 
     /// Subscribe to the live change feed.
     ///
-    /// This is only half of a change stream: on its own it starts at "now" and
-    /// misses anything already written. [`crate::watch`] combines it with an
-    /// oplog replay to deliver a gap-free sequence.
+    /// On its own it starts at "now" and misses anything already written: a
+    /// gap-free sequence is a change stream ([`Self::watch`]). An entry is held
+    /// for as long as one subscriber has not received it, so this is for a task
+    /// that never waits for a client or for another member.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<OplogEntry>> {
         self.events.subscribe()
     }
@@ -6918,10 +6922,14 @@ impl Engine {
     /// Called only *after* a successful commit. Publishing before the commit
     /// would let a subscriber observe a change that then rolled back.
     pub(crate) fn publish(&self, entries: Vec<OplogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
         for entry in entries {
             // An error here just means nobody is listening.
             let _ = self.events.send(Arc::new(entry));
         }
+        let _ = self.published.send(());
     }
 
     // -----------------------------------------------------------------------

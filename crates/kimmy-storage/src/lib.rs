@@ -712,7 +712,7 @@ pub use vectors::{
 pub use watch::{
     ArrivalWindow, ChangeEvent, ChangeStream, ExamineBudget, InvalidateReason, Met, OplogWindow,
     Reader, ResumeRefusal, ResumeVerdict, Shown, ShownForDelivery, WatchOptions, WatchScope,
-    set_test_serve_walk_budget, set_test_serve_walk_linear,
+    WindowRoom, set_test_serve_walk_budget, set_test_serve_walk_linear,
 };
 #[cfg(test)]
 mod gate_rows_tests;

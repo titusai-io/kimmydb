@@ -907,26 +907,30 @@ impl Engine {
         limit: usize,
         scope: WalkScope,
     ) -> Result<OplogWindow> {
-        self.entries_for_delivery_passing(from, limit, scope, |_| false, |_| false)
+        self.entries_for_delivery_passing(from, limit, scope, |_| false, |_| false, |_| true)
     }
 
     /// [`Self::entries_for_delivery`], for a caller that knows some entries cannot be owed: a row `passed` by its stamp is
     /// passed over unread, and a row `dropped` once read is not handed over. Neither counts towards `limit` and both still move
     /// `scanned_to`, as any entry the walk skips; so a window that holds `limit` entries has gone through everything between
-    /// them that was passed or dropped. Both are pure: they are asked once per row, whatever the walk did before.
+    /// them that was passed or dropped. An entry that is not `shown` is handed over without its document, which is then not
+    /// held (ADR-323). All three are pure: they are asked once per row, whatever the walk did before.
     pub fn entries_for_delivery_passing(
         &self,
         from: Hlc,
-        limit: usize,
+        room: impl Into<crate::WindowRoom>,
         scope: WalkScope,
         passed: impl Fn(&Stamp) -> bool,
         dropped: impl Fn(&OplogEntry) -> bool,
+        shown: impl Fn(&OplogEntry) -> bool,
     ) -> Result<OplogWindow> {
-        self.entries_for_delivery_in(from, limit, scope, None, passed, dropped)
+        let walk = (from, room.into(), scope);
+        self.entries_for_delivery_in(walk, None, passed, dropped, shown)
     }
 
     /// [`Self::entries_for_delivery_passing`], capped by an [`ExamineBudget`] so callers
-    /// such as `/metrics` scrapes never perform an unbounded oplog scan.
+    /// such as `/metrics` scrapes never perform an unbounded oplog scan. The
+    /// entries come without their documents: such a caller counts them.
     pub fn entries_for_delivery_bounded(
         &self,
         from: Hlc,
@@ -936,17 +940,17 @@ impl Engine {
         passed: impl Fn(&Stamp) -> bool,
         dropped: impl Fn(&OplogEntry) -> bool,
     ) -> Result<OplogWindow> {
-        self.entries_for_delivery_in(from, limit, scope, Some((budget, Hlc::ZERO)), passed, dropped)
+        let walk = (from, limit.into(), scope);
+        self.entries_for_delivery_in(walk, Some((budget, Hlc::ZERO)), passed, dropped, |_| false)
     }
 
     fn entries_for_delivery_in(
         &self,
-        from: Hlc,
-        limit: usize,
-        scope: WalkScope,
+        walk: (Hlc, crate::WindowRoom, WalkScope),
         budget: Option<(crate::ExamineBudget, Hlc)>,
         passed: impl Fn(&Stamp) -> bool,
         dropped: impl Fn(&OplogEntry) -> bool,
+        shown: impl Fn(&OplogEntry) -> bool,
     ) -> Result<OplogWindow> {
         let txn = self.consumer_read()?;
         let unapplied = txn.open_table(crate::tables::OPLOG_UNAPPLIED)?;
@@ -962,10 +966,16 @@ impl Engine {
                     }
                 }
         };
-        let keep = |entry: &OplogEntry| is_delivered_to_consumers(entry.kind) && !dropped(entry);
+        let keep = |entry: &mut OplogEntry| {
+            let keep = is_delivered_to_consumers(entry.kind) && !dropped(entry);
+            if keep && !shown(entry) {
+                entry.body = None;
+            }
+            keep
+        };
         let window = self.read_oplog_linear_decoding(
             &txn,
-            (from, limit, scope),
+            walk,
             skip,
             keep,
             budget,

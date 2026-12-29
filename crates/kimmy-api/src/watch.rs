@@ -870,14 +870,16 @@ async fn pump(
                 {
                     break;
                 }
-                if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
+                let text = payload.to_string();
+                let ends = matches!(event, ChangeEvent::Invalidate { .. });
+                // The client takes the time it takes. Only what it is sent is held as long, and not the document that it was
+                // made of, three times over (ADR-323).
+                drop((event, payload));
+                if socket.send(Message::Text(text.into())).await.is_err() || ends {
                     break;
                 }
                 skipped_since_send = 0;
                 last_sent = Instant::now();
-                if matches!(event, ChangeEvent::Invalidate { .. }) {
-                    break;
-                }
             }
             () = tokio::task::yield_now(), if pending_historical.is_some() => {
                 if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take())

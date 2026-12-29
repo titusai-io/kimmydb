@@ -39,6 +39,10 @@ use crate::walk::{Rows, WalkScope, WalkTable, open_walk_table};
 /// How many oplog entries are read per replay batch.
 const REPLAY_BATCH: usize = 1024;
 
+/// A batch also ends with the entry with which their documents come to this much, which is what as many of 1 KB take. A
+/// stream has its batch for as long as its client takes to receive it (ADR-323).
+const REPLAY_BATCH_BYTES: usize = 1 << 20;
+
 /// How long a stream read for a feature that nothing uses rests once it has moved to the end of the log. Every write
 /// wakes it, and one move covers all that came meanwhile. An entry after a quiet time is not kept waiting.
 const UNUSED_REST: std::time::Duration = std::time::Duration::from_millis(100);
@@ -583,7 +587,7 @@ impl Engine {
     pub fn watch(&self, scope: WatchScope, options: WatchOptions) -> Result<ChangeStream> {
         // Step 1: subscribe *before* reading the oplog. Reversing these two
         // lines reintroduces the gap this whole module exists to avoid.
-        let rx = self.subscribe();
+        let rx = self.published.subscribe();
         // And the notices of collections buried without an entry (ADR-229), for
         // a stream of one collection: the sweep under a database's tombstone, a
         // snapshot page's drop. Before the resolve below for the same reason as
@@ -1487,6 +1491,13 @@ impl Engine {
         Ok(out)
     }
 
+    /// With how many bytes a stream's batch ends: [`REPLAY_BATCH_BYTES`], and less where so many streams are open that
+    /// their batches would take more than the documents of one commit may ([`Engine::memory_of_a_commit`]).
+    fn bytes_of_a_replay_batch(&self) -> usize {
+        let streams = self.published.receiver_count().max(1);
+        REPLAY_BATCH_BYTES.min(self.memory_of_a_commit() / streams).max(1)
+    }
+
     /// [`Self::read_arrival_batch_until`] with nowhere to stop short, for a reader no removal ends.
     #[cfg(test)]
     fn read_arrival_batch(
@@ -1526,6 +1537,9 @@ impl Engine {
     /// 18, `crate::retention_record`). Asked in this read's transaction, before its rows: the reader is ended there,
     /// never handed the rows around the gap. Otherwise the read answers the present pass, read in the same
     /// transaction, which every token of its entries carries.
+    ///
+    /// It also ends, short of `limit`, by what its entries hold ([`Engine::bytes_of_a_replay_batch`]), with one entry at
+    /// the least.
     ///
     /// **For one feature** (`concerning`) it passes over the entries of every collection that does not use it by the
     /// kind and the collection at the head of the row, and nothing else of them is read. They count towards `limit`.
@@ -1575,6 +1589,7 @@ impl Engine {
         let mut last = None;
         let mut passed = None;
         let mut passed_over = 0;
+        let (mut bytes, room) = (0, self.bytes_of_a_replay_batch());
         // The last collection asked about: entries of one come in runs.
         let mut asked: Option<(CollectionId, bool)> = None;
         let mut reached_tail = true;
@@ -1620,13 +1635,15 @@ impl Engine {
                     entry_reads::note();
                     // Without its merge state: what a stream shows of a `field` document is read from the document's row.
                     let entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
+                    let entry_len = entry.body.as_ref().map_or(0, Vec::len);
                     out.push((seq.value(), entry));
+                    bytes += entry_len;
                     passed = None;
                 } else {
                     passed = Some(codec::decode_oplog_key(key.value())?);
                     passed_over += 1;
                 }
-                if out.len() + passed_over >= limit {
+                if out.len() + passed_over >= limit || bytes >= room {
                     reached_tail = arrival.range(seq.value() + 1..)?.next().transpose()?.is_none();
                     break;
                 }
@@ -1683,7 +1700,8 @@ impl Engine {
 
     /// Walk `OPLOG_ARRIVAL` starting at arrival sequence `from_seq` (inclusive),
     /// returning up to `limit` entries matching `keep(seq, entry)`, bounded by
-    /// `budget` and stop-aware under `scope`.
+    /// `budget` and stop-aware under `scope`. They come without their documents,
+    /// for a caller that counts them (ADR-323).
     pub fn entries_after_arrival_bounded(
         &self,
         from_seq: u64,
@@ -1706,8 +1724,9 @@ impl Engine {
             if unapplied.get(key.value())?.is_none()
                 && let Some(raw) = oplog.get(key.value())?
             {
-                let entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
+                let mut entry = codec::decode_oplog_entry_body(key.value(), raw.value())?;
                 if keep(seq.value(), &entry) {
+                    entry.body = None;
                     window.entries.push((seq.value(), entry));
                     if window.entries.len() >= limit {
                         window.exhausted = false;
@@ -1849,17 +1868,26 @@ impl Engine {
         budget: Option<(ExamineBudget, Hlc)>,
     ) -> Result<OplogWindow> {
         let decode = codec::decode_oplog_entry;
-        self.read_oplog_linear_decoding(txn, (from, limit, scope), skip, keep, budget, decode)
+        let keep = |entry: &mut OplogEntry| keep(entry);
+        self.read_oplog_linear_decoding(
+            txn,
+            (from, limit.into(), scope),
+            skip,
+            keep,
+            budget,
+            decode,
+        )
     }
 
     /// [`Self::read_oplog_linear_in`] with the function that makes an entry of a row: [`codec::decode_oplog_entry`], or
-    /// [`codec::decode_oplog_entry_body`] for a reader of no merge state.
+    /// [`codec::decode_oplog_entry_body`] for a reader of no merge state. `keep` may take out of an entry what its reader
+    /// has no use for.
     pub(crate) fn read_oplog_linear_decoding(
         &self,
         txn: &redb::ReadTransaction,
-        (from, limit, scope): (Hlc, usize, WalkScope),
+        (from, room, scope): (Hlc, WindowRoom, WalkScope),
         skip: impl Fn(&Stamp) -> bool,
-        keep: impl Fn(&OplogEntry) -> bool,
+        keep: impl Fn(&mut OplogEntry) -> bool,
         budget: Option<(ExamineBudget, Hlc)>,
         decode: fn(&[u8], &[u8]) -> Result<OplogEntry>,
     ) -> Result<OplogWindow> {
@@ -1869,6 +1897,7 @@ impl Engine {
         // Exhausted until something stops the scan short: an empty range is the
         // end of the oplog as much as a range that runs out is.
         let mut window = OplogWindow { exhausted: true, ..OplogWindow::default() };
+        let mut held = 0;
         let mut examined = 0u64;
         let mut first_row: Option<std::time::Instant> = None;
         for entry in oplog.range(lower.as_slice()..)? {
@@ -1879,14 +1908,15 @@ impl Engine {
             if skip(&stamp) {
                 window.scanned_to = stamp.hlc;
             } else {
-                let entry = decode(key.value(), value.value())?;
+                let mut entry = decode(key.value(), value.value())?;
                 // Every entry the scan *examines* moves the window's end, kept or
                 // not: the peer has read past it either way, and a stamp it will
                 // never ship must not be able to hold the window open.
                 window.scanned_to = entry.stamp.hlc;
-                if keep(&entry) {
+                if keep(&mut entry) {
+                    held += bytes_of(&entry);
                     window.entries.push(entry);
-                    if window.entries.len() >= limit {
+                    if room.is_full(from, &window, held) {
                         window.exhausted = false;
                         break;
                     }
@@ -2043,6 +2073,34 @@ pub(crate) enum KeyWalkFallback {
     Index,
 }
 
+/// Where a window is full: at so many entries, or with the entry with which their documents and merge states come to so
+/// many bytes. It holds one entry at the least, however large that is, and one past where it began.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowRoom {
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+impl From<usize> for WindowRoom {
+    fn from(entries: usize) -> Self {
+        Self { entries, bytes: usize::MAX }
+    }
+}
+
+impl WindowRoom {
+    /// Whether a window that began at `from` ends with the last entry it was given, with `held` bytes in it. A reader
+    /// that names the last stamp it has is given the entries of that stamp again. These alone never end a window by their
+    /// bytes: its reader would come no further.
+    fn is_full(self, from: Hlc, window: &OplogWindow, held: usize) -> bool {
+        window.entries.len() >= self.entries || (held >= self.bytes && window.scanned_to > from)
+    }
+}
+
+/// What an entry of a window holds beside its key.
+fn bytes_of(entry: &OplogEntry) -> usize {
+    [&entry.body, &entry.meta].into_iter().flatten().map(Vec::len).sum()
+}
+
 /// One window of the oplog, read from a starting stamp: what the caller keeps,
 /// how far the scan reached, and whether it ran out of oplog or out of budget.
 ///
@@ -2057,7 +2115,7 @@ pub struct OplogWindow {
     /// or `Hlc::ZERO` when it examined none.
     pub scanned_to: Hlc,
     /// Whether the scan reached the end of the oplog rather than stopping
-    /// because the window was full.
+    /// because the window was full ([`WindowRoom`]).
     pub exhausted: bool,
     /// The full stamp of the last row the scan examined, when its
     /// [`ExamineBudget`] ended it: every row from where it began through this
@@ -2405,7 +2463,7 @@ fn report_resolve(
 enum Woken {
     /// A mark rose: read again. `true` where the channel closed.
     Marked(bool),
-    Entry(std::result::Result<Arc<OplogEntry>, broadcast::error::RecvError>),
+    Published(std::result::Result<(), broadcast::error::RecvError>),
     Buried(
         std::result::Result<Arc<crate::database_tombstone::Buried>, broadcast::error::RecvError>,
     ),
@@ -2426,7 +2484,8 @@ pub(crate) fn told_name_of(db: String, name: &str) -> Option<(String, String)> {
 
 /// A gap-free stream of changes.
 pub struct ChangeStream {
-    rx: broadcast::Receiver<Arc<OplogEntry>>,
+    /// Told of each publication, and of nothing that is in it (see [`Self::next`]).
+    rx: broadcast::Receiver<()>,
     /// For a stream of one collection: the notices of collections buried with no
     /// entry to say so (ADR-229). A notice naming the collection ends the stream
     /// as the entry of a drop would.
@@ -2567,9 +2626,10 @@ impl ChangeStream {
     ///
     /// # Why the broadcast channel is only a wake-up
     ///
-    /// Every entry delivered here is read from the arrival index, never from
-    /// the channel — the channel's payload is discarded and only its *arrival*
-    /// is used, as a signal that there may be more on disk.
+    /// Every entry delivered here is read from the arrival index. The channel
+    /// carries none: it says that there may be more on disk. A stream whose
+    /// client is slow does not come for what waits in it, and entries would be
+    /// held there for as long, up to 1,024 of them with their documents.
     ///
     /// That is what makes ordering exact. Publication happens after the commit
     /// that assigned an arrival position, so two concurrent writers can publish
@@ -2762,15 +2822,15 @@ impl ChangeStream {
             };
             let woken = match (&mut self.buried, &mut self.marked) {
                 (Some((_, buried)), Some(marked)) => tokio::select! {
-                    woken = self.rx.recv() => Woken::Entry(woken),
+                    woken = self.rx.recv() => Woken::Published(woken),
                     notice = buried.recv() => Woken::Buried(notice),
                     rose = marked.recv() => Woken::Marked(closed(rose)),
                 },
                 (Some((_, buried)), None) => tokio::select! {
-                    woken = self.rx.recv() => Woken::Entry(woken),
+                    woken = self.rx.recv() => Woken::Published(woken),
                     notice = buried.recv() => Woken::Buried(notice),
                 },
-                (None, _) => Woken::Entry(self.rx.recv().await),
+                (None, _) => Woken::Published(self.rx.recv().await),
             };
             match woken {
                 // A mark rose, or its signal lagged: read again, where the row is compared.
@@ -2779,20 +2839,20 @@ impl ChangeStream {
                         self.marked = None;
                     }
                 }
-                // The payload is deliberately ignored; see the note above. So are the wake-ups that wait behind it: every
-                // entry sends one, and the read that follows finds all that these are of, each having been sent once its
-                // entry could be read. Left there, each would cost a read of its own, of a log already read to the end.
-                Woken::Entry(Ok(_)) => {
+                // The wake-ups that wait behind it are of the same read: it finds all that these are of, each having been
+                // sent once its entries could be read. Left there, each would cost a read of its own, of a log already
+                // read to the end.
+                Woken::Published(Ok(_)) => {
                     for _ in 0..self.rx.len() {
                         if self.rx.try_recv().is_err() {
                             break;
                         }
                     }
                 }
-                Woken::Entry(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                Woken::Published(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                     debug!(skipped, "wake-up channel lagged; re-reading from the arrival index");
                 }
-                Woken::Entry(Err(broadcast::error::RecvError::Closed)) => {
+                Woken::Published(Err(broadcast::error::RecvError::Closed)) => {
                     self.finished = true;
                     return None;
                 }
@@ -4853,8 +4913,186 @@ mod tests {
         }
     }
 
-    /// Every entry sends a wake-up, and a stream that has read them all is left with one for each. They cost it one read
-    /// of the log between them, not one each.
+    /// A batch of large entries ends by their bytes, also within a commit, and nothing of that shows: every event comes
+    /// once and in order, the token of each resumes with the next, and none claims an entry that is still to come.
+    #[tokio::test]
+    async fn a_batch_ends_by_the_bytes_of_its_entries_and_shows_no_seam() {
+        const EVENTS: usize = 60;
+        for policy in [MergePolicy::Document, MergePolicy::Field] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+            let coll = engine.create_collection_with_policy("db", "c", policy, None).unwrap();
+            let start = engine.next_arrival_seq().unwrap();
+            // Ten in one commit, of which three are a batch; one that is more than a batch; and small ones.
+            let third = "x".repeat(REPLAY_BATCH_BYTES / 3);
+            let ten = (0..10).map(|id| doc! { "_id": id, "text": &third }).collect();
+            engine.insert_many(&coll, ten).unwrap();
+            engine.insert(&coll, doc! { "_id": 10, "text": third.repeat(7) }).unwrap();
+            let small = (11..EVENTS as i32).map(|id| doc! { "_id": id }).collect();
+            engine.insert_many(&coll, small).unwrap();
+
+            let mut from = start;
+            let mut batches = Vec::new();
+            loop {
+                let (entries, witnessed, last) = engine.read_arrival_batch(from, 1024).unwrap();
+                let bytes: Vec<usize> =
+                    entries.iter().map(|e| e.body.as_ref().unwrap().len()).collect();
+                assert!(bytes[..bytes.len() - 1].iter().sum::<usize>() < REPLAY_BATCH_BYTES);
+                batches.push(entries.len());
+                // Only the read that has reached the end says what the stream has then taken.
+                assert_eq!(witnessed.is_some(), batches.iter().sum::<usize>() == EVENTS);
+                from = last.unwrap() + 1;
+                if witnessed.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(batches, [3, 3, 3, 2, 49], "{policy:?}");
+
+            let all: Vec<i64> = (0..EVENTS as i64).collect();
+            for reader in [Reader::Shown, Reader::WakeUp] {
+                let options =
+                    WatchOptions { start_at: Some(Hlc::ZERO), reader, ..Default::default() };
+                let mut stream = engine.watch(WatchScope::Cluster, options).unwrap();
+                let events = take(&engine, &mut stream, EVENTS).await;
+                assert_eq!(doc_ids(&events), all, "{policy:?} {reader:?}");
+                for (nth, event) in events.iter().enumerate() {
+                    let ChangeEvent::Change { token, .. } = event else { panic!("{event:?}") };
+                    if let Some(ChangeEvent::Change { entry: next, .. }) = events.get(nth + 1) {
+                        let claimed = token.issued.as_ref().unwrap().delivered.get(engine.origin());
+                        assert!(claimed < next.stamp.hlc, "{policy:?} {reader:?} {nth}");
+                    }
+                    let options = WatchOptions {
+                        resume_after: Some(token.clone()),
+                        reader,
+                        ..Default::default()
+                    };
+                    let mut resumed = engine.watch(WatchScope::Cluster, options).unwrap();
+                    let left = EVENTS - nth - 1;
+                    // The small ones are one batch: a few of its tokens are enough.
+                    if nth < 13 || left < 2 {
+                        let rest = take(&engine, &mut resumed, left).await;
+                        assert_eq!(doc_ids(&rest), all[nth + 1..], "{policy:?} {reader:?} {nth}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The batches of all open streams are held together to what the documents of one commit may take: the more streams, the
+    /// shorter each, down to one entry.
+    #[test]
+    fn the_batches_of_many_streams_share_what_one_commit_may_take() {
+        let (engine, coll, _dir) = setup();
+        let start = engine.next_arrival_seq().unwrap();
+        let text = "x".repeat(100_000);
+        engine
+            .insert_many(&coll, (0..30).map(|id| doc! { "_id": id, "text": &text }).collect())
+            .unwrap();
+        let of_a_batch = || engine.read_arrival_batch(start, 1024).unwrap().0.len();
+        assert_eq!(of_a_batch(), 11, "nothing says what a commit may take");
+        engine.set_merge_state_memory(4 << 20);
+        let mut open = Vec::new();
+        for (streams, entries) in [(0, 11), (2, 11), (4, 6), (16, 2), (30, 1), (100, 1)] {
+            open.resize_with(streams, || {
+                engine.watch(WatchScope::Cluster, WatchOptions::default()).unwrap()
+            });
+            assert_eq!(of_a_batch(), entries, "{streams} streams");
+        }
+        open.clear();
+        assert_eq!(of_a_batch(), 11, "a stream that is closed counts no more");
+    }
+
+    /// Whoever reads the log window after window names the last stamp it has, and is given that entry again. An entry that is
+    /// more than a window on its own does not keep it there.
+    #[test]
+    fn a_window_comes_past_an_entry_that_is_larger_than_it() {
+        let (engine, coll, _dir) = setup();
+        let large = "x".repeat(50_000);
+        for id in 0..9 {
+            let text = if (3..6).contains(&id) { large.as_str() } else { "" };
+            engine.insert(&coll, doc! { "_id": id, "text": text }).unwrap();
+        }
+        let room = WindowRoom { entries: 100, bytes: 20_000 };
+        let (mut from, mut given, mut windows) = (Hlc::ZERO, Vec::new(), Vec::new());
+        loop {
+            let window = engine
+                .entries_for_delivery_passing(
+                    from,
+                    room,
+                    WalkScope::Background,
+                    |_| false,
+                    |entry| !entry.kind.is_document(),
+                    |_| true,
+                )
+                .unwrap();
+            windows.push(window.entries.len());
+            let new = window.entries.into_iter().filter(|entry| entry.stamp.hlc > from);
+            given.extend(new.filter_map(|entry| entry.doc_id));
+            if window.exhausted {
+                break;
+            }
+            assert!(window.scanned_to > from, "it comes further: {windows:?}");
+            from = window.scanned_to;
+        }
+        assert_eq!(given, (0..9).map(kimmy_core::DocId::Int64).collect::<Vec<_>>());
+        assert_eq!(windows, [4, 2, 2, 2, 3], "each begins with the last of the one before");
+    }
+
+    /// What is read to be counted comes without the documents.
+    #[test]
+    fn a_window_that_is_counted_holds_no_documents() {
+        let (engine, coll, _dir) = setup();
+        engine.insert_many(&coll, (0..5).map(|id| doc! { "_id": id }).collect()).unwrap();
+        let budget = ExamineBudget { time: std::time::Duration::from_secs(60), rows: 100_000 };
+        let scope = WalkScope::Request;
+        let by_arrival = engine
+            .entries_after_arrival_bounded(0, 4, scope, budget, |_, entry| entry.body.is_some())
+            .unwrap();
+        let by_arrival: Vec<_> = by_arrival.entries.into_iter().map(|(_, entry)| entry).collect();
+        let dropped = |entry: &OplogEntry| entry.body.is_none();
+        let by_stamp = engine
+            .entries_for_delivery_bounded(Hlc::ZERO, 4, scope, budget, |_| false, dropped)
+            .unwrap();
+        for entries in [by_arrival, by_stamp.entries] {
+            assert_eq!(entries.len(), 4);
+            assert!(entries.iter().all(|entry| entry.body.is_none() && entry.meta.is_none()));
+        }
+    }
+
+    /// A stream that does not come for what was written, because its client does not read, holds none of it: it is told
+    /// that something was, and reads it from the log when it comes.
+    #[tokio::test]
+    async fn a_stream_that_does_not_come_for_its_entries_holds_none_of_them() {
+        let (engine, coll, _dir) = setup();
+        let mut stream =
+            engine.watch(WatchScope::Collection(coll.id), WatchOptions::default()).unwrap();
+        let quiet = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(quiet, stream.next(&engine)).await.is_err(), "it waits");
+        let mut live = engine.subscribe();
+        engine.insert_many(&coll, (0..3).map(|id| doc! { "_id": id }).collect()).unwrap();
+        for _ in 0..3 {
+            let entry = Arc::downgrade(&live.try_recv().unwrap());
+            assert!(entry.upgrade().is_none(), "nothing else keeps it");
+        }
+        assert_eq!(doc_ids(&take(&engine, &mut stream, 3).await), [0, 1, 2]);
+    }
+
+    /// What is written after a stream has read the log to its end, and before it waits, ends that wait at once.
+    #[tokio::test]
+    async fn what_is_written_between_a_streams_read_and_its_wait_is_not_waited_for() {
+        let (engine, coll, _dir) = setup();
+        let engine = Arc::new(engine);
+        let scope = WatchScope::Collection(coll.id);
+        let mut stream = engine.watch(scope, WatchOptions::default()).unwrap();
+        let writer = Arc::clone(&engine);
+        wait_seam::run_when_a_stream_next_waits(move || {
+            writer.insert(&coll, doc! { "_id": 1 }).unwrap();
+        });
+        assert_eq!(doc_ids(&take(&engine, &mut stream, 1).await), [1]);
+    }
+
+    /// Every publication sends a wake-up, and a stream that has read them all is left with one for each. They cost it one
+    /// read of the log between them, not one each.
     #[tokio::test]
     async fn the_wake_ups_of_entries_already_read_cost_one_read_between_them() {
         let dir = tempfile::tempdir().unwrap();
