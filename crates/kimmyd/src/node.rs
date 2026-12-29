@@ -1379,6 +1379,19 @@ async fn start_and_serve(
         memory.bytes
     );
     state.set_request_memory(limit_bytes);
+    // What the pages of documents may take together (ADR-322): one and a half times that share. The
+    // largest write takes two and a half, and leaves the pages an eighth, so that those of some
+    // megabytes do not keep it out.
+    let page_bytes = limit_bytes + limit_bytes / 2;
+    info!(
+        limit_bytes = page_bytes,
+        source = %memory.origin,
+        "page memory: the pages of all finds together may take {page_bytes} bytes, and one of them \
+         all of it (three eighths of what the store leaves of {}, {} bytes)",
+        memory.origin,
+        memory.bytes
+    );
+    state.set_page_memory(page_bytes, limit_bytes + limit_bytes / 8);
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here

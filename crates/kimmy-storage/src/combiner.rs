@@ -1902,7 +1902,7 @@ impl Engine {
             {
                 Some(tmpl)
             } else {
-                let _ = field_write::validate_insert(
+                let _ = self.validate_insert(
                     writer,
                     prior_meta.as_deref(),
                     &prepared.doc,
@@ -2007,13 +2007,14 @@ impl Engine {
                     continue;
                 }
                 item.field_template = None;
-                let _ = field_write::validate_insert(
-                    writer,
-                    item.checked.prior_meta.as_deref(),
-                    &item.doc,
-                    item.checked.body.len(),
-                )
-                .map_err(|source| BulkInsertError { index: Some(index), source })?;
+                let _ = self
+                    .validate_insert(
+                        writer,
+                        item.checked.prior_meta.as_deref(),
+                        &item.doc,
+                        item.checked.body.len(),
+                    )
+                    .map_err(|source| BulkInsertError { index: Some(index), source })?;
             }
         }
 

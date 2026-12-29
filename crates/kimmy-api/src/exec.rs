@@ -602,11 +602,20 @@ struct PreparedFind {
     continuable: bool,
 }
 
+mod find_page;
+use find_page::{Behind, Held, Kept, Made, Page};
+
 struct FindOutput {
+    /// The answer as far as its documents go, for a page that is a text.
+    text: crate::limits::ChunkWriter,
+    /// The documents, for a page that is values.
+    values: Vec<Value>,
+    count: usize,
     page_stamps: Vec<kimmy_storage::Seen>,
-    page_docs: Vec<bson::Document>,
     stats: QueryStats,
     next: Option<kimmy_core::CursorToken>,
+    /// What the page takes, where that is counted.
+    page: Option<Lease>,
     /// What the answers to `covers` take, in the page and in what is made of it.
     covers: Option<Lease>,
 }
@@ -806,6 +815,7 @@ fn execute_find(
     state: &SharedState,
     resolved: &kimmy_storage::Resolved,
     prepared: &PreparedFind,
+    made: Made,
     covers_written: usize,
 ) -> Result<FindOutput, ApiError> {
     let meta = &resolved.meta;
@@ -825,6 +835,12 @@ fn execute_find(
         (*limit, *skip, *sorted, *window, *continuable);
 
     let mut covers = CoversHeld::new(state.aggregate_memory(), asked.len(), covers_written);
+    // What a page holds is what it answers: the projection is applied where a document is visited,
+    // and what is left of the document is written there too, so that neither a stored document
+    // (ADR-150) nor a decoded one (ADR-322) is ever held for the page. How many documents each path
+    // shapes to fill it differs, and each branch says which.
+    let held = Held::new(state.page_memory());
+    let mut page = Page::new(&held, made, limit);
 
     // The `_id` of the last document put into an `_id`-ordered page, kept
     // beside it rather than read back out of it (ADR-150).
@@ -832,279 +848,267 @@ fn execute_find(
     // The sorted cursor for the last document put into an index-ordered page.
     let mut sorted_next: Option<kimmy_core::SortedCursor> = None;
 
-    // What a page holds is what it returns: the projection is applied where a
-    // document is visited, so the vector below never holds a stored document
-    // (ADR-150). How many documents each path shapes to fill it differs, and
-    // each branch says which.
-    let (page_stamps, page_docs, stats): (Vec<kimmy_storage::Seen>, Vec<bson::Document>, _) =
-        if sorted {
-            let sorted_cursor = match resume_cursor {
-                ResumeCursor::Sorted(c) => Some(c),
-                _ => None,
-            };
-            // A sort has to see every match before it can page, but it need
-            // not *hold* every match: the `skip + limit` least are all it can
-            // return, so that is all it keeps (ADR-098). The window has a
-            // ceiling for the same reason `limit` has one, and it is refused
-            // rather than clamped because a clamped `skip` would silently
-            // return a different page from the one asked for.
-            if window > MAX_SORT_WINDOW {
-                return Err(ApiError::bad_request(format!(
-                    "a sorted find holds `skip + limit` documents while it sorts, which may not \
+    let stats = if sorted {
+        let sorted_cursor = match resume_cursor {
+            ResumeCursor::Sorted(c) => Some(c),
+            _ => None,
+        };
+        // A sort has to see every match before it can page, but it need
+        // not *hold* every match: the `skip + limit` least are all it can
+        // return, so that is all it keeps (ADR-098). The window has a
+        // ceiling for the same reason `limit` has one, and it is refused
+        // rather than clamped because a clamped `skip` would silently
+        // return a different page from the one asked for.
+        if window > MAX_SORT_WINDOW {
+            return Err(ApiError::bad_request(format!(
+                "a sorted find holds `skip + limit` documents while it sorts, which may not \
                      exceed {MAX_SORT_WINDOW} (got {window}). To page deeper, sort by \
                      {{\"_id\": 1}} and follow `nextCursor`, or narrow the filter on the sort \
                      field to where the last page ended"
-                )));
-            }
-            // Stream directly in index order when no primary-key lookup applies and a
-            // non-multikey index satisfies the exact sort order (including its `_id`
-            // tie-break). The storage scan re-checks `multikey`, index definition, and
-            // that the unkeyed run is empty inside its read snapshot; `None` falls
-            // through to `TopK` on page 1 (no `nextCursor`) or refuses with `400` when
-            // continuing a sorted cursor.
-            let index_ordered = plan_sort_access(filter, sort, &meta.indexes);
-            let streamed = if let Some((p, sort_order)) = index_ordered {
-                let expected_fp = meta.index_by_id(p.index_id).zip(plan::normalize_sort(sort)).map(
-                    |(idx, norm)| {
-                        kimmy_core::sort_fingerprint(
-                            idx,
-                            &norm,
-                            sort_order.reverse,
-                            sort_order.tie_descending,
-                        )
-                    },
-                );
-                if let Some(sc) = sorted_cursor {
-                    let Some(fp) = expected_fp else {
-                        return Err(ApiError::bad_request(
-                            "this sorted cursor cannot be continued for the requested `sort`; \
+            )));
+        }
+        // Stream directly in index order when no primary-key lookup applies and a
+        // non-multikey index satisfies the exact sort order (including its `_id`
+        // tie-break). The storage scan re-checks `multikey`, index definition, and
+        // that the unkeyed run is empty inside its read snapshot; `None` falls
+        // through to `TopK` on page 1 (no `nextCursor`) or refuses with `400` when
+        // continuing a sorted cursor.
+        let index_ordered = plan_sort_access(filter, sort, &meta.indexes);
+        let streamed = if let Some((p, sort_order)) = index_ordered {
+            let expected_fp =
+                meta.index_by_id(p.index_id).zip(plan::normalize_sort(sort)).map(|(idx, norm)| {
+                    kimmy_core::sort_fingerprint(
+                        idx,
+                        &norm,
+                        sort_order.reverse,
+                        sort_order.tie_descending,
+                    )
+                });
+            if let Some(sc) = sorted_cursor {
+                let Some(fp) = expected_fp else {
+                    return Err(ApiError::bad_request(
+                        "this sorted cursor cannot be continued for the requested `sort`; \
                              restart paging without a cursor",
-                        ));
-                    };
-                    if sc.sort_fingerprint() != fp {
-                        return Err(ApiError::bad_request(
-                            "this cursor does not match the requested `sort` or backing index; \
+                    ));
+                };
+                if sc.sort_fingerprint() != fp {
+                    return Err(ApiError::bad_request(
+                        "this cursor does not match the requested `sort` or backing index; \
                              restart paging without a cursor",
-                        ));
-                    }
+                    ));
                 }
-                let _work = crate::limits::work_scope(state);
-                crate::request_memory::settle();
-                let mut examined = 0usize;
-                let mut matched = 0usize;
-                let mut seen = 0usize;
-                let mut refused: Option<ApiError> = None;
-                let (mut stamps, mut docs) = (Vec::new(), Vec::new());
-                let mut last_pos: Option<(Vec<u8>, Vec<u8>)> = None;
-                let scan = kimmy_storage::IndexScan {
-                    index_id: p.index_id,
-                    ranges: &p.ranges,
-                    both_bounds: p.both_bounds,
-                    exact: p.exact,
-                };
-                let delivery = kimmy_storage::CandidateOrder::IndexOrder {
-                    reverse: sort_order.reverse,
-                    tie_descending: sort_order.tie_descending,
-                    after: sorted_cursor.map(|c| (c.index_key(), c.doc_key())),
-                };
-                let outcome = kimmy_storage::blocking(|| {
-                    state.engine.visit_index_candidates_keyed_versioned_held(
-                        meta,
-                        &scan,
-                        delivery,
-                        kimmy_storage::WalkScope::Request,
-                        kimmy_storage::ScanExtras { hold: None, asked },
-                        |index_key, doc_key, version, doc| {
-                            if matched == window {
-                                return Ok(false);
-                            }
-                            examined += 1;
-                            if filter::matches(filter, &doc)? {
-                                matched += 1;
-                                seen += 1;
-                                if seen > skip {
-                                    if continuable {
-                                        last_pos = Some((index_key.to_vec(), doc_key.to_vec()));
+            }
+            let _work = crate::limits::work_scope(state);
+            crate::request_memory::settle();
+            let mut examined = 0usize;
+            let mut matched = 0usize;
+            let mut seen = 0usize;
+            let mut refused: Option<ApiError> = None;
+            let mut last_pos: Option<(Vec<u8>, Vec<u8>)> = None;
+            let scan = kimmy_storage::IndexScan {
+                index_id: p.index_id,
+                ranges: &p.ranges,
+                both_bounds: p.both_bounds,
+                exact: p.exact,
+            };
+            let delivery = kimmy_storage::CandidateOrder::IndexOrder {
+                reverse: sort_order.reverse,
+                tie_descending: sort_order.tie_descending,
+                after: sorted_cursor.map(|c| (c.index_key(), c.doc_key())),
+            };
+            let outcome = kimmy_storage::blocking(|| {
+                state.engine.visit_index_candidates_keyed_versioned_held(
+                    meta,
+                    &scan,
+                    delivery,
+                    kimmy_storage::WalkScope::Request,
+                    kimmy_storage::ScanExtras { hold: None, asked },
+                    |index_key, doc_key, version, doc| {
+                        if matched == window {
+                            return Ok(false);
+                        }
+                        examined += 1;
+                        if filter::matches(filter, &doc)? {
+                            matched += 1;
+                            seen += 1;
+                            if seen > skip {
+                                if continuable {
+                                    last_pos = Some((index_key.to_vec(), doc_key.to_vec()));
+                                }
+                                let shaped = match projection.as_ref() {
+                                    None => Ok(doc),
+                                    Some(projection) => projection.project(filter, &doc),
+                                };
+                                match shaped {
+                                    Ok(shaped) => {
+                                        covers.hold()?;
+                                        covers.write(1)?;
+                                        page.put(version, shaped)?;
                                     }
-                                    let shaped = match projection.as_ref() {
-                                        None => Ok(doc),
-                                        Some(projection) => projection.project(filter, &doc),
-                                    };
-                                    match shaped {
-                                        Ok(shaped) => {
-                                            covers.hold()?;
-                                            covers.write(1)?;
-                                            stamps.push(version);
-                                            docs.push(shaped);
-                                        }
-                                        Err(e) => {
-                                            refused.get_or_insert(e.into());
-                                        }
+                                    Err(e) => {
+                                        refused.get_or_insert(e.into());
                                     }
                                 }
                             }
-                            Ok(matched < window)
-                        },
-                    )
-                })?;
-                if let Some(outcome) = outcome {
-                    if let Some(e) = refused {
-                        return Err(e);
-                    }
-                    if continuable
-                        && let Some((fp, (index_key, doc_key))) = expected_fp.zip(last_pos)
-                    {
-                        sorted_next = Some(kimmy_core::SortedCursor::new(
-                            fp,
-                            resolved.visible,
-                            index_key,
-                            doc_key,
-                        ));
-                    }
-                    let stats = QueryStats {
-                        index: Some(p.index_name),
-                        fields_used: p.fields_used,
-                        examined,
-                        matched,
-                        probes: p.ranges.len(),
-                        index_entries: Some(outcome.entries),
-                        unkeyed: Some(outcome.unkeyed),
-                        id_lookup: false,
-                        sort_by_index: true,
-                        live_count: false,
-                        index_covered: false,
-                    };
-                    Some((stamps, docs, stats))
-                } else if sorted_cursor.is_some() {
-                    return Err(ApiError::bad_request(
-                        "this sorted cursor cannot be continued because the backing index was \
-                         changed, became multikey, or contains unkeyed documents; restart paging \
-                         without a cursor",
-                    ));
-                } else {
-                    None
+                        }
+                        Ok(matched < window)
+                    },
+                )
+            })?;
+            if let Some(outcome) = outcome {
+                if let Some(e) = refused {
+                    return Err(e);
                 }
+                if continuable && let Some((fp, (index_key, doc_key))) = expected_fp.zip(last_pos) {
+                    sorted_next = Some(kimmy_core::SortedCursor::new(
+                        fp,
+                        resolved.visible,
+                        index_key,
+                        doc_key,
+                    ));
+                }
+                let stats = QueryStats {
+                    index: Some(p.index_name),
+                    fields_used: p.fields_used,
+                    examined,
+                    matched,
+                    probes: p.ranges.len(),
+                    index_entries: Some(outcome.entries),
+                    unkeyed: Some(outcome.unkeyed),
+                    id_lookup: false,
+                    sort_by_index: true,
+                    live_count: false,
+                    index_covered: false,
+                };
+                Some(stats)
             } else if sorted_cursor.is_some() {
                 return Err(ApiError::bad_request(
-                    "this sorted cursor cannot be continued because no eligible non-multikey \
-                     index matches the requested `sort`; restart paging without a cursor",
+                    "this sorted cursor cannot be continued because the backing index was \
+                         changed, became multikey, or contains unkeyed documents; restart paging \
+                         without a cursor",
                 ));
             } else {
                 None
-            };
-            if let Some(result) = streamed {
-                result
-            } else {
-                // Ties are broken by `_id`, which is the order the scan used to
-                // feed a stable sort — so the page is the one the full sort gave,
-                // whatever order the matches arrive in.
-                let order = with_id_tiebreak(sort);
-                let mut top = TopK::new(window, &order, projection.as_ref(), filter);
-                // A sort key that reads a position beside a field of that name is refused, with the
-                // keys of every match taken before any is compared (the reference's 16746).
-                // Under `blocking` also where the documents are read by `_id`: the keys that are
-                // held can wait for memory.
-                let stats = kimmy_storage::blocking(|| {
-                    visit_matching_versions_until(
-                        state,
-                        meta,
-                        filter,
-                        Order::Any,
-                        None,
-                        asked,
-                        |seen, doc| {
-                            let held = top.heap.len();
-                            top.offer(seen, doc)?;
-                            if top.heap.len() > held {
-                                covers.hold()?;
-                            }
-                            Ok(true)
-                        },
-                    )
-                    .and_then(|stats| {
-                        let (held, dropped) = (top.heap.len(), skip.min(top.heap.len()));
-                        covers.let_go(dropped);
-                        covers.write(held - dropped)?;
-                        Ok(stats)
-                    })
-                })?;
-                // The window shaped `skip + limit` documents and `skip` of them
-                // are dropped here, with any refusal they hold. Nothing cheaper
-                // is available: which matches the offset steps over is not known
-                // until the sort is done, and the alternative — holding stored
-                // documents and projecting the survivors — is the thing this
-                // record is about.
-                let (stamps, docs) = top.into_sorted(skip)?.into_iter().unzip();
-                (stamps, docs, stats)
             }
+        } else if sorted_cursor.is_some() {
+            return Err(ApiError::bad_request(
+                "this sorted cursor cannot be continued because no eligible non-multikey \
+                     index matches the requested `sort`; restart paging without a cursor",
+            ));
         } else {
-            // What is skipped is counted past, not held — and not shaped
-            // either: matches arrive in the order they will be returned in,
-            // so this path knows a match is skipped before it would project
-            // it, and projects exactly the documents the page returns.
-            let mut seen = 0usize;
-            let mut refused: Option<ApiError> = None;
-            let (mut stamps, mut docs) = (Vec::new(), Vec::new());
-            // A range that is inexact is read whole to put its documents in `_id` order, and
-            // the keys it holds while it does are held to the node's memory pool (ADR-269),
-            // under the request's limit: a filter that rejects most candidates makes the walk
-            // go on to passes that double, up to the whole range. A pass that stays within
-            // the window, as the page of documents does, is not charged, so a `find` that
-            // accepts what it reads never asks the pool; the first pass that goes past it
-            // makes the lease, and a read that takes another path never does.
-            let keys = IndexKeys::of_a_find(state.aggregate_memory(), window);
-            let bounds = ScanBounds {
-                stop_after: Some(window),
-                want: Some(window),
-                hold: Some(&keys),
-                asked,
-            };
-            let id_after = match resume_cursor {
-                ResumeCursor::Id(c) => Some(c.key()),
-                _ => None,
-            };
-            let stats = visit_matching_bounded(
-                state,
-                meta,
-                filter,
-                Order::ById { after: id_after },
-                bounds,
-                |found, doc| {
-                    seen += 1;
-                    if seen > skip {
-                        if continuable {
-                            last_id = doc.get(kimmy_storage::ID_FIELD).cloned();
+            None
+        };
+        if let Some(stats) = streamed {
+            stats
+        } else {
+            // Ties are broken by `_id`, which is the order the scan used to
+            // feed a stable sort — so the page is the one the full sort gave,
+            // whatever order the matches arrive in.
+            let order = with_id_tiebreak(sort);
+            let mut top = TopK::new(window, &order, projection.as_ref(), filter);
+            // A sort key that reads a position beside a field of that name is refused, with the
+            // keys of every match taken before any is compared (the reference's 16746).
+            // Under `blocking` also where the documents are read by `_id`: the keys that are
+            // held can wait for memory.
+            let stats = kimmy_storage::blocking(|| {
+                visit_matching_versions_until(
+                    state,
+                    meta,
+                    filter,
+                    Order::Any,
+                    None,
+                    asked,
+                    |seen, doc| {
+                        let held = top.heap.len();
+                        top.offer(seen, doc, |doc| page.keep(doc))?;
+                        if top.heap.len() > held {
+                            covers.hold()?;
                         }
-                        // Moved rather than shaped when there is no
-                        // projection: `shape::project(None, ..)` is a clone,
-                        // and an unprojected page has no reason to copy the
-                        // document it was handed.
-                        let shaped = match projection.as_ref() {
-                            None => Ok(doc),
-                            Some(projection) => projection.project(filter, &doc),
-                        };
-                        match shaped {
-                            Ok(shaped) => {
-                                covers.hold()?;
-                                covers.write(1)?;
-                                stamps.push(found);
-                                docs.push(shaped);
-                            }
-                            Err(e) => {
-                                refused.get_or_insert(e.into());
-                            }
+                        Ok(true)
+                    },
+                )
+                .and_then(|stats| {
+                    let (held, dropped) = (top.heap.len(), skip.min(top.heap.len()));
+                    covers.let_go(dropped);
+                    covers.write(held - dropped)?;
+                    Ok(stats)
+                })
+            })?;
+            // The window shaped `skip + limit` documents and `skip` of them
+            // are dropped here, with any refusal they hold. Nothing cheaper
+            // is available: which matches the offset steps over is not known
+            // until the sort is done, and the alternative — holding stored
+            // documents and projecting the survivors — is the thing this
+            // record is about.
+            let sorted: Vec<(_, Kept<'_>)> = top.into_sorted(skip)?;
+            kimmy_storage::blocking(|| {
+                sorted.into_iter().try_for_each(|(seen, kept)| page.put_kept(seen, kept))
+            })?;
+            stats
+        }
+    } else {
+        // What is skipped is counted past, not held — and not shaped
+        // either: matches arrive in the order they will be returned in,
+        // so this path knows a match is skipped before it would project
+        // it, and projects exactly the documents the page returns.
+        let mut seen = 0usize;
+        let mut refused: Option<ApiError> = None;
+        // A range that is inexact is read whole to put its documents in `_id` order, and
+        // the keys it holds while it does are held to the node's memory pool (ADR-269),
+        // under the request's limit: a filter that rejects most candidates makes the walk
+        // go on to passes that double, up to the whole range. A pass that stays within
+        // the window, as the page of documents does, is not charged, so a `find` that
+        // accepts what it reads never asks the pool; the first pass that goes past it
+        // makes the lease, and a read that takes another path never does.
+        let keys = IndexKeys::of_a_find(state.aggregate_memory(), window);
+        let bounds =
+            ScanBounds { stop_after: Some(window), want: Some(window), hold: Some(&keys), asked };
+        let id_after = match resume_cursor {
+            ResumeCursor::Id(c) => Some(c.key()),
+            _ => None,
+        };
+        let stats = visit_matching_bounded(
+            state,
+            meta,
+            filter,
+            Order::ById { after: id_after },
+            bounds,
+            |found, doc| {
+                seen += 1;
+                if seen > skip {
+                    if continuable {
+                        last_id = doc.get(kimmy_storage::ID_FIELD).cloned();
+                    }
+                    // Moved rather than shaped when there is no
+                    // projection: `shape::project(None, ..)` is a clone,
+                    // and an unprojected page has no reason to copy the
+                    // document it was handed.
+                    let shaped = match projection.as_ref() {
+                        None => Ok(doc),
+                        Some(projection) => projection.project(filter, &doc),
+                    };
+                    match shaped {
+                        Ok(shaped) => {
+                            covers.hold()?;
+                            covers.write(1)?;
+                            page.put(found, shaped)?;
+                        }
+                        Err(e) => {
+                            refused.get_or_insert(e.into());
                         }
                     }
-                    Ok(true)
-                },
-            )?;
-            if let Some(e) = refused {
-                return Err(e);
-            }
-            (stamps, docs, stats)
-        };
+                }
+                Ok(true)
+            },
+        )?;
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        stats
+    };
 
-    let next = if continuable && page_docs.len() == limit {
+    let Page { text, values, count, stamps: page_stamps, .. } = page;
+    let next = if continuable && count == limit {
         match sorted_next {
             Some(sc) => Some(kimmy_core::CursorToken::Sorted(sc)),
             None => {
@@ -1115,9 +1119,12 @@ fn execute_find(
         None
     };
 
-    Ok(FindOutput { page_stamps, page_docs, stats, next, covers: covers.lease })
+    let (page, covers) = (held.into_lease()?, covers.lease);
+    Ok(FindOutput { text, values, count, page_stamps, stats, next, page, covers })
 }
 
+/// The page of a `find` as a value, for a caller in the process that does not send it: what it
+/// takes is held to the account of the pages ([`crate::limits::PageMemory`]) until this returns.
 pub fn find(
     state: &SharedState,
     auth: &Auth,
@@ -1125,15 +1132,33 @@ pub fn find(
     coll: &str,
     params: FindParams,
 ) -> Result<Value, ApiError> {
+    find_value_held(state, auth, db, coll, params, |_| 0).map(|(body, _)| body)
+}
+
+/// [`find`], also handing back the lease that holds what the value takes, and what is written from
+/// it, in the account of the pages (ADR-322); `None` for a page that is not counted. For a caller
+/// that sends the value ([`crate::limits::hold_until_sent`]). `written` counts the bytes the caller
+/// will make of one document of the answer, all that are alive together: they are charged before
+/// the value is handed over.
+pub fn find_value_held(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    params: FindParams,
+    written: fn(&Value) -> usize,
+) -> Result<(Value, Option<Lease>), ApiError> {
     let _span = op_span("find", db, Some(coll)).entered();
     let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
     let prepared = prepare_find(state, &resolved, db, coll, &params)?;
     let (stamps, explain) = (params.stamps, params.explain);
     drop(params);
-    let output = execute_find(state, &resolved, &prepared, std::mem::size_of::<Value>())?;
+    let made = Made::Values(written);
+    let output = execute_find(state, &resolved, &prepared, made, std::mem::size_of::<Value>())?;
 
-    let page: Vec<Value> = output.page_docs.iter().map(document_to_json).collect();
-    let mut body = json!({ "documents": page, "count": page.len() });
+    let mut body = json!({ "documents": [], "count": output.count });
+    // Moved: `json!` would copy them.
+    body["documents"] = Value::Array(output.values);
     if stamps {
         // Parallel to `documents` rather than a field inside each one: the
         // document is the caller's data and comes back exactly as stored.
@@ -1152,10 +1177,11 @@ pub fn find(
     if explain {
         body["explain"] = output.stats.to_json();
     }
-    Ok(body)
+    Ok((body, output.page))
 }
 
-pub(crate) fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
+pub(crate) fn json_bytes_response(body: impl Into<axum::body::Bytes>) -> axum::response::Response {
+    let body = body.into();
     let len = body.len();
     let mut response = axum::response::Response::new(axum::body::Body::from(body));
     response.headers_mut().insert(
@@ -1169,7 +1195,7 @@ pub(crate) fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
 /// `payload` as a response, `hold` kept until its last piece has been taken or it is dropped.
 pub(crate) fn json_chunks_response(
     payload: crate::limits::ChunkedBody,
-    hold: Lease,
+    hold: impl Send + Unpin + 'static,
 ) -> axum::response::Response {
     let length = payload.len();
     let body = crate::limits::HeldBody::from_chunks(payload.into_chunks(), hold);
@@ -1235,11 +1261,8 @@ async fn find_response_inner(
         && !covers_are_charged(asked.len(), limit)
     {
         let continuable = skip == 0;
-        let mut buf = Vec::with_capacity(64 + limit.min(256) * 256);
-        buf.extend_from_slice(b"{\"documents\":[");
-        let mut page_stamps: Vec<kimmy_storage::Seen> =
-            if params.stamps { Vec::with_capacity(limit) } else { Vec::new() };
-        let mut first = true;
+        let held = Held::new(state.page_memory());
+        let mut page = Page::new(&held, Made::Text, limit);
         let page_params = kimmy_storage::CoveredExactPageParams {
             after: id_cursor.as_ref().map(|c| c.key()),
             cursor_bound_at: id_cursor.as_ref().and_then(|c| c.bound_at()),
@@ -1265,20 +1288,15 @@ async fn find_response_inner(
                     let raw_doc = bson::RawDocument::from_bytes(raw_bson).map_err(|e| {
                         kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
                     })?;
-                    if !first {
-                        buf.push(b',');
-                    }
-                    first = false;
-                    serde_json::to_writer(&mut buf, &crate::json::RawDocJson(raw_doc)).map_err(
-                        |e| {
+                    page.put_stored(raw_doc).map_err(|e| match e {
+                        kimmy_core::Error::Serialization(e) => {
                             kimmy_storage::StorageError::Corrupt(format!(
                                 "json serialization failed: {e}"
                             ))
-                        },
-                    )?;
-                    if let Some(seen) = doc_seen {
-                        page_stamps.push(seen);
-                    }
+                        }
+                        refused => refused.into(),
+                    })?;
+                    page.stamps.extend(doc_seen);
                     Ok(())
                 },
             )
@@ -1287,45 +1305,22 @@ async fn find_response_inner(
 
         match outcome {
             kimmy_storage::CoveredExactPageOutcome::Served { resolved, count, last_doc_key } => {
-                use std::io::Write as _;
-                buf.extend_from_slice(b"],\"count\":");
-                let _ = write!(&mut buf, "{count}");
-                if params.stamps {
-                    buf.extend_from_slice(b",\"stamps\":[");
-                    for (i, s) in page_stamps.iter().enumerate() {
-                        if i > 0 {
-                            buf.push(b',');
-                        }
-                        serde_json::to_writer(&mut buf, &s.version.encode()).map_err(|e| {
-                            ApiError::internal(format!("could not write the answer: {e}"))
-                        })?;
-                    }
-                    buf.push(b']');
-                    if !asked.is_empty() {
-                        buf.extend_from_slice(b",\"covers\":[");
-                        for (i, s) in page_stamps.iter().enumerate() {
-                            if i > 0 {
-                                buf.push(b',');
-                            }
-                            serde_json::to_writer(&mut buf, &s.covers).map_err(|e| {
-                                ApiError::internal(format!("could not write the answer: {e}"))
-                            })?;
-                        }
-                        buf.push(b']');
-                    }
-                }
-                if let Some(key) = last_doc_key {
-                    let next = kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
+                let next = last_doc_key.map(|key| {
+                    kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
                         key,
                         resolved.visible,
-                    ));
-                    buf.extend_from_slice(b",\"nextCursor\":");
-                    serde_json::to_writer(&mut buf, &next.encode()).map_err(|e| {
-                        ApiError::internal(format!("could not write the answer: {e}"))
-                    })?;
-                }
-                buf.push(b'}');
-                return Ok(json_bytes_response(buf));
+                    ))
+                });
+                let Page { mut text, stamps, .. } = page;
+                let behind = Behind {
+                    count,
+                    stamps: params.stamps.then_some(&stamps[..]),
+                    covers: !asked.is_empty(),
+                    next: next.map(|next| next.encode()),
+                    explain: None,
+                };
+                behind.write(&mut text)?;
+                return Ok(find_text_response(text, held.into_lease()?, None));
             }
             kimmy_storage::CoveredExactPageOutcome::Fallback(resolved) => {
                 if state
@@ -1368,27 +1363,39 @@ async fn find_response_inner(
         None
     };
 
-    let with = FindParts {
-        stamps: params.stamps,
-        covers: !prepared.asked.is_empty(),
-        explain: params.explain,
-    };
+    let (stamps, explain) = (params.stamps, params.explain);
     // The JSON is not needed any more, and the read may go on for long.
     drop(params);
-    let mut output = execute_find(state, &resolved, &prepared, COVERS_IN_A_BODY)?;
-    let Some(mut held) = output.covers.take() else {
-        let mut bytes = Vec::with_capacity(128);
-        encode_find_output(&output, with, &mut bytes)?;
-        return Ok(json_bytes_response(bytes));
+    let output = execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY)?;
+    let FindOutput { mut text, count, page_stamps, stats, next, page, mut covers, .. } = output;
+    let behind = Behind {
+        count,
+        stamps: stamps.then_some(&page_stamps[..]),
+        covers: !prepared.asked.is_empty(),
+        next: next.map(|next| next.encode()),
+        explain: explain.then(|| stats.to_json()),
     };
-    // Written in pieces, and held to the pool until it has been sent, as the answer of an
-    // aggregation is.
-    let mut body = crate::limits::ChunkWriter::new();
-    encode_find_output(&output, with, &mut body)?;
-    let listed = output.page_stamps.iter().map(|seen| seen.covers.len()).sum();
-    drop(output);
-    held.release(listed);
-    Ok(json_chunks_response(body.finish(), held))
+    behind.write(&mut text)?;
+    if let Some(covers) = &mut covers {
+        let listed = page_stamps.iter().map(|seen| seen.covers.len()).sum();
+        drop(page_stamps);
+        covers.release(listed);
+    }
+    Ok(find_text_response(text, page, covers))
+}
+
+/// The answer of a `find`. It is in pieces, and what it takes is held until it has been sent, as
+/// the answer of an aggregation is.
+fn find_text_response(
+    text: crate::limits::ChunkWriter,
+    page: Option<Lease>,
+    covers: Option<Lease>,
+) -> axum::response::Response {
+    let body = text.finish();
+    match body.chunks() {
+        [one] if page.is_none() && covers.is_none() => json_bytes_response(one.clone()),
+        _ => json_chunks_response(body, (page, covers)),
+    }
 }
 
 /// Optimistically parse the fields needed by the inline covered exact-key fast
@@ -1423,59 +1430,6 @@ fn try_prepare_inline_covered(
         },
     };
     Some((filter, asked, id_cursor))
-}
-
-/// What a `find` answers beside its documents.
-#[derive(Clone, Copy)]
-struct FindParts {
-    stamps: bool,
-    covers: bool,
-    explain: bool,
-}
-
-fn encode_find_output(
-    output: &FindOutput,
-    with: FindParts,
-    to: &mut impl std::io::Write,
-) -> Result<(), ApiError> {
-    struct DocsJson<'a>(&'a [bson::Document]);
-    impl serde::Serialize for DocsJson<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeSeq;
-            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-            for doc in self.0 {
-                seq.serialize_element(&crate::json::DocJson(doc))?;
-            }
-            seq.end()
-        }
-    }
-    #[derive(serde::Serialize)]
-    struct FindEnvelope<'a> {
-        documents: DocsJson<'a>,
-        count: usize,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        stamps: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        covers: Option<Vec<&'a [bool]>>,
-        #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
-        next_cursor: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        explain: Option<Value>,
-    }
-
-    let envelope = FindEnvelope {
-        documents: DocsJson(&output.page_docs),
-        count: output.page_docs.len(),
-        stamps: with
-            .stamps
-            .then(|| output.page_stamps.iter().map(|s| s.version.encode()).collect()),
-        covers: (with.stamps && with.covers)
-            .then(|| output.page_stamps.iter().map(|s| s.covers.as_slice()).collect()),
-        next_cursor: output.next.as_ref().map(kimmy_core::CursorToken::encode),
-        explain: with.explain.then(|| output.stats.to_json()),
-    };
-    serde_json::to_writer(to, &envelope)
-        .map_err(|e| ApiError::internal(format!("could not write the answer: {e}")))
 }
 
 /// A caller's `if_stamp`, decoded against the collection it is for: a stamp token for a `document`
@@ -1567,18 +1521,19 @@ fn with_id_tiebreak(sort: &[shape::SortKey]) -> Vec<shape::SortKey> {
 /// what `shape::compare` reads out of a document and nothing more, so
 /// `shape::compare_keys` over them is the same ordering the document
 /// comparison gave. The projection is applied only once a match is being
-/// kept: an offer the heap turns away costs the keys and nothing else.
-struct TopK<'a> {
+/// kept: an offer the heap turns away costs the keys and nothing else. What
+/// is kept of the projected document is the caller's to say (`D`).
+struct TopK<'a, D = bson::Document> {
     n: usize,
     order: &'a [shape::SortKey],
     projection: Option<&'a shape::FindProjection>,
     /// The filter the matches satisfied, which a positional projection reads.
     filter: &'a filter::Filter,
-    heap: std::collections::BinaryHeap<Ranked<'a>>,
+    heap: std::collections::BinaryHeap<Ranked<'a, D>>,
 }
 
 /// One held match: what ranks it, and what it will return.
-struct Ranked<'a> {
+struct Ranked<'a, D> {
     order: &'a [shape::SortKey],
     stamp: kimmy_storage::Seen,
     keys: Vec<bson::Bson>,
@@ -1586,33 +1541,33 @@ struct Ranked<'a> {
     /// the match it belongs to and raised only if that match is on the page
     /// (`TopK::into_sorted`): a document the window drops, or that `skip`
     /// steps over, is never shown to the caller, so it is not judged.
-    doc: Result<bson::Document, kimmy_core::Error>,
+    doc: Result<D, kimmy_core::Error>,
     /// The keys, counted to what the request's expressions hold: a key can be as large as the
     /// document it was read from.
     _held: kimmy_query::expr::Holding,
 }
 
-impl Ord for Ranked<'_> {
+impl<D> Ord for Ranked<'_, D> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         shape::compare_keys(self.order, &self.keys, &other.keys)
     }
 }
 
-impl PartialOrd for Ranked<'_> {
+impl<D> PartialOrd for Ranked<'_, D> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Ranked<'_> {
+impl<D> PartialEq for Ranked<'_, D> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
-impl Eq for Ranked<'_> {}
+impl<D> Eq for Ranked<'_, D> {}
 
-impl<'a> TopK<'a> {
+impl<'a, D> TopK<'a, D> {
     fn new(
         n: usize,
         order: &'a [shape::SortKey],
@@ -1628,10 +1583,13 @@ impl<'a> TopK<'a> {
         }
     }
 
+    /// Take `doc` if it is among the least, and what `keep` makes of it. One that it displaces is
+    /// let go before.
     fn offer(
         &mut self,
         stamp: impl Into<kimmy_storage::Seen>,
         doc: bson::Document,
+        keep: impl FnOnce(bson::Document) -> kimmy_core::Result<D>,
     ) -> kimmy_core::Result<()> {
         let stamp = stamp.into();
         if self.n == 0 {
@@ -1658,6 +1616,10 @@ impl<'a> TopK<'a> {
             None => Ok(doc),
             Some(projection) => projection.project(self.filter, &doc),
         };
+        let doc = match doc {
+            Ok(doc) => Ok(keep(doc)?),
+            Err(refused) => Err(refused),
+        };
         self.heap.push(Ranked { order: self.order, stamp, keys, doc, _held: held });
         Ok(())
     }
@@ -1665,10 +1627,7 @@ impl<'a> TopK<'a> {
     /// The page: everything held, least first, after `skip`. A projection
     /// refused for a document on the page is the request's error; one refused
     /// for a document the page does not hold is not.
-    fn into_sorted(
-        self,
-        skip: usize,
-    ) -> Result<Vec<(kimmy_storage::Seen, bson::Document)>, ApiError> {
+    fn into_sorted(self, skip: usize) -> Result<Vec<(kimmy_storage::Seen, D)>, ApiError> {
         self.heap
             .into_sorted_vec()
             .into_iter()
@@ -6970,7 +6929,7 @@ mod tests {
                 let all = filter::Filter::AlwaysTrue;
                 let mut top = TopK::new(skip + limit, &order, None, &all);
                 for (stamp, doc) in scrambled.iter().cloned() {
-                    top.offer(stamp, doc).unwrap();
+                    top.offer(stamp, doc, Ok).unwrap();
                 }
                 let got: Vec<i64> = top
                     .into_sorted(skip)
@@ -7801,7 +7760,7 @@ mod tests {
         let order = with_id_tiebreak(&[]);
         let mut top = TopK::new(0, &order, None, &filter);
         for (stamp, doc) in all {
-            top.offer(stamp, doc).unwrap();
+            top.offer(stamp, doc, Ok).unwrap();
         }
         assert!(top.into_sorted(0).unwrap().is_empty());
     }
@@ -8209,6 +8168,9 @@ mod find_hold_tests;
 
 #[cfg(test)]
 mod covers_hold_tests;
+
+#[cfg(test)]
+mod find_page_tests;
 
 #[cfg(test)]
 mod write_hold_tests;

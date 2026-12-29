@@ -95,17 +95,15 @@ impl FieldWriter {
     }
 
     /// Refuse a write that is to leave `next`, `body` bytes of it, over the record of `before` before the state is
-    /// built, if building it takes more memory than one write may take.
+    /// built, if building it takes more memory than one write may take. If not, this is what
+    /// [`crate::Engine::make_room`] is to have for it.
     pub(crate) fn admit_memory(
         &self,
         before: Before<'_>,
         next: &Document,
         body: usize,
-    ) -> Result<()> {
-        match self.held_to {
-            Some(memory) => memory.admit(before, next, body),
-            None => Ok(()),
-        }
+    ) -> Result<usize> {
+        self.held_to.map_or(Ok(0), |memory| memory.admit(before, next, body))
     }
 }
 

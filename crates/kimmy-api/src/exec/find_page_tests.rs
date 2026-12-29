@@ -1,0 +1,480 @@
+//! The page of a `find` (ADR-322): each document is written when it is visited, on every path
+//! that makes a page, the answer is the one that the documents make when they are written at the
+//! end, and what it takes is counted to the account of the pages until it has been sent.
+
+use std::sync::Arc;
+
+use bson::{Bson, Document, doc};
+use serde_json::{Value, json};
+
+use super::find_page::{DECODED_IN_A_SORT, UNCOUNTED};
+use super::tests::live_state;
+use super::*;
+use crate::error::{ErrorCode, Retry};
+
+fn root() -> Auth {
+    Auth(kimmy_auth::Principal::superuser("test"))
+}
+
+/// A state over the store of `state` whose pages may take `bytes`, which is set once for a state.
+fn with_pages(state: &SharedState, bytes: usize) -> SharedState {
+    let tokens =
+        kimmy_auth::TokenIssuer::new("an-adequately-long-test-secret-for-hs256", 3600).unwrap();
+    let state = crate::state_with_egress(
+        state.engine.clone(),
+        tokens,
+        false,
+        crate::RateLimits::disabled(),
+        crate::egress::EgressPolicy::public_only(crate::egress::WEBHOOKS),
+    )
+    .unwrap();
+    state.set_page_memory(bytes, 0);
+    state
+}
+
+/// A store with an index on `t`, and the stamp of each of `docs`.
+fn stored(dir: &tempfile::TempDir, docs: &[Document]) -> (SharedState, Vec<String>) {
+    let state = live_state(dir);
+    state.engine.create_collection("app", "orders").unwrap();
+    let index = vec![kimmy_storage::IndexField::ascending("t")];
+    state.engine.create_index("app", "orders", index, false, None).unwrap();
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    let mut stamps = Vec::new();
+    for docs in docs.chunks(10) {
+        let written = state.engine.insert_many_versioned(&meta, docs.to_vec()).unwrap();
+        stamps.extend(written.into_iter().map(|(_, version)| version.stamp().encode()));
+    }
+    (state, stamps)
+}
+
+fn params(asked: &Value) -> FindParams {
+    let number = |name: &str| asked.get(name).map(|n| n.as_u64().unwrap() as usize);
+    let is_set = |name: &str| asked.get(name) == Some(&json!(true));
+    let text = |name: &str| asked.get(name).map(|s| s.as_str().unwrap().to_string());
+    FindParams {
+        filter: asked.get("filter").cloned(),
+        sort: asked.get("sort").cloned(),
+        projection: asked.get("projection").cloned(),
+        limit: number("limit"),
+        skip: number("skip"),
+        explain: is_set("explain"),
+        cursor: text("cursor"),
+        stamps: is_set("stamps"),
+        covers: text("covers"),
+    }
+}
+
+/// The answer as it is sent, and the bytes the account holds before any of it is read.
+fn sent(state: &SharedState, asked: &Value) -> Result<(String, usize), ApiError> {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap().block_on(async {
+        let response = find_response(state, &root(), "app", "orders", params(asked)).await?;
+        let held = state.page_memory().pool().used();
+        let length = response.headers()[axum::http::header::CONTENT_LENGTH].to_str().unwrap();
+        let length: usize = length.parse().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), length);
+        assert_eq!(state.page_memory().pool().used(), 0, "given back when it has been sent");
+        Ok((String::from_utf8(body.to_vec()).unwrap(), held))
+    })
+}
+
+fn text_of(doc: &Document) -> String {
+    serde_json::to_string(&document_to_json(doc)).unwrap()
+}
+
+/// Numbers that are the same in each run.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// `{_id, t, u, s, lines}`: `t` has an index and `u` has none, both with documents that are equal
+/// in them, `s` is a text with characters that are written longer than they are, and `lines` a
+/// list that is in one document of six longer than a chunk of the answer.
+fn mixed(numbers: &mut Numbers, id: i64) -> Document {
+    let s: String =
+        (0..numbers.below(300)).map(|i| ['a', '"', '\n', 'é', '\u{1}'][i % 5]).collect();
+    let lines = if numbers.below(6) == 0 { 1_500 } else { numbers.below(4) };
+    let line = |i: usize| {
+        Bson::Document(doc! { "sku": format!("SKU-{i:06}"), "qty": i as i32, "price": 12.5,
+        "at": bson::DateTime::from_millis(i as i64), "note": Bson::Null })
+    };
+    let (t, u) = (numbers.below(12) as i32, numbers.below(9) as i32);
+    let lines: Vec<Bson> = (0..lines).map(line).collect();
+    doc! { "_id": id, "t": t, "u": u, "s": s, "lines": lines }
+}
+
+/// The documents of a page as text, and the stamp of each.
+type Texts = (Vec<String>, Vec<String>);
+
+/// One `find`, what it answers, worked out from the documents and not from the store, and how
+/// many documents are behind the page. An index that is read backwards has the documents that are equal in it backwards
+/// too, and a sort in memory has not, so there are two answers.
+fn asked_and_expected(
+    numbers: &mut Numbers,
+    docs: &[Document],
+    stamps: &[String],
+) -> (Value, [Texts; 2], usize) {
+    let n = docs.len();
+    let limit = [0, 1, 7, 25, 60, 200][numbers.below(6)];
+    let mut asked = json!({ "limit": limit });
+    let from = numbers.below(n) as i64;
+    let ids: Vec<i64> = (0..numbers.below(40)).map(|_| numbers.below(n + 5) as i64).collect();
+    let (low, high) = (numbers.below(12) as i32, numbers.below(12) as i32);
+    let (filter, admits): (Value, Box<dyn Fn(i64, i32) -> bool>) = match numbers.below(6) {
+        0 | 1 => (json!({}), Box::new(|_, _| true)),
+        2 => (json!({ "_id": { "$gte": from } }), Box::new(move |id, _| id >= from)),
+        3 => (json!({ "_id": { "$in": ids } }), Box::new(move |id, _| ids.contains(&id))),
+        4 => (json!({ "t": low }), Box::new(move |_, t| t == low)),
+        _ => (
+            json!({ "t": { "$gte": low, "$lt": high } }),
+            Box::new(move |_, t| (low..high).contains(&t)),
+        ),
+    };
+    let key = |doc: &Document, name: &str| match doc.get(name) {
+        Some(Bson::Int32(n)) => i64::from(*n),
+        Some(Bson::Int64(n)) => *n,
+        other => panic!("{other:?}"),
+    };
+    let mut page: Vec<usize> =
+        (0..n).filter(|&i| admits(key(&docs[i], "_id"), docs[i].get_i32("t").unwrap())).collect();
+    let (sort, field, down) = [
+        (Value::Null, "_id", false),
+        (json!({ "_id": 1 }), "_id", false),
+        (json!({ "_id": -1 }), "_id", true),
+        (json!({ "t": 1 }), "t", false),
+        (json!({ "t": -1 }), "t", true),
+        (json!({ "u": 1 }), "u", false),
+        (json!({ "u": -1 }), "u", true),
+    ][numbers.below(7)]
+    .clone();
+    page.sort_by_key(|&i| {
+        let by = key(&docs[i], field);
+        (if down { -by } else { by }, i)
+    });
+    let mut backwards = page.clone();
+    backwards.sort_by_key(|&i| std::cmp::Reverse((key(&docs[i], field), i)));
+    let backwards = if down { backwards } else { page.clone() };
+    if !sort.is_null() {
+        asked["sort"] = sort;
+    }
+    let all = page.len();
+    if numbers.below(3) == 0 {
+        asked["skip"] = json!(numbers.below(30));
+    }
+    let skip = asked["skip"].as_u64().unwrap_or(0) as usize;
+    let projection = numbers.below(4);
+    let shown = |doc: &Document| match projection {
+        0 => doc! { "_id": doc.get("_id").cloned(), "s": doc.get("s").cloned() },
+        1 => doc.iter().filter(|(k, _)| *k != "_id").map(|(k, v)| (k.clone(), v.clone())).collect(),
+        _ => doc.clone(),
+    };
+    match projection {
+        0 => asked["projection"] = json!({ "s": 1 }),
+        1 => asked["projection"] = json!({ "_id": 0 }),
+        _ => {}
+    }
+    asked["filter"] = filter;
+    asked["stamps"] = json!(numbers.below(2) == 0);
+    asked["explain"] = json!(numbers.below(4) == 0);
+    let pages = [page, backwards].map(|page| {
+        let page = page.into_iter().skip(skip).take(limit);
+        page.map(|i| (text_of(&shown(&docs[i])), stamps[i].clone())).unzip()
+    });
+    (asked, pages, all.saturating_sub(skip + limit))
+}
+
+/// Every path of a `find` against what its documents are: by `_id`, by `_id`s, over an index in
+/// `_id` order, by a complete key of an index, in the order of an index, and by a sort in memory
+/// that holds some of its documents as they are and the rest as texts; in one piece and in many,
+/// and as the value that a caller in the process gets.
+#[test]
+fn a_page_is_what_its_documents_are_on_every_path() {
+    let numbers = &mut Numbers(0x2545_F491_4F6C_DD1D);
+    let docs: Vec<Document> = (0..120).map(|id| mixed(numbers, id)).collect();
+    let decoded: usize = docs.iter().map(kimmy_query::budget::held_bytes).sum();
+    assert!(decoded > 2 * DECODED_IN_A_SORT, "a sort holds texts: {decoded}");
+    let dir = tempfile::tempdir().unwrap();
+    let (state, stamps) = stored(&dir, &docs);
+    let (mut counted, mut continued) = (0, 0);
+    for round in 0..100 {
+        let (asked, pages, behind) = asked_and_expected(numbers, &docs, &stamps);
+        let (answer, held) = sent(&state, &asked).unwrap();
+        let value = find(&state, &root(), "app", "orders", params(&asked)).unwrap();
+        assert!(answer == serde_json::to_string(&value).unwrap(), "{round}: {asked}");
+        let next = value.get("nextCursor");
+        let explain = value.get("explain");
+        assert_eq!(explain.is_some(), asked["explain"] == json!(true), "{asked}");
+        let expected = |(texts, stamps): &Texts| {
+            let mut expected =
+                format!("{{\"documents\":[{}],\"count\":{}", texts.join(","), texts.len());
+            if asked["stamps"] == json!(true) {
+                expected += &format!(",\"stamps\":{}", json!(stamps));
+            }
+            for (name, value) in [("nextCursor", next), ("explain", explain)] {
+                expected += &value.map_or(String::new(), |value| format!(",\"{name}\":{value}"));
+            }
+            expected + "}"
+        };
+        let page = pages.iter().find(|page| answer == expected(page));
+        let (texts, stamps) = page.unwrap_or_else(|| panic!("{round}: {asked}"));
+        // Counted, which is the documents and nothing else, or not at all.
+        let documents: usize = texts.iter().map(String::len).sum();
+        assert_eq!(held, if documents > UNCOUNTED { documents } else { 0 }, "{round}: {asked}");
+        counted += usize::from(held > 0);
+        // A page that ends before its filter does says where to go on, where there is a place.
+        let in_memory = asked["sort"].get("u").is_some();
+        let full = texts.len() as u64 == asked["limit"].as_u64().unwrap() && !texts.is_empty();
+        if asked.get("skip").is_some_and(|skip| *skip != json!(0)) || in_memory || !full {
+            assert!(next.is_none(), "{asked}");
+        } else if behind > 0 && asked["sort"].get("_id") != Some(&json!(-1)) {
+            // (`_id` downwards has no index here.)
+            let mut rest = asked.clone();
+            let by_ids = asked["filter"]["_id"].get("$in").is_some();
+            if by_ids && asked["sort"].get("t").is_some() {
+                continue;
+            }
+            rest["cursor"] = next.unwrap_or_else(|| panic!("{asked}")).clone();
+            rest["limit"] = json!(200);
+            rest["stamps"] = json!(true);
+            let (rest, _) = sent(&state, &rest).unwrap();
+            assert!(rest.contains(&format!("],\"count\":{behind},\"stamps\":[")), "{asked}");
+            assert!(!stamps.iter().any(|stamp| rest.contains(stamp)), "{asked}");
+            continued += 1;
+        }
+    }
+    assert!(counted > 5 && continued > 5, "{counted} {continued}");
+}
+
+/// The ways a page is made, of all documents of [`pages`]: how each is asked for.
+fn ways() -> [Value; 6] {
+    let ids: Vec<i32> = (0..DOCS as i32).collect();
+    [
+        json!({}),
+        json!({ "filter": { "t": { "$gte": 0 } } }),
+        json!({ "filter": { "g": 1 } }),
+        json!({ "sort": { "t": -1 } }),
+        json!({ "sort": { "u": 1 } }),
+        json!({ "filter": { "_id": { "$in": ids } } }),
+    ]
+}
+
+const DOCS: usize = 14;
+
+/// Documents that together are more than a page has uncounted: lists of numbers, of which a sort
+/// holds some as they are and writes the rest, and an index on `g`, which is the same in all.
+fn pages(dir: &tempfile::TempDir) -> (SharedState, usize) {
+    let numbers = |i: usize| (0..60_000).map(|j| Bson::Int32(((i + j) % 9) as i32)).collect();
+    let docs: Vec<Document> = (0..DOCS)
+        .map(|i| doc! { "_id": i as i32, "t": i as i32, "u": -(i as i32), "g": 1, "a": Bson::Array(numbers(i)) })
+        .collect();
+    let decoded: usize = docs.iter().map(kimmy_query::budget::held_bytes).sum();
+    assert!(decoded > 2 * DECODED_IN_A_SORT, "{decoded}");
+    let (state, _) = stored(dir, &docs);
+    let index = vec![kimmy_storage::IndexField::ascending("g")];
+    state.engine.create_index("app", "orders", index, false, None).unwrap();
+    (state, docs.iter().map(|doc| text_of(doc).len()).sum())
+}
+
+#[test]
+fn a_page_is_counted_by_the_byte_and_refused_with_what_to_do_about_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, page) = pages(&dir);
+    assert!(page > UNCOUNTED);
+    for way in ways() {
+        // As many bytes as its documents are written in, on every path.
+        let enough = with_pages(&state, page);
+        let (_, held) = sent(&enough, &way).unwrap();
+        assert_eq!(held, page, "{way}");
+        // Dropped unread, it gives them back too.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let answer = rt.block_on(find_response(&enough, &root(), "app", "orders", params(&way)));
+        assert_eq!(enough.page_memory().pool().used(), page, "{way}");
+        drop(answer);
+        assert_eq!(enough.page_memory().pool().used(), 0, "{way}");
+
+        // While others have some of them, `503`, which another try can answer.
+        let mut other = enough.page_memory().lease();
+        other.charge(1).unwrap();
+        let err = sent(&enough, &way).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{way}");
+        assert_eq!((err.code, err.code.retry()), (ErrorCode::Timeout, Retry::Wait));
+        assert!(err.message.contains("the node's pool of memory for pages of documents"));
+        assert!(err.message.contains("use a smaller `limit`"), "{}", err.message);
+        drop(other);
+        assert!(sent(&enough, &way).is_ok(), "{way}");
+
+        // A byte less, and no try can answer it.
+        let small = with_pages(&state, page - 1);
+        let err = sent(&small, &way).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{way}: {}", err.message);
+        assert_eq!((err.code, err.code.retry()), (ErrorCode::AnswerTooLarge, Retry::No));
+        assert!(err.message.starts_with("the page of documents is "), "{}", err.message);
+        let end = format!(
+            " bytes, over the limit of {} bytes one find may hold at once (a share of the memory \
+             of the member); use a smaller `limit` and go on with `nextCursor`, or ask for fewer \
+             fields with `projection`; a sort that no index serves holds the documents of `skip` \
+             too",
+            page - 1
+        );
+        assert!(err.message.ends_with(&end), "{}", err.message);
+        assert_eq!(small.page_memory().pool().used(), 0, "{way}");
+        // Which is what it says.
+        let mut less = way.clone();
+        less["limit"] = json!(DOCS - 1);
+        assert!(sent(&small, &less).is_ok(), "{way}");
+        // And a page that is a value is refused as well: it is more than its text.
+        assert!(find(&small, &root(), "app", "orders", params(&way)).is_err(), "{way}");
+        assert_eq!(small.page_memory().pool().used(), 0, "{way}");
+    }
+}
+
+#[test]
+fn an_ordinary_page_asks_the_account_for_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    // A hundred documents, the default page, of ten thousand bytes.
+    let text = |i: i32| "x".repeat(10_000 - format!("{i}{i}{}", -i).len() - 40);
+    let docs: Vec<Document> =
+        (0..120).map(|i| doc! { "_id": i, "t": i, "u": -i, "g": 1, "s": text(i) }).collect();
+    let (state, _) = stored(&dir, &docs);
+    let none = with_pages(&state, 0);
+    for mut way in ways() {
+        if way["filter"].get("_id").is_some() {
+            way["filter"] = json!({ "_id": { "$in": (0..120).collect::<Vec<i32>>() } });
+        }
+        let (answer, held) = sent(&none, &way).unwrap();
+        assert!(answer.len() > 990_000, "{way}: {}", answer.len());
+        assert_eq!(held, 0, "{way}");
+        // Six more are over it.
+        way["limit"] = json!(106);
+        assert!(sent(&none, &way).is_err(), "{way}");
+    }
+}
+
+/// A sort holds the window that it answers and no document that a later one displaced: here each
+/// of twenty documents displaces another once there are five.
+#[test]
+fn a_sort_gives_back_what_it_displaces_and_what_it_skips() {
+    let numbers = |i: i32| (0..200_000).map(|j| Bson::Int32((i + j) % 9)).collect();
+    let docs: Vec<Document> =
+        (0..20).map(|i| doc! { "_id": i, "u": -i, "a": Bson::Array(numbers(i)) }).collect();
+    let decoded = kimmy_query::budget::held_bytes(&docs[0]);
+    assert!(decoded > DECODED_IN_A_SORT, "each is written when it is held: {decoded}");
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = stored(&dir, &docs);
+    let one = text_of(&docs[19]).len();
+    let state = with_pages(&state, 5 * one);
+    let (_, held) = sent(&state, &json!({ "sort": { "u": 1 }, "limit": 5 })).unwrap();
+    assert!((5 * one - 10..=5 * one).contains(&held), "{held} for {one}");
+    let (answer, held) =
+        sent(&state, &json!({ "sort": { "u": 1 }, "limit": 3, "skip": 2 })).unwrap();
+    assert!(answer.starts_with("{\"documents\":[{\"_id\":17,"));
+    assert!((3 * one - 10..=3 * one).contains(&held), "{held} for {one}");
+    // A sixth is refused, though the page is one document.
+    assert!(sent(&state, &json!({ "sort": { "u": 1 }, "limit": 1, "skip": 5 })).is_err());
+    assert_eq!(state.page_memory().pool().used(), 0);
+}
+
+/// A read of a few `_id`s runs on a worker of the runtime, which must not sleep there while it
+/// waits for the memory of others.
+#[test]
+fn a_read_by_id_that_waits_for_memory_leaves_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, page) = pages(&dir);
+    let state = with_pages(&state, page + 1);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pool = state.page_memory().pool().clone();
+        let mut waited = false;
+        while !waited {
+            let reader = Arc::clone(&state);
+            let find = tokio::spawn(async move {
+                find_response(&reader, &root(), "app", "orders", params(&ways()[5])).await
+            });
+            while !find.is_finished() && !waited {
+                // It comes after the find, which has its first bytes: so that waits.
+                if pool.holders() == 1 {
+                    let mut lease = state.page_memory().lease();
+                    if lease.charge(pool.cap() - pool.used()).is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        // The only worker turns while the find sleeps.
+                        let began = std::time::Instant::now();
+                        let turn = tokio::spawn(async { std::time::Instant::now() });
+                        let turned = turn.await.unwrap();
+                        assert!(turned - began < std::time::Duration::from_secs(1));
+                        assert!(!find.is_finished());
+                        waited = true;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(find.await.unwrap().is_ok());
+        }
+    });
+}
+
+/// A page is there for as long as its client takes to read it, and the write of a large document
+/// can take what the store leaves: they have their room from one account, whichever comes first.
+#[test]
+fn a_page_and_the_write_of_a_large_document_have_one_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, page) = pages(&dir);
+    let share = 40 << 20;
+    state.engine.set_merge_state_memory(share);
+    let state = with_pages(&state, 60 << 20);
+    let set = |filter: Value| {
+        let change = json!({ "$set": { "more": 1 } });
+        let params = WriteParams { filter: Some(filter), ..Default::default() };
+        update(&state, &root(), "app", "orders", &change, params)
+    };
+    let pool = state.page_memory().pool();
+    let others = |bytes: usize| {
+        let mut lease = state.page_memory().lease();
+        lease.charge(bytes).map(|()| lease)
+    };
+    // Its document twice, some 700 bytes for each of 60,000 numbers.
+    let before = others((60 << 20) - page).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let whole = params(&json!({}));
+    let answer = rt.block_on(find_response(&state, &root(), "app", "orders", whole)).unwrap();
+    assert_eq!(pool.used(), pool.cap());
+    drop(before);
+    let err = {
+        let _others = others(30 << 20).unwrap();
+        set(json!({ "_id": 3 })).unwrap_err()
+    };
+    assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!((err.code, err.code.retry()), (ErrorCode::Timeout, Retry::Wait));
+    assert!(err.message.starts_with("the write of a large document needed "), "{}", err.message);
+    assert_eq!(pool.used(), page, "the page alone");
+    // Beside the page there is room for it, and it gives that back.
+    assert_eq!(set(json!({ "_id": 3 })).unwrap()["modified"], 1);
+    assert_eq!(pool.used(), page);
+    drop(answer);
+    assert_eq!(pool.used(), 0);
+
+    // It asks for no more than it takes beside the pages.
+    let memory = crate::limits::PageMemory::new(100, 30);
+    for (bytes, asks) in [(30, 0), (31, 1), (130, 100)] {
+        let _room = memory.room_of_a_write(bytes).unwrap();
+        assert_eq!(memory.pool().used(), asks);
+    }
+    assert!(memory.room_of_a_write(131).is_err());
+
+    // And the other way round.
+    let writes = state.page_memory().room_of_a_write((60 << 20) - page + 1).unwrap();
+    let err = sent(&state, &json!({})).unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    drop(writes);
+    assert!(sent(&state, &json!({})).is_ok());
+}

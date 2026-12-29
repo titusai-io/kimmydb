@@ -191,6 +191,7 @@ pub fn state_with_all_policies(
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
         request_memory: std::sync::OnceLock::new(),
+        page_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),
         semantic_watches: Default::default(),
