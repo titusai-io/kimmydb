@@ -888,6 +888,7 @@ fn data_can_raise(e: &kimmy_core::Error) -> bool {
         | E::DocumentTooLarge { .. }
         | E::MergeStateTooLarge { .. }
         | E::MergeStateMemory { .. }
+        | E::UpdateMemory { .. }
         | E::DocumentInvalid { .. }
         | E::AnswerTooLarge { .. }
         | E::ValueTooLarge { .. }

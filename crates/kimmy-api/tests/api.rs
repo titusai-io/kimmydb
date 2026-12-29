@@ -19216,6 +19216,70 @@ async fn every_door_refuses_a_document_whose_merge_state_would_take_too_much_mem
     }
 }
 
+/// In a collection with the merge policy `document` an update has the document in memory as it was and as it leaves it, and
+/// every door that updates one holds the two to the member's figure (ADR-318). A replace and a delete are let through.
+#[tokio::test]
+async fn every_door_refuses_an_update_whose_two_copies_would_take_too_much_memory() {
+    let server = Server::start().await;
+    let engine = &server.state.engine;
+    let token = server.root().await;
+    for name in ["d", "one"] {
+        let made = json!({ "name": name, "mergePolicy": "document" });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+    }
+    let list = |n: usize| json!({ "_id": 1, "q": 0, "list": vec![json!({ "x": 1 }); n] });
+    let post = async |path: &str, body| {
+        server.post(&format!("/v1/db/shop/coll/{path}"), Some(&token), body).await
+    };
+    let merge = |matched: &str| {
+        let into = json!({ "into": "d", "whenMatched": matched, "whenNotMatched": "discard" });
+        json!({ "pipeline": [{ "$merge": into }] })
+    };
+    assert_eq!(post("d/docs", list(2_000)).await.status, 200);
+    assert_eq!(post("one/docs", json!({ "_id": 1, "q": 5 })).await.status, 200);
+
+    let set = json!({ "$set": { "q": 1 } });
+    let by_id = json!({ "_id": 1 });
+    let updates = [
+        ("d/update", json!({ "filter": by_id, "update": set })),
+        ("d/update", json!({ "filter": {}, "update": set, "multi": true })),
+        ("d/update", json!({ "filter": by_id, "update": [set] })),
+        ("d/find_and_modify", json!({ "filter": by_id, "update": set })),
+        ("one/aggregate", merge("merge")),
+    ];
+    engine.set_merge_state_memory(1_000_000);
+    let vector = engine.version_vector().unwrap();
+    for (path, body) in &updates {
+        let res = post(path, body.clone()).await;
+        assert_eq!(res.status, 413, "{path} {body}: {:?}", res.body);
+        assert_eq!(res.body["error"], "document_too_large", "{path} {body}");
+        assert_eq!(res.body["retry"], "no", "{path} {body}");
+        let message = res.body["message"].as_str().unwrap();
+        assert!(message.contains("as it was and as the update leaves it"), "{path}: {message}");
+    }
+    assert_eq!(engine.version_vector().unwrap(), vector, "no stamp");
+
+    let mut again = list(2_000);
+    again["q"] = json!(7);
+    let replaced = post("d/find_and_modify", json!({ "filter": by_id, "update": again })).await;
+    assert_eq!(replaced.status, 200, "{:?}", replaced.body);
+    let put = server.put("/v1/db/shop/coll/d/docs/1", Some(&token), list(2_000)).await;
+    assert_eq!(put.status, 200, "{:?}", put.body);
+    engine.set_merge_state_memory(2_000_000);
+    for (path, body) in &updates {
+        let res = post(path, body.clone()).await;
+        assert_eq!(res.status, 200, "{path} {body}: {:?}", res.body);
+    }
+    engine.set_merge_state_memory(1_000_000);
+    let res = post("one/aggregate", merge("replace")).await;
+    assert_eq!(res.status, 200, "{:?}", res.body);
+    let found = post("d/find", json!({ "filter": {} })).await;
+    assert_eq!(found.body["documents"], json!([{ "_id": 1, "q": 5 }]));
+    engine.set_merge_state_memory(1);
+    let delete = server.delete("/v1/db/shop/coll/d/docs/1", Some(&token)).await;
+    assert_eq!(delete.status, 200, "{:?}", delete.body);
+}
+
 /// An update whose result is over the cap is refused though its body is small: a
 /// 1 MiB `$set` through `arr.$[]` grows a twenty-element array to twenty times
 /// that. A document the update shrinks passes.

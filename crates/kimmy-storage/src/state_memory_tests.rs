@@ -46,6 +46,9 @@ impl ModifySpec for One {
         }
         Ok(Some(next))
     }
+    fn changes_a_copy(&self) -> bool {
+        !matches!(self, Self::Remove)
+    }
     fn effects(&self, _: &Document) -> Option<std::result::Result<Effects, String>> {
         let mut effects = Effects::new();
         match self {
@@ -152,6 +155,51 @@ fn an_array_over_its_share_takes_no_element_more() {
     for smaller in [list(2, 2_000), list(2, 1_999), list(3, 10)] {
         assert!(e.replace(&c, &ID, smaller, false).unwrap().modified);
     }
+}
+
+/// An update in a `document` collection has the document in memory twice. The two may take four times the share, and an
+/// eighth less if the update adds a field or an element. A replace, a delete and what a peer sends are held to nothing.
+#[test]
+fn an_update_of_a_document_collection_is_held_to_what_two_copies_take() {
+    let list =
+        |elements: usize| doc! { "_id": 1i64, "f1": 1, "list": vec![doc! { "x": 1 }; elements] };
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+    let c = e.create_collection_with_policy("shop", "d", MergePolicy::Document, None).unwrap();
+    let refused = |result: crate::Result<_>, bound: usize| match result {
+        Err(StorageError::Core(CoreError::UpdateMemory { memory, max })) => {
+            assert_eq!(max, bound);
+            memory
+        }
+        other => panic!("not refused for its memory: {other:?}"),
+    };
+    e.set_merge_state_memory(1);
+    e.insert(&c, list(2_000)).unwrap();
+    let takes = refused(update(&e, &c, &One::Set("f1")), 4);
+    assert!(takes > 2 * 2_000 * (2 * 300 + 400), "both copies count: {takes}");
+
+    let share = takes * 4 / 15;
+    e.set_merge_state_memory(share);
+    let vector = e.version_vector().unwrap();
+    assert!(refused(update(&e, &c, &One::Set("more")), 4 * share - share / 2) > takes);
+    assert_eq!(e.version_vector().unwrap(), vector, "a refused update mints no stamp");
+    assert_eq!(update(&e, &c, &One::Set("f1")).unwrap().modified, 1);
+    assert_eq!(update(&e, &c, &One::Unset("f1")).unwrap().modified, 1);
+    e.set_merge_state_memory(takes);
+    assert_eq!(update(&e, &c, &One::Set("more")).unwrap().modified, 1);
+
+    let there = tempfile::tempdir().unwrap();
+    let peer = Engine::open(&there.path().join("kimmy.redb")).unwrap();
+    peer.set_merge_state_memory(1);
+    let entries = e.entries_for_peer(kimmy_core::Hlc::ZERO, 100, crate::WalkScope::Request);
+    peer.apply_batch(&entries.unwrap().entries).unwrap();
+    assert_eq!(peer.get(&c, &ID).unwrap(), e.get(&c, &ID).unwrap());
+
+    e.set_merge_state_memory(takes / 5);
+    refused(update(&e, &c, &One::Unset("more")), takes / 5 * 4);
+    assert!(e.replace(&c, &ID, list(2_001), false).unwrap().modified);
+    assert_eq!(update(&e, &c, &One::Remove).unwrap().modified, 1);
+    assert_eq!(e.get(&c, &ID).unwrap(), None);
 }
 
 /// A document that is new to the member, alone and in a bulk, in both classes of durability.
@@ -291,4 +339,12 @@ fn freed_memory_is_given_back_before_a_large_write_only() {
     assert_eq!(given(20), 0);
     assert_eq!(given(2_000), 0, "counted, and small");
     assert_eq!(given(8_000), 1);
+
+    let d = e.create_collection_with_policy("shop", "d", MergePolicy::Document, None).unwrap();
+    for (elements, times) in [(20, 0), (20_000, 1)] {
+        e.replace(&d, &ID, doc! { "_id": 1i64, "l": vec![doc! {}; elements] }, true).unwrap();
+        let before = GIVEN.get();
+        assert_eq!(update(&e, &d, &One::Set("more")).unwrap().modified, 1);
+        assert_eq!(GIVEN.get() - before, times, "{elements} elements");
+    }
 }

@@ -34565,6 +34565,15 @@ An ordinary update of a small document takes the same time over HTTP. The part t
 6. **What only asks what a state has seen reads its version vector** and decodes nothing: the digest, the live counts, the clock bound of an entry, the confirmation of a read. The others who read a state without the writer (vectors, the news of a conflict) decode those over 64 KiB one at a time.
 7. **What one commit may add to the indexes follows the same figure.** [ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat) limits it to 256 MiB for what cannot be divided. Until the commit is made the entries are in memory three to four times, as keys, as pages and for the commit log, so one update of a document of 70 KB took a member of 1 GB to 970 MB. The limit is now a quarter of what one write may take where that is less: 28 MiB with 1 GiB of memory, 92 with 2 GiB, 200 with 4 GiB. It stays at 256 MiB from about 5 GiB up, because there it is the time that counts: every other write waits for the commit.
 8. **What the last large write freed is given back before the next one.** The allocator keeps freed memory for a second and gives it back when the thread that freed it allocates again ([ADR-288](#adr-288--kimmyd-disables-mimalloc-transparent-huge-pages-allow_thp-by-default)). That is right for ordinary work, but on a small member each large write then came on top of what the last ones had left: in a run of them one of 1 GB went from 350 to 860 MB. So a write that takes more than an eighth of its share has the allocator give back what is free, before the state is decoded, if the member holds more than half of its memory at that moment. That takes some 10 ms on a full member of 1 GB and more on a larger one: with 2 GB, a `$set` beside a text of 3 MB took 124 ms with it and 71 without. To ask what the member holds takes some microseconds. An ordinary write is passed by its length and never comes there, and neither does any on a member with much memory, where an eighth of the share is more than a document can take.
+9. **An update in a `document` collection is held to what its two copies take.** There is no merge state there, but an update
+   changes a copy, so the document is in memory as it was and as the update leaves it. In 16 MiB there is room for 843,872
+   documents of one field in an array, and two copies of those are 1.2 GB: a `$set` of another field could end a member of
+   2 GB. The update is counted as above without the state, 300 bytes for each field and element, 400 for each document in an
+   array, 260 for each array and 13 for each byte stored. That may come to four times the share, all that the store
+   leaves, and to an eighth less if the update adds a field or an element, so that a document that grew as far as it may can
+   still be changed. It is asked before the copy is made, and again for what the update leaves. A replacement makes no copy, and
+   the answer of a `find_and_modify` is made of the one image that it returns. A `$merge` that merges into a stored document has the same two copies and is held to the same. An insert, a replace
+   and a delete are not: they have one of the document that is stored and none to change.
 
 **Why a refusal and not to wait for memory.** Writes have the writer one after the other, so there is one state at a time and waiting would not make it smaller: the same write would take the same memory later. `503` would have the client send it for ever. It is the document that is too large for the member, and `413` says so and what helps.
 
@@ -34597,6 +34606,8 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 - **A peer can still be ended by a state that is much too large for it.** A join has what is stored and what arrives in memory at once, and nothing that is sent may be refused. Members of one cluster should have the same memory.
 - The count walks the stored state and the document once more, for documents over some tens of KB on a small member and larger ones on a large one. Ordinary documents are passed by their length.
 - An insert over a deleted document, and an upsert that creates one, still build the state twice, one after the other.
+- In a `document` collection an insert or a replace can store a document that no update may change on that member. On a member of 1 GB that is one of 4 MB and more in very small pieces. It is still replaced and deleted.
+- To read a document takes a copy of it as well, and that is refused nowhere: 0.7 GB for the longest array of documents with one field.
 - A `multi` update holds up to `storage.multi_chunk_docs` matched documents at once, whatever the merge policy. The figure is for the state of one document and does not bound that.
 - What is left of the time goes into comparing and copying the paths of the fields.
 - The digest reads less of a stored state, so it no longer notices one whose fields do not decode. A write and a join do.
