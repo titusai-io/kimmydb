@@ -219,7 +219,8 @@ impl Members {
         begin(engine, self, None);
     }
 
-    /// For whom this member waits before it drops spent lives; `None` where the gate was not started. Empty and not `dropped` for a moment only, until the answer is made anew.
+    /// For whom this member waits before it drops spent lives; `None` where the gate was not started. Empty and not `dropped`
+    /// for a moment only, until the answer is made anew.
     pub fn spent_lives_wait(&self) -> Option<SpentLivesWait> {
         let agreement = self.agreement();
         let started = agreement.started.get()?;

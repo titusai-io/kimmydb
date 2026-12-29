@@ -446,14 +446,14 @@ impl AppState {
                 // since a lone member with expiry off expires none of them. A
                 // registry that cannot be read fails the scrape, as the webhook
                 // gauges' does: a zero here would say nothing is unowned.
+                reading.ttl_collections =
+                    self.ttl_owners().ttl_view(&self.engine.all_collections()?).counts;
                 if let Some(wait) = self.spent_lives_wait() {
                     let of = |why| wait.nodes.values().filter(|w| **w == why).count() as u64;
                     let [older, knows, not_heard, never_met] = kimmy_cluster::WaitsFor::ALL.map(of);
                     reading.spent_lives_waits =
                         [older, knows, not_heard, never_met, u64::from(wait.unnamed)];
                 }
-                reading.ttl_collections =
-                    self.ttl_owners().ttl_view(&self.engine.all_collections()?).counts;
                 // Counted as blocks arrive, whether or not membership is up.
                 reading.undecodable = kimmy_cluster::facts_undecodable_total();
                 // One-hot over this member's state: a halt before anything else, as readiness
