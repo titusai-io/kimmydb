@@ -743,6 +743,32 @@ impl Lease {
         Ok(())
     }
 
+    /// Charge `bytes` if they fit under the limit and in what the pool has free now. `false`: nothing is charged,
+    /// and it is no refusal, since the holder goes on with what it has.
+    pub fn charge_if_room(&mut self, bytes: usize) -> bool {
+        let mut inner = self.budget.inner();
+        let used = inner.used.saturating_add(bytes);
+        if used > inner.cap {
+            return false;
+        }
+        let want = used.saturating_sub(inner.reserved);
+        if let Some(pool) = inner.pool.clone()
+            && want > 0
+        {
+            let seq = *inner.seq.get_or_insert_with(|| pool.register());
+            if !pool.try_reserve(want) {
+                return false;
+            }
+            if inner.reserved == 0 {
+                pool.hold(seq);
+            }
+            inner.reserved += want;
+        }
+        inner.used = used;
+        self.own = self.own.saturating_add(bytes);
+        true
+    }
+
     /// Charge the estimate of the memory `doc` holds parsed ([`held_bytes`]).
     pub fn charge_doc(&mut self, doc: &Document) -> Result<()> {
         self.charge(held_bytes(doc))

@@ -2,6 +2,7 @@
 //! is written once, whatever finds it, and the counts are right when a later commit fails. And the request ends, whatever
 //! others add meanwhile.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -10,8 +11,8 @@ use kimmy_core::{DocId, Hlc, IndexField, MergePolicy, OplogEntry, Stamp};
 
 use crate::state_memory::of_a_match;
 use crate::{
-    Applied, Candidates, CollectionMeta, Engine, ModifyManyOutcome, ModifySpec, SinkMode,
-    StorageError, WhenMatched,
+    Applied, Candidates, CollectionMeta, Engine, KeyHold, MatchHold, ModifyManyOutcome, ModifySpec,
+    SinkMode, StorageError, WhenMatched,
 };
 
 const DOCS: i64 = 60;
@@ -287,8 +288,9 @@ fn a_write_does_not_follow_what_others_add_behind_the_end_of_the_collection() {
                         (from..from + CHUNK).map(|i| doc! { "_id": i, "g": 1, "n": i % DOCS });
                     let more: Vec<Document> = more.collect();
                     engine.insert_many(&of, more.clone()).unwrap();
-                    for doc in more {
+                    for mut doc in more {
                         let id = DocId::Int64(doc.get_i64("_id").unwrap());
+                        doc.insert("again", true);
                         engine.replace(&of, &id, doc, false).unwrap();
                     }
                 });
@@ -302,8 +304,12 @@ fn a_write_does_not_follow_what_others_add_behind_the_end_of_the_collection() {
                     assert_eq!(n, (!removes).then_some(id + 1_000), "{what}: {id}");
                 }
                 for id in THERE..THERE + 3 * CHUNK {
-                    let n = stored(&engine, &coll, id).unwrap().get_i64("n").unwrap();
-                    assert_eq!(n, id, "{what}: {id} came after the write began");
+                    let doc = stored(&engine, &coll, id).unwrap();
+                    assert_eq!(doc.get_i64("n").unwrap(), id, "{what}: {id} came later");
+                    // The premise: the newest entry of it is no insert.
+                    let stamp = engine.get_stamped(&coll, &DocId::Int64(id)).unwrap().unwrap().0;
+                    let entry = engine.oplog_entry(&stamp).unwrap().unwrap();
+                    assert_ne!(entry.kind, kimmy_core::OpKind::Insert, "{what}: {id}");
                 }
             }
         }
@@ -559,4 +565,143 @@ fn a_write_takes_a_document_whose_entry_is_gone() {
     let out = engine.modify_where(&coll, &Candidates::Scan, &MOVE, None).unwrap();
     assert_eq!((out.matched, out.commits), (8, 2));
     assert_eq!(stored(&engine, &coll, 50).unwrap().get_i64("n").unwrap(), 1_001);
+}
+
+/// [`MOVE`], or a delete, with room for `room` documents at a time. It counts the keys gathered, and holds of both.
+struct Room {
+    inner: Move,
+    room: usize,
+    documents: Cell<usize>,
+    keys: Cell<usize>,
+    gathered: Cell<usize>,
+}
+
+impl Room {
+    fn new(removes: bool, room: usize) -> Self {
+        let none = Default::default;
+        Self {
+            inner: Move { removes, ..MOVE },
+            room,
+            documents: none(),
+            keys: none(),
+            gathered: none(),
+        }
+    }
+}
+
+impl ModifySpec for Room {
+    fn matches(&self, doc: &Document) -> kimmy_core::Result<bool> {
+        self.inner.matches(doc)
+    }
+    fn compare(&self, a: &Document, b: &Document) -> std::cmp::Ordering {
+        self.inner.compare(a, b)
+    }
+    fn apply(&self, doc: &Document) -> Result<Option<Document>, String> {
+        self.inner.apply(doc)
+    }
+    fn upsert(&self) -> Option<Result<Document, String>> {
+        self.inner.upsert()
+    }
+    fn key_hold(&self) -> Option<&dyn KeyHold> {
+        Some(self)
+    }
+    fn match_hold(&self) -> Option<&dyn MatchHold> {
+        Some(self)
+    }
+}
+
+impl KeyHold for Room {
+    fn take(&self, _: usize) -> kimmy_core::Result<()> {
+        self.gathered.set(self.gathered.get() + 1);
+        self.keys.set(self.keys.get() + 1);
+        Ok(())
+    }
+    fn give(&self, _: usize) {
+        self.keys.set(self.keys.get() - 1);
+    }
+    fn give_all(&self) {
+        self.keys.set(0);
+    }
+}
+
+impl MatchHold for Room {
+    fn take(&self, _: &Document, _: usize) -> kimmy_core::Result<()> {
+        assert_eq!(self.documents.replace(1), 0, "the first of a chunk");
+        Ok(())
+    }
+    fn take_another(&self, _: &Document, _: usize) -> kimmy_core::Result<bool> {
+        let has_room = self.documents.get() < self.room;
+        self.documents.set(self.documents.get() + usize::from(has_room));
+        Ok(has_room)
+    }
+    fn give_all(&self) {
+        self.documents.set(0);
+    }
+}
+
+#[test]
+fn a_chunk_that_ends_for_want_of_room_writes_what_one_commit_would() {
+    for removes in [false, true] {
+        for (path, gathers) in
+            [("scan", false), ("keys", false), ("one index key", false), ("an index range", true)]
+        {
+            for (room, chunk) in [(1, 1_000), (7, 1_000), (7, 20), (60, 1_000)] {
+                let (engine, coll, _dir) = store(MergePolicy::Document, DOCS, "");
+                engine.set_merge_state_memory(usize::MAX);
+                engine.set_multi_chunk_docs(chunk);
+                let key = |i| crate::docs::doc_key(&DocId::Int64(i)).unwrap();
+                let candidates = match path {
+                    "scan" => Candidates::Scan,
+                    "keys" => Candidates::Keys((0..DOCS).map(key).collect()),
+                    "one index key" => planned(&coll, &doc! { "g": 1 }),
+                    // The write moves each document on in the range that finds it.
+                    _ => planned(&coll, &doc! { "n": { "$gte": 0 } }),
+                };
+                let what = format!("{path}, removes: {removes}, {room} of {chunk}");
+                let spec = Room::new(removes, room);
+                let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+
+                let n = DOCS as u64;
+                assert_eq!((out.matched, out.modified, out.examined), (n, n, n), "{what}");
+                assert_eq!(out.commits, n.div_ceil(room as u64), "{what}");
+                for id in 0..DOCS {
+                    let n = stored(&engine, &coll, id).map(|doc| doc.get_i64("n").unwrap());
+                    assert_eq!(n, (!removes).then_some(id + 1_000), "{what}: {id}");
+                }
+                assert_eq!((spec.keys.get(), spec.documents.get()), (0, 0), "{what}: let go of");
+                // The range is gathered once, and again for each `chunk` documents written.
+                if gathers && chunk > DOCS as usize {
+                    assert_eq!(spec.gathered.get(), DOCS as usize, "{what}");
+                } else if gathers && !removes {
+                    let every = 20_usize.div_ceil(room) * room;
+                    let times = (DOCS as usize).div_ceil(every);
+                    assert_eq!(spec.gathered.get(), times * DOCS as usize, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_write_that_goes_on_for_want_of_room_does_not_follow_what_others_add_either() {
+    const THERE: i64 = 12;
+    const ROOM: i64 = 4;
+    for removes in [false, true] {
+        for path in PATHS {
+            let what = format!("{path}, removes: {removes}");
+            let (engine, coll, _dir) = store(MergePolicy::Document, THERE, "");
+            let candidates = found_by(path, &engine, &coll);
+            let engine = Arc::new(engine);
+            let of = coll.clone();
+            let gaps = in_each_gap(&engine, move |engine, gap| {
+                let from = THERE + gap * ROOM;
+                let more = (from..from + ROOM).map(|i| doc! { "_id": i, "g": 1, "n": i % DOCS });
+                engine.insert_many(&of, more.collect()).unwrap();
+            });
+            let spec = Room::new(removes, ROOM as usize);
+            let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+            assert_eq!((out.matched, out.modified, out.commits), (12, 12, 3), "{what}");
+            assert_eq!(gaps.load(Ordering::SeqCst), 2, "{what}: no turn after the last commit");
+        }
+    }
 }

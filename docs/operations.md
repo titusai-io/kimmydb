@@ -212,7 +212,7 @@ holds no keys is planned ([ADR-270](decisions.md), "For later").
 `delete` or `find_and_modify` whose filter uses an index with an inexact range (a range predicate or
 a leading prefix of a compound index) gathers the document key of every entry of its range under the
 node's single writer before it reads a document, and a `multi` write gathers the whole range again
-for each chunk. **An exact index plan** — an equality pinning every field of the index (such as a
+for each `storage.multi_chunk_docs` documents. **An exact index plan** — an equality pinning every field of the index (such as a
 queue claim `{status: "pending"}` on `{status: 1}`), or a `$in` on its last field behind equalities
 on the rest — **streams directly inside the write transaction** without gathering keys or touching
 the pool ([ADR-270](decisions.md), second addendum, item 11(b)), seeking past the previous chunk's
@@ -223,16 +223,18 @@ held then and every one after, at about 82 bytes a key (the same estimate as a `
 `_id` of up to 40 bytes), and for the documents the write then matches (up to `multi_chunk_docs` a
 chunk, with their stored bodies; one for a `find_and_modify`, the best it has met). A write that
 takes no lease (a scan, an `_id` lookup, an exact index plan, or an inexact range within the 10,000)
-holds what it always has and touches nothing. Past the limit the answer is `413 answer_too_large`;
+holds what it always has and touches nothing. **Where the limit or the pool has no room for one
+more document, the chunk ends and the `multi` write goes on in the next commit.** Refused are a range
+whose keys alone are too many and a first document that finds no room beside them. Past the limit the answer is `413 answer_too_large`;
 **the lease never waits**: a write holds the writer, and a wait there would stall every other write,
 a replica's apply and the shutdown, so a full pool is refused `503 timeout` (`retry: wait`) at once,
 whoever is older, and nothing is written in either case. The lease is kept at the most the request
 held until the request ends, so that a later chunk of a `multi` write is not asked to take the whole
 again from a full pool: it asks the pool only for what its keys and matched documents together come
 to past the most an earlier chunk held, and for nothing if they come to no more. A later chunk whose
-documents need more than that high-water mark when the pool is full is refused `503 timeout` after a
+first document finds no room when the pool is full is refused `503 timeout` after a
 first commit, which is `500 partially_applied` with the counts that landed and the refusal as
-`cause`; a range or documents that grow past the limit are the same with the `413` as `cause`, as
+`cause`; a range that grows past the limit is the same with the `413` as `cause`, as
 any failure after a first commit is ([ADR-192](decisions.md)). The gather also ends at the request
 deadline (`503 timeout`) and at the node's stop, with nothing written; after a first commit only the
 node's stop reaches it (`partially_applied`, cause `stopping`). To avoid the `413` on an inexact

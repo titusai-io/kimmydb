@@ -2191,13 +2191,14 @@ paths:
             `answer_too_large`: the filter is served by an index, and what the write holds
             under the writer passed `aggregate.memory_limit_bytes` (ADR-269, ADR-270): the
             document key of every entry of the range it gathers before it reads a document
-            (about 82 bytes a key; the first 10,000 are not charged), and the documents it
-            matches. The message names `what the write holds`, the bytes held and the limit.
+            (about 82 bytes a key; the first 10,000 are not charged), and one document that it
+            matches beside them. Where there is no room for more, a `multi` write goes on in the
+            next commit. The message names `what the write holds`, the bytes held and the limit.
             Nothing was written. Narrow the filter on the indexed field so that its range is
             smaller, which can be done in several writes, each over part of the range, or
             raise the setting. A write whose filter is served by no index, or by `_id`, holds
-            nothing that is charged. In a later chunk of a `multi` write (the range or the
-            documents grew past the limit between chunks) it is `500 partially_applied`
+            nothing that is charged. In a later chunk of a `multi` write (the range grew past the
+            limit between chunks, or a document finds no room) it is `500 partially_applied`
             instead, with this code in `cause`.
           content:
             application/json:
@@ -2468,13 +2469,14 @@ paths:
             `answer_too_large`: the filter is served by an index, and what the write holds
             under the writer passed `aggregate.memory_limit_bytes` (ADR-269, ADR-270): the
             document key of every entry of the range it gathers before it reads a document
-            (about 82 bytes a key; the first 10,000 are not charged), and the documents it
-            matches. The message names `what the write holds`, the bytes held and the limit.
+            (about 82 bytes a key; the first 10,000 are not charged), and one document that it
+            matches beside them. Where there is no room for more, a `multi` write goes on in the
+            next commit. The message names `what the write holds`, the bytes held and the limit.
             Nothing was written. Narrow the filter on the indexed field so that its range is
             smaller, which can be done in several writes, each over part of the range, or
             raise the setting. A write whose filter is served by no index, or by `_id`, holds
-            nothing that is charged. In a later chunk of a `multi` write (the range or the
-            documents grew past the limit between chunks) it is `500 partially_applied`
+            nothing that is charged. In a later chunk of a `multi` write (the range grew past the
+            limit between chunks, or a document finds no room) it is `500 partially_applied`
             instead, with this code in `cause`.
           content:
             application/json:

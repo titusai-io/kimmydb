@@ -4319,7 +4319,8 @@ documents are large for the member. **It takes back one promise:** with
 or nothing. It is so now where these fit. There is no way to keep it for the
 others: what one commit writes is in memory until it is made.
 
-A request of more chunks gathers the keys of an index range again for each. At
+A request of more chunks gathers the keys of an index range more than once (the
+next addendum says how often). At
 1 GB, 20,000 documents of 64 KB take 607 chunks. Found by a range of an index
 they are updated in 171 s, by one key of an index, which is not gathered, in
 179 s, and by a scan in 201 s: the time goes into the writes.
@@ -4667,6 +4668,37 @@ message all grow a word.
 **Consequence.** The recommended agent role is `read`, `write`, `search`,
 `ddl` over the databases it owns — everything it needs to build and use its
 own collections, and nothing about the server.
+
+**Addendum, 2026-12-29 (0.76.0): a chunk also ends where the memory of the
+request does.** Over a range of an index with more than 10,000 entries, a write
+is charged for the keys that it gathers and for the documents that it matches
+([ADR-270](#adr-270--an-aggregations-stages-run-as-a-chain-of-sinks-and-the-stages-that-do-not-block-stream),
+second addendum), and was refused with `413 answer_too_large` or `503 timeout`
+where a chunk of 1,000 documents came to more than
+`aggregate.memory_limit_bytes` or than the pool had free. With the chunks of
+the addendum above that made a larger member the worse one: an update of 20,000
+documents of 64 KB by such a range was answered at 1 GB, in 607 commits, and
+refused at 8 GB. It is answered there too now: 10,500 of them take 27 commits,
+and 82 MB more than the member had before.
+
+The refusal was there on purpose, and two tests pinned it: a chunk was all of
+its 1,000 documents or none. It no longer is, so there is no reason to refuse
+what the next commit can do. **The chunk ends before the document that finds no
+room, and the request goes on with it.** Refused, as before and with the same
+answers, is a range whose keys alone are too many, and a first document of a
+chunk that does not fit beside them: a write of one document and a
+`find_and_modify` therefore always are, and nothing is written. After a commit
+it is `500 partially_applied` with the counts. What replaces a collection as a
+whole, a `$out` into one that holds documents, matches none and does not take
+this way.
+
+A pool that others keep full can leave room for one document in each commit,
+and the limit does so for as long as the request goes on. The range is
+therefore **gathered once for each `storage.multi_chunk_docs` documents**, and
+not for each commit: with millions of keys that would take longer than all of
+the writes. To carry the keys across the whole request was rejected in ADR-270,
+since a document that enters the range meanwhile would not be seen. That stays:
+the keys are carried as far as one chunk went before.
 
 ---
 
@@ -32443,7 +32475,7 @@ Three nits came with them: a string of exactly 16 MiB was refused as "over the 1
 
 1. **A write's keys are charged to a lease on the pool, and it never waits.** `update`, `delete` and `find_and_modify` over an index range gather every key of the range under the single writer (`scan_range_in_write`, `scan_table`, and `holders_of` for the sentinel runs of the documents the index could not key), and a `multi` write gathers the whole range again for each chunk (`after` is applied only after the key is gathered). `ModifySpec` has a defaulted `key_hold()`, a `KeyHold` the gather calls for each key right after it is pushed, so a refusal ends the gather at that key before the sort and before a document is read; the API returns one only for a plan that is an index range, so a scan, an `_id` lookup and an `_id: {$in}` hold no key and touch no pool. The lease is named `what the write holds` and charged under `aggregate.memory_limit_bytes`, at `held_set_key`: 82 bytes a key for an encoded `_id` of up to 24 bytes (an integer, an ObjectId), 100 up to 40 and 118 up to 56. **It never waits for the pool** (`AggregateMemory::budget_without_wait`: the budget's wait ends now): a write holds the node's one writer, and a wait there would stall every other write, a replica's apply, TTL and the shutdown (`close_writes`), and could wait on an aggregation that holds those bytes while its `$out` or `$merge` waits for the writer. A full pool is `503 timeout`, `retry: wait`, at once, whoever is older (a `find` that is the older holder waits), and nothing is written; past the limit it is `413 answer_too_large`, and nothing is written. The wording says what is true of a write: narrow the filter on the indexed field, which can be done in several writes, each over part of the range, or raise the limit. A write has no cursor and no sort to offer.
 2. **The first 10,000 keys are free.** `MAX_CANDIDATES`, what a write may match. The lease is made at the 10,001st key of a gather and charged for every key held then and every one after, so an ordinary indexed write (a claim, an update by a key range) never asks the pool; writes are serialised, so the uncharged total on a node is at most one window, 820,000 bytes.
-3. **The lease is kept at its high-water mark until the request ends.** A later chunk gathers the same range again; a refusal there is after a commit, `500 partially_applied` (ADR-192's addendum). The level is the keys held now and the documents held now; the lease stands at the most it has been, and a chunk asks the pool only for what its level has grown past it, so a pool another request fills between the chunks cannot refuse a chunk whose keys and documents come to no more than the mark (a test takes everything free between two chunks and the write is answered). A chunk whose documents need more than the mark when the pool is full is refused, `500 partially_applied` with cause `timeout`, though its range did not grow (a test pins it); the lease is not raised ahead for documents not yet seen (rejected: it would hold more than most writes need, for a refusal that is rare and carries the counts). Re-taking per chunk was rejected for that; gathering once and carrying the keys across chunks was rejected because it holds them for the whole request and changes what a write sees of documents that enter the range after the first chunk.
+3. **The lease is kept at its high-water mark until the request ends.** A later chunk gathers the same range again; a refusal there is after a commit, `500 partially_applied` (ADR-192's addendum). The level is the keys held now and the documents held now; the lease stands at the most it has been, and a chunk asks the pool only for what its level has grown past it, so a pool another request fills between the chunks cannot refuse a chunk whose keys and documents come to no more than the mark (a test takes everything free between two chunks and the write is answered). A chunk whose documents need more than the mark when the pool is full is refused, `500 partially_applied` with cause `timeout`, though its range did not grow (a test pins it; since 0.76.0 the chunk ends there and the request goes on, see the second addendum of 0.76.0 to [ADR-086](#adr-086--a-multi-write-commits-in-bounded-chunks)); the lease is not raised ahead for documents not yet seen (rejected: it would hold more than most writes need, for a refusal that is rare and carries the counts). Re-taking per chunk was rejected for that; gathering once and carrying the keys across chunks was rejected because it holds them for the whole request and changes what a write sees of documents that enter the range after the first chunk.
 4. **The matched documents are charged on the same lease** (a separate step in the history). `ModifySpec::match_hold()` is called with each match and the bytes of the stored body kept beside it (none for a `find_and_modify`'s sort, which reads the chosen one's again), and gives back when the chunk ends: up to `multi_chunk_docs` (1,000) for a chunk, up to 10,000 for a sorted `find_and_modify`. They are charged at `held_bytes` of the document and a new `held_blob` for the body, on the lease the keys made, so the lease stands at the keys and documents of a chunk together; the refusal is named `what the write holds` for that reason. **Only when a lease exists**: a write that took none (a range within the 10,000, a scan, an `_id` lookup) holds its matched documents uncharged, as a `find` holds its page; the estimate is not worked out for it.
 5. **The gather ends at the stop and the deadline, as ADR-192 says.** It was opened as a write's walk (`WalkStop::in_write`), which never stops, and the only tick in the write was one per candidate document after it: a range of twenty million entries ran past the request deadline and the node's stop with the writer held. It is a `WalkScope::Request` walk: each entry looks at the engine's stop and at the thread's deadline. In the first transaction of a request either ends it with nothing written (`503 timeout`, `503 node_stopping`). In a later one the deadline is set aside (ADR-192) and only the engine's stop reaches it, which is `500 partially_applied` with `stopping` as the cause; the chunk wrote nothing (nothing is written before the gather and the match are done). Tested for both: the deadline passing at the fifth key of the first gather ends it there with no document read; the engine's stop at the fifth key of the first gather and at the second key of the second chunk's (`partially_applied`, one chunk landed, the second wrote nothing); a deadline that passes after the first commit does not cut a later gather; over HTTP the same, and the process-wide stop ends a gather a quarter of the way through it. The structural guard drops `scan_range_in_write` from the walks that do not stop, and its every-row test stops the gather at each row it reads and holds it to `Stopping`; `modify::scan_until`, a scan inside a write, stays one that does not stop, and says so.
 6. **Measured against the estimate** (`kimmy-storage/tests/gather_calibration.rs`, the engine's own `modify_where` under a counting allocator). What the gather holds once built, in bytes a key, against `held_set_key`: `_id` of 7 or 13 bytes **56.1 to 57.0** (63.6 at 1,000 keys, where a constant of a few KiB shows), estimate **82**; 27 bytes 72.1 to 72.8, estimate 100; 43 bytes 88.0 to 88.8 (95.6), estimate 118. The estimate is the larger by 26 to 30 bytes a key, and the test fails if it is ever the smaller. At its peak inside one gather, the array the keys are pushed into (grown by doubling), the copy that joins the ranges and the scratch of the sort are alive together: 87.5 to **104.3** for the short keys, 103.5 to 120.2 and 119.5 to 136.2 for the others, the high end at a range one past a power of two. That transient is above the estimate by up to 27%, for as long as a sort takes; it is not charged and the limit is a limit and not a measure of the process. Left as measured, since one estimate serves the set, the keys and the documents.

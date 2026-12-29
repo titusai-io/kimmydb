@@ -4481,7 +4481,7 @@ impl<'a> IndexKeys<'a> {
 
     /// Keys of an `update`, `delete` or `find_and_modify` whose filter an index serves. The
     /// engine gathers every key of the range under the writer before it reads a document,
-    /// and gathers it again for each chunk of a `multi` write. The first `MAX_CHUNK_DOCS` keys
+    /// and gathers it again for each `multi_chunk_docs` documents of a `multi` write. The first `MAX_CHUNK_DOCS` keys
     /// of a gather, as many as the documents a chunk may hold, are not charged, so an ordinary
     /// indexed write never touches the pool; the key past them makes the lease, charged for
     /// every key held then and every one after. The documents the write matches are charged
@@ -4493,8 +4493,9 @@ impl<'a> IndexKeys<'a> {
     /// chunk after the first that found the pool full would be refused after a commit, which
     /// is `500 partially_applied` (ADR-192): a later chunk asks the pool for what its keys and
     /// documents come to past the most an earlier chunk held, and for nothing when they come
-    /// to no more. A later chunk whose documents need more than that, when the pool is full, is
-    /// still refused, and the answer is `partially_applied` with the counts.
+    /// to no more. A chunk ends where the limit or the pool has no room for one more document, and
+    /// is refused only if its first finds none: after a commit the answer is `partially_applied`
+    /// with the counts.
     fn of_a_write(memory: &'a crate::limits::AggregateMemory) -> Self {
         fn lease(memory: &crate::limits::AggregateMemory) -> Lease {
             memory.budget_without_wait().lease_worded("what the write holds", WRITE_RANGE_KEYS)
@@ -4565,6 +4566,11 @@ impl kimmy_storage::KeyHold for IndexKeys<'_> {
     }
 }
 
+/// What a matched document takes, with `body` bytes of its stored image.
+fn held_of_a_match(doc: &Document, body: usize) -> usize {
+    kimmy_query::budget::held_bytes(doc).saturating_add(kimmy_query::budget::held_blob(body))
+}
+
 impl kimmy_storage::MatchHold for IndexKeys<'_> {
     /// The document and its stored body, charged on the lease if the keys have made one. A
     /// write that has not (its range is within what a write may match unpooled, or it is not an
@@ -4578,10 +4584,24 @@ impl kimmy_storage::MatchHold for IndexKeys<'_> {
         let Account::Open(lease) = &mut *account else {
             return Ok(());
         };
-        let bytes = kimmy_query::budget::held_bytes(doc)
-            .saturating_add(kimmy_query::budget::held_blob(body));
-        self.documents.set(self.documents.get().saturating_add(bytes));
+        self.documents.set(self.documents.get().saturating_add(held_of_a_match(doc, body)));
         lease.charge(self.level().saturating_sub(lease.bytes()))
+    }
+
+    /// Where the limit of the request or the pool has no room for it, the chunk ends with the documents it has: a write
+    /// of many chunks does not need them all at once.
+    fn take_another(&self, doc: &Document, body: usize) -> kimmy_core::Result<bool> {
+        let mut account = self.account.borrow_mut();
+        let Account::Open(lease) = &mut *account else {
+            return Ok(true);
+        };
+        let before = self.documents.get();
+        self.documents.set(before.saturating_add(held_of_a_match(doc, body)));
+        let has_room = lease.charge_if_room(self.level().saturating_sub(lease.bytes()));
+        if !has_room {
+            self.documents.set(before);
+        }
+        Ok(has_room)
     }
 
     fn give_all(&self) {
@@ -4632,9 +4652,10 @@ const FIND_RANGE_KEYS: kimmy_query::budget::Wording = kimmy_query::budget::Wordi
 };
 
 /// How an `update`, `delete` or `find_and_modify` over an index range words a refusal for what
-/// it holds: the keys it gathers and the documents it matches. The write has no `cursor` and no
-/// sort to offer, and the server does not split it: what makes both smaller is the filter, and a
-/// range too large for one write can be written as several, each over part of it.
+/// it holds: the keys it gathers and one document beside them, since a write of many goes on in the
+/// next commit where there is no room for more. The write has no `cursor` and no sort to offer: what
+/// makes the range smaller is the filter, and one that is too large for one write can be written as
+/// several, each over part of it.
 const WRITE_RANGE_KEYS: kimmy_query::budget::Wording = kimmy_query::budget::Wording {
     holder: "one write",
     over_limit: "narrow the filter on the indexed field so that its range is smaller, which \

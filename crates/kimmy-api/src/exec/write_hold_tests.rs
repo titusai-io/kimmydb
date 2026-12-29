@@ -386,7 +386,10 @@ fn the_documents_a_chunk_matches_are_charged_on_the_lease_by_the_byte() {
     // 10,101 entries in chunks of 1,000: the lease is made at the 10,001st key of the first
     // gather, and the first chunk holds all the keys and, at the most, 1,000 matched documents
     // with their bodies. A limit of exactly that answers the whole request, eleven chunks, since
-    // the lease stands at it; a byte under refuses the first chunk's 1,000th document.
+    // the lease stands at it. With room for fewer documents the chunk ends before the one that
+    // passes the limit and the request goes on, so the limit moves the commits and refuses
+    // nothing but a first document: 777 documents are a thirteenth of them, and a byte under
+    // that leaves room for 776 and one more commit.
     let (keys, one) = (key_bytes(10_101), document_bytes(true));
     let dir = tempfile::tempdir().unwrap();
     let state = indexed(&dir, 10_101, keys + 1_000 * one, 64 << 20);
@@ -395,17 +398,33 @@ fn the_documents_a_chunk_matches_are_charged_on_the_lease_by_the_byte() {
     assert_eq!(pool_of(&state).used(), 0);
 
     let dir = tempfile::tempdir().unwrap();
-    let state = indexed(&dir, 10_101, keys + 1_000 * one - 1, 64 << 20);
+    let state = indexed(&dir, 10_101, keys + one - 1, 64 << 20);
     let log = oplog_len(&state);
     let err = updated(&state, matching(0)).unwrap_err();
     assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{}", err.message);
-    assert_eq!(held_in(&err), keys + 1_000 * one, "refused at the document that passes the limit");
+    assert_eq!(held_in(&err), keys + one, "refused at the document that passes the limit");
     assert_eq!((changed(&state), oplog_len(&state)), (0, log), "nothing was written");
     assert_eq!(pool_of(&state).used(), 0);
 
     // A delete holds the same.
     let err = deleted(&state, matching(0)).unwrap_err();
-    assert_eq!(held_in(&err), keys + 1_000 * one);
+    assert_eq!(held_in(&err), keys + one);
+    assert_eq!(pool_of(&state).limit_refusals(), 2);
+
+    for (limit, commits) in [(keys + 777 * one, 13), (keys + 777 * one - 1, 14)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = indexed(&dir, 10_101, limit, 64 << 20);
+        let answered = updated(&state, matching(0)).unwrap();
+        assert_eq!((&answered["matched"], &answered["commits"]), (&json!(10_101), &json!(commits)));
+        assert_eq!(changed(&state), 10_101);
+        // `x` makes each document larger, and a delete holds that.
+        let one = bytes_of(&doc! { "_id": 5_i64, "t": 5_i64, "u": 5_i64, "x": 5_i64 }, true);
+        let answered = deleted(&state, matching(0)).unwrap();
+        let room = (limit - keys) / one;
+        assert_eq!(answered["deleted"], 10_101);
+        assert_eq!(answered["commits"], 10_101_usize.div_ceil(room));
+        assert_eq!((pool_of(&state).limit_refusals(), pool_of(&state).used()), (0, 0));
+    }
 
     // A range within what a write may match unpooled has no lease, and its documents are held
     // as they always were, uncharged, under a limit of nothing.
@@ -480,21 +499,28 @@ fn a_pool_another_request_takes_between_the_chunks_does_not_refuse_the_later_one
 
 #[test]
 fn a_later_chunk_whose_range_has_outgrown_the_lease_is_partly_applied_with_the_refusal_as_cause() {
-    // Between the first chunk and the second 100 documents enter the range. The lease stands at
-    // the keys and documents of the first chunk, and the second chunk's come to 100 keys more,
-    // which is over the limit; the refusal is after a commit: `500 partially_applied`, retry
+    // Between the first chunk and the second documents enter the range. The lease stands at the
+    // keys and documents of the first chunk, and the limit with it. Where the keys of the second
+    // come to more than that alone, the refusal is after a commit: `500 partially_applied`, retry
     // `verify`, with the first chunk counted and the refusal as the cause. A range that had not
     // grown asked the pool for nothing (the test before).
+    let grown = |dir: &tempfile::TempDir, more: Vec<Document>| {
+        let limit = key_bytes(10_101) + 4_000 * document_bytes(true);
+        let state = indexed(dir, 10_101, limit, 64 << 20);
+        state.engine.set_multi_chunk_docs(4_000);
+        let (engine, meta) =
+            (Arc::clone(&state.engine), state.engine.get_collection("app", "orders"));
+        let meta = meta.unwrap();
+        state.engine.before_next_continuing_write(move || {
+            engine.insert_many(&meta, more).unwrap();
+        });
+        state
+    };
     let dir = tempfile::tempdir().unwrap();
-    let state = indexed(&dir, 10_101, key_bytes(10_101) + 4_000 * document_bytes(true), 64 << 20);
-    state.engine.set_multi_chunk_docs(4_000);
-    let (engine, meta) = (Arc::clone(&state.engine), state.engine.get_collection("app", "orders"));
-    let meta = meta.unwrap();
-    state.engine.before_next_continuing_write(move || {
-        let docs: Vec<Document> =
-            (20_000..20_100).map(|i| doc! { "_id": i, "t": i, "u": 0 }).collect();
-        engine.insert_many(&meta, docs).unwrap();
-    });
+    // The longer the `_id`, the fewer it takes.
+    let too_many = 4_000 * document_bytes(true) / held_set_key(900) + 1;
+    let more = (0..too_many).map(|i| doc! { "_id": format!("{i:0900}"), "t": 20_000, "u": 0 });
+    let state = grown(&dir, more.collect());
     let err = updated(&state, matching(0)).unwrap_err();
     assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{}", err.message);
     assert_eq!(err.code, ErrorCode::PartiallyApplied);
@@ -506,6 +532,57 @@ fn a_later_chunk_whose_range_has_outgrown_the_lease_is_partly_applied_with_the_r
     assert!(extra["cause"]["message"].as_str().unwrap().starts_with("what the write holds is "));
     assert_eq!(changed(&state), 4_000, "the first chunk stands, and nothing after it");
     assert_eq!(pool_of(&state).used(), 0);
+
+    // With 100 keys more there is room for all of its documents but a few. It ends before these,
+    // and the request goes on.
+    let dir = tempfile::tempdir().unwrap();
+    let more = (20_000..20_100).map(|i| doc! { "_id": i, "t": i, "u": 0 });
+    let state = grown(&dir, more.collect());
+    let answered = updated(&state, matching(0)).unwrap();
+    assert_eq!((&answered["matched"], &answered["commits"]), (&json!(10_101), &json!(3)));
+    assert_eq!(changed(&state), 10_101, "and none that came after it began");
+    assert_eq!((pool_of(&state).limit_refusals(), pool_of(&state).used()), (0, 0));
+}
+
+#[test]
+fn a_pool_that_others_keep_full_leaves_a_write_its_commits_of_one_document() {
+    // The pool has room for the keys and one document. Each commit is of one, and the range is
+    // gathered once for a thousand of them and not for each: there can be millions of keys.
+    let one = document_bytes(true);
+    let dir = tempfile::tempdir().unwrap();
+    let pool = 4 * key_bytes(10_101);
+    let state = indexed(&dir, 10_101, 64 << 20, pool);
+    let other = state.aggregate_memory().limits();
+    let mut others = other.buffer.lease("another request");
+    others.charge(pool - key_bytes(10_101) - one).unwrap();
+    let gathered = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&gathered);
+    key_hooks::after_each_key(move |_| count.set(count.get() + 1));
+    let fives = || json!({ "t": { "$gte": 0 }, "u": 5 });
+    let moves = json!({ "$inc": { "t": 1 }, "$set": { "x": 1 } });
+    let answered = update(&state, &root(), "app", "orders", &moves, write(fives(), true)).unwrap();
+    assert_eq!((&answered["matched"], &answered["modified"]), (&json!(1_010), &json!(1_010)));
+    assert_eq!(answered["commits"], 1_010);
+    assert_eq!(gathered.get(), 2 * 10_101, "once for each thousand");
+    assert_eq!((changed(&state), pool_of(&state).pool_refusals()), (1_010, 0));
+    // Each was moved once in the index that it was found by.
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    for i in (5..10_101).step_by(10) {
+        let doc = state.engine.get(&meta, &DocId::Int64(i)).unwrap().unwrap();
+        assert_eq!(doc.get_i64("t").unwrap(), i + 1, "{doc}");
+    }
+
+    // A byte less and the first document finds no room: refused at once, nothing written, also
+    // where the write is of one document.
+    others.charge(1).unwrap();
+    let log = oplog_len(&state);
+    for multi in [true, false] {
+        let err = update(&state, &root(), "app", "orders", &moves, write(fives(), multi));
+        let err = err.unwrap_err();
+        assert_eq!((err.code, err.code.retry()), (ErrorCode::Timeout, Retry::Wait), "{multi}");
+        assert_eq!(oplog_len(&state), log, "{multi}");
+    }
+    assert_eq!(pool_of(&state).pool_refusals(), 2);
 }
 
 /// A document of `indexed` with a field of 40,000 bytes: far heavier than the others.
@@ -514,29 +591,30 @@ fn heavy(i: i64) -> Document {
 }
 
 #[test]
-fn a_later_chunk_of_heavier_documents_is_refused_on_a_full_pool_though_its_range_did_not_grow() {
+fn a_later_chunk_of_heavier_documents_on_a_full_pool_ends_where_that_has_no_room() {
     // The range is the same for both chunks: 10,101 entries, in chunks of 10,000. Between them
     // the 101 documents of the second chunk are replaced by ones of 40,000 bytes, so the second
     // chunk's keys and documents come to more than the first's, and that is what the lease is
-    // asked for. It is the documents and not the range that are refused, and after a commit:
-    // `500 partially_applied`, cause `timeout`, the first chunk counted. With a pool that
-    // covers the second chunk to the byte it is answered. Were the lease asked for nothing past
-    // its mark the full pool would answer the first.
+    // asked for. A pool that covers the second chunk to the byte answers it in one commit, and
+    // one with less room in as many as it takes. Were the lease asked for nothing past its mark
+    // it would be one there too. Only a document that finds no room as the first of its chunk is
+    // refused, after a commit: `500 partially_applied`, cause `timeout`, the first chunk counted.
     let (keys, light) = (key_bytes(10_101), document_bytes(true));
     let first = keys + 10_000 * light;
     let second = keys + 101 * bytes_of(&heavy(10_000), true);
     assert!(second > first, "the second chunk is the heavier: {second} against {first}");
 
-    let run = |pool: usize| {
+    let run = |pool: usize, heavy: &dyn Fn(i64) -> Document| {
         let dir = tempfile::tempdir().unwrap();
         let state = indexed(&dir, 10_101, 64 << 20, pool);
         state.engine.set_multi_chunk_docs(10_000);
         let (engine, meta) =
             (Arc::clone(&state.engine), state.engine.get_collection("app", "orders"));
         let meta = meta.unwrap();
+        let replaced: Vec<Document> = (10_000..10_101).map(heavy).collect();
         state.engine.before_next_continuing_write(move || {
-            for i in 10_000..10_101 {
-                engine.replace(&meta, &DocId::Int64(i), heavy(i), false).unwrap();
+            for (i, document) in (10_000..).zip(replaced) {
+                engine.replace(&meta, &DocId::Int64(i), document, false).unwrap();
             }
         });
         let answered = updated(&state, matching(0));
@@ -544,25 +622,42 @@ fn a_later_chunk_of_heavier_documents_is_refused_on_a_full_pool_though_its_range
         (state, answered)
     };
 
-    for pool in [first, second - 1] {
-        let (state, answered) = run(pool);
+    // The first of the second chunk, or its 57th, is one that there is no room for at all.
+    for landed in [0_i64, 56] {
+        let too_heavy = |i: i64| {
+            let mut doc = heavy(i);
+            if i == 10_000 + landed {
+                doc.insert("pad", "p".repeat(first));
+            }
+            doc
+        };
+        let (state, answered) = run(first, &too_heavy);
         let err = answered.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{}", err.message);
         assert_eq!(err.code, ErrorCode::PartiallyApplied);
         let extra = err.extra.as_ref().unwrap();
-        assert_eq!(extra["applied"]["matched"], 10_000);
-        assert_eq!(extra["applied"]["commits"], 1);
+        assert_eq!(extra["applied"]["matched"], 10_000 + landed);
+        assert_eq!(extra["applied"]["commits"], 1 + landed.min(1));
         assert_eq!(extra["cause"]["code"], "timeout");
         let message = extra["cause"]["message"].as_str().unwrap();
         assert!(message.starts_with("what the write holds needed "), "{message}");
-        assert_eq!(changed(&state), 10_000, "the first chunk stands, and nothing after it");
+        assert_eq!(
+            changed(&state),
+            10_000 + landed as u64,
+            "what was committed stands, and no more"
+        );
         assert_eq!(pool_of(&state).pool_refusals(), 1);
     }
 
-    let (state, answered) = run(second);
-    let answered = answered.unwrap();
-    assert_eq!((&answered["matched"], &answered["commits"]), (&json!(10_101), &json!(2)));
-    assert_eq!(changed(&state), 10_101);
+    let of_first = (first - keys) / bytes_of(&heavy(10_000), true);
+    assert!((57..101).contains(&of_first), "the premise: {of_first}");
+    for (pool, commits) in [(second, 2), (second - 1, 3), (first, 3)] {
+        let (state, answered) = run(pool, &heavy);
+        let answered = answered.unwrap();
+        assert_eq!((&answered["matched"], &answered["commits"]), (&json!(10_101), &json!(commits)));
+        assert_eq!(changed(&state), 10_101);
+        assert_eq!(pool_of(&state).pool_refusals(), 0);
+    }
 }
 
 #[test]

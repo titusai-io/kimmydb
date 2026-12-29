@@ -133,7 +133,8 @@ impl Candidates {
 /// How [`Engine::collect_matches`] looks through the candidates.
 struct Scan<'a> {
     keep: Keep,
-    /// With [`Keep::First`], the scan also ends at the match with which they [take](of_a_match) this much.
+    /// With [`Keep::First`], the scan also ends at the match with which they [take](of_a_match) this much, and before
+    /// the one that the write's [hold](ModifySpec::match_hold) has no room for.
     until_bytes: usize,
     /// For a chunk that is not the first of its request.
     rest: Option<&'a Rest>,
@@ -177,8 +178,16 @@ struct Found {
     unsortable: Option<kimmy_core::Error>,
     /// The scan ended at [`Scan::examine_at_most`], so `matches` may lack some.
     gave_up: bool,
-    /// The scan ended at [`Scan::until_bytes`], so there may be more to find behind the last of them.
+    /// The scan ended by what the matches take, so there may be more to find behind the last of them.
     filled: bool,
+}
+
+/// The keys that the ranges of an index hold, for the chunks that are made of them.
+struct Gathered<'a> {
+    /// In their order, each once.
+    keys: Vec<Vec<u8>>,
+    /// Until they are let go of, whichever way that comes about.
+    _held: GivesBack<'a>,
 }
 
 /// The document [`Engine::choose`] picked.
@@ -289,8 +298,9 @@ pub trait ModifySpec {
     /// inside the transaction, before it reads one, and nothing bounds the range. Each key
     /// is [`KeyHold::take`]n as it is collected, so a refusal ends the gather at that key,
     /// with nothing written; [`KeyHold::give_all`] is called when the gather ends, on
-    /// every path. A request of more than one chunk gathers again for each, so it is
-    /// called once per chunk. `None`, the default, charges nothing.
+    /// every path. A request of more documents than [`Engine::multi_chunk_docs`] gathers again
+    /// for each so many, and calls it once for each gather, when the chunks made of it are
+    /// written. `None`, the default, charges nothing.
     fn key_hold(&self) -> Option<&dyn crate::KeyHold> {
         None
     }
@@ -299,10 +309,12 @@ pub trait ModifySpec {
     ///
     /// A chunk holds up to [`Engine::multi_chunk_docs`] matched documents, each with its
     /// stored body, from the moment it matches until the chunk is written; a
-    /// `find_and_modify` holds one, the best it has seen. Each is
-    /// [`MatchHold::take`]n as it is kept, so a refusal ends the chunk before anything is
-    /// written, and [`MatchHold::give_all`] is called when the chunk ends, on every path, and
-    /// when a better match takes the place of the one held.
+    /// `find_and_modify` holds one, the best it has seen. The first is
+    /// [`MatchHold::take`]n as it is kept, so a refusal ends the write before anything of the
+    /// chunk is written; for each one after it [there has to be room](MatchHold::take_another),
+    /// and where there is none the chunk ends with those it holds. [`MatchHold::give_all`] is
+    /// called when the chunk ends, on every path, and when a better match takes the place of
+    /// the one held.
     /// `None`, the default, charges nothing.
     fn match_hold(&self) -> Option<&dyn MatchHold> {
         None
@@ -314,6 +326,11 @@ pub trait MatchHold {
     /// One more document matched, and is held with `body` bytes of its stored image (none
     /// when the write does not keep it). A refusal ends the write's chunk with its error.
     fn take(&self, doc: &Document, body: usize) -> kimmy_core::Result<()>;
+    /// The same for a document of a chunk that holds others. `false`: there is no room for it.
+    /// It is not held, the chunk ends with the others, and the next one begins with it.
+    fn take_another(&self, doc: &Document, body: usize) -> kimmy_core::Result<bool> {
+        self.take(doc, body).map(|()| true)
+    }
     /// Every document held is let go: the chunk is written, or has ended, or the one document
     /// held is replaced by another.
     fn give_all(&self);
@@ -420,6 +437,10 @@ impl Engine {
         let holder = if stop_after == Some(1) { WriterHolder::Write } else { WriterHolder::Bulk };
         let mut outcome = ModifyManyOutcome::default();
         let mut rest: Option<Rest> = None;
+        // The keys of an index range are gathered once for a whole chunk's worth of documents, also where these take
+        // more commits. A chunk can be of one document, and the range of millions of keys.
+        let mut gathered: Option<Gathered<'_>> = None;
+        let mut since_gathered = 0;
 
         loop {
             // This chunk's budget: the chunk size, or what is left of
@@ -453,6 +474,7 @@ impl Engine {
                         spec,
                         budget,
                         rest.as_ref(),
+                        &mut gathered,
                     )
                 });
             match chunked {
@@ -481,6 +503,11 @@ impl Engine {
                         break;
                     }
                     rest = left;
+                    since_gathered += matched;
+                    if since_gathered >= chunk {
+                        gathered = None;
+                        since_gathered = 0;
+                    }
                 }
                 // Before the first commit a failure is the request's whole
                 // answer: nothing of it was written.
@@ -526,15 +553,16 @@ impl Engine {
     /// with the number of documents whose write is in doubt: the chunk's, if
     /// its commit's outcome is unknown, and otherwise none.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn modify_chunk(
+    fn modify_chunk<'s>(
         &self,
         holder: WriterHolder,
         continuing: bool,
         coll: &CollectionMeta,
         candidates: &Candidates,
-        spec: &dyn ModifySpec,
+        spec: &'s dyn ModifySpec,
         budget: usize,
         rest: Option<&Rest>,
+        gathered: &mut Option<Gathered<'s>>,
     ) -> std::result::Result<(u64, Option<ModifiedChunk>), (StorageError, u64)> {
         fn none(e: impl Into<StorageError>) -> (StorageError, u64) {
             (e.into(), 0)
@@ -552,7 +580,7 @@ impl Engine {
             examine_at_most: None,
         };
         let Found { matches, examined, filled, .. } =
-            match self.collect_matches(&txn, coll, candidates, spec, scan) {
+            match self.collect_matches(&txn, coll, candidates, spec, scan, Some(gathered)) {
                 Ok(found) => found,
                 Err(e) => {
                     txn.abort().map_err(none)?;
@@ -665,7 +693,7 @@ impl Engine {
             keep_bodies: true,
             examine_at_most: Some(MAX_COMBINED_EXAMINED),
         };
-        let found = self.collect_matches(txn, coll, candidates, spec, scan)?;
+        let found = self.collect_matches(txn, coll, candidates, spec, scan, None)?;
         if found.gave_up {
             return Ok(None);
         }
@@ -935,7 +963,7 @@ impl Engine {
         let scan =
             Scan { keep, until_bytes: usize::MAX, rest: None, keep_bodies: false, examine_at_most };
         let Found { mut matches, gave_up, unsortable, .. } =
-            self.collect_matches(txn, coll, candidates, spec, scan)?;
+            self.collect_matches(txn, coll, candidates, spec, scan, None)?;
 
         if gave_up {
             return Ok(Choice::GaveUp);
@@ -975,15 +1003,18 @@ impl Engine {
     /// it the body is left empty, for the caller to read for the one match
     /// it writes. `examine_at_most` ends the scan at the document past that
     /// many, and says so in [`Found::gave_up`].
-    fn collect_matches(
+    fn collect_matches<'s>(
         &self,
         txn: &crate::capture::Txn,
         coll: &CollectionMeta,
         candidates: &Candidates,
-        spec: &dyn ModifySpec,
+        spec: &'s dyn ModifySpec,
         scan: Scan<'_>,
+        gathered: Option<&mut Option<Gathered<'s>>>,
     ) -> Result<Found> {
         let Scan { keep, until_bytes, rest, keep_bodies, examine_at_most } = scan;
+        let mut none_kept = None;
+        let gathered = gathered.unwrap_or(&mut none_kept);
         let after = rest.map(|rest| rest.after.as_slice());
         let past_the_end = |key: &[u8]| rest.is_some_and(|rest| key > rest.end.as_slice());
         let mut bytes = 0usize;
@@ -1038,7 +1069,14 @@ impl Engine {
             }
             let body = if keep_bodies { record.body } else { Vec::new() };
             if let Some(hold) = spec.match_hold() {
-                hold.take(&doc, body.len())?;
+                if matches.is_empty() {
+                    hold.take(&doc, body.len())?;
+                } else if !hold.take_another(&doc, body.len())? {
+                    // The next chunk meets it again.
+                    examined -= 1;
+                    filled = true;
+                    return Ok(false);
+                }
             }
             let Keep::First(n) = keep else {
                 matches.push(Match { stamp: record.stamp, doc, body });
@@ -1057,17 +1095,15 @@ impl Engine {
         // Direct lookups share one body: a `$in` union of index ranges and a
         // list of primary keys can both offer one document twice. Keys are
         // sorted first so the walk is in key order, which `rest` relies on.
-        let mut lookup = |keys: Vec<Vec<u8>>, matches: &mut Vec<Match>| -> Result<()> {
-            let mut keys = keys;
+        let in_order = |mut keys: Vec<Vec<u8>>| {
             keys.sort();
             keys.dedup();
-            for key in keys {
-                if after.is_some_and(|bound| key.as_slice() <= bound) {
-                    continue;
-                }
-                if past_the_end(&key) {
-                    break;
-                }
+            keys
+        };
+        let mut lookup = |keys: &[Vec<u8>], matches: &mut Vec<Match>| -> Result<()> {
+            let done = after.map_or(0, |after| keys.partition_point(|key| key.as_slice() <= after));
+            let end = keys.partition_point(|key| !past_the_end(key));
+            for key in &keys[done..end] {
                 let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
                     continue;
                 };
@@ -1079,7 +1115,7 @@ impl Engine {
         };
 
         match candidates {
-            Candidates::Keys(keys) => lookup(keys.clone(), &mut matches)?,
+            Candidates::Keys(keys) => lookup(&in_order(keys.clone()), &mut matches)?,
             Candidates::Index { index_id, ranges, both_bounds, exact } => {
                 // Re-read the index definition inside the write transaction: a
                 // dropped or redefined index, a replaced collection, or a
@@ -1105,29 +1141,30 @@ impl Engine {
                         },
                     )?;
                 } else if sound {
-                    // The keys are let go of when the lookup is done with them, however it
-                    // ends.
-                    let hold = spec.key_hold();
-                    let _given_back = GivesBack(hold);
-                    let mut keys = Vec::new();
-                    // The documents without a key are candidates of the scan, not of each range.
-                    let mut unkeyed = index::Unkeyed::Include;
-                    let ranges =
-                        index::with_entries_in_write(self, txn, coll.id, *index_id, ranges)?;
-                    for (lower, upper) in ranges.iter() {
-                        keys.extend(index::scan_range_in_write(
-                            self,
-                            txn,
-                            coll.id,
-                            *index_id,
-                            &lower,
-                            Some(&upper),
-                            unkeyed,
-                            hold,
-                        )?);
-                        unkeyed = index::Unkeyed::Exclude;
+                    if gathered.is_none() {
+                        let hold = spec.key_hold();
+                        let held = GivesBack(hold);
+                        let mut keys = Vec::new();
+                        // The documents without a key are candidates of the scan, not of each range.
+                        let mut unkeyed = index::Unkeyed::Include;
+                        let ranges =
+                            index::with_entries_in_write(self, txn, coll.id, *index_id, ranges)?;
+                        for (lower, upper) in ranges.iter() {
+                            keys.extend(index::scan_range_in_write(
+                                self,
+                                txn,
+                                coll.id,
+                                *index_id,
+                                &lower,
+                                Some(&upper),
+                                unkeyed,
+                                hold,
+                            )?);
+                            unkeyed = index::Unkeyed::Exclude;
+                        }
+                        *gathered = Some(Gathered { keys: in_order(keys), _held: held });
                     }
-                    lookup(keys, &mut matches)?;
+                    lookup(gathered.as_ref().map_or(&[], |g| &g.keys), &mut matches)?;
                 } else if examine_at_most.is_some() {
                     // The whole collection would have to be walked.
                     return Ok(Found {
