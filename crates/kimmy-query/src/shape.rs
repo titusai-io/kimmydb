@@ -977,28 +977,74 @@ impl FindProjection {
         }
     }
 
-    /// Shape `returned`, a `findAndModify` answer, when `matched` is the image
-    /// the filter matched. The element is the one the filter matched in
-    /// `matched`, at the same index in `returned`.
+    /// Refuse, inside the write transaction, a `findAndModify` whose answer
+    /// [`Self::project_owned`] would refuse after it, where `Err` writes nothing.
+    /// `matched` is the image the filter matched and `returned` the one the
+    /// request answers with: `matched` itself, or the image from after the write.
+    /// For that one [`FindProjection::check_update`] has refused the updates that
+    /// could move the index off the matched element; an index past the end of the
+    /// array is still refused here, never answered with the whole array.
     ///
-    /// `returned` is `matched` for the image from before the write. For the
-    /// image from after it, [`FindProjection::check_update`] has refused the
-    /// updates that could move the index off the matched element; an index
-    /// past the end of the array is still refused here, never answered with the
-    /// whole array.
-    ///
-    /// Run inside the write transaction, where `Err` writes nothing.
-    pub fn project_returned(
+    /// It makes no copy of the document, which is in memory twice already, as it
+    /// was and as the update leaves it.
+    pub fn check_returned(
+        &self,
+        filter: &Filter,
+        matched: &Document,
+        returned: &Document,
+    ) -> Result<()> {
+        let Some(array) = &self.positional else {
+            return Ok(());
+        };
+        let at = filter::position(filter, matched)?;
+        let found = self.element(at.as_ref(), returned, array)?.is_some();
+        if found && path::get_checked(returned, array).is_none() {
+            // The array is not where a write to its path goes, and the projection says what is wrong with that.
+            return self.project_at(at.as_ref(), returned, array).map(drop);
+        }
+        Ok(())
+    }
+
+    /// The element the filter matched in `matched`, for a positional projection.
+    pub fn position(&self, filter: &Filter, matched: &Document) -> Result<Option<ArrayPosition>> {
+        if self.positional.is_none() {
+            return Ok(None);
+        }
+        filter::position(filter, matched)
+    }
+
+    /// Shape `returned`, a `findAndModify` answer that nothing else needs, when `at`
+    /// is the element the filter matched ([`Self::position`]): the element is the one
+    /// at the same index in `returned`. The document is not copied for it.
+    pub fn project_owned(
+        &self,
+        at: Option<&ArrayPosition>,
+        mut returned: Document,
+    ) -> Result<Document> {
+        if let Some(array) = &self.positional
+            && let Some(kept) = self.element(at, &returned, array)?.cloned()
+        {
+            path::set(&mut returned, array, Bson::Array(vec![kept]))
+                .map_err(Error::InvalidQuery)?;
+        }
+        Ok(project(Some(&self.projection), &returned))
+    }
+
+    /// The answer of a `findAndModify`, as it is checked before the write and made after it.
+    #[cfg(test)]
+    pub(crate) fn project_returned(
         &self,
         filter: &Filter,
         matched: &Document,
         returned: &Document,
     ) -> Result<Document> {
-        let Some(array) = &self.positional else {
-            return Ok(project(Some(&self.projection), returned));
-        };
-        let at = filter::position(filter, matched)?;
-        self.project_at(at.as_ref(), returned, array)
+        let checked = self.check_returned(filter, matched, returned);
+        let answer = self
+            .position(filter, matched)
+            .and_then(|at| self.project_owned(at.as_ref(), returned.clone()));
+        let refused = |e: &Error| e.to_string();
+        assert_eq!(checked.as_ref().err().map(refused), answer.as_ref().err().map(refused));
+        answer
     }
 
     fn project_at(
@@ -1007,11 +1053,24 @@ impl FindProjection {
         doc: &Document,
         array: &str,
     ) -> Result<Document> {
+        match self.element(at, doc, array)? {
+            None => Ok(project(Some(&self.projection), doc)),
+            Some(_) => self.project_owned(at, doc.clone()),
+        }
+    }
+
+    /// The element of `array` in `doc` that the filter matched `at`, or `None` where the document has no such array.
+    fn element<'a>(
+        &self,
+        at: Option<&ArrayPosition>,
+        doc: &'a Document,
+        array: &str,
+    ) -> Result<Option<&'a Bson>> {
         // A document with no value at the array's path is returned without the field, as the
         // reference does (q7s3g 291, id 7). One that has the array and no element recorded is
         // still refused below (q7s3g 296, 306).
         if at.is_none() && path::resolve(doc, array).is_empty() {
-            return Ok(project(Some(&self.projection), doc));
+            return Ok(None);
         }
         let at = self.check_position(at, array)?;
         let kept = match path::resolve(doc, array).first() {
@@ -1028,10 +1087,7 @@ impl FindProjection {
                 at.index
             )));
         };
-        let mut narrowed = doc.clone();
-        path::set(&mut narrowed, array, Bson::Array(vec![kept.clone()]))
-            .map_err(Error::InvalidQuery)?;
-        Ok(project(Some(&self.projection), &narrowed))
+        Ok(Some(kept))
     }
 
     /// The position, when the filter matched an element of `array`.
