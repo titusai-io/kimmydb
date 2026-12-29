@@ -48,8 +48,17 @@ impl KeyRanges {
 
     /// The range at `i`, written out.
     pub fn at(&self, i: usize) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
-        let (lower, upper) = &self.ends[i];
-        (self.whole(lower), self.whole(upper))
+        (self.lower(i), self.whole(&self.ends[i].1))
+    }
+
+    /// The lower bound of the range at `i`, written out.
+    pub fn lower(&self, i: usize) -> Cow<'_, [u8]> {
+        self.whole(&self.ends[i].0)
+    }
+
+    /// The bytes that the shared ones take where one bound of every range is written out.
+    pub fn repeated(&self) -> usize {
+        self.shared.len().saturating_mul(self.len())
     }
 
     /// The ranges in key order, each written out as it is reached.

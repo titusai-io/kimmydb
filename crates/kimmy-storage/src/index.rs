@@ -1506,6 +1506,10 @@ where
     }
 }
 
+/// What the bytes that the probes of a merge begin with may take in its open ranges, all copies
+/// together. Small in this crate's tests, whose stores are small.
+const MERGE_REPEATS: usize = if cfg!(test) { 64 } else { 4 * 1024 * 1024 };
+
 /// The ranges a scan reads, in key order: the sentinel runs that hold anything, and then the
 /// planner's, whose lower ends are raised to [`ABOVE_SENTINELS`] where they are unbounded.
 ///
@@ -1530,12 +1534,27 @@ impl<'t> Runs<'t> {
     fn at(self, i: usize) -> (Cow<'t, [u8]>, Cow<'t, [u8]>) {
         match self.sentinels.get(i) {
             Some(sentinel) => (Cow::Borrowed(*sentinel), Cow::Borrowed(*sentinel)),
-            None => {
-                let (lower, upper) = self.ranges.at(i - self.sentinels.len());
-                let lower = if lower.is_empty() { Cow::Borrowed(ABOVE_SENTINELS) } else { lower };
-                (lower, upper)
-            }
+            None => (self.lower(i), self.ranges.at(i - self.sentinels.len()).1),
         }
+    }
+
+    /// The lower end of the run at `i`.
+    fn lower(self, i: usize) -> Cow<'t, [u8]> {
+        match self.sentinels.get(i) {
+            Some(sentinel) => Cow::Borrowed(*sentinel),
+            None => match self.ranges.lower(i - self.sentinels.len()) {
+                lower if lower.is_empty() => Cow::Borrowed(ABOVE_SENTINELS),
+                lower => lower,
+            },
+        }
+    }
+
+    /// Whether a merge of the runs keeps a range of the store open for each of them. An open
+    /// range has a copy of its lower end, and with it of what the planner's ranges all begin
+    /// with: a hundred thousand numbers behind a long string are as many copies of the string
+    /// (ADR-320). Past [`MERGE_REPEATS`] a run is looked up again for each of its entries.
+    fn stay_open(self) -> bool {
+        self.ranges.repeated() <= MERGE_REPEATS
     }
 
     fn iter(self) -> impl DoubleEndedIterator<Item = (Cow<'t, [u8]>, Cow<'t, [u8]>)> {
@@ -1608,17 +1627,27 @@ where
     use std::collections::BinaryHeap;
     use std::ops::Bound;
 
-    let mut runs = Vec::with_capacity(probes.len());
-    for (lower, _) in probes.iter() {
+    // The entries of run `i` past the document `after`.
+    let open = |i: usize, after: Option<&[u8]>| {
+        let lower = probes.lower(i);
         let start = match after {
             Some(bound) => Bound::Excluded((coll.0, index_id, &*lower, bound)),
             None => Bound::Included((coll.0, index_id, &*lower, [].as_slice())),
         };
-        runs.push(table.range((start, Bound::Unbounded))?);
+        table.range((start, Bound::Unbounded))
+    };
+    let mut runs = Vec::new();
+    if probes.stay_open() {
+        runs = (0..probes.len()).map(|i| open(i, after)).collect::<Result<_>>()?;
     }
 
-    let mut next = |i: usize| -> Result<Option<Vec<u8>>> {
-        match runs[i].next().transpose()? {
+    // The next document key of run `i`, whose last one was `after`.
+    let mut next = |i: usize, after: Option<&[u8]>| -> Result<Option<Vec<u8>>> {
+        let row = match runs.get_mut(i) {
+            Some(run) => run.next().transpose()?,
+            None => open(i, after)?.next().transpose()?,
+        };
+        match row {
             Some((found, _)) => {
                 let (c, ix, k, doc_key) = found.value();
                 if c != coll.0 || ix != index_id || !probes.begins_at(i, k) {
@@ -1632,14 +1661,14 @@ where
 
     let mut heads = BinaryHeap::new();
     for i in 0..probes.len() {
-        if let Some(key) = next(i)? {
+        if let Some(key) = next(i, after)? {
             heads.push(Reverse((key, i)));
         }
     }
 
     let mut last: Option<Vec<u8>> = None;
     while let Some(Reverse((key, i))) = heads.pop() {
-        if let Some(following) = next(i)? {
+        if let Some(following) = next(i, Some(&key))? {
             heads.push(Reverse((following, i)));
         }
         if last.as_deref() == Some(key.as_slice()) {
@@ -3647,20 +3676,32 @@ where
 
         self.outcome.passes = 1;
         let (coll, index_id) = (self.coll.0, self.index.id);
-        let probes = self.runs;
-        let mut runs = Vec::with_capacity(probes.len());
-        for (lower, _) in probes.iter() {
+        let (probes, entries) = (self.runs, self.entries);
+        // The entries of run `i` past the document `after`.
+        let open = |i: usize, after: Option<&[u8]>| {
+            let lower = probes.lower(i);
             let start = match after {
                 Some(bound) => Bound::Excluded((coll, index_id, &*lower, bound)),
                 None => Bound::Included((coll, index_id, &*lower, [].as_slice())),
             };
-            runs.push(self.entries.range((start, Bound::Unbounded))?);
+            entries.range((start, Bound::Unbounded))
+        };
+        let mut runs = Vec::new();
+        if probes.stay_open() {
+            runs = (0..probes.len()).map(|i| open(i, after)).collect::<Result<_>>()?;
         }
 
-        // The next document key of run `i`, or `None` once it has left its
-        // probe's range. Counted here, since this is where entries are read.
-        let mut next = |i: usize, outcome: &mut IndexScanOutcome| -> Result<Option<Vec<u8>>> {
-            match runs[i].next().transpose()? {
+        // The next document key of run `i`, whose last one was `after`, or `None` once it has
+        // left its probe's range. Counted here, since this is where entries are read.
+        let mut next = |i: usize,
+                        after: Option<&[u8]>,
+                        outcome: &mut IndexScanOutcome|
+         -> Result<Option<Vec<u8>>> {
+            let row = match runs.get_mut(i) {
+                Some(run) => run.next().transpose()?,
+                None => open(i, after)?.next().transpose()?,
+            };
+            match row {
                 Some((found, _)) => {
                     let (c, ix, k, doc_key) = found.value();
                     if c != coll || ix != index_id || probes.ends_below(i, k) {
@@ -3678,14 +3719,14 @@ where
 
         let mut heads = BinaryHeap::new();
         for i in 0..probes.len() {
-            if let Some(key) = next(i, &mut self.outcome)? {
+            if let Some(key) = next(i, after, &mut self.outcome)? {
                 heads.push(Reverse((key, i)));
             }
         }
 
         let mut last: Option<Vec<u8>> = None;
         while let Some(Reverse((key, i))) = heads.pop() {
-            if let Some(following) = next(i, &mut self.outcome)? {
+            if let Some(following) = next(i, Some(&key), &mut self.outcome)? {
                 heads.push(Reverse((following, i)));
             }
             if last.as_deref() == Some(key.as_slice()) {

@@ -710,6 +710,50 @@ fn exact_index_write_past_free_window_streams_with_zero_limit_and_zero_pool() {
 }
 
 #[test]
+fn the_documents_without_a_key_are_gathered_once_and_not_for_each_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = live_state(&dir);
+    state.engine.create_collection("app", "jobs").unwrap();
+    let index = ["t", "a", "b"].map(kimmy_storage::IndexField::ascending).to_vec();
+    state.engine.create_index("app", "jobs", index, false, None).unwrap();
+    let meta = state.engine.get_collection("app", "jobs").unwrap();
+    // Thirty with a key, and twenty with a list at two paths of the index, which have none.
+    let keyed = (0..30).map(|i| doc! { "_id": i, "t": "k", "a": i, "b": 1 });
+    state.engine.insert_many(&meta, keyed.collect()).unwrap();
+    for i in 30..50_i64 {
+        // As another member sends them, whose collection has no such index.
+        let doc = doc! { "_id": i, "t": "k", "a": [i, 1], "b": [1, 2] };
+        let remote = kimmy_core::OplogEntry {
+            stamp: kimmy_core::Stamp::new(
+                kimmy_core::Hlc::new(i as u64, 0),
+                kimmy_core::NodeId::from_bytes([7; 16]),
+                kimmy_core::Epoch::ZERO,
+            ),
+            kind: kimmy_core::OpKind::Insert,
+            collection: meta.id,
+            doc_id: Some(kimmy_core::DocId::Int64(i)),
+            body: Some(bson::serialize_to_vec(&doc).unwrap()),
+            meta: None,
+        };
+        state.engine.apply_remote(&meta, &remote).unwrap();
+    }
+    assert_eq!(state.engine.unkeyed_count(&meta, meta.indexes[0].id).unwrap(), 20);
+
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    key_hooks::after_each_key(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    // Forty ranges, which do not name the last field and so are gathered. A write of a document
+    // without a key is refused, so nothing is written.
+    let values: Vec<i32> = (0..40).collect();
+    let filter = json!({ "t": "k", "a": { "$in": values }, "missing": 1 });
+    let answer = update(&state, &root(), "app", "jobs", &set_x(), write(filter, true)).unwrap();
+    assert_eq!(answer["matched"], 0);
+    assert_eq!(taken.load(Ordering::SeqCst), 50, "one key for each candidate");
+}
+
+#[test]
 fn a_write_gives_its_lease_back_on_every_way_out() {
     let dir = tempfile::tempdir().unwrap();
     let state = indexed(&dir, 10_101, 64 << 20, 64 << 20);

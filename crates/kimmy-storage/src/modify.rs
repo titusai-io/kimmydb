@@ -1024,6 +1024,8 @@ impl Engine {
                     let hold = spec.key_hold();
                     let _given_back = GivesBack(hold);
                     let mut keys = Vec::new();
+                    // The documents without a key are candidates of the scan, not of each range.
+                    let mut unkeyed = index::Unkeyed::Include;
                     for (lower, upper) in ranges.iter() {
                         keys.extend(index::scan_range_in_write(
                             self,
@@ -1032,9 +1034,10 @@ impl Engine {
                             *index_id,
                             &lower,
                             Some(&upper),
-                            index::Unkeyed::Include,
+                            unkeyed,
                             hold,
                         )?);
+                        unkeyed = index::Unkeyed::Exclude;
                     }
                     lookup(keys, &mut matches)?;
                 } else if examine_at_most.is_some() {
