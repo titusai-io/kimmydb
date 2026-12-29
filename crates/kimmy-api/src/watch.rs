@@ -387,7 +387,7 @@ fn open_watch_with(
     // Opening the stream here rather than inside the upgrade callback means an
     // expired resume token is reported as a 410 rather than as an immediate,
     // unexplained socket close.
-    let stream = state.engine.watch(scope, options).map_err(|e| {
+    let mut stream = state.engine.watch(scope, options).map_err(|e| {
         // "Not yet" names the members it waits for, and whether this member's list has each: a client is
         // told whom it waits for, and an operator can see that one is down. The member itself counts as listed.
         if let kimmy_storage::StorageError::Core(kimmy_core::Error::ResumeNotYet { behind }) = &e {
@@ -405,8 +405,19 @@ fn open_watch_with(
     // The pump's task is not waited for at the stop: after its storage step,
     // `ChangeStream::next`'s read, it receives and sends and never polls a
     // timer, so none can outlive the runtime's shutdown (0.40.2).
+    let turn = stream.keep_turns();
     Ok(upgrade.on_upgrade(move |socket| {
-        pump(socket, state, stream, full_document, stream_scope, filter, operations, semantic)
+        // An event is read, rendered and sent in the turn of its stream, which ends when the client is waited for.
+        turn.during(pump(
+            socket,
+            state,
+            stream,
+            full_document,
+            stream_scope,
+            filter,
+            operations,
+            semantic,
+        ))
     }))
 }
 
