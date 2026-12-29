@@ -48,8 +48,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// kill. 64 MiB is far below anything that threatens a node.
 ///
 /// It is **not** above every full oplog batch, which this comment used to claim.
-/// [`MAX_BATCH`] bounds a response by entry count and this bounds it by bytes, so
-/// entries averaging over 64 KiB make a full batch exceed the frame. See
+/// [`MAX_BATCH`] bounds a response by entry count and
+/// [`kimmy_storage::SERVED_WINDOW_BYTES`] ends it with the entry that passes that
+/// much, so a very large entry can still make a batch exceed the frame. See
 /// [`Message::BatchTooLarge`] for what happens then.
 ///
 /// Documents now travel as binary rather than as arrays of int32s, so an entry
@@ -126,7 +127,8 @@ const _: () = assert!(kimmy_storage::SNAPSHOT_PAGE_BYTES + 1024 * 1024 <= MAX_FR
 ///
 /// Bounded so a node that is far behind catches up over several rounds rather
 /// than in one frame it may not have the memory to hold. A *count*, so it does
-/// not on its own keep a batch inside [`MAX_FRAME`] — see [`Message::BatchTooLarge`].
+/// not on its own keep a batch inside [`MAX_FRAME`]: the serving side also ends a
+/// window by bytes ([`kimmy_storage::SERVED_WINDOW_BYTES`]).
 pub const MAX_BATCH: usize = 1024;
 
 /// Maximum register facts named in one [`RegisterAsk`] or returned on one
@@ -607,12 +609,12 @@ pub enum Message {
     },
     /// "That many entries will not fit in a frame; ask for this many."
     ///
-    /// [`MAX_BATCH`] bounds a response by entry count and [`MAX_FRAME`] bounds it
-    /// by bytes, so entries averaging over 64 KiB make a full batch too large to
-    /// send. Answering with the count that *does* fit lets the requester retry once
-    /// rather than probing.
+    /// A window ends with the entry that passes
+    /// [`kimmy_storage::SERVED_WINDOW_BYTES`], so one with a very large entry at its
+    /// end can be over [`MAX_FRAME`]. Answering with the count that *does* fit lets
+    /// the requester retry once rather than probing.
     ///
-    /// **The sender must not simply serve fewer entries.** The entries it drops
+    /// **The sender must not simply drop some of a window it read.** Those it drops
     /// would sit inside a window it reported having scanned past, so the
     /// receiver would witness them without ever seeing them — the silent gap
     /// ADR-082, ADR-127 and `BeyondHorizon` all exist to prevent. Asking again

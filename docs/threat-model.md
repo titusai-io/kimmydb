@@ -184,7 +184,7 @@ why that is out of scope for a liveness protocol.
 | A stranger reading the oplog | Mutual authentication: the initiator checks the responder's proof *before* answering its challenge, so an unauthenticated peer learns nothing and is handed nothing | `kimmy-cluster/src/transport.rs`, `open_handshake` |
 | An active relay on the path | Channel binding, tested with a relay that really terminates TLS on both sides | `kimmy-cluster/src/tls.rs` |
 | A peer that connects and says nothing | 5 s to dial and to finish the TLS handshake, 10 s for the protocol handshake, 30 s per request | `transport.rs` constants |
-| A frame sized to exhaust memory | The length prefix is checked against `MAX_FRAME` (64 MiB) before anything is allocated; batches are bounded by `MAX_BATCH` entries | `kimmy-cluster/src/protocol.rs` |
+| A frame sized to exhaust memory | The length prefix is checked against `MAX_FRAME` (64 MiB) before anything is allocated; batches are bounded by `MAX_BATCH` entries, and by 16 MiB of them as they are read | `kimmy-cluster/src/protocol.rs` |
 | Guessing the secret by comparing proofs | Constant-time comparison; a failed proof is answered with a terse fault | `protocol.rs`, `proof_is_valid` |
 | Poisoned discovery (DNS, a headless Service) | Discovery only proposes addresses; a peer at one still has to prove the secret before it is served or believed | `kimmy-cluster/src/discovery.rs` |
 

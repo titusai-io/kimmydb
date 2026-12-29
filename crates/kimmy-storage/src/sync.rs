@@ -39,6 +39,11 @@ use crate::replicated_tables::ReplicatedTables;
 use crate::walk::{WalkScope, open_walk_table};
 use crate::watch::{ExamineBudget, OplogWindow};
 
+/// A window served to a peer ends with the entry with which the documents and merge states in it come to this much, always
+/// with one entry at the least (ADR-323). A member holds one for each peer that is behind, and again as the frame it goes
+/// out in. It is far more than a full window of ordinary documents, and a peer that is behind asks for the next one at once.
+pub const SERVED_WINDOW_BYTES: usize = 16 << 20;
+
 /// What applying a batch of replicated entries did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
@@ -877,7 +882,9 @@ impl Engine {
     /// read: a window truncated at the cap holds `limit` shippable entries, so
     /// a shorter one really is the end of the oplog. Spending the cap first and
     /// filtering afterwards is what let a withheld violation disguise a
-    /// truncated window as a tail (ADR-126).
+    /// truncated window as a tail (ADR-126). The other end short of the tail is
+    /// the one by bytes ([`SERVED_WINDOW_BYTES`]), and either says so itself:
+    /// the window is not `exhausted`.
     pub fn entries_for_peer(
         &self,
         from: Hlc,
@@ -1191,6 +1198,7 @@ impl Engine {
             keep
         };
         let budget = budget.map(|budget| (budget, start.successor()));
+        let room = crate::WindowRoom { entries: limit, bytes: SERVED_WINDOW_BYTES };
         let record = |path: WalkPath| {
             if let Some(walk) = served {
                 self.serve_counters().record_path(walk, path);
@@ -1205,7 +1213,7 @@ impl Engine {
             let before = passed.get();
             let tried: Result<std::result::Result<OplogWindow, crate::watch::KeyWalkFallback>> =
                 match self
-                    .read_oplog_by_arrival_keys_in(&txn, start, limit, scope, skip, keep, budget)
+                    .read_oplog_by_arrival_keys_in(&txn, start, room, scope, skip, keep, budget)
                 {
                     // The stop ends the serve, as it ends the linear walk.
                     Err(e @ crate::error::StorageError::Stopping(_)) => return Err(e),
@@ -1234,7 +1242,7 @@ impl Engine {
                 }
             }
         }
-        let window = self.read_oplog_linear_in(&txn, start, limit, scope, skip, keep, budget)?;
+        let window = self.read_oplog_linear_in(&txn, start, room, scope, skip, keep, budget)?;
         record(path);
         // Said only once the linear walk has served the window: when it failed
         // as well (a body that cannot be decoded), no window was served and
@@ -5717,6 +5725,86 @@ mod tests {
                 (SyncOutcome { lag_ms: lag_behind_ms(&mine, &theirs, now), ..outcome }, window)
             }
             None => (SyncOutcome::default(), OplogWindow { exhausted: true, ..Default::default() }),
+        }
+    }
+
+    /// A window ends by the bytes of what it holds, also within a commit, whichever walk reads it. It says that it is not
+    /// the tail and how far it came, so a peer that takes one after the other gets every entry and never claims one that it
+    /// was not sent. A peer that says what it holds gets each once, and one that does not gets the last one again.
+    #[test]
+    fn a_window_of_large_entries_ends_by_their_bytes_and_a_peer_gets_every_one() {
+        const LARGE: i64 = 40;
+        for policy in [kimmy_core::MergePolicy::Document, kimmy_core::MergePolicy::Field] {
+            for by_keys in [false, true] {
+                let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let a = Engine::open(&dir_a.path().join("a.redb")).unwrap();
+                let b = Engine::open(&dir_b.path().join("b.redb")).unwrap();
+                let coll = a.create_collection_with_policy("app", "docs", policy, None).unwrap();
+                round_window(&b, &a, BATCH);
+                // One commit of many, two that are each about a window, and small ones behind them.
+                let text = "x".repeat(1_000_000);
+                let many = (0..LARGE).map(|id| doc! { "_id": id, "text": &text }).collect();
+                a.insert_many(&coll, many).unwrap();
+                let text = text.repeat(16);
+                for id in [LARGE, LARGE + 1] {
+                    a.insert(&coll, doc! { "_id": id, "text": &text, "more": "x".repeat(700_000) })
+                        .unwrap();
+                }
+                let small = (LARGE + 2..LARGE + 30).map(|id| doc! { "_id": id }).collect();
+                a.insert_many(&coll, small).unwrap();
+
+                let what = format!("{policy:?}, by keys: {by_keys}");
+                let theirs = a.version_vector().unwrap();
+                let mut sent = Vec::new();
+                let mut windows = Vec::new();
+                loop {
+                    let mine = b.witnessed_vector().unwrap();
+                    let Some(from) = mine.behind(&theirs) else { break };
+                    let held = by_keys.then_some(&mine);
+                    let window = a
+                        .entries_for_peer_holding(from, BATCH, held, WalkScope::Background)
+                        .unwrap();
+                    let last = window.entries.last().unwrap().stamp;
+                    assert_eq!((window.scanned_to, window.passed_through), (last.hlc, None));
+                    let held = |entries: &[OplogEntry]| -> usize {
+                        entries
+                            .iter()
+                            .flat_map(|e| [&e.body, &e.meta])
+                            .flatten()
+                            .map(Vec::len)
+                            .sum()
+                    };
+                    let again = window.entries.iter().filter(|e| e.stamp.hlc <= from).count();
+                    assert_eq!(again, usize::from(!by_keys), "{what}");
+                    let before_the_last = &window.entries[again..window.entries.len() - 1];
+                    assert!(held(before_the_last) < SERVED_WINDOW_BYTES, "{what}");
+                    assert_eq!(window.exhausted, held(&window.entries) < SERVED_WINDOW_BYTES);
+                    assert!(last.hlc > from, "{what}: it comes further");
+                    b.apply_peer_batch(
+                        &theirs,
+                        &window.entries,
+                        window.scanned_to,
+                        window.exhausted,
+                    )
+                    .unwrap();
+                    // What it now claims is what it was sent, and no more.
+                    let claimed = b.witnessed_vector().unwrap().get(a.origin());
+                    if !window.exhausted {
+                        assert_eq!(claimed, last.hlc, "{what}");
+                    }
+                    windows.push(window.entries.len());
+                    let new = window.entries.into_iter().skip(again);
+                    sent.extend(new.filter_map(|entry| entry.doc_id));
+                }
+                let all: Vec<DocId> = (0..LARGE + 30).map(DocId::Int64).collect();
+                assert_eq!(sent, all, "{what}: each once, in order");
+                assert!(windows.len() >= 4, "{what}: {windows:?}");
+                assert_eq!(b.live_count(&coll).unwrap(), all.len() as u64, "{what}");
+                for id in [0, LARGE - 1, LARGE, LARGE + 1] {
+                    let id = DocId::Int64(id);
+                    assert_eq!(b.get(&coll, &id).unwrap(), a.get(&coll, &id).unwrap(), "{what}");
+                }
+            }
         }
     }
 

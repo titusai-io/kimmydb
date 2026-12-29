@@ -483,13 +483,13 @@ sequenceDiagram
     rect rgb(40, 70, 40)
         Note over S,B: STEP 1 — subscribe FIRST
         S->>B: subscribe()
-        Note right of B: everything committed from<br/>this instant is buffered for us
+        Note right of B: every commit from<br/>this instant on wakes us
     end
     rect rgb(40, 55, 80)
         Note over S,O: STEP 2 — then replay from disk
-        S->>O: read_oplog_from(resume_point, 1024)
+        S->>O: read from the arrival index<br/>(at most 1,024 entries or 1 MiB)
         O-->>S: batch
-        Note right of S: repeat until a short batch<br/>= caught up to the tail
+        Note right of S: repeat until a batch<br/>reaches the tail
     end
     rect rgb(70, 60, 35)
         Note over S,B: STEP 3 — then go live
@@ -548,10 +548,18 @@ otherwise they would be re-examined forever.
 
 ## Lag recovery
 
-`tokio::sync::broadcast` buffers 1024 events per subscriber, and a consumer
+`tokio::sync::broadcast` buffers 1024 signals per subscriber, and a consumer
 slower than the write rate falls off the back of it. That is a non-event here,
-because **the broadcast channel is only a wake-up**: its payload is discarded,
-and every delivered entry is read from the oplog.
+because **the broadcast channel is only a wake-up**: it carries no entry, and
+every delivered entry is read from the oplog. So a stream whose client does not
+read holds nothing of what is written meanwhile
+([ADR-323](decisions.md#adr-323--a-reader-of-the-log-that-is-behind-does-not-end-a-member)).
+
+**What a stream holds** is the event that it sends and what it has read ahead: at
+most 1,024 entries, and no more than 1 MiB of documents and the entry that
+passes it. All streams of a member together read ahead no more than about an
+eighth of the memory that the store leaves (56 MiB with 1 GB), and with more
+streams than that each reads less.
 
 ```mermaid
 graph TB

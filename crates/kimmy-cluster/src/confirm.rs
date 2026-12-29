@@ -1219,12 +1219,11 @@ mod tests {
                 Some(name.into()),
             )
             .unwrap();
-        engine
-            .entries_for_peer(Hlc::ZERO, MAX_BATCH * 4, kimmy_storage::WalkScope::Background)
-            .unwrap()
-            .entries
-            .pop()
-            .unwrap()
+        // The whole log: a window for a peer ends by its bytes too.
+        let log = engine
+            .read_oplog_from(Hlc::ZERO, usize::MAX, kimmy_storage::WalkScope::Background)
+            .unwrap();
+        log.into_iter().rfind(|entry| entry.kind == OpKind::CreateIndex).unwrap()
     }
 
     const DEADLINE: Duration = Duration::from_secs(10);
@@ -2062,30 +2061,52 @@ mod tests {
     }
 
     /// A window cut by the frame limit rather than the batch cap: large
-    /// documents between two queued changes, re-read at the count that fits.
+    /// documents between two queued changes, and among them one with a merge
+    /// state that leaves no room for the others, re-read at the count that fits.
+    /// Without that one the window ends by its bytes, well within a frame.
     /// The change inside is confirmed, the one past the cut is unreached.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_window_cut_by_the_frame_limit_confirms_what_fits() {
-        let b = member().await;
-        // The push carries most of a frame (tens of MiB, read, encoded, sent and
-        // applied), which a starved host stretches past `quick()`'s ten seconds: the
-        // test waits for the member's answer, not for the clock (`HELD`, the guard
-        // against a hang), so the outcome it asserts is the window's, never the
-        // timeout's.
-        let a = pusher_for(&b, ConfirmConfig { request_timeout: HELD, ..quick() });
-        let node = b.engine.node_id();
-        let inside = create(&a.engine, "e1");
-        let orders = a.engine.get_collection("shop", "orders").unwrap();
-        let body = "x".repeat(4 * 1024 * 1024);
-        for i in 0..20i64 {
-            a.engine.insert(&orders, bson::doc! { "_id": i, "body": &body }).unwrap();
+        for by_the_frame in [true, false] {
+            let b = member().await;
+            // The push carries most of a frame (tens of MiB, read, encoded, sent and
+            // applied), which a starved host stretches past `quick()`'s ten seconds: the
+            // test waits for the member's answer, not for the clock (`HELD`, the guard
+            // against a hang), so the outcome it asserts is the window's, never the
+            // timeout's.
+            let a = pusher_for(&b, ConfirmConfig { request_timeout: HELD, ..quick() });
+            let node = b.engine.node_id();
+            let policy = kimmy_core::MergePolicy::Field;
+            let wide =
+                a.engine.create_collection_with_policy("shop", "wide", policy, None).unwrap();
+            let inside = create(&a.engine, "e1");
+            let orders = a.engine.get_collection("shop", "orders").unwrap();
+            let body = "x".repeat(4 * 1024 * 1024);
+            for i in 0..20i64 {
+                if by_the_frame && i == 3 {
+                    // From before the limit on what a client may write (ADR-311): its state has the long name
+                    // three times for each of the numbers under it, 58 MB.
+                    a.engine.lift_admission_caps_for_test();
+                    let numbers: bson::Document =
+                        (0..80).map(|i| (format!("f{i}"), 1i32.into())).collect();
+                    let doc = bson::doc! { "_id": 7i64, "n".repeat(240_000): numbers };
+                    a.engine.insert(&wide, doc).unwrap();
+                }
+                a.engine.insert(&orders, bson::doc! { "_id": i, "body": &body }).unwrap();
+            }
+            let past = create(&a.engine, "e2");
+            let window = a
+                .engine
+                .entries_for_peer(Hlc::ZERO, MAX_BATCH, kimmy_storage::WalkScope::Background)
+                .unwrap();
+            let does_not_fit = matches!(how_many_fit(&window.entries), Fits::Only(_));
+            assert_eq!(does_not_fit, by_the_frame, "the premise");
+            let inside = a.confirmer.enqueue(b.addr, node, inside).unwrap();
+            let past = a.confirmer.enqueue(b.addr, node, past).unwrap();
+            assert_eq!(inside.await.unwrap(), Resolution::Confirmed);
+            let past = past.await.unwrap();
+            assert_eq!(past.outcome(), ConfirmOutcome::Unreached, "{by_the_frame}: {past:?}");
         }
-        let past = create(&a.engine, "e2");
-        let inside = a.confirmer.enqueue(b.addr, node, inside).unwrap();
-        let past = a.confirmer.enqueue(b.addr, node, past).unwrap();
-        assert_eq!(inside.await.unwrap(), Resolution::Confirmed);
-        let past = past.await.unwrap();
-        assert_eq!(past.outcome(), ConfirmOutcome::Unreached, "{past:?}");
     }
 
     /// A first step configured above the longest is clamped to it, so the

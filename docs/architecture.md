@@ -237,7 +237,7 @@ replication, use a separate reversible encoding in
 |---|---|
 | Transactions | redb MVCC — many readers, one writer |
 | HLC | `parking_lot::Mutex`, held only to mint a stamp, **never across a commit** |
-| Change feed | `tokio::sync::broadcast`, 1024-event buffer |
+| Change feed | the oplog; `tokio::sync::broadcast` wakes the readers |
 | Slow subscribers | Never block writers; recover by replaying from the oplog |
 | Collection scans | Callback-based, so the read transaction's lifetime stays contained |
 

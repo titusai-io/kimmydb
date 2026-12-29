@@ -1701,7 +1701,9 @@ where
                     return Ok(());
                 }
 
-                // Large entries can put a full batch over the frame limit. Failing the
+                // The window ends by bytes too (`kimmy_storage::SERVED_WINDOW_BYTES`),
+                // with the entry that passes them. One from before the limit on what a
+                // client may write (ADR-311) can still put it over a frame. Failing the
                 // write would drop the connection, and the same oversized batch is the
                 // next thing to send on every round — so replication would never
                 // recover. Answer with the count that fits instead, and let the
@@ -4669,9 +4671,9 @@ where
             }
             // A correct sender cannot produce an empty, non-exhausted
             // window: `read_oplog_from_where` only stops short of the
-            // limit by reaching the true end of the oplog, and it never
-            // breaks without having pushed at least one kept entry
-            // first when it does not (U1's proof, over every withheld
+            // true end of the oplog at an entry it kept, the one that
+            // fills the window by count or by bytes, so it never
+            // breaks without having pushed at least one (U1's proof, over every withheld
             // arrangement and limit). This combination is therefore not
             // an ordinary capped pull with nothing new to offer — it is
             // a peer claiming both "nothing here" and "more exists",
