@@ -34595,6 +34595,71 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 - What is left of the time goes into comparing and copying the paths of the fields.
 - The digest reads less of a stored state, so it no longer notices one whose fields do not decode. A write and a join do.
 
+## ADR-319 — The bodies of requests do not end a member
+
+**Status:** accepted, for 0.76.0. Adds to the body limit of [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit), which stays as it is. Nothing changes in the store or the protocol.
+
+**The problem.** A body is limited in its bytes, 2 MiB unless an operator sets another figure, but JSON is far smaller than what is made of it. `[1],` is four bytes. As part of a filter it is a value with a vector of its own, once as JSON, once as BSON and again in the query and its plan. So a body of 1.9 MB with 480,000 lists of one number took 660 MB as the filter of a `find` and 300 MB as an insert. Four of them at one time ended a member of 2 GB, and a user who may only read could send them. The limits of the work of a request ([ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat), [ADR-315](#adr-315--memory-bounds-an-aggregation-and-no-number-of-documents)) begin after the body has been parsed.
+
+**Decision.**
+
+1. **What a body takes is worked out from its bytes before it is parsed.** One pass counts, outside of texts, the arrays, the documents, the fields and the plain values in arrays, and in texts the dots, which are what a path is made of. Each has a figure in bytes of memory, and so has each byte of the body. The pass costs a few nanoseconds a byte and builds nothing.
+2. **There are three sets of figures, for what the body is for.** New documents (`/docs`, `/bulk`) are read into BSON and stored. The documents of a bulk insert are written one after the other, so what writing takes is counted once, for the largest of them. Each document of the list adds 1.7 KB for its `_id`, its entries in the collection and the oplog, and its part of the answer. The two routes that store vectors read the numbers as the 32-bit floats they are stored as. Everything else, a filter, an update, a pipeline or a call of a tool over MCP, has the figures of the door that takes the most.
+3. **A request takes its figure from an account of the member and gives it back when it has been answered**, also when it fails, or its client leaves. The account is a quarter of what the store leaves of the memory, found as in [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member): 112 MiB with 1 GiB of memory, 368 with 2 GiB and 800 with 4 GiB, and never less than a sixteenth of the memory. The start says it, and there is no setting.
+4. **It waits for its turn in the order of arrival**, without a thread and with nothing but its bytes. The wait is nine tenths of the time the request has (27 of the 30 s of `server.request_timeout_secs`), and then the answer is `503 timeout` with `retry: wait`, with nothing read or written. An ordinary load of large batches waits as long for the writer already.
+5. **None is refused for its size.** One whose figure is more than there is for its kind takes all of that, and runs when no other of its kind does.
+6. **A quarter of the account is for new documents and vectors only.** A read can go on for as long as its request may, so a few of them could keep the writers out for all of that time.
+7. **A read gives most of its share back when it begins to go through the documents.** What it still has of the body is the query, which is a fraction of what it took to make it, and it is counted apart.
+8. **A body is not read before there is room for its bytes.** The bodies that arrive or wait for their turn have half as much memory as the account, beside it. One whose length says that it takes something has its room before anything of it is read, and any other as soon as so much of it has come. One that finds none waits as in point 4, with its bytes still at the client. The room goes back when the request has its share of the account. Nobody who has a share waits for room, so the two waits cannot hold each other up. A quarter of the room is for new documents and vectors, as in point 6.
+9. **There is an end to those that wait.** What is not read yet is in the buffer of its connection, up to the whole body, and the system counts that to the memory of the member. So all bodies that wait may have twice as many bytes as the account: 112 of 2 MiB with 1 GiB of memory, 368 with 2 GiB and 800 with 4 GiB. The next one is answered `503` with `retry: wait` at once, and its bytes are dropped as they come.
+10. **A body whose figure is under 256 KiB takes nothing and never waits**, so operations on single documents and small batches are never behind a large body.
+11. **All this comes after the login.** One who has not logged in is refused before its body is read, and the login itself takes nothing from the account.
+
+Some copies that nobody needed are gone as well. Lists were made with room for four values where they had one, so a filter takes 11 % less and the pipeline of an update 14 %. The tree of the paths of a projection had room for four names at every level and takes a third of what it did. An upsert whose filter names a path that is deeper than a merge state holds is refused as before, but before its document is built.
+
+**Why the figures are true.** They are measured and not reasoned. `kimmy-mcp/tests/request_body_memory.rs` sends 36 kinds of value through 37 doors, over REST and MCP, under an allocator that counts, and none may take more than 85 % of its figure. The rest is for the pages and size classes of the member's allocator, which are never quite full. The kinds are at their worst: lists and maps one longer than they have room for, empty and nested containers, one document with every field, paths of a hundred names.
+
+**Where the fixed numbers come from.**
+
+| Number | Where from |
+|---|---|
+| A quarter of what the store leaves | Aggregations, expressions and the merge state of a write have as much each, and a member can be at all of them at one time |
+| A quarter of the account for new documents | At 1 GiB it is 28 MiB, a batch of 1,000 documents of 20 fields with room to spare |
+| Nine tenths of the time | The last tenth is for the refusal, so that it comes from here and says what the request waited for |
+| Half as much for the bytes that arrive | At 1 GiB it is room for 28 bodies of 2 MiB |
+| Twice the account for those that wait | Half of what the store leaves. Without an end the buffers of 500 connections with bodies of 1.9 MB took 540 MB of a member of 1 GiB, which stood at its limit, and those of 1,000 ended it. With it 500 take 160 MB |
+| 256 KiB | A thousandth part of what a small member has free. Bodies are parsed on the threads that serve the connections, one for each processor, so no more of these are at work at one time than there are processors |
+
+**Measured** on a server on a workstation, against the build before this change. Members have a memory limit and no swap, and other work ran beside them, so the rates are rough:
+
+| Clients at one time, each with a body of 1.8 to 1.9 MB | Before | Now |
+|---|---:|---:|
+| 1 GiB: 32 that insert a document with a long text | 935 MB | 560 MB |
+| 1 GiB: 100 of them | ended | 620 MB |
+| 1 GiB: 100 with batches of vectors | ended | 690 MB |
+| 1 GiB: 100 with bulk inserts of 1,000 documents | ended, as by 32 | 820 MB |
+| 2 GiB: 100 with bulk inserts of 1,000 documents | 1,950 MB | 1,080 MB |
+| 1 GiB: 32 with a filter of 480,000 lists | ended, as by 4 | 590 MB |
+
+All of these were answered. Of 64 clients with such filters at 1 GiB 26 were refused after 27 s. Ordinary bulk inserts, batches of vectors and long `$in` lists of 32 clients went as fast as before, within what one build differs from itself.
+
+**Alternatives rejected.**
+- *A smaller body limit.* It would refuse bulk loads that take little, and what is dense would still take a hundred times its bytes.
+- *A limit on the values in one body.* It would be too small for a large member or too large for a small one, and says nothing about many requests at one time.
+- *To count what the parser allocates while it parses.* Then a request would hold a part of what it needs while it waits for the rest, and requests could wait for each other.
+- *A wait of five seconds*, as for the memory of expressions. A request waits there with memory in hand that others need. Here it has only its bytes, and 32 clients with batches of vectors were refused where the writer had served them all in eight seconds.
+- *A setting.* It would have to be known to be set, and there is no good value but the one that the memory gives.
+
+**Costs.**
+- The figures are for the worst shape, so ordinary bodies take less than they are counted for: a bulk insert of documents of a few fields about half. On a small member that means more turns than there need be. The writer takes one batch after the other in any case.
+- **One request alone can still take more than a small member has left.** A body of 1.9 MB of nothing but lists of one number takes some 450 MB as a filter and 600 MB as an update. A member of 1 GiB under load with its page cache full has about as much left, and one such filter ended it in a test, as it did before this change. In proportion to its bytes a body takes less, so `server.max_body_bytes` at 1 MiB halves that on such a member.
+- A client that sends its body slowly has the room for it for as long as its request may take, and no longer. A few dozen of them can keep large bodies out of a small member for that time, while small ones go on.
+- The end of the line does not bound the connections. A thousand clients that began to send 1.9 MB each in the same second still ended a member of 1 GiB: the buffers filled before the member had come to refuse them. 500 did not.
+- A body that is sent in chunks does not say how long it is, so it has room for the longest there may be until all of it has come.
+- A member of a cluster counts what clients send. What a peer sends has limits of its own.
+
+---
+
 ## ADR-320 — One request does not hold one of its parts times another
 
 **Status:** accepted, for 0.76.0. Follows [ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat), and for the answers to `covers` [ADR-269](#adr-269--one-memory-budget-for-an-aggregation-and-a-pool-for-the-node). Plans, orders and answers are the same as before. Nothing changes in the store or the protocol.

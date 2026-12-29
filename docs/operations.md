@@ -508,6 +508,39 @@ what a member can send is met first. Longer names and deeper paths make a field 
   memory when it takes the document over. A member of 2 GB took 1.3 GB to join a write into a document of 400,000 fields.
 - Writes and joins take this memory one at a time. A `find`, an aggregation, a backup and a start do not decode the state.
 
+### Memory of the bodies of requests
+
+A body is limited in its bytes (`server.max_body_bytes`, 2 MiB), but JSON is far smaller than what is made of it. A body of
+1.9 MB can take 500 MB as a filter and more as an update, if it is nothing but very small values. So **all requests together may
+take a quarter of the memory that the store leaves for their bodies**
+([ADR-319](decisions.md#adr-319--the-bodies-of-requests-do-not-end-a-member)). What a body will take is worked out from its bytes
+before it is parsed. The request takes that from the account and gives it back when it has been answered. One that finds
+too little there waits for its turn, in the order of arrival, and holds no thread.
+
+The startup log says the figure: `request body memory: all requests together may take .. bytes for their bodies`. It is the same
+as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-document), and an account of its own:
+112 MiB with 1 GiB of memory, 368 MiB with 2 GiB, 800 MiB with 4 GiB. There is no setting for it, but a larger page cache makes it less.
+
+- **No request is refused for what is in its body.** One that takes more than the account runs when no other holds anything.
+- **An operation on one document or a small batch takes nothing from the account and never waits.** That is any body that takes less than
+  256 KiB, such as an insert of 100 documents of 8 short fields.
+- **A request that did not get its turn in nine tenths of its time** (27 of the 30 s of `server.request_timeout_secs`) is answered
+  `503 timeout` with `retry: wait` and `Retry-After: 1`. Nothing was read or written.
+- **What clients send is not read before there is room for it.** The bytes of the bodies that arrive or wait have half as much memory as
+  the account, beside it. All that wait may have twice the account, which grows with the memory: 112 bodies of 2 MiB with 1 GiB, 368
+  with 2 GiB, 800 with 4 GiB. The next one is answered `503` at once.
+- **The buffers of the connections are the system's, and they count to the memory of the member.** They come with the number of connections: a
+  thousand clients that begin to send 1.9 MB each in the same second can end a member of 1 GiB before it can refuse them. A proxy in front
+  of it that limits the connections, or more memory, bounds that.
+- **A quarter of the account is for new documents and vectors only**, so that reads that go on for long do not keep them out.
+- `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that
+  were refused. A rise in it is more large bodies at one time than the member has memory for. Send smaller ones, or fewer at once, or give the
+  member more memory.
+- **One request alone can still take more than a small member has left.** A body of 1.9 MB of nothing but lists of one number takes
+  some 450 MB as a filter and 600 MB as an update. A member of 1 GiB under load with its page cache full has about as much left, and
+  one such filter ended it in a test, as it did before this change. In proportion to its bytes a body takes less, so
+  `server.max_body_bytes` at 1 MiB halves that on such a member.
+
 ### Refused at startup
 
 These are configuration errors, caught before serving rather than surfacing as
@@ -1916,6 +1949,8 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_aggregate_memory_limit_refusals_total` | Aggregations, and the finds, updates, deletes, find-and-modifies and filtered vector searches that hold the keys of an index range or the ids a filter admits (one counter for all of them), this member refused with `413 answer_too_large` because what they held (the documents read, each stage's input and output, groups and joined arrays, the answer, the keys of a range, the documents a write matches, the ids a filter admits) passed `aggregate.memory_limit_bytes`. The refusal names what held the memory. A rise is pipelines that read or build more than a request may hold: narrow the source with a leading `$match`, reduce what later stages hold with `$project`, `$limit` or `$match` after it, or raise the setting. On the OTLP bridge, `kimmy.aggregate.memory_limit_refusals` |
 | `kimmy_aggregate_memory_pool_refusals_total` | Aggregations, and the finds, writes and filtered vector searches that hold the keys of an index range or the ids a filter admits (one counter for all of them), this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because the node's aggregation memory pool is in use (`aggregate.memory_pool_bytes`, held by other requests). The request was within its own limit and nothing was done; the same request is answered when the others have finished. A rise is more concurrent large requests (of any of those kinds) than the pool is sized for. On the OTLP bridge, `kimmy.aggregate.memory_pool_refusals` |
 | `kimmy_aggregate_memory_pool_used_bytes` | The estimated bytes of the pool reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits (a gauge, 0 when none runs); compare it with `aggregate.memory_pool_bytes`. On the OTLP bridge, `kimmy.aggregate.memory_pool_used_bytes` |
+| `kimmy_request_body_memory_refusals_total` | Requests this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because the bodies of other requests had the memory that parsing and answering theirs takes ([Memory of the bodies of requests](#memory-of-the-bodies-of-requests)). Nothing was read or written. A rise is more large bodies at one time than the member has memory for. On the OTLP bridge, `kimmy.request.body_memory_refusals` |
+| `kimmy_request_body_memory_held_bytes` | The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them (a gauge, 0 when there are only small ones). It is at most the figure in the startup log. On the OTLP bridge, `kimmy.request.body_memory_held_bytes` |
 | `kimmy_ownership_peers{state}` | Live peers as **this member** sees them by the block each last sent on the replication contact ([ADR-201](decisions.md)): `eligible`, `ineligible_catching_up` (the catching-up marker is set; no class overrides it), `ineligible_yielding` (at least one class given up), `unknown` (no block yet: an older version, or not yet heard; after a member comes up or restarts, or this member rejoins, about one contact, since each side asks the other for its block at once, at most once per member per sync interval, and at the interval's end for one that came within it, [ADR-247](decisions.md)) and `stale` (a block past its lease, which keeps saying what it last said: not hearing from a member is not evidence that it recovered). Every state is always present. Views differ while blocks converge, so compare members after a lease, never a single scrape. The lease is `ceil(peers / cluster.fanout) + 2` sync intervals. On the OTLP bridge, `kimmy.ownership.peers.<state>` |
 | `kimmy_yield_unconfirmed_peers{class}` | Live peers that have not confirmed this member's yield of `class` (`ttl`, `webhooks`, `embeddings`, `summaries`): those that do not echo the block back and those whose echo is below the generation that set the bit. A member that yields a class keeps owning it until every live peer has echoed the block that says so and its live set has held still for a lease, so a peer that never does keeps it owning; alert on a value that stays above 0. 0 while no class yields. On the OTLP bridge, `kimmy.yield.unconfirmed_peers.<class>` |
 | `kimmy_owner_class_state{class,state,cause}` | How this member's own class of owned work stands, one-hot over `ok`, `idle`, `suspect` and `stalled`; only the `stalled` series carries a `cause` (`local`, `runtime`, `probation`). The state last decided, so read it beside `kimmy_task_progress_age_seconds{task="yield_evaluator"}`. On the OTLP bridge, `kimmy.owner.class_state.<class>.<state>` and `.stalled.<cause>` ([ADR-213](decisions.md)) |
