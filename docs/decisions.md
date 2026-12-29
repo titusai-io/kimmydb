@@ -4324,9 +4324,13 @@ A request of more chunks gathers the keys of an index range again for each. At
 they are updated in 171 s, by one key of an index, which is not gathered, in
 179 s, and by a scan in 201 s: the time goes into the writes.
 
-The same bound ends the chunks of `$merge` and `$out`, in one place
-(`WriteTxn::ends_a_commit`). A bulk insert is one commit by its contract and
-holds what its body holds, which
+The same bound ends the chunks of a `$merge`, in one place
+(`WriteTxn::ends_a_commit`), for the documents that it replaces or merges. What
+a `$merge` or an `$out` inserts is not counted: the whole output is held
+already, within `aggregate.memory_limit_bytes`, 53 MB on a member of 1 GB. An
+`$out` of up to 1,000 documents into a collection that holds none therefore
+stays all or nothing, unless their index entries end the commit. A bulk insert
+is one commit by its contract and holds what its body holds, which
 [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) counts. The
 expiry of documents reads and deletes them one by one.
 

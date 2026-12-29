@@ -555,18 +555,18 @@ fn describe(stage: &Stage, per_input: bool, runs: Option<Runs>) -> Value {
             out["whenNotMatched"] = json!(if spec.insert_unmatched { "insert" } else { "discard" });
             out["runs"] = json!("write");
             "writes the pipeline's output into the target, matching each document to a stored \
-             one by `_id`, in chunks of storage.multi_chunk_docs, or fewer where the documents \
-             are large; not atomic, so a failure leaves the earlier chunks written. A plan \
-             writes nothing and creates nothing"
+             one by `_id`, in chunks of storage.multi_chunk_docs, or fewer where it replaces \
+             or merges large ones; not atomic, so a failure leaves the earlier chunks written. A \
+             plan writes nothing and creates nothing"
                 .into()
         }
         Stage::Out(target) => {
             out["into"] = target_json(target);
             out["runs"] = json!("write");
             "writes the pipeline's output into the target: inserts in chunks of \
-             storage.multi_chunk_docs, or fewer where the documents are large, when the target \
-             is new or empty, or stages into a hidden collection and swaps it atomically on each \
-             member when the target holds documents. A plan writes nothing and creates nothing"
+             storage.multi_chunk_docs when the target is new or empty, or stages into a hidden \
+             collection and swaps it atomically on each member when the target holds documents. \
+             A plan writes nothing and creates nothing"
                 .into()
         }
         Stage::Lookup { from, as_field, join } => {
@@ -1462,7 +1462,7 @@ mod tests {
         pin(
             json!([{"$sample": {"size": 4}}, {"$out": "o"}]),
             json!({"strategy": "collectionScan", "index": null, "indexFieldsUsed": 0, "stages": 0, "streams": true, "holds": "no document of the source: each is passed to the first stage as it is read; what a stage that blocks keeps, and the answer, are held to the memory limit"}),
-            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; what it keeps is held to the memory limit; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("writes the pipeline's output into the target: inserts in chunks of storage.multi_chunk_docs, or fewer where the documents are large, when the target is new or empty, or stages into a hidden collection and swaps it atomically on each member when the target holds documents. A plan writes nothing and creates nothing; {BLOCKS}")}]),
+            json!([{"stage": "$sample", "runs": "inMemory", "size": 4, "hold": "state", "state": "reservoir", "detail": "keeps this many documents chosen at random, in a random order; what it keeps is held to the memory limit; holds a state, not its input: a reservoir of 4 documents, the size of the sample"}, {"stage": "$out", "runs": "write", "into": "o", "hold": "blocks", "detail": format!("writes the pipeline's output into the target: inserts in chunks of storage.multi_chunk_docs when the target is new or empty, or stages into a hidden collection and swaps it atomically on each member when the target holds documents. A plan writes nothing and creates nothing; {BLOCKS}")}]),
         );
         // a window that takes nothing reads nothing.
         pin(

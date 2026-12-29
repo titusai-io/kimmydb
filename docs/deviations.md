@@ -751,7 +751,7 @@ from other systems' version of the stage:
   and `let` are `400`s** naming what is refused. The two `fail` modes are checks that
   cannot hold across members, which can each accept the write the other would have
   failed on; the pipeline form and `let` are not built.
-- **`$merge`, and an `$out` into a collection that holds no document, write in chunks of `storage.multi_chunk_docs`, or fewer documents where they are large, and are not atomic.** A failure
+- **`$merge`, and an `$out` into a collection that holds no document, write in chunks of `storage.multi_chunk_docs`, or fewer documents where a `$merge` replaces or merges large ones, and are not atomic.** A failure
   leaves the earlier chunks written and replicating, and is `partially_applied` with
   the counts that landed. Elsewhere a failed `$out` leaves the target as it was. An `$out` into a collection that holds documents replaces it and is atomic on each member, and its target is compared when it binds, as the entry on a replacing `$out` says.
 - **A `$merge`, and an `$out` into a collection that holds no document, may not write a collection the pipeline reads**, `400`. Elsewhere a `$merge`

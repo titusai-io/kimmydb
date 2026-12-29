@@ -1106,7 +1106,7 @@ line of the request's memory limit and the node's pool: `limitBytes`
 ([ADR-255](decisions.md), [Aggregation](aggregation.md#merge)). It answers
 `{"documents": [], "count": 0, "merge": {"matched", "inserted", "replaced", "merged",
 "kept", "discarded", "commits"}}` (`"out": {"inserted", "commits"}` for `$out`), in
-chunks of `storage.multi_chunk_docs`, or fewer documents where they are large, and **not atomically**: a failure in a later chunk
+chunks of `storage.multi_chunk_docs`, or fewer documents where a `$merge` replaces or merges large ones, and **not atomically**: a failure in a later chunk
 is `500 partially_applied` with the counts that landed, and the earlier chunks stand.
 `explain: true` on it plans and writes nothing.
 

@@ -12,7 +12,7 @@
 //! # Chunks, and what a failure leaves
 //!
 //! The documents are written in transactions of at most
-//! [`Engine::multi_chunk_docs`], or fewer where these or their index entries are large
+//! [`Engine::multi_chunk_docs`], or fewer where those that change a stored one, or the index entries, are large
 //! ([`crate::engine::WriteTxn::ends_a_commit`]), the way a `multi` update is: a failure aborts
 //! the chunk it is in and leaves the earlier ones committed, published and
 //! replicating. Once one chunk has committed the request goes on waiting for

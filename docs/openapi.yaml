@@ -1786,7 +1786,7 @@ paths:
         write a collection it reads (`400`), except that a `$out` that replaces a
         populated target may read it. A `$merge`, and a `$out` into a target that
         holds no document, write in chunks of `storage.multi_chunk_docs`, or fewer
-        documents where they are large, and the
+        documents where a `$merge` replaces or merges large ones, and the
         write is **not atomic**: a failure in a later chunk leaves the earlier ones
         written and answers `500 partially_applied` with the counts that landed
         under `applied`. A `$out` into a target that holds documents (as this
