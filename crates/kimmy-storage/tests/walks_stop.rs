@@ -866,6 +866,11 @@ const BOUNDED_READS: &[(&str, &str)] = &[
          committed (B3 design 5)",
     ),
     (
+        "modify::last_doc_key",
+        "one row: the last key of the collection, in the first chunk of a filtered write that has \
+         more than one (ADR-086)",
+    ),
+    (
         "modify::scan_until",
         "inside a filtered write's transaction (find_and_modify, update and delete when no index \
          serves the filter, and a multikey range's fallback, in every chunk): close_writes \
