@@ -5049,7 +5049,24 @@ mod tests {
     #[test]
     fn a_window_ends_by_its_bytes_two_stamps_above_where_it_began() {
         let (engine, coll, _dir) = setup();
-        engine.insert_many(&coll, (0..7).map(|id| doc! { "_id": id }).collect()).unwrap();
+        // Stamps that follow each other, which those of a batch do only within one millisecond.
+        let all: Vec<Hlc> =
+            std::iter::successors(Some(Hlc::new(crate::physical_now_ms(), 0)), |at| {
+                Some(at.successor())
+            })
+            .take(7)
+            .collect();
+        for (id, hlc) in (0i64..).zip(&all) {
+            let entry = OplogEntry {
+                stamp: Stamp::new(*hlc, NodeId::from_bytes([7; 16]), Epoch::ZERO),
+                kind: OpKind::Insert,
+                collection: coll.id,
+                doc_id: Some(kimmy_core::DocId::Int64(id)),
+                body: Some(bson::serialize_to_vec(&doc! { "_id": id }).unwrap()),
+                meta: None,
+            };
+            assert!(engine.apply_remote(&coll, &entry).unwrap(), "premise: applied");
+        }
         let read = |from: Hlc, room: WindowRoom| {
             let scope = WalkScope::Background;
             let dropped = |entry: &OplogEntry| !entry.kind.is_document();
@@ -5057,9 +5074,8 @@ mod tests {
                 .entries_for_delivery_passing(from, room, scope, |_| false, dropped, |_| true)
                 .unwrap()
         };
-        let all: Vec<Hlc> =
-            read(Hlc::ZERO, 100.into()).entries.iter().map(|e| e.stamp.hlc).collect();
-        assert!(all.windows(2).all(|two| two[1] == two[0].successor()), "premise: {all:?}");
+        let logged = read(Hlc::ZERO, 100.into()).entries;
+        assert_eq!(logged.iter().map(|e| e.stamp.hlc).collect::<Vec<_>>(), all, "premise");
         for (nth, from) in all.iter().enumerate() {
             let window = read(*from, WindowRoom { entries: 100, bytes: 1 });
             assert_eq!(window.entries.len(), 3.min(all.len() - nth), "{nth}");
