@@ -5076,7 +5076,7 @@ components:
             (ADR-321). It names the nodes it waits for. A node that is gone for
             good counts until its last write is as old as the join retention
             if it is `never_met`, and else until the answering node is started
-            again without it: see operations.md, "Documents that are made and
+            again without it, and then as `never_met`: see operations.md, "Documents that are made and
             deleted over and over".
           required: [nodes, unnamed]
           properties:

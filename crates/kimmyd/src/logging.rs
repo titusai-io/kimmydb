@@ -1820,6 +1820,41 @@ impl TelemetryGuard {
             |s| u64::from(s.ownership.catching_up == kimmy_cluster::catchup::slot_of("halted"))
         );
         observe!(
+            u64_observable_gauge,
+            "kimmy.spent_lives_waits_for.older_build",
+            "{node}",
+            "Members of a build before 0.76.0 that this member waits for before it drops spent lives (ADR-321).",
+            |s| s.ownership.spent_lives_waits[0]
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.spent_lives_waits_for.knows_older_build",
+            "{node}",
+            "Members that said last that they know one of a build before 0.76.0, which this member waits for before it drops spent lives (ADR-321).",
+            |s| s.ownership.spent_lives_waits[1]
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.spent_lives_waits_for.not_heard",
+            "{node}",
+            "Members that have not said yet what they can or hold, which this member waits for before it drops spent lives (ADR-321).",
+            |s| s.ownership.spent_lives_waits[2]
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.spent_lives_waits_for.never_met",
+            "{node}",
+            "Nodes that wrote within the join retention and that this process does not know, which this member waits for before it drops spent lives (ADR-321).",
+            |s| s.ownership.spent_lives_waits[3]
+        );
+        observe!(
+            u64_observable_gauge,
+            "kimmy.spent_lives_waits_for.unnamed",
+            "1",
+            "1 while this member keeps spent lives (ADR-321) because of a node that there may be and that it cannot name.",
+            |s| s.ownership.spent_lives_waits[4]
+        );
+        observe!(
             u64_observable_counter,
             "kimmy.sync.failures",
             "{round}",
@@ -4081,6 +4116,17 @@ mod tests {
                 call.contains(&format!("slot_of(\"{state}\")")),
                 "{name} does not read the slot of `{state}`: {call}"
             );
+        }
+    }
+
+    #[test]
+    fn each_instrument_of_whom_the_spent_lives_wait_for_reads_the_slot_of_its_own_reason() {
+        let reasons = kimmy_cluster::WaitsFor::ALL.map(kimmy_cluster::WaitsFor::label);
+        for (slot, reason) in reasons.into_iter().chain(["unnamed"]).enumerate() {
+            let name = format!("kimmy.spent_lives_waits_for.{reason}");
+            let call = instrument_call(&name);
+            let want = format!("|s|s.ownership.spent_lives_waits[{slot}]");
+            assert!(call.ends_with(&want), "{name} does not read slot {slot}: {call}");
         }
     }
 
