@@ -270,7 +270,7 @@ impl PageMemory {
         room: kimmy_query::budget::Lease,
         client: Option<std::net::SocketAddr>,
     ) -> axum::body::Body {
-        axum::body::Body::new(self.unread.send(body, room, client))
+        axum::body::Body::new(self.unread.send(body.in_copies(), room, client))
     }
 
     /// How many pages lost their room because their clients did not read them.
@@ -552,19 +552,21 @@ pub const ANSWER_CHUNK_BYTES: usize = 64 * 1024;
 /// being sent counts against the node's pool, and is given back when the body ends, when
 /// the response is dropped unsent, and when the client disconnects (hyper drops the body).
 ///
-/// The answer is handed over in pieces of [`ANSWER_CHUNK_BYTES`], and the hold goes back
-/// only when the last piece has been taken. A piece of a longer buffer is copied, or hyper
-/// would keep the whole of that for as long as it has the piece. A body yielded whole would
-/// be taken by hyper at the first poll, and the hold would go back while the bytes still sat
-/// in hyper's write queue; hyper polls the next piece only when its write buffer has room,
-/// that is when the socket has taken the ones before. What is left uncounted at the end is
-/// what hyper holds then: its write buffer (400 KiB by default) and the last piece.
+/// The answer is handed over in pieces of [`ANSWER_CHUNK_BYTES`], slices of the one
+/// buffer (nothing is copied, except [`Self::in_copies`]), and the hold goes back only when
+/// the last piece has been taken. A body yielded whole would be taken by hyper at the first
+/// poll, and the hold would go back while the bytes still sat in hyper's write queue; hyper
+/// polls the next piece only when its write buffer has room, that is when the socket has
+/// taken the ones before. What is left uncounted at the end is what hyper holds then: its
+/// write buffer (400 KiB by default) and the last piece.
 #[derive(Debug)]
 pub(crate) struct HeldBody<H> {
     /// What is left to hand over, front first.
     chunks: VecDeque<Bytes>,
     /// Its length, kept so the size hint is exact without a walk.
     left: usize,
+    /// Whether a piece of a longer chunk is a copy.
+    copies: bool,
     /// Whether the front is what is left of a longer chunk.
     cut: bool,
     hold: Option<H>,
@@ -577,15 +579,23 @@ impl<H> HeldBody<H> {
     }
 
     /// `chunks`, in order, as a response body that keeps `hold` until it is done with. Each
-    /// is handed to hyper as it is, and one over [`ANSWER_CHUNK_BYTES`] in copies of that size.
+    /// is handed to hyper as it is (a chunk over [`ANSWER_CHUNK_BYTES`] is cut into slices of
+    /// that size): nothing is concatenated or copied.
     pub(crate) fn from_chunks(chunks: Vec<Bytes>, hold: H) -> Self {
         let left = chunks.iter().map(Bytes::len).sum();
         Self {
             chunks: chunks.into_iter().filter(|c| !c.is_empty()).collect(),
             left,
+            copies: false,
             cut: false,
             hold: Some(hold),
         }
+    }
+
+    /// The same with copies for the pieces of a longer chunk. Hyper keeps the whole of that for as
+    /// long as it has a slice of it, and here it is to be gone when this is dropped.
+    fn in_copies(self) -> Self {
+        Self { copies: true, ..self }
     }
 }
 
@@ -610,7 +620,7 @@ impl<H: Unpin> HttpBody for HeldBody<H> {
             front.split_to(ANSWER_CHUNK_BYTES)
         };
         let of_a_longer = std::mem::replace(&mut this.cut, !whole) || !whole;
-        let piece = if of_a_longer { Bytes::copy_from_slice(&piece) } else { piece };
+        let piece = if this.copies && of_a_longer { Bytes::copy_from_slice(&piece) } else { piece };
         this.left -= piece.len();
         Poll::Ready(Some(Ok(Frame::data(piece))))
     }
