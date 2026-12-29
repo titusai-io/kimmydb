@@ -613,6 +613,9 @@ impl Writer {
                 join_into(std::mem::take(&mut self.state), &MergeState::default(), &self.opts);
             self.state = s;
         }
+        if self.opts.drops_spent_lives() {
+            self.state.drop_spent_lives(&self.opts);
+        }
         Written { stamp: st, record }
     }
 

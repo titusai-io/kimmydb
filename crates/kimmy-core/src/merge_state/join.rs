@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::counter::Num;
 use super::loss_cut::{cap_losses, cut_fields, cut_value, within_cut};
 use super::ord::ord_join;
+use super::spent::dropped_by_a_side;
 use super::state::{LifeKind, MergeState, Reg, Slot, Vv, cov, sub_ret};
 use super::types::{
     LossKey, LossKind, LossValue, MAX_LOSS_CAP, MAX_LOSS_CUT, MIN_LOSS_CAP, MIN_LOSS_CUT, MStamp,
@@ -59,6 +60,17 @@ pub struct JoinOptions {
     loss_cap: usize,
     /// The cut: the most bytes of its compact encoding that a record's value keeps (see [`super::loss_cut`]).
     loss_cut: usize,
+    /// Whether a writer drops the spent lives of its state and a join follows it (ADR-321, [`super::spent`]).
+    spent_lives: bool,
+    /// Spent lives mutant: a dead life goes though the state holds no delete that kills it.
+    #[cfg(any(test, feature = "merge-mutants"))]
+    spent_without_delete: bool,
+    /// Spent lives mutant: a dead life goes before the document is made again.
+    #[cfg(any(test, feature = "merge-mutants"))]
+    spent_without_remake: bool,
+    /// Spent lives mutant: a join drops a life that the side without it has not seen.
+    #[cfg(any(test, feature = "merge-mutants"))]
+    spent_follow_unseen: bool,
     /// V3M1: filter by the JOINED horizon before the union.
     #[cfg(any(test, feature = "merge-mutants"))]
     horizon_first: bool,
@@ -236,6 +248,13 @@ impl Default for JoinOptions {
             int_bound: i64::MAX,
             loss_cap: MAX_LOSS_CAP,
             loss_cut: MAX_LOSS_CUT,
+            spent_lives: false,
+            #[cfg(any(test, feature = "merge-mutants"))]
+            spent_without_delete: false,
+            #[cfg(any(test, feature = "merge-mutants"))]
+            spent_without_remake: false,
+            #[cfg(any(test, feature = "merge-mutants"))]
+            spent_follow_unseen: false,
             #[cfg(any(test, feature = "merge-mutants"))]
             horizon_first: true,
             #[cfg(any(test, feature = "merge-mutants"))]
@@ -385,6 +404,18 @@ impl JoinOptions {
         Self { loss_cap: cap, loss_cut: cut, ..self }
     }
 
+    /// These options with the spent lives dropped, or kept (ADR-321). Kept is the default, and what every release
+    /// before 0.76.0 does.
+    #[must_use]
+    pub fn with_spent_lives_dropped(self, spent_lives: bool) -> Self {
+        Self { spent_lives, ..self }
+    }
+
+    /// Whether spent lives are dropped.
+    pub fn drops_spent_lives(&self) -> bool {
+        self.spent_lives
+    }
+
     /// `K`, the most loss records a document keeps.
     pub fn loss_cap(&self) -> usize {
         self.loss_cap
@@ -455,6 +486,9 @@ impl JoinOptions {
     switch!(ord_no_first, set_ord_no_first, false);
     switch!(ord_replace_without_reset, set_ord_replace_without_reset, false);
     switch!(ord_reorder_is_noop, set_ord_reorder_is_noop, false);
+    switch!(spent_without_delete, set_spent_without_delete, false);
+    switch!(spent_without_remake, set_spent_without_remake, false);
+    switch!(spent_follow_unseen, set_spent_follow_unseen, false);
 }
 
 /// The model's `_prefilter` of one state, in place: drop deletes and dead lives older than `h`.
@@ -602,6 +636,7 @@ pub(super) fn join_into_counted(
     // set, and the deletes older than it from its deletes. Nothing else of it is filtered.
     let t_gone = |l: &MStamp| hf && l.hlc < h0 && t.dead.contains(l);
     let t_kept = |h: Hlc| !hf || h >= h0;
+    let spent = if o.drops_spent_lives() { dropped_by_a_side(&out, t, o) } else { Vec::new() };
 
     // Union. `ok` is evaluated against the dead set of the moment, as in the model.
     for (l, v) in &t.lives {
@@ -941,6 +976,11 @@ pub(super) fn join_into_counted(
         out.lives.remove(&l);
     }
     out.dead.retain(|l| l.hlc >= h);
+    for l in spent {
+        if out.dead.remove(&l) {
+            out.lives.remove(&l);
+        }
+    }
     // The records: those of `s` (which `out` still holds) and then `t`'s and the new ones, newest
     // horizon only; the first to name a key keeps it. A record the join makes is cut to the collection's cut as it is
     // made; one that comes in from `t` must already fit it (it is refused, not cut again). Then the cap: the `K`
