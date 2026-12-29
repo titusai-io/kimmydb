@@ -311,6 +311,102 @@ impl crate::ModifySpec for SpecUpsert {
     }
 }
 
+/// An upsert of 1,500 fields with long names, whose creation takes long to make.
+struct Wide {
+    matches: bool,
+    /// How often its effects were asked for.
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Wide {
+    fn new(matches: bool) -> Self {
+        Self { matches, asked: Default::default() }
+    }
+    fn names() -> impl Iterator<Item = String> {
+        (0..1500).map(|i| format!("a-field-with-a-long-name-of-some-fifty-bytes-{i:05}"))
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::ModifySpec for Wide {
+    fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+        Ok(self.matches)
+    }
+    fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, doc: &Document) -> Result<Option<Document>, String> {
+        Ok(Some(doc.clone()))
+    }
+    fn effects(&self, _: &Document) -> Option<Result<kimmy_core::effects::Effects, String>> {
+        Some(Ok(kimmy_core::effects::Effects::new()))
+    }
+    fn upsert(&self) -> Option<Result<Document, String>> {
+        let fields = Self::names().map(|name| (name, bson::Bson::from(1)));
+        Some(Ok(fields.chain([("_id".to_string(), bson::Bson::from(9_i64))]).collect()))
+    }
+    fn upsert_effects(
+        &self,
+        _: &Document,
+    ) -> Option<Result<kimmy_core::effects::UpsertEffects, String>> {
+        use kimmy_core::merge_state::{Path, Value};
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let set = Self::names().map(|name| (Path::flat(&name).unwrap(), Value::Int32(1)));
+        Some(Ok(kimmy_core::effects::UpsertEffects { set: set.collect(), ..Default::default() }))
+    }
+}
+
+/// The creation of a wide upsert is made while somebody else has the writer, once, and is what is
+/// written: the same record as one made in the write. Where its document stands none is made, and
+/// over a deleted one it is made again, with the delete in it.
+#[test]
+fn a_wide_upsert_is_made_before_it_has_the_writer() {
+    use crate::field_write::{CREATIONS_MADE, FieldWriter, upsert};
+    use crate::{Candidates, ModifySpec};
+    let (e, _d) = open();
+    let (f, _) = pair(&e);
+    let made = |spec: &Wide, at: &Candidates| {
+        let before = CREATIONS_MADE.get();
+        let out = e.find_and_modify(&f, at, spec).unwrap();
+        (out.matched, out.upserted.is_some(), CREATIONS_MADE.get() - before)
+    };
+    let record = || crate::codec::decode_doc_record_with_meta(&raw(&e, &f, 9).unwrap()).unwrap();
+
+    let spec = Wide::new(false);
+    std::thread::scope(|scope| {
+        let held = e.hold_writer(crate::engine::WriterHolder::Write);
+        let writes = scope.spawn(|| made(&spec, &Candidates::Scan));
+        let from = std::time::Instant::now();
+        while spec.asked() == 0 {
+            assert!(from.elapsed().as_secs() < 30, "it waits for the writer to make its creation");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(held);
+        assert_eq!(writes.join().unwrap(), (false, true, 1));
+    });
+    assert_eq!(spec.asked(), 1);
+    let stored = record();
+    let writer: FieldWriter = e.field_writer(&f).unwrap();
+    let doc = e.identified(spec.upsert().unwrap().unwrap()).unwrap().1;
+    let effects = spec.upsert_effects(&doc).unwrap().unwrap();
+    let image = upsert(writer, None, &effects, &doc, &mut || stored.stamp).unwrap().unwrap();
+    assert_eq!((stored.body, stored.meta), (image.body, Some(image.meta)));
+
+    let key = Candidates::Keys(vec![crate::docs::doc_key(&DocId::Int64(9)).unwrap()]);
+    let spec = Wide::new(true);
+    assert_eq!(made(&spec, &key), (true, false, 0));
+    assert_eq!(spec.asked(), 0);
+
+    e.delete(&f, &DocId::Int64(9)).unwrap();
+    let spec = Wide::new(false);
+    assert_eq!(made(&spec, &key), (false, true, 2));
+    let state = MergeState::decode_compact(record().meta.as_deref().unwrap()).unwrap();
+    assert!(!state.deletes.is_empty());
+    assert_eq!(e.get(&f, &DocId::Int64(9)).unwrap().unwrap().len(), 1501);
+}
+
 #[test]
 fn an_upsert_into_a_field_collection_is_created_through_the_typed_entry_with_one_record_and_one_entry()
  {

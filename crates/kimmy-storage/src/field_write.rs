@@ -59,7 +59,7 @@ pub(crate) const DEFAULT_JOIN_RETENTION_MS: u64 =
 /// Who writes, and under which join retention `R`: the collection's, fixed at its creation, replicated with
 /// it and immutable, so that every member computes the same horizon `H = max(vv) - R`. Never read from a
 /// local setting after the creation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FieldWriter {
     pub writer: WriterId,
     pub retention_ms: u64,
@@ -617,17 +617,7 @@ impl DryRun {
     ) -> Result<(Stamp, Vec<u8>)> {
         let prior = match self.rest {
             Rest::Stamp { mut meta, places, top } => {
-                let stamp = mint();
-                let made = m_stamp(stamp);
-                if made.writer != writer.writer {
-                    let (writer, stamp) = (writer.writer, made.writer);
-                    return Err(stamp_error(StampError::OtherWriter { writer, stamp }));
-                }
-                if made.hlc <= top {
-                    return Err(stamp_error(StampError::NotAbove { top, stamp: made.hlc }));
-                }
-                places.put(made.hlc, &mut meta);
-                return Ok((stamp, meta));
+                return Ok((put_stamp(writer, &mut meta, &places, top, mint)?, meta));
             }
             Rest::All(Some(prior)) => prior,
             Rest::All(None) => load(meta)?,
@@ -649,20 +639,18 @@ impl DryRun {
 /// The path of every field of `doc`, in its order, a document-valued field before its members:
 /// the order `UpsertEffects::creation_list` asks for.
 fn post_image_order(doc: &Document) -> Vec<Path> {
-    fn walk(d: &Document, at: &mut Vec<String>, out: &mut Vec<Path>) {
+    fn walk(d: &Document, above: Option<&Path>, out: &mut Vec<Path>) {
         for (name, value) in d {
-            at.push(name.clone());
-            if let Ok(p) = Path::new(at.iter().cloned()) {
-                out.push(p);
-            }
+            // Below what is no path there is none either.
+            let Some(at) = Path::below(above, name) else { continue };
+            out.push(at.clone());
             if let bson::Bson::Document(inner) = value {
-                walk(inner, at, out);
+                walk(inner, Some(&at), out);
             }
-            at.pop();
         }
     }
     let mut out = Vec::new();
-    walk(doc, &mut Vec::new(), &mut out);
+    walk(doc, None, &mut out);
     out
 }
 
@@ -679,6 +667,98 @@ pub(crate) fn upsert(
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
     let writer = writer.into();
+    let Some((state, stamp)) = upserted(writer, prior, fx, doc, mint)? else { return Ok(None) };
+    let (alive, body) = rendered(&state, &writer.options())?;
+    let meta = state.encode_compact();
+    writer.admitted(&meta, &body)?;
+    Ok(Some(Image { meta, body, alive, stamp, hash: None }))
+}
+
+/// A creation that is made but for its stamp, as a [`DryRun`] is: a refusal has minted nothing, and
+/// the state is not made a second time to be written.
+pub(crate) struct Creation {
+    meta: Vec<u8>,
+    places: StampPlaces,
+    body: Vec<u8>,
+    alive: bool,
+}
+
+/// The dry run of [`upsert`]. `None` where the creation has to be made again to be written: over
+/// a stored state, whose deletes are ended by how old they are, and with the two stamps
+/// of one that increments beside its cells.
+pub(crate) fn dry_upsert(
+    writer: FieldWriter,
+    prior: Option<MergeState>,
+    fx: &UpsertEffects,
+    doc: &Document,
+) -> Result<Option<Creation>> {
+    #[cfg(test)]
+    CREATIONS_MADE.with(|n| n.set(n.get() + 1));
+    let over_nothing = prior.is_none();
+    let mut probe = provisional(writer.writer, prior.as_ref());
+    let mut minted = 0;
+    let mut mint = || {
+        minted += 1;
+        probe.hlc.wall_ms += 1;
+        probe
+    };
+    let made = upserted(writer, prior, fx, doc, &mut mint)?;
+    let Some((state, Some(stamp))) = made else { return Ok(None) };
+    let (alive, body) = rendered(&state, &writer.options())?;
+    let (meta, places) = state.encode_to_stamp(stamp.hlc);
+    writer.admitted(&meta, &body)?;
+    Ok((over_nothing && minted == 1).then_some(Creation { meta, places, body, alive }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many creations of an upsert this thread has made.
+    pub(crate) static CREATIONS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Creation {
+    /// What is stored, with the stamp that `mint` gives.
+    pub(crate) fn finish(
+        self,
+        writer: FieldWriter,
+        mint: &mut dyn FnMut() -> Stamp,
+    ) -> Result<Image> {
+        let Self { mut meta, places, body, alive } = self;
+        let stamp = put_stamp(writer, &mut meta, &places, Hlc::ZERO, mint)?;
+        Ok(Image { meta, body, alive, stamp: Some(stamp), hash: None })
+    }
+}
+
+/// Mint the stamp of a write and put it into the state the write leaves, whose newest write until
+/// then is `top`.
+fn put_stamp(
+    writer: FieldWriter,
+    meta: &mut [u8],
+    places: &StampPlaces,
+    top: Hlc,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Stamp> {
+    let stamp = mint();
+    let made = m_stamp(stamp);
+    if made.writer != writer.writer {
+        let (writer, stamp) = (writer.writer, made.writer);
+        return Err(stamp_error(StampError::OtherWriter { writer, stamp }));
+    }
+    if made.hlc <= top {
+        return Err(stamp_error(StampError::NotAbove { top, stamp: made.hlc }));
+    }
+    places.put(made.hlc, meta);
+    Ok(stamp)
+}
+
+/// The state that [`upsert`] leaves, with the later of its stamps.
+fn upserted(
+    writer: FieldWriter,
+    prior: Option<MergeState>,
+    fx: &UpsertEffects,
+    doc: &Document,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<(MergeState, Option<Stamp>)>> {
     writer.admit_paths(doc)?;
     let order = post_image_order(doc);
     // The effects never name `_id` (it is the upsert's key, the engine's); the document's own
@@ -690,8 +770,8 @@ pub(crate) fn upsert(
         cells.insert(0, CreationCell { path, value, tag: CellTag::Plain });
     }
     let mut refusal = None;
-    let image =
-        write(writer, prior, mint, |w, stamp| match w.upsert_create_stamped(&cells, stamp) {
+    let left =
+        change(writer, prior, mint, |w, stamp| match w.upsert_create_stamped(&cells, stamp) {
             Ok((created, _)) => Ok(Some(created)),
             Err(UpdateError::Refused(r)) => {
                 refusal = Some(r);
@@ -699,13 +779,10 @@ pub(crate) fn upsert(
             }
             Err(UpdateError::Stamp(e)) => Err(e),
         })?;
-    if let Some(r) = refusal {
-        return Err(update_refused(r));
+    match refusal {
+        Some(r) => Err(update_refused(r)),
+        None => Ok(left),
     }
-    if let Some(image) = &image {
-        writer.admitted(&image.meta, &image.body)?;
-    }
-    Ok(image)
 }
 
 /// A delete: the state keeps the delete and its context, so the record is a tombstone that
@@ -1052,5 +1129,108 @@ mod tests {
         }
         let seen = [stamped, copied, decoded, unchanged, refused];
         assert!(seen.iter().all(|n| *n > 20), "premise: {seen:?}");
+    }
+
+    /// 4,000 upserts of random filters and updates give, byte for byte, the documents and the merge
+    /// states that 0.76.0 gave for them, and one that is made before its stamp is minted gives those
+    /// too.
+    #[test]
+    fn an_upsert_leaves_the_document_and_the_state_that_it_always_left() {
+        use bson::{Bson, doc};
+        use std::hash::Hasher;
+
+        let writer = FieldWriter::from(wid(1));
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let names = ["a", "b", "aa", "a1", "é", "0", "a-rather-long-name"];
+        let (mut digest, mut made, mut once, mut refused) = (Fnv(0xcbf2_9ce4_8422_2325), 0, 0, 0);
+        for round in 0..4000 {
+            let path = |below: &mut dyn FnMut(u64) -> u64| {
+                if below(40) == 0 {
+                    let name = names[below(3) as usize];
+                    return vec![name; 60 + below(39) as usize].join(".");
+                }
+                let levels = 1 + below(5);
+                let levels = (0..levels).map(|_| names[below(7) as usize]);
+                levels.collect::<Vec<_>>().join(".")
+            };
+            let value = |below: &mut dyn FnMut(u64) -> u64| match below(9) {
+                0 => Bson::from(doc! { "x": below(9) as i32, "a": { "z": below(9) as i64 } }),
+                1 => Bson::from(vec![Bson::from(1), Bson::from(doc! { "a": 1 })]),
+                2 => Bson::Null,
+                3 => Bson::from(doc! {}),
+                4 => Bson::Decimal128("1.50".parse().unwrap()),
+                5 => Bson::from(0.5),
+                6 => Bson::from(below(1 << 40) as i64),
+                _ => Bson::from(format!("text {}", below(50))),
+            };
+            let mut filter = doc! {};
+            for _ in 0..below(6) {
+                filter.insert(path(&mut below), doc! { "$eq": value(&mut below) });
+            }
+            let mut update = doc! {};
+            for op in ["$set", "$setOnInsert", "$inc", "$unset", "$push"] {
+                if below(3) != 0 {
+                    continue;
+                }
+                let mut fields = doc! {};
+                for _ in 0..1 + below(4) {
+                    let by = if op == "$inc" { Bson::from(2) } else { value(&mut below) };
+                    fields.insert(path(&mut below), by);
+                }
+                update.insert(op, fields);
+            }
+            let parsed = kimmy_query::filter::parse(&filter).unwrap();
+            let Ok(update) = kimmy_query::update::parse(&update) else { continue };
+            let Ok(kimmy_query::update_effects::UpsertPlan::Effects { effects, post_image }) =
+                kimmy_query::update_effects::plan_upsert(&update, &parsed, 7)
+            else {
+                refused += 1;
+                continue;
+            };
+            let mut doc = doc! { "_id": round };
+            doc.extend(post_image);
+            let mut clock = Clock::new(wid(1));
+            match upsert(writer, None, &effects, &doc, &mut || clock.mint()) {
+                Err(_) => refused += 1,
+                Ok(image) => {
+                    let image = image.expect("a creation over nothing writes");
+                    digest.write(&image.meta);
+                    digest.write(&image.body);
+                    made += 1;
+                    let mut again = Clock::new(wid(1));
+                    match dry_upsert(writer, None, &effects, &doc).unwrap() {
+                        Some(dry) => {
+                            assert_eq!(clock.calls, 1);
+                            let ready = dry.finish(writer, &mut || again.mint()).unwrap();
+                            assert_eq!(ready, image, "{filter} {doc}");
+                            once += 1;
+                        }
+                        None => assert_eq!(clock.calls, 2, "{filter} {doc}"),
+                    }
+                }
+            }
+        }
+        assert!(once > 1000 && made - once > 100 && refused > 100, "{made} {once} {refused}");
+        assert_eq!((made, digest.finish()), (1591, 18_138_717_915_483_892_878));
+    }
+
+    /// FNV-1a, for a digest that is the same in every build.
+    struct Fnv(u64);
+
+    impl std::hash::Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for b in bytes {
+                self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
     }
 }

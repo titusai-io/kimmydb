@@ -7,7 +7,9 @@ use super::codec::DecodeError;
 use super::counter::{Kind, Num};
 use super::join::JoinOptions;
 use super::ord::{FieldOrd, OrdAt};
-use super::types::{Epoch, InvalidValue, LossKey, LossValue, MStamp, Path, Value, WriterId};
+use super::types::{
+    Epoch, InvalidValue, Joined, LossKey, LossValue, MStamp, Path, Value, WriterId,
+};
 use crate::hlc::Hlc;
 use crate::ids::NodeId;
 
@@ -1291,7 +1293,7 @@ impl MergeState {
         let mut all: Vec<&Path> = idx.keys().copied().chain(above.iter()).collect();
         all.sort_unstable();
         // the children of a path, by its key
-        let mut kids: BTreeMap<&[u8], Vec<&Path>> = BTreeMap::new();
+        let mut kids: BTreeMap<Joined<'_>, Vec<&Path>> = BTreeMap::new();
         let mut tops = Vec::new();
         for p in all {
             match p.joined_above() {
@@ -1409,7 +1411,7 @@ struct Tree<'a> {
     al: &'a BTreeSet<MStamp>,
     o: &'a JoinOptions,
     idx: &'a BTreeMap<&'a Path, PathCells<'a>>,
-    kids: &'a BTreeMap<&'a [u8], Vec<&'a Path>>,
+    kids: &'a BTreeMap<Joined<'a>, Vec<&'a Path>>,
 }
 
 impl<'a> Tree<'a> {
@@ -1417,7 +1419,7 @@ impl<'a> Tree<'a> {
     fn node(&self, q: &'a Path) -> Option<Node<'a>> {
         let ks: Vec<(&Path, Node)> = self
             .kids
-            .get(q.joined())
+            .get(&Joined(q.joined()))
             .into_iter()
             .flatten()
             .filter_map(|c| self.node(c).map(|n| (*c, n)))

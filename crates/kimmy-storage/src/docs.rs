@@ -408,6 +408,8 @@ pub(crate) enum InsertMode<'a> {
     Plain,
     /// Upsert creation with typed effects (`$inc`, `$setOnInsert`, etc.).
     Upsert(&'a kimmy_core::effects::UpsertEffects),
+    /// The same, made already but for its stamp.
+    Created(field_write::Creation),
     /// Fresh insert already validated in Phase 1 (`WriteCombiner`, ADR-295).
     PreparedFresh(kimmy_core::merge_state::PreparedFreshInsert<'a>),
     /// Fresh insert pre-serialized off-lock as a patchable compact template (ADR-299).
@@ -1199,38 +1201,37 @@ impl Engine {
         coll: &CollectionMeta,
         doc: Document,
     ) -> Result<(DocId, OplogEntry)> {
-        self.insert_created_in_txn(txn, coll, doc, None)
+        self.insert_created_in_txn(txn, coll, doc, None, None)
     }
 
     /// [`Self::insert_in_txn`] for the document an upsert creates: for a field collection the
     /// creation is written through the writer's typed creation entry (`creation`), so its
-    /// increments are counters; a document collection ignores it.
+    /// increments are counters; a document collection ignores it. `made` is that creation if it was made before, and
+    /// the writer that it was made as: it is written if there is nothing below it, and made here if not.
     pub(crate) fn insert_created_in_txn(
         &self,
         txn: &WriteTxn<'_>,
         coll: &CollectionMeta,
         doc: Document,
         creation: Option<&kimmy_core::effects::UpsertEffects>,
+        made: Option<(field_write::FieldWriter, field_write::Creation)>,
     ) -> Result<(DocId, OplogEntry)> {
         let mut tables = BulkWriteTables::open_for_write(txn)?;
         let (doc, checked) = self.check_unfiled(&tables, coll, doc, None)?;
         // What the merge state can refuse is refused before the indexes are touched, so a refusal
         // leaves nothing behind in the transaction (ADR-301).
+        let mut created = None;
         if coll.merge_policy == MergePolicy::Field {
             let writer = self.field_writer(coll)?;
             let prior_meta = checked.prior_meta.as_deref();
+            let made = made.filter(|(by, _)| *by == writer && prior_meta.is_none());
             match creation {
+                Some(_) if made.is_some() => created = made.map(|(_, made)| made),
                 Some(effects) => {
                     let before = Before { state: prior_meta.unwrap_or_default(), ..Before::NONE };
                     self.make_room(writer.admit_memory(before, &doc, checked.body.len())?)?;
                     let prior = prior_meta.map(|m| field_write::load(Some(m))).transpose()?;
-                    let mut probe = field_write::provisional(writer.writer, prior.as_ref());
-                    // The creation takes a stamp, and the increments beside it a later one.
-                    let mut mint = || {
-                        probe.hlc.wall_ms += 1;
-                        probe
-                    };
-                    field_write::upsert(writer, prior, effects, &doc, &mut mint)?;
+                    created = field_write::dry_upsert(writer, prior, effects, &doc)?;
                 }
                 None => {
                     self.validate_insert(writer, prior_meta, &doc, checked.body.len())?;
@@ -1238,9 +1239,10 @@ impl Engine {
             }
         }
         tables.maintain_indexes_for_insert(self, txn, coll, &doc, &checked.key)?;
-        let mode = match creation {
-            Some(effects) => InsertMode::Upsert(effects),
-            None => InsertMode::Plain,
+        let mode = match (created, creation) {
+            (Some(created), _) => InsertMode::Created(created),
+            (None, Some(effects)) => InsertMode::Upsert(effects),
+            (None, None) => InsertMode::Plain,
         };
         let (id, entry, _) = self.write_insert(txn, &mut tables, coll, &doc, checked, mode)?;
         tables.finish(txn)?;
@@ -1283,14 +1285,8 @@ impl Engine {
         Ok((doc, checked))
     }
 
-    /// [`Self::check_insert`] up to the indexes: it changes nothing.
-    fn check_unfiled(
-        &self,
-        tables: &BulkWriteTables<'_>,
-        coll: &CollectionMeta,
-        doc: Document,
-        seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
-    ) -> Result<(Document, CheckedInsert)> {
+    /// `doc` as it is inserted: with an `_id`, which is given one if it has none, and that first.
+    pub(crate) fn identified(&self, doc: Document) -> Result<(DocId, Document)> {
         // The value the client wrote is kept as written, so an `Int32` id
         // stays an `Int32` rather than passing through `DocId` and back.
         let (id, id_value) = match doc.get(ID_FIELD) {
@@ -1305,8 +1301,18 @@ impl Engine {
         if self.caps_apply() {
             kimmy_core::limits::check_id(&id)?;
         }
-        let doc = with_id_first(doc, id_value);
+        Ok((id, with_id_first(doc, id_value)))
+    }
 
+    /// [`Self::check_insert`] up to the indexes: it changes nothing.
+    fn check_unfiled(
+        &self,
+        tables: &BulkWriteTables<'_>,
+        coll: &CollectionMeta,
+        doc: Document,
+        seen: Option<&mut std::collections::HashSet<Vec<u8>>>,
+    ) -> Result<(Document, CheckedInsert)> {
+        let (id, doc) = self.identified(doc)?;
         let key = doc_key(&id)?;
         let body = bson::serialize_to_vec(&doc)?;
         if self.caps_apply() {
@@ -1390,6 +1396,9 @@ impl Engine {
                         None => None,
                     };
                     field_write::upsert(writer, prior, creation, doc, &mut || self.next_stamp())?
+                }
+                (InsertMode::Created(created), _) => {
+                    Some(created.finish(writer, &mut || self.next_stamp())?)
                 }
                 (
                     InsertMode::Plain
@@ -1508,6 +1517,9 @@ impl Engine {
                         None => None,
                     };
                     field_write::upsert(writer, prior, creation, doc, &mut || self.next_stamp())?
+                }
+                (InsertMode::Created(created), _) => {
+                    Some(created.finish(writer, &mut || self.next_stamp())?)
                 }
                 (
                     InsertMode::Plain

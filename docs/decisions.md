@@ -35076,3 +35076,40 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 - A reader that is far behind on large documents makes more reads, a stream one for each 4 MiB, and a peer more windows, each in a transaction of its own.
 - The bound is on what is read ahead. A stream still has the event that it is sending, with its document, until the client has taken it.
 - A page of a snapshot is still up to 63 MiB, since it has been bounded by its bytes from the start.
+
+---
+
+## ADR-325 — An upsert of many fields is made before it has the writer
+
+**Status:** accepted, for 0.77.0. Follows [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), which makes the merge state of an insert before the writer's turn. Nothing changes in the store, in the protocol between members or in what a client is sent.
+
+**The problem.** In a collection with the merge policy `field`, an upsert that matches nothing and whose filter or update names 900 paths of 99 names creates a document of 89,100 fields. Everything it took was done in the turn of the one writer, 7 to 12 s, and every other write waited for it. Three things made it that long:
+
+- the ordered maps of a merge state compared some 100 million pairs of paths, most of which begin alike, and in the static build a comparison of bytes looks at one after another;
+- the creation was made twice: once to learn whether it is refused, before a stamp is minted, and once more with the stamp;
+- the walk that lists the fields of the new document made each path anew from all of its names.
+
+**Decision.**
+
+1. **Paths are compared eight bytes at a time**, and two that lie in one string by their lengths alone. The order is the one that it was, and so is what is stored.
+2. **A creation is made once.** The stamp is put into the state that was made to see whether it is refused, as it is for an update. A creation over a deleted document, and one that increments beside other fields and so takes two stamps, is still made twice.
+3. **The creation of a wide upsert is made before the write has the writer.** An upsert is wide if the paths of its document take more than 64 KiB. In its turn the write looks for a match as before, and writes what was made if there is none and no deleted document has the `_id`. In every other case it goes on as if nothing had been made, and what was refused outside of the turn is refused in it, in the same words.
+4. **One such creation is in memory at a time**, from before it is made until it is written, and it takes its room in the account of the large writes and the pages ([ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member), [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers)) beside the write that has the writer. If there is no room the creation is made in the turn.
+
+**Measured.** An upsert of 900 paths of 99 names each, on a loaded machine with small inserts into another collection beside it. 0.76.0 is the released binary, one run; the new build is not a static one and was given a comparison of bytes that looks at one after another, as the released one has, two runs.
+
+| The 900 paths are in | 0.76.0: the upsert | longest insert | new: the upsert | longest insert |
+|---|---|---|---|---|
+| the filter, with a `$set` | 7.7 s | 7.6 s | 1.1 and 1.6 s | 0.19 and 0.23 s |
+| the filter, with a pipeline | 7.8 s | 7.6 s | 1.5 and 1.6 s | 0.24 and 0.25 s |
+| the `$set` | 7.5 s | 7.4 s | 1.4 and 1.5 s | 0.19 and 0.28 s |
+
+An update of all 89,100 fields of such a document, which is still made in the turn, took 5.2 s in 0.76.0 and takes 2.0 s, and an insert waited 4.9 s and waits 1.8 s.
+
+**Rejected.** To make every creation outside of the turn: an ordinary one takes microseconds, and an upsert that finds its document would pay for it each time. To decide by a read first whether anything matches: that is done where the filter names the `_id`, which is one look-up, and not for a scan, which would walk the collection twice.
+
+**Tests.** `an_upsert_leaves_the_document_and_the_state_that_it_always_left` compares 4,000 random upserts byte for byte with what 0.76.0 stored; `a_wide_upsert_is_made_before_it_has_the_writer`; `paths_order_and_are_equal_as_their_segments`; `origins_order_as_their_bytes`.
+
+**Costs.**
+- A wide upsert whose filter does not name the `_id`, and that finds a document, has made a creation for nothing. It costs that request time and nobody else.
+- An update of a document with that many fields is still made in the turn, because it depends on what is stored.

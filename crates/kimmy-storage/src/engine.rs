@@ -348,6 +348,9 @@ pub struct Engine {
     pub(crate) write_room: crate::state_memory::WriteRoom,
     /// Held to decode a merge state that is no ordinary one, by who does not have the writer ([`Engine::read_state`]).
     pub(crate) wide_state_turn: parking_lot::Mutex<()>,
+    /// Held from before the creation of a wide upsert is made until it is written ([`Engine::prepare_creation`]): one at a
+    /// time is in memory beside the write that has the writer.
+    pub(crate) creation_turn: parking_lot::Mutex<()>,
     /// Whether a test has lifted the caps of a client write (ADR-250), to store a row
     /// a peer could have carried that no client could write.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2696,6 +2699,7 @@ impl Engine {
             merge_state_memory: std::sync::atomic::AtomicUsize::new(usize::MAX),
             write_room: Default::default(),
             wide_state_turn: parking_lot::Mutex::new(()),
+            creation_turn: parking_lot::Mutex::new(()),
             #[cfg(any(test, feature = "test-hooks"))]
             caps_lifted_for_test: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]

@@ -53,7 +53,7 @@ pub struct Path {
 
 impl PartialEq for Path {
     fn eq(&self, other: &Self) -> bool {
-        self.joined() == other.joined()
+        self.len == other.len && self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -67,7 +67,43 @@ impl PartialOrd for Path {
 
 impl Ord for Path {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.joined().cmp(other.joined())
+        Joined(self.joined()).cmp(&Joined(other.joined()))
+    }
+}
+
+/// [`Path::joined`] as a key with the order of the paths.
+///
+/// The ordered maps of a state compare a path some eighty times each time they look for it, and
+/// most of those with paths that start as it does: the ones above and below it. Two that lie in
+/// one string are ordered by their lengths alone. Others are compared eight bytes at a time and
+/// not by the `memcmp` of the platform, which in a static build looks at one byte after another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Joined<'a>(pub(super) &'a [u8]);
+
+impl PartialOrd for Joined<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Joined<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (self.0, other.0);
+        let both = a.len().min(b.len());
+        if !std::ptr::eq(a.as_ptr(), b.as_ptr()) {
+            let ((aw, at), (bw, bt)) = (a[..both].as_chunks::<8>(), b[..both].as_chunks::<8>());
+            for (x, y) in aw.iter().zip(bw) {
+                if x != y {
+                    return u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
+                }
+            }
+            for (x, y) in at.iter().zip(bt) {
+                if x != y {
+                    return x.cmp(y);
+                }
+            }
+        }
+        a.len().cmp(&b.len())
     }
 }
 
@@ -120,6 +156,18 @@ impl Path {
         (depth > 0 && nuls == depth - 1).then(|| Self::whole(joined))
     }
 
+    /// The path of the field `name` of the document that `above` names, `None` for the root: as
+    /// [`Self::child`], for a walk over a document, which has the names above one by one.
+    ///
+    /// `None` if that is no path: a name with a NUL byte, or one level too many.
+    pub fn below(above: Option<&Path>, name: &str) -> Option<Self> {
+        let Some(above) = above else { return Self::flat(name).ok() };
+        if name.contains('\0') || above.depth() >= super::codec::MAX_VALUE_DEPTH {
+            return None;
+        }
+        Some(Self::whole(&[above.joined_str(), name].join("\0")))
+    }
+
     /// The first `len` bytes of the names, which end where a segment does.
     fn above(&self, len: usize) -> Self {
         Self { names: Arc::clone(&self.names), len }
@@ -136,8 +184,8 @@ impl Path {
     }
 
     /// [`Self::joined`] of the path above this one, `None` for a top-level field.
-    pub(super) fn joined_above(&self) -> Option<&[u8]> {
-        self.last_nul().map(|at| &self.joined()[..at])
+    pub(super) fn joined_above(&self) -> Option<Joined<'_>> {
+        self.last_nul().map(|at| Joined(&self.joined()[..at]))
     }
 
     /// Where the last segment is parted from those above it, `None` for a top-level field.
@@ -594,4 +642,62 @@ pub enum LossValue {
     CutValue(Value),
     /// The leading paths of a lost document's field order that fit the cut.
     CutFields(Vec<Path>),
+}
+
+#[cfg(test)]
+mod path_order_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn any_segments() -> impl Strategy<Value = Vec<String>> {
+        let name = prop_oneof![
+            4 => proptest::sample::select(vec!["a", "b", "", "a-name-of-over-eight", "é"])
+                .prop_map(str::to_string),
+            1 => "[ab]{0,12}",
+        ];
+        proptest::collection::vec(name, 1..12)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        /// The order of two paths is that of their segments, each compared by its bytes, also where
+        /// both lie in one string.
+        #[test]
+        fn paths_order_and_are_equal_as_their_segments(
+            a in any_segments(),
+            b in any_segments(),
+            shared in 0usize..12,
+        ) {
+            let mut b = b;
+            let shared = shared.min(a.len()).min(b.len());
+            b[..shared].clone_from_slice(&a[..shared]);
+            let (p, q) = (Path::new(a.clone()).unwrap(), Path::new(b.clone()).unwrap());
+            let mut all: Vec<(Vec<String>, Path)> = vec![(a.clone(), p.clone()), (b, q)];
+            let above = p.ancestors().enumerate();
+            all.extend(above.map(|(at, above)| (a[..=at].to_vec(), above)));
+            for (segments, path) in &all {
+                prop_assert_eq!(path.segments(), segments.iter().collect::<Vec<_>>());
+                for (others, other) in &all {
+                    prop_assert_eq!(path.cmp(other), segments.cmp(others), "{:?} {:?}", path, other);
+                    prop_assert_eq!(path == other, segments == others);
+                }
+                let mut made = None;
+                for name in segments {
+                    made = Path::below(made.as_ref(), name);
+                }
+                prop_assert_eq!(made.as_ref(), Some(path));
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_below_another_is_refused_as_a_new_one_is() {
+        let full = Path::new(vec!["a"; super::super::codec::MAX_VALUE_DEPTH]).unwrap();
+        assert!(Path::below(Some(&full), "a").is_none());
+        assert!(Path::below(full.parent().as_ref(), "a").is_some_and(|p| p == full));
+        assert!(Path::below(full.parent().as_ref(), "a\0").is_none());
+        assert!(Path::below(None, "\0").is_none());
+    }
 }

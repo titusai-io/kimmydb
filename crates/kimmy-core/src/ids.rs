@@ -12,8 +12,21 @@ use crate::decimal::{self, Decimal};
 /// Generated once on first start and persisted, so a restarting node keeps its
 /// identity — losing it would make the node a stranger to its own prior writes
 /// and break last-writer-wins tiebreaks.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(Uuid);
+
+/// The order of the bytes, as the number they are: see the order of [`crate::Epoch`].
+impl Ord for NodeId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_u128().cmp(&other.0.as_u128())
+    }
+}
+
+impl PartialOrd for NodeId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// Serialized as its hyphenated string form, always.
 ///

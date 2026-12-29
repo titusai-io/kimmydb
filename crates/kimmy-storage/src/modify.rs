@@ -45,16 +45,16 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use bson::Document;
-use kimmy_core::effects::Effects;
+use kimmy_core::effects::{Effects, UpsertEffects};
 use kimmy_core::key_ranges::KeyRanges;
 use kimmy_core::{DocId, DocRecord, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::combiner::Combined;
 use crate::docs::extract_id;
 use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
-use crate::field_write;
+use crate::field_write::{self, Creation, FieldWriter};
 use crate::meta::CollectionMeta;
 use crate::state_memory::{Before, ORDINARY_STATE_BYTES, of_a_match};
 use crate::{Engine, codec, index, tables};
@@ -106,6 +106,16 @@ pub enum Candidates {
         /// or charging `KeyHold` (ADR-270, second addendum, item 11(b)).
         exact: bool,
     },
+}
+
+/// The document that an upsert inserts, and in a `field` collection its effects.
+type Upsert = (Document, Option<UpsertEffects>);
+
+/// What [`crate::Engine::prepare_creation`] made of an upsert, and the writer that it was made as.
+struct Prepared {
+    doc: Document,
+    effects: UpsertEffects,
+    made: (FieldWriter, Creation),
 }
 
 /// The most documents a write that shares its transaction with other requests may examine to find
@@ -727,11 +737,12 @@ impl Engine {
         candidates: &Arc<Candidates>,
         spec: &Arc<dyn ModifySpec + Send + Sync>,
     ) -> Result<ModifyOutcome> {
-        if self.combiner_enabled() && candidates.may_combine() {
+        let prepared = self.prepare_creation(coll, candidates, &**spec);
+        if prepared.is_none() && self.combiner_enabled() && candidates.may_combine() {
             let (meta, at, of) = (coll.clone(), Arc::clone(candidates), Arc::clone(spec));
             let done = self.submit_combined_mutation(move |engine, txn| {
                 let most = Some(MAX_COMBINED_EXAMINED);
-                Ok(match engine.find_and_modify_in_txn(txn, &meta, &at, &*of, most)? {
+                Ok(match engine.find_and_modify_in_txn(txn, &meta, &at, &*of, most, None)? {
                     Some((outcome, entry)) => Combined::done(outcome, entry),
                     None => Combined::RunAlone,
                 })
@@ -740,7 +751,59 @@ impl Engine {
                 return result;
             }
         }
-        self.find_and_modify(coll, candidates, &**spec)
+        let (prepared, _held) = prepared.unzip();
+        self.find_and_modify_with(coll, candidates, &**spec, prepared)
+    }
+
+    /// What an upsert would create of many fields, made before the write has the writer: to build the merge state of
+    /// 90,000 fields, render it and encode it takes a second, for which everybody else would wait. `None` for an
+    /// ordinary one, which is made where it is written, as one is that is refused here, or whose document stands.
+    ///
+    /// One is made at a time and kept until the end of the write, and it takes its room in memory beside the write that
+    /// has the writer (ADR-318, ADR-322).
+    fn prepare_creation<'e>(
+        &'e self,
+        coll: &CollectionMeta,
+        candidates: &Candidates,
+        spec: &dyn ModifySpec,
+    ) -> Option<(Prepared, impl Sized + use<'e>)> {
+        if coll.merge_policy != MergePolicy::Field || spec.expected_stamp().is_some() {
+            return None;
+        }
+        let doc = spec.upsert()?.ok()?;
+        if kimmy_core::merge_state::paths_len(&doc) <= ORDINARY_STATE_BYTES
+            || self.one_stands(coll, candidates).ok()?
+        {
+            return None;
+        }
+        let turn = crate::blocking(|| match crate::engine::write_wait_budget() {
+            // The other half is for the writer.
+            Some(left) => self.creation_turn.try_lock_for(left / 2),
+            None => Some(self.creation_turn.lock()),
+        })?;
+        let effects = spec.upsert_effects(&doc)?.ok()?;
+        let (_, doc) = self.identified(doc).ok()?;
+        let writer = self.field_writer(coll).ok()?;
+        let body = bson::serialize_to_vec(&doc).ok()?.len();
+        let memory = writer.admit_memory(Before::NONE, &doc, body).ok()?;
+        let room = self.room_before_the_writer(memory).ok()?;
+        let made = field_write::dry_upsert(writer, None, &effects, &doc).ok()??;
+        Some((Prepared { doc, effects, made: (writer, made) }, (turn, room)))
+    }
+
+    /// Whether one of the documents that `candidates` names by their keys stands.
+    fn one_stands(&self, coll: &CollectionMeta, candidates: &Candidates) -> Result<bool> {
+        let Candidates::Keys(keys) = candidates else { return Ok(false) };
+        let docs = self.db().begin_read()?.open_table(tables::DOCS)?;
+        for key in keys {
+            kimmy_core::deadline::tick()?;
+            if let Some(stored) = docs.get((coll.id.0, key.as_slice()))?
+                && codec::doc_record_is_live(stored.value())?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Find one document, change it, and return it — atomically.
@@ -750,10 +813,21 @@ impl Engine {
         candidates: &Candidates,
         spec: &dyn ModifySpec,
     ) -> Result<ModifyOutcome> {
+        let (prepared, _held) = self.prepare_creation(coll, candidates, spec).unzip();
+        self.find_and_modify_with(coll, candidates, spec, prepared)
+    }
+
+    fn find_and_modify_with(
+        &self,
+        coll: &CollectionMeta,
+        candidates: &Candidates,
+        spec: &dyn ModifySpec,
+        prepared: Option<Prepared>,
+    ) -> Result<ModifyOutcome> {
         let txn = self.begin_write(WriterHolder::Write)?;
         // Unchanged, or nothing matched and nothing to insert: nothing was written, so nothing
         // is committed, minted or published, and the document keeps the stamp it had (ADR-208).
-        match self.find_and_modify_in_txn(&txn, coll, candidates, spec, None) {
+        match self.find_and_modify_in_txn(&txn, coll, candidates, spec, None, prepared) {
             Ok(Some((outcome, Some(entry)))) => {
                 txn.commit()?;
                 self.publish(vec![entry]);
@@ -783,6 +857,7 @@ impl Engine {
         candidates: &Candidates,
         spec: &dyn ModifySpec,
         examine_at_most: Option<u64>,
+        prepared: Option<Prepared>,
     ) -> Result<Option<(ModifyOutcome, Option<OplogEntry>)>> {
         // The best match is held while the others are looked at, and to write it: let go of
         // when the write is over.
@@ -798,37 +873,15 @@ impl Engine {
                 if spec.expected_stamp().is_some() {
                     return Err(StorageError::Stale { current: None });
                 }
-                let Some(doc) = spec.upsert() else {
-                    return Ok(Some((ModifyOutcome::default(), None)));
+                let (doc, creation, made) = match prepared {
+                    Some(Prepared { doc, effects, made }) => (doc, Some(effects), Some(made)),
+                    None => match Self::upsert_of(coll, spec)? {
+                        Some((doc, effects)) => (doc, effects, None),
+                        None => return Ok(Some((ModifyOutcome::default(), None))),
+                    },
                 };
-                let doc = match doc {
-                    Ok(doc) => doc,
-                    Err(e) => {
-                        // The caller's reason for refusing to insert, worded as the same
-                        // refusal on a matched document is: the engine reports `apply`'s
-                        // string as an `InvalidQuery`, and this is the same string.
-                        // A seed stopped by the request's deadline (a pipeline update's stage)
-                        // arrives as that string too: it is the timeout it was (ADR-266).
-                        kimmy_core::deadline::check().map_err(StorageError::Core)?;
-                        return Err(StorageError::Core(
-                            spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
-                        ));
-                    }
-                };
-                let creation = if coll.merge_policy == MergePolicy::Field {
-                    match spec.upsert_effects(&doc) {
-                        Some(Ok(fx)) => Some(fx),
-                        Some(Err(e)) => {
-                            return Err(StorageError::Core(
-                                spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
-                            ));
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                let (id, entry) = self.insert_created_in_txn(txn, coll, doc, creation.as_ref())?;
+                let (id, entry) =
+                    self.insert_created_in_txn(txn, coll, doc, creation.as_ref(), made)?;
                 let inserted = kimmy_core::document_of_body(
                     entry.body.as_deref().expect("an insert carries its body"),
                 )?;
@@ -865,6 +918,29 @@ impl Engine {
             spec.answer(&mut outcome)?;
         }
         Ok(Some((outcome, entry)))
+    }
+
+    /// The document that the upsert inserts, and in a `field` collection its effects. `None` for no upsert.
+    fn upsert_of(coll: &CollectionMeta, spec: &dyn ModifySpec) -> Result<Option<Upsert>> {
+        let refused = |e: String| {
+            StorageError::Core(spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)))
+        };
+        let doc = match spec.upsert() {
+            None => return Ok(None),
+            Some(Ok(doc)) => doc,
+            Some(Err(e)) => {
+                // The caller's reason for refusing to insert, worded as the same
+                // refusal on a matched document is: the engine reports `apply`'s
+                // string as an `InvalidQuery`, and this is the same string.
+                // A seed stopped by the request's deadline (a pipeline update's stage)
+                // arrives as that string too: it is the timeout it was (ADR-266).
+                kimmy_core::deadline::check().map_err(StorageError::Core)?;
+                return Err(refused(e));
+            }
+        };
+        let in_field = coll.merge_policy == MergePolicy::Field;
+        let effects = in_field.then(|| spec.upsert_effects(&doc)).flatten();
+        Ok(Some((doc, effects.transpose().map_err(refused)?)))
     }
 
     /// Apply the spec to one matched document and write the result.

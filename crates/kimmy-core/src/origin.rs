@@ -16,8 +16,27 @@ use crate::ids::NodeId;
 /// 10-byte HLC at the writer's start followed by 8 random bytes. A restored
 /// node takes a fresh epoch, so its new writes never collide with the writes
 /// the restore threw away. Tests build epochs from integers.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Epoch(pub [u8; Epoch::LEN]);
+
+/// The order of the bytes, as two numbers. Each comparison of two stamps of one writer asks it, and
+/// the `memcmp` of a static build looks at one byte after another.
+impl Ord for Epoch {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |Epoch(b): &Epoch| {
+            let (high, low) = b.split_first_chunk::<16>().expect("an epoch has 18 bytes");
+            (u128::from_be_bytes(*high), [low[0], low[1]])
+        };
+        let ((a, a_low), (b, b_low)) = (key(self), key(other));
+        a.cmp(&b).then(u16::from_be_bytes(a_low).cmp(&u16::from_be_bytes(b_low)))
+    }
+}
+
+impl PartialOrd for Epoch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl Epoch {
     pub const LEN: usize = 18;
@@ -255,6 +274,17 @@ mod tests {
 
     fn origin(node: u8, epoch: u64) -> Origin {
         Origin { node: NodeId::from_bytes([node; 16]), epoch: Epoch::from_u64(epoch) }
+    }
+
+    proptest! {
+        /// The numbers that order two origins order them as their bytes do.
+        #[test]
+        fn origins_order_as_their_bytes(a in any_origin(), b in any_origin(), same in 0usize..=34) {
+            let mut bytes = b.to_bytes();
+            bytes[..same].copy_from_slice(&a.to_bytes()[..same]);
+            let b = Origin::from_bytes(bytes);
+            prop_assert_eq!(a.cmp(&b), a.to_bytes().cmp(&bytes));
+        }
     }
 
     fn any_origin() -> impl Strategy<Value = Origin> {

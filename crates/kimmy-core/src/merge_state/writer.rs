@@ -1102,13 +1102,17 @@ impl Writer {
         }
         // the creation feeds the fields it writes (and their ancestors); the fields of the `Inc`
         // cells wait for the write that creates them
-        let written_at: BTreeSet<Path> =
-            expanded.iter().flat_map(|(q, _, _)| q.ancestors().chain([q.clone()])).collect();
-        let (now, later): (Vec<OrdEvent>, Vec<OrdEvent>) =
-            ord_events(&items, &self.opts).into_iter().partition(|e| match &e.at {
+        let events = ord_events(&items, &self.opts);
+        let (now, later): (Vec<OrdEvent>, Vec<OrdEvent>) = if at.len() == expanded.len() {
+            (events, Vec::new()) // there is no `Inc` cell, whose path `at` has and `expanded` not
+        } else {
+            let written_at: BTreeSet<Path> =
+                expanded.iter().flat_map(|(q, _, _)| q.ancestors().chain([q.clone()])).collect();
+            events.into_iter().partition(|e| match &e.at {
                 OrdAt::Field(x) => written_at.contains(x),
                 OrdAt::Root => true,
-            });
+            })
+        };
         self.state.ord_apply(st, st, known, &now, &self.opts);
         let mut rec = WriteRecord::new(WriteKind::Insert, Some(st), paths);
         rec.vals = vals;

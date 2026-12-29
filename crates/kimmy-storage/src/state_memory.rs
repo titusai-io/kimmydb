@@ -97,7 +97,7 @@ pub fn give_back() {
 }
 
 /// The memory that one write may take, in bytes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StateMemory(pub usize);
 
 /// Room that was taken: it is given back when this is dropped.
@@ -122,6 +122,13 @@ impl WriteRoom {
             *held = Some(take(bytes)?);
         }
         Ok(())
+    }
+
+    /// Room for `bytes` of a write that does not have the writer: beside the one that has it, whose `share` the account
+    /// leaves out.
+    fn beside(&self, bytes: usize, share: usize) -> Result<Option<Room>> {
+        let take = |take: &TakeRoom| take(bytes.saturating_add(share).saturating_add(share / 8));
+        Ok(self.take.get().map(|room| take(&**room)).transpose()?)
     }
 
     /// The writer is let go. Whether it had room.
@@ -160,6 +167,12 @@ impl crate::Engine {
     /// for nothing.
     pub(crate) fn make_room(&self, memory: usize) -> Result<()> {
         if memory > self.memory_of_a_write() / 8 { self.write_room.hold(memory) } else { Ok(()) }
+    }
+
+    /// Room for a write of `memory` bytes that is made before it has the writer, until what is returned is dropped.
+    pub(crate) fn room_before_the_writer(&self, memory: usize) -> Result<Option<Room>> {
+        let share = self.memory_of_a_write();
+        if memory > share / 8 { self.write_room.beside(memory, share) } else { Ok(None) }
     }
 
     /// [`crate::field_write::validate_insert`], with room for the state that a tombstone holds. An insert over nothing
