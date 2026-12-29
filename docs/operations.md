@@ -624,6 +624,10 @@ them all of it (three eighths of what the store leaves of .., .. bytes)`. There 
   change of a document that is over [what one write may take](#memory-of-the-merge-state-of-a-wide-document). Nothing was written, and it can
   be sent again. (A `multi` update that has committed a part before is `500 partially_applied`, as with any failure there.) Other writes never
   ask.
+- **A member with 1 GiB of memory can still be ended by updates of very large documents** (lists of some 30,000 order lines) that run
+  together with bulk requests of several megabytes, if its disk is so busy that one append to the commit log takes seconds. 0.75.0 has the
+  same limit. Give such a member 2 GiB of memory or a disk that syncs quickly, and do not send many of these updates beside large bulk
+  requests.
 
 ### Refused at startup
 
