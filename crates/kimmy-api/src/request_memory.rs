@@ -219,6 +219,53 @@ impl Things {
     }
 }
 
+/// Whether a byte says something to a [`Tally`].
+const fn says(byte: u8, in_text: bool) -> bool {
+    if in_text {
+        matches!(byte, b'"' | b'\\' | b'.')
+    } else {
+        matches!(
+            byte,
+            b'[' | b']' | b'{' | b'}' | b':' | b',' | b'"' | b' ' | b'\t' | b'\n' | b'\r'
+        )
+    }
+}
+
+/// How many bytes at the start of `rest` say nothing to a [`Tally`]. It looks at eight of them at a
+/// time, as one number, and may stop early outside of texts, at a letter.
+fn passed_over(rest: &[u8], in_text: bool) -> usize {
+    const EACH: u64 = u64::from_ne_bytes([1; 8]);
+    const TOP: u64 = 0x80 * EACH;
+    // The top bit of each byte that is `byte`. After the first of those it may be wrong.
+    let is = |eight: u64, byte: u8| {
+        let zero = eight ^ (u64::from(byte) * EACH);
+        zero.wrapping_sub(EACH) & !zero & TOP
+    };
+    // Between two short values there is nothing to pass over.
+    if rest.first().is_none_or(|&byte| says(byte, in_text)) {
+        return 0;
+    }
+    let mut at = 0;
+    while let Some(eight) = rest.get(at..).and_then(<[u8]>::first_chunk) {
+        let eight = u64::from_le_bytes(*eight);
+        let stops = if in_text {
+            is(eight, b'"') | is(eight, b'\\') | is(eight, b'.')
+        } else {
+            // A number is made of `-./0123456789`, which are next to each other. A byte that is no
+            // ASCII is taken for one that is 0x80 less: neither says anything.
+            let low = eight & !TOP;
+            let from = low + u64::from(0x80 - b'-') * EACH;
+            let past = low + u64::from(0x80 - b':') * EACH;
+            (!from | past) & TOP
+        };
+        if stops != 0 {
+            return at + stops.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    at + rest[at..].iter().take_while(|&&byte| !says(byte, in_text)).count()
+}
+
 /// What the last thing was that a [`Tally`] saw outside of texts, as far as it says whether the end
 /// of a value is that of a plain one in an array: a field has a colon before its value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,13 +287,27 @@ impl Tally {
         Self { all: Things { bytes, ..Things::default() }, ..Self::default() }
     }
 
-    /// Count the next piece of the body.
+    /// Count the next piece of the body. The insides of texts and of numbers are most of a body and
+    /// say nothing but their length, so they are passed over ([`passed_over`]): each request pays for
+    /// its count, and one of vectors would pay the most.
     pub fn count(&mut self, piece: &[u8]) {
-        for &byte in piece {
-            self.all.bytes += 1;
+        let came = self.all.bytes;
+        let mut at = 0;
+        while at < piece.len() {
+            if self.escaped {
+                self.escaped = false;
+                at += 1;
+                continue;
+            }
+            let plain = passed_over(&piece[at..], self.in_text);
+            if plain > 0 && !self.in_text {
+                self.value_begins();
+            }
+            at += plain;
+            let Some(&byte) = piece.get(at) else { break };
+            at += 1;
             if self.in_text {
                 match byte {
-                    _ if self.escaped => self.escaped = false,
                     b'\\' => self.escaped = true,
                     b'"' => self.in_text = false,
                     b'.' => {
@@ -257,44 +318,54 @@ impl Tally {
                 }
                 continue;
             }
-            self.after = match byte {
-                b' ' | b'\t' | b'\n' | b'\r' => continue,
+            match byte {
                 b'[' => {
                     self.all.arrays += 1;
                     self.listed |= self.depth == 0;
                     self.depth += 1;
-                    After::Start
+                    self.after = After::Start;
                 }
                 b'{' => {
                     self.all.documents += 1;
                     self.depth += 1;
-                    After::Start
+                    self.after = After::Start;
                 }
                 b':' => {
                     self.all.fields += 1;
                     self.all.levels += std::mem::take(&mut self.dots);
-                    After::Colon
+                    self.after = After::Colon;
                 }
                 b',' => {
                     self.value_ends();
                     if self.listed && self.depth == 1 {
+                        self.all.bytes = came + at;
                         self.written = self.written.max(self.all.since(self.before).take(WRITTEN));
                         self.before = self.all;
                         self.ended += 1;
                     }
-                    After::Start
+                    self.after = After::Start;
                 }
                 b']' | b'}' => {
                     self.value_ends();
                     self.depth = self.depth.saturating_sub(1);
-                    After::End
+                    self.after = After::End;
                 }
-                _ => {
-                    self.in_text = byte == b'"';
-                    self.dots = 0;
-                    if self.after == After::Start { After::Plain } else { self.after }
+                b'"' => {
+                    self.value_begins();
+                    self.in_text = true;
                 }
-            };
+                b' ' | b'\t' | b'\n' | b'\r' => {}
+                _ => self.value_begins(),
+            }
+        }
+        self.all.bytes = came + piece.len();
+    }
+
+    /// A plain value or the name of a field, or more of a number that the end of a piece cut.
+    fn value_begins(&mut self) {
+        self.dots = 0;
+        if self.after == After::Start {
+            self.after = After::Plain;
         }
     }
 
@@ -904,15 +975,151 @@ mod tests {
     /// The pieces a body comes in are cut anywhere.
     #[test]
     fn a_body_in_pieces_is_counted_as_one_in_one_piece() {
-        let text = r#"{"a\\\"[":[1,"\\",{"b":"\"]"}],"c":null}"#;
-        let whole = tally(text);
-        for first in 0..=text.len() {
-            for second in first..=text.len() {
-                let mut cut = Tally::default();
-                for piece in [&text[..first], &text[first..second], &text[second..]] {
-                    cut.count(piece.as_bytes());
+        let document = r#"{"a\\\"[":[1,"\\",{"b":"\"]"}],"c":null}"#;
+        let list = r#"[{"a.b":-1.5e3},{"c":"d.e","f":[0.25, 17]}, {}]"#;
+        for text in [document, list] {
+            let whole = tally(text);
+            assert_eq!(whole.all.bytes, text.len());
+            for first in 0..=text.len() {
+                for second in first..=text.len() {
+                    let mut cut = Tally::default();
+                    for piece in [&text[..first], &text[first..second], &text[second..]] {
+                        cut.count(piece.as_bytes());
+                    }
+                    let at = format!("{text} cut at {first}, {second}");
+                    assert_eq!(format!("{cut:?}"), format!("{whole:?}"), "{at}");
                 }
-                assert_eq!(format!("{cut:?}"), format!("{whole:?}"), "cut at {first}, {second}");
+            }
+        }
+    }
+
+    /// The count as it is without passing over anything.
+    fn count_each(tally: &mut Tally, piece: &[u8]) {
+        for &byte in piece {
+            tally.all.bytes += 1;
+            if tally.in_text {
+                match byte {
+                    _ if tally.escaped => tally.escaped = false,
+                    b'\\' => tally.escaped = true,
+                    b'"' => tally.in_text = false,
+                    b'.' => {
+                        tally.all.dots += 1;
+                        tally.dots += 1;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            tally.after = match byte {
+                b' ' | b'\t' | b'\n' | b'\r' => continue,
+                b'[' => {
+                    tally.all.arrays += 1;
+                    tally.listed |= tally.depth == 0;
+                    tally.depth += 1;
+                    After::Start
+                }
+                b'{' => {
+                    tally.all.documents += 1;
+                    tally.depth += 1;
+                    After::Start
+                }
+                b':' => {
+                    tally.all.fields += 1;
+                    tally.all.levels += std::mem::take(&mut tally.dots);
+                    After::Colon
+                }
+                b',' => {
+                    tally.value_ends();
+                    if tally.listed && tally.depth == 1 {
+                        tally.written =
+                            tally.written.max(tally.all.since(tally.before).take(WRITTEN));
+                        tally.before = tally.all;
+                        tally.ended += 1;
+                    }
+                    After::Start
+                }
+                b']' | b'}' => {
+                    tally.value_ends();
+                    tally.depth = tally.depth.saturating_sub(1);
+                    After::End
+                }
+                _ => {
+                    tally.in_text = byte == b'"';
+                    tally.dots = 0;
+                    if tally.after == After::Start { After::Plain } else { tally.after }
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn what_is_passed_over_changes_no_count() {
+        // What a body is made of, and bytes that differ from those that say something in one bit.
+        let parts = [
+            "[",
+            "]",
+            "{",
+            "}",
+            ":",
+            ",",
+            "\"",
+            "\"",
+            "\"",
+            ".",
+            " ",
+            "\n",
+            "\t",
+            "\r",
+            "\\",
+            "\\\"",
+            "\\\\",
+            "\\u00e9",
+            "-1.5e+30",
+            "0.25",
+            "123456789012345678",
+            "-0.12345678901234567, ",
+            "7",
+            "true",
+            "null",
+            "E",
+            "+",
+            "/",
+            ";",
+            "#",
+            "!",
+            "Z",
+            "|",
+            "name",
+            "a.b",
+            "a longer name of",
+            "\u{e9}",
+            "\u{a2}",
+            "\u{ac}",
+            "\u{ae}",
+            "\u{b1}",
+            "\u{710}",
+            "\u{5b57}",
+            "\u{1f600}",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..random(40)).map(|_| parts[random(parts.len())]).collect();
+            let (mut each, mut passes) = (Tally::default(), Tally::default());
+            // Cut anywhere: in an escape, a character or a number.
+            let mut rest = text.as_bytes();
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at(1 + random(rest.len()));
+                count_each(&mut each, piece);
+                passes.count(piece);
+                let at = text.len() - after.len();
+                assert_eq!(format!("{passes:?}"), format!("{each:?}"), "at {at} of {text}");
+                rest = after;
             }
         }
     }
