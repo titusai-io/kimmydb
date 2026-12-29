@@ -93,7 +93,7 @@ async fn member(name: &'static str) -> Member {
     let mut definition_state = DefinitionState::default();
     digest_state.repair_planned = config.divergence_repair;
     definition_state.repair_planned = config.divergence_repair;
-    let mut stalls = PeerStalls::new();
+    let mut stalls = PeerStalls::by_contacts();
     stalls.set_catch_up(None);
     Member {
         name,
@@ -763,7 +763,7 @@ fn revc_a_peer_whose_converge_rounds_always_fail_is_repaired_every_cooldown() {
     use crate::transport::DigestPlan;
     let peer = NodeId::from_bytes([7; 16]);
     let collection = kimmy_core::CollectionId(77);
-    let mut stalls = PeerStalls::new();
+    let mut stalls = PeerStalls::by_contacts();
     let mut handed = 0usize;
     let mut abandoned = 0usize;
     let mut planned = 0usize;

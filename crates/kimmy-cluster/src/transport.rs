@@ -4221,7 +4221,6 @@ where
     // What the peer's block says of its catching-up marker, read before the block
     // is handed on: the count half's gate below defers on it.
     let peer_catching_up = their_facts.as_ref().is_some_and(|facts| facts.catching_up);
-    let processed = &their_witnessed;
     // What the peer says it holds and has processed is believed up to the clock bound and no further
     // by what only reads it: the lag gauge and the catching-up judgement. A component far ahead would
     // otherwise never be covered (the member stays catching up for ever) or would settle a replay that
@@ -4309,15 +4308,6 @@ where
         .as_ref()
         .and_then(|catch_up| catch_up.take_replay_stop_behind_a_park(their_node));
 
-    // What we have *seen*, not what we could serve. Asking against the
-    // servable vector re-requests everything a node processed without
-    // appending — last-writer-wins losers, DDL it refused, declined or
-    // judged history, and stamps covered by a batch's window that it was
-    // never sent, such as a withheld `UniqueViolation` — on every round,
-    // forever (ADR-054). Replicated DDL that applies is *not* among them:
-    // `apply_ddl` appends the originating entry.
-    let mine = engine.witnessed_figure().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
-
     // A repair planned against this peer (ADR-148) asks from below
     // this node's position — from the earlier of the divergent collection's
     // creation and its incarnation floor, or for the peer's snapshot — where the position alone would say
@@ -4326,10 +4316,232 @@ where
     // it holds, so a floor below what the peer retains becomes the
     // snapshot it would have been anyway.
     let repair = stalls.repair_due(their_node, peer_catching_up);
+    let opened = Opened {
+        peer,
+        node: their_node,
+        theirs,
+        witnessed: their_witnessed,
+        catching_up: peer_catching_up,
+        stopped_behind,
+        snapshot_deadline,
+    };
+    match repair {
+        Some(repair) if stalls.goes_beside_the_pull(their_node) => {
+            pull_then_repair(engine, stream, &opened, repair, probe, stalls, clock).await
+        }
+        repair => {
+            let step = Step { repair, beside: false, check: true };
+            pull_step(engine, stream, &opened, step, probe, stalls, clock).await
+        }
+    }
+}
+
+/// What a round opened with: the peer, what it said it holds and has processed, and how long the round may ask for pages.
+struct Opened {
+    peer: SocketAddr,
+    node: kimmy_core::NodeId,
+    theirs: VersionVector,
+    witnessed: VersionVector,
+    catching_up: bool,
+    /// What this round's own replay stopped behind, where it stopped behind a parked event.
+    stopped_behind: Option<kimmy_core::Stamp>,
+    snapshot_deadline: Instant,
+}
+
+/// Which pull of a round this is ([`pull_step`]).
+struct Step {
+    /// The repair that says what to ask for; an ordinary pull with none.
+    repair: Option<(CollectionId, Repair)>,
+    /// An ordinary pull with a count repair under way behind it. It names no span this member holds as state (ADR-172), as
+    /// no round of a repair does: a replay serves its range whole, and what a page of a snapshot brought would be asked
+    /// for again after every page.
+    beside: bool,
+    /// Whether the divergence check follows, where the pull reached the peer's tail or had nothing to ask for.
+    check: bool,
+}
+
+/// A round with a count repair under way (ADR-324): what is new at the peer first, as in any round, and then one window
+/// of the repair, a window of its replay or the pages of its scoped snapshot. So the length of a repair costs work and
+/// does not hold up what the peer writes meanwhile; and each round has one window of either, so neither keeps the other
+/// from its end.
+///
+/// **Why the position cannot run ahead of the hole the repair is there to fill.** The hole is an entry at or below this
+/// member's witnessed position that it does not hold, which is why no pull brings it: it was passed before the repair
+/// was planned. The pull here starts at that position and claims what it walked from there on, without a gap, as it does
+/// with no repair. The repair's window starts below it, in the middle of what the peer holds, and claims nothing: a
+/// replay's window is applied against what the peer holds *and this member has already witnessed*, so there is nothing
+/// it could raise, and a scoped snapshot grants no coverage (ADR-152). Nor is it recorded that the hole is filled, but
+/// by the end of the repair, in memory. A restart in the middle therefore finds on disk the position its pulls earned
+/// and no sign of the repair; the check finds the difference again, and the repair starts from the floor again.
+#[allow(clippy::too_many_arguments)]
+async fn pull_then_repair<S>(
+    engine: &Engine,
+    stream: &mut S,
+    opened: &Opened,
+    repair: (CollectionId, Repair),
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    clock: &RoundClock,
+) -> Result<SyncOutcome, ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let node = opened.node;
+    // The check comes with the first pull of a tick that reaches the peer's tail, and does not wait for the repair to:
+    // it is what says that a repair is no longer needed.
+    let check = probe.is_some() && !stalls.checked_beside.contains(&node);
+    let step = Step { repair: None, beside: true, check };
+    stalls.whole_pull_done = false;
+    let mut pulled = pull_step(engine, stream, opened, step, probe.clone(), stalls, clock).await?;
+    if pulled.divergent.is_some() {
+        stalls.checked_beside.insert(node);
+    }
+    let mark = |outcome: &mut SyncOutcome| {
+        outcome.repairing = true;
+        outcome.count_repair = true;
+    };
+    if let (collection, Repair::Replay { .. }) = repair
+        && pulled.digest.as_ref().is_some_and(|round| holds_the_same(round, collection))
+        // A replay is also what releases an event of this member's own that it holds parked, of any collection.
+        && kimmy_storage::blocking(|| engine.own_parked_events())
+            .map_err(|e| from_storage(e, ProtocolError::Malformed))?
+            .is_empty()
+    {
+        stalls.repair_finished(node);
+        info!(
+            peer = %opened.peer,
+            %collection,
+            "repair ended early: the two members hold the same documents of the collection"
+        );
+        mark(&mut pulled);
+        return Ok(pulled);
+    }
+    if std::mem::take(&mut stalls.whole_pull_done) {
+        // This member was behind what the peer retains and has just taken its whole state, the collection's with it.
+        stalls.repair_finished(node);
+        info!(
+            peer = %opened.peer,
+            collection = %repair.0,
+            "repair ended early: the peer's whole-database snapshot brought the collection"
+        );
+        mark(&mut pulled);
+        return Ok(pulled);
+    }
+    // Where the pull was set aside, or a whole-database pull has begun, or the round goes on for another reason, or the
+    // connection has been quiet too long, the repair waits for the next round, and that is not held against it.
+    if pulled.horizon_deferred
+        || stalls.goes_on
+        || !pulled.exhausted && stalls.whole_pull_held(node)
+        || clock.quiet_too_long()
+    {
+        stalls.replay_waiting(node);
+        return Ok(pulled);
+    }
+    let check = pulled.exhausted && pulled.divergent.is_none();
+    let step = Step { repair: Some(repair), beside: false, check };
+    let repaired = pull_step(engine, stream, opened, step, probe, stalls, clock).await?;
+    let (exhausted, truncated) = (pulled.exhausted, pulled.truncated);
+    let stood = (pulled.peer, pulled.behind_ms, pulled.lag_ms);
+    let checked = Checked::take(&mut pulled);
+    let mut joined = join_passes(pulled, repaired);
+    joined.exhausted &= exhausted;
+    joined.truncated |= truncated;
+    checked.put_back(&mut joined);
+    mark(&mut joined);
+    if joined.peer.is_none() {
+        // The repair went to another kind of pull before it asked for anything.
+        (joined.peer, joined.behind_ms, joined.lag_ms) = stood;
+    }
+    Ok(joined)
+}
+
+/// Whether a cut digest compared `collection` and found the same documents on both sides: every key the two do not agree
+/// to compare (one written above the cut) comes whole with the pull that brings that write.
+fn holds_the_same(round: &kimmy_storage::DigestRound, collection: CollectionId) -> bool {
+    round.verdicts.iter().any(|verdict| {
+        verdict.collection == collection
+            && matches!(verdict.outcome, kimmy_storage::DigestOutcome::Compared { equal: true, .. })
+    })
+}
+
+/// What a round's divergence check left in its outcome, taken out of the outcome of a pull that others follow.
+#[derive(Debug, Default)]
+pub(crate) struct Checked {
+    divergent: Option<BTreeSet<CollectionId>>,
+    count_probe: Option<(CollectionId, bool)>,
+    count_probe_deferred: bool,
+    digest: Option<kimmy_storage::DigestRound>,
+    definitions: Option<kimmy_storage::DefinitionRound>,
+}
+
+impl Checked {
+    pub(crate) fn take(outcome: &mut SyncOutcome) -> Self {
+        Self {
+            divergent: outcome.divergent.take(),
+            count_probe: outcome.count_probe.take(),
+            count_probe_deferred: std::mem::take(&mut outcome.count_probe_deferred),
+            digest: outcome.digest.take(),
+            definitions: outcome.definitions.take(),
+        }
+    }
+
+    pub(crate) fn ran(&self) -> bool {
+        self.divergent.is_some()
+    }
+
+    /// Into the outcome of a later pull, if that one made no check of its own.
+    pub(crate) fn put_back(self, outcome: &mut SyncOutcome) {
+        if self.ran() && outcome.divergent.is_none() {
+            let Self { divergent, count_probe, count_probe_deferred, digest, definitions } = self;
+            outcome.divergent = divergent;
+            outcome.count_probe = count_probe;
+            outcome.count_probe_deferred = count_probe_deferred;
+            outcome.digest = digest;
+            outcome.definitions = definitions;
+        }
+    }
+}
+
+/// One pull of a round, from what the peer opened it with: the ordinary one, or what a repair asks for.
+async fn pull_step<S>(
+    engine: &Engine,
+    stream: &mut S,
+    opened: &Opened,
+    step: Step,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    clock: &RoundClock,
+) -> Result<SyncOutcome, ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Opened {
+        peer,
+        node: their_node,
+        ref theirs,
+        witnessed: ref their_witnessed,
+        catching_up: peer_catching_up,
+        stopped_behind,
+        snapshot_deadline,
+    } = *opened;
+    let Step { repair, beside, check } = step;
+    let processed = their_witnessed;
+
+    // What we have *seen*, not what we could serve. Asking against the
+    // servable vector re-requests everything a node processed without
+    // appending — last-writer-wins losers, DDL it refused, declined or
+    // judged history, and stamps covered by a batch's window that it was
+    // never sent, such as a withheld `UniqueViolation` — on every round,
+    // forever (ADR-054). Replicated DDL that applies is *not* among them:
+    // `apply_ddl` appends the originating entry.
+    let mine = engine.witnessed_figure().map_err(|e| from_storage(e, ProtocolError::Malformed))?;
     let replay_floor = match repair {
         Some((_, Repair::Replay { from })) => Some(from),
         _ => None,
     };
+    // What a window of this pull may raise this member's position to: what the peer holds, and for a replay, which
+    // starts in the middle of that, no more than this member has witnessed already (`pull_then_repair`).
+    let raises_to = if replay_floor.is_some() { theirs.meet(&mine) } else { theirs.clone() };
     // What this node holds as state at or below its own position (ADR-172).
     // The peer passes over everything that position covers (ADR-171), so
     // these entries would never be served again and their marks would stay
@@ -4339,7 +4551,7 @@ where
     // Each span resumes past what this peer already served of it, so a span
     // whose bottom the peer cannot serve is walked once rather than re-served
     // from the same place on every pull.
-    let marked = if repair.is_none() {
+    let marked = if repair.is_none() && !beside {
         let spans = kimmy_storage::blocking(|| engine.held_marks_covered_by(&mine))
             .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
         let reachable = spans
@@ -4360,17 +4572,19 @@ where
     } else {
         Vec::new()
     };
-    if stalls.marks_named_changed(their_node, &marked) && !marked.is_empty() {
+    if repair.is_none()
+        && !beside
+        && stalls.marks_named_changed(their_node, &marked)
+        && !marked.is_empty()
+    {
         info!(
             %peer,
             spans = marked.len(),
             "asking the peer to serve entries this node holds as state below its own position"
         );
     }
-    let from = match (mine.behind(&theirs), repair) {
-        (behind, Some((_, Repair::Replay { from: floor }))) => {
-            Some(behind.map_or(floor, |behind| behind.min(floor)))
-        }
+    let from = match (mine.behind(theirs), repair) {
+        (_, Some((_, Repair::Replay { from: floor }))) => Some(floor),
         (
             behind,
             Some((
@@ -4383,7 +4597,7 @@ where
                 | Repair::ReplayBeyondHorizon,
             )),
         ) => Some(behind.unwrap_or(Hlc::ZERO)),
-        (_, None) => entries_threshold(&mine, &theirs, &marked),
+        (_, None) => entries_threshold(&mine, theirs, &marked),
     };
     let Some(from) = from else {
         // Nothing to pull, but the peer's own position is still news:
@@ -4407,16 +4621,16 @@ where
         }
         stalls.clear_door_stops_for_peer(their_node, None);
         stalls.horizon_resolved(their_node);
-        if goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)? {
+        if goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)? || !check {
             return Ok(SyncOutcome {
                 peer: Some(their_node),
-                behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
+                behind_ms: behind_beyond_horizon(engine, theirs, &mine)?,
                 exhausted: true,
                 peer_catching_up,
                 ..SyncOutcome::default()
             });
         }
-        let position = stalls.position(their_node, processed, &mine, &theirs, probe.as_ref());
+        let position = stalls.position(their_node, processed, &mine, theirs, probe.as_ref());
         let busy = probe.as_ref().map(|p| p.id);
         let catching_up = count_catching_up(peer_catching_up, stalls.catch_up.as_deref());
         let gate = divergence_probe_for(probe, position, catching_up);
@@ -4424,7 +4638,7 @@ where
             debug!(%peer, peer_catching_up, "count probe deferred: a member is catching up");
         }
         let context = Some(DigestContext {
-            theirs_witnessed: &their_witnessed,
+            theirs_witnessed: their_witnessed,
             busy,
             capable: stalls.digest_capable.contains(&their_node),
             detail: stalls.definition_detail(&their_node),
@@ -4436,13 +4650,13 @@ where
             debug!(%peer, "the divergence check is left to the next round: this connection has been quiet too long");
             return Ok(SyncOutcome {
                 peer: Some(their_node),
-                behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
+                behind_ms: behind_beyond_horizon(engine, theirs, &mine)?,
                 exhausted: true,
                 peer_catching_up,
                 ..SyncOutcome::default()
             });
         }
-        let reg_prepared = stalls.prepare_register_ask(engine, their_node, &their_witnessed);
+        let reg_prepared = stalls.prepare_register_ask(engine, their_node, their_witnessed);
         let reg_wire_ask = reg_prepared.as_ref().map(|(_, wire_ask)| wire_ask.clone());
         let (findings, digest, definitions, asked, reg_reply) =
             ask_divergence(engine, stream, gate.probe, context, reg_wire_ask).await?;
@@ -4455,7 +4669,7 @@ where
             stalls.process_register_reply(
                 engine,
                 their_node,
-                &theirs,
+                theirs,
                 &detector_ask,
                 &reply,
                 state_reply.as_ref(),
@@ -4464,7 +4678,7 @@ where
         }
         return Ok(SyncOutcome {
             peer: Some(their_node),
-            behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
+            behind_ms: behind_beyond_horizon(engine, theirs, &mine)?,
             divergent: Some(findings.existence),
             count_probe: findings.count,
             count_probe_deferred: gate.deferred,
@@ -4578,7 +4792,7 @@ where
                 // (`ran` + `skipped` is every contact), and carries the real lag.
                 return Ok(SyncOutcome {
                     peer: Some(their_node),
-                    behind_ms: behind_beyond_horizon(engine, &theirs, &mine)?,
+                    behind_ms: behind_beyond_horizon(engine, theirs, &mine)?,
                     peer_catching_up,
                     ..SyncOutcome::default()
                 });
@@ -4713,6 +4927,11 @@ where
             stalls.snapshot_forgotten(their_node, None);
             let last = entries.last().map(|entry| entry.stamp.hlc);
             let served = asked.elapsed();
+            let mut entries = entries;
+            if replay_floor.is_some() {
+                // What is above that is for the pull to bring, in its order.
+                entries.retain(|entry| entry.stamp.hlc <= raises_to.get(entry.stamp.origin()));
+            }
             // The oldest entry this node lacked, and how long it had waited to
             // be carried here (ADR-175). Lacked, not merely carried: a replay
             // re-serves history this node holds, and a span it holds as state
@@ -4772,7 +4991,7 @@ where
             let (applied, apply_time) = kimmy_storage::blocking(|| {
                 let started = std::time::Instant::now();
                 let applied = engine.apply_peer_window_arrived_into(
-                    &theirs,
+                    &raises_to,
                     Some(&mine),
                     &entries,
                     window,
@@ -4827,7 +5046,7 @@ where
             };
             // Handed over now, while nothing after the commit can have
             // failed: see `PeerStalls::pulled`.
-            stalls.pulled = Some(pull);
+            stalls.pulled.push_back(pull);
             // The peer's tail was reached if the batch took the whole
             // window up to the vector the peer advertised. An entry
             // deferred above that vector does not change that: it lies
@@ -4841,6 +5060,15 @@ where
             // Nor did one stopped at a creation waiting for the drop purger
             // (ADR-189).
             let stopped = outcome.stopped();
+            // A replay is at its end where it has passed all this member had witnessed when it began: what the peer has
+            // written since comes with the pull before it, so a peer that never stops writing does not keep the replay
+            // from ending.
+            let exhausted = exhausted
+                || replay_floor.is_some() && {
+                    let held = raises_to.iter().map(|(_, at)| at).max().unwrap_or(Hlc::ZERO);
+                    let until = stalls.replay_until(their_node, held);
+                    last.is_some_and(|last| last > until)
+                };
             window_exhausted = exhausted && !stopped;
             // And whether the loop should spend another of this tick's
             // pulls here (ADR-157). `exhausted` is the peer's own statement
@@ -4914,14 +5142,8 @@ where
                     };
                     // Where the entries from one stamp on do not fit into a frame together, the
                     // peer sends the first of them, and is asked for the same ones again: a
-                    // replay names a stamp and nothing it was sent. Judged by the place the next
-                    // round asks from, which is this member's own where that is lower.
-                    let stands = !window_exhausted && !stopped && {
-                        let mine = engine
-                            .witnessed_figure()
-                            .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
-                        mine.behind(&theirs).map_or(next, |behind| behind.min(next)) <= from
-                    };
+                    // replay names a stamp and nothing it was sent.
+                    let stands = !window_exhausted && !stopped && next <= from;
                     if stands {
                         warn!(
                             %peer,
@@ -4948,7 +5170,8 @@ where
                         info!(
                             %peer,
                             collection = %collection,
-                            "repair complete: the peer's oplog was re-served to the tail"
+                            "repair complete: the peer's oplog was re-served to where this node stood when \
+                             the repair began"
                         );
                     } else {
                         stalls.repair_continues(their_node, Repair::Replay { from: next });
@@ -5132,7 +5355,15 @@ where
                 scope,
                 policy,
                 stalls,
-                snapshot_deadline,
+                match stalls.pages_for {
+                    // The pages of one collection leave the peer's new writes their turn (ADR-324).
+                    Some(pages_for)
+                        if scope.is_some() && policy == kimmy_storage::SnapshotPolicy::All =>
+                    {
+                        snapshot_deadline.min(Instant::now() + pages_for)
+                    }
+                    _ => snapshot_deadline,
+                },
                 clock,
             )
             .await?;
@@ -5188,6 +5419,7 @@ where
                         info!(%peer, collection = %collection, "repair complete: snapshot pulled");
                     }
                     None => {
+                        stalls.whole_pull_done = true;
                         if answered_replay {
                             stalls.on_replay_beyond_horizon_answered(their_node);
                         }
@@ -5289,7 +5521,7 @@ where
     outcome.advanced =
         advanced(outcome.coverage_raised, outcome.applied, outcome.partial, spans_resumed);
     let mine = after;
-    outcome.lag_ms = kimmy_storage::lag_behind_ms(&mine, &theirs, kimmy_storage::physical_now_ms());
+    outcome.lag_ms = kimmy_storage::lag_behind_ms(&mine, theirs, kimmy_storage::physical_now_ms());
     outcome.exhausted = window_exhausted;
     outcome.truncated = window_truncated;
     // Only when the pull reached the peer's tail: a round still working
@@ -5302,8 +5534,9 @@ where
     // Ahead of the questions about the tail: a pull that did not reach it may still have released
     // what this round's replay stopped behind.
     let followed = goes_on(engine, stalls, stopped_behind, snapshot_deadline, clock)?;
-    if followed {
+    if followed || !check {
         // The check is the last pass's: made now it would see what the replay has yet to bring.
+        // Or it is not this pull's to make.
     } else if window_exhausted && clock.quiet_too_long() {
         // The apply (its writer wait, a replicated index build) took so long that the
         // serving side has ended the connection, or is about to: the check would send
@@ -5312,7 +5545,7 @@ where
         // window) and runs on the next round.
         debug!(%peer, "the divergence check is left to the next round: this connection has been quiet too long");
     } else if window_exhausted {
-        let position = stalls.position(their_node, processed, &mine, &theirs, probe.as_ref());
+        let position = stalls.position(their_node, processed, &mine, theirs, probe.as_ref());
         let busy = probe.as_ref().map(|p| p.id);
         let catching_up = count_catching_up(peer_catching_up, stalls.catch_up.as_deref());
         let gate = divergence_probe_for(probe, position, catching_up);
@@ -5320,13 +5553,13 @@ where
             debug!(%peer, peer_catching_up, "count probe deferred: a member is catching up");
         }
         let context = Some(DigestContext {
-            theirs_witnessed: &their_witnessed,
+            theirs_witnessed: their_witnessed,
             busy,
             capable: stalls.digest_capable.contains(&their_node),
             detail: stalls.definition_detail(&their_node),
             raise: stalls.raised(their_node),
         });
-        let reg_prepared = stalls.prepare_register_ask(engine, their_node, &their_witnessed);
+        let reg_prepared = stalls.prepare_register_ask(engine, their_node, their_witnessed);
         let reg_wire_ask = reg_prepared.as_ref().map(|(_, wire_ask)| wire_ask.clone());
         let (findings, digest, definitions, asked, reg_reply) =
             ask_divergence(engine, stream, gate.probe, context, reg_wire_ask).await?;
@@ -5339,7 +5572,7 @@ where
             stalls.process_register_reply(
                 engine,
                 their_node,
-                &theirs,
+                theirs,
                 &detector_ask,
                 &reply,
                 state_reply.as_ref(),
@@ -5358,7 +5591,7 @@ where
     // documents this node has deleted and already collected the
     // tombstones for — the resurrection case (ADR-085). Reported, not
     // acted on: the loop decides what to say about it.
-    outcome.behind_ms = behind_beyond_horizon(engine, &theirs, &mine)?;
+    outcome.behind_ms = behind_beyond_horizon(engine, theirs, &mine)?;
     outcome.peer = Some(their_node);
     outcome.peer_catching_up = peer_catching_up;
     Ok(outcome)
@@ -5529,6 +5762,16 @@ struct CountGate {
 /// rotation on a cluster larger than a few members makes routine.
 pub const FROZEN_CONTACTS: u32 = 3;
 
+/// How long a peer's processed position must also have stood still before the peer is read as frozen (ADR-324).
+///
+/// Contacts alone are no measure of a stop. A member that applies a large batch, or that is short of processor time,
+/// moves its position when the batch is done, and another member with a short interval has three contacts with it in
+/// that time: it read the peer as frozen, compared a count the peer was about to bring up to date, and planned a replay
+/// of the whole collection for a member that was only behind. A minute, because a round is over in less: a peer that
+/// pulls at all has moved in it. A peer that has stopped for good, which is what the rule is for, is found a minute
+/// after it stopped.
+pub const FROZEN_AFTER: Duration = Duration::from_secs(60);
+
 /// Where a peer stands against this node, as of the contact just opened
 /// (ADR-145). The count half of the divergence check trusts a peer's
 /// document count in the first and third states and not the second.
@@ -5546,7 +5789,8 @@ pub enum PeerPosition {
     Advancing,
     /// The peer is behind this node and its processed position on every
     /// origin it trails this node on has come back unchanged on
-    /// [`FROZEN_CONTACTS`] consecutive checked contacts. Not catching up:
+    /// [`FROZEN_CONTACTS`] consecutive checked contacts, over [`FROZEN_AFTER`]
+    /// or longer. Not catching up:
     /// whatever its count says is what it holds, and will keep holding.
     Frozen,
 }
@@ -5752,6 +5996,18 @@ pub struct PeerStalls {
     holds: HashMap<NodeId, PullHold>,
     round: RoundNotes,
     by_peer: HashMap<NodeId, Stall>,
+    /// How long a position stands still before it is [`PeerPosition::Frozen`]: [`FROZEN_AFTER`] where nothing is set
+    /// ([`crate::ReplicationConfig::frozen_after`]).
+    frozen_after: Option<Duration>,
+    /// The peers whose check was made in this tick ahead of a count repair's window ([`pull_then_repair`]).
+    checked_beside: BTreeSet<NodeId>,
+    /// An ordinary pull's whole-database snapshot was completed: read by the round that has a count repair behind it.
+    whole_pull_done: bool,
+    /// The ticks opened while a replay was under way ([`Self::probe_of_a_replay`]).
+    replay_probes: usize,
+    /// How long a round asks for the pages of one collection's snapshot, set by the loop to its interval, so that what
+    /// the peer writes meanwhile has its turn. `None` is the round's own deadline.
+    pages_for: Option<Duration>,
     /// The vectors rounds have read since the loop last took them: each
     /// peer's `theirs`, for the lag gauge (ADR-175's addendum).
     vectors_read: Vec<(SocketAddr, VersionVector)>,
@@ -5858,7 +6114,7 @@ pub struct PeerStalls {
     /// when a round begins. A defensive clear would make a timing wrongly
     /// left behind indistinguishable from none having been stored, and
     /// hide exactly the violation this invariant is written down to catch.
-    pulled: Option<kimmy_storage::PullTiming>,
+    pulled: std::collections::VecDeque<kimmy_storage::PullTiming>,
     /// What the rounds since this was last taken applied and counted, taken
     /// with [`PeerStalls::take_applied`] under the same invariant as
     /// `pulled`: recorded as each apply commits, so a round that fails after
@@ -6566,6 +6822,8 @@ struct Repairs {
     active_snapshot_origin: SnapshotOrigin,
     /// The repair in progress, and the collection it is for.
     active: Option<(CollectionId, Repair)>,
+    /// Where the replay in progress ends, from its first window on ([`PeerStalls::replay_until`]).
+    active_until: Option<Hlc>,
     /// Consecutive rounds the repair in progress has been handed out for
     /// without making progress — a round that failed, or a snapshot round
     /// that applied no page. Counted when the next round opens, from
@@ -6655,8 +6913,10 @@ pub const MEMBER_GRACE: Duration = Duration::from_secs(12 * 3600);
 pub const REPAIR_ATTEMPTS: u32 = 3;
 
 /// One peer's remembered position and how long it has held it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Stall {
+    /// When the remembered positions were first seen where they are.
+    since: std::time::Instant,
     /// The peer's processed position, as of the last checked contact, on
     /// every origin it then trailed this node on.
     trailing: BTreeMap<kimmy_core::Origin, Hlc>,
@@ -6673,9 +6933,50 @@ struct Stall {
     counted_this_open: bool,
 }
 
+impl Stall {
+    fn at(now: std::time::Instant) -> Self {
+        Self { since: now, trailing: BTreeMap::new(), unchanged: 0, counted_this_open: false }
+    }
+
+    /// Fold in one checked contact at `now`: what trails now, and whether every position remembered came back unchanged.
+    /// The answer is whether they have stood for [`FROZEN_CONTACTS`] contacts and for `after`.
+    ///
+    /// A not-moved sighting already recorded since this contact was last
+    /// opened does not count again (ADR-195): a moved position always
+    /// does, whatever the timing. Otherwise a rapid run of pulls inside
+    /// one open -- several pulls of one contact, or a whole chain of
+    /// reset ticks continuing it -- could reach `FROZEN_CONTACTS` far
+    /// faster than three actually-opened contacts would.
+    fn fold(
+        &mut self,
+        trailing: BTreeMap<kimmy_core::Origin, Hlc>,
+        still: bool,
+        now: std::time::Instant,
+        after: Duration,
+    ) -> PeerPosition {
+        if !still {
+            self.since = now;
+        }
+        if !(still && self.counted_this_open) {
+            self.unchanged = if still { self.unchanged.saturating_add(1) } else { 0 };
+            self.counted_this_open = true;
+        }
+        self.trailing = trailing;
+        let stood =
+            self.unchanged >= FROZEN_CONTACTS && now.saturating_duration_since(self.since) >= after;
+        if stood { PeerPosition::Frozen } else { PeerPosition::Advancing }
+    }
+}
+
 impl PeerStalls {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// With [`FROZEN_CONTACTS`] alone to say that a peer is frozen: for a test whose contacts take no time.
+    #[cfg(test)]
+    pub(crate) fn by_contacts() -> Self {
+        Self { frozen_after: Some(Duration::ZERO), ..Self::default() }
     }
 
     /// (D1-a) Judge each origin's stall against `peer` from one answered probe's `marks`. An origin is STALLED
@@ -6814,7 +7115,7 @@ impl PeerStalls {
     /// since this was last taken, whether or not the round went on to
     /// succeed (ADR-175).
     pub fn take_pull(&mut self) -> Option<kimmy_storage::PullTiming> {
-        self.pulled.take()
+        self.pulled.pop_front()
     }
 
     /// The vectors the rounds since this was last taken read from their
@@ -6833,6 +7134,18 @@ impl PeerStalls {
     /// tell a peer set aside in this tick from one set aside in an earlier one.
     pub fn begin_tick(&mut self, tick: u64) {
         self.deferral_tick = tick;
+        self.checked_beside.clear();
+    }
+
+    /// How long a position must stand still to be read as [`PeerPosition::Frozen`]
+    /// ([`crate::ReplicationConfig::frozen_after`]).
+    pub fn set_frozen_after(&mut self, still_for: Duration) {
+        self.frozen_after = Some(still_for);
+    }
+
+    /// How long a round asks for the pages of one collection's snapshot.
+    pub fn set_pages_for(&mut self, pages_for: Duration) {
+        self.pages_for = Some(pages_for);
     }
 
     /// Whether the contact about to run may have its `BeyondHorizon` set aside
@@ -8077,6 +8390,7 @@ impl PeerStalls {
     /// one ordinary tick or a whole chain of reset ticks continuing one
     /// draining contact.
     pub fn tick_opened(&mut self) {
+        self.checked_beside.clear();
         for repairs in self.repairs.values_mut() {
             repairs.counted = false;
         }
@@ -8920,6 +9234,7 @@ impl PeerStalls {
                 next.and_then(|key| repairs.queued.remove(&key).map(|repair| (key.0, repair)));
             repairs.stalled = 0;
             repairs.advanced = false;
+            repairs.active_until = None;
             repairs.tally = Tally::default();
             repairs.left_ids.clear();
             repairs.definitions = Default::default();
@@ -9304,6 +9619,64 @@ impl PeerStalls {
         });
     }
 
+    /// Whether the repair under way against `peer` leaves the round its ordinary pull ([`pull_then_repair`]): a replay,
+    /// and the snapshot of a collection. Not the snapshot of one a pull stopped at because this member has no record of
+    /// it: the pull stops there again until that is here. The first ask for a collection the peer lists and this member
+    /// does not is a round of its own, as its answer may be a line and is read against the vector this member asked
+    /// with; the pages after it go beside the pull.
+    fn goes_beside_the_pull(&self, peer: NodeId) -> bool {
+        self.repairs.get(&peer).is_some_and(|repairs| match repairs.active {
+            Some((_, Repair::Replay { .. })) => true,
+            Some((collection, Repair::Snapshot)) => match repairs.active_snapshot_origin {
+                SnapshotOrigin::Other => true,
+                SnapshotOrigin::Existence => self.snapshot_resumes(
+                    peer,
+                    Some(collection),
+                    kimmy_storage::SnapshotPolicy::All,
+                ),
+                SnapshotOrigin::UnknownFetch => false,
+            },
+            _ => false,
+        })
+    }
+
+    /// Whether a whole-database pull from `peer` is part-way.
+    fn whole_pull_held(&self, peer: NodeId) -> bool {
+        self.snapshots.get(&peer).is_some_and(|p| p.scope().is_none() && !p.is_complete())
+    }
+
+    /// Where the replay under way against `peer` ends: `held`, the highest position its first window could reach, for
+    /// all its windows.
+    fn replay_until(&mut self, peer: NodeId, held: Hlc) -> Hlc {
+        match self.repairs.get_mut(&peer) {
+            Some(repairs) => *repairs.active_until.get_or_insert(held),
+            None => held,
+        }
+    }
+
+    /// The collection this tick's probe is to name, out of the rotation's turn: every second tick, one whose replay is
+    /// under way against a peer. The members compare a collection that is written to only where the probe names it, and
+    /// the comparison may end the replay.
+    pub(crate) fn probe_of_a_replay(&mut self) -> Option<CollectionId> {
+        let replayed: BTreeSet<CollectionId> = self
+            .repairs
+            .values()
+            .filter_map(|repairs| match repairs.active {
+                Some((collection, Repair::Replay { .. })) => Some(collection),
+                _ => None,
+            })
+            .collect();
+        if replayed.is_empty() {
+            return None;
+        }
+        self.replay_probes = self.replay_probes.wrapping_add(1);
+        let (turn, among) = (self.replay_probes, replayed.len());
+        if turn % 2 == 0 {
+            return None;
+        }
+        replayed.into_iter().nth(turn / 2 % among)
+    }
+
     /// Whether a repair is planned or under way against `peer`.
     pub fn repairing(&self, peer: NodeId) -> bool {
         self.repairs
@@ -9389,18 +9762,10 @@ impl PeerStalls {
             return PeerPosition::CaughtUp;
         }
 
-        let stall = self.by_self.entry(peer).or_default();
+        let (now, after) = (self.hold_now(), self.frozen_after.unwrap_or(FROZEN_AFTER));
+        let stall = self.by_self.entry(peer).or_insert_with(|| Stall::at(now));
         let still = !stall.trailing.is_empty()
             && stall.trailing.iter().all(|(origin, at)| mine_at.get(*origin) == *at);
-        // A not-moved sighting already recorded since this contact was last
-        // opened does not count again (ADR-195): a moved position always
-        // does, whatever the timing.
-        let throttled = still && stall.counted_this_open;
-        if !throttled {
-            stall.unchanged = if still { stall.unchanged.saturating_add(1) } else { 0 };
-            stall.counted_this_open = true;
-        }
-        stall.trailing = trailing;
         // Defensive: the sync loop does not reach `Frozen` here. `peers` re-reads
         // `mine_at` every tick, and a checked contact leaves this node covering
         // the peer's servable vector, so on the next checked contact every
@@ -9408,11 +9773,7 @@ impl PeerStalls {
         // inbound replication has stopped makes no checked contacts at all; its
         // PEERS' side catches it (ADR-145). Kept so a self side read at the same
         // position contact after contact compares rather than defers for ever.
-        if stall.unchanged >= FROZEN_CONTACTS {
-            PeerPosition::Frozen
-        } else {
-            PeerPosition::Advancing
-        }
+        stall.fold(trailing, still, now, after)
     }
 
     /// Fold in the vector this checked contact with `peer` opened with, and
@@ -9440,26 +9801,11 @@ impl PeerStalls {
             return PeerPosition::CaughtUp;
         }
 
-        let stall = self.by_peer.entry(peer).or_default();
+        let (now, after) = (self.hold_now(), self.frozen_after.unwrap_or(FROZEN_AFTER));
+        let stall = self.by_peer.entry(peer).or_insert_with(|| Stall::at(now));
         let still = !stall.trailing.is_empty()
             && stall.trailing.iter().all(|(origin, at)| theirs.get(*origin) == *at);
-        // A not-moved sighting already recorded since this contact was last
-        // opened does not count again (ADR-195): a moved position always
-        // does, whatever the timing. Otherwise a rapid run of pulls inside
-        // one open -- several pulls of one contact, or a whole chain of
-        // reset ticks continuing it -- could reach `FROZEN_CONTACTS` far
-        // faster than three actually-opened contacts would.
-        let throttled = still && stall.counted_this_open;
-        if !throttled {
-            stall.unchanged = if still { stall.unchanged.saturating_add(1) } else { 0 };
-            stall.counted_this_open = true;
-        }
-        stall.trailing = trailing;
-        if stall.unchanged >= FROZEN_CONTACTS {
-            PeerPosition::Frozen
-        } else {
-            PeerPosition::Advancing
-        }
+        stall.fold(trailing, still, now, after)
     }
 }
 
@@ -10977,6 +11323,9 @@ mod stalled_pull_tests;
 mod clock_stop_site_tests;
 
 #[cfg(test)]
+mod count_repair_front_tests;
+
+#[cfg(test)]
 mod clock_stop_push_tests;
 
 #[cfg(test)]
@@ -11609,7 +11958,7 @@ mod tests {
     fn a_repeated_not_moved_sighting_since_the_contact_last_opened_does_not_count_again() {
         let peer = node(1);
         let me = node(2);
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
 
         let mine = vector(&[(me, 100), (peer, 5)]);
         let theirs = vector(&[(me, 10), (peer, 5)]);
@@ -11650,7 +11999,7 @@ mod tests {
     fn a_moved_position_always_counts_whether_or_not_the_contact_reopened() {
         let peer = node(1);
         let me = node(2);
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         stalls.tick_opened(); // once, at the start -- never again below
 
         let mine = vector(&[(me, 100), (peer, 5)]);
@@ -11674,7 +12023,7 @@ mod tests {
     fn an_opened_contact_every_tick_counts_every_still_sighting() {
         let peer = node(1);
         let me = node(2);
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
 
         let mine = vector(&[(me, 100), (peer, 5)]);
         let theirs = vector(&[(me, 10), (peer, 5)]);
@@ -11709,7 +12058,7 @@ mod tests {
     fn the_count_probe_is_deferred_for_a_moving_peer_and_compared_for_a_still_one() {
         let peer = node(1);
         let me = node(2);
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
 
         // Behind and advancing: the peer's processed position on this
         // node's origin moves on every contact, the shape of a backlog
@@ -11728,7 +12077,7 @@ mod tests {
         // first sighting is the memo being written, the next
         // `FROZEN_CONTACTS` are it standing still, and the probe goes out
         // on the last of those.
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         let theirs = vector(&[(me, 50), (peer, 5)]);
         for sighting in 1..=FROZEN_CONTACTS {
             stalls.tick_opened();
@@ -11795,6 +12144,34 @@ mod tests {
         assert!(count_catching_up(false, Some(&own)), "this member's own marker");
     }
 
+    /// Contacts say nothing of time: a peer that builds an index stands still for as many as fit in that, and is only
+    /// behind. It is frozen after [`FROZEN_CONTACTS`] contacts **and** [`FROZEN_AFTER`], on either side of the count,
+    /// and a move starts both again.
+    #[test]
+    fn a_peer_is_frozen_after_three_contacts_and_a_minute() {
+        use PeerPosition::{Advancing, Frozen};
+        let (peer, me) = (node(1), node(2));
+        let mut stalls = PeerStalls::new();
+        let begun = std::time::Instant::now();
+        let mut contact = |after: Duration, theirs: u64| {
+            stalls.set_hold_clock_for_test(Some(begun + after));
+            stalls.tick_opened();
+            let (behind, ahead) = (vector(&[(me, theirs)]), vector(&[(me, 1_000)]));
+            let peers = stalls.observe(peer, &behind, &ahead);
+            assert_eq!(stalls.observe_self(peer, &ahead, Some(&behind)), peers, "after {after:?}");
+            peers
+        };
+        let secs = Duration::from_secs;
+        for second in 0..60 {
+            assert_eq!(contact(secs(second), 50), Advancing, "a contact each second: {second}");
+        }
+        assert_eq!(contact(secs(60), 50), Frozen, "a minute, and long past three contacts");
+        assert_eq!(contact(secs(61), 60), Advancing, "it moved");
+        assert_eq!(contact(secs(120), 60), Advancing, "59 s since");
+        assert_eq!(contact(secs(200), 60), Advancing, "the second time where it was");
+        assert_eq!(contact(secs(201), 60), Frozen, "and the third");
+    }
+
     /// The two movements that must not break a stall's run, and the one that
     /// must — all on witnessed positions (ADR-146). This node moving ahead
     /// on its own origin, or gaining a new origin from a third member, is
@@ -11808,7 +12185,7 @@ mod tests {
         let peer = node(1);
         let me = node(2);
         let third = node(3);
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
 
         // What the peer has processed, on each contact -- each its own
         // opened contact, as a real tick's first pull always is (ADR-195).
@@ -11859,7 +12236,7 @@ mod tests {
 
         // Draining the peer's writes: this node's position on the peer's
         // origin moves on every contact.
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         for my_wall in [10u64, 20, 30, 40, 50, 60, 70] {
             let mine_at = vector(&[(me, 50), (peer, my_wall)]);
             let position = stalls.observe_self(peer, &their_servable, Some(&mine_at));
@@ -11871,7 +12248,7 @@ mod tests {
 
         // Wedged: the same position comes back, each contact its own opened
         // one (ADR-195).
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         let stuck = vector(&[(me, 50), (peer, 40)]);
         for sighting in 1..=FROZEN_CONTACTS {
             stalls.tick_opened();
@@ -11926,7 +12303,7 @@ mod tests {
             mine_at: Some(mine.clone()),
         });
 
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         for contact in 0..=FROZEN_CONTACTS {
             let position =
                 stalls.position(peer, &their_witnessed, &mine, &their_servable, probe.as_ref());
@@ -11939,7 +12316,7 @@ mod tests {
         }
 
         // The same reading on the witnessed vector: what the wrong pairing does.
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         assert_eq!(
             stalls.observe_self(peer, &their_witnessed, Some(&mine)),
             PeerPosition::Advancing,
@@ -11983,7 +12360,7 @@ mod tests {
         let their_servable = vector(&[(me, 80), (peer, 5)]);
         let their_witnessed = vector(&[(me, 100), (peer, 5)]);
 
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         for _ in 0..=FROZEN_CONTACTS {
             let position = stalls.observe(peer, &their_witnessed, &mine);
             assert_eq!(position, PeerPosition::CaughtUp, "processed everything this node has");
@@ -11997,7 +12374,7 @@ mod tests {
         // The same peer on the servable vector: what the gate did before,
         // and what it still does for a peer that did not say what it has
         // processed. Each contact its own opened one (ADR-195).
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         for _ in 0..FROZEN_CONTACTS {
             stalls.tick_opened();
             let position = stalls.observe(peer, &their_servable, &mine);
@@ -12013,7 +12390,7 @@ mod tests {
 
         // A peer that has genuinely not processed everything is behind,
         // however much it can serve.
-        let mut stalls = PeerStalls::new();
+        let mut stalls = PeerStalls::by_contacts();
         let trailing = vector(&[(me, 90), (peer, 5)]);
         let position = stalls.observe(peer, &trailing, &mine);
         assert_eq!(position, PeerPosition::Advancing);
@@ -12713,6 +13090,8 @@ mod tests {
         let orders = engine.create_collection("shop", "orders").unwrap();
         let origin = node(3);
         let theirs = vector(&[(origin, 9_000)]);
+        // What a count repair is for lies below this member's position, and the pull before it has nothing to ask for.
+        engine.absorb_witnessed(&theirs).unwrap();
 
         async fn fake_peer(
             mut stream: DuplexStream,
@@ -12794,6 +13173,8 @@ mod tests {
         let orders = engine.create_collection("shop", "orders").unwrap();
         let origin = node(3);
         let theirs = vector(&[(origin, 9_000)]);
+        // What a count repair is for lies below this member's position, and the pull before it has nothing to ask for.
+        engine.absorb_witnessed(&theirs).unwrap();
 
         async fn fake_peer(
             mut stream: DuplexStream,
@@ -15285,6 +15666,10 @@ mod tests {
         let mut stalls = PeerStalls::new();
         assert!(stalls.plan_repair(node, grow.id, Repair::Snapshot));
         assert!(stalls.plan_repair(node, quiet.id, Repair::Snapshot), "queued behind it");
+        // The pull before the snapshot would bring all of it by entries: this member counts it as had, so that what is
+        // here is what the snapshot brought.
+        let counts_as_had = || a.absorb_witnessed(&b.witnessed_vector().unwrap()).unwrap();
+        counts_as_had();
         let active = |stalls: &PeerStalls| stalls.repairs.get(&node).and_then(|r| r.active);
         // One page a round: the snapshot deadline is past, and it is checked between pages.
         // The round is the production one, so the slot is freed by its own call.
@@ -15324,6 +15709,7 @@ mod tests {
             // The tail grows faster than the walk.
             b.insert_many(&grow, rows(next_id, 2 * page)).unwrap();
             next_id += 2 * page;
+            counts_as_had();
         }
         let freed_after = freed_after.expect("30 rounds and the snapshot chased the tail still");
         assert!(freed_after <= 4, "it walks the three pages it began with: {freed_after}");
@@ -15331,7 +15717,7 @@ mod tests {
         round(&a, &b, node, &mut stalls).await;
         let handed = a.get_collection("shop", "quiet").expect("the queued repair ran");
         assert_eq!(a.count_by_id(handed.id).unwrap(), Some(1));
-        // What was written after it began is not in the pull: it comes by entries.
+        // What was written after it began is not in the snapshot's pull: it comes by entries.
         let received = a.get_collection("shop", "grow").unwrap();
         assert_eq!(a.count_by_id(received.id).unwrap(), Some(3 * page as u64));
     }

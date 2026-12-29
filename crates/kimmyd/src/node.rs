@@ -3387,8 +3387,9 @@ async fn spawn_cluster(
     let replicate = kimmy_cluster::replicate(
         engine,
         kimmy_cluster::ReplicationConfig {
-            // Internal: not a setting of kimmyd's config file.
+            // Internal, both: not a setting of kimmyd's config file.
             digest_stall: kimmy_cluster::DEFAULT_DIGEST_STALL,
+            frozen_after: kimmy_cluster::FROZEN_AFTER,
             record_rounds_for_tests: false,
             seeds: config.cluster.seeds.clone(),
             secret,

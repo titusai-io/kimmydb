@@ -610,6 +610,9 @@ pub struct ReplicationConfig {
     /// 10 minutes, and at least `STALL_PROBES` answered probes). Internal, not an operator setting: the rows set it
     /// short. Carried into the loop's `PeerStalls`, which judges each (peer, origin) against it.
     pub digest_stall: Duration,
+    /// How long a peer behind this member must stand still before its document counts are compared all the same
+    /// ([`crate::FROZEN_AFTER`]). Internal, not an operator setting: a test with a short interval sets it short.
+    pub frozen_after: Duration,
     /// Fill the round report's `digest_asks` and `repairs_planned` (a record for tests: each ask and planned
     /// repair cloned). Off by default; kimmyd never sets it.
     pub record_rounds_for_tests: bool,
@@ -757,6 +760,7 @@ impl ReplicationConfig {
             on_peer_staleness: None,
             on_round: None,
             digest_stall: DEFAULT_DIGEST_STALL,
+            frozen_after: crate::FROZEN_AFTER,
             record_rounds_for_tests: false,
             lag_vectors: None,
             catch_up: None,
@@ -960,6 +964,8 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
     // metrics), so its presence cannot be the test.
     stalls.recording = config.record_rounds_for_tests;
     stalls.set_digest_stall(config.digest_stall);
+    stalls.set_frozen_after(config.frozen_after);
+    stalls.set_pages_for(config.sync_interval);
     #[cfg(test)]
     stalls.watched_as(engine.node_id());
     // What the loop guard of the document repair judges time by: the time since here.
@@ -1477,6 +1483,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                 {
                     warn!(%error, "could not refresh pending register repair plans");
                 }
+                divergence.name_probe(stalls.probe_of_a_replay());
                 let probe = advance_probe_on(&mut divergence, mine_collections).map(|id| {
                     // This node's count and the vector it is judged against,
                     // from one snapshot so the vector cannot name an entry the
@@ -1843,7 +1850,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             members.note_unheard(peer, Instant::now());
                         }
                     }
-                    if let Some(pull) = stalls.take_pull() {
+                    while let Some(pull) = stalls.take_pull() {
                         report.pulls.pulled(&pull);
                     }
                     // Likewise what those applies refused, declined and
@@ -1938,11 +1945,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                                             || (draining.is_empty() && set_aside.is_empty()),
                                         "the held pull's contact is not alone"
                                     );
+                                    // A round beside a replay makes its check with the first pull
+                                    // of the tick, and the replay's windows follow it (ADR-324).
+                                    contact.keep_check(&mut outcome);
                                     draining.push_back(contact);
                                     continue;
                                 }
                                 AfterPull::End(ended) => ended,
                             };
+                            std::mem::take(&mut contact.checked).put_back(&mut outcome);
                             // How the contact ended, counted once per contact
                             // on the pull that ended it (ADR-175).
                             report.pulls.ended(ended);
@@ -2723,6 +2734,8 @@ struct Contact {
     /// Pulls that moved this node's position, applied or not: what the
     /// ceiling's warning counts (ADR-157, ADR-194).
     advanced: usize,
+    /// The check an earlier of its pulls made, where the last one makes none.
+    checked: crate::transport::Checked,
     /// Everything the pulls accounted for, [`kimmy_storage::SyncOutcome::total`]
     /// summed: what decides whether this contact merged anything worth a
     /// line, on the same terms as before a contact could make more than one
@@ -2751,8 +2764,17 @@ impl Contact {
             partial: 0,
             advanced: 0,
             total: 0,
+            checked: Default::default(),
             slowest: Duration::ZERO,
             total_took: Duration::ZERO,
+        }
+    }
+
+    /// Keep the check a pull that others follow has made, for the contact's end.
+    fn keep_check(&mut self, outcome: &mut kimmy_storage::SyncOutcome) {
+        let made = crate::transport::Checked::take(outcome);
+        if made.ran() {
+            self.checked = made;
         }
     }
 

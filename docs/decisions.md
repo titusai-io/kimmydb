@@ -35079,6 +35079,53 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 
 ---
 
+## ADR-324 — A repair of a count does not hold up what is new
+
+**Status:** accepted, for 0.77.0. Amends [ADR-148](#adr-148--a-window-is-trusted-only-up-to-the-vector-that-introduced-it-and-a-stamp-is-minted-only-under-the-writer) (what a round asks for while it repairs a count) and [ADR-145](#adr-145--the-count-half-compares-against-a-peer-that-is-behind-but-standing-still-and-the-divergence-gauge-says-how-old-its-reading-is) (when a member that is behind counts as stopped). Nothing changes in the store or in the protocol between members.
+
+**The problem.** A confirmed count finding is repaired by a replay of the peer's oplog from the start of the collection, window by window. Until it had reached the end, every pull from that peer asked from the place of the replay, and the oplog is read in the order of its stamps. So what the peer wrote meanwhile came last. With 38,500 entries it came 44 s late, and `kimmy_replication_lag_seconds` rose with it. Nothing was lost.
+
+And the replay was for nothing. A member whose position does not move is taken for stopped, and its count is then compared although it is behind. That rule counted three contacts, which with an interval of one second are over in three seconds. A member that builds an index, or is short of processor time, does not move for longer than that.
+
+**Decision.**
+
+1. **A round with a count repair under way pulls what is new first**, exactly as it would with no repair, and then does one window of the repair: a window of the replay, or for one interval the pages of the snapshot of that collection. So the length of a repair costs work and no delay. A round does no more than one window of either, so neither keeps the other from its end.
+2. **A replay ends where it has passed what this member had witnessed when it began.** It used to end at the tail of the peer, which a peer that writes faster than a window for each round moves away for ever.
+3. **A member counts as stopped after three contacts and a minute** (`FROZEN_AFTER`).
+4. **The members compare the collection again while the replay runs**, in the first round of a tick, after the pull has reached the tail, and every second tick names that collection for it. If the cut digest ([ADR-230](#adr-230--the-cut-digest-a-kept-xor-per-collection-compared-at-the-cut-two-members-have-both-processed-finds-the-lost-update-the-count-cannot-see)) says that both hold the same documents, the replay ends there. The count alone does not end it: two counts can be equal by chance while one document is missing and another too many. Nor does it end early while this member holds an event of its own parked, which a replay is also there to release.
+
+**Why the position cannot run ahead of what is missing.** A member's *witnessed* position is what it has processed, and what lies below it no pull asks for again. The document that a repair is there to bring is missing *below* that position; this is why only a repair brings it.
+
+- The pull of what is new starts at that position and claims what it walked from there on, without a gap. That is the pull there always was, and the repair changes nothing in it.
+- The replay starts below, in the middle of what the peer holds, and **claims nothing**. Its window is applied against the smaller of what the peer holds and what this member had witnessed already, for each origin, so there is nothing that it could raise. This is not only for safety. If the peer takes in older writes of a third member while the replay is past their stamps, the end of the window is above them, and a window that claimed all that lies below its end would claim them, although neither the replay nor the pull has read them.
+- The snapshot of one collection grants no coverage ([ADR-152](#adr-152--a-snapshot-repair-pulls-one-collection-a-page-per-commit-and-resumes-where-it-stopped)).
+- That the hole is filled is written down nowhere. The replay's place, and where it ends, are in memory. After a restart in the middle, the store has the position that the pulls have earned, and no word of the repair. The check finds the difference again and the replay starts from the floor again.
+
+What this member can *serve* is another vector, the highest stamp it holds of each origin, and it says nothing about holes below it. A later write of an origin raises it over a hole, by a pull from any member, as it did before. A third member that has not got the missing document either, and pulls from this one, then passes it by too, and finds that with its own check. One case is new: where the origin had written nothing since the missing document, its next write now comes before the replay has filled the hole, and not after it.
+
+**Bounds.** New writes of the peer are there after the round that is under way and the next one: a window of the replay is 1,024 entries or 16 MiB, and the pages of a snapshot end after one interval. The replay takes up to twice the rounds under a load that fills each pull. A member that has really stopped is found a minute after it stopped and not after 15 s, at the default interval.
+
+**Not changed.** The snapshot of a collection that a pull stopped at, because this member has no record of it, still goes before the pull: the pull stops there again until it is here. So does a snapshot of the whole database. And the first ask for a collection that the peer lists and this member does not is a round of its own, since its answer may be one line that is read against the position this member asked with; the pages after it go beside the pull.
+
+**Measured.** Two members with 100,000 documents and an interval of one second. One stands still while it builds an index, and is given a new document every quarter of a second. How long until the other has it, in two shapes of the stall, one run each:
+
+| | the repair | slowest new document | highest lag |
+|---|---|---|---|
+| before | needless, 52 s and 67 s | 49.7 s and 45.0 s | 59 s and 70 s |
+| now | none | 0.6 s and 0.7 s | 0 |
+| now, with three contacts enough as before | needless, ended early after 5 s and 38 s | 1.5 s and 1.3 s | 0 |
+| the same, and no early end | needless, to its end, 67 s | 1.3 s | 0 |
+
+The last two rows are builds for the measurement: they show the repair and the pull side by side, which the first two decisions are about.
+
+Three members, one of them on the release before, which write and delete at full speed, and that one killed three times and slow to come back. Before, in turns with the change, each of 3 runs had a needless repair, and the new writes of the killed member came to the two others up to 6 s, 74 s and 56 s late. With the change none of 3 had one, and the latest came after 1.9 s.
+
+**Rejected.** *A flag in what the members tell each other, "I am applying":* it would need the protocol, and a member that is stuck in one apply says so too. *To compare counts only at a cut:* that is what the digest does. *To keep the replay's place in the store:* a restart would go on in the middle, and there is nothing that says the finding still stands.
+
+**Tests.** `what_the_peer_writes_during_a_replay_arrives_with_the_next_round`, `a_replay_ends_though_the_peer_writes_more_than_a_window_a_round`, `a_replay_claims_none_of_the_older_writes_its_peer_takes_in_meanwhile` (with a restart in the middle), `what_the_peer_writes_during_a_scoped_snapshot_arrives_with_the_next_round`, `what_the_peer_writes_during_the_snapshot_of_an_unheld_collection_arrives_with_the_next_round`, `a_replay_that_is_not_needed_ends_with_the_first_check_that_finds_the_two_the_same`, `a_repair_ends_where_the_pull_before_it_took_the_peers_whole_state`, `every_second_tick_of_a_replay_compares_its_collection`, `a_peer_is_frozen_after_three_contacts_and_a_minute`, and in the loop of a member `a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhile` and `a_contact_that_ends_in_the_middle_of_a_replay_reports_the_check_of_its_first_pull`.
+
+---
+
 ## ADR-325 — An upsert of many fields is made before it has the writer
 
 **Status:** accepted, for 0.77.0. Follows [ADR-299](#adr-299--single-node-bulk-write-optimization-wave-wide-sorted-cursormut-bulk-splicing-off-lock-field-compact-templates-async-combiner-follower-wait-ewma-hold-budgeted-wave-cap-and-vectorsbulk-fast-path), which makes the merge state of an insert before the writer's turn. Nothing changes in the store, in the protocol between members or in what a client is sent.

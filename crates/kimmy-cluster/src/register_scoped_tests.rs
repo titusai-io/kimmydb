@@ -600,6 +600,8 @@ async fn count_repair_refuses_scoped_fallback_for_held_hidden_physical() {
     let other = peer_a.engine.create_collection(DB, "later_coll").unwrap();
     peer_a.engine.insert(&other, doc! { "_id": 99 }).unwrap();
     collect_all_oplog(&peer_a.engine);
+    // The member counts all of it as had, as where a count is compared: its pull has nothing to ask for.
+    member.engine.absorb_witnessed(&peer_a.engine.witnessed_vector().unwrap()).unwrap();
 
     // Record a confirmed count divergence for `stage_id` against peer A.
     let mut divergence = DivergenceTracker::new();

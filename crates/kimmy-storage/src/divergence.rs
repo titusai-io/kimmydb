@@ -365,6 +365,8 @@ pub fn next_probe(
 #[derive(Debug, Default)]
 pub struct DivergenceTracker {
     cursor: Option<CollectionId>,
+    /// The collection the next probe names out of its turn ([`Self::name_probe`]).
+    named: Option<CollectionId>,
     /// What the most recent contact with each peer found existentially
     /// divergent, whether or not it was enough on its own to confirm.
     pending: HashMap<NodeId, BTreeSet<CollectionId>>,
@@ -463,8 +465,17 @@ impl DivergenceTracker {
         }
         self.definition_confirmed.retain(|_, confirmed| !confirmed.is_empty());
 
+        if let Some(named) = self.named.take().filter(|id| mine.contains(id)) {
+            return Some(named);
+        }
         self.cursor = next_probe(mine, self.cursor);
         self.cursor
+    }
+
+    /// Have the next [`Self::advance_probe`] return `collection`, if this node still holds it, and leave the rotation
+    /// where it is.
+    pub fn name_probe(&mut self, collection: Option<CollectionId>) {
+        self.named = collection;
     }
 
     /// Forget every finding, pending or confirmed, against a peer that is not in

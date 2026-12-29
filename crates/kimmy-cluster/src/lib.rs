@@ -115,9 +115,9 @@ pub use push_notify::{
 };
 pub use spent_lives::{SpentLives, SpentLivesWait, WaitsFor};
 pub use transport::{
-    AcceptErrorHook, AcceptListener, DefinitionJudgement, DigestRepairOutcome, FROZEN_CONTACTS,
-    Judgement, PeerPosition, PeerStalls, PushHook, REPAIR_ATTEMPTS, REPAIR_COOLDOWN_ROUNDS, Repair,
-    RepairCounts, ReplayCounters, ReplayResult, RowResult, ServeFailHook, ServeFailure,
-    accept_error_is_the_listeners, replay_counters, serve, serve_with, serve_with_wake, sync_once,
-    sync_once_with,
+    AcceptErrorHook, AcceptListener, DefinitionJudgement, DigestRepairOutcome, FROZEN_AFTER,
+    FROZEN_CONTACTS, Judgement, PeerPosition, PeerStalls, PushHook, REPAIR_ATTEMPTS,
+    REPAIR_COOLDOWN_ROUNDS, Repair, RepairCounts, ReplayCounters, ReplayResult, RowResult,
+    ServeFailHook, ServeFailure, accept_error_is_the_listeners, replay_counters, serve, serve_with,
+    serve_with_wake, sync_once, sync_once_with,
 };
