@@ -540,7 +540,7 @@ pub fn next_index_id(&self) -> u32 {
 | Single-document write | Atomic and durable at commit |
 | Document + its oplog entry | Same transaction — cannot diverge |
 | `update` / `delete` by filter | Operators applied **inside the write transaction**, on the image it holds; matched and written as one unit (ADR-083) |
-| `update` / `delete` with `multi: true` | **Chunked**: one transaction per `storage.multi_chunk_docs` documents (default 1,000), each chunk all or nothing, the writer released between chunks (ADR-086) |
+| `update` / `delete` with `multi: true` | **Chunked**: one transaction per `storage.multi_chunk_docs` documents (default 1,000), or fewer where they are large for the memory of the member, each chunk all or nothing, the writer released between chunks (ADR-086) |
 | Crash mid-request | Every chunk that committed stays; the chunk in flight is lost whole; the oplog reflects exactly what landed, and the response's `commits` says how many chunks did |
 | A failure after the first chunk | The later chunks wait for the writer with no time limit, so a busy writer no longer splits a request; any failure after the first commit answers `500 partially_applied` with the committed chunks' counts (ADR-192) |
 | `insert_many` | One transaction; all or nothing |
@@ -556,7 +556,10 @@ pub fn next_index_id(&self) -> u32 {
 > ([HTTP API](http-api.md#a-request-that-was-partly-applied)). Set
 > `storage.multi_chunk_docs` to 10,000 to make requests up to that size
 > all-or-nothing again, at the price of holding the writer for the whole
-> request. There are still no transactions *across* requests.
+> request. That holds only where the documents fit in one commit: one ends
+> when its documents take an eighth of the memory that the store leaves,
+> 56 MiB on a member of 1 GB, and `commits` says how many there were. There
+> are still no transactions *across* requests.
 
 ### The commit log
 

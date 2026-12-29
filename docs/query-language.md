@@ -1487,7 +1487,7 @@ written.
 `update` and `delete` go through the same in-transaction path since ADR-083,
 so the same table applies to each chunk of them. A
 `multi: true` request commits in chunks of `storage.multi_chunk_docs`
-documents, releasing the writer between chunks, so any number of matches is
+documents, or fewer where they are large, releasing the writer between chunks, so any number of matches is
 allowed and the response reports `commits` (ADR-086). A failure after the
 first chunk answers `partially_applied` with what landed (ADR-192).
 

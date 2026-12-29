@@ -1435,6 +1435,9 @@ pub(crate) struct WriteTxn<'a> {
     /// The bytes of index entries that clients' writes have added and removed through this
     /// transaction: a request that is made in several commits ends one by it.
     entry_bytes: std::sync::atomic::AtomicUsize,
+    /// The bytes of the oplog rows that this transaction has added: the documents with their merge states. They end a
+    /// commit in the same way.
+    stored_bytes: std::sync::atomic::AtomicUsize,
     /// The call that began this transaction, for the report of [`crate::capture::equivalence`].
     #[cfg(any(test, feature = "test-hooks"))]
     begun_at: &'static std::panic::Location<'static>,
@@ -1459,6 +1462,11 @@ impl WriteTxn<'_> {
     /// The bytes noted so far ([`Self::note_entry_bytes`]).
     pub(crate) fn entry_bytes(&self) -> usize {
         self.entry_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The bytes of the oplog rows added so far.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.stored_bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Mark this transaction as a combined multi-writer batch of `ops` logical commits
@@ -6825,6 +6833,7 @@ impl Engine {
             append_only_replicated_mutations: std::sync::atomic::AtomicU64::new(0),
             mutated: std::sync::atomic::AtomicBool::new(false),
             entry_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stored_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             begun_at: std::panic::Location::caller(),
         })
@@ -11326,6 +11335,7 @@ pub(crate) fn append_row_of(
     tables.txn().note_mutation();
     let mut row = Vec::new();
     codec::encode_oplog_row_into(entry, fresh, &mut row);
+    tables.txn().stored_bytes.fetch_add(row.len(), std::sync::atomic::Ordering::Relaxed);
     let oplog = tables.oplog()?;
     let existed = oplog.insert(key.as_slice(), row.as_slice())?.is_some();
     // The one way a violation entry enters the oplog, and so the one place its

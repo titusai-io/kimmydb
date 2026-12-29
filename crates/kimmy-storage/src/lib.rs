@@ -42,6 +42,8 @@ mod collection_mark;
 pub mod collection_names;
 #[cfg(test)]
 mod collection_names_tests;
+#[cfg(test)]
+mod commit_bytes_tests;
 mod commit_log;
 #[cfg(test)]
 mod concerning_tests;

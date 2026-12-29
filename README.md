@@ -214,7 +214,7 @@ acknowledges survives a crash, and a reader never sees half a write.
 | `update` / `delete` by filter | Atomic read-modify-write inside the write transaction — concurrent `$inc`s all land |
 | `find_and_modify` | Atomic claim-and-return; two callers never claim the same document |
 | Bulk insert (`insert_many`) | All or nothing: a duplicate `_id` anywhere inserts nothing |
-| `update` / `delete` with `multi: true` | Atomic **per chunk** of `storage.multi_chunk_docs` documents (default 1,000); the writer is released between chunks and the response's `commits` says how many landed |
+| `update` / `delete` with `multi: true` | Atomic **per chunk** of `storage.multi_chunk_docs` documents (default 1,000), or fewer where they are large; the writer is released between chunks and the response's `commits` says how many landed |
 | Reads | Snapshot-isolated per request |
 | Anything across two requests | **No guarantee.** There are no multi-request or multi-document transactions, and none are planned |
 

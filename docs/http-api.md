@@ -503,7 +503,8 @@ writes in one transaction, on the image that transaction holds, so two
 concurrent `$inc`s on one document both land — the same guarantee
 `find_and_modify` makes, through the same engine path (ADR-083). A
 `multi: true` request commits in **chunks** of `storage.multi_chunk_docs`
-documents (default 1,000): each chunk is one durable commit, the
+documents (default 1,000), or fewer where they are large for the memory of
+the member: each chunk is one durable commit, the
 writer is released between chunks, and the response's `commits` field says
 how many chunks landed ([ADR-086](decisions.md)). A chunk in which nothing
 changed is not committed and not counted.
@@ -1104,7 +1105,7 @@ line of the request's memory limit and the node's pool: `limitBytes`
 ([ADR-255](decisions.md), [Aggregation](aggregation.md#merge)). It answers
 `{"documents": [], "count": 0, "merge": {"matched", "inserted", "replaced", "merged",
 "kept", "discarded", "commits"}}` (`"out": {"inserted", "commits"}` for `$out`), in
-chunks of `storage.multi_chunk_docs` and **not atomically**: a failure in a later chunk
+chunks of `storage.multi_chunk_docs`, or fewer documents where they are large, and **not atomically**: a failure in a later chunk
 is `500 partially_applied` with the counts that landed, and the earlier chunks stand.
 `explain: true` on it plans and writes nothing.
 

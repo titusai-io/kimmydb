@@ -12,8 +12,8 @@
 //! # Chunks, and what a failure leaves
 //!
 //! The documents are written in transactions of at most
-//! [`Engine::multi_chunk_docs`], or fewer whose index entries come to
-//! [`index::ENTRY_BYTES_ENDING_A_COMMIT`], the way a `multi` update is: a failure aborts
+//! [`Engine::multi_chunk_docs`], or fewer where these or their index entries are large
+//! ([`crate::engine::WriteTxn::ends_a_commit`]), the way a `multi` update is: a failure aborts
 //! the chunk it is in and leaves the earlier ones committed, published and
 //! replicating. Once one chunk has committed the request goes on waiting for
 //! the writer without a budget, and any failure after it is
@@ -311,8 +311,7 @@ impl Engine {
     }
 
     /// One transaction of [`Self::write_documents`], which takes up to `chunk` documents
-    /// from `rest`, or fewer when they have added
-    /// [`index::ENTRY_BYTES_ENDING_A_COMMIT`] to the indexes: the counts of the
+    /// from `rest`, or fewer when they [end the commit](crate::engine::WriteTxn::ends_a_commit): the counts of the
     /// decisions taken and the entries to publish. A failure comes with the
     /// number of documents whose commit is in doubt, as in `modify_chunk`.
     fn write_chunk(
@@ -340,7 +339,7 @@ impl Engine {
                 txn.abort().map_err(none)?;
                 return Err(none(e));
             }
-            if txn.entry_bytes() >= index::ENTRY_BYTES_ENDING_A_COMMIT {
+            if txn.ends_a_commit() {
                 break;
             }
         }

@@ -527,7 +527,8 @@ and writes nothing. `commits` is the write transactions that committed something
   a client's would. A document that violates a unique index is refused the way an
   insert is (`409 unique_violation`).
 - **Not atomic.** The documents are written in transactions of at most
-  `storage.multi_chunk_docs` (default 1,000), as a `multi: true` update is, and the
+  `storage.multi_chunk_docs` (default 1,000), or fewer where they are large, as a
+  `multi: true` update is, and the
   writer is released between them. A failure aborts the chunk it is in and **leaves
   the earlier chunks written, published and replicating**; the answer is then
   `500 partially_applied`, whose `applied` holds the counts of what landed and
@@ -556,7 +557,8 @@ database ([ADR-255](decisions.md), [ADR-272](decisions.md)).
 
 - **New or empty target (insert-only).** When this member holds the target as missing
   or empty (including one emptied by deletes), `$out` creates it if missing and inserts
-  in chunks of `storage.multi_chunk_docs` (not atomic). The pipeline may not read its
+  in chunks of `storage.multi_chunk_docs`, or fewer documents where they are large
+  (not atomic). The pipeline may not read its
   own target (`400`). Across members the target can already hold documents, and an `_id`
   written elsewhere meets the output by last-writer-wins ([ADR-006](decisions.md)).
 - **Populated target (replacing `$out`).** When this member holds at least one live

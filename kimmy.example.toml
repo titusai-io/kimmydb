@@ -226,6 +226,7 @@ gc_interval_secs = 600
 # request can hold it, and a crash or a refusal loses at most the chunk in
 # flight — the oplog reflects exactly what landed. Larger amortises the
 # cost of a commit over more documents; smaller lets other writers in sooner.
+# A chunk of large documents ends sooner, by the memory they take.
 # Must be between 1 and 10,000.
 multi_chunk_docs = 1000
 

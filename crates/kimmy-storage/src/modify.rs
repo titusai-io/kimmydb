@@ -56,7 +56,7 @@ use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::meta::CollectionMeta;
-use crate::state_memory::{Before, ORDINARY_STATE_BYTES};
+use crate::state_memory::{Before, ORDINARY_STATE_BYTES, of_a_match};
 use crate::{Engine, codec, index, tables};
 
 /// The most documents one transaction of a `multi: true` filtered write may be configured to
@@ -133,6 +133,8 @@ impl Candidates {
 /// How [`Engine::collect_matches`] looks through the candidates.
 struct Scan<'a> {
     keep: Keep,
+    /// With [`Keep::First`], the scan also ends at the match with which they [take](of_a_match) this much.
+    until_bytes: usize,
     after: Option<&'a [u8]>,
     keep_bodies: bool,
     examine_at_most: Option<u64>,
@@ -157,6 +159,8 @@ struct Found {
     unsortable: Option<kimmy_core::Error>,
     /// The scan ended at [`Scan::examine_at_most`], so `matches` may lack some.
     gave_up: bool,
+    /// The scan ended at [`Scan::until_bytes`], so there may be more to find behind the last of them.
+    filled: bool,
 }
 
 /// The document [`Engine::choose`] picked.
@@ -492,9 +496,10 @@ impl Engine {
 
     /// One chunk of [`Self::modify_where`]: match up to `budget` documents
     /// strictly after `after`, change them, and commit. The chunk ends early,
-    /// and is `cut`, when its documents have moved
-    /// [`crate::index::ENTRY_BYTES_ENDING_A_COMMIT`] of index entries: the
-    /// matches behind that are found again by the next one. `None` when nothing
+    /// and is `cut`, where the documents take [`Engine::memory_of_a_commit`], as
+    /// they are matched or as they are written, or their index entries end the
+    /// commit ([`WriteTxn::ends_a_commit`]): the
+    /// matches behind that are found by the next one. `None` when nothing
     /// (more) matched, which commits nothing. With, either way, how many
     /// documents the scan examined. No entries means
     /// every match was unchanged: the chunk is aborted, not committed, and
@@ -523,9 +528,14 @@ impl Engine {
                 .map_err(none)?;
         // The matches are let go of when the chunk is, the write of them included.
         let _given_back = GivesBackMatches(spec.match_hold());
-        let scan =
-            Scan { keep: Keep::First(budget), after, keep_bodies: true, examine_at_most: None };
-        let Found { matches, examined, .. } =
+        let scan = Scan {
+            keep: Keep::First(budget),
+            until_bytes: self.memory_of_a_commit(),
+            after,
+            keep_bodies: true,
+            examine_at_most: None,
+        };
+        let Found { matches, examined, filled, .. } =
             match self.collect_matches(&txn, coll, candidates, spec, scan) {
                 Ok(found) => found,
                 Err(e) => {
@@ -543,8 +553,11 @@ impl Engine {
 
         let mut entries = Vec::with_capacity(matches.len());
         let mut matched = 0;
-        for found in &matches {
-            match self.modify_in_txn(&txn, coll, found, spec) {
+        let mut last_key = Ok(Vec::new());
+        // Each is let go of when it is written: what is kept of it from then on is its entry.
+        let mut rest = matches.into_iter();
+        while let Some(found) = rest.next() {
+            match self.modify_in_txn(&txn, coll, &found, spec) {
                 Ok((_, entry)) => entries.extend(entry),
                 Err(e) => {
                     txn.abort().map_err(none)?;
@@ -552,19 +565,19 @@ impl Engine {
                 }
             }
             matched += 1;
-            if txn.entry_bytes() >= crate::index::ENTRY_BYTES_ENDING_A_COMMIT {
+            if rest.as_slice().is_empty() || txn.ends_a_commit() {
+                last_key = extract_id(&found.doc).and_then(|id| crate::docs::doc_key(&id));
                 break;
             }
         }
-        let last = &matches[matched - 1].doc;
-        let last_key = match extract_id(last).and_then(|id| crate::docs::doc_key(&id)) {
+        let last_key = match last_key {
             Ok(key) => key,
             Err(e) => {
                 txn.abort().map_err(none)?;
                 return Err(none(e));
             }
         };
-        let cut = matched < matches.len();
+        let cut = filled || !rest.as_slice().is_empty();
 
         if entries.is_empty() {
             // Matched, and nothing changed: the same rule as nothing
@@ -621,6 +634,7 @@ impl Engine {
         let _given_back = GivesBackMatches(spec.match_hold());
         let scan = Scan {
             keep: Keep::First(1),
+            until_bytes: usize::MAX,
             after: None,
             keep_bodies: true,
             examine_at_most: Some(MAX_COMBINED_EXAMINED),
@@ -892,7 +906,13 @@ impl Engine {
     ) -> Result<Choice> {
         // Without its stored body, which only the one that is chosen needs.
         let keep = if spec.sorts() { Keep::Best } else { Keep::First(1) };
-        let scan = Scan { keep, after: None, keep_bodies: false, examine_at_most };
+        let scan = Scan {
+            keep,
+            until_bytes: usize::MAX,
+            after: None,
+            keep_bodies: false,
+            examine_at_most,
+        };
         let Found { mut matches, gave_up, unsortable, .. } =
             self.collect_matches(txn, coll, candidates, spec, scan)?;
 
@@ -941,7 +961,9 @@ impl Engine {
         spec: &dyn ModifySpec,
         scan: Scan<'_>,
     ) -> Result<Found> {
-        let Scan { keep, after, keep_bodies, examine_at_most } = scan;
+        let Scan { keep, until_bytes, after, keep_bodies, examine_at_most } = scan;
+        let mut bytes = 0usize;
+        let mut filled = false;
         let mut matches: Vec<Match> = Vec::new();
         let mut examined = 0u64;
         let mut gave_up = false;
@@ -985,11 +1007,16 @@ impl Engine {
                 if let Some(hold) = spec.match_hold() {
                     hold.take(&doc, body.len())?;
                 }
+                let Keep::First(n) = keep else {
+                    matches.push(Match { stamp: record.stamp, doc, body });
+                    return Ok(true);
+                };
+                if n > 1 {
+                    bytes = bytes.saturating_add(of_a_match(&doc, body.len()));
+                    filled = bytes >= until_bytes;
+                }
                 matches.push(Match { stamp: record.stamp, doc, body });
-                Ok(match keep {
-                    Keep::First(n) => matches.len() < n,
-                    Keep::Best => true,
-                })
+                Ok(matches.len() < n && !filled)
             };
 
         let docs = txn.open_table(tables::DOCS)?;
@@ -1079,6 +1106,7 @@ impl Engine {
                         examined: 0,
                         unsortable: None,
                         gave_up: true,
+                        filled: false,
                     });
                 } else {
                     scan_until(&docs, coll, after, &mut |record, doc| {
@@ -1091,7 +1119,7 @@ impl Engine {
             })?,
         }
 
-        Ok(Found { matches, examined, unsortable, gave_up })
+        Ok(Found { matches, examined, unsortable, gave_up, filled })
     }
 
     fn index_usable_in_write(

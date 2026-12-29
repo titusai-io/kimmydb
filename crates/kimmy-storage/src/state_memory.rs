@@ -30,8 +30,10 @@ use kimmy_core::MergePolicy;
 use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
 use kimmy_core::merge_state::{Extent, MergeState};
 
+use crate::engine::WriteTxn;
 use crate::error::{Result, StorageError};
 use crate::field_write::state_of_any_insert;
+use crate::index::ENTRY_BYTES_ENDING_A_COMMIT;
 
 /// What a write takes for each register, counter slot and order entry of the state, and for each name in their paths; for
 /// each element of an array and each field of a document in one, each such document and each array, in the state and in
@@ -60,6 +62,16 @@ const ANY_STATE_BYTE: usize = CELL / 4 + NAME + 2 * ITEM + LARGER + STATE_BYTE;
 /// in its path as a document has levels, and a document and an array have 8.
 const ANY_BODY_BYTE: usize =
     (2 * CELL + 3 * MAX_FIELD_POLICY_LEVELS * NAME) / 3 + ITEM + 3 * LARGER / 8 + BODY_BYTE;
+
+/// What a write keeps until its commit is made and published for one byte that it stores of a document: the entry to
+/// publish, the pages of the document and of its entry in the oplog, and the record for the commit log. And for one byte
+/// of index entries, which are pages and record (`tests/memory_of_a_commit.rs`).
+const KEPT_OF_A_STORED_BYTE: usize = 8;
+const KEPT_OF_AN_ENTRY_BYTE: usize = 4;
+
+/// What a document that a filtered write has matched takes for a byte of its body, beside its fields and elements: what is
+/// in them, and the body as it is stored.
+const MATCHED_BODY_BYTE: usize = 2;
 
 /// Up to this many bytes a stored state is an ordinary one. Of the longer ones two are not held at once where one will do:
 /// a write that has to be made twice decodes its state again and does not copy it, and reads take turns.
@@ -106,6 +118,12 @@ impl crate::Engine {
         self.merge_state_memory.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// What the documents of one commit may take, in bytes, where a request makes as many commits as it needs: half of what
+    /// one write may take, so that the document which passes it has its own copies beside it.
+    pub(crate) fn memory_of_a_commit(&self) -> usize {
+        self.memory_of_a_write() / 2
+    }
+
     /// What a client's write to a `field` collection is held to, or `None` where no cap applies.
     pub(crate) fn held_to(&self) -> Option<StateMemory> {
         self.caps_apply().then_some(StateMemory(self.memory_of_a_write()))
@@ -128,6 +146,23 @@ impl crate::Engine {
         let wide = meta.is_some_and(|meta| meta.len() > ORDINARY_STATE_BYTES);
         let _turn = wide.then(|| self.wide_state_turn.lock());
         Ok(read(&crate::field_write::load(meta)?))
+    }
+}
+
+/// What a filtered write takes for a document that it has matched, `body` bytes of it: the document and its stored body
+/// until it is written, and what is kept of the write until the commit.
+pub(crate) fn of_a_match(doc: &Document, body: usize) -> usize {
+    Held::of(doc).bytes + body.saturating_mul(MATCHED_BODY_BYTE + KEPT_OF_A_STORED_BYTE)
+}
+
+impl WriteTxn<'_> {
+    /// Whether a request that is made in several commits ends one here, and goes on with the next: it has moved
+    /// [`ENTRY_BYTES_ENDING_A_COMMIT`] of index entries, or keeps as much as the documents of one commit may take.
+    pub(crate) fn ends_a_commit(&self) -> bool {
+        let entries = self.entry_bytes();
+        let kept = (self.stored_bytes().saturating_mul(KEPT_OF_A_STORED_BYTE))
+            .saturating_add(entries.saturating_mul(KEPT_OF_AN_ENTRY_BYTE));
+        entries >= ENTRY_BYTES_ENDING_A_COMMIT || kept >= self.engine().memory_of_a_commit()
     }
 }
 

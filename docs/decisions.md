@@ -4291,6 +4291,68 @@ gap ADR-083 closed. A configurable "all or nothing up to N": that is
 **Cost.** One more field on two responses; one configuration key; a chunk
 boundary is a place a concurrent writer can interleave, which the documents
 call out. `examined` and `matched` sum across chunks.
+
+**Addendum, 2026-12-28 (0.76.0): a chunk also ends by its bytes.** A chunk held
+all its documents until it was committed, up to 1,000 of them whatever their
+size. One ordinary `$set` with `multi: true` over 200 documents of 1 MB ended a
+member of 1 GB in seconds: a document that is a list of small documents takes
+ten times its size when it is read. So did an update that makes small documents
+large. A `$merge` of small documents into large ones took the whole gigabyte,
+and was not done after ten minutes on a slow disk.
+
+A chunk now ends with the document with which what it holds comes to half of
+what one write may take
+([ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)),
+56 MiB on a member of 1 GB and 184 MiB on one of 2 GB, and the request goes on
+with the next chunk. Counted are, while the documents are gathered, each one as
+it is held with its stored body and what will be kept of its write; and while
+they are written what is kept of the writes until the commit, eight times the
+bytes stored and four times those of the index entries: the entry to publish,
+the pages, and the record for the commit log. A document is let go of when it
+is written. The rest of the share is for the copies that the last document has
+beside it. There is always one document in a chunk, and nothing is refused.
+
+1,000 documents of up to about 3 KB are one chunk on a member of 1 GB, as
+before, and three times that size with 2 GB. The bound moves only where the
+documents are large for the member. **It takes back one promise:** with
+`storage.multi_chunk_docs = 10000` a request of up to 10,000 documents was all
+or nothing. It is so now where these fit. There is no way to keep it for the
+others: what one commit writes is in memory until it is made.
+
+A request of more chunks gathers the keys of an index range again for each. At
+1 GB, 20,000 documents of 64 KB take 607 chunks. Found by a range of an index
+they are updated in 171 s, by one key of an index, which is not gathered, in
+179 s, and by a scan in 201 s: the time goes into the writes.
+
+The same bound ends the chunks of `$merge` and `$out`, in one place
+(`WriteTxn::ends_a_commit`). A bulk insert is one commit by its contract and
+holds what its body holds, which
+[ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) counts. The
+expiry of documents reads and deletes them one by one.
+
+Before, on a member of 1 GB with 200 documents of 1 MB, the update of a list,
+the update of a long string, the delete, and an update that makes 1,000 small
+documents that large each ended the member. Now all are answered:
+
+| | `document` | `field` |
+|---|---|---|
+| 1 GB, 200 of 1 MB: update of lists | 10.8 s, 67 commits, 511 MB | 20.4 s, 67 commits, 520 MB |
+| `$merge` into them | 11.9 s, 29 commits, 480 MB | 20.7 s, 50 commits, 499 MB |
+| their delete | 5.4 s, 67 commits, 478 MB | 3.6 s, 67 commits, 480 MB |
+| update of long strings | 2.8 s, 34 commits, 583 MB | 5.8 s, 50 commits, 529 MB |
+| 1,000 small ones made 1 MB | 19.9 s, 125 commits, 574 MB | 33.0 s, 250 commits, 544 MB |
+| 2 GB, 400 of 1 MB: update of lists | 24.4 s, 58 commits, 591 MB | 71.2 s, 58 commits, 644 MB |
+| `$merge` into them | 27.4 s, 18 commits, 554 MB | 47.7 s, 31 commits, 532 MB |
+
+The memory is the most that the member took, of which 480 to 610 MB were there
+before the request. The insert of another client waited a second or two, and up
+to 6 s where small documents are made large.
+
+`tests/memory_of_a_commit.rs` holds five kinds of write in both policies to the
+share under a counting allocator, and `commit_bytes_tests.rs` checks that each
+document is written once on every path that finds it, also where the write
+moves it in the index, and what is said to have landed when a later chunk
+fails.
 ## ADR-087 — Standing unique violations are a query, derived from the oplog
 
 **Decision.** `GET /v1/db/{db}/coll/{coll}/violations` reports the unique
