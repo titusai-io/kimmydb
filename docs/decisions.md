@@ -4341,10 +4341,27 @@ transaction, and no later chunk goes beyond it. Every way in which candidates
 are found (a scan, the keys of an index, gathered ranges, a list of `_id`s)
 gives them in the order of the document keys, so one bound serves them all.
 Every document that was there when the request began is at or before that key,
-also where the last one is updated or deleted meanwhile. One that arrives with
-an `_id` below it may still be taken, as before. A request that ends in one
-chunk does not read the key, and one whose last chunk reaches it does not take
-the writer again to find nothing.
+also where the last one is updated or deleted meanwhile. A request that ends in
+one chunk does not read the key.
+
+The key alone does not end a request where clients insert rising `_id`s below a
+document that is there: those of one customer, say, whose `_id`s begin with its
+name, before those of the next. **So a later chunk passes over what was
+inserted since the first one was written**, wherever its key is. That is a
+document whose version is newer than the clock of the member was then and whose
+entry in the log is an insert that it still is. The log is asked about newer
+documents only, by the version, and before the document is read. One that was
+there and that others changed meanwhile has an entry of another kind, and is
+written as it is now. One whose entry is not there, since retention removed it
+or a snapshot brought the document, is taken.
+
+Two members can each insert the same `_id`. In a `field` collection the two are
+joined, so the document is no longer what the newer insert made and is taken.
+In a `document` collection the newer insert replaces the document that was
+there, and would have replaced what the request wrote to it: it is passed over.
+A peer whose clock is behind sends inserts with older versions, which are taken
+for as long as it is behind. A document that is inserted and changed again
+before the request comes to it is taken as well, if it lies below the last key.
 
 Before, on a member of 1 GB with 200 documents of 1 MB, the update of a list,
 the update of a long string, the delete, and an update that makes 1,000 small

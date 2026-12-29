@@ -47,7 +47,7 @@ use std::sync::Arc;
 use bson::Document;
 use kimmy_core::effects::Effects;
 use kimmy_core::key_ranges::KeyRanges;
-use kimmy_core::{DocId, DocRecord, MergePolicy, OpKind, OplogEntry, Stamp};
+use kimmy_core::{DocId, DocRecord, Hlc, MergePolicy, OpKind, OplogEntry, Stamp};
 use redb::ReadableTable;
 
 use crate::combiner::Combined;
@@ -141,15 +141,21 @@ struct Scan<'a> {
     examine_at_most: Option<u64>,
 }
 
-/// What a filtered write of several chunks still has to look at: the document keys past `after`, up to `end`.
+/// What a filtered write of several chunks still has to look at: the document keys past `after`, up to `end`, without
+/// what was inserted after `began`.
+///
+/// Clients that go on inserting as many documents in a turn of the writer as a chunk takes would
+/// otherwise keep the write from ending, and once it has committed neither its deadline nor its
+/// client ends it (ADR-192).
 struct Rest {
     /// The last one that was written.
     after: Vec<u8>,
-    /// The last one of the collection when the first chunk was written, so every document that
-    /// was there is at or before it. What lies behind was added since: clients that go on adding
-    /// as many documents in a turn of the writer as a chunk takes would keep the write from
-    /// ending, and once it has committed neither its deadline nor its client ends it (ADR-192).
+    /// The last one of the collection when the first chunk was written: every document that was
+    /// there is at or before it.
     end: Vec<u8>,
+    /// The clock when the first chunk was written. It is past the version of every document that
+    /// was there, and one that is inserted here from then on has a newer one.
+    began: Hlc,
 }
 
 /// Which of the documents that match [`Engine::collect_matches`] keeps.
@@ -341,7 +347,7 @@ struct ModifiedChunk {
     matched: usize,
     /// To publish. None means every match was unchanged.
     entries: Vec<OplogEntry>,
-    /// Where the next chunk goes on, `None` where there is nothing left to look at.
+    /// Where the next chunk goes on, `None` where this one found the last match.
     rest: Option<Rest>,
 }
 
@@ -584,12 +590,12 @@ impl Engine {
         let goes_on = holder == WriterHolder::Bulk
             && (matched == budget || filled || !unwritten.as_slice().is_empty());
         let left = last_key.and_then(|after| {
-            let end = match rest {
+            let (end, began) = match rest {
                 _ if !goes_on => return Ok(None),
-                Some(rest) => rest.end.clone(),
-                None => last_doc_key(&txn, coll)?,
+                Some(rest) => (rest.end.clone(), rest.began),
+                None => (last_doc_key(&txn, coll)?, self.clock_last()),
             };
-            Ok((after < end).then_some(Rest { after, end }))
+            Ok(Some(Rest { after, end, began }))
         });
         let rest = match left {
             Ok(rest) => rest,
@@ -963,7 +969,8 @@ impl Engine {
     /// one of them. `rest` resumes strictly
     /// past an encoded document key, which is how one chunk follows another
     /// without revisiting anything, and ends at another — every candidate path
-    /// delivers keys in order, so these are bounds, not filters. `keep_bodies` keeps each
+    /// delivers keys in order, so these are bounds, not filters. A document that was inserted
+    /// since the write began is passed over between them. `keep_bodies` keeps each
     /// match's stored body for the unchanged comparison (ADR-208); without
     /// it the body is left empty, for the caller to read for the one match
     /// it writes. `examine_at_most` ends the scan at the document past that
@@ -987,54 +994,63 @@ impl Engine {
         let mut unsortable: Option<kimmy_core::Error> = None;
 
         // `Ok(false)` asks the scan to stop: as many as are kept have matched.
-        let mut consider =
-            |record: DocRecord, doc: Document, matches: &mut Vec<Match>| -> Result<bool> {
-                // Every candidate examined, whichever way it was found (ADR-266).
-                kimmy_core::deadline::tick()?;
-                if examine_at_most.is_some_and(|most| examined >= most) {
-                    gave_up = true;
-                    return Ok(false);
+        let mut consider = |stored: &[u8], matches: &mut Vec<Match>| -> Result<bool> {
+            let record = codec::decode_doc_record(stored)?;
+            if record.deleted {
+                return Ok(true);
+            }
+            // Every candidate examined, whichever way it was found (ADR-266).
+            kimmy_core::deadline::tick()?;
+            if examine_at_most.is_some_and(|most| examined >= most) {
+                gave_up = true;
+                return Ok(false);
+            }
+            examined += 1;
+            if rest.is_some_and(|rest| record.stamp.hlc > rest.began)
+                && is_as_inserted(txn, &record.stamp, stored)?
+            {
+                return Ok(true);
+            }
+            let doc = kimmy_core::document_of_body(&record.body)?;
+            if !spec.matches(&doc).map_err(StorageError::Core)? {
+                return Ok(true);
+            }
+            if let Keep::Best = keep {
+                // Every match is asked, and the first refusal is the answer once the scan
+                // is over: a filter that cannot be evaluated further on refuses first.
+                if unsortable.is_none() {
+                    unsortable = spec.check_sortable(&doc).err();
                 }
-                examined += 1;
-                if !spec.matches(&doc).map_err(StorageError::Core)? {
+                if unsortable.is_some() {
                     return Ok(true);
                 }
-                if let Keep::Best = keep {
-                    // Every match is asked, and the first refusal is the answer once the scan
-                    // is over: a filter that cannot be evaluated further on refuses first.
-                    if unsortable.is_none() {
-                        unsortable = spec.check_sortable(&doc).err();
-                    }
-                    if unsortable.is_some() {
+                if let Some(held) = matches.first() {
+                    // Only one that goes strictly before takes the place of the one held,
+                    // which was found first: an equal one comes after it in a stable sort.
+                    if spec.compare(&doc, &held.doc).is_ge() {
                         return Ok(true);
                     }
-                    if let Some(held) = matches.first() {
-                        // Only one that goes strictly before takes the place of the one held,
-                        // which was found first: an equal one comes after it in a stable sort.
-                        if spec.compare(&doc, &held.doc).is_ge() {
-                            return Ok(true);
-                        }
-                        matches.clear();
-                        if let Some(hold) = spec.match_hold() {
-                            hold.give_all();
-                        }
+                    matches.clear();
+                    if let Some(hold) = spec.match_hold() {
+                        hold.give_all();
                     }
                 }
-                let body = if keep_bodies { record.body } else { Vec::new() };
-                if let Some(hold) = spec.match_hold() {
-                    hold.take(&doc, body.len())?;
-                }
-                let Keep::First(n) = keep else {
-                    matches.push(Match { stamp: record.stamp, doc, body });
-                    return Ok(true);
-                };
-                if n > 1 {
-                    bytes = bytes.saturating_add(of_a_match(&doc, body.len()));
-                    filled = bytes >= until_bytes;
-                }
+            }
+            let body = if keep_bodies { record.body } else { Vec::new() };
+            if let Some(hold) = spec.match_hold() {
+                hold.take(&doc, body.len())?;
+            }
+            let Keep::First(n) = keep else {
                 matches.push(Match { stamp: record.stamp, doc, body });
-                Ok(matches.len() < n && !filled)
+                return Ok(true);
             };
+            if n > 1 {
+                bytes = bytes.saturating_add(of_a_match(&doc, body.len()));
+                filled = bytes >= until_bytes;
+            }
+            matches.push(Match { stamp: record.stamp, doc, body });
+            Ok(matches.len() < n && !filled)
+        };
 
         let docs = txn.open_table(tables::DOCS)?;
 
@@ -1055,12 +1071,7 @@ impl Engine {
                 let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else {
                     continue;
                 };
-                let record = codec::decode_doc_record(raw.value())?;
-                if record.deleted {
-                    continue;
-                }
-                let doc = kimmy_core::document_of_body(&record.body)?;
-                if !consider(record, doc, matches)? {
+                if !consider(raw.value(), matches)? {
                     break;
                 }
             }
@@ -1090,12 +1101,7 @@ impl Engine {
                             let Some(raw) = docs.get((coll.id.0, key))? else {
                                 return Ok(true);
                             };
-                            let record = codec::decode_doc_record(raw.value())?;
-                            if record.deleted {
-                                return Ok(true);
-                            }
-                            let doc = kimmy_core::document_of_body(&record.body)?;
-                            consider(record, doc, &mut matches)
+                            consider(raw.value(), &mut matches)
                         },
                     )?;
                 } else if sound {
@@ -1132,14 +1138,12 @@ impl Engine {
                         filled: false,
                     });
                 } else {
-                    scan_until(&docs, coll, rest, &mut |record, doc| {
-                        consider(record, doc, &mut matches)
-                    })?;
+                    scan_until(&docs, coll, rest, &mut |stored| consider(stored, &mut matches))?;
                 }
             }
-            Candidates::Scan => scan_until(&docs, coll, rest, &mut |record, doc| {
-                consider(record, doc, &mut matches)
-            })?,
+            Candidates::Scan => {
+                scan_until(&docs, coll, rest, &mut |stored| consider(stored, &mut matches))?;
+            }
         }
 
         Ok(Found { matches, examined, unsortable, gave_up, filled })
@@ -1342,6 +1346,14 @@ struct Match {
     body: Vec<u8>,
 }
 
+/// Whether the document `stored` with the version `stamp` is as an insert made it, by the entry of that version. Not if
+/// retention has removed the entry.
+fn is_as_inserted(txn: &crate::capture::Txn, stamp: &Stamp, stored: &[u8]) -> Result<bool> {
+    let (oplog, key) = (txn.open_table(tables::OPLOG)?, codec::oplog_key(stamp));
+    let entry = oplog.get(key.as_slice())?;
+    entry.map_or(Ok(false), |entry| codec::is_as_inserted(stored, key.as_slice(), entry.value()))
+}
+
 /// The last document key of a collection that a chunk of a write found documents in, that of a
 /// deleted document included.
 fn last_doc_key(txn: &crate::capture::Txn, coll: &CollectionMeta) -> Result<Vec<u8>> {
@@ -1356,20 +1368,15 @@ fn scan_until(
     docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
     coll: &CollectionMeta,
     rest: Option<&Rest>,
-    f: &mut impl FnMut(DocRecord, Document) -> Result<bool>,
+    f: &mut impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<()> {
-    let mut range = doc_range_after(coll.id, rest.map(|rest| rest.after.as_slice()));
-    if let Some(rest) = rest {
-        range.1 = std::ops::Bound::Included((coll.id.0, rest.end.as_slice()));
-    }
-    for entry in docs.range(range)? {
-        let (_, value) = entry?;
-        let record = codec::decode_doc_record(value.value())?;
-        if record.deleted {
-            continue;
+    let after = rest.map(|rest| rest.after.as_slice());
+    for entry in docs.range(doc_range_after(coll.id, after))? {
+        let (key, value) = entry?;
+        if rest.is_some_and(|rest| key.value().1 > rest.end.as_slice()) {
+            break;
         }
-        let doc = kimmy_core::document_of_body(&record.body)?;
-        if !f(record, doc)? {
+        if !f(value.value())? {
             break;
         }
     }

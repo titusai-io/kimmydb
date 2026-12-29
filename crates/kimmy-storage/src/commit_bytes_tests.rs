@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use bson::{Document, doc};
-use kimmy_core::{DocId, IndexField, MergePolicy};
+use kimmy_core::{DocId, Hlc, IndexField, MergePolicy, OplogEntry, Stamp};
 
 use crate::state_memory::of_a_match;
 use crate::{
@@ -206,16 +206,26 @@ const PATHS: [&str; 6] = [
     "an index that was dropped",
 ];
 
+/// The `i`th document of a customer whose `_id`s begin with `of`.
+fn id_of(of: &str, i: i64) -> DocId {
+    DocId::String(format!("{of}:{i:04}"))
+}
+
 fn found_by(path: &str, engine: &Engine, coll: &CollectionMeta) -> Candidates {
     match path {
         "scan" => Candidates::Scan,
         // Those that are there, and those that others add.
-        "keys" => Candidates::Keys(
-            (0..2 * DOCS).map(|i| crate::docs::doc_key(&DocId::Int64(i)).unwrap()).collect(),
-        ),
+        "keys" => {
+            let ids = (0..2 * DOCS).map(DocId::Int64);
+            let of_two = ["a", "b"].into_iter().flat_map(|of| (0..DOCS).map(move |i| id_of(of, i)));
+            Candidates::Keys(
+                ids.chain(of_two).map(|id| crate::docs::doc_key(&id).unwrap()).collect(),
+            )
+        }
         "one index key" => planned(coll, &doc! { "g": 1 }),
         "several index keys" => {
-            planned(coll, &doc! { "n": { "$in": (0..DOCS).collect::<Vec<_>>() } })
+            let n = (0..DOCS).chain(1_000..1_000 + DOCS);
+            planned(coll, &doc! { "n": { "$in": n.collect::<Vec<_>>() } })
         }
         "an index range" => planned(coll, &doc! { "n": { "$gte": 0 } }),
         _ => {
@@ -270,23 +280,28 @@ fn a_write_does_not_follow_what_others_add_behind_the_end_of_the_collection() {
                 let candidates = found_by(path, &engine, &coll);
                 let engine = Arc::new(engine);
                 let of = coll.clone();
-                // As many as a commit takes, in every gap.
+                // As many as a commit takes, in every gap, and changed again: those look like documents that were there.
                 let gaps = in_each_gap(&engine, move |engine, gap| {
                     let from = THERE + gap * CHUNK;
                     let more =
                         (from..from + CHUNK).map(|i| doc! { "_id": i, "g": 1, "n": i % DOCS });
-                    engine.insert_many(&of, more.collect()).unwrap();
+                    let more: Vec<Document> = more.collect();
+                    engine.insert_many(&of, more.clone()).unwrap();
+                    for doc in more {
+                        let id = DocId::Int64(doc.get_i64("_id").unwrap());
+                        engine.replace(&of, &id, doc, false).unwrap();
+                    }
                 });
 
                 let spec = Move { removes, ..MOVE };
                 let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
                 assert_eq!((out.matched, out.modified, out.commits), (12, 12, 3), "{what}");
-                assert_eq!(gaps.load(Ordering::SeqCst), 2, "{what}: no turn after the last commit");
+                assert_eq!(gaps.load(Ordering::SeqCst), 3, "{what}: the last turn finds nothing");
                 for id in 0..THERE {
                     let n = stored(&engine, &coll, id).map(|doc| doc.get_i64("n").unwrap());
                     assert_eq!(n, (!removes).then_some(id + 1_000), "{what}: {id}");
                 }
-                for id in THERE..THERE + 2 * CHUNK {
+                for id in THERE..THERE + 3 * CHUNK {
                     let n = stored(&engine, &coll, id).unwrap().get_i64("n").unwrap();
                     assert_eq!(n, id, "{what}: {id} came after the write began");
                 }
@@ -334,4 +349,138 @@ fn a_write_leaves_out_nothing_that_was_there_whatever_happens_to_the_end_of_the_
             }
         }
     }
+}
+
+#[test]
+fn a_write_does_not_follow_what_others_insert_before_a_document_that_was_there() {
+    for policy in [MergePolicy::Document, MergePolicy::Field] {
+        for removes in [false, true] {
+            for path in PATHS {
+                for customers in [&["a"][..], &["a", "b"]] {
+                    let what = format!("{path}, {policy:?}, removes: {removes}, {customers:?}");
+                    let (engine, coll, _dir) = store(policy, 0, "");
+                    // Ten documents, and behind those of one customer, or among the last customer's, the last.
+                    let each = 10 / customers.len() as i64;
+                    let last = id_of("b", 0);
+                    let mut there: Vec<DocId> =
+                        customers.iter().flat_map(|of| (1..=each).map(|i| id_of(of, i))).collect();
+                    there.push(last.clone());
+                    let batch =
+                        there.iter().map(|of| doc! { "_id": of.to_bson(), "g": 1, "n": 1i64 });
+                    engine.insert_many(&coll, batch.collect()).unwrap();
+                    engine.set_multi_chunk_docs(4);
+                    let candidates = found_by(path, &engine, &coll);
+
+                    let engine = Arc::new(engine);
+                    let (of, changed) = (coll.clone(), last.clone());
+                    let gaps = in_each_gap(&engine, move |engine, gap| {
+                        // Each customer goes on with its own, together as many as a commit takes.
+                        let from = each + 1 + gap * 4;
+                        let more =
+                            customers.iter().flat_map(|of| (from..from + 4).map(|i| id_of(of, i)));
+                        let more = more.map(|of| doc! { "_id": of.to_bson(), "g": 1, "n": 2i64 });
+                        engine.insert_many(&of, more.collect()).unwrap();
+                        // One that was there is taken as it is now, whichever way it was changed.
+                        if gap == 0 {
+                            let next = doc! { "_id": changed.to_bson(), "g": 1, "n": 3i64 };
+                            engine.replace(&of, &changed, next, false).unwrap();
+                        } else if gap == 1 {
+                            let key = crate::docs::doc_key(&changed).unwrap();
+                            engine
+                                .modify_where(&of, &Candidates::Keys(vec![key]), &MOVE, Some(1))
+                                .unwrap();
+                        }
+                    });
+                    let spec = Move { removes, ..MOVE };
+                    let out = engine.modify_where(&coll, &candidates, &spec, None).unwrap();
+                    assert_eq!((out.matched, out.modified, out.commits), (11, 11, 3), "{what}");
+                    assert_eq!(gaps.load(Ordering::SeqCst), 2, "{what}");
+
+                    let n = |of: &DocId| {
+                        let doc = engine.get(&coll, of).unwrap();
+                        doc.map(|doc| doc.get_i64("n").unwrap())
+                    };
+                    for of in &there {
+                        // By whom it was changed besides, a thousand at a time.
+                        let is = n(of).map(|n| n % 1_000);
+                        let was = if *of == last { 3 } else { 1 };
+                        assert_eq!(is, (!removes).then_some(was), "{what}: {of:?}");
+                        assert!(removes || n(of).unwrap() > 1_000, "{what}: {of:?} was left out");
+                    }
+                    for of in customers {
+                        for i in each + 1..each + 9 {
+                            let of = id_of(of, i);
+                            assert_eq!(
+                                n(&of),
+                                Some(2),
+                                "{what}: {of:?} came after the write began"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_write_takes_what_a_peer_joins_to_a_document_that_was_there_and_not_what_it_adds() {
+    fn log(of: &Engine) -> Vec<OplogEntry> {
+        of.entries_for_peer(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap().entries
+    }
+    let given = |id: i64| doc! { "_id": id, "g": 1, "n": 0i64, "of the peer": true };
+    for policy in [MergePolicy::Document, MergePolicy::Field] {
+        let (engine, coll, _dir) = store(policy, 6, "");
+        let other = tempfile::tempdir().unwrap();
+        let peer = Engine::open(&other.path().join("kimmy.redb")).unwrap();
+        peer.apply_batch(&log(&engine)).unwrap();
+        let theirs = peer.get_collection("app", "docs").unwrap();
+        // The peer does not know this one, and inserts it too.
+        engine.insert(&coll, doc! { "_id": 100i64, "g": 1, "n": 1i64, "here": true }).unwrap();
+        engine.set_multi_chunk_docs(4);
+        let engine = Arc::new(engine);
+        let gaps = in_each_gap(&engine, move |engine, gap| {
+            peer.advance_clock_past(&Stamp::new(engine.clock_last(), peer.node_id(), peer.epoch()));
+            let from = peer.clock_last();
+            let more = (10 + gap * 4..14 + gap * 4).chain((gap == 0).then_some(100));
+            peer.insert_many(&theirs, more.map(given).collect()).unwrap();
+            let new = log(&peer).into_iter().filter(|entry| entry.stamp.hlc > from);
+            engine.apply_batch(&new.collect::<Vec<_>>()).unwrap();
+        });
+        let out = engine.modify_where(&coll, &Candidates::Scan, &MOVE, None).unwrap();
+        assert_eq!(gaps.load(Ordering::SeqCst), 1, "{policy:?}");
+        for id in 10..14 {
+            assert_eq!(stored(&engine, &coll, id), Some(given(id)), "{policy:?}");
+        }
+        // In a `document` collection the newer insert takes the place of the one that was there, and of all that was
+        // written to it. In a `field` collection it is joined to it, and the write is not lost.
+        let both = stored(&engine, &coll, 100).unwrap();
+        let joined = policy == MergePolicy::Field;
+        assert_eq!(both.contains_key("here"), joined, "the premise, {policy:?}");
+        assert_eq!(both.get_i64("n").unwrap(), if joined { 1_000 } else { 0 }, "{policy:?}");
+        assert_eq!((out.matched, out.commits), (6 + u64::from(joined), 2), "{policy:?}");
+    }
+}
+
+#[test]
+fn a_write_takes_a_document_whose_entry_is_gone() {
+    let (engine, coll, _dir) = store(MergePolicy::Document, 6, "");
+    engine.insert(&coll, doc! { "_id": 100i64, "g": 1, "n": 1i64 }).unwrap();
+    engine.set_multi_chunk_docs(4);
+    let engine = Arc::new(engine);
+    let of = coll.clone();
+    in_each_gap(&engine, move |engine, gap| {
+        if gap > 0 {
+            return;
+        }
+        // It cannot be told from one that was there.
+        let new = doc! { "_id": 50i64, "g": 1, "n": 1i64 };
+        let (_, stamp) = engine.insert_stamped(&of, new).unwrap();
+        let later = crate::physical_now_ms() + 600_000;
+        engine.collect_garbage_at(later, crate::gc::RetentionPolicy::new(60, 60)).unwrap();
+        assert!(engine.oplog_entry(&stamp).unwrap().is_none(), "the premise");
+    });
+    let out = engine.modify_where(&coll, &Candidates::Scan, &MOVE, None).unwrap();
+    assert_eq!((out.matched, out.commits), (8, 2));
+    assert_eq!(stored(&engine, &coll, 50).unwrap().get_i64("n").unwrap(), 1_001);
 }

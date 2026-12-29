@@ -508,8 +508,7 @@ the member: each chunk is one durable commit, the
 writer is released between chunks, and the response's `commits` field says
 how many chunks landed ([ADR-086](decisions.md)). A chunk in which nothing
 changed is not committed and not counted. A request of several chunks does not
-follow documents that are added behind the end of the collection, by `_id`,
-after it began.
+follow documents that are inserted after it began.
 
 `if_stamp` makes a single-document `update` or `delete` conditional on the
 matched document's version, exactly as on the by-id routes above: `409 stale`

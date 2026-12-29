@@ -6594,9 +6594,8 @@ impl Engine {
         self.clock.lock().last().wall_ms
     }
 
-    /// The last time the clock handed out, for a test that a path mints
-    /// nothing.
-    #[cfg(test)]
+    /// The last time the clock handed out or witnessed. In a write transaction it is at or past the version of
+    /// everything stored.
     pub(crate) fn clock_last(&self) -> kimmy_core::Hlc {
         self.clock.lock().last()
     }

@@ -54,7 +54,7 @@ One request could end a node, some of them from a user who may only read. These 
 
 An answer over MCP that is nested deeper than 32 levels is printed on one line, and no longer indented.
 
-**An update or a delete of many large documents makes more commits than before**, and `commits` in the answer says how many. A thousand documents of up to about 3 KB are still one on a member of 1 GB. With `storage.multi_chunk_docs = 10000` a request of up to 10,000 documents is all or nothing only where they fit in one commit. A request of several commits does not follow documents that are added behind the end of the collection after it began.
+**An update or a delete of many large documents makes more commits than before**, and `commits` in the answer says how many. A thousand documents of up to about 3 KB are still one on a member of 1 GB. With `storage.multi_chunk_docs = 10000` a request of up to 10,000 documents is all or nothing only where they fit in one commit. A request of several commits does not follow documents that are inserted after it began.
 
 **What was answered before and is refused now:**
 

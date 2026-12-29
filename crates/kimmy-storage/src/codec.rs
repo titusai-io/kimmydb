@@ -515,6 +515,25 @@ fn decode_doc_record_inner(input: &[u8], keep_meta: bool) -> Result<DocRecord> {
     Ok(DocRecord { stamp: raw.stamp, deleted: raw.deleted, body: raw.body.to_vec(), meta })
 }
 
+/// Whether the document record `stored` is what the oplog entry of its version, `input` under `key`, made: the entry is an
+/// insert, and the record has the entry's merge state. It has another in a `field` collection where a peer inserted a
+/// document that was here already: what stood is joined, under the version of the newer insert.
+pub(crate) fn is_as_inserted(stored: &[u8], key: &[u8], input: &[u8]) -> Result<bool> {
+    if decode_oplog_kind_and_collection(input)?.0 != OpKind::Insert {
+        return Ok(false);
+    }
+    let state = RawRecord::read(stored)?.state;
+    if matches!(state, RawState::Without) {
+        return Ok(true);
+    }
+    let (entry, left_out) = decode_oplog_entry_leaving_out(key, input)?;
+    Ok(match state {
+        RawState::Without => true,
+        RawState::Stored(state) => entry.meta.as_deref() == Some(state),
+        RawState::Fresh(hash) => left_out == Some(hash),
+    })
+}
+
 /// A live document record whose merge state is a fresh insert's, with the hash `hash`: the state is not stored
 /// ([`FRESH_FORMAT_VERSION`]). The caller has built the state and knows that it is that one.
 pub(crate) fn encode_fresh_doc_record(stamp: &Stamp, body: &[u8], hash: &[u8; 16]) -> Vec<u8> {
