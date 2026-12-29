@@ -14991,6 +14991,8 @@ mod tests {
             for _ in 0..12 {
                 stalls.tick_opened();
                 sync_once_with(&b, addr, SECRET, None, &mut stalls).await.unwrap();
+                let stalled = stalls.repairs.get(&a.node_id()).map_or(0, |repairs| repairs.stalled);
+                assert_eq!(stalled, 0, "{what}: a round asked for what the one before it had");
                 if !stalls.repairing(a.node_id()) {
                     break;
                 }
