@@ -2376,6 +2376,12 @@ impl CatchUp {
                     },
                 )
         };
+        // What the model of the marks compares: its rules for a peer that was told of history. Nothing without one.
+        #[cfg(test)]
+        let told_judges = crate::marks_model::told_judges(&marker, &state.reached, tick);
+        #[cfg(test)]
+        let counts =
+            |peer: &Reached| counts(peer) && (told_judges || !crate::marks_model::says_told(peer));
         // The latch drops when nothing is owed (ADR-212): the member is then
         // judged as any marked member is, and gated if no rule clears it.
         if self.owed_open.load(Relaxed) && self.replay.lock().owing.is_empty() {
