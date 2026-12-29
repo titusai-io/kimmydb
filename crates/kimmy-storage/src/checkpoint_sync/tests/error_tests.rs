@@ -93,30 +93,36 @@ fn run_with_an_error(after: usize) -> Option<(&'static str, bool)> {
     Some((call, flushers))
 }
 
+/// Which thread makes a call, and so which calls of the flusher are there to fail, is a matter of
+/// scheduling. All of the calls are gone through again until each kind of them has failed.
 #[test]
 fn an_error_of_any_call_is_the_last_word() {
-    let next = AtomicUsize::new(0);
+    let wanted = [("set_len", true), ("sync", true), ("write", true), ("write_out", true)];
+    let wanted = [&wanted[..], &[("len", false), ("read", false), ("allocate", false)]].concat();
     let met = parking_lot::Mutex::new(std::collections::BTreeMap::<_, usize>::new());
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                loop {
-                    let after = next.fetch_add(1, SeqCst);
-                    match ends(format!("error {after}"), move || run_with_an_error(after)) {
-                        Some(call) => *met.lock().entry(call).or_default() += 1,
-                        None => return,
+    for _ in 0..20 {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let after = next.fetch_add(1, SeqCst);
+                        match ends(format!("error {after}"), move || run_with_an_error(after)) {
+                            Some(call) => *met.lock().entry(call).or_default() += 1,
+                            None => return,
+                        }
                     }
-                }
-            });
+                });
+            }
+        });
+        if wanted.iter().all(|call| met.lock().contains_key(call)) {
+            break;
         }
-    });
+    }
     let met = met.into_inner();
     println!("{met:?}");
-    for call in ["set_len", "sync", "write", "write_out"] {
-        assert!(met.contains_key(&(call, true)), "no {call} of the flusher failed: {met:?}");
-    }
-    for call in ["len", "read", "allocate"] {
-        assert!(met.contains_key(&(call, false)), "no {call} failed: {met:?}");
+    for call in wanted {
+        assert!(met.contains_key(&call), "no {call:?} (by the flusher) failed: {met:?}");
     }
 }
 
