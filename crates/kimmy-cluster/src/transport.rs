@@ -4895,10 +4895,43 @@ where
                 // A replay under way: done when it reached the tail,
                 // escalated to a snapshot if it stopped at a collection
                 // this node lacks — the peer's oplog cannot supply the
-                // creation either — and otherwise continued from where
-                // the window ended.
+                // creation either — or cannot come past an entry, and
+                // otherwise continued from where the window ended.
                 (Some((collection, Repair::Replay { .. })), unknown) => {
-                    if unknown.is_some() {
+                    // A batch stopped at a creation waiting for the drop
+                    // purger took nothing from the stop on (ADR-189), so
+                    // the replay resumes after the last entry before it,
+                    // not after the window.
+                    // The same for a batch stopped at an entry whose clock is not due yet
+                    // (U1): it was refused, not taken, and the replay must not resume past it.
+                    let next = match outcome.stopped_at() {
+                        Some(stop) => entries
+                            .iter()
+                            .take_while(|entry| entry.stamp != stop)
+                            .last()
+                            .map_or(from, |entry| entry.stamp.hlc),
+                        None => last.unwrap_or(from),
+                    };
+                    // Where the entries from one stamp on do not fit into a frame together, the
+                    // peer sends the first of them, and is asked for the same ones again: a
+                    // replay names a stamp and nothing it was sent. Judged by the place the next
+                    // round asks from, which is this member's own where that is lower.
+                    let stands = !window_exhausted && !stopped && {
+                        let mine = engine
+                            .witnessed_figure()
+                            .map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+                        mine.behind(&theirs).map_or(next, |behind| behind.min(next)) <= from
+                    };
+                    if stands {
+                        warn!(
+                            %peer,
+                            collection = %collection,
+                            ?from,
+                            "the peer's entries from here on do not fit into one frame; the \
+                             repair goes on with its snapshot of the collection"
+                        );
+                    }
+                    if unknown.is_some() || stands {
                         if engine
                             .is_held_hidden_physical(collection)
                             .map_err(|e| from_storage(e, ProtocolError::Malformed))?
@@ -4918,21 +4951,10 @@ where
                             "repair complete: the peer's oplog was re-served to the tail"
                         );
                     } else {
-                        // A batch stopped at a creation waiting for the drop
-                        // purger took nothing from the stop on (ADR-189), so
-                        // the replay resumes after the last entry before it,
-                        // not after the window.
-                        // The same for a batch stopped at an entry whose clock is not due yet
-                        // (U1): it was refused, not taken, and the replay must not resume past it.
-                        let next = match outcome.stopped_at() {
-                            Some(stop) => entries
-                                .iter()
-                                .take_while(|entry| entry.stamp != stop)
-                                .last()
-                                .map_or(from, |entry| entry.stamp.hlc),
-                            None => last.unwrap_or(from),
-                        };
                         stalls.repair_continues(their_node, Repair::Replay { from: next });
+                        if stopped {
+                            stalls.replay_waiting(their_node);
+                        }
                     }
                 }
                 // A batch stopped at a collection this node does not
@@ -9146,9 +9168,22 @@ impl PeerStalls {
     fn repair_continues(&mut self, peer: NodeId, next: Repair) {
         if let Some(repairs) = self.repairs.get_mut(&peer)
             && let Some(active) = &mut repairs.active
+            && active.1 != next
         {
             active.1 = next;
-            // It advanced, so the stall run starts again at the next round.
+            // It advanced, so the stall run starts again at the next round. One that goes on
+            // from where it was did not: a round of it counts as one that landed nothing.
+            repairs.advanced = true;
+        }
+    }
+
+    /// The replay with `peer` stopped at an entry that this member cannot take yet: a creation that waits for its drop
+    /// purger, a clock that is not due, what stands behind a parked event. It is waiting, not stalled, as at
+    /// [`Self::snapshot_waiting`].
+    fn replay_waiting(&mut self, peer: NodeId) {
+        if let Some(repairs) = self.repairs.get_mut(&peer)
+            && repairs.active.is_some()
+        {
             repairs.advanced = true;
         }
     }
@@ -12643,10 +12678,19 @@ mod tests {
         assert_eq!(outcome.applied, 1, "only the entry before the stop: {outcome:?}");
         assert!(outcome.unknown.is_none(), "no snapshot planned: {outcome:?}");
 
-        // The next round asks from the entry before the stop.
+        // The next round asks from the entry before the stop, and so does each until the purge is done: the replay waits,
+        // which is no stall.
+        let resume = Hlc::new(base + 2_000, 0);
+        for round in 1..=2 * REPAIR_ATTEMPTS {
+            let (ours, peer_end) = tokio::io::duplex(MAX_FRAME);
+            let peer = tokio::spawn(fake_peer(peer_end, theirs.clone(), resume, window.clone()));
+            let outcome = sync_over(&engine, ours, addr, node(9), None, &mut stalls).await.unwrap();
+            peer.await.unwrap();
+            assert_eq!(outcome.purge_pending, 1, "round {round}: {outcome:?}");
+            assert!(stalls.repairing(node(9)), "round {round}: a waiting replay is kept");
+        }
         engine.finish_purges_now().unwrap();
         let (ours, peer_end) = tokio::io::duplex(MAX_FRAME);
-        let resume = Hlc::new(base + 2_000, 0);
         let peer = tokio::spawn(fake_peer(peer_end, theirs.clone(), resume, window));
         let outcome = sync_over(&engine, ours, addr, node(9), None, &mut stalls).await.unwrap();
         peer.await.unwrap();
@@ -14057,6 +14101,16 @@ mod tests {
         assert!(!stalls.repairing(peer));
         assert!(!stalls.plan_repair(peer, collection, Repair::Snapshot), "and cooling down");
 
+        // So is a replay that goes on from where it was, round after round.
+        let mut stalls = PeerStalls::new();
+        let replay = Repair::Replay { from: Hlc::new(5, 0) };
+        assert!(stalls.plan_repair(peer, collection, replay));
+        for attempt in 0..REPAIR_ATTEMPTS {
+            assert_eq!(stalls.repair_due(peer, false), Some((collection, replay)), "{attempt}");
+            stalls.repair_continues(peer, replay);
+        }
+        assert_eq!(stalls.repair_due(peer, false), None, "abandoned");
+
         // A repair that *does* advance keeps its place, however long it
         // takes: the run restarts on every window it moves.
         let mut stalls = PeerStalls::new();
@@ -14860,6 +14914,97 @@ mod tests {
         assert_eq!(stale_left(&b, docs), docs, "premise: B holds every stale version");
         converge_to_its_end(&b, a.node_id(), addr, SECRET, orders, docs as u64).await;
         assert_eq!(stale_left(&b, docs), 0, "every document repaired");
+    }
+
+    /// Entries that do not fit into one frame, and that a replay would ask for again and again: two in a row of one
+    /// member, those of several members at one stamp, and at two neighbouring ones where this member is behind too. The
+    /// repair ends with all of them here, and what the peer writes afterwards comes as before.
+    #[tokio::test]
+    async fn a_replay_that_cannot_come_past_large_entries_goes_on_with_a_snapshot() {
+        use kimmy_core::{DocId, MergePolicy, OpKind, Stamp};
+        const SECRET: &str = "a-replay-large-secret";
+        const LARGE: usize = 14 * 1024 * 1024;
+        let members: Vec<_> = (1..=5).map(|i| NodeId::from_bytes([i; 16])).collect();
+        for (at_first, at_next, held_as_state) in [
+            (vec![], vec![], true),
+            (vec![0, 1, 2, 3, 4], vec![], true),
+            (vec![4], vec![0, 1, 2, 3], false),
+        ] {
+            let what = format!("{at_first:?}, then {at_next:?}");
+            let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = Arc::new(Engine::open(&a_dir.path().join("kimmy.redb")).unwrap());
+            let b = Engine::open(&b_dir.path().join("kimmy.redb")).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(serve(Arc::clone(&a), listener, SECRET.into()));
+            let policy =
+                if at_first.is_empty() { MergePolicy::Field } else { MergePolicy::Document };
+            let orders = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+            let mut stalls = PeerStalls::new();
+            sync_once_with(&b, addr, SECRET, None, &mut stalls).await.unwrap();
+
+            let mut all = Vec::new();
+            if at_first.is_empty() {
+                // From before the limit on what a client may write: 58 MB each with the merge state, which has the
+                // long name three times for each number.
+                a.lift_admission_caps_for_test();
+                for id in 0..2i64 {
+                    let numbers: bson::Document =
+                        (0..80).map(|i| (format!("f{i}"), 1i32.into())).collect();
+                    a.insert(&orders, bson::doc! { "_id": id, "n".repeat(240_000): numbers })
+                        .unwrap();
+                    all.push(id);
+                }
+            }
+            let first = Hlc::new(kimmy_storage::physical_now_ms() + 1_000, 0);
+            for (stamped, hlc) in [(&at_first, first), (&at_next, first.successor())] {
+                for member in stamped {
+                    let id = all.len() as i64;
+                    let body = bson::doc! { "_id": id, "text": "x".repeat(LARGE) };
+                    let entry = OplogEntry {
+                        stamp: Stamp::new(hlc, members[*member], Epoch::ZERO),
+                        kind: OpKind::Insert,
+                        collection: orders.id,
+                        doc_id: Some(DocId::Int64(id)),
+                        body: Some(bson::serialize_to_vec(&body).unwrap()),
+                        meta: None,
+                    };
+                    assert!(a.apply_remote(&orders, &entry).unwrap(), "premise: applied");
+                    all.push(id);
+                }
+            }
+            a.insert(&orders, bson::doc! { "_id": 100i64 }).unwrap();
+            all.push(100);
+            if held_as_state {
+                // B counts all of it as witnessed, and has none of it: what a repair is for.
+                b.absorb_witnessed(&a.witnessed_vector().unwrap()).unwrap();
+            }
+            let here = b.get_collection("shop", "orders").unwrap();
+            let missing = |ids: &[i64]| -> Vec<i64> {
+                let lacks = |id: &&i64| b.get(&here, &DocId::Int64(**id)).unwrap().is_none();
+                ids.iter().filter(lacks).copied().collect()
+            };
+            assert_eq!(missing(&all), all, "{what}: premise");
+
+            let repair = Repair::Replay { from: orders.created };
+            assert!(stalls.plan_repair(a.node_id(), orders.id, repair));
+            for _ in 0..12 {
+                stalls.tick_opened();
+                sync_once_with(&b, addr, SECRET, None, &mut stalls).await.unwrap();
+                if !stalls.repairing(a.node_id()) {
+                    break;
+                }
+            }
+            assert!(!stalls.repairing(a.node_id()), "{what}: the repair does not end");
+            assert_eq!(missing(&all), Vec::<i64>::new(), "{what}: not repaired");
+
+            a.insert(&orders, bson::doc! { "_id": 101i64 }).unwrap();
+            for _ in 0..8 {
+                stalls.tick_opened();
+                sync_once_with(&b, addr, SECRET, None, &mut stalls).await.unwrap();
+            }
+            assert_eq!(missing(&[101]), Vec::<i64>::new(), "{what}: nothing comes after it");
+        }
     }
 
     /// The cooldown: a repair done for a collection is not planned again

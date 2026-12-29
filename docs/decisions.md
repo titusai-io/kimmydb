@@ -12220,6 +12220,24 @@ two can pull from each other, and lasts as long as they can pull in one directio
 **What it fixes:** a member restored from a backup passed over its own replayed vector rows as history, counted itself
 caught up, and ended without them.
 
+**Addendum, 2026-12-29 (0.76.0): a replay that cannot come past an entry goes on with a snapshot.** A replay names a stamp and nothing
+that it was sent, so each window begins with the last entry of the one before. Where the entries from there on do not fit
+into a frame together, the peer sends the first of them and no more, and that one is all that the next window can hold
+too. The repair asked for it again on every round, and each of these counted as one that had moved, so
+`REPAIR_ATTEMPTS` never ended it. While it was under way every pull from that peer was this one, and nothing the peer
+wrote came any more. Two entries of 32 MiB in a row are enough, which a client can write.
+
+After each window the round now asks whether the next one would begin above the one just taken, by the stamp that it
+would really ask from: the replay's own place, or this member's where that is lower. If it would not, the repair goes on
+with the peer's snapshot of the collection, as at a collection that this member lacks. A page of it ends before the row
+that does not fit, so it carries each of these documents. To go on from the next stamp instead would pass over the entry
+that another member has at the same one. And a round counts as one that moved only where the replay's place did, so the
+bound holds for whatever else may keep one where it is. One that stopped at an entry that this member cannot take yet, a
+creation behind the drop purger for one, waits and is not counted, as before. It is tested by
+`a_replay_that_cannot_come_past_large_entries_goes_on_with_a_snapshot`, for two entries in a row, for five members at one
+stamp and for neighbouring stamps, by `a_repair_that_never_advances_is_abandoned_and_takes_the_cooldown`, and for
+the wait by `a_replay_stopped_at_a_creation_waiting_for_a_purge_resumes_before_it`.
+
 ---
 
 ## ADR-149 — A loop of writes is one commit: a scoped write for callers outside storage
@@ -35025,7 +35043,7 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 
 **At least one entry is always taken**, however large, so nothing that could be sent before is stuck now. An entry that no frame can hold is still named and counted ([ADR-311](#adr-311--a-write-whose-merge-state-could-not-be-sent-is-refused)). A commit can be split over two batches or two windows, as it could be by their number. The resume token of each event is made from the event and from what the stream had taken when it last reached the end of the log, and a batch says itself whether it did, so a shorter one claims less and never more.
 
-**A window that is read by stamps ends by its bytes only at an entry stamped above `successor(start)`**, where `start` is the stamp it began at. That is the floor of the budget in [ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress), for the same reason. A window ends at a stamp of one member. The reader's place is raised to it for the members that sort up to that one, and only to the stamp before it for the others. If a window ended at `successor(start)`, a member that sorts after it and wrote at `start` would stay there, the next window would begin there and end at the same entry, and nothing after it, of any member, would ever be read. Above the floor every place comes past `start`. Below it lie at most two entries of each member, which a window holds however large they are. What a reader has already takes no room: a pull, a replay and the push of a schema change name what is held and it is passed over, a stream goes on after the last arrival it was given, and a webhook's window holds no document that the place covers. Only the repair of a count names nothing and is given the last entry again, once for each window.
+**A window that is read by stamps ends by its bytes only at an entry stamped above `successor(start)`**, where `start` is the stamp it began at. That is the floor of the budget in [ADR-194](#adr-194--a-serve-walk-is-bounded-by-what-it-examines-and-a-partial-window-keeps-the-requesters-progress), for the same reason. A window ends at a stamp of one member. The reader's place is raised to it for the members that sort up to that one, and only to the stamp before it for the others. If a window ended at `successor(start)`, a member that sorts after it and wrote at `start` would stay there, the next window would begin there and end at the same entry, and nothing after it, of any member, would ever be read. Above the floor every place comes past `start`. Below it lie at most two entries of each member, which a window holds however large they are. What a reader has already takes no room: a pull, a replay and the push of a schema change name what is held and it is passed over, a stream goes on after the last arrival it was given, and a webhook's window holds no document that the place covers. Only the repair of a count names nothing and is given the last entry again, once for each window; where that leaves no room in a frame for the next one, it goes on with a snapshot ([ADR-148](#adr-148--a-window-is-trusted-only-up-to-the-vector-that-introduced-it-and-a-stamp-is-minted-only-under-the-writer), addendum of 0.76.0).
 
 **How many streams at once.** With 1 GB, 56 streams have their whole MiB. With 200 of them open each reads 286 KiB ahead, or one entry if that is larger. No stream is refused for it. So where the documents are larger than such a share, the memory grows with the number of streams again, but by two documents for each and not by a thousand: the one that is read ahead and the one that is being sent.
 
