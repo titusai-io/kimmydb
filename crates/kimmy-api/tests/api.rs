@@ -3611,6 +3611,85 @@ async fn a_replacement_of_the_stored_fields_is_not_written() {
     assert_eq!(stored.to_string(), r#"{"_id":"k","b":3}"#);
 }
 
+/// A replacement takes the place of the whole document but its `_id`, and answers alike through `update` and
+/// `find_and_modify`, with the document before and after it, and where an upsert creates one.
+#[tokio::test]
+async fn a_replacement_answers_alike_through_every_door() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    let was = json!({ "_id": "k", "b": { "c": [1, 2] }, "l": [{ "x": 1 }, { "x": 2 }], "y": 0 });
+    let is = json!({ "_id": "k", "y": 1, "a": [3] });
+    let update = json!({ "y": 1, "a": [3] });
+    for policy in ["field", "document"] {
+        let made = json!({ "name": policy, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+        let coll = format!("/v1/db/shop/coll/{policy}");
+        let post = async |door: &str, body| {
+            let res = server.post(&format!("{coll}/{door}"), Some(&token), body).await;
+            (res.status, res.body)
+        };
+        let stored =
+            async |id: &str| server.get(&format!("{coll}/docs/{id}"), Some(&token)).await.body;
+        assert_eq!(post("docs", was.clone()).await.0, 200);
+        let again = async || {
+            assert_eq!(
+                server.put(&format!("{coll}/docs/k"), Some(&token), was.clone()).await.status,
+                200
+            );
+            assert_eq!(stored("k").await, was, "{policy}");
+        };
+
+        for multi in [false, true] {
+            again().await;
+            let one = json!({ "filter": { "b.c": 2 }, "update": update, "multi": multi });
+            let (status, body) = post("update", one).await;
+            assert_eq!(
+                (status, &body["matched"], &body["modified"]),
+                (200, &json!(1), &json!(1)),
+                "{body}"
+            );
+            assert_eq!(stored("k").await, is, "{policy}");
+        }
+
+        let element = json!({ "_id": "k", "l": [{ "x": 2 }] });
+        for (returned, projection, document) in [
+            ("before", json!(null), &was),
+            ("after", json!(null), &is),
+            ("before", json!({ "l.$": 1 }), &element),
+        ] {
+            again().await;
+            let mut request =
+                json!({ "filter": { "l.x": 2 }, "update": update, "returnDocument": returned });
+            if !projection.is_null() {
+                request["projection"] = projection;
+            }
+            let (status, body) = post("find_and_modify", request).await;
+            assert_eq!(status, 200, "{policy} {returned}: {body}");
+            assert_eq!(body["document"], *document, "{policy} {returned}");
+            assert_eq!((&body["matched"], &body["modified"]), (&json!(1), &json!(1)), "{body}");
+            assert!(body["stamp"].is_string(), "{policy} {returned}: {body}");
+            assert_eq!(stored("k").await, is, "{policy} {returned}");
+        }
+
+        again().await;
+        for door in ["update", "find_and_modify"] {
+            let other = json!({ "filter": { "_id": "k" }, "update": { "_id": "other", "y": 1 } });
+            let (status, body) = post(door, other).await;
+            assert_eq!(status, 400, "{policy} {door}: {body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("_id is immutable"), "{policy} {door}: {message}");
+            assert_eq!(stored("k").await, was, "{policy} {door}: nothing written");
+        }
+
+        let new = json!({ "filter": { "_id": "new" }, "update": update, "upsert": true });
+        let (status, body) = post("find_and_modify", new).await;
+        assert_eq!((status, &body["matched"], &body["modified"]), (200, &json!(0), &json!(0)));
+        assert_eq!(body["upsertedId"], "new", "{policy}: {body}");
+        let created = json!({ "_id": "new", "y": 1, "a": [3] });
+        assert_eq!(stored("new").await, created, "{policy}");
+    }
+}
+
 /// `modified` counts changes to documents that were there. A document an
 /// upsert creates is `upserted`, and `modified: 0`, on every route.
 #[tokio::test]

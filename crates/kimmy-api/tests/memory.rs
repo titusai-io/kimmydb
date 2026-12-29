@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bson::{Bson, Document, doc};
-use kimmy_api::exec::{self, FindParams};
+use kimmy_api::exec::{self, FindAndModifySpec, FindParams, ReturnDocument, WriteParams};
 use kimmy_api::state::Auth;
 use kimmy_storage::Engine;
 use serde_json::json;
@@ -262,4 +262,70 @@ fn a_sorted_page_of_ids_holds_its_sort_keys_and_not_the_documents() {
          is holding stored documents rather than sort keys and what it returns (ADR-150)",
         bound()
     );
+}
+
+/// An update of a document of a `document` collection has it in memory as it was and as the update leaves it, which is what
+/// a member lets it take (ADR-318). A replacement has only the first of the two, and an answer makes no third.
+#[test]
+fn an_update_holds_the_document_twice_and_a_replacement_once() {
+    let _measuring = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = std::sync::Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+    let tokens =
+        kimmy_auth::TokenIssuer::new("an-adequately-long-test-secret-for-hs256", 3600).unwrap();
+    let state = kimmy_api::state(engine, tokens, false, kimmy_api::RateLimits::disabled()).unwrap();
+    let policy = kimmy_core::MergePolicy::Document;
+    let lists = state.engine.create_collection_with_policy("app", "lists", policy, None).unwrap();
+    let list = doc! { "_id": 1, "y": 0, "a": vec![doc! { "x": 1 }; 20_000] };
+    let body = bson::serialize_to_vec(&list).unwrap();
+    let before = live();
+    let read = kimmy_core::document_of_body(&body).unwrap();
+    let one = live() - before;
+    drop(read);
+
+    let update = |update: serde_json::Value| {
+        let params = WriteParams { filter: Some(json!({ "_id": 1 })), ..Default::default() };
+        exec::update(&state, &root(), "app", "lists", &update, params).unwrap()
+    };
+    let answer = |update: serde_json::Value, projection, return_document| {
+        let spec = FindAndModifySpec {
+            filter: Some(json!({ "_id": 1, "a.x": 1 })),
+            update: Some(update),
+            projection: Some(projection),
+            return_document,
+            ..Default::default()
+        };
+        exec::find_and_modify(&state, &root(), "app", "lists", spec).unwrap()
+    };
+    let (replacement, set) = (json!({ "z": 1 }), json!({ "$set": { "y": 1 } }));
+    let (id, element) = (json!({ "_id": 1 }), json!({ "a.$": 1 }));
+    use ReturnDocument::{After, Before};
+    type Door<'a> = Box<dyn Fn() -> serde_json::Value + 'a>;
+    let doors: [(&str, f64, Door); 8] = [
+        ("update, replacement", 1.0, Box::new(|| update(replacement.clone()))),
+        ("before, replacement", 1.0, Box::new(|| answer(replacement.clone(), id.clone(), Before))),
+        ("after, replacement", 1.0, Box::new(|| answer(replacement.clone(), id.clone(), After))),
+        (
+            "element, replacement",
+            1.0,
+            Box::new(|| answer(replacement.clone(), element.clone(), Before)),
+        ),
+        ("update, $set", 2.0, Box::new(|| update(set.clone()))),
+        ("after, $set", 2.0, Box::new(|| answer(set.clone(), id.clone(), After))),
+        ("element before, $set", 2.0, Box::new(|| answer(set.clone(), element.clone(), Before))),
+        ("element after, $set", 2.0, Box::new(|| answer(set.clone(), element.clone(), After))),
+    ];
+    for (door, copies, write) in doors {
+        state.engine.replace(&lists, &kimmy_core::DocId::Int64(1), list.clone(), true).unwrap();
+        let before = live();
+        reset_peak();
+        let answered = write();
+        let held = (peak() - before) as f64 / one as f64;
+        println!("{door}: {held:.2} times the document of {one} bytes");
+        assert_eq!(answered["modified"], 1, "{door}: {answered}");
+        assert!(
+            (copies - 0.1..copies + 0.6).contains(&held),
+            "{door}: {held:.2} times the document"
+        );
+    }
 }

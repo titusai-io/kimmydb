@@ -88,7 +88,7 @@ pub fn apply_with_effects(
         Some(f) if update.uses_matched_position() => filter::position(f, doc)?,
         _ => None,
     };
-    let mut next = doc.clone();
+    let mut next = update.starts_from(doc);
     apply_to_at(update, &mut next, now_ms, Target::Existing, at.as_ref())?;
     let operations = match update {
         Update::Replace(_) => return Ok(Plan::Replace { post_image: next }),

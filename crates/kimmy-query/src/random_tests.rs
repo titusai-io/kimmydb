@@ -342,8 +342,8 @@ fn a_positional_projection_after_a_match_does_not_draw_again() {
 
 #[test]
 fn the_answer_of_a_find_and_modify_reads_the_position_without_drawing_again() {
-    // `project_returned` runs twice in a find-and-modify with a positional projection: as
-    // `check_answer` before the write and as the answer after it. Neither may draw.
+    // A find-and-modify with a positional projection reads the position twice: in
+    // `check_answer` before the write and for the answer after it. Neither may draw.
     let query = filter::parse(&doc! { "a": 2, "$sampleRate": 0.5 }).unwrap();
     let projection = crate::shape::parse_find_projection(&doc! { "a.$": 1 }).unwrap().unwrap();
     let before = doc! { "_id": 1, "a": [1, 2, 3] };
