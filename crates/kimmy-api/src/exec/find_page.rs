@@ -32,6 +32,11 @@ pub(super) const UNCOUNTED: usize = 1024 * 1024;
 /// this is written when it is kept.
 pub(super) const DECODED_IN_A_SORT: usize = 8 * 1024 * 1024;
 
+/// Up to this many bytes a stored document is written into a buffer of its own, and counted behind
+/// it. That is less work than to write it into the page, and its text is less than a chunk: none is
+/// written in sixteen times its bytes.
+const ORDINARY: usize = ANSWER_CHUNK_BYTES / 16;
+
 /// What one page holds: its text or its values, and what a sort holds of it.
 pub(super) struct Held<'m> {
     memory: &'m PageMemory,
@@ -93,45 +98,69 @@ impl<'m> Held<'m> {
         Ok(self.lease.into_inner())
     }
 
-    /// Write `doc` to `to`, counted as it is written.
+    /// Write `doc` to `to`.
     fn write(&self, doc: &impl Serialize, to: &mut ChunkWriter) -> kimmy_core::Result<()> {
-        struct Counted<'a> {
-            held: &'a Held<'a>,
-            to: &'a mut ChunkWriter,
-            refused: Option<Error>,
-        }
-        impl Write for Counted<'_> {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.write_all(buf)?;
-                Ok(buf.len())
-            }
-
-            #[inline]
-            fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-                // A long text is one piece here, and is counted as it goes too.
-                if buf.len() > ANSWER_CHUNK_BYTES {
-                    return buf.chunks(ANSWER_CHUNK_BYTES).try_for_each(|buf| self.write_all(buf));
-                }
-                self.to.write_all(buf)?;
-                match self.held.add(buf.len()) {
-                    Ok(()) => Ok(()),
-                    Err(refused) => {
-                        self.refused = Some(refused);
-                        Err(std::io::ErrorKind::OutOfMemory.into())
-                    }
-                }
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut counted = Counted { held: self, to, refused: None };
-        let written = serde_json::to_writer(&mut counted, doc);
-        match counted.refused {
+        let (counted, text) = (to.len(), std::mem::take(to));
+        let mut writer = Counted { held: self, text, counted, refused: None };
+        let written = serde_json::to_writer(&mut writer, doc);
+        writer.count();
+        *to = writer.text;
+        match writer.refused {
             Some(refused) => Err(refused),
             None => Ok(written?),
         }
+    }
+}
+
+/// Writes a document, and counts it where a chunk of the text ends and once behind it. With each
+/// name and comma that would be an eighth of the work of a page. It never fails, which is as much:
+/// where there is no memory the rest of the document is written nowhere.
+struct Counted<'a> {
+    held: &'a Held<'a>,
+    text: ChunkWriter,
+    /// How much of the text is counted.
+    counted: usize,
+    refused: Option<Error>,
+}
+
+impl Counted<'_> {
+    fn count(&mut self) {
+        let more = self.text.len() - std::mem::replace(&mut self.counted, self.text.len());
+        if self.refused.is_none() {
+            self.refused = self.held.add(more).err();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_over(&mut self, buf: &[u8]) {
+        // A long text is one piece here.
+        for buf in buf.chunks(ANSWER_CHUNK_BYTES) {
+            if self.refused.is_none() {
+                self.text.put_over(buf);
+                self.count();
+            }
+        }
+    }
+}
+
+impl Write for Counted<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if !self.text.put_in_chunk(buf) {
+            self.put_over(buf);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -150,6 +179,8 @@ pub(super) struct Page<'h> {
     /// What the caller makes of a value. `None` for a text.
     made_of_it: Option<fn(&Value) -> usize>,
     pub(super) text: ChunkWriter,
+    /// An ordinary stored document, until its text is in the page ([`ORDINARY`]).
+    one: Vec<u8>,
     pub(super) values: Vec<Value>,
     pub(super) count: usize,
     pub(super) stamps: Vec<Seen>,
@@ -158,12 +189,12 @@ pub(super) struct Page<'h> {
 impl<'h> Page<'h> {
     /// A page of `limit` documents at the most.
     pub(super) fn new(held: &'h Held<'h>, made: Made, limit: usize) -> Self {
-        let (values, stamps) = Default::default();
+        let (one, values, stamps) = Default::default();
         let (text, made_of_it) = match made {
             Made::Text => (ChunkWriter::with_room(limit.min(256) * 256), None),
             Made::Values(made_of_it) => (ChunkWriter::new(), Some(made_of_it)),
         };
-        let mut page = Self { held, made_of_it, text, values, count: 0, stamps };
+        let mut page = Self { held, made_of_it, text, one, values, count: 0, stamps };
         if made_of_it.is_none() {
             page.around(b"{\"documents\":[");
         }
@@ -200,7 +231,15 @@ impl<'h> Page<'h> {
     /// The next document of a page that is a text, as it is stored.
     pub(super) fn put_stored(&mut self, doc: &bson::RawDocument) -> kimmy_core::Result<()> {
         self.next();
-        self.held.write(&RawDocJson(doc), &mut self.text)
+        if doc.as_bytes().len() > ORDINARY {
+            return self.held.write(&RawDocJson(doc), &mut self.text);
+        }
+        self.one.clear();
+        self.one.reserve(2 * doc.as_bytes().len());
+        serde_json::to_writer(&mut self.one, &RawDocJson(doc))?;
+        // Writing to memory cannot fail.
+        let _ = self.text.write_all(&self.one);
+        self.held.add(self.one.len())
     }
 
     /// The next document of the page, which a sort held.

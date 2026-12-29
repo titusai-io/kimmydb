@@ -773,16 +773,25 @@ impl ChunkWriter {
 
     #[inline]
     fn put(&mut self, buf: &[u8]) {
-        // Most of what is written is a name, a comma or a number.
-        if buf.len() < self.current.capacity().min(ANSWER_CHUNK_BYTES) - self.current.len() {
-            self.current.extend_from_slice(buf);
-        } else {
+        if !self.put_in_chunk(buf) {
             self.put_over(buf);
         }
     }
 
-    /// [`Self::put`] where the chunk is full or has to grow.
-    fn put_over(&mut self, mut buf: &[u8]) {
+    /// Write `buf` if it leaves the chunk as it is, which has room for it. Whether that is so.
+    #[inline]
+    pub(crate) fn put_in_chunk(&mut self, buf: &[u8]) -> bool {
+        // Most of what is written is a name, a comma or a number.
+        let room = self.current.capacity().min(ANSWER_CHUNK_BYTES) - self.current.len();
+        let fits = buf.len() < room;
+        if fits {
+            self.current.extend_from_slice(buf);
+        }
+        fits
+    }
+
+    /// Write `buf` where the chunk is full or has to grow.
+    pub(crate) fn put_over(&mut self, mut buf: &[u8]) {
         while !buf.is_empty() {
             let take = (ANSWER_CHUNK_BYTES - self.current.len()).min(buf.len());
             // A chunk with no room left is pushed below before the next pass: if it is not, this

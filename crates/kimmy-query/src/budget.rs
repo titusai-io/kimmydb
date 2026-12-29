@@ -173,16 +173,18 @@ pub fn doc_bytes(doc: &Document) -> usize {
 
 /// What the allocator really takes for a request of `n` bytes (glibc's rule: an 8-byte
 /// header and 16-byte rounding, 32 bytes at least; a large block is mapped in whole pages).
-pub(crate) fn heap_block(n: usize) -> usize {
+#[inline]
+pub(crate) const fn heap_block(n: usize) -> usize {
     match n {
         0 => 0,
-        1..=131_071 => ((n + 8 + 15) & !15).max(32),
+        1..=24 => 32,
+        25..=131_071 => (n + 8 + 15) & !15,
         _ => n.saturating_add(16 + 4095) & !4095,
     }
 }
 
 /// The buckets a hash table of `n` entries is made of, as `hashbrown` sizes it.
-fn table_buckets(n: usize) -> usize {
+const fn table_buckets(n: usize) -> usize {
     match n {
         0 => 0,
         1..=3 => 4,
@@ -192,14 +194,29 @@ fn table_buckets(n: usize) -> usize {
 }
 
 /// The entries a table of `buckets` buckets holds before it grows (7/8 of them).
-fn table_capacity(buckets: usize) -> usize {
+const fn table_capacity(buckets: usize) -> usize {
     if buckets <= 8 { buckets.saturating_sub(1) } else { buckets / 8 * 7 }
 }
 
 /// The heap a document of `n` fields takes for its table and its entries, whatever the
 /// fields hold: `indices` (a `usize` and a control byte for each bucket, and a group of
 /// control bytes) and the entries, reserved up to the table's capacity.
+#[inline]
 pub(crate) fn doc_frame(n: usize) -> usize {
+    FRAMES.get(n).copied().unwrap_or_else(|| work_out_doc_frame(n))
+}
+
+/// That of most documents, worked out once: a sort asks for it with each document that it keeps.
+const FRAMES: [usize; 32] = {
+    let (mut of, mut n) = ([0; 32], 0);
+    while n < of.len() {
+        of[n] = work_out_doc_frame(n);
+        n += 1;
+    }
+    of
+};
+
+const fn work_out_doc_frame(n: usize) -> usize {
     let buckets = table_buckets(n);
     if buckets == 0 {
         return 0;
@@ -210,12 +227,24 @@ pub(crate) fn doc_frame(n: usize) -> usize {
 
 /// The heap a value holds, beyond its slot (a `Bson` is as large as its largest variant,
 /// and every value sits in one: a field's, an array element's).
+// Always, and in a loop, not in a closure: most hold nothing, and a call is several times what it
+// takes to see that.
+#[inline(always)]
 fn value_heap(value: &Bson) -> usize {
     match value {
-        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => heap_block(s.len()),
-        Bson::Binary(b) => heap_block(b.bytes.len()),
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Boolean(_) | Bson::Null => 0,
+        Bson::String(s) => heap_block(s.len()),
         Bson::Document(d) => doc_heap(d),
         Bson::Array(items) => array_heap(items),
+        other => value_heap_of_a_rare_one(other),
+    }
+}
+
+/// [`value_heap`] of a value that few documents have.
+fn value_heap_of_a_rare_one(value: &Bson) -> usize {
+    match value {
+        Bson::JavaScriptCode(s) | Bson::Symbol(s) => heap_block(s.len()),
+        Bson::Binary(b) => heap_block(b.bytes.len()),
         Bson::RegularExpression(r) => {
             heap_block(r.pattern.as_str().len()) + heap_block(r.options.as_str().len())
         }
@@ -231,16 +260,21 @@ fn array_heap(items: &[Bson]) -> usize {
         0 => 0,
         n => n.next_power_of_two().max(4),
     };
-    heap_block(slots * std::mem::size_of::<Bson>())
-        + items.iter().fold(0usize, |sum, v| sum.saturating_add(value_heap(v)))
+    let mut sum = heap_block(slots * std::mem::size_of::<Bson>());
+    for value in items {
+        sum = sum.saturating_add(value_heap(value));
+    }
+    sum
 }
 
 /// The heap a document takes, its own struct excluded: the frame, and for each field its
 /// key and its value.
 fn doc_heap(doc: &Document) -> usize {
-    doc.iter().fold(doc_frame(doc.len()), |sum, (key, value)| {
-        sum.saturating_add(heap_block(key.len())).saturating_add(value_heap(value))
-    })
+    let mut sum = doc_frame(doc.len());
+    for (key, value) in doc {
+        sum = sum.saturating_add(heap_block(key.len())).saturating_add(value_heap(value));
+    }
+    sum
 }
 
 /// A safety margin over the layout above, in sixteenths: the allocator's fragmentation and

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bson::{Bson, Document, doc};
 use serde_json::{Value, json};
 
-use super::find_page::{DECODED_IN_A_SORT, UNCOUNTED};
+use super::find_page::{DECODED_IN_A_SORT, Held, Made, Page, UNCOUNTED};
 use super::tests::live_state;
 use super::*;
 use crate::error::{ErrorCode, Retry};
@@ -342,6 +342,24 @@ fn a_page_is_counted_by_the_byte_and_refused_with_what_to_do_about_it() {
         // And a page that is a value is refused as well: it is more than its text.
         assert!(find(&small, &root(), "app", "orders", params(&way)).is_err(), "{way}");
         assert_eq!(small.page_memory().pool().used(), 0, "{way}");
+    }
+}
+
+/// A document is counted while it is written: one that is too large is not written to its end.
+#[test]
+fn a_document_that_is_refused_is_not_written_to_its_end() {
+    let memory = crate::limits::PageMemory::new(UNCOUNTED, 0);
+    let numbers = Bson::Array((0..1_000_000).map(Bson::Int32).collect());
+    for (what, value) in [("numbers", numbers), ("a text", "x".repeat(8 << 20).into())] {
+        let doc = bson::RawDocumentBuf::try_from(&doc! { "a": value }).unwrap();
+        let held = Held::new(&memory);
+        let mut page = Page::new(&held, Made::Text, 1);
+        assert!(page.put_stored(&doc).is_err(), "{what}");
+        // Not one chunk more than it takes to see it.
+        let written = page.text.len();
+        let most = UNCOUNTED + 2 * crate::limits::ANSWER_CHUNK_BYTES;
+        assert!(written > UNCOUNTED && written <= most, "{what}: {written}");
+        assert_eq!(memory.pool().used(), 0, "{what}");
     }
 }
 
