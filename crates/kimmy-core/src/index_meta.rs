@@ -248,6 +248,11 @@ impl IndexMeta {
         self.partial_filter.as_ref().map(crate::PartialFilter::parse)
     }
 
+    /// [`Self::partial`] to ask whether a document belongs in the index, which copies no value.
+    pub fn membership(&self) -> Option<crate::Result<crate::PartialView<'_>>> {
+        self.partial_filter.as_ref().map(crate::PartialView::parse)
+    }
+
     /// Whether this index expires documents.
     pub fn is_ttl(&self) -> bool {
         self.expire_after_secs.is_some()

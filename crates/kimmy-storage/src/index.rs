@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use bson::{Bson, Document};
 use kimmy_core::key_ranges::KeyRanges;
-use kimmy_core::{CollectionId, DocId, Error as CoreError, Stamp, keyenc, path};
+use kimmy_core::{CollectionId, DocId, Error as CoreError, PartialView, Stamp, keyenc, path};
 use redb::{ReadableDatabase, ReadableTable};
 
 use crate::engine::WriterHolder;
@@ -283,6 +283,29 @@ fn client_document_keys(index: &IndexMeta, doc: &Document) -> Result<DocumentKey
 }
 
 fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<DocumentKeys> {
+    keys_selected(index, membership(index)?.as_ref(), doc, most)
+}
+
+/// The partial filter of an index, to be asked about documents. An index build reads it once.
+fn membership(index: &IndexMeta) -> Result<Option<PartialView<'_>>> {
+    #[cfg(test)]
+    MEMBERSHIPS_READ.with(|n| n.set(n.get() + 1));
+    Ok(index.membership().transpose()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has read the partial filter of an index.
+    static MEMBERSHIPS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`keys_within`] with the index's own filter, as [`membership`] reads it.
+fn keys_selected(
+    index: &IndexMeta,
+    filter: Option<&PartialView<'_>>,
+    doc: &Document,
+    most: usize,
+) -> Result<DocumentKeys> {
     // A partial index holds exactly the documents its filter selects, as `find`
     // reads the filter (ADR-183) -- a `Decimal128` at a path the filter reads
     // included, since the comparator places it by its exact value (ADR-238,
@@ -297,11 +320,8 @@ fn keys_within(index: &IndexMeta, doc: &Document, most: usize) -> Result<Documen
     // the multikey flag — an array it holds is not in the index, so it cannot
     // make an index range unsound. Nor is such a document ever unkeyed: it is
     // not in the index at all.
-    if let Some(filter) = index.partial() {
-        let filter = filter?;
-        if !filter.selects(doc) {
-            return Ok(DocumentKeys::Keyed { keys: Vec::new(), multikey: false });
-        }
+    if filter.is_some_and(|filter| !filter.selects(doc)) {
+        return Ok(DocumentKeys::Keyed { keys: Vec::new(), multikey: false });
     }
 
     // Per field, the set of values this document offers: every value the path reaches, the
@@ -1201,6 +1221,8 @@ impl crate::Engine {
         // them and creates nothing: how many, the first few `_id`s, and
         // the first one's refusal worded as a write of it would be.
         let mut refused = LocalRefusals::default();
+        let filter = membership(index)?.map(PartialView::for_many);
+        let most = if local { MAX_KEY_BYTES_PER_DOCUMENT } else { usize::MAX };
 
         for entry in docs.range(crate::engine::doc_range(coll))? {
             let (raw_key, raw_value) = entry?;
@@ -1212,9 +1234,7 @@ impl crate::Engine {
             // decided here like any other (ADR-238): selected, it is
             // keyed and, for a local unique index, a repeat of its key
             // refuses the creation below; not selected, it has no keys.
-            let keys =
-                if local { client_document_keys(index, &doc) } else { document_keys(index, &doc) };
-            let (keys, multikey) = match keys? {
+            let (keys, multikey) = match keys_selected(index, filter.as_ref(), &doc, most)? {
                 DocumentKeys::Keyed { keys, multikey } => (keys, multikey),
                 DocumentKeys::Unkeyed { reason, cause, multikey } => {
                     // A unique index must be able to key every document
@@ -5042,6 +5062,35 @@ mod tests {
                 held += usize::from(actual);
             }
             assert_eq!(held, want, "{filter_doc}: some are held and some are not");
+        }
+    }
+
+    /// An index build reads its partial filter once, and not for each document: with 200,000 values
+    /// in the filter that was minutes, all of it under the writer.
+    #[test]
+    fn a_build_reads_its_partial_filter_once() {
+        let (engine, coll, _dir) = engine();
+        for i in 0..50i64 {
+            engine.insert(&coll, doc! { "_id": i, "a": [i % 2, 7], "x": i }).unwrap();
+        }
+        let before = MEMBERSHIPS_READ.with(std::cell::Cell::get);
+        let index = engine
+            .create_index_with(
+                "app",
+                "docs",
+                vec![IndexField::ascending("x")],
+                false,
+                Default::default(),
+                None,
+                None,
+                Some(doc! { "a": [1, 7], "gone": null }),
+            )
+            .unwrap();
+        assert_eq!(MEMBERSHIPS_READ.with(std::cell::Cell::get) - before, 1);
+        for i in 0..50i64 {
+            let key = keyenc::encode(&Bson::Int64(i)).unwrap();
+            let held = engine.index_candidates(&coll, index.id, &key, &key).unwrap().len();
+            assert_eq!(held, usize::from(i % 2 == 1), "x: {i}");
         }
     }
 

@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **A member says for whom it waits before it drops the dead lives of documents that are made and deleted over and over ([ADR-321](docs/decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)).** `GET /v1/topology` names the nodes and the reason in `spentLivesWaitFor`, and the metric `kimmy_spent_lives_waits_for` counts them. Until now a node that was gone for good, and still counted, showed in nothing but the size of such documents.
 
+### Fixed
+
+- **An index with a very long value in its `partialFilterExpression` is built in seconds, not in minutes, and holds up nobody.** A filter such as `{"a": [...]}` with 200,000 elements was read again, and its value copied, for every document of the collection, all of it in the turn of the one writer: over 5,000 documents that took 247 s, and every other write that came meanwhile waited or was refused after 30 s. It is read once now, and no value of it is copied: 1.5 s, and the longest wait of another write 0.3 s. A build with a filter that names many fields asks only about the ones that a document has, and a write to a collection with such an index does not copy the filter's values either. What an index holds has not changed. An index build still walks its collection in one turn of the writer, about a second for 200,000 small documents.
+
 ## 0.76.0 - 2026-12-29
 
 Many requests that could end a node are refused or bounded now, a write that could never be sent to the other members is refused, and a peer keeps up with a bulk load. What needs more memory than a member has is refused, and the bounds follow the memory of the member.

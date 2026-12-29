@@ -241,11 +241,75 @@ pub fn is_nan(value: &Bson) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bson::{Bson, Document, doc};
+
+    use proptest::prelude::*;
 
     use super::*;
     use crate::path::read_document;
+
+    /// A value of any type, a number often one that a value of another type equals, and an array or
+    /// a document of such values.
+    pub(crate) fn any_value() -> impl Strategy<Value = Bson> {
+        let leaf = prop_oneof![
+            3 => proptest::sample::select(values()),
+            2 => crate::cmp::oracle::any_number(),
+            2 => (-3i32..4).prop_flat_map(|n| proptest::sample::select(vec![
+                Bson::Int32(n),
+                Bson::Int64(n.into()),
+                Bson::Double(n.into()),
+                Bson::Decimal128(format!("{n}.0").parse().unwrap()),
+            ])),
+            1 => "[ab]{0,2}".prop_map(Bson::String),
+        ];
+        leaf.prop_recursive(2, 12, 4, |inner| {
+            let field = proptest::sample::select(vec!["a", "b", "0", "1"]);
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Bson::Array),
+                proptest::collection::vec((field, inner), 0..3).prop_map(|fields| {
+                    let fields = fields.into_iter().map(|(k, v)| (k.to_string(), v));
+                    Bson::Document(fields.collect())
+                }),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+        /// A list of any values answers `$in`, `$nin`, `$all` and `$pullAll` as its values do one
+        /// by one, for a document that holds some of them and some that are not listed.
+        #[test]
+        fn a_list_of_any_values_answers_as_its_values_one_by_one(
+            list in proptest::collection::vec(any_value(), 0..40),
+            others in proptest::collection::vec(any_value(), 0..6),
+            picks in proptest::collection::vec(any::<proptest::sample::Index>(), 0..4),
+        ) {
+            let mut held = others;
+            if !list.is_empty() {
+                held.extend(picks.iter().map(|at| at.get(&list).clone()));
+            }
+            let listed = Listed::from(list.clone());
+            let mut docs = vec![doc! {}, doc! { "a": held.clone() }];
+            for v in &held {
+                let same = |o: &Bson| canonical_cmp(v, o) == Ordering::Equal;
+                prop_assert_eq!(listed.has(v), list.iter().any(|o| value_equals(v, o)));
+                prop_assert_eq!(listed.has_canonical(v), list.iter().any(same));
+                docs.push(doc! { "a": v.clone() });
+                docs.push(doc! { "a": [{ "b": v.clone() }, 1] });
+            }
+            for doc in &docs {
+                for path in ["a", "a.b", "a.0", "a.a"] {
+                    let walk = read_document(doc, path);
+                    let any = list.iter().any(|o| equals(&walk, o));
+                    prop_assert_eq!(listed.any_equals(&walk), any, "{:?} at {}", doc, path);
+                    let every = list.iter().all(|o| equals(&walk, o));
+                    prop_assert_eq!(listed.all_equal(&walk), every, "{:?} at {}", doc, path);
+                }
+            }
+        }
+    }
 
     /// Values that are equal across types, nearly equal, and equal inside documents and arrays.
     fn values() -> Vec<Bson> {

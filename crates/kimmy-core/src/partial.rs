@@ -45,7 +45,9 @@
 //! to decide whether a document belongs in the index, and `kimmy-query` reasons
 //! about containment to decide whether a plan may use it.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use bson::{Bson, Document};
 
@@ -53,16 +55,57 @@ use crate::cmp::canonical_cmp;
 use crate::error::{Error, Result};
 use crate::path;
 
-/// What one predicate asserts about one path.
+/// What one predicate asserts about one path. The operand is a value of its own, or, in a
+/// [`PartialView`], one lent by the definition.
 #[derive(Clone, Debug, PartialEq)]
-pub enum PartialOp {
+pub enum PartialOp<V = Bson> {
     /// The field is present. `$exists: false` is deliberately not expressible.
     Exists,
-    Eq(Bson),
-    Gt(Bson),
-    Gte(Bson),
-    Lt(Bson),
-    Lte(Bson),
+    Eq(V),
+    Gt(V),
+    Gte(V),
+    Lt(V),
+    Lte(V),
+}
+
+impl<V: Borrow<Bson>> PartialOp<V> {
+    /// Whether what a path reaches satisfies this, as `find` evaluates the same operator:
+    /// [`path::Walk::missing`] when the path is absent.
+    pub fn selects(&self, values: &path::Walk<'_>) -> bool {
+        match self {
+            PartialOp::Exists => crate::matching::exists(values, true),
+            PartialOp::Eq(want) => crate::matching::equals(values, want.borrow()),
+            PartialOp::Gt(bound) => {
+                crate::matching::compares(values, bound.borrow(), &[Ordering::Greater])
+            }
+            PartialOp::Gte(bound) => crate::matching::compares(
+                values,
+                bound.borrow(),
+                &[Ordering::Greater, Ordering::Equal],
+            ),
+            PartialOp::Lt(bound) => {
+                crate::matching::compares(values, bound.borrow(), &[Ordering::Less])
+            }
+            PartialOp::Lte(bound) => crate::matching::compares(
+                values,
+                bound.borrow(),
+                &[Ordering::Less, Ordering::Equal],
+            ),
+        }
+    }
+}
+
+impl PartialOp<&Bson> {
+    fn cloned(&self) -> PartialOp {
+        match *self {
+            PartialOp::Exists => PartialOp::Exists,
+            PartialOp::Eq(v) => PartialOp::Eq(v.clone()),
+            PartialOp::Gt(v) => PartialOp::Gt(v.clone()),
+            PartialOp::Gte(v) => PartialOp::Gte(v.clone()),
+            PartialOp::Lt(v) => PartialOp::Lt(v.clone()),
+            PartialOp::Lte(v) => PartialOp::Lte(v.clone()),
+        }
+    }
 }
 
 impl PartialOp {
@@ -89,23 +132,6 @@ impl PartialOp {
             PartialOp::Gte(bound) => compares(bound, &[Ordering::Greater, Ordering::Equal]),
             PartialOp::Lt(bound) => compares(bound, &[Ordering::Less]),
             PartialOp::Lte(bound) => compares(bound, &[Ordering::Less, Ordering::Equal]),
-        }
-    }
-
-    /// Whether what a path reaches satisfies this, as `find` evaluates the same operator:
-    /// [`path::Walk::missing`] when the path is absent.
-    pub fn selects(&self, values: &path::Walk<'_>) -> bool {
-        match self {
-            PartialOp::Exists => crate::matching::exists(values, true),
-            PartialOp::Eq(want) => crate::matching::equals(values, want),
-            PartialOp::Gt(bound) => crate::matching::compares(values, bound, &[Ordering::Greater]),
-            PartialOp::Gte(bound) => {
-                crate::matching::compares(values, bound, &[Ordering::Greater, Ordering::Equal])
-            }
-            PartialOp::Lt(bound) => crate::matching::compares(values, bound, &[Ordering::Less]),
-            PartialOp::Lte(bound) => {
-                crate::matching::compares(values, bound, &[Ordering::Less, Ordering::Equal])
-            }
         }
     }
 
@@ -212,28 +238,9 @@ impl PartialFilter {
     /// Parse a `partialFilterExpression`, refusing anything outside the
     /// language.
     pub fn parse(doc: &Document) -> Result<Self> {
-        if doc.is_empty() {
-            return Err(Error::InvalidQuery(
-                "a partialFilterExpression cannot be empty; leave it off for an ordinary index"
-                    .into(),
-            ));
-        }
-
-        let mut predicates = Vec::with_capacity(doc.len());
-        for (path, value) in doc {
-            if path.starts_with('$') {
-                return Err(Error::UnsupportedOperator {
-                    operator: path.clone(),
-                    reason: Some(
-                        "it cannot appear in a partialFilterExpression: only a conjunction of \
-                         per-field predicates is allowed, so containment stays decidable"
-                            .into(),
-                    ),
-                });
-            }
-            predicates.push((path.clone(), parse_op(path, value)?));
-        }
-        Ok(Self { predicates })
+        let view = PartialView::parse(doc)?;
+        let owned = |(path, op): &(&str, PartialOp<&Bson>)| (path.to_string(), op.cloned());
+        Ok(Self { predicates: view.predicates.iter().map(owned).collect() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -292,7 +299,88 @@ impl PartialFilter {
     }
 }
 
-fn parse_op(path: &str, value: &Bson) -> Result<PartialOp> {
+/// A definition's filter as [`PartialFilter::selects`] reads it, with every operand where the
+/// definition has it: to read one takes a time that follows how many predicates it has, and not how
+/// long their values are.
+///
+/// Membership is asked for every document that is written or that an index is built over. The
+/// filter `{a: [...]}` with 200,000 elements was copied each time, which was most of the work of a
+/// write and minutes of a build, all of it under the writer.
+#[derive(Clone, Debug)]
+pub struct PartialView<'a> {
+    predicates: Vec<(&'a str, PartialOp<&'a Bson>)>,
+    fields: Option<Fields<'a>>,
+}
+
+/// The predicates of a [`PartialView`] by the field of a document that their path starts with.
+#[derive(Clone, Debug, Default)]
+struct Fields<'a> {
+    /// The places of its predicates.
+    named: HashMap<&'a str, Vec<usize>>,
+    /// The fields with a predicate that does not hold where the field is missing.
+    needed: HashSet<&'a str>,
+}
+
+impl<'a> PartialView<'a> {
+    /// As [`PartialFilter::parse`], with the same refusals.
+    pub fn parse(doc: &'a Document) -> Result<Self> {
+        if doc.is_empty() {
+            return Err(Error::InvalidQuery(
+                "a partialFilterExpression cannot be empty; leave it off for an ordinary index"
+                    .into(),
+            ));
+        }
+
+        let mut predicates = Vec::with_capacity(doc.len());
+        for (path, value) in doc {
+            if path.starts_with('$') {
+                return Err(Error::UnsupportedOperator {
+                    operator: path.clone(),
+                    reason: Some(
+                        "it cannot appear in a partialFilterExpression: only a conjunction of \
+                         per-field predicates is allowed, so containment stays decidable"
+                            .into(),
+                    ),
+                });
+            }
+            predicates.push((path.as_str(), parse_op(path, value)?));
+        }
+        Ok(Self { predicates, fields: None })
+    }
+
+    /// The same filter, made ready to be asked about many documents: each is then asked about the
+    /// fields it has, and not about every field that the filter names. `{a: null}` holds for a
+    /// document without `a`, so the answer of a long filter of such predicates is known only when
+    /// all have been looked at.
+    pub fn for_many(mut self) -> Self {
+        let missing = path::Walk::missing();
+        let mut fields = Fields::default();
+        for (at, (path, op)) in self.predicates.iter().enumerate() {
+            let name = path.split('.').next().unwrap_or(path);
+            fields.named.entry(name).or_default().push(at);
+            if !op.selects(&missing) {
+                fields.needed.insert(name);
+            }
+        }
+        self.fields = Some(fields);
+        self
+    }
+
+    /// [`PartialFilter::selects`].
+    pub fn selects(&self, doc: &Document) -> bool {
+        let holds =
+            |(field, op): &(&str, PartialOp<&Bson>)| op.selects(&path::read_document(doc, field));
+        let Some(fields) = &self.fields else { return self.predicates.iter().all(holds) };
+        // It ends at the first that is missing, so it looks at one more than the document has.
+        fields.needed.iter().all(|name| doc.contains_key(name))
+            && doc.keys().all(|name| {
+                let mut of_field = fields.named.get(name.as_str()).into_iter().flatten();
+                of_field.all(|at| holds(&self.predicates[*at]))
+            })
+    }
+}
+
+fn parse_op<'a>(path: &str, value: &'a Bson) -> Result<PartialOp<&'a Bson>> {
     // A `Decimal128` operand is a bound like any number: `canonical_cmp`
     // places it by its exact value (ADR-238). Accepted here always, because
     // this parse is shared by a local create, a replicated or restored
@@ -313,16 +401,16 @@ fn parse_op(path: &str, value: &Bson) -> Result<PartialOp> {
     let Bson::Document(spec) = value else {
         // A bare value is equality, as it is everywhere else in the filter
         // language.
-        return Ok(PartialOp::Eq(value.clone()));
+        return Ok(PartialOp::Eq(value));
     };
 
     // A document whose first key is not an operator is a literal sub-document
     // to compare against, not a nested predicate.
     let Some((first, _)) = spec.iter().next() else {
-        return Ok(PartialOp::Eq(value.clone()));
+        return Ok(PartialOp::Eq(value));
     };
     if !first.starts_with('$') {
-        return Ok(PartialOp::Eq(value.clone()));
+        return Ok(PartialOp::Eq(value));
     }
 
     if spec.len() > 1 {
@@ -361,11 +449,11 @@ fn parse_op(path: &str, value: &Bson) -> Result<PartialOp> {
                 )));
             }
         },
-        "$eq" => PartialOp::Eq(operand.clone()),
-        "$gt" => PartialOp::Gt(operand.clone()),
-        "$gte" => PartialOp::Gte(operand.clone()),
-        "$lt" => PartialOp::Lt(operand.clone()),
-        "$lte" => PartialOp::Lte(operand.clone()),
+        "$eq" => PartialOp::Eq(operand),
+        "$gt" => PartialOp::Gt(operand),
+        "$gte" => PartialOp::Gte(operand),
+        "$lt" => PartialOp::Lt(operand),
+        "$lte" => PartialOp::Lte(operand),
         other => {
             return Err(Error::UnsupportedOperator {
                 operator: other.to_string(),
@@ -832,5 +920,76 @@ mod decimal128 {
         assert!(gte.covered_by(&q(PartialOp::Gt(Bson::Double(1.5)))));
         assert!(gte.covered_by(&q(PartialOp::Eq(dec("1.50")))));
         assert!(!gte.covered_by(&q(PartialOp::Gte(Bson::Double(1.4999999)))));
+    }
+}
+
+#[cfg(test)]
+mod view {
+    use bson::doc;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::matching::tests::any_value;
+
+    /// A definition of up to six predicates, and as many documents, over the same few paths.
+    fn any_filter() -> impl Strategy<Value = Document> {
+        let path = proptest::sample::select(vec!["a", "b", "a.b", "a.0", "b.a.b", "c", "c.1", "."]);
+        let op = proptest::sample::select(vec!["$eq", "$gt", "$gte", "$lt", "$lte", "$exists"]);
+        let null = prop_oneof![3 => any_value(), 1 => Just(Bson::Null)];
+        proptest::collection::vec((path, op, null), 1..7).prop_map(|predicates| {
+            let mut filter = Document::new();
+            for (path, op, value) in predicates {
+                let value = if op == "$exists" { Bson::Boolean(true) } else { value };
+                filter.insert(path, doc! { op: value });
+            }
+            filter
+        })
+    }
+
+    fn any_document() -> impl Strategy<Value = Document> {
+        let name = proptest::sample::select(vec!["a", "b", "c", "d", "a.b", ""]);
+        proptest::collection::vec((name, any_value()), 0..5)
+            .prop_map(|fields| fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8_000))]
+
+        /// The filter that borrows, and the one made ready for many documents, select what each
+        /// predicate of the definition selects by itself.
+        #[test]
+        fn a_view_selects_what_its_predicates_select_one_by_one(
+            filter in any_filter(),
+            docs in proptest::collection::vec(any_document(), 1..8),
+        ) {
+            let Ok(owned) = PartialFilter::parse(&filter) else {
+                prop_assert!(PartialView::parse(&filter).is_err());
+                return Ok(());
+            };
+            let view = PartialView::parse(&filter).unwrap();
+            let ready = view.clone().for_many();
+            for doc in &docs {
+                let mut each = owned.predicates();
+                let want = each.all(|(path, op)| op.selects(&path::read_document(doc, path)));
+                prop_assert_eq!(owned.selects(doc), want);
+                prop_assert_eq!(view.selects(doc), want, "{} on {}", filter, doc);
+                prop_assert_eq!(ready.selects(doc), want, "ready: {} on {}", filter, doc);
+            }
+        }
+    }
+
+    /// A view made ready looks at the fields that a document has: 20,000 documents against
+    /// 100,000 predicates that hold for a missing field are 2,000 million looks one by one.
+    #[test]
+    fn many_predicates_a_document_does_not_have_are_not_asked_about_it() {
+        let filter: Document = (0..100_000).map(|i| (format!("f{i}"), Bson::Null)).collect();
+        let ready = PartialView::parse(&filter).unwrap().for_many();
+        let start = std::time::Instant::now();
+        for i in 0..20_000 {
+            assert!(ready.selects(&doc! { "_id": i, "f7": null }));
+            assert!(!ready.selects(&doc! { "_id": i, "f7": i }));
+            let took = start.elapsed();
+            assert!(took.as_secs() < 10, "{took:?} for {i} documents, some 40 ms alone for all");
+        }
     }
 }

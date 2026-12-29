@@ -64,7 +64,7 @@ pub use ids::{CollectionId, DECIMAL128_ID_LEN, Decimal128Id, DocId, NodeId};
 pub use index_meta::{Enforcement, IndexField, IndexMeta};
 pub use oplog::{Issued, MAX_TOKEN_ORIGINS, OpKind, OplogEntry, ResumeToken};
 pub use origin::{Epoch, Origin};
-pub use partial::{PartialFilter, PartialOp};
+pub use partial::{PartialFilter, PartialOp, PartialView};
 pub use record::{DocRecord, document_of_body};
 pub use summary_meta::{SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig};
 pub use swap::{
