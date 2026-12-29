@@ -1,4 +1,5 @@
-//! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319).
+//! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319), and
+//! the answer of one whose client does not read it (ADR-322).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ struct Exchange {
     ok: bool,
     answer: Vec<u8>,
     ended: bool,
+    /// The code that the node gave the request up with.
+    reset: Option<u32>,
 }
 
 /// As much of an HTTP/2 client as this takes: it sends what the windows allow, for one request after
@@ -110,6 +113,7 @@ impl Client {
             ok: false,
             answer: Vec::new(),
             ended: false,
+            reset: None,
         });
         nth
     }
@@ -160,7 +164,8 @@ impl Client {
             // `:status: 200` is one byte.
             1 => self.requests[nth].ok = payload[0] == 0x88,
             0 => self.requests[nth].answer.extend(payload),
-            3 | 7 => panic!("the node gave up a request or the connection: {payload:?}"),
+            3 => self.requests[nth].reset = Some(number(&payload)),
+            7 => panic!("the node gave up the connection: {payload:?}"),
             _ => {}
         }
         if kind < 2 && flags & 1 == 1 {
@@ -173,6 +178,10 @@ impl Client {
         let done = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 self.send_what_may_go().await;
+                assert!(
+                    self.requests.iter().all(|of| of.reset.is_none()),
+                    "a request was given up"
+                );
                 if self.requests[these.clone()].iter().all(|of| of.ended) {
                     return;
                 }
@@ -249,4 +258,46 @@ async fn an_http2_connection_has_places_beside_the_bodies_that_wait() {
     drop(all);
     assert_eq!(client.answers(first..next).await, [true; WAIT_ON_ONE_CONNECTION]);
     assert_eq!(state.request_memory().refusals(), 1);
+}
+
+/// A page that its client does not read is ended when another needs its room: the client is told
+/// that its request was given up, and not that the answer is at its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_is_not_read_is_reset_and_does_not_end() {
+    let (state, addr, token, _dir) = node().await;
+    state.set_page_memory(3 << 20, 0);
+    state.page_memory().set_unread_after(Duration::ZERO);
+    let coll = state.engine.create_collection("app", "c").unwrap();
+    let docs = (0..20).map(|i| bson::doc! { "_id": i, "s": "x".repeat(100_000) }).collect();
+    state.engine.insert_many(&coll, docs).unwrap();
+
+    let (mut stops, mut next) =
+        (Client::connect(addr, token.clone()).await, Client::connect(addr, token).await);
+    for client in [&mut stops, &mut next] {
+        client.post(FIND, "{}".into()).await;
+        client.send_what_may_go().await;
+        // Of an answer of 2 MB they get what the windows have at first.
+        while client.requests[0].answer.len() < 65_535 {
+            client.read().await;
+        }
+        assert!(client.requests[0].ok);
+    }
+    assert_eq!(state.page_memory().taken_back(), 1);
+    for client in [&mut stops, &mut next] {
+        for stream in [0, 1] {
+            client.frame(8, 0, stream, &(4u32 << 20).to_be_bytes()).await;
+        }
+        let end = async {
+            while !client.requests[0].ended && client.requests[0].reset.is_none() {
+                client.read().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), end).await.expect("an end");
+    }
+    // An error of the node, and the page of the other is whole.
+    let (stops, next) = (&stops.requests[0], &next.requests[0]);
+    assert_eq!((stops.ended, stops.reset), (false, Some(2)));
+    assert_eq!((next.ended, next.reset), (true, None));
+    let page: serde_json::Value = serde_json::from_slice(&next.answer).unwrap();
+    assert_eq!(page["count"], 20);
 }

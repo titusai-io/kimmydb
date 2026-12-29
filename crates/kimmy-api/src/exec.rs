@@ -1199,7 +1199,12 @@ pub(crate) fn json_chunks_response(
 ) -> axum::response::Response {
     let length = payload.len();
     let body = crate::limits::HeldBody::from_chunks(payload.into_chunks(), hold);
-    let mut response = axum::response::Response::new(axum::body::Body::new(body));
+    json_response_of(length, axum::body::Body::new(body))
+}
+
+/// `body` of `length` bytes as a response.
+fn json_response_of(length: usize, body: axum::body::Body) -> axum::response::Response {
+    let mut response = axum::response::Response::new(body);
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
@@ -1218,15 +1223,18 @@ pub(crate) fn json_chunks_response(
 /// 3. Direct [`crate::json::DocJson`] JSON streaming on the general path so
 ///    non-covered / projected / sorted `find` avoids building a `Vec<Value>` DOM
 ///    (ADR-293).
+///
+/// `client` is who a large page is said to be for where it has to be ended (ADR-322).
 pub async fn find_response(
     state: &SharedState,
     auth: &Auth,
     db: &str,
     coll: &str,
     params: FindParams,
+    client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
     use tracing::Instrument;
-    find_response_inner(state, auth, db, coll, params)
+    find_response_inner(state, auth, db, coll, params, client)
         .instrument(op_span("find", db, Some(coll)))
         .await
 }
@@ -1237,6 +1245,7 @@ async fn find_response_inner(
     db: &str,
     coll: &str,
     params: FindParams,
+    client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
     auth.require(Action::Read, db, Some(coll))?;
     if kimmy_core::is_hidden_name(coll) {
@@ -1320,7 +1329,7 @@ async fn find_response_inner(
                     explain: None,
                 };
                 behind.write(&mut text)?;
-                return Ok(find_text_response(text, held.into_lease()?, None));
+                return Ok(find_text_response(state, text, held.into_lease()?, None, client));
             }
             kimmy_storage::CoveredExactPageOutcome::Fallback(resolved) => {
                 if state
@@ -1381,20 +1390,27 @@ async fn find_response_inner(
         drop(page_stamps);
         covers.release(listed);
     }
-    Ok(find_text_response(text, page, covers))
+    Ok(find_text_response(state, text, page, covers, client))
 }
 
 /// The answer of a `find`. It is in pieces, and what it takes is held until it has been sent, as
 /// the answer of an aggregation is.
 fn find_text_response(
+    state: &SharedState,
     text: crate::limits::ChunkWriter,
     page: Option<Lease>,
     covers: Option<Lease>,
+    client: Option<std::net::SocketAddr>,
 ) -> axum::response::Response {
     let body = text.finish();
-    match body.chunks() {
-        [one] if page.is_none() && covers.is_none() => json_bytes_response(one.clone()),
-        _ => json_chunks_response(body, (page, covers)),
+    match (page, body.chunks()) {
+        (None, [one]) if covers.is_none() => json_bytes_response(one.clone()),
+        (None, _) => json_chunks_response(body, covers),
+        (Some(room), _) => {
+            let length = body.len();
+            let body = crate::limits::HeldBody::from_chunks(body.into_chunks(), covers);
+            json_response_of(length, state.page_memory().send(body, room, client))
+        }
     }
 }
 

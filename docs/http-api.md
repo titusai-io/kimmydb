@@ -472,8 +472,11 @@ that no index serves also of those that `skip` passes over, until the answer has
 been sent. The refusal is `413 answer_too_large`: use a smaller `limit` and go on
 with `nextCursor`, or ask for fewer fields with `projection`. While other large
 pages, or the write of a very large document, have the memory, it is
-`503 timeout` with `retry: wait`. A page of up to 1 MiB, which is 100 documents of
-10 KB, is not counted ([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers),
+`503 timeout` with `retry: wait`. **Read a large page to its end without a pause**:
+one that has not been read for 30 s is ended while another request needs the memory.
+The connection closes before the length that `Content-Length` says, or before the last
+chunk, and in HTTP/2 the request is reset. A page of up to 1 MiB, which is 100 documents of
+10 KB, is not counted and not ended ([ADR-322](decisions.md#adr-322--a-page-of-documents-costs-once-what-it-answers),
 [Operations](operations.md#memory-of-pages-of-documents)).
 
 ### Count, update, delete by filter

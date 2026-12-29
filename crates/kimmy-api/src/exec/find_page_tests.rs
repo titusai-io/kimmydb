@@ -66,14 +66,23 @@ fn params(asked: &Value) -> FindParams {
 
 /// The answer as it is sent, and the bytes the account holds before any of it is read.
 fn sent(state: &SharedState, asked: &Value) -> Result<(String, usize), ApiError> {
+    sent_beside(state, asked, 0)
+}
+
+/// [`sent`] where others have `others` bytes of the account.
+fn sent_beside(
+    state: &SharedState,
+    asked: &Value,
+    others: usize,
+) -> Result<(String, usize), ApiError> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap().block_on(async {
-        let response = find_response(state, &root(), "app", "orders", params(asked)).await?;
+        let response = find_response(state, &root(), "app", "orders", params(asked), None).await?;
         let held = state.page_memory().pool().used();
         let length = response.headers()[axum::http::header::CONTENT_LENGTH].to_str().unwrap();
         let length: usize = length.parse().unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.len(), length);
-        assert_eq!(state.page_memory().pool().used(), 0, "given back when it has been sent");
+        assert_eq!(state.page_memory().pool().used(), others, "given back when it has been sent");
         Ok((String::from_utf8(body.to_vec()).unwrap(), held))
     })
 }
@@ -294,7 +303,8 @@ fn a_page_is_counted_by_the_byte_and_refused_with_what_to_do_about_it() {
         assert_eq!(held, page, "{way}");
         // Dropped unread, it gives them back too.
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let answer = rt.block_on(find_response(&enough, &root(), "app", "orders", params(&way)));
+        let answer =
+            rt.block_on(find_response(&enough, &root(), "app", "orders", params(&way), None));
         assert_eq!(enough.page_memory().pool().used(), page, "{way}");
         drop(answer);
         assert_eq!(enough.page_memory().pool().used(), 0, "{way}");
@@ -399,7 +409,7 @@ fn a_read_by_id_that_waits_for_memory_leaves_the_worker() {
         while !waited {
             let reader = Arc::clone(&state);
             let find = tokio::spawn(async move {
-                find_response(&reader, &root(), "app", "orders", params(&ways()[5])).await
+                find_response(&reader, &root(), "app", "orders", params(&ways()[5]), None).await
             });
             while !find.is_finished() && !waited {
                 // It comes after the find, which has its first bytes: so that waits.
@@ -446,7 +456,7 @@ fn a_page_and_the_write_of_a_large_document_have_one_account() {
     let before = others((60 << 20) - page).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let whole = params(&json!({}));
-    let answer = rt.block_on(find_response(&state, &root(), "app", "orders", whole)).unwrap();
+    let answer = rt.block_on(find_response(&state, &root(), "app", "orders", whole, None)).unwrap();
     assert_eq!(pool.used(), pool.cap());
     drop(before);
     let err = {
@@ -477,4 +487,132 @@ fn a_page_and_the_write_of_a_large_document_have_one_account() {
     assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     drop(writes);
     assert!(sent(&state, &json!({})).is_ok());
+}
+
+/// One client that stops in the middle of its page keeps nobody from theirs: who needs its room gets
+/// it, and the page ends with an error. While it is read, however slowly, it keeps its room.
+#[test]
+fn a_page_that_nobody_reads_gives_its_room_to_who_needs_it() {
+    use axum::body::HttpBody;
+    use http_body_util::BodyExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, page) = pages(&dir);
+    let share = 40 << 20;
+    state.engine.set_merge_state_memory(share);
+    let state = with_pages(&state, 60 << 20);
+    let (memory, whole) = (state.page_memory(), json!({}));
+    let pool = memory.pool();
+    let hour = std::time::Duration::from_secs(3_600);
+    memory.set_unread_after(hour);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    // There is room for one page, and not for another.
+    let mut others = memory.lease();
+    others.charge(pool.cap() - page - page / 2).unwrap();
+    let auth = root();
+    let find = || {
+        let found = find_response(&state, &auth, "app", "orders", params(&whole), None);
+        rt.block_on(found).unwrap().into_body()
+    };
+    let (expected, _) = sent_beside(&state, &whole, others.bytes()).unwrap();
+
+    // Read a piece at a time, for longer than a page may be unread, while others ask for its room.
+    memory.set_unread_after(std::time::Duration::from_secs(4));
+    let (mut body, mut read) = (find(), Vec::new());
+    while let Some(piece) = rt.block_on(body.frame()) {
+        read.extend_from_slice(&piece.unwrap().into_data().unwrap());
+        if !body.is_end_stream() {
+            assert_eq!(sent(&state, &whole).unwrap_err().code, ErrorCode::Timeout);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    assert!(read == expected.as_bytes(), "all of it");
+    assert_eq!((memory.taken_back(), pool.used()), (0, others.bytes()));
+
+    // One that is not read any more, for another page.
+    memory.set_unread_after(hour);
+    let mut body = find();
+    rt.block_on(body.frame()).unwrap().unwrap();
+    assert_eq!(sent(&state, &whole).unwrap_err().code, ErrorCode::Timeout);
+    memory.set_unread_after(std::time::Duration::ZERO);
+    let (answer, _) = sent_beside(&state, &whole, others.bytes()).unwrap();
+    assert!(answer == expected);
+    assert!(rt.block_on(body.frame()).unwrap().is_err(), "nobody can take it for the page");
+    assert_eq!((memory.taken_back(), pool.used()), (1, others.bytes()));
+
+    // And for the write of a large document: its document twice, some 700 bytes for each of 60,000
+    // numbers. Twenty pages leave it 28 MiB, and it has the room of as many as it needs.
+    drop(others);
+    let mut unread: Vec<_> = (0..20).map(|_| find()).collect();
+    let set = json!({ "$set": { "more": 1 } });
+    let which = WriteParams { filter: Some(json!({ "_id": 3 })), ..Default::default() };
+    let done = update(&state, &root(), "app", "orders", &set, which).unwrap();
+    assert_eq!(done["modified"], 1);
+    let ended = memory.taken_back() as usize - 1;
+    assert!((2..15).contains(&ended), "{ended} pages of {page}");
+    assert_eq!(pool.used(), (20 - ended) * page);
+    for (nth, body) in unread.iter_mut().enumerate() {
+        assert_eq!(rt.block_on(body.frame()).unwrap().is_err(), nth < ended, "the oldest");
+    }
+    assert_eq!(state.storage_readings().unwrap().page_memory_taken_back, ended as u64 + 1);
+}
+
+/// Over a connection the client of such a page has less than the answer that was said to come, or a
+/// text without its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_can_tell_a_page_that_was_ended_from_a_whole_one() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    // More than the buffers of a connection have.
+    let docs: Vec<Document> =
+        (0..16).map(|i| doc! { "_id": i, "s": "x".repeat(1_000_000) }).collect();
+    let (state, _) = stored(&dir, &docs);
+    let state = with_pages(&state, 20 << 20);
+    state.page_memory().set_unread_after(std::time::Duration::from_secs(3_600));
+    let answer = |state: SharedState| async move {
+        find_response(&state, &root(), "app", "orders", params(&json!({})), None).await.unwrap()
+    };
+    let of = Arc::clone(&state);
+    let whole = axum::routing::get(move || answer(of));
+    let of = Arc::clone(&state);
+    // Of a length that is not said.
+    let chunked = axum::routing::get(move || async move {
+        axum::body::Body::from_stream(answer(of).await.into_body().into_data_stream())
+    });
+    let app = axum::Router::new().route("/whole", whole).route("/chunked", chunked);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (nth, path) in ["whole", "chunked"].into_iter().enumerate() {
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!("GET /{path} HTTP/1.1\r\nhost: x\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut got = vec![0; 100_000];
+        client.read_exact(&mut got).await.unwrap();
+        let head = String::from_utf8_lossy(&got[..got.len().min(400)]).to_lowercase();
+        assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+        let says_length = head.contains("content-length: 16");
+        assert_eq!(
+            (says_length, head.contains("transfer-encoding: chunked")),
+            (nth == 0, nth == 1)
+        );
+
+        state.page_memory().set_unread_after(std::time::Duration::from_millis(300));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let another = || params(&json!({ "limit": 8 }));
+        while let Err(refused) =
+            find_response(&state, &root(), "app", "orders", another(), None).await
+        {
+            assert_eq!(refused.code, ErrorCode::Timeout);
+            assert!(std::time::Instant::now() < end, "its client does not read");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(state.page_memory().taken_back(), nth as u64 + 1);
+        state.page_memory().set_unread_after(std::time::Duration::from_secs(3_600));
+        // It reads what is on its way. The connection ends there, with or without an error.
+        let _ = client.read_to_end(&mut got).await;
+        assert!(got.len() < 16_000_000, "{} of a page of 16 MB", got.len());
+        assert!(!got.ends_with(b"\r\n0\r\n\r\n"), "a text of chunks that ends is a whole one");
+    }
 }

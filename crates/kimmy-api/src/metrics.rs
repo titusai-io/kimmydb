@@ -175,6 +175,11 @@ pub struct StorageReadings {
     /// start, and what is held for bodies now (ADR-319).
     pub request_body_refusals: u64,
     pub request_body_held_bytes: u64,
+    /// Requests refused because the pages of others had the memory, what is held for pages now, and
+    /// the pages that lost theirs because nobody read them (ADR-322).
+    pub page_memory_refusals: u64,
+    pub page_memory_held_bytes: u64,
+    pub page_memory_taken_back: u64,
     /// Entries held as state that a sync window released, since start
     /// (`Engine::held_marks_released`, ADR-169's addendum).
     pub held_marks_released: u64,
@@ -614,6 +619,10 @@ pub struct MetricsSnapshot {
     /// As [`StorageReadings::request_body_refusals`] and its neighbour (ADR-319).
     pub request_body_refusals: u64,
     pub request_body_held_bytes: u64,
+    /// As [`StorageReadings::page_memory_refusals`] and its two neighbours (ADR-322).
+    pub page_memory_refusals: u64,
+    pub page_memory_held_bytes: u64,
+    pub page_memory_taken_back: u64,
     pub webhook_delivered: u64,
     pub webhook_failed: u64,
     pub webhook_events: u64,
@@ -1892,6 +1901,9 @@ impl Metrics {
             aggregate_pool_used_bytes: readings.aggregate_pool_used_bytes,
             request_body_refusals: readings.request_body_refusals,
             request_body_held_bytes: readings.request_body_held_bytes,
+            page_memory_refusals: readings.page_memory_refusals,
+            page_memory_held_bytes: readings.page_memory_held_bytes,
+            page_memory_taken_back: readings.page_memory_taken_back,
             uptime_secs: self.uptime_secs(),
             requests: self.get(&self.requests),
             responses_2xx: self.get(&self.responses_2xx),
@@ -3152,6 +3164,7 @@ impl Metrics {
         render_validation(&mut out, readings);
         render_aggregate_memory(&mut out, readings);
         render_request_memory(&mut out, readings);
+        render_page_memory(&mut out, readings);
         render_commit_log(&mut out, &readings.commit_log);
         render_ownership(&mut out, &readings.ownership);
         out
@@ -3581,6 +3594,28 @@ fn render_request_memory(out: &mut String, readings: &StorageReadings) {
          # TYPE kimmy_request_body_memory_held_bytes gauge\n\
          kimmy_request_body_memory_held_bytes {}\n",
         readings.request_body_refusals, readings.request_body_held_bytes,
+    );
+}
+
+/// What the pages of documents hold (ADR-322), the requests refused because others held it, and the
+/// pages that lost it.
+fn render_page_memory(out: &mut String, readings: &StorageReadings) {
+    use std::fmt::Write;
+
+    let _ = write!(
+        out,
+        "# HELP kimmy_page_memory_refusals_total Finds of a large page and updates of a very large document refused with 503 because other pages and such updates had the memory. Counted on the member that refused, since start.\n\
+         # TYPE kimmy_page_memory_refusals_total counter\n\
+         kimmy_page_memory_refusals_total {}\n\
+         # HELP kimmy_page_memory_held_bytes The memory held for the pages of documents that are written or sent now, and for the updates of very large documents: at most the figure in the startup log. A page of 1 MiB or less holds nothing.\n\
+         # TYPE kimmy_page_memory_held_bytes gauge\n\
+         kimmy_page_memory_held_bytes {}\n\
+         # HELP kimmy_page_memory_taken_back_total Pages of documents that were ended before their end because their clients had not read for 30 s and another request needed the memory, since start.\n\
+         # TYPE kimmy_page_memory_taken_back_total counter\n\
+         kimmy_page_memory_taken_back_total {}\n",
+        readings.page_memory_refusals,
+        readings.page_memory_held_bytes,
+        readings.page_memory_taken_back,
     );
 }
 
@@ -4420,6 +4455,9 @@ mod tests {
             aggregate_pool_used_bytes: 1_613,
             request_body_refusals: 1_614,
             request_body_held_bytes: 1_615,
+            page_memory_refusals: 1_616,
+            page_memory_held_bytes: 1_617,
+            page_memory_taken_back: 1_618,
         }
     }
 
@@ -5651,6 +5689,15 @@ kimmy_request_body_memory_refusals_total 1614
 # HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them: at most the figure in the startup log. A small body holds nothing.
 # TYPE kimmy_request_body_memory_held_bytes gauge
 kimmy_request_body_memory_held_bytes 1615
+# HELP kimmy_page_memory_refusals_total Finds of a large page and updates of a very large document refused with 503 because other pages and such updates had the memory. Counted on the member that refused, since start.
+# TYPE kimmy_page_memory_refusals_total counter
+kimmy_page_memory_refusals_total 1616
+# HELP kimmy_page_memory_held_bytes The memory held for the pages of documents that are written or sent now, and for the updates of very large documents: at most the figure in the startup log. A page of 1 MiB or less holds nothing.
+# TYPE kimmy_page_memory_held_bytes gauge
+kimmy_page_memory_held_bytes 1617
+# HELP kimmy_page_memory_taken_back_total Pages of documents that were ended before their end because their clients had not read for 30 s and another request needed the memory, since start.
+# TYPE kimmy_page_memory_taken_back_total counter
+kimmy_page_memory_taken_back_total 1618
 # HELP kimmy_commit_log_uncovered_bytes Bytes of the commit log that no durable checkpoint covers yet: what a start after a crash would have to apply. It rises to a few MiB between checkpoints and falls with each. From three eighths of kimmy_commit_log_size_bytes on, writes are held back, and from three quarters on they wait for room.
 # TYPE kimmy_commit_log_uncovered_bytes gauge
 kimmy_commit_log_uncovered_bytes 1701
@@ -6351,6 +6398,9 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         ));
         expect(&format!("kimmy_request_body_memory_refusals_total {}\n", s.request_body_refusals));
         expect(&format!("kimmy_request_body_memory_held_bytes {}\n", s.request_body_held_bytes));
+        expect(&format!("kimmy_page_memory_refusals_total {}\n", s.page_memory_refusals));
+        expect(&format!("kimmy_page_memory_held_bytes {}\n", s.page_memory_held_bytes));
+        expect(&format!("kimmy_page_memory_taken_back_total {}\n", s.page_memory_taken_back));
         let log = s.commit_log;
         expect(&format!("kimmy_commit_log_uncovered_bytes {}\n", log.uncovered_bytes));
         expect(&format!("kimmy_commit_log_size_bytes {}\n", log.size_bytes));
@@ -6792,6 +6842,9 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
             // `kimmy_request_body_memory_refusals_total` and
             // `kimmy_request_body_memory_held_bytes` (ADR-319).
             + 2
+            // `kimmy_page_memory_refusals_total`, `kimmy_page_memory_held_bytes` and
+            // `kimmy_page_memory_taken_back_total` (ADR-322).
+            + 3
             // `kimmy_sync_register_holes`, `kimmy_sync_register_stops`,
             // `kimmy_sync_register_answer_above_vector_total`, and
             // `kimmy_sync_count_repair_outcomes_total{result="hidden_physical_refused"}`.

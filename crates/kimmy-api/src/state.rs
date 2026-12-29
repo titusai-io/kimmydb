@@ -357,6 +357,11 @@ impl AppState {
             // What the bodies of requests hold, and those that were refused (ADR-319).
             request_body_refusals: self.request_memory().refusals(),
             request_body_held_bytes: self.request_memory().held() as u64,
+            // What the pages of documents hold, who found no room beside them, and which of them
+            // lost theirs (ADR-322).
+            page_memory_refusals: self.page_memory().pool().pool_refusals(),
+            page_memory_held_bytes: self.page_memory().pool().used() as u64,
+            page_memory_taken_back: self.page_memory().taken_back(),
             // Entries held as state that a window released (ADR-169's
             // addendum), counted by the engine on commit so a pulled and a
             // pushed window land on the same series.

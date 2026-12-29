@@ -69,7 +69,7 @@ fn params(covers: &str, more: Value) -> FindParams {
 /// The answer as it is sent, and the bytes the pool holds before it is read.
 fn sent(state: &SharedState, params: FindParams) -> Result<(Value, usize), ApiError> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap().block_on(async {
-        let response = find_response(state, &root(), "app", "orders", params).await?;
+        let response = find_response(state, &root(), "app", "orders", params, None).await?;
         let held = state.aggregate_memory().pool().used();
         let length = response.headers()[axum::http::header::CONTENT_LENGTH].to_str().unwrap();
         let length: usize = length.parse().unwrap();
