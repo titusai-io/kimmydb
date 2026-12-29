@@ -17,8 +17,10 @@
 //! What a peer sends is not held to this: no join may be refused.
 //!
 //! A `document` collection has no merge state, but an update changes a copy, so the document is in memory twice, and an array
-//! of small documents takes some 40 times there what it takes stored. The two may take four times the share, all
-//! that the store leaves, and an eighth less if the update adds something ([`crate::Engine::admit_update`]).
+//! of small documents takes some 40 times there what it takes stored. The two may take twice the share if the
+//! update adds something, half of what the store leaves, and two and a half times if it does not
+//! ([`crate::Engine::admit_update`]). The rest is for what other requests hold meanwhile, their answers and what the
+//! allocator has not given back.
 
 use std::sync::OnceLock;
 
@@ -215,9 +217,10 @@ impl AdmittedUpdate {
 impl StateMemory {
     /// What the two copies of an update take, if it is no more than they may.
     fn admit_copies(self, was: Held, is: Held, body: usize) -> Result<usize> {
-        let (memory, all) = (was.bytes + is.bytes + BODY_BYTE * body, self.0.saturating_mul(4));
+        let memory = was.bytes + is.bytes + BODY_BYTE * body;
         // What adds nothing may take a little more, so that a document which grew as far as it may can still be changed.
-        let max = if is.items > was.items { all - all / 8 } else { all };
+        let halves = if is.items > was.items { 4 } else { 5 };
+        let max = self.0.saturating_mul(halves) / 2;
         if memory > max {
             return Err(StorageError::Core(CoreError::UpdateMemory { memory, max }));
         }

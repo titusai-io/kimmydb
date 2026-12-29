@@ -34569,10 +34569,11 @@ An ordinary update of a small document takes the same time over HTTP. The part t
    changes a copy, so the document is in memory as it was and as the update leaves it. In 16 MiB there is room for 843,872
    documents of one field in an array, and two copies of those are 1.2 GB: a `$set` of another field could end a member of
    2 GB. The update is counted as above without the state, 300 bytes for each field and element, 400 for each document in an
-   array, 260 for each array and 13 for each byte stored. That may come to four times the share, all that the store
-   leaves, and to an eighth less if the update adds a field or an element, so that a document that grew as far as it may can
-   still be changed. It is asked before the copy is made, and again for what the update leaves. A replacement makes no copy, and
-   the answer of a `find_and_modify` is made of the one image that it returns. A `$merge` that merges into a stored document has the same two copies and is held to the same. An insert, a replace
+   array, 260 for each array and 13 for each byte stored. That may come to twice the share, half of what the store
+   leaves, and to two and a half times if the update adds no field and no element, so that a document that grew as far as it may can
+   still be changed. The rest is for what else is in memory meanwhile: the other requests and their answers, and
+   what the allocator has not given back yet. With all of it given to the update, a member of 1 GB was ended by four `$set` at
+   once, sent again and again. It is asked before the copy is made, and again for what the update leaves. A replacement makes no copy. A `$merge` that merges into a stored document has the same two copies and is held to the same. An insert, a replace
    and a delete are not: they have one of the document that is stored and none to change.
 
 **Why a refusal and not to wait for memory.** Writes have the writer one after the other, so there is one state at a time and waiting would not make it smaller: the same write would take the same memory later. `503` would have the client send it for ever. It is the document that is too large for the member, and `413` says so and what helps.
@@ -34606,7 +34607,7 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 - **A peer can still be ended by a state that is much too large for it.** A join has what is stored and what arrives in memory at once, and nothing that is sent may be refused. Members of one cluster should have the same memory.
 - The count walks the stored state and the document once more, for documents over some tens of KB on a small member and larger ones on a large one. Ordinary documents are passed by their length.
 - An insert over a deleted document, and an upsert that creates one, still build the state twice, one after the other.
-- In a `document` collection an insert or a replace can store a document that no update may change on that member. On a member of 1 GB that is one of 4 MB and more in very small pieces. It is still replaced and deleted.
+- In a `document` collection an insert or a replace can store a document that no update may change on that member. On a member of 1 GB that is one of 2.5 MB and more in very small pieces. It is still replaced and deleted.
 - To read a document takes a copy of it as well, and that is refused nowhere: 0.7 GB for the longest array of documents with one field.
 - A `multi` update holds up to `storage.multi_chunk_docs` matched documents at once, whatever the merge policy. The figure is for the state of one document and does not bound that.
 - What is left of the time goes into comparing and copying the paths of the fields.

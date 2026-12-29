@@ -157,8 +157,8 @@ fn an_array_over_its_share_takes_no_element_more() {
     }
 }
 
-/// An update in a `document` collection has the document in memory twice. The two may take four times the share, and an
-/// eighth less if the update adds a field or an element. A replace, a delete and what a peer sends are held to nothing.
+/// An update in a `document` collection has the document in memory twice. The two may take two and a half
+/// times the share, and twice if the update adds a field or an element. A replace, a delete and what a peer sends are held to nothing.
 #[test]
 fn an_update_of_a_document_collection_is_held_to_what_two_copies_take() {
     let list =
@@ -175,13 +175,13 @@ fn an_update_of_a_document_collection_is_held_to_what_two_copies_take() {
     };
     e.set_merge_state_memory(1);
     e.insert(&c, list(2_000)).unwrap();
-    let takes = refused(update(&e, &c, &One::Set("f1")), 4);
+    let takes = refused(update(&e, &c, &One::Set("f1")), 2);
     assert!(takes > 2 * 2_000 * (2 * 300 + 400), "both copies count: {takes}");
 
-    let share = takes * 4 / 15;
+    let share = takes * 4 / 9;
     e.set_merge_state_memory(share);
     let vector = e.version_vector().unwrap();
-    assert!(refused(update(&e, &c, &One::Set("more")), 4 * share - share / 2) > takes);
+    assert!(refused(update(&e, &c, &One::Set("more")), share * 2) > takes);
     assert_eq!(e.version_vector().unwrap(), vector, "a refused update mints no stamp");
     assert_eq!(update(&e, &c, &One::Set("f1")).unwrap().modified, 1);
     assert_eq!(update(&e, &c, &One::Unset("f1")).unwrap().modified, 1);
@@ -195,8 +195,8 @@ fn an_update_of_a_document_collection_is_held_to_what_two_copies_take() {
     peer.apply_batch(&entries.unwrap().entries).unwrap();
     assert_eq!(peer.get(&c, &ID).unwrap(), e.get(&c, &ID).unwrap());
 
-    e.set_merge_state_memory(takes / 5);
-    refused(update(&e, &c, &One::Unset("more")), takes / 5 * 4);
+    e.set_merge_state_memory(takes / 3);
+    refused(update(&e, &c, &One::Unset("more")), takes / 3 * 5 / 2);
     assert!(e.replace(&c, &ID, list(2_001), false).unwrap().modified);
     assert_eq!(update(&e, &c, &One::Remove).unwrap().modified, 1);
     assert_eq!(e.get(&c, &ID).unwrap(), None);
