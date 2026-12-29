@@ -1237,8 +1237,9 @@ struct PathTree {
     fields: Vec<(String, PathTree)>,
     /// Where each of `fields` is, by name, once there are more than
     /// [`SCAN_UP_TO`] of them; below that a scan comparing names is cheaper
-    /// than hashing one.
-    index: Option<HashMap<String, usize>>,
+    /// than hashing one. Boxed, because hardly any level has one and long paths have many levels.
+    #[allow(clippy::box_collection)]
+    index: Option<Box<HashMap<String, usize>>>,
     /// How many of `fields` are `whole`, which decides how an exclusion
     /// removes them (see [`excluded`]).
     wholes: usize,
@@ -1282,12 +1283,18 @@ impl PathTree {
     fn field_mut(&mut self, name: &str) -> &mut PathTree {
         let at = self.place(name).unwrap_or_else(|| {
             let at = self.fields.len();
+            // Most levels of a path name one field, and a vector that is pushed to makes room for
+            // four: over thousands of long paths that is most of what the tree takes.
+            if at == 0 {
+                self.fields.reserve_exact(1);
+            }
             self.fields.push((name.to_string(), PathTree::default()));
             if let Some(index) = &mut self.index {
                 index.insert(name.to_string(), at);
             } else if self.fields.len() > SCAN_UP_TO {
                 let names = self.fields.iter().enumerate();
-                self.index = Some(names.map(|(at, (name, _))| (name.clone(), at)).collect());
+                let index = names.map(|(at, (name, _))| (name.clone(), at)).collect();
+                self.index = Some(Box::new(index));
             }
             at
         });

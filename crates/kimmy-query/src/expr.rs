@@ -1700,16 +1700,18 @@ impl Expr {
     /// document of literals is one already (see [`Self::parse_document`]), so
     /// an array of constants folds at any depth.
     fn parse_array(items: &[Bson], declared: &mut Declared) -> Result<Self> {
-        let elements =
-            items.iter().map(|v| Self::parse_in(v, declared)).collect::<Result<Vec<_>>>()?;
+        // Each list at its length: collected into a `Result` it has room for four at least, and
+        // the values collected from it would keep that room for as long as the pipeline runs.
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            elements.push(Self::parse_in(item, declared)?);
+        }
         if elements.iter().all(|e| matches!(e, Expr::Literal(_))) {
-            let values = elements
-                .into_iter()
-                .map(|e| match e {
-                    Expr::Literal(v) => v,
-                    _ => unreachable!("every element was checked to be a literal"),
-                })
-                .collect();
+            let mut values = Vec::with_capacity(elements.len());
+            values.extend(elements.into_iter().map(|e| match e {
+                Expr::Literal(v) => v,
+                _ => unreachable!("every element was checked to be a literal"),
+            }));
             return Ok(Expr::Literal(Bson::Array(values)));
         }
         Ok(Expr::Array(elements))

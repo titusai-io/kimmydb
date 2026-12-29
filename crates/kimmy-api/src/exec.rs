@@ -889,6 +889,7 @@ fn execute_find(
                     }
                 }
                 let _work = crate::limits::work_scope(state);
+                crate::request_memory::settle();
                 let mut examined = 0usize;
                 let mut matched = 0usize;
                 let mut seen = 0usize;
@@ -1127,11 +1128,13 @@ pub fn find(
     let _span = op_span("find", db, Some(coll)).entered();
     let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
     let prepared = prepare_find(state, &resolved, db, coll, &params)?;
+    let (stamps, explain) = (params.stamps, params.explain);
+    drop(params);
     let output = execute_find(state, &resolved, &prepared, std::mem::size_of::<Value>())?;
 
     let page: Vec<Value> = output.page_docs.iter().map(document_to_json).collect();
     let mut body = json!({ "documents": page, "count": page.len() });
-    if params.stamps {
+    if stamps {
         // Parallel to `documents` rather than a field inside each one: the
         // document is the caller's data and comes back exactly as stored.
         let stamps: Vec<String> = output.page_stamps.iter().map(|s| s.version.encode()).collect();
@@ -1146,7 +1149,7 @@ pub fn find(
     if let Some(next) = output.next {
         body["nextCursor"] = json!(next.encode());
     }
-    if params.explain {
+    if explain {
         body["explain"] = output.stats.to_json();
     }
     Ok(body)
@@ -1365,12 +1368,14 @@ async fn find_response_inner(
         None
     };
 
-    let mut output = execute_find(state, &resolved, &prepared, COVERS_IN_A_BODY)?;
     let with = FindParts {
         stamps: params.stamps,
         covers: !prepared.asked.is_empty(),
         explain: params.explain,
     };
+    // The JSON is not needed any more, and the read may go on for long.
+    drop(params);
+    let mut output = execute_find(state, &resolved, &prepared, COVERS_IN_A_BODY)?;
     let Some(mut held) = output.covers.take() else {
         let mut bytes = Vec::with_capacity(128);
         encode_find_output(&output, with, &mut bytes)?;
@@ -1683,7 +1688,9 @@ pub fn count(
     let _span = op_span("count", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Read, db, coll)?;
     let filter = parse_filter(params.filter.as_ref())?;
-    count_resolved(state, &meta, &filter, params.explain)
+    let explain = params.explain;
+    drop(params);
+    count_resolved(state, &meta, &filter, explain)
 }
 
 /// Async HTTP `count` handler body: bounds concurrent blocking storage scans
@@ -1711,7 +1718,9 @@ pub async fn count_async(
         } else {
             None
         };
-        count_resolved(state, &meta, &filter, params.explain)
+        let explain = params.explain;
+        drop(params);
+        count_resolved(state, &meta, &filter, explain)
     }
     .instrument(op_span("count", db, Some(coll)))
     .await
@@ -1744,6 +1753,7 @@ fn count_resolved(
     {
         let scan =
             kimmy_storage::CoveredIndexScan { index_id: covered.index_id, ranges: &covered.ranges };
+        crate::request_memory::settle();
         let counted = kimmy_storage::blocking(|| {
             let _work = crate::limits::work_scope(state);
             state.engine.count_index_covered(meta, &scan, kimmy_storage::WalkScope::Request)
@@ -2343,6 +2353,7 @@ where
     // same candidate shape an index scan does and the filter is re-applied to
     // each exactly as it is there.
     let access = plan_access(filter, &meta.indexes);
+    crate::request_memory::settle();
     if let Access::IdLookup(pk) = &access {
         let mut read = || -> Result<(), ApiError> {
             let mut ticker = deadline::Ticker::new();
@@ -3328,16 +3339,25 @@ pub fn find_and_modify(
     let upsert_doc = if spec.upsert {
         let mut seed = Document::new();
         // Refused like any refusal of the seed: said only if nothing matches.
-        let seeded = kimmy_query::seed::implied_equalities(&filter, &mut seed, &mut Vec::new())
-            .map(|()| {
-                // The seed's top-level fields are in name order, `_id` first,
-                // whichever order the filter wrote them in and whatever kind of
-                // update runs over it: the fields the update adds follow them.
-                let mut fields: Vec<(String, bson::Bson)> =
-                    std::mem::take(&mut seed).into_iter().collect();
-                fields.sort_by(|a, b| (a.0 != "_id", &a.0).cmp(&(b.0 != "_id", &b.0)));
-                seed.extend(fields);
-            });
+        let too_deep = match meta.merge_policy {
+            kimmy_core::MergePolicy::Field => {
+                kimmy_query::update_effects::refuse_deep_seed(&filter).err()
+            }
+            kimmy_core::MergePolicy::Document => None,
+        };
+        let seeded = match too_deep {
+            Some(e) => Err(Modify::reported(&failures, e)),
+            None => kimmy_query::seed::implied_equalities(&filter, &mut seed, &mut Vec::new()),
+        }
+        .map(|()| {
+            // The seed's top-level fields are in name order, `_id` first,
+            // whichever order the filter wrote them in and whatever kind of
+            // update runs over it: the fields the update adds follow them.
+            let mut fields: Vec<(String, bson::Bson)> =
+                std::mem::take(&mut seed).into_iter().collect();
+            fields.sort_by(|a, b| (a.0 != "_id", &a.0).cmp(&(b.0 != "_id", &b.0)));
+            seed.extend(fields);
+        });
         match &update {
             _ if seeded.is_err() => seeded.err().map(Err),
             // The seed is run through the update only to be inserted, so a refusal

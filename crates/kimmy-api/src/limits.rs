@@ -290,16 +290,21 @@ pub(crate) async fn as_a_request<F: std::future::Future>(
 /// API makes carries the envelope a client branches on.
 pub async fn enforce_timeout(
     State(limits): State<RequestLimits>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    // For the room that a body is given before it is read (ADR-319).
+    request.extensions_mut().insert(limits);
     // The same deadline bounds a handler's wait for the storage writer
     // (ADR-151). This timeout alone cannot: a handler blocked waiting for the
     // writer never yields, so the deadline here is only seen once the wait
     // ends — a write that could not get the writer hung for as long as it
     // was held, and the client saw a transport timeout rather than the
     // documented refusal.
-    match within_request_deadline(limits.request_timeout, next.run(request)).await {
+    //
+    // What the body of the request holds goes back when this ends, whichever way it does (ADR-319).
+    let work = crate::request_memory::give_back_after(next.run(request));
+    match within_request_deadline(limits.request_timeout, work).await {
         Ok(response) => response,
         Err(_elapsed) => ApiError::timeout(limits.request_timeout).into_response(),
     }

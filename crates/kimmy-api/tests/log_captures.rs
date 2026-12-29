@@ -30,7 +30,7 @@ const SECOND: [&str; 2] = [
 ];
 
 /// Every function that installs a global subscriber: its file under `crates/`, its name, and why a global is right there.
-const GLOBAL_INSTALLS: [(&str, &str, &str); 10] = [
+const GLOBAL_INSTALLS: [(&str, &str, &str); 11] = [
     (
         "kimmy-api/tests/webhook_n2.rs",
         "logs",
@@ -60,6 +60,12 @@ const GLOBAL_INSTALLS: [(&str, &str, &str); 10] = [
         "kimmy-cluster/src/peers/revc_storm_tests.rs",
         "storm",
         "a measurement run only when its variable is set, alone in its process",
+    ),
+    (
+        "kimmy-mcp/tests/request_body_memory.rs",
+        "a_body_takes_no_more_than_the_figure_worked_out_from_its_bytes",
+        "the only test of its binary, which must hear the one event of a read that begins on whichever thread the read has, and \
+         records no line",
     ),
     ("kimmyd/src/logging.rs", "init", "the daemon's own subscriber, which is not a test's capture"),
     (

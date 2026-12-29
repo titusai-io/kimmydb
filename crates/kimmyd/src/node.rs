@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum_server::tls_rustls::RustlsConfig;
+use kimmy_api::request_memory::{HTTP2_BODY_WINDOW, WAIT_ON_ONE_CONNECTION};
 use kimmy_auth::{JwkSet, OidcVerifier, TokenIssuer, UserStore};
 use kimmy_storage::{Engine, RetentionPolicy};
 use tracing::{debug, error, info, warn};
@@ -1363,6 +1364,17 @@ async fn start_and_serve(
     );
     state.engine.set_merge_state_memory(limit_bytes);
     kimmy_storage::before_a_large_write(crate::allocator::give_back);
+    // What the bodies of requests may take together once they are parsed (ADR-319): the same share,
+    // an account of its own.
+    info!(
+        limit_bytes,
+        source = %memory.origin,
+        "request body memory: all requests together may take {limit_bytes} bytes for their bodies \
+         (a quarter of what the store leaves of {}, {} bytes)",
+        memory.origin,
+        memory.bytes
+    );
+    state.set_request_memory(limit_bytes);
     state.set_max_semantic_subscriptions(config.vector.max_semantic_subscriptions);
 
     // The OTLP counters, reading the same atomics `/metrics` renders. Here
@@ -2704,6 +2716,11 @@ pub async fn probe_oidc(oidc: &OidcConfig) -> Result<usize> {
     Ok(keys.keys.len())
 }
 
+/// The requests that one HTTP/2 connection may have at one time. More than can wait for the memory
+/// of their bodies (ADR-319), so that a small request gets through beside those.
+const HTTP2_REQUESTS: u32 = 256;
+const _: () = assert!(HTTP2_REQUESTS as usize > WAIT_ON_ONE_CONNECTION);
+
 /// Serve the router, with or without TLS.
 ///
 /// Both paths use `into_make_service_with_connect_info`, which is not optional:
@@ -2786,7 +2803,15 @@ async fn serve(
 
     let listener =
         Accepting::from_std(std_listener, on_accept_error).context("preparing the listener")?;
-    let server = axum_server::Server::<Peer>::from_listener(listener).handle(handle.clone());
+    let mut server = axum_server::Server::<Peer>::from_listener(listener).handle(handle.clone());
+    // The window of a connection is that of one body for each of its requests: were it less, the
+    // bodies that wait for their turn would fill it, and those that have their turn could not come.
+    server
+        .http_builder()
+        .http2()
+        .max_concurrent_streams(HTTP2_REQUESTS)
+        .initial_stream_window_size(HTTP2_BODY_WINDOW)
+        .initial_connection_window_size(HTTP2_REQUESTS * HTTP2_BODY_WINDOW);
     match tls {
         Some(tls) => {
             server
@@ -4180,6 +4205,9 @@ async fn shutdown_signal() {
     }
     info!("shutdown signal received, draining");
 }
+
+#[cfg(test)]
+mod http2_tests;
 
 #[cfg(test)]
 mod tests {

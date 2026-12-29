@@ -5288,6 +5288,44 @@ async fn a_document_too_deep_for_a_field_collection_is_refused_with_the_limit() 
     assert_eq!(res.status, 200, "{:?}", res.body);
 }
 
+/// An upsert that matches nothing makes a document of what its filter names. A path of more than 100
+/// names is refused with the limit by a `field` collection, whatever the update is, and before the
+/// document is made. A document that matches is updated.
+#[tokio::test]
+async fn an_upsert_whose_filter_is_too_deep_for_a_field_collection_is_refused_with_the_limit() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    for (name, policy) in [("f", "field"), ("d", "document")] {
+        let made = json!({ "name": name, "mergePolicy": policy });
+        server.post("/v1/db/shop/collections", Some(&token), made).await;
+        let there = json!({ "_id": "there", "l": [{ "a": 1 }] });
+        server.post(&format!("/v1/db/shop/coll/{name}/docs"), Some(&token), there).await;
+    }
+    let path = |names: usize| format!("a{}", ".a".repeat(names - 1));
+    let updates =
+        [json!({ "$set": { "b": 1 } }), json!([{ "$set": { "b": 1 } }]), json!({ "b": 1 })];
+    for update in updates {
+        let mut answers = Vec::new();
+        for (coll, names) in [("f", 100), ("f", 101), ("f", 255), ("d", 101)] {
+            let upsert = json!({ "filter": { "$and": [{ path(names): 1 }] }, "update": update, "upsert": true });
+            let at = format!("/v1/db/shop/coll/{coll}/find_and_modify");
+            let res = server.post(&at, Some(&token), upsert).await;
+            if res.status == 400 {
+                assert_eq!(res.body["error"], "bad_request", "{update}: {:?}", res.body);
+                let text = res.body["message"].as_str().unwrap();
+                let limit = "invalid path: deeper than the depth limit of 100 segments";
+                assert!(text.ends_with(limit), "{update}: {text}");
+            }
+            answers.push(res.status);
+        }
+        assert_eq!(answers, [200, 400, 400, 200], "{update}");
+        let filter = json!({ "$or": [{ "_id": "there" }, { path(101): 1 }] });
+        let there = json!({ "filter": filter, "update": update, "upsert": true });
+        let res = server.post("/v1/db/shop/coll/f/find_and_modify", Some(&token), there).await;
+        assert_eq!(res.body["matched"], 1, "{update}: {:?}", res.body);
+    }
+}
+
 /// A `$rename` whose two places are one, or one inside the other, among so many others that their
 /// fields are taken out together: a collection with the merge policy `document` keeps the value where
 /// it was sent, and one with `field` refuses the update and writes nothing.
@@ -12752,6 +12790,8 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
         "kimmy_aggregate_memory_limit_refusals_total",
         "kimmy_aggregate_memory_pool_refusals_total",
         "kimmy_aggregate_memory_pool_used_bytes",
+        "kimmy_request_body_memory_refusals_total",
+        "kimmy_request_body_memory_held_bytes",
         "kimmy_commit_log_uncovered_bytes",
         "kimmy_commit_log_size_bytes",
         "kimmy_commit_log_applied_at_start",
