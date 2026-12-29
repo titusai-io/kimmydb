@@ -322,6 +322,9 @@ pub struct OwnershipReading {
     /// This member's catching-up state (ADR-202): an index into
     /// [`kimmy_cluster::catchup::STATES`]; 0 is `none`.
     pub catching_up: usize,
+    /// The nodes this member waits for before it drops spent lives (ADR-321), in `WaitsFor::ALL` order, and last whether
+    /// there may be one that it cannot name.
+    pub spent_lives_waits: [u64; kimmy_cluster::WaitsFor::ALL.len() + 1],
     /// What the yield evaluator last decided (ADR-213).
     pub evaluator: YieldReading,
 }
@@ -3619,6 +3622,11 @@ fn render_page_memory(out: &mut String, readings: &StorageReadings) {
     );
 }
 
+/// The reasons of `kimmy_spent_lives_waits_for`, in the order of [`OwnershipReading::spent_lives_waits`].
+fn spent_lives_reasons() -> impl Iterator<Item = &'static str> {
+    kimmy_cluster::WaitsFor::ALL.into_iter().map(kimmy_cluster::WaitsFor::label).chain(["unnamed"])
+}
+
 /// Ownership as this member sees it (ADR-201): its peers by what they last said,
 /// and the peers a yielding class is waiting on.
 fn render_ownership(out: &mut String, ownership: &OwnershipReading) {
@@ -3669,6 +3677,14 @@ fn render_ownership(out: &mut String, ownership: &OwnershipReading) {
             "kimmy_catching_up{{reason=\"{reason}\"}} {}",
             u8::from(ownership.catching_up == slot)
         );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that says it knows one), not_heard (a member this process has not heard from yet), never_met (a node that wrote within the join retention and that this process has not met), unnamed (1 while fewer members were met than cluster.expected_members or the seeds say). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.\n\
+         # TYPE kimmy_spent_lives_waits_for gauge"
+    );
+    for (reason, n) in spent_lives_reasons().zip(ownership.spent_lives_waits) {
+        let _ = writeln!(out, "kimmy_spent_lives_waits_for{{reason=\"{reason}\"}} {n}");
     }
     let _ = writeln!(
         out,
@@ -4422,6 +4438,7 @@ mod tests {
                 ttl_collections: [1_521, 1_522, 1_523, 1_524],
                 // `restored`, so the golden shows one 1 among the zeros.
                 catching_up: 2,
+                spent_lives_waits: [1_541, 1_542, 1_543, 1_544, 1],
                 evaluator: distinct_yield(),
             },
             // One holder per row, none of them equal, so a row rendered
@@ -5904,6 +5921,13 @@ kimmy_catching_up{reason=\"snapshot\"} 0
 kimmy_catching_up{reason=\"unknown\"} 0
 kimmy_catching_up{reason=\"restore_guard\"} 0
 kimmy_catching_up{reason=\"halted\"} 0
+# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that says it knows one), not_heard (a member this process has not heard from yet), never_met (a node that wrote within the join retention and that this process has not met), unnamed (1 while fewer members were met than cluster.expected_members or the seeds say). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.
+# TYPE kimmy_spent_lives_waits_for gauge
+kimmy_spent_lives_waits_for{reason=\"older_build\"} 1541
+kimmy_spent_lives_waits_for{reason=\"knows_older_build\"} 1542
+kimmy_spent_lives_waits_for{reason=\"not_heard\"} 1543
+kimmy_spent_lives_waits_for{reason=\"never_met\"} 1544
+kimmy_spent_lives_waits_for{reason=\"unnamed\"} 1
 # HELP kimmy_ttl_collections Collections this member holds a TTL index on, by how their expiry stands from this member's view: owned (this member expires it), owed_elsewhere (another member does), unowned_no_holder (no member is known to hold the index and be able to expire it: an operator or index-definition problem), unowned_catching_up (every member known to hold it is catching up: a transient, and the expiry waits). Each member reports its own view, so aggregate with max across members.
 # TYPE kimmy_ttl_collections gauge
 kimmy_ttl_collections{state=\"owned\"} 1521
@@ -6825,9 +6849,11 @@ kimmy_storage_cache_reads_total{result=\"miss\"} 9104
         // decide them, went with ADR-238.)
         assert_eq!(
             samples,
+            // For whom the spent lives of merge states wait (`kimmy_spent_lives_waits_for`).
+            5
             // Webhook give-up counters (`kimmy_webhook_dead_lettered_total`,
             // `kimmy_webhook_dropped_total`).
-            2
+            + 2
             // Durable cursor lag gauge (`kimmy_durable_cursor_lag_seconds`).
             + 1
             // Push-notify counters (`kimmy_cluster_push_notify_sent_total`,

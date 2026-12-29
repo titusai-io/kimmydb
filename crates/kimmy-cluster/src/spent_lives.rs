@@ -107,9 +107,51 @@ impl Others {
     /// Whether there is a node other than `own` that wrote after `since_ms` and was not met. It may be a member that is
     /// down, and of an older build; one that is gone for good is taken for that until its writes are old.
     fn one_not_met(&self, own: NodeId, since_ms: u64) -> bool {
-        let not_met = |node: &NodeId| *node != own && !self.met.contains_key(node);
-        self.wrote.iter().any(|(node, newest)| *newest > since_ms && not_met(node))
+        self.not_met(own, since_ms).next().is_some()
     }
+
+    fn not_met(&self, own: NodeId, since_ms: u64) -> impl Iterator<Item = NodeId> {
+        let not_met = move |node: &NodeId| *node != own && !self.met.contains_key(node);
+        let recent = self.wrote.iter().filter(move |(_, newest)| **newest > since_ms);
+        recent.map(|(node, _)| *node).filter(not_met)
+    }
+}
+
+/// Why this member does not drop spent lives yet because of another node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WaitsFor {
+    /// Its build is one before 0.76.0, which cannot drop them.
+    OlderBuild,
+    /// It is up and says that it knows a member of such a build.
+    KnowsOlderBuild,
+    /// It is a member, and this process has not heard from it what its build can, or not what its store holds.
+    NotHeard,
+    /// It wrote within the join retention, and this process has never met it.
+    NeverMet,
+}
+
+impl WaitsFor {
+    pub const ALL: [Self; 4] =
+        [Self::OlderBuild, Self::KnowsOlderBuild, Self::NotHeard, Self::NeverMet];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OlderBuild => "older_build",
+            Self::KnowsOlderBuild => "knows_older_build",
+            Self::NotHeard => "not_heard",
+            Self::NeverMet => "never_met",
+        }
+    }
+}
+
+/// Whether this member drops spent lives, and if not, for whom it waits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpentLivesWait {
+    pub dropped: bool,
+    pub nodes: BTreeMap<NodeId, WaitsFor>,
+    /// There may be one that it cannot name: fewer members were met than `cluster.expected_members` or the seeds say, a
+    /// name among the seeds was not resolved yet, or the version vector of the store could not be read.
+    pub unnamed: bool,
 }
 
 /// What the members have said, and this member's answer: a part of [`Members`].
@@ -169,6 +211,49 @@ impl Members {
             }
         }
         self.weigh_spent_lives(Some(node));
+    }
+
+    /// Start the gate without its task ([`begin`]).
+    #[doc(hidden)]
+    pub fn begin_spent_lives_for_test(&self, engine: &Arc<Engine>) {
+        begin(engine, self, None);
+    }
+
+    /// For whom this member waits before it drops spent lives; `None` where there is no gate, as in a node without a
+    /// cluster. Empty and not `dropped` for a moment only, until the answer is made anew.
+    pub fn spent_lives_wait(&self) -> Option<SpentLivesWait> {
+        let agreement = self.agreement();
+        let started = agreement.started.get()?;
+        let engine = started.engine.upgrade()?;
+        let dropped = *agreement.word.lock() == Some(SpentLives::Open);
+        if dropped {
+            return Some(SpentLivesWait { dropped, ..SpentLivesWait::default() });
+        }
+        let (known, all_met) = self.known_members(started.expected_members, None);
+        let since_ms =
+            kimmy_storage::physical_now_ms().saturating_sub(engine.default_join_retention_ms());
+        let others = agreement.others.lock();
+        let mut nodes: BTreeMap<NodeId, WaitsFor> = others
+            .not_met(engine.node_id(), since_ms)
+            .map(|node| (node, WaitsFor::NeverMet))
+            .collect();
+        for (node, up) in known {
+            let why = match others.said.get(&node).map(|(_, word)| *word) {
+                Some(None) => WaitsFor::OlderBuild,
+                Some(Some(SpentLives::Old)) if up => WaitsFor::KnowsOlderBuild,
+                Some(Some(SpentLives::Open | SpentLives::Undecided))
+                    if others.met.get(&node) == Some(&true) =>
+                {
+                    continue;
+                }
+                _ => WaitsFor::NotHeard,
+            };
+            nodes.insert(node, why);
+        }
+        let seeds_known = started.expected_members.is_some()
+            || agreement.seeds_known.load(std::sync::atomic::Ordering::Relaxed);
+        let unnamed = !(all_met && seeds_known && started.store_read);
+        Some(SpentLivesWait { dropped, nodes, unnamed })
     }
 
     /// Make this member's answer anew, and tell it where it has changed: after each word, each change of the member set,

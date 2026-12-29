@@ -437,6 +437,14 @@ impl AppState {
                         peers: m.peer_state_counts(),
                         unconfirmed: kimmy_cluster::OwnerClass::ALL
                             .map(|class| m.unconfirmed_peers(class).len() as u64),
+                        spent_lives_waits: m.spent_lives_wait().map_or([0; _], |wait| {
+                            let of =
+                                |why| wait.nodes.values().filter(|w| **w == why).count() as u64;
+                            let [older, knows, not_heard, never_met] =
+                                kimmy_cluster::WaitsFor::ALL.map(of);
+                            let unnamed = u64::from(wait.unnamed && !wait.dropped);
+                            [older, knows, not_heard, never_met, unnamed]
+                        }),
                         ..Default::default()
                     }
                 });

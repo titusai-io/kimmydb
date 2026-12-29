@@ -130,6 +130,7 @@ pub async fn topology(
             if let Some(warning) = state.webhook_margin_warning.get() {
                 listed["webhookMarginWarning"] = warning.clone();
             }
+            add_spent_lives(&state, &mut listed);
         } else if peers_catching_up.iter().any(|n| n.to_string() == node) {
             listed["catchingUp"] = json!(true);
         }
@@ -165,6 +166,7 @@ pub async fn topology(
             nodes[last]["webhookMarginWarning"] = warning.clone();
         }
         let last = nodes.len() - 1;
+        add_spent_lives(&state, &mut nodes[last]);
         add_class_view(&state, &mut nodes[last], Some(me), true);
         add_degraded(&state, &mut nodes[last], Some(me), true, true);
     }
@@ -326,6 +328,21 @@ fn entry(
         entry["behindSecs"] = json!(stale.behind_ms / 1_000);
     }
     entry
+}
+
+/// For whom this member waits before it drops the spent lives of merge states (ADR-321), while it waits: a node that is
+/// gone for good holds that up until its writes are old, and only the operator can tell it from one that is down.
+fn add_spent_lives(state: &SharedState, entry: &mut Value) {
+    let Some(wait) = state.members().and_then(|members| members.spent_lives_wait()) else { return };
+    if wait.dropped {
+        return;
+    }
+    let nodes: Vec<Value> = wait
+        .nodes
+        .iter()
+        .map(|(node, why)| json!({ "node": node.to_string(), "reason": why.label() }))
+        .collect();
+    entry["spentLivesWaitFor"] = json!({ "nodes": nodes, "unnamed": wait.unnamed });
 }
 
 fn contains(live: &std::collections::BTreeSet<kimmy_core::NodeId>, node: &str) -> bool {

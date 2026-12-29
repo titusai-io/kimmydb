@@ -113,7 +113,7 @@ pub use peers::{
 pub use push_notify::{
     DEFAULT_PUSH_NOTIFY_DEBOUNCE, MAX_PUSH_NOTIFY_DEBOUNCE_MS, PullWake, PushNotifyCountHook,
 };
-pub use spent_lives::SpentLives;
+pub use spent_lives::{SpentLives, SpentLivesWait, WaitsFor};
 pub use transport::{
     AcceptErrorHook, AcceptListener, DefinitionJudgement, DigestRepairOutcome, FROZEN_CONTACTS,
     Judgement, PeerPosition, PeerStalls, PushHook, REPAIR_ATTEMPTS, REPAIR_COOLDOWN_ROUNDS, Repair,

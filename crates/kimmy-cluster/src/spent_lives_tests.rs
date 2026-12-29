@@ -964,3 +964,42 @@ fn a_block_of_an_older_build_has_no_word_and_a_word_of_a_later_one_is_undecided(
     later.insert("spent_lives", "some new word");
     assert_eq!(read(later).spent_lives, Some(Undecided));
 }
+
+/// It names each node it waits for and why, and nobody once it drops them.
+#[test]
+fn a_member_says_for_whom_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+    let members = Members::default();
+    assert_eq!(members.spent_lives_wait(), None, "there is no gate yet");
+    let node = |n: u8| NodeId::from_bytes([n; 16]);
+    members.seed_static_peers(&[SeedSource::Static(vec![addr(1), addr(2)])], addr(0));
+    begin(&store, &members, None);
+    let waits = || members.spent_lives_wait().unwrap();
+    let wait = |nodes: &[(u8, WaitsFor)], unnamed| SpentLivesWait {
+        dropped: false,
+        nodes: nodes.iter().map(|(n, why)| (node(*n), *why)).collect(),
+        unnamed,
+    };
+    assert_eq!(waits(), wait(&[], true));
+    members.insert_for_test(addr(1), node(1));
+    members.insert_for_test(addr(2), node(2));
+    assert_eq!(waits(), wait(&[(1, WaitsFor::NotHeard), (2, WaitsFor::NotHeard)], false));
+    // `1` holds a write of `3`, which is not there; `2` is of an older build.
+    let mut vector = VersionVector::new();
+    let now = kimmy_storage::physical_now_ms();
+    vector.insert(kimmy_core::Origin::new(node(3), Epoch::ZERO), Hlc::new(now, 0));
+    members.hear_spent_lives(node(1), Some(Old), Some(&vector), 1);
+    members.hear_spent_lives(node(2), None, Some(&VersionVector::new()), 2);
+    let three =
+        [(1, WaitsFor::KnowsOlderBuild), (2, WaitsFor::OlderBuild), (3, WaitsFor::NeverMet)];
+    assert_eq!(waits(), wait(&three, false));
+    // Both were upgraded: only the one that is gone is left.
+    members.hear_spent_lives(node(1), Some(Undecided), None, 3);
+    members.hear_spent_lives(node(2), Some(Undecided), None, 4);
+    assert_eq!(waits(), wait(&[(3, WaitsFor::NeverMet)], false));
+    assert!(!store.drops_spent_lives());
+    members.hear_spent_lives(node(3), Some(Undecided), Some(&VersionVector::new()), 5);
+    assert!(store.drops_spent_lives());
+    assert_eq!(waits(), SpentLivesWait { dropped: true, ..SpentLivesWait::default() });
+}

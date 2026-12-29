@@ -2363,6 +2363,7 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
         modern,
         Facts {
             boot: vec![1; 16],
+            spent_lives: Some(kimmy_cluster::SpentLives::Undecided),
             yielding: Yielding { webhooks: true, ..Yielding::default() },
             class_state: Some(PerClass {
                 ttl: ClassState::Ok,
@@ -2379,6 +2380,8 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
         Facts { boot: vec![2; 16], ..Facts::default() },
         std::time::Duration::ZERO,
     );
+    // The seeds are not known, so there may be one more.
+    members.begin_spent_lives_for_test(&state.engine);
     state.set_members(members);
     let registry = state
         .engine
@@ -2419,6 +2422,12 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
     };
     let this = entry(me);
     assert_eq!(this["self"], true);
+    // What the store of `modern` holds is not known yet, and a block without a word is of a build before 0.76.0.
+    let mut waits = [(modern, "not_heard"), (older, "older_build")]
+        .map(|(node, reason)| json!({"node": node.to_string(), "reason": reason}));
+    waits.sort_by_key(|n| n["node"].to_string());
+    assert_eq!(this["spentLivesWaitFor"], json!({ "nodes": waits, "unnamed": true }));
+    assert!(entry(modern).get("spentLivesWaitFor").is_none(), "only of the node that answers");
     assert_eq!(
         this["yielding"],
         json!(["ttl", "webhooks", "embeddings", "summaries"]),

@@ -1647,6 +1647,13 @@ peer the answering node holds no block from and a member still starting have non
 When every node has it, use them anyway; it orders a preference and forbids nothing.
 `status` is unchanged.
 
+**`spentLivesWaitFor`** is on the entry of the answering node while it keeps the dead
+lives of documents that are made and deleted over and over
+([ADR-321](decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)):
+`nodes` lists each node it waits for with the `reason` (`older_build`,
+`knows_older_build`, `not_heard`, `never_met`), and `unnamed` says whether there may be
+one that it cannot name. It is for operators; a client need not read it.
+
 A node appears with a null `endpoint` when it has not been told what to
 advertise. Set `server.advertise` to the URL clients should use; it cannot be
 inferred, because a node bound to `0.0.0.0` has no single address and the
