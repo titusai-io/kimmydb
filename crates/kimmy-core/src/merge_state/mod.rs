@@ -75,6 +75,7 @@ pub mod loss_cut;
 mod loss_event;
 mod ord;
 mod restamp;
+mod spent;
 mod stamps;
 mod state;
 mod state_at;
@@ -121,6 +122,8 @@ mod ord_tests;
 mod prop_tests;
 #[cfg(test)]
 mod spared_tests;
+#[cfg(test)]
+mod spent_tests;
 #[cfg(test)]
 mod state_at_tests;
 #[cfg(test)]
