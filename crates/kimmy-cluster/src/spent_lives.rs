@@ -122,11 +122,11 @@ impl Others {
 pub enum WaitsFor {
     /// Its build is one before 0.76.0, which cannot drop them.
     OlderBuild,
-    /// It is up and says that it knows a member of such a build.
+    /// It said last that it knows a member of such a build.
     KnowsOlderBuild,
-    /// It is a member, and this process has not heard from it what its build can, or not what its store holds.
+    /// It is a member, and this process does not know yet what its build can, or what its store holds.
     NotHeard,
-    /// It wrote within the join retention, and this process has never met it.
+    /// It wrote within the join retention, and this process has not met it, or not since its address went to another node.
     NeverMet,
 }
 
@@ -219,8 +219,7 @@ impl Members {
         begin(engine, self, None);
     }
 
-    /// For whom this member waits before it drops spent lives; `None` where there is no gate, as in a node without a
-    /// cluster. Empty and not `dropped` for a moment only, until the answer is made anew.
+    /// For whom this member waits before it drops spent lives; `None` where the gate was not started. Empty and not `dropped` for a moment only, until the answer is made anew.
     pub fn spent_lives_wait(&self) -> Option<SpentLivesWait> {
         let agreement = self.agreement();
         let started = agreement.started.get()?;
@@ -237,10 +236,10 @@ impl Members {
             .not_met(engine.node_id(), since_ms)
             .map(|node| (node, WaitsFor::NeverMet))
             .collect();
-        for (node, up) in known {
+        for node in known.into_keys() {
             let why = match others.said.get(&node).map(|(_, word)| *word) {
                 Some(None) => WaitsFor::OlderBuild,
-                Some(Some(SpentLives::Old)) if up => WaitsFor::KnowsOlderBuild,
+                Some(Some(SpentLives::Old)) => WaitsFor::KnowsOlderBuild,
                 Some(Some(SpentLives::Open | SpentLives::Undecided))
                     if others.met.get(&node) == Some(&true) =>
                 {

@@ -330,13 +330,10 @@ fn entry(
     entry
 }
 
-/// For whom this member waits before it drops the spent lives of merge states (ADR-321), while it waits: a node that is
-/// gone for good holds that up until its writes are old, and only the operator can tell it from one that is down.
+/// For whom this member waits before it drops the spent lives of merge states (ADR-321), while it waits: only the operator
+/// can tell a node that is gone for good from one that is down.
 fn add_spent_lives(state: &SharedState, entry: &mut Value) {
-    let Some(wait) = state.members().and_then(|members| members.spent_lives_wait()) else { return };
-    if wait.dropped {
-        return;
-    }
+    let Some(wait) = state.spent_lives_wait() else { return };
     let nodes: Vec<Value> = wait
         .nodes
         .iter()

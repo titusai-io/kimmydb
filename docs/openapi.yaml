@@ -5074,9 +5074,10 @@ components:
             keeps the dead lives of documents that are made and deleted over
             and over, because not every member is known to be able to drop them
             (ADR-321). It names the nodes it waits for. A node that is gone for
-            good holds this up until its last write is as old as the join
-            retention: see operations.md, "Documents that are made and deleted
-            over and over".
+            good counts until its last write is as old as the join retention
+            if it is `never_met`, and else until the answering node is started
+            again without it: see operations.md, "Documents that are made and
+            deleted over and over".
           required: [nodes, unnamed]
           properties:
             nodes:
@@ -5091,16 +5092,19 @@ components:
                     enum: [older_build, knows_older_build, not_heard, never_met]
                     description: |
                       `older_build`: a member of a build before 0.76.0.
-                      `knows_older_build`: a member that says it knows one.
-                      `not_heard`: a member this process has not heard from
-                      yet. `never_met`: a node that wrote within the join
-                      retention and that this process has not met.
+                      `knows_older_build`: a member that said last that it
+                      knows one. `not_heard`: a member that has not said yet
+                      what it can or holds. `never_met`: a node that wrote
+                      within the join retention and that this process does not
+                      know.
             unnamed:
               type: boolean
               description: |
                 Whether there may be one more that it cannot name: fewer
                 members were met than `cluster.expected_members` or the seeds
-                say.
+                say, a seed was not resolved, the store could not say who wrote
+                to it, `cluster.membership` is off, or a restore is held by its
+                guard.
         yielding:
           type: array
           items:

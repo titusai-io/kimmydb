@@ -3680,7 +3680,7 @@ fn render_ownership(out: &mut String, ownership: &OwnershipReading) {
     }
     let _ = writeln!(
         out,
-        "# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that says it knows one), not_heard (a member this process has not heard from yet), never_met (a node that wrote within the join retention and that this process has not met), unnamed (1 while fewer members were met than cluster.expected_members or the seeds say). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.\n\
+        "# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that said last that it knows one), not_heard (a member that has not said yet what it can or holds), never_met (a node that wrote within the join retention and that this process does not know), unnamed (1 while there may be one that it cannot name: fewer members were met than cluster.expected_members or the seeds say, a seed was not resolved, the store could not say who wrote to it, membership is off, or a restore is held by its guard). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.\n\
          # TYPE kimmy_spent_lives_waits_for gauge"
     );
     for (reason, n) in spent_lives_reasons().zip(ownership.spent_lives_waits) {
@@ -5921,7 +5921,7 @@ kimmy_catching_up{reason=\"snapshot\"} 0
 kimmy_catching_up{reason=\"unknown\"} 0
 kimmy_catching_up{reason=\"restore_guard\"} 0
 kimmy_catching_up{reason=\"halted\"} 0
-# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that says it knows one), not_heard (a member this process has not heard from yet), never_met (a node that wrote within the join retention and that this process has not met), unnamed (1 while fewer members were met than cluster.expected_members or the seeds say). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.
+# HELP kimmy_spent_lives_waits_for Nodes this member waits for before it drops the spent lives of merge states (ADR-321), by reason: older_build (a member of a build before 0.76.0), knows_older_build (a member that said last that it knows one), not_heard (a member that has not said yet what it can or holds), never_met (a node that wrote within the join retention and that this process does not know), unnamed (1 while there may be one that it cannot name: fewer members were met than cluster.expected_members or the seeds say, a seed was not resolved, the store could not say who wrote to it, membership is off, or a restore is held by its guard). All 0 once it drops them, and on a node without a cluster. GET /v1/topology names the nodes.
 # TYPE kimmy_spent_lives_waits_for gauge
 kimmy_spent_lives_waits_for{reason=\"older_build\"} 1541
 kimmy_spent_lives_waits_for{reason=\"knows_older_build\"} 1542

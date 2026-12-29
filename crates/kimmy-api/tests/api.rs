@@ -6800,6 +6800,23 @@ async fn topology_reports_a_peer_that_has_been_away_longer_than_tombstone_retent
 }
 
 #[tokio::test]
+async fn topology_and_metrics_say_that_a_member_keeps_spent_lives_where_nobody_can_say_why() {
+    let server = Server::start().await;
+    let token = server.root().await;
+    // No gate was started, as with membership off or a restore that is held.
+    for drops in [false, true] {
+        server.state.engine.drop_spent_lives(drops);
+        let own = server.get("/v1/topology", Some(&token)).await.body["nodes"][0].clone();
+        let wait = json!({ "nodes": [], "unnamed": true });
+        assert_eq!(own.get("spentLivesWaitFor"), (!drops).then_some(&wait), "{own}");
+        let metrics = metrics_text(&server).await;
+        let line =
+            format!("kimmy_spent_lives_waits_for{{reason=\"unnamed\"}} {}", u8::from(!drops));
+        assert!(metrics.lines().any(|l| l == line), "{line}");
+    }
+}
+
+#[tokio::test]
 async fn topology_needs_a_token() {
     // Unlike /v1/version. A version is a fact about software; this is a map of
     // where a deployment's data lives.
@@ -12989,6 +13006,10 @@ async fn the_metrics_body_exposes_exactly_these_series_in_exactly_this_order() {
     ])
     .chain(["kimmy_ownership_facts_undecodable_total"])
     .chain(std::iter::repeat_n("kimmy_catching_up", kimmy_cluster::catchup::STATES.len()))
+    .chain(std::iter::repeat_n(
+        "kimmy_spent_lives_waits_for",
+        kimmy_cluster::WaitsFor::ALL.len() + 1,
+    ))
     .chain(std::iter::repeat_n("kimmy_ttl_collections", kimmy_api::ownership::TtlState::ALL.len()))
     .collect();
 

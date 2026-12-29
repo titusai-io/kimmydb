@@ -437,14 +437,6 @@ impl AppState {
                         peers: m.peer_state_counts(),
                         unconfirmed: kimmy_cluster::OwnerClass::ALL
                             .map(|class| m.unconfirmed_peers(class).len() as u64),
-                        spent_lives_waits: m.spent_lives_wait().map_or([0; _], |wait| {
-                            let of =
-                                |why| wait.nodes.values().filter(|w| **w == why).count() as u64;
-                            let [older, knows, not_heard, never_met] =
-                                kimmy_cluster::WaitsFor::ALL.map(of);
-                            let unnamed = u64::from(wait.unnamed && !wait.dropped);
-                            [older, knows, not_heard, never_met, unnamed]
-                        }),
                         ..Default::default()
                     }
                 });
@@ -454,6 +446,12 @@ impl AppState {
                 // since a lone member with expiry off expires none of them. A
                 // registry that cannot be read fails the scrape, as the webhook
                 // gauges' does: a zero here would say nothing is unowned.
+                if let Some(wait) = self.spent_lives_wait() {
+                    let of = |why| wait.nodes.values().filter(|w| **w == why).count() as u64;
+                    let [older, knows, not_heard, never_met] = kimmy_cluster::WaitsFor::ALL.map(of);
+                    reading.spent_lives_waits =
+                        [older, knows, not_heard, never_met, u64::from(wait.unnamed)];
+                }
                 reading.ttl_collections =
                     self.ttl_owners().ttl_view(&self.engine.all_collections()?).counts;
                 // Counted as blocks arrive, whether or not membership is up.
@@ -489,6 +487,17 @@ impl AppState {
     /// The schema-change confirmer, if this node has peers to confirm on.
     pub fn ddl_confirmer(&self) -> Option<&DdlConfirmer> {
         self.ddl_confirm.get()
+    }
+
+    /// For whom this member waits before it drops the spent lives of merge states (ADR-321); `None` once it drops them.
+    /// Where nothing makes the answer (membership is off, or a restore is held by its guard) it keeps them, and can name
+    /// nobody.
+    pub fn spent_lives_wait(&self) -> Option<kimmy_cluster::SpentLivesWait> {
+        match self.members().and_then(|members| members.spent_lives_wait()) {
+            Some(wait) => (!wait.dropped).then_some(wait),
+            None => (!self.engine.drops_spent_lives())
+                .then(|| kimmy_cluster::SpentLivesWait { unnamed: true, ..Default::default() }),
+        }
     }
 
     /// The live member set, if this node is clustered.

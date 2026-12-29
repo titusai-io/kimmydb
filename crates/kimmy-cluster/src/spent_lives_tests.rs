@@ -994,6 +994,10 @@ fn a_member_says_for_whom_it_waits() {
     let three =
         [(1, WaitsFor::KnowsOlderBuild), (2, WaitsFor::OlderBuild), (3, WaitsFor::NeverMet)];
     assert_eq!(waits(), wait(&three, false));
+    // What one said that has gone down since still counts.
+    members.remove_for_test(&addr(1));
+    assert_eq!(waits(), wait(&three, false));
+    members.insert_for_test(addr(1), node(1));
     // Both were upgraded: only the one that is gone is left.
     members.hear_spent_lives(node(1), Some(Undecided), None, 3);
     members.hear_spent_lives(node(2), Some(Undecided), None, 4);
