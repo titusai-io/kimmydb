@@ -572,8 +572,9 @@ Once they drop them, a member that stops, starts, joins, or comes with an empty 
   last write of that member is as old as `storage.tombstone_retention_secs`: until then they cannot tell it from one that is down;
 - in a new cluster, and at the end of an upgrade, until one member has met every other one: each node that wrote within
   `storage.tombstone_retention_secs`, and one behind each address in `cluster.seeds`, or in place of that as many as
-  `cluster.expected_members`. A node that was replaced, by one with an empty store, counts until its last write is that old. Take seeds
-  that are gone out of `cluster.seeds`, and set `cluster.expected_members` where a seed is the address of a service and not of a member;
+  `cluster.expected_members`. A node that was replaced, by one with an empty store, counts until its last write is that old, unless
+  this member has heard from it on 0.76.0 since its own start. Take seeds that are gone out of `cluster.seeds`, and set
+  `cluster.expected_members` where a seed is the address of a service and not of a member;
 - on a member that knows no other one, unless `cluster.expected_members` is 1 or `cluster.enabled` is false.
 
 **Set `cluster.expected_members` before the upgrade.** The members find out for themselves who is missing from the writes they hold. They
@@ -3675,11 +3676,14 @@ refuses an upgraded store or backup as a newer build's and writes nothing to it.
 write the merge states as 0.75.0 does
 ([above](#documents-that-are-made-and-deleted-over-and-over)). Members change over a moment apart, when the last one is upgraded and
 when one goes back, and a document that was deleted and made again in that moment can be found different by the comparison of the
-document digests, though every member shows the same document. **One such finding for each of the two changes is expected**, on some or
-all members, where documents are made again at that time. It is a `WARN`,
+document digests, though every member shows the same document. **When a member goes back, up to three such findings on each member are
+expected**, where documents are made again at that time; when the last member is upgraded, one is possible, and we measured none. It is a `WARN`,
 `a confirmed digest divergence; a document repair is planned. The cut digest of a collection differs from this peer's on two
 consecutive comparisons, …`, with the `peer`, the `node` and the `collection`, and `kimmy_sync_digest_divergent_collections` is above 0
-for a moment (*to be measured before the release*). The repair follows at once: `a divergence repair ended`, with `kind` `digest` and `outcome` `applied`, and the gauge is 0 again.
+for one to seven seconds. The repair follows at once: `a divergence repair ended`, with `kind` `digest` and `outcome` `applied`, and the gauge
+is 0 again. `kimmy_sync_digest_repairs_total{outcome="applied"}` rises by as many, and `kimmy_sync_digest_repair_rows_total{result="applied"}` by
+the documents, 5 to 120 in our runs. Do not let a member go back and forth more than once in an hour: more than three findings that come back in an
+hour stop the repair of the collection ([the cut digest](#the-cut-digest)).
 **It is not harmless** when the repair does not end with `applied`, when `a divergence repair did not clear the finding` or
 `a divergence recurs after repair` follows, or when the finding comes back while no member changes its version: then read
 [the cut digest](#the-cut-digest). If the finding stays after a member went back, the collection can have more documents than

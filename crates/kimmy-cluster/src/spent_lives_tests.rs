@@ -783,10 +783,25 @@ fn in_an_upgrade_a_member_that_is_down_and_in_no_seeds_is_waited_for() {
     lab.all_are_after_meeting(false, "one has an empty store");
     lab.older[2] = true;
     lab.all_are_after_meeting(false, "it is back, of the older build");
+    // The node that lost its store is in the vectors too, and is gone. The first member has met it, and heard that its
+    // build could: that stays true.
     lab.start(2);
-    lab.all_are_after_meeting(false, "the node that lost its store has written, and is gone");
+    lab.all_are_after_meeting(true, "all are of the new build");
+}
+
+/// A node that lost its store before anybody has met it is waited for until its writes are as old as the retention:
+/// nobody knows what build it was, or that it does not come back.
+#[test]
+fn a_node_that_was_replaced_before_it_was_met_is_waited_for_until_its_writes_are_old() {
+    let mut lab = Lab::of_older(3);
+    lab.replace(1);
+    lab.start(0);
+    lab.start(2);
+    lab.all_are_after_meeting(false, "it has written, and nobody has met it");
+    (0..3).for_each(|i| lab.restart(i));
+    lab.all_are_after_meeting(false, "nor after a restart of all");
     lab.the_retention_passes();
-    lab.all_are(true, "all are of the new build");
+    lab.all_are(true, "its writes are old");
 }
 
 /// A member of an older build is down, and its address is given to another one, as happens to the pods of a cluster that is
