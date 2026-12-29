@@ -487,7 +487,7 @@ sequenceDiagram
     end
     rect rgb(40, 55, 80)
         Note over S,O: STEP 2 — then replay from disk
-        S->>O: read from the arrival index<br/>(at most 1,024 entries or 1 MiB)
+        S->>O: read from the arrival index<br/>(at most 1,024 entries or 4 MiB)
         O-->>S: batch
         Note right of S: repeat until a batch<br/>reaches the tail
     end
@@ -556,7 +556,7 @@ read holds nothing of what is written meanwhile
 ([ADR-323](decisions.md#adr-323--a-reader-of-the-log-that-is-behind-does-not-end-a-member)).
 
 **What a stream holds** is the event that it sends and what it has read ahead: at
-most 1,024 entries, and no more than 1 MiB of documents and the entry that
+most 1,024 entries, and no more than 4 MiB of documents and the entry that
 passes it. All streams of a member together read ahead no more than about an
 eighth of the memory that the store leaves (56 MiB with 1 GB), and with more
 streams than that each reads less.

@@ -39,9 +39,9 @@ use crate::walk::{Rows, WalkScope, WalkTable, open_walk_table};
 /// How many oplog entries are read per replay batch.
 const REPLAY_BATCH: usize = 1024;
 
-/// A batch also ends with the entry with which their documents come to this much, which is what as many of 1 KB take. A
+/// A batch also ends with the entry with which their documents come to this much, which is what as many of 4 KB take. A
 /// stream has its batch for as long as its client takes to receive it (ADR-323).
-const REPLAY_BATCH_BYTES: usize = 1 << 20;
+const REPLAY_BATCH_BYTES: usize = 4 << 20;
 
 /// How long a stream read for a feature that nothing uses rests once it has moved to the end of the log. Every write
 /// wakes it, and one move covers all that came meanwhile. An entry after a quiet time is not kept waiting.
@@ -4988,13 +4988,13 @@ mod tests {
     fn the_batches_of_many_streams_share_what_one_commit_may_take() {
         let (engine, coll, _dir) = setup();
         let start = engine.next_arrival_seq().unwrap();
-        let text = "x".repeat(100_000);
+        let text = "x".repeat(400_000);
         engine
             .insert_many(&coll, (0..30).map(|id| doc! { "_id": id, "text": &text }).collect())
             .unwrap();
         let of_a_batch = || engine.read_arrival_batch(start, 1024).unwrap().0.len();
         assert_eq!(of_a_batch(), 11, "nothing says what a commit may take");
-        engine.set_merge_state_memory(4 << 20);
+        engine.set_merge_state_memory(16 << 20);
         let mut open = Vec::new();
         for (streams, entries) in [(0, 11), (2, 11), (4, 6), (16, 2), (30, 1), (100, 1)] {
             open.resize_with(streams, || {
