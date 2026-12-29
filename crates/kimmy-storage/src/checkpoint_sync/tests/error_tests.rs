@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use redb::StorageBackend as _;
 
@@ -48,6 +48,11 @@ fn run_with_an_error(after: usize) -> Option<(&'static str, bool)> {
     if failed(&disk).is_some() {
         // Whoever still waits is answered, and there is no further checkpoint.
         while store.waiting.pop_front().map(|c| _ = c.wait()).is_some() {}
+        // The flusher records an error when the call has returned, and here nobody need have waited for that.
+        let begun = Instant::now();
+        while store.file.health.failed().is_none() && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
         assert!(store.file.health.failed().is_some(), "{after}: not recorded, {result:?}");
         if let Some(slot) = store.file.next_checkpoint() {
             let txn = store.db.as_ref().unwrap().begin_write();
