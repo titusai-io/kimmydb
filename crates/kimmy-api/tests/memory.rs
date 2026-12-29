@@ -263,7 +263,8 @@ fn a_page_of_whole_documents_holds_its_answer_and_not_the_decoded_documents() {
             limit: Some(PAGE),
             ..Default::default()
         };
-        let answer = || rt.block_on(exec::find_response(&state, &root(), "app", "docs", page(), None));
+        let answer =
+            || rt.block_on(exec::find_response(&state, &root(), "app", "docs", page(), None));
         drop(answer().unwrap());
         let before = live();
         reset_peak();
