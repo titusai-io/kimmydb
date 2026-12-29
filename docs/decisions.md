@@ -4359,10 +4359,14 @@ there and that others changed meanwhile has an entry of another kind, and is
 written as it is now. One whose entry is not there, since retention removed it
 or a snapshot brought the document, is taken.
 
-Two members can each insert the same `_id`. In a `field` collection the two are
-joined, so the document is no longer what the newer insert made and is taken.
-In a `document` collection the newer insert replaces the document that was
-there, and would have replaced what the request wrote to it: it is passed over.
+Two members can each insert the same `_id`, one of them after the request began.
+In a `field` collection the document is taken. Two upserts are joined, field by
+field. Of two plain inserts the newer is kept whole, and the merge state of the
+document says that the other is lost. Either way the document is not what the
+newer insert made. In a `document` collection the newer insert, plain or by an
+upsert, replaces the document that was there, nothing says that there was one,
+and what the request wrote to it would have been replaced as well: it is passed
+over.
 A peer whose clock is behind sends inserts with older versions, which are taken
 for as long as it is behind. A document that is inserted and changed again
 before the request comes to it is taken as well, if it lies below the last key.

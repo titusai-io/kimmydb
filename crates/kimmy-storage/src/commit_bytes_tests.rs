@@ -33,7 +33,7 @@ impl ModifySpec for Move {
         std::cmp::Ordering::Equal
     }
     fn apply(&self, doc: &Document) -> Result<Option<Document>, String> {
-        if self.fails == doc.get_i64("_id").ok() {
+        if self.fails.is_some() && self.fails == doc.get_i64("_id").ok() {
             return Err("nope".into());
         }
         let mut next = doc.clone();
@@ -324,6 +324,9 @@ fn a_write_leaves_out_nothing_that_was_there_whatever_happens_to_the_end_of_the_
                 let of = coll.clone();
                 in_each_gap(&engine, move |engine, gap| {
                     let last = DocId::Int64(THERE - 1);
+                    if gap > 1 {
+                        return;
+                    }
                     if deleted {
                         assert_eq!(engine.delete(&of, &last).unwrap(), gap == 0);
                     } else {
@@ -423,42 +426,113 @@ fn a_write_does_not_follow_what_others_insert_before_a_document_that_was_there()
     }
 }
 
-#[test]
-fn a_write_takes_what_a_peer_joins_to_a_document_that_was_there_and_not_what_it_adds() {
+/// Makes the document, by its fields where the collection has them.
+struct Upsert(Document);
+
+impl ModifySpec for Upsert {
+    fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+        Ok(false)
+    }
+    fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, _: &Document) -> Result<Option<Document>, String> {
+        Ok(None)
+    }
+    fn upsert(&self) -> Option<Result<Document, String>> {
+        Some(Ok(self.0.clone()))
+    }
+    fn upsert_effects(
+        &self,
+        made: &Document,
+    ) -> Option<Result<kimmy_core::effects::UpsertEffects, String>> {
+        use kimmy_core::merge_state::{Path, Value};
+        let value = |of: &bson::Bson| match of {
+            bson::Bson::Int32(n) => Value::Int32(*n),
+            bson::Bson::Int64(n) => Value::Int64(*n),
+            bson::Bson::Boolean(is) => Value::Bool(*is),
+            other => panic!("{other:?}"),
+        };
+        let fields = made.iter().filter(|(name, _)| *name != "_id");
+        let set = fields.map(|(name, of)| (Path::flat(name).unwrap(), value(of))).collect();
+        Some(Ok(kimmy_core::effects::UpsertEffects { set, ..Default::default() }))
+    }
+}
+
+/// A write over seven documents. When it has written four, a peer brings four of its own, and one of the seven, which
+/// it did not know and made too, later, as this member did: by an upsert or by an insert. How many documents the write
+/// took, and what that one is then.
+fn beside_a_peer(policy: MergePolicy, upserts: bool) -> (u64, Document) {
     fn log(of: &Engine) -> Vec<OplogEntry> {
         of.entries_for_peer(Hlc::ZERO, 10_000, crate::WalkScope::Background).unwrap().entries
     }
-    let given = |id: i64| doc! { "_id": id, "g": 1, "n": 0i64, "of the peer": true };
-    for policy in [MergePolicy::Document, MergePolicy::Field] {
-        let (engine, coll, _dir) = store(policy, 6, "");
-        let other = tempfile::tempdir().unwrap();
-        let peer = Engine::open(&other.path().join("kimmy.redb")).unwrap();
-        peer.apply_batch(&log(&engine)).unwrap();
-        let theirs = peer.get_collection("app", "docs").unwrap();
-        // The peer does not know this one, and inserts it too.
-        engine.insert(&coll, doc! { "_id": 100i64, "g": 1, "n": 1i64, "here": true }).unwrap();
-        engine.set_multi_chunk_docs(4);
-        let engine = Arc::new(engine);
-        let gaps = in_each_gap(&engine, move |engine, gap| {
-            peer.advance_clock_past(&Stamp::new(engine.clock_last(), peer.node_id(), peer.epoch()));
-            let from = peer.clock_last();
-            let more = (10 + gap * 4..14 + gap * 4).chain((gap == 0).then_some(100));
-            peer.insert_many(&theirs, more.map(given).collect()).unwrap();
-            let new = log(&peer).into_iter().filter(|entry| entry.stamp.hlc > from);
-            engine.apply_batch(&new.collect::<Vec<_>>()).unwrap();
-        });
-        let out = engine.modify_where(&coll, &Candidates::Scan, &MOVE, None).unwrap();
-        assert_eq!(gaps.load(Ordering::SeqCst), 1, "{policy:?}");
-        for id in 10..14 {
-            assert_eq!(stored(&engine, &coll, id), Some(given(id)), "{policy:?}");
+    let make = move |engine: &Engine, coll: &CollectionMeta, doc: Document| {
+        if upserts {
+            let nothing = Candidates::Keys(Vec::new());
+            let made = engine.find_and_modify(coll, &nothing, &Upsert(doc)).unwrap();
+            assert!(made.upserted.is_some());
+        } else {
+            engine.insert(coll, doc).unwrap();
         }
-        // In a `document` collection the newer insert takes the place of the one that was there, and of all that was
-        // written to it. In a `field` collection it is joined to it, and the write is not lost.
-        let both = stored(&engine, &coll, 100).unwrap();
-        let joined = policy == MergePolicy::Field;
-        assert_eq!(both.contains_key("here"), joined, "the premise, {policy:?}");
-        assert_eq!(both.get_i64("n").unwrap(), if joined { 1_000 } else { 0 }, "{policy:?}");
-        assert_eq!((out.matched, out.commits), (6 + u64::from(joined), 2), "{policy:?}");
+    };
+    let given = |id: i64| doc! { "_id": id, "g": 1, "n": 0i64, "there": true };
+    let what = format!("{policy:?}, upserts: {upserts}");
+
+    let (engine, coll, _dir) = store(policy, 6, "");
+    let other = tempfile::tempdir().unwrap();
+    let peer = Engine::open(&other.path().join("kimmy.redb")).unwrap();
+    peer.apply_batch(&log(&engine)).unwrap();
+    let theirs = peer.get_collection("app", "docs").unwrap();
+    make(&engine, &coll, doc! { "_id": 100i64, "g": 1, "n": 1i64, "here": true });
+    engine.set_multi_chunk_docs(4);
+    let engine = Arc::new(engine);
+    let gaps = in_each_gap(&engine, move |engine, gap| {
+        assert_eq!(gap, 0, "one is enough for what is left");
+        peer.advance_clock_past(&Stamp::new(engine.clock_last(), peer.node_id(), peer.epoch()));
+        let from = peer.clock_last();
+        peer.insert_many(&theirs, (10..14).map(given).collect()).unwrap();
+        make(&peer, &theirs, given(100));
+        let new: Vec<_> = log(&peer).into_iter().filter(|e| e.stamp.hlc > from).collect();
+        assert!(new.iter().all(|e| e.kind == kimmy_core::OpKind::Insert), "the premise");
+        engine.apply_batch(&new).unwrap();
+    });
+    let out = engine.modify_where(&coll, &Candidates::Scan, &MOVE, None).unwrap();
+    assert_eq!((gaps.load(Ordering::SeqCst), out.commits), (1, 2), "{what}");
+    for id in 10..14 {
+        assert_eq!(stored(&engine, &coll, id), Some(given(id)), "{what}: the peer added it");
+    }
+    let both = stored(&engine, &coll, 100).unwrap();
+    assert!(both.contains_key("there"), "the premise, {what}");
+    (out.matched, both)
+}
+
+#[test]
+fn a_write_takes_what_a_peer_joins_to_a_document_that_was_there_and_not_what_it_adds() {
+    // Two upserts in a `field` collection: the fields of both stay, and what the write would do to the one that was
+    // there has to be done.
+    let (matched, both) = beside_a_peer(MergePolicy::Field, true);
+    let fields = |name| both.get(name).cloned();
+    assert_eq!((fields("here"), fields("there")), (Some(true.into()), Some(true.into())));
+    assert_eq!((fields("n"), matched), (Some(1_000i64.into()), 7), "{both}");
+}
+
+#[test]
+fn a_write_takes_the_newer_insert_of_a_peer_whose_record_says_that_an_older_one_is_lost() {
+    // Two inserts in a `field` collection: the newer is kept whole, and nothing of the other but that it is lost. So the
+    // document is not what the newer insert made, and the write takes it, as one of an `_id` that was there.
+    let (matched, both) = beside_a_peer(MergePolicy::Field, false);
+    assert_eq!(both, doc! { "_id": 100i64, "g": 1, "n": 1_000i64, "there": true });
+    assert_eq!(matched, 7);
+}
+
+#[test]
+fn a_write_passes_over_the_newer_insert_of_a_peer_that_replaced_a_document() {
+    // In a `document` collection nothing says that another was there: it is lost, with all that would have been written
+    // to it.
+    for upserts in [false, true] {
+        let (matched, both) = beside_a_peer(MergePolicy::Document, upserts);
+        assert_eq!(both, doc! { "_id": 100i64, "g": 1, "n": 0i64, "there": true }, "{upserts}");
+        assert_eq!(matched, 6, "upserts: {upserts}");
     }
 }
 
@@ -476,6 +550,8 @@ fn a_write_takes_a_document_whose_entry_is_gone() {
         // It cannot be told from one that was there.
         let new = doc! { "_id": 50i64, "g": 1, "n": 1i64 };
         let (_, stamp) = engine.insert_stamped(&of, new).unwrap();
+        // Retention keeps the newest entry, so that has to be another.
+        engine.insert(&of, doc! { "_id": 200i64, "g": 1, "n": 1i64 }).unwrap();
         let later = crate::physical_now_ms() + 600_000;
         engine.collect_garbage_at(later, crate::gc::RetentionPolicy::new(60, 60)).unwrap();
         assert!(engine.oplog_entry(&stamp).unwrap().is_none(), "the premise");

@@ -517,7 +517,8 @@ fn decode_doc_record_inner(input: &[u8], keep_meta: bool) -> Result<DocRecord> {
 
 /// Whether the document record `stored` is what the oplog entry of its version, `input` under `key`, made: the entry is an
 /// insert, and the record has the entry's merge state. It has another in a `field` collection where a peer inserted a
-/// document that was here already: what stood is joined, under the version of the newer insert.
+/// document that was here already: under the version of the newer insert two upserts are joined, and of two plain
+/// inserts it says that the older one is lost.
 pub(crate) fn is_as_inserted(stored: &[u8], key: &[u8], input: &[u8]) -> Result<bool> {
     if decode_oplog_kind_and_collection(input)?.0 != OpKind::Insert {
         return Ok(false);
