@@ -200,6 +200,12 @@ pub trait ModifySpec {
     /// The new document, or `None` to remove it.
     fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String>;
 
+    /// Whether [`Self::apply`] changes a copy of the document, which is in memory twice then. A removal makes none, and a
+    /// replacement comes with the request.
+    fn changes_a_copy(&self) -> bool {
+        true
+    }
+
     /// The update as effects, for a document of a `field` collection: what `apply` changes,
     /// as writes the document's merge state can keep next to a concurrent write of another
     /// field. `None` (the default) for a replacement or a spec that has none: the post-image
@@ -809,6 +815,11 @@ impl Engine {
             }
         }
         let id = extract_id(&found.doc)?;
+        let admitted = if spec.changes_a_copy() {
+            Some(self.admit_update(coll.merge_policy, &found.doc, found.body.len())?)
+        } else {
+            None
+        };
         let next = spec.apply(&found.doc).map_err(|e| match kimmy_core::deadline::check() {
             // The spec reports its refusals as text, so a stop of the request's
             // deadline inside it (a pipeline update's stage, ADR-266) arrives as one:
@@ -820,6 +831,9 @@ impl Engine {
                 spec.refusal_for(&e).unwrap_or(kimmy_core::Error::InvalidQuery(e)),
             ),
         })?;
+        if let (Some(admitted), Some(next)) = (admitted, &next) {
+            admitted.admit(next)?;
+        }
         // The last guard (ADR-111) for a store keyed by `_id`: whatever a spec answers, a
         // post-image under another key is not written. `update::apply_matched` judges
         // the `_id` first and by the stricter rule; this is the one that keeps the key.

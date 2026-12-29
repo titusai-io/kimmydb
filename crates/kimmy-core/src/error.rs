@@ -108,6 +108,16 @@ pub enum Error {
     )]
     MergeStateMemory { memory: usize, max: usize },
 
+    /// An update of a stored document of a `document` collection would take more of the member's memory than one write may
+    /// (ADR-318): the document is in memory as it was and as the update leaves it.
+    #[error(
+        "to update the document would take about {memory} bytes of this member's memory, which holds it as it was \
+         and as the update leaves it, over the {max} bytes that this update may take here, which follow the memory \
+         the member has; fewer fields and shorter arrays make it smaller; an update that adds no field and no \
+         element of an array may take a little more, and a replace and a delete are never refused for it"
+    )]
+    UpdateMemory { memory: usize, max: usize },
+
     /// A client write would store a document that fails the collection's
     /// validator under `validationAction: "error"` (ADR-257). `reason` is the
     /// schema's own account of the first failure, naming the keyword path.
@@ -276,6 +286,7 @@ impl Error {
             | Error::DocumentTooLarge { .. }
             | Error::MergeStateTooLarge { .. }
             | Error::MergeStateMemory { .. }
+            | Error::UpdateMemory { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }
@@ -341,6 +352,7 @@ impl Error {
             | Error::DocumentTooLarge { .. }
             | Error::MergeStateTooLarge { .. }
             | Error::MergeStateMemory { .. }
+            | Error::UpdateMemory { .. }
             | Error::DocumentInvalid { .. }
             | Error::AnswerTooLarge { .. }
             | Error::ValueTooLarge { .. }
