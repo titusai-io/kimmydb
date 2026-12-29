@@ -762,6 +762,8 @@ mod retention_record_tests;
 #[cfg(test)]
 mod rewind_slice_tests;
 #[cfg(test)]
+mod spent_lives_tests;
+#[cfg(test)]
 mod st_c1_tests;
 #[cfg(test)]
 mod st_conflict_h_tests;

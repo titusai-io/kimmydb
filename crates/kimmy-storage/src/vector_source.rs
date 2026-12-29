@@ -147,8 +147,9 @@ impl DocumentLifeState {
     ///
     /// A record is made from ended lives when it names at least one life and **every** life it
     /// names is ended here: held as dead in the stored state, or absent from the stored state with
-    /// an HLC strictly below the state's horizon. A life absent from the state at or above the
-    /// horizon is not judged — this member lags and keeps the record.
+    /// an HLC strictly below the state's horizon, or absent because it is spent (ADR-321). Any other
+    /// life absent from the state at or above the horizon is not judged — this member lags and keeps
+    /// the record.
     pub(crate) fn ended_by(&self, lives: &[Stamp]) -> bool {
         if lives.is_empty() {
             return false;
@@ -161,14 +162,14 @@ impl DocumentLifeState {
             if self.state.lives.contains_key(&life) {
                 !alive.contains(&life)
             } else {
-                stamp.hlc < horizon
+                stamp.hlc < horizon || self.state.has_spent(&life)
             }
         })
     }
 
     /// Whether a record naming `lives` names a life this member has not heard of (AS-1): one absent from the stored
     /// state with an HLC at or above the state's horizon. A life the state holds, alive or dead, is heard of, and so is
-    /// an absent one below the horizon, which [`Self::ended_by`] reads as ended.
+    /// an absent one that is below the horizon or spent (ADR-321), which [`Self::ended_by`] reads as ended.
     ///
     /// "Any" and not "every": a record that names one life this member lacks cannot be judged against what it holds,
     /// whatever else it names. The lives one set names need not end together: of two first inserts, the newer ends the
@@ -176,9 +177,12 @@ impl DocumentLifeState {
     /// this member holds on what the life it lacks turns out to be.
     pub(crate) fn unheard(&self, lives: &[Stamp]) -> bool {
         let horizon = self.state.horizon(&self.options);
-        lives
-            .iter()
-            .any(|&stamp| !self.state.lives.contains_key(&mstamp_of(stamp)) && stamp.hlc >= horizon)
+        lives.iter().any(|&stamp| {
+            let life = mstamp_of(stamp);
+            !self.state.lives.contains_key(&life)
+                && stamp.hlc >= horizon
+                && !self.state.has_spent(&life)
+        })
     }
 
     /// The lives alive in this stored state, in stamp order.

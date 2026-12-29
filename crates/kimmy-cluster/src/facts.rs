@@ -231,6 +231,15 @@ pub struct Facts {
     /// non-negative integer.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_millis")]
     pub incarnation: Option<u64>,
+    /// What the member says of the spent lives of merge states (ADR-321). `None` from a build before 0.76.0, which
+    /// cannot drop them. Put on by the sender's member set once it follows the others' words, and by the block's source
+    /// before that.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::spent_lives::lenient"
+    )]
+    pub spent_lives: Option<crate::spent_lives::SpentLives>,
 }
 
 /// One value per class of owned work.
@@ -460,6 +469,8 @@ struct LocalState {
     /// The incarnation every block published from now carries
     /// ([`Facts::incarnation`]).
     incarnation: Option<u64>,
+    /// The word every block published from now carries ([`Facts::spent_lives`]); before there is one, the source's.
+    spent_lives: Option<crate::spent_lives::SpentLives>,
 }
 
 /// The longest a cached block is reused.
@@ -478,6 +489,7 @@ impl Default for LocalFacts {
                 yield_gen: PerClass::all(None),
                 echoed: BTreeMap::new(),
                 incarnation: None,
+                spent_lives: None,
             }),
         }
     }
@@ -524,7 +536,11 @@ impl LocalFacts {
         {
             state.published_ticket = ticket;
             state.built = Some(now);
-            let fresh = Facts { incarnation: state.incarnation, ..fresh };
+            let fresh = Facts {
+                incarnation: state.incarnation,
+                spent_lives: state.spent_lives.or(fresh.spent_lives),
+                ..fresh
+            };
             if *state.current != fresh || state.generation == 0 {
                 let generation = state.generation + 1;
                 for class in OwnerClass::ALL {
@@ -559,6 +575,18 @@ impl LocalFacts {
         state.incarnation = incarnation;
         if state.generation > 0 {
             let block = Facts { incarnation, ..(*state.current).clone() };
+            state.current = Arc::new(block);
+            state.generation += 1;
+        }
+    }
+
+    /// Put `word` on this member's block from now, as [`Self::set_incarnation`] does (ADR-321): a peer that takes this
+    /// member's data in the contact after hears it first.
+    pub(crate) fn set_spent_lives(&self, word: crate::spent_lives::SpentLives) {
+        let mut state = self.state.lock();
+        state.spent_lives = Some(word);
+        if state.generation > 0 && state.current.spent_lives != Some(word) {
+            let block = Facts { spent_lives: Some(word), ..(*state.current).clone() };
             state.current = Arc::new(block);
             state.generation += 1;
         }

@@ -1180,7 +1180,8 @@ pub struct ClusterConfig {
     /// needs this many members (reached, plus this one). Unset by default, so an
     /// existing deployment's behaviour does not change. A value that is too high
     /// after scaling down holds an all-fresh cold start back until it is corrected
-    /// or the marker is deleted.
+    /// or the marker is deleted. The members also wait for this many before they
+    /// drop the spent lives of merge states (ADR-321).
     pub expected_members: Option<usize>,
     /// Whether this member repairs what the divergence check finds: the document
     /// repair of a confirmed cut-digest finding and the definition repair of a

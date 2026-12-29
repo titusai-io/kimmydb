@@ -511,6 +511,10 @@ pub struct Engine {
     /// [`Engine::has_met_a_peer`]. The second flag says the row is written, so it is written once.
     pub(crate) met_peer: std::sync::atomic::AtomicBool,
     pub(crate) met_peer_written: std::sync::atomic::AtomicBool,
+    /// Whether the spent lives of `field` documents are dropped; see [`Engine::drop_spent_lives`]. The second flag is
+    /// what the store says of it.
+    pub(crate) spent_lives_dropped: std::sync::atomic::AtomicBool,
+    pub(crate) spent_lives_written: std::sync::atomic::AtomicBool,
     /// Set when this host is halted (D13 containment, ADR-274): every write transaction and every
     /// flush is refused, as with `writes_closed`, and read under the writer gate in the same two
     /// places. The halt's row is durable and this is its mirror: **set first, then the gate is
@@ -2729,6 +2733,8 @@ impl Engine {
             founding_epoch,
             before_met: Mutex::new(None),
             met_peer: std::sync::atomic::AtomicBool::new(false),
+            spent_lives_dropped: std::sync::atomic::AtomicBool::new(false),
+            spent_lives_written: std::sync::atomic::AtomicBool::new(false),
             met_peer_written: std::sync::atomic::AtomicBool::new(false),
             halted_flag: std::sync::atomic::AtomicBool::new(false),
             halt_info: Mutex::new(None),
@@ -2822,6 +2828,7 @@ impl Engine {
         }
         engine.load_newest_epochs()?;
         engine.load_met_peer()?;
+        engine.load_drops_spent_lives()?;
 
         Ok(engine)
     }

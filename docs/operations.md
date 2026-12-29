@@ -49,7 +49,7 @@ fails fast on a bad volume mount.
 | `cluster.discovery_interval_secs` | — | `30` | How often to re-resolve seeds. Must repeat, or a node never sees peers that joined later |
 | `cluster.fanout` | — | `3` | Peers contacted per round. A cap, not a quota — a smaller cluster contacts everyone. While this member holds a whole-database snapshot pull ([A stalled snapshot pull](#a-member-that-is-catching-up)), the peer of one such pull is asked last in the round: one of these contacts where the choice had taken it already, otherwise one more. Several held pulls take turns ([ADR-202](decisions.md)) |
 | `cluster.catch_up_wait_secs` | — | `120` | How long a member whose catching-up marker is set waits with no peer reached that could say whether it is behind before it serves, marked `unknown` ([ADR-202](decisions.md)). Must be greater than zero. Owner work stays off past it. It is also how long a member that owes the replay of this member's own origin holds the clear (then the member serves as `unknown`), and the start-race guard's window from the first contact; how long an owing member must be gone to be treated as having left is the longer of this and 600 s ([ADR-212](decisions.md)). See [A member that is catching up](#a-member-that-is-catching-up) |
-| `cluster.expected_members` | `KIMMY_CLUSTER_EXPECTED_MEMBERS` | unset | The number of members the cluster is meant to have (the StatefulSet's `replicas`). Members that start from nothing together clear their markers against each other only once this many have been reached. Unset trusts discovery. Must be at least 1 when set |
+| `cluster.expected_members` | `KIMMY_CLUSTER_EXPECTED_MEMBERS` | unset | The number of members the cluster is meant to have (the StatefulSet's `replicas`). Members that start from nothing together clear their markers against each other only once this many have been reached. Unset trusts discovery. The members also wait for this many before they drop [the spent lives](#documents-that-are-made-and-deleted-over-and-over) of merge states, so set it before the upgrade to 0.76.0. Must be at least 1 when set |
 | `cluster.ddl_confirm_timeout_secs` | — | `10` | How long `createIndex` and `dropIndex` wait for every live member to apply or refuse the change before answering ([ADR-140](decisions.md)). A member that does not answer in time, is too far behind for one push to reach, or did not answer the last push and is not pushed to for a while, is named `pending` in the response and receives the change through anti-entropy ([ADR-143](decisions.md), [ADR-191](decisions.md)). A request whose deadline passes does not cancel the push it was waiting on. `0` turns the confirmation off. Needs `membership` |
 | `cluster.divergence_repair` | — | `true` | Whether this member repairs what the divergence check finds: the document repair of a confirmed cut-digest finding and the definition repair of a confirmed definition finding. The detectors run either way; `false` makes the member detect only, as 0.49.0 does, and counts each skipped plan `disabled`. Does not touch the count half's repair. Read at start. **A rollback effect:** a 0.49.0 binary refuses to start on a config that names this key (or the two below) at any value, so remove them before rolling back |
 | `cluster.repair_max_documents` | — | `2000000` | The most live documents a collection may hold for the document repair to pull it; above it the repair is counted `too_large` and left to you. Must be greater than zero |
@@ -549,6 +549,41 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   some 450 MB as a filter and 600 MB as an update. A member of 1 GiB under load with its page cache full has about as much left, and
   one such filter ended it in a test, as it did before this change. In proportion to its bytes a body takes less, so
   `server.max_body_bytes` at 1 MiB halves that on such a member.
+
+### Documents that are made and deleted over and over
+
+A lock or a session that is inserted and deleted under the same `_id` keeps, in a collection with the merge policy `field`
+(the default), one delete for each round of the join retention, which is `storage.tombstone_retention_secs` as it was when the
+collection was created: a day by default. That is 34 bytes for each round with one writing member and 56 with three
+([ADR-321](decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)),
+and every write of the document writes all of it, to the store and to the oplog. One round a minute comes to some 50 KB for a
+write and 120 MB of oplog in a day. It goes with the square: one round in ten seconds is 4 GB of oplog, and one a second more than
+a store can take. **For a lock that is taken that often, keep the document and update a field of it, or put it in a collection with the merge policy `document`:** neither grows.
+A shorter retention for the collection makes it smaller too, but it is also how long a member may be away.
+
+**In a cluster the members do this once all of them can,** and until then the state also keeps the lives that have ended, as
+0.75.0 does, and grows with the square of the rounds: 2 MB after 600. The members agree on it by what each says in its contacts
+with the others. Each logs a line when its answer changes: `every member can drop the spent lives of merge states: this one drops
+them now`, or `a member runs a build before 0.76.0, which cannot drop the spent lives of merge states: this one keeps them too`.
+Once they drop them, a member that stops, starts, joins, or comes with an empty store or a restored one changes nothing. They keep them
+
+- while a member runs 0.75.0, also one that is down or was taken away for good. **After such a member is removed for good,** take its
+  address out of `cluster.seeds` (or lower `cluster.expected_members`) and restart each of the others once. They drop the lives when the
+  last write of that member is as old as `storage.tombstone_retention_secs`: until then they cannot tell it from one that is down;
+- in a new cluster, and at the end of an upgrade, until one member has met every other one: each node that wrote within
+  `storage.tombstone_retention_secs`, and one behind each address in `cluster.seeds`, or in place of that as many as
+  `cluster.expected_members`. A node that was replaced, by one with an empty store, counts until its last write is that old. Take seeds
+  that are gone out of `cluster.seeds`, and set `cluster.expected_members` where a seed is the address of a service and not of a member;
+- on a member that knows no other one, unless `cluster.expected_members` is 1 or `cluster.enabled` is false.
+
+**Set `cluster.expected_members` before the upgrade.** The members find out for themselves who is missing from the writes they hold. They
+cannot know of a member that is down, that no seed names (a DNS name does not list it), and that wrote nothing within the retention, or
+never. If it comes back on 0.75.0 after the others began to drop the lives, they stop when they meet it, with a finding of the digest as
+below.
+
+Where two members are both up and can never reach each other, one of them can drop the lives and the other keep them, for as long as a
+member of 0.75.0 runs that only one of them hears of: the digest finds such documents different until the last member is upgraded, and no
+document is lost.
 
 ### Refused at startup
 
@@ -3634,6 +3669,27 @@ refuses an upgraded store or backup as a newer build's and writes nothing to it.
 0.75.0 does not store the merge state of a document as it was inserted, and 0.74.x would call such a record damaged. It
 refuses an upgraded store or backup as a newer build's and writes nothing to it. The handshake says
 `this member keeps storage schema 19 (KimmyDB 0.75.0)` to a peer that keeps 18.
+
+**Upgrading from 0.75.0 to 0.76.0: what a rolling upgrade shows of documents that are made again.** Members of 0.75.0 and
+0.76.0 replicate with each other. Until the last member is upgraded, and whenever one goes back to 0.75.0, the members of 0.76.0
+write the merge states as 0.75.0 does
+([above](#documents-that-are-made-and-deleted-over-and-over)). Members change over a moment apart, when the last one is upgraded and
+when one goes back, and a document that was deleted and made again in that moment can be found different by the comparison of the
+document digests, though every member shows the same document. **One such finding for each of the two changes is expected**, on some or
+all members, where documents are made again at that time. It is a `WARN`,
+`a confirmed digest divergence; a document repair is planned. The cut digest of a collection differs from this peer's on two
+consecutive comparisons, …`, with the `peer`, the `node` and the `collection`, and `kimmy_sync_digest_divergent_collections` is above 0
+for a moment (*to be measured before the release*). The repair follows at once: `a divergence repair ended`, with `kind` `digest` and `outcome` `applied`, and the gauge is 0 again.
+**It is not harmless** when the repair does not end with `applied`, when `a divergence repair did not clear the finding` or
+`a divergence recurs after repair` follows, or when the finding comes back while no member changes its version: then read
+[the cut digest](#the-cut-digest). If the finding stays after a member went back, the collection can have more documents than
+`cluster.repair_max_documents` lets a repair go through, and the next write of each document settles it.
+
+**Do not run `kimmyd restore --until` of 0.75.0 once a member of 0.76.0 has logged that it drops the spent lives,** on no member and with no
+backup, for as long as `storage.tombstone_retention_secs` after that. Use the `kimmyd` of 0.76.0 for it. The rewind of 0.75.0 does not know the
+shorter states: it can take away a document that stood at the target, and then says `1 removed` and ends with exit code 0. The member then differs from the
+others, and the repair of the digest does not bring the document back in every case. This is so for each member of 0.75.0 that was in contact
+with one that drops them, not only for one that went back. Everything else of 0.75.0 reads the shorter states, also from a backup of 0.76.0.
 
 **Upgrading from 0.74.x to 0.75.0: stop all, start all. No wipe.** The cluster protocol stays 8 and the storage
 engine redb 5.0.1. **A store that 0.69.x to 0.73.x wrote (schema 17) is refused**, with nothing written: start every

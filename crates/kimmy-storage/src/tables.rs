@@ -438,6 +438,11 @@ pub const META_HALT: &str = "halt";
 /// once, from outside a contact.
 pub const META_MET_PEER: &str = "met_peer";
 
+/// The epoch under which this member last dropped the spent lives of merge states (ADR-321): the 18-byte epoch, in
+/// force only when it is the store's own, so a restore starts without it. The row goes when the member keeps them again.
+/// A build before 0.76.0 neither reads nor removes it.
+pub const META_SPENT_LIVES_DROPPED: &str = "spent_lives_dropped";
+
 /// The epoch a store was founded with (ADR-274): the 18-byte epoch minted by the open that also
 /// generated the node id, written in that transaction. In force only when it is the store's own
 /// epoch. A restore does not carry it, and a rewind leaves it naming the epoch the rewind cleared.

@@ -197,6 +197,8 @@ struct MembersInner {
     /// Discovered/static peer addresses excluding this node's own advertise and self addresses
     /// (ADR-290).
     discovered_peer_addrs: RwLock<BTreeSet<SocketAddr>>,
+    /// What the members say of the spent lives of merge states, and this one's answer (ADR-321).
+    spent_lives: crate::spent_lives::Agreement,
     /// This node's advertise address, excluded from `discovered_peer_addrs` and `cluster_size`.
     own_advertise_addr: RwLock<Option<SocketAddr>>,
     /// Each address's generation: the value of `next` when it was last
@@ -432,6 +434,7 @@ impl Members {
             // Evict any stale old IP for this NodeId (e.g. K8s pod reschedule) before inserting.
             known.retain(|a, n| *n != node || *a == addr);
             known.insert(addr, node);
+            self.0.spent_lives.retain(|n| known.values().any(|known| known == n));
         }
         self.live_changed_now();
         self.0.up_since.lock().entry(node).or_insert_with(Instant::now);
@@ -439,6 +442,8 @@ impl Members {
         // Nothing is dropped here: a block that arrived before SWIM's insert
         // (the contact can win the race) is the peer's, and a peer SWIM declared
         // down had its block dropped then, in `remove`.
+        drop(table);
+        self.weigh_spent_lives(None);
     }
 
     /// Record this node's own advertise address so majority-visibility math never counts self
@@ -464,6 +469,9 @@ impl Members {
         self.set_own_advertise_addr(own);
         let advertise = *self.0.own_advertise_addr.read();
         let mut discovered = self.0.discovered_peer_addrs.write();
+        if sources.iter().all(|s| matches!(s, crate::discovery::SeedSource::Static(_))) {
+            self.0.spent_lives.seeds_are_known();
+        }
         for source in sources {
             if let crate::discovery::SeedSource::Static(addrs) = source {
                 for &addr in addrs {
@@ -486,10 +494,47 @@ impl Members {
         let mut discovered = self.0.discovered_peer_addrs.write();
         discovered.clear();
         for addr in addrs {
+            self.0.spent_lives.seeds_are_known();
             if own != Some(addr) && !self_addrs.contains(&addr) {
                 discovered.insert(addr);
             }
         }
+    }
+
+    /// What the members say of the spent lives of merge states (ADR-321).
+    pub(crate) fn agreement(&self) -> &crate::spent_lives::Agreement {
+        &self.0.spent_lives
+    }
+
+    /// Put `word` on this member's blocks from now ([`LocalFacts::set_spent_lives`]).
+    pub(crate) fn say_spent_lives(&self, word: crate::spent_lives::SpentLives) {
+        if let Some(local) = self.0.local.get() {
+            local.set_spent_lives(word);
+        }
+    }
+
+    /// Every other member there has been in this process, up or down, with `speaker`, which is up; and whether they are
+    /// as many as the operator says, or else one behind each address of a seed, and at least one.
+    pub(crate) fn known_members(
+        &self,
+        expected_members: Option<usize>,
+        speaker: Option<NodeId>,
+    ) -> (BTreeMap<NodeId, bool>, bool) {
+        let own = *self.0.own_advertise_addr.read();
+        let up = self.node_ids();
+        let known = self.0.known_by_addr.read();
+        let mut nodes: BTreeMap<NodeId, bool> =
+            known.values().map(|node| (*node, up.contains(node))).collect();
+        nodes.extend(speaker.map(|node| (node, true)));
+        let all = match expected_members {
+            Some(expected) => nodes.len() + 1 >= expected,
+            None => {
+                let seeds = self.0.discovered_peer_addrs.read();
+                let mut others = seeds.iter().filter(|addr| own != Some(**addr));
+                !nodes.is_empty() && others.all(|addr| known.contains_key(addr))
+            }
+        };
+        (nodes, all)
     }
 
     /// Compute strict majority visibility for spend-guarded background work (ADR-290).
@@ -536,6 +581,8 @@ impl Members {
             self.drop_peer(&mut table, node);
         }
         self.publish(&table);
+        drop(table);
+        self.weigh_spent_lives(None);
     }
 
     /// A block from `peer` did not decode and was treated as none. Says so, once
@@ -902,6 +949,7 @@ impl Members {
         decoded_seq: u64,
         now: Instant,
     ) -> bool {
+        self.hear_spent_lives(node, facts.spent_lives, None, decoded_seq);
         let mut table = self.0.peer_facts.write();
         let floor = table.floor.max(table.dropped.get(&node).map_or(0, |(seq, _)| *seq));
         if decoded_seq <= floor {

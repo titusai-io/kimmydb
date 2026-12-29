@@ -1183,9 +1183,13 @@ impl Engine {
             if !holds_a_state {
                 // Nothing at or below the target to fold. It did not exist then only if the stored state holds no
                 // write at or below the target either (it existed with a state no entry here carries
-                // otherwise) and its earliest entry above the target starts it.
-                let existed = stored_state(&key)?
-                    .is_some_and(|state| state.write_stamps().any(|write| write.hlc <= until));
+                // otherwise) and its earliest entry above the target starts it. A delete older than that entry ended
+                // a life the state need not list (ADR-321), which may have stood at the target: that it did not is
+                // not known, and a document is not taken away on a guess.
+                let existed = stored_state(&key)?.is_some_and(|state| {
+                    state.write_stamps().any(|write| write.hlc <= until)
+                        || state.deletes.keys().any(|delete| delete.hlc < earliest_after.stamp.hlc)
+                });
                 if !existed && earliest_after.kind == OpKind::Insert {
                     plan.push((key, Planned::Field(FieldTarget::Gone)));
                 } else {
