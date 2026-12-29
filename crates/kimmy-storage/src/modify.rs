@@ -56,7 +56,7 @@ use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
 use crate::field_write;
 use crate::meta::CollectionMeta;
-use crate::state_memory::Before;
+use crate::state_memory::{Before, ORDINARY_STATE_BYTES};
 use crate::{Engine, codec, index, tables};
 
 /// The most documents one transaction of a `multi: true` filtered write may be configured to
@@ -224,6 +224,13 @@ pub trait ModifySpec {
         None
     }
 
+    /// Make [`ModifyOutcome::answer`] of the images in `outcome` and let go of them. It is asked in the writer's turn, for a
+    /// match of more than 64 KiB: once the turn is over the next write has its images beside these. An `Err` refuses the
+    /// write.
+    fn answer(&self, _outcome: &mut ModifyOutcome) -> kimmy_core::Result<()> {
+        Ok(())
+    }
+
     /// The document to insert when nothing matched, if this is an upsert.
     fn upsert(&self) -> Option<std::result::Result<Document, String>>;
 
@@ -297,6 +304,8 @@ pub struct ModifyOutcome {
     pub before: Option<Document>,
     /// The document as it is now, absent when it was removed.
     pub after: Option<Document>,
+    /// What [`ModifySpec::answer`] made of the two in the writer's turn. They are absent then.
+    pub answer: Option<String>,
     pub matched: bool,
     /// Whether an existing document was written: changed or removed.
     ///
@@ -756,6 +765,7 @@ impl Engine {
                 let outcome = ModifyOutcome {
                     before: None,
                     after: Some(inserted),
+                    answer: None,
                     matched: false,
                     // Created, not modified: `modified` counts changes to
                     // documents that were there (ADR-208).
@@ -769,15 +779,21 @@ impl Engine {
         };
 
         let (next, entry) = self.modify_in_txn(txn, coll, &chosen, spec)?;
-        let outcome = ModifyOutcome {
+        let written = entry.as_ref().and_then(|entry| entry.body.as_ref()).map_or(0, |b| b.len());
+        let long = chosen.body.len().max(written) > ORDINARY_STATE_BYTES;
+        let mut outcome = ModifyOutcome {
             before: Some(chosen.doc),
             after: next,
+            answer: None,
             matched: true,
             modified: entry.is_some(),
             upserted: None,
             stamp: entry.as_ref().map(|entry| entry.stamp),
             version: entry.as_ref().map(crate::docs::version_of_entry),
         };
+        if long {
+            spec.answer(&mut outcome)?;
+        }
         Ok(Some((outcome, entry)))
     }
 
@@ -1373,6 +1389,62 @@ mod tests {
         assert_eq!(out.before.as_ref().unwrap().get_i64("_id").unwrap(), 2);
         assert_eq!(out.before.unwrap().get_str("status").unwrap(), "pending");
         assert_eq!(out.after.unwrap().get_str("status").unwrap(), "claimed");
+    }
+
+    /// Sets `text`, and answers with how long the one of before was, or refuses to answer.
+    struct Answers(String, bool);
+
+    impl ModifySpec for Answers {
+        fn matches(&self, _doc: &Document) -> kimmy_core::Result<bool> {
+            Ok(true)
+        }
+        fn compare(&self, _: &Document, _: &Document) -> Ordering {
+            Ordering::Equal
+        }
+        fn apply(&self, doc: &Document) -> std::result::Result<Option<Document>, String> {
+            let mut next = doc.clone();
+            next.insert("text", self.0.clone());
+            Ok(Some(next))
+        }
+        fn answer(&self, outcome: &mut ModifyOutcome) -> kimmy_core::Result<()> {
+            let (before, after) = (outcome.before.take().unwrap(), outcome.after.take());
+            assert_eq!(after.unwrap().get_str("text").unwrap(), self.0);
+            outcome.answer = Some(before.get_str("text").unwrap().len().to_string());
+            if self.1 {
+                return Err(kimmy_core::Error::InvalidQuery("no answer".into()));
+            }
+            Ok(())
+        }
+        fn upsert(&self) -> Option<std::result::Result<Document, String>> {
+            None
+        }
+    }
+
+    /// The answer about a document that is long before the write or after it is made before the commit, and its images
+    /// are let go of. Of a short one the images are handed over.
+    #[test]
+    fn a_long_document_is_answered_in_the_writers_turn() {
+        let (engine, coll, _dir) = engine();
+        engine.insert(&coll, doc! { "_id": 1i64, "text": "" }).unwrap();
+        let set = |length: usize, refuse| {
+            let spec = Answers("x".repeat(length), refuse);
+            engine.find_and_modify(&coll, &Candidates::Scan, &spec)
+        };
+        for (length, answer) in [(10, None), (70_000, Some("10")), (20, Some("70000")), (5, None)] {
+            let out = set(length, false).unwrap();
+            assert!(out.matched && out.modified);
+            assert_eq!(out.answer.as_deref(), answer);
+            assert_eq!(
+                (out.before.is_some(), out.after.is_some()),
+                (answer.is_none(), answer.is_none())
+            );
+        }
+        let vector = engine.version_vector().unwrap();
+        let refused = set(70_000, true).unwrap_err();
+        assert!(refused.to_string().contains("no answer"), "{refused}");
+        assert_eq!(engine.version_vector().unwrap(), vector, "a refused answer writes nothing");
+        let stored = engine.get(&coll, &DocId::Int64(1)).unwrap().unwrap();
+        assert_eq!(stored.get_str("text").unwrap(), "xxxxx");
     }
 
     #[test]

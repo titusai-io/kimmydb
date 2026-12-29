@@ -16,6 +16,18 @@ use super::tests::{live_state, seed_docs};
 use super::*;
 use crate::error::ErrorCode;
 
+/// The answer of [`super::find_and_modify`], read again.
+fn find_and_modify(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    spec: FindAndModifySpec,
+) -> Result<Value, ApiError> {
+    let answer = super::find_and_modify(state, auth, db, coll, spec)?;
+    Ok(serde_json::from_str(&answer).unwrap())
+}
+
 fn root() -> Auth {
     Auth(kimmy_auth::Principal::superuser("test"))
 }

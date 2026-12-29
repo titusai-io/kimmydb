@@ -1489,7 +1489,7 @@ async fn find_and_modify(
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<FindAndModifyRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let return_document = match body.return_document.as_deref() {
         None | Some("before") => exec::ReturnDocument::Before,
         Some("after") => exec::ReturnDocument::After,
@@ -1511,7 +1511,8 @@ async fn find_and_modify(
         if_stamp: body.if_stamp,
         array_filters: body.array_filters,
     };
-    Ok(Json(exec::find_and_modify(&state, &auth, &db, &coll, spec)?))
+    let answer = exec::find_and_modify(&state, &auth, &db, &coll, spec)?;
+    Ok(exec::json_bytes_response(answer.into_bytes()))
 }
 
 #[derive(Deserialize)]

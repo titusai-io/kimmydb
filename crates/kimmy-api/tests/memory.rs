@@ -295,7 +295,8 @@ fn an_update_holds_the_document_twice_and_a_replacement_once() {
             return_document,
             ..Default::default()
         };
-        exec::find_and_modify(&state, &root(), "app", "lists", spec).unwrap()
+        let answer = exec::find_and_modify(&state, &root(), "app", "lists", spec).unwrap();
+        serde_json::from_str(&answer).unwrap()
     };
     let (replacement, set) = (json!({ "z": 1 }), json!({ "$set": { "y": 1 } }));
     let (id, element) = (json!({ "_id": 1 }), json!({ "a.$": 1 }));

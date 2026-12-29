@@ -1155,7 +1155,7 @@ pub fn find(
     Ok(body)
 }
 
-fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
+pub(crate) fn json_bytes_response(body: Vec<u8>) -> axum::response::Response {
     let len = body.len();
     let mut response = axum::response::Response::new(axum::body::Body::from(body));
     response.headers_mut().insert(
@@ -2976,15 +2976,49 @@ struct Modify {
     now: i64,
     /// The version the write is conditional on, if any.
     expected: Option<kimmy_core::DocVersion>,
-    /// A `findAndModify`'s positional projection and the image it answers
-    /// with. Checked in `apply`, where a refusal writes nothing.
-    answer: Option<(Arc<shape::FindProjection>, ReturnDocument)>,
+    /// What a `findAndModify` answers with. A positional projection is checked in
+    /// `apply`, where a refusal writes nothing.
+    answer: Option<ReturnedImage>,
     /// The typed refusals behind the strings `apply` and the seed reported, so a
     /// size limit (`ValueTooLarge`) reaches the client as the `413` it is, as on
     /// an aggregate, and not as the `400` of the string it travelled in.
     failures: std::sync::Mutex<Vec<(String, kimmy_core::Error)>>,
     /// What the filter and the update hold as they are evaluated is drawn from this.
     memory: kimmy_query::budget::ExpressionMemory,
+}
+
+/// What a `findAndModify` answers with: one of the two images, in the shape that was asked for.
+#[derive(Clone)]
+struct ReturnedImage {
+    projection: Option<Arc<shape::FindProjection>>,
+    image: ReturnDocument,
+}
+
+impl ReturnedImage {
+    /// The answer as text. Of the two images only the one that is returned is held while it is made.
+    fn make(
+        &self,
+        filter: &filter::Filter,
+        outcome: &mut kimmy_storage::ModifyOutcome,
+    ) -> kimmy_core::Result<String> {
+        // A positional projection reads the element the filter matched in the
+        // document it matched, which is the image from before the write. It was
+        // checked against the image to return before the write, so it holds here.
+        let at = match (&self.projection, &outcome.before) {
+            (Some(projection), Some(matched)) => projection.position(filter, matched)?,
+            _ => None,
+        };
+        let returned = match (outcome.before.take(), outcome.after.take(), self.image) {
+            (before, _, ReturnDocument::Before) => before,
+            (_, after, ReturnDocument::After) => after,
+        };
+        let shaped = match (returned, &self.projection) {
+            (Some(doc), Some(projection)) => Some(projection.project_owned(at.as_ref(), doc)?),
+            (returned, _) => returned,
+        };
+        serde_json::to_string(&shaped.as_ref().map(crate::json::DocJson))
+            .map_err(|e| kimmy_core::Error::Serialization(e.to_string()))
+    }
 }
 
 /// A [`Modify`] whose plan is an index range that gathers its keys: they are charged to the node's
@@ -3070,7 +3104,7 @@ impl Modify {
         matched: &Document,
         answered: &Document,
     ) -> std::result::Result<(), String> {
-        if let Some((projection, _)) = &self.answer {
+        if let Some(ReturnedImage { projection: Some(projection), .. }) = &self.answer {
             projection.check_returned(&self.filter, matched, answered).map_err(|e| match e {
                 kimmy_core::Error::InvalidQuery(reason) => reason,
                 other => other.to_string(),
@@ -3127,11 +3161,13 @@ impl kimmy_storage::ModifySpec for Modify {
         update::apply_matched(update, &self.filter, &mut next, self.now)
             .map_err(|e| Self::reported(&self.failures, e))?;
         let answered = match &self.answer {
-            Some((projection, ReturnDocument::After)) => {
-                projection.check_update(update).map_err(|e| match e {
-                    kimmy_core::Error::InvalidQuery(reason) => reason,
-                    other => other.to_string(),
-                })?;
+            Some(ReturnedImage { projection, image: ReturnDocument::After }) => {
+                if let Some(projection) = projection {
+                    projection.check_update(update).map_err(|e| match e {
+                        kimmy_core::Error::InvalidQuery(reason) => reason,
+                        other => other.to_string(),
+                    })?;
+                }
                 &next
             }
             _ => doc,
@@ -3173,6 +3209,14 @@ impl kimmy_storage::ModifySpec for Modify {
             Ok(kimmy_query::update_effects::UpsertPlan::Replace { .. }) => None,
             Err(e) => Some(Err(Self::reported(&self.failures, e))),
         }
+    }
+
+    fn answer(&self, outcome: &mut kimmy_storage::ModifyOutcome) -> kimmy_core::Result<()> {
+        let _writing = self.writing();
+        if let Some(answer) = &self.answer {
+            outcome.answer = Some(answer.make(&self.filter, outcome)?);
+        }
+        Ok(())
     }
 
     fn upsert(&self) -> Option<std::result::Result<Document, String>> {
@@ -3241,6 +3285,10 @@ impl kimmy_storage::ModifySpec for Gathering<'_> {
         self.modify.upsert_effects(doc)
     }
 
+    fn answer(&self, outcome: &mut kimmy_storage::ModifyOutcome) -> kimmy_core::Result<()> {
+        self.modify.answer(outcome)
+    }
+
     fn upsert(&self) -> Option<std::result::Result<Document, String>> {
         self.modify.upsert()
     }
@@ -3264,7 +3312,7 @@ pub fn find_and_modify(
     db: &str,
     coll: &str,
     spec: FindAndModifySpec,
-) -> Result<Value, ApiError> {
+) -> Result<String, ApiError> {
     // One date for every `$$NOW` of the request's filter, update and `arrayFilters`.
     let _clock = kimmy_query::expr::RequestClock::open();
     let _span = op_span("find_and_modify", db, Some(coll)).entered();
@@ -3401,7 +3449,7 @@ pub fn find_and_modify(
         // must be there, at this version". Both at once has no reading.
         return Err(ApiError::bad_request("`if_stamp` cannot be combined with `upsert`"));
     }
-    let answer = positional.then(|| projection.clone()).flatten();
+    let answer = ReturnedImage { projection, image: spec.return_document };
     let modify = Modify {
         filter: Arc::clone(&filter),
         sort,
@@ -3409,7 +3457,7 @@ pub fn find_and_modify(
         upsert: upsert_doc,
         now,
         expected,
-        answer: answer.map(|p| (p, spec.return_document)),
+        answer: Some(answer.clone()),
         failures,
         memory: state.aggregate_memory().expressions().clone(),
     };
@@ -3436,31 +3484,11 @@ pub fn find_and_modify(
     // projection, which reads the deadline; it is built whatever the clock says.
     let _written = deadline::Deadline::suspend();
 
-    // A positional projection reads the element the filter matched in the
-    // document it matched, which is the image from before the write. It was
-    // checked against the image to return before the write, so it holds here.
-    let at = match (projection.as_ref(), outcome.before.as_ref()) {
-        (Some(projection), Some(matched)) => projection.position(&filter, matched)?,
-        _ => None,
-    };
-    // Of the two images only the one that is returned is held while the answer is made of it.
-    let stands = outcome.after.is_some();
     let stored_id =
         outcome.after.as_ref().and_then(|doc| doc.get(kimmy_storage::ID_FIELD)).cloned();
-    let returned = match spec.return_document {
-        ReturnDocument::Before => outcome.before.take(),
-        ReturnDocument::After => outcome.after.take(),
-    };
-    (outcome.before, outcome.after) = (None, None);
-    let document = match returned {
-        Some(doc) => {
-            let shaped = match projection.as_ref() {
-                None => doc,
-                Some(projection) => projection.project_owned(at.as_ref(), doc)?,
-            };
-            document_to_json(&shaped)
-        }
-        None => Value::Null,
+    let document = match outcome.answer.take() {
+        Some(made) => made,
+        None => answer.make(&filter, &mut outcome)?,
     };
 
     // `modified` as `/update` counts it (ADR-208): 1 when an existing
@@ -3468,7 +3496,6 @@ pub fn find_and_modify(
     // byte as it was, which writes nothing and so reports no `stamp`, and 0
     // for a document the upsert created, which `upserted` says, as on `PUT`.
     let mut body = json!({
-        "document": document,
         "matched": u64::from(outcome.matched),
         "modified": u64::from(outcome.modified),
         "upserted": outcome.upserted.is_some(),
@@ -3483,11 +3510,11 @@ pub fn find_and_modify(
         // names. A removal produces a tombstone's stamp, which nothing can
         // be conditional on, so it is reported only for a document that
         // still exists.
-        if stands {
+        if !spec.remove {
             put_version(&mut body, version);
         }
     }
-    Ok(body)
+    Ok(format!("{{\"document\":{document},{}", &body.to_string()[1..]))
 }
 
 pub fn delete(
@@ -8202,31 +8229,53 @@ mod positional_answer {
     use bson::doc;
     use kimmy_storage::ModifySpec;
 
-    fn apply(
-        filter: Document,
-        update: Document,
-        after: ReturnDocument,
-        stored: &Document,
-    ) -> std::result::Result<Option<Document>, String> {
+    fn modify(filter: Document, update: Document, image: ReturnDocument) -> Modify {
         let filter = filter::parse(&filter).unwrap();
         let update = update::parse(&update).unwrap();
         let projection = shape::parse_find_projection(&doc! { "items.$": 1 }).unwrap().unwrap();
-        let modify = Modify {
+        Modify {
             filter: Arc::new(filter),
             sort: Vec::new(),
             update: Some(update),
             upsert: None,
             now: 0,
             expected: None,
-            answer: Some((Arc::new(projection), after)),
+            answer: Some(ReturnedImage { projection: Some(Arc::new(projection)), image }),
             failures: Default::default(),
             memory: Default::default(),
-        };
-        modify.apply(stored)
+        }
+    }
+
+    fn apply(
+        filter: Document,
+        update: Document,
+        image: ReturnDocument,
+        stored: &Document,
+    ) -> std::result::Result<Option<Document>, String> {
+        modify(filter, update, image).apply(stored)
     }
 
     fn stored() -> Document {
         doc! { "_id": 1, "n": 0, "items": [ { "sku": "a", "qty": 1 }, { "sku": "b", "qty": 2 } ] }
+    }
+
+    /// In the writer's turn the answer is made as text, and neither image is kept for later.
+    #[test]
+    fn an_answer_is_made_of_the_images_and_keeps_none() {
+        for (image, qty) in [(ReturnDocument::Before, 2), (ReturnDocument::After, 9)] {
+            let modify =
+                modify(doc! { "items.sku": "b" }, doc! { "$set": { "items.$.qty": 9 } }, image);
+            let after = modify.apply(&stored()).unwrap();
+            let mut outcome = kimmy_storage::ModifyOutcome {
+                before: Some(stored()),
+                after,
+                ..Default::default()
+            };
+            modify.answer(&mut outcome).unwrap();
+            let made = format!(r#"{{"_id":1,"items":[{{"sku":"b","qty":{qty}}}]}}"#);
+            assert_eq!(outcome.answer, Some(made));
+            assert_eq!((outcome.before, outcome.after), (None, None));
+        }
     }
 
     #[test]
