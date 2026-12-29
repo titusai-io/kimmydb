@@ -241,7 +241,8 @@ async fn an_http2_connection_has_places_beside_the_bodies_that_wait() {
     let next = client.post(FIND, dense).await;
     assert_eq!(client.answers(next..next + 1).await, [false], "no more may wait here");
     let refused = String::from_utf8_lossy(&client.requests[next].answer);
-    assert!(refused.contains("200 requests of this connection"), "{refused}");
+    let why = format!("{WAIT_ON_ONE_CONNECTION} requests of this connection wait");
+    assert!(refused.contains(&why), "{refused}");
     let small = client.post(FIND, r#"{"filter":{"_id":1}}"#.into()).await;
     assert_eq!(client.answers(small..small + 1).await, [true]);
 

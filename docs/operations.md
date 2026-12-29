@@ -538,7 +538,7 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
 - **The buffers of the connections are the system's, and they count to the memory of the member.** They come with the number of connections: a
   thousand clients that begin to send 1.9 MB each in the same second can end a member of 1 GiB before it can refuse them. A proxy in front
   of it that limits the connections, or more memory, bounds that.
-- **An HTTP/2 connection takes 256 requests at one time, and 200 bodies may wait on it.** The next body that would have to wait is answered `503`
+- **An HTTP/2 connection takes 512 requests at one time, and 448 bodies may wait on it.** The next body that would have to wait is answered `503`
   at once, so small requests get through beside those that wait. A client that has more large bodies under way takes a second connection.
 - **A quarter of the account, and of those that wait, is for new documents and vectors only**, so that reads that go on for long do not
   keep them out.

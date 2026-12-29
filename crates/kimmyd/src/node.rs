@@ -2722,7 +2722,7 @@ pub async fn probe_oidc(oidc: &OidcConfig) -> Result<usize> {
 
 /// The requests that one HTTP/2 connection may have at one time. More than can wait for the memory
 /// of their bodies (ADR-319), so that a small request gets through beside those.
-const HTTP2_REQUESTS: u32 = 256;
+const HTTP2_REQUESTS: u32 = 512;
 const _: () = assert!(HTTP2_REQUESTS as usize > WAIT_ON_ONE_CONNECTION);
 
 /// Serve the router, with or without TLS.

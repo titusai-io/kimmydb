@@ -38,10 +38,11 @@ pub const DEFAULT_REQUEST_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 /// member has, and bodies are parsed on the threads of the runtime, one for each processor.
 pub const LIGHT_BYTES: usize = 256 * 1024;
 
-/// The most bodies that wait on one connection. Over HTTP/2 a connection has many requests at one
-/// time, and `kimmyd` takes more than this many, so there is always a place for those that need not
-/// wait. It is as many as one connection had of all kinds before bodies could wait.
-pub const WAIT_ON_ONE_CONNECTION: usize = 200;
+/// The most bodies that wait on one connection, for room or for their share. Over HTTP/2 a
+/// connection has many requests at one time, and `kimmyd` takes 64 more than this many, so there is
+/// always a place for those that need not wait. One connection had 200 of all kinds before bodies
+/// could wait, so none that a client had at work then is refused here.
+pub const WAIT_ON_ONE_CONNECTION: usize = 448;
 
 /// What a client may send of the body of one HTTP/2 request before the node reads it, which is the
 /// window that `kimmyd` gives each of them.
@@ -492,32 +493,31 @@ impl RequestMemory {
     }
 
     /// A place in the line for a body of `bytes`. Where there is none the body is refused at once.
-    fn line_up(
-        self: &Arc<Self>,
-        door: Door,
-        bytes: usize,
-        from: Connection,
-    ) -> Result<Place, ApiError> {
+    fn line_up(&self, door: Door, bytes: usize, from: Connection) -> Result<Held, ApiError> {
         let unread = from.unread(bytes).min(self.account.bytes());
-        let Some(bytes) = self.line.take_now(door, unread) else {
-            return Err(self.refuse(
+        self.line.take_now(door, unread).ok_or_else(|| {
+            self.refuse(
                 "the bodies of other requests that wait for their turn have all the memory there \
                  is for waiting; nothing was read or written"
                     .into(),
-            ));
-        };
-        if let Some(client) = from.client {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            let here = waiting.entry(client).or_default();
-            if *here >= WAIT_ON_ONE_CONNECTION {
-                return Err(self.refuse(format!(
-                    "{here} requests of this connection wait for the memory that their bodies take, \
-                     and no more may; nothing was read or written"
-                )));
-            }
-            *here += 1;
+            )
+        })
+    }
+
+    /// Count a body that has to wait among those of its connection, where that is known. Where as
+    /// many wait as may, it is refused.
+    fn wait_on(self: &Arc<Self>, from: Connection) -> Result<Option<Waits>, ApiError> {
+        let Some(client) = from.client else { return Ok(None) };
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = waiting.entry(client).or_default();
+        if *here >= WAIT_ON_ONE_CONNECTION {
+            return Err(self.refuse(format!(
+                "{here} requests of this connection wait for the memory that their bodies take, \
+                 and no more may; nothing was read or written"
+            )));
         }
-        Ok(Place { memory: Arc::clone(self), client: from.client, _bytes: bytes })
+        *here += 1;
+        Ok(Some(Waits { memory: Arc::clone(self), client }))
     }
 
     /// Take room for a body of `bytes` that has not been read yet, and wait for it as [`Self::take`]
@@ -543,18 +543,16 @@ impl RequestMemory {
     }
 }
 
-/// The place of a body in the line, given back when it is dropped.
-struct Place {
+/// That a body waits on its connection, until this is dropped.
+struct Waits {
     memory: Arc<RequestMemory>,
-    client: Option<SocketAddr>,
-    _bytes: Held,
+    client: SocketAddr,
 }
 
-impl Drop for Place {
+impl Drop for Waits {
     fn drop(&mut self) {
-        let Some(client) = self.client else { return };
         let mut waiting = self.memory.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Entry::Occupied(mut here) = waiting.entry(client) {
+        if let Entry::Occupied(mut here) = waiting.entry(self.client) {
             *here.get_mut() -= 1;
             if *here.get() == 0 {
                 here.remove();
@@ -641,6 +639,7 @@ pub fn weigh(
         until,
         share: share.clone(),
         place: None,
+        waits: None,
         entry: None,
         room: None,
         refused: None,
@@ -651,6 +650,29 @@ pub fn weigh(
 }
 
 type Turn = Pin<Box<dyn Future<Output = Result<Held, ApiError>> + Send>>;
+
+/// Whether the `turn` of a body has come. For as long as it has not, the body `waits`.
+fn poll_turn(
+    turn: &mut Turn,
+    waits: &mut Option<Waits>,
+    memory: &Arc<RequestMemory>,
+    from: Connection,
+    cx: &mut Context<'_>,
+) -> Poll<Result<Held, ApiError>> {
+    let outcome = match turn.as_mut().poll(cx) {
+        Poll::Pending if waits.is_some() => return Poll::Pending,
+        Poll::Pending => match memory.wait_on(from) {
+            Ok(counted) => {
+                *waits = counted;
+                return Poll::Pending;
+            }
+            Err(refusal) => Err(refusal),
+        },
+        Poll::Ready(outcome) => outcome,
+    };
+    *waits = None;
+    Poll::Ready(outcome)
+}
 
 struct WeighedBody {
     inner: Body,
@@ -665,7 +687,10 @@ struct WeighedBody {
     until: Option<Instant>,
     share: Share,
     /// Its place in the line, which it has until its share is taken.
-    place: Option<Place>,
+    place: Option<Held>,
+    /// That it waits, for room or for its share. One that has either at once does not count, so any
+    /// number of bodies arrive on a connection where there is memory for them.
+    waits: Option<Waits>,
     /// The wait for room for its bytes. Until it has that, nothing more of it is read.
     entry: Option<Turn>,
     /// The room, which it has until its share is taken.
@@ -710,12 +735,12 @@ impl HttpBody for WeighedBody {
                 return Poll::Ready(None);
             }
             if let Some(turn) = this.turn.as_mut() {
-                let outcome = ready!(turn.as_mut().poll(cx));
+                let outcome = ready!(poll_turn(turn, &mut this.waits, &this.memory, this.from, cx));
                 this.turn = None;
                 return Poll::Ready(this.end(outcome));
             }
             if let Some(entry) = this.entry.as_mut() {
-                match ready!(entry.as_mut().poll(cx)) {
+                match ready!(poll_turn(entry, &mut this.waits, &this.memory, this.from, cx)) {
                     Ok(room) => this.room = Some(room),
                     Err(refusal) => this.refused = Some(refusal),
                 }
@@ -1138,7 +1163,7 @@ mod tests {
 
     /// A connection has room for more requests than may wait on it, so that those which need not
     /// wait get through. What waits on one connection does not count for another.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn only_so_many_bodies_wait_on_one_connection() {
         let memory = account(4_000);
         let _all = memory.take(Door::Insert, 4_000 * KIB, None).await.unwrap();
@@ -1157,7 +1182,8 @@ mod tests {
         assert!(soon(next).await.expect("it does not wait").is_err());
         let refusal = share.refusal().unwrap();
         assert_eq!(refusal.retry(), crate::error::Retry::Wait);
-        assert!(refusal.message.contains("200 requests of this conn"), "{}", refusal.message);
+        let why = format!("{WAIT_ON_ONE_CONNECTION} requests of this connection wait");
+        assert!(refusal.message.contains(&why), "{}", refusal.message);
         assert!(soon(&mut read(2).0).await.is_none(), "another connection has its own");
 
         waits.pop();
@@ -1166,6 +1192,28 @@ mod tests {
         drop((waits, next));
         assert!(memory.waiting.lock().unwrap().is_empty());
         assert_eq!(memory.line.held(), 0);
+    }
+
+    /// Bodies that have room and have not come yet do not wait, however many they are.
+    #[tokio::test(start_paused = true)]
+    async fn bodies_that_have_their_room_do_not_count_as_waiting() {
+        let memory = account(80_000);
+        let client = Some(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let from = Connection { client, http2: true };
+        let mut come: Vec<_> = (0..WAIT_ON_ONE_CONNECTION + 50)
+            .map(|_| {
+                let never = futures::stream::pending::<Result<Bytes, axum::Error>>();
+                let body = http_body_util::Limited::new(Body::from_stream(never), 60 * KIB);
+                let (body, share) =
+                    weigh(&memory, Door::Other, from, Body::new(body), None, 60 * KIB);
+                (Box::pin(axum::body::to_bytes(body, usize::MAX)), share)
+            })
+            .collect();
+        for (body, _) in &mut come {
+            assert!(soon(body).await.is_none(), "it has not come");
+        }
+        assert_eq!(memory.room.held(), (WAIT_ON_ONE_CONNECTION + 50) * 60 * KIB);
+        assert_eq!((memory.waiting(), memory.refusals()), (0, 0));
     }
 
     #[tokio::test]

@@ -184,6 +184,7 @@ async fn a_request_holds_its_share_until_its_work_is_done() {
         });
         until(|| node.held() > 0, "the body is taken in").await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(node.held() > 0, "{path} is worked on");
         if client_leaves {
             request.abort();
             assert!(request.await.unwrap_err().is_cancelled());
@@ -197,6 +198,36 @@ async fn a_request_holds_its_share_until_its_work_is_done() {
         assert!(node.held() > 0, "the call goes on");
         drop(hold);
         until(|| node.held() == 0, "the call is done").await;
+    }
+}
+
+/// A read needs less of its body once it goes through the documents, and gives the rest back then.
+/// These have read them and wait for the writer, to store what they made of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_gives_back_what_it_needs_no_more_over_rest_and_over_mcp() {
+    let node = Arc::new(Node::start().await);
+    assert_eq!(node.send(DOCS, r#"{"_id":1}"#.into(), true).await.status, StatusCode::OK);
+    let list = vec!["[1]"; 200].join(",");
+    let pipeline = format!(
+        r#"[{{"$match":{{"$or":[{{"_id":1}},{{"a":[{list}]}}]}}}},{{"$merge":{{"into":"d"}}}}]"#
+    );
+    for (path, body) in [
+        ("/v1/db/app/coll/c/aggregate", format!(r#"{{"pipeline":{pipeline}}}"#)),
+        ("/mcp", call("aggregate", &format!(r#""pipeline":{pipeline}"#))),
+    ] {
+        let hold = node.state.engine.hold_writer(kimmy_storage::WriterHolder::Bulk);
+        let request = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.send(path, body, true).await }
+        });
+        // It takes some 700 KB for its body and keeps some 250.
+        until(|| (1..400 * 1024).contains(&node.held()), "it gives a part back").await;
+        assert!(!request.is_finished(), "{path}");
+        drop(hold);
+        let answer = request.await.unwrap();
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+        assert!(!answer.body.contains(r#""isError":true"#), "{path}: {}", answer.body);
+        assert_eq!(node.held(), 0, "{path}");
     }
 }
 
