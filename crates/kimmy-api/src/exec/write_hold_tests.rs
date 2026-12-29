@@ -553,6 +553,18 @@ fn a_later_chunk_whose_range_has_outgrown_the_lease_is_partly_applied_with_the_r
 }
 
 #[test]
+fn a_write_may_keep_its_keys_across_commits_only_once_they_are_charged() {
+    use kimmy_storage::KeyHold;
+    let memory = AggregateMemory::new(64 << 20, 64 << 20);
+    let keys = super::IndexKeys::of_a_write(&memory);
+    for n in 0..=FREE {
+        assert!(!KeyHold::is_charged(&keys), "{n}");
+        KeyHold::take(&keys, 5).unwrap();
+    }
+    assert!(KeyHold::is_charged(&keys));
+}
+
+#[test]
 fn a_pool_that_others_keep_full_leaves_a_write_its_commits_of_one_document() {
     // The pool has room for the keys and one document. Each commit is of one, and the range is
     // gathered once for a thousand of them and not for each: there can be millions of keys.

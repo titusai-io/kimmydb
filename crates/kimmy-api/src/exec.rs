@@ -4564,6 +4564,10 @@ impl kimmy_storage::KeyHold for IndexKeys<'_> {
             lease.release(bytes);
         }
     }
+
+    fn is_charged(&self) -> bool {
+        matches!(&*self.account.borrow(), Account::Open(_))
+    }
 }
 
 /// What a matched document takes, with `body` bytes of its stored image.

@@ -438,7 +438,8 @@ impl Engine {
         let mut outcome = ModifyManyOutcome::default();
         let mut rest: Option<Rest> = None;
         // The keys of an index range are gathered once for a whole chunk's worth of documents, also where these take
-        // more commits. A chunk can be of one document, and the range of millions of keys.
+        // more commits. A chunk can be of one document, and the range of millions of keys. Keys that are not charged
+        // are few, and go with the commit.
         let mut gathered: Option<Gathered<'_>> = None;
         let mut since_gathered = 0;
 
@@ -504,7 +505,8 @@ impl Engine {
                     }
                     rest = left;
                     since_gathered += matched;
-                    if since_gathered >= chunk {
+                    let charged = spec.key_hold().is_some_and(crate::KeyHold::is_charged);
+                    if since_gathered >= chunk || !charged {
                         gathered = None;
                         since_gathered = 0;
                     }
@@ -2885,6 +2887,10 @@ mod tests {
         fn give_all(&self) {
             self.give_alls.set(self.give_alls.get() + 1);
             self.held.set(0);
+        }
+
+        fn is_charged(&self) -> bool {
+            true
         }
     }
 

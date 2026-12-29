@@ -4698,7 +4698,11 @@ therefore **gathered once for each `storage.multi_chunk_docs` documents**, and
 not for each commit: with millions of keys that would take longer than all of
 the writes. To carry the keys across the whole request was rejected in ADR-270,
 since a document that enters the range meanwhile would not be seen. That stays:
-the keys are carried as far as one chunk went before.
+the keys are carried as far as one chunk went before. And they are carried only
+where they are charged. The first 10,000 of a gather are not, which is right
+while the writer has them, since there is one writer. Between two commits it
+goes to others, and each of these could hold 10,000 more that nobody counts. So
+a range of no more than that is gathered for each commit, as before.
 
 ---
 

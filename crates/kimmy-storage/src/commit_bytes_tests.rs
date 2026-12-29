@@ -571,6 +571,7 @@ fn a_write_takes_a_document_whose_entry_is_gone() {
 struct Room {
     inner: Move,
     room: usize,
+    charged: bool,
     documents: Cell<usize>,
     keys: Cell<usize>,
     gathered: Cell<usize>,
@@ -582,6 +583,7 @@ impl Room {
         Self {
             inner: Move { removes, ..MOVE },
             room,
+            charged: true,
             documents: none(),
             keys: none(),
             gathered: none(),
@@ -621,6 +623,9 @@ impl KeyHold for Room {
     }
     fn give_all(&self) {
         self.keys.set(0);
+    }
+    fn is_charged(&self) -> bool {
+        self.charged
     }
 }
 
@@ -679,6 +684,20 @@ fn a_chunk_that_ends_for_want_of_room_writes_what_one_commit_would() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn keys_that_are_not_charged_go_with_the_commit() {
+    for charged in [true, false] {
+        let (engine, coll, _dir) = store(MergePolicy::Document, DOCS, "");
+        let spec = Room { charged, ..Room::new(false, 7) };
+        let range = planned(&coll, &doc! { "n": { "$gte": 0 } });
+        let out = engine.modify_where(&coll, &range, &spec, None).unwrap();
+        let n = DOCS as usize;
+        assert_eq!((out.matched, out.commits), (DOCS as u64, n.div_ceil(7) as u64), "{charged}");
+        let gathers = if charged { 1 } else { n.div_ceil(7) };
+        assert_eq!((spec.gathered.get(), spec.keys.get()), (gathers * n, 0), "{charged}");
     }
 }
 

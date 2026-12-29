@@ -3334,6 +3334,9 @@ pub trait KeyHold {
     fn give(&self, len: usize);
     /// Every key held is let go: a pass has offered its set, or the scan has ended.
     fn give_all(&self);
+    /// The keys held are charged. Only then may a write keep them from one commit to the next: the
+    /// writer goes to others in between, so each of them could hold some that nobody counts.
+    fn is_charged(&self) -> bool;
 }
 
 /// What an index scan did.
@@ -5912,6 +5915,9 @@ mod tests {
         fn give_all(&self) {
             self.give_alls.set(self.give_alls.get() + 1);
             self.held.set(0);
+        }
+        fn is_charged(&self) -> bool {
+            true
         }
     }
 

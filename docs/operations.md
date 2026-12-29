@@ -212,7 +212,7 @@ holds no keys is planned ([ADR-270](decisions.md), "For later").
 `delete` or `find_and_modify` whose filter uses an index with an inexact range (a range predicate or
 a leading prefix of a compound index) gathers the document key of every entry of its range under the
 node's single writer before it reads a document, and a `multi` write gathers the whole range again
-for each `storage.multi_chunk_docs` documents. **An exact index plan** — an equality pinning every field of the index (such as a
+for each `storage.multi_chunk_docs` documents (for each commit, where it is of 10,000 entries or fewer). **An exact index plan** — an equality pinning every field of the index (such as a
 queue claim `{status: "pending"}` on `{status: 1}`), or a `$in` on its last field behind equalities
 on the rest — **streams directly inside the write transaction** without gathering keys or touching
 the pool ([ADR-270](decisions.md), second addendum, item 11(b)), seeking past the previous chunk's
