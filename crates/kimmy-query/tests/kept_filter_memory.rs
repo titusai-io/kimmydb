@@ -225,10 +225,13 @@ fn a_kept_filter_takes_no_more_than_it_is_counted_for() {
         // An event on each of two threads: a pattern would keep a cache for each of them.
         for _ in 0..2 {
             std::thread::scope(|threads| {
-                threads.spawn(|| {
+                let thread = threads.spawn(|| {
                     let _caches = SearchScope::open();
                     matches(&filter, &event).unwrap_or_default();
                 });
+                // The end of the scope waits for the closure alone. What the thread had for itself
+                // can still be there then, and is more than half of the smallest filter.
+                thread.join().unwrap();
             });
         }
         let holds = (live() - before) as usize + std::mem::size_of::<Filter>();
