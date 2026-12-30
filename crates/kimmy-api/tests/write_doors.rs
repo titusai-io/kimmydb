@@ -32,7 +32,7 @@ const DOORS: &[&str] = &[
     "insert_many",
     "replace",
     "delete_by_id",
-    "update",
+    "update_owned",
     "find_and_modify",
     "delete",
     "write_sink",
@@ -154,7 +154,7 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     for door in [
         "exec::insert(",
         "exec::insert_many(",
-        "exec::update(",
+        "exec::update_owned(",
         "exec::delete(",
         "exec::aggregate_value_held(",
     ] {
@@ -163,6 +163,10 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
             "the MCP write tool that calls {door} is gone or goes round it"
         );
     }
+    assert!(
+        body_of(&exec, "update").contains("update_owned(state, auth,"),
+        "`update` goes through the door `update_owned`"
+    );
     // and the aggregation it runs plans its sink where every aggregation does
     assert!(
         body_of(&exec, "aggregate_value_held").contains("aggregate_run_held(")

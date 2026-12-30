@@ -317,7 +317,7 @@ impl Tally {
     /// Count the next piece of the body. The insides of texts and of numbers are most of a body and
     /// say nothing but their length, so they are passed over ([`passed_over`]): each request pays for
     /// its count, and one of vectors would pay the most.
-    pub fn count(&mut self, piece: &[u8]) {
+    pub fn add(&mut self, piece: &[u8]) {
         let came = self.all.bytes;
         let mut at = 0;
         while at < piece.len() {
@@ -981,7 +981,7 @@ impl HttpBody for WeighedBody {
             let more = frame.is_some();
             if let Some(Ok(piece)) = frame.map(|frame| frame.map(|frame| frame.into_data())) {
                 let Ok(piece) = piece else { continue };
-                this.tally.count(&piece);
+                this.tally.add(&piece);
                 let whole = HttpBody::size_hint(&this.inner).upper();
                 let whole = whole.map(|rest| usize::try_from(rest).unwrap_or(usize::MAX));
                 let whole = whole.map(|rest| (this.came.len() + piece.len()).saturating_add(rest));
@@ -1101,7 +1101,7 @@ mod tests {
 
     fn tally(text: &str) -> Tally {
         let mut tally = Tally::default();
-        tally.count(text.as_bytes());
+        tally.add(text.as_bytes());
         tally
     }
 
@@ -1174,7 +1174,7 @@ mod tests {
                 for second in first..=text.len() {
                     let mut cut = Tally::default();
                     for piece in [&text[..first], &text[first..second], &text[second..]] {
-                        cut.count(piece.as_bytes());
+                        cut.add(piece.as_bytes());
                     }
                     let at = format!("{text} cut at {first}, {second}");
                     assert_eq!(format!("{cut:?}"), format!("{whole:?}"), "{at}");
@@ -1306,7 +1306,7 @@ mod tests {
             while !rest.is_empty() {
                 let (piece, after) = rest.split_at(1 + random(rest.len()));
                 count_each(&mut each, piece);
-                passes.count(piece);
+                passes.add(piece);
                 let at = text.len() - after.len();
                 assert_eq!(format!("{passes:?}"), format!("{each:?}"), "at {at} of {text}");
                 rest = after;
