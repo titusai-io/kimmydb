@@ -10,7 +10,11 @@
 //! writes, whose turn it is, how time passes) comes from one stream of numbers that no rule touches, so the rules of
 //! [`Rule`] are compared over the same schedules.
 //!
-//! `RULE=a|b|c SEEDS=2000 TTL_MS=60000 cargo test -p kimmy-cluster --lib marks_model -- --ignored --nocapture`
+//! In the first three rules an expiry is done everywhere at once, and a loss is counted where one is decided. In the others
+//! (`o`, `d`, `e`) it is an entry that travels as the writes do, each member has a record of each document, tombstones go
+//! after retention, and a loss is what no member holds in the end.
+//!
+//! `RULE=a|b|c|o|d|e SEEDS=2000 TTL_MS=60000 cargo test -p kimmy-cluster --lib marks_model -- --ignored --nocapture`
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -28,13 +32,18 @@ use crate::membership::Members;
 const WAIT: Duration = Duration::from_secs(120);
 const SYNC: Duration = Duration::from_secs(5);
 const M: usize = 6;
+/// Origins: the writes of each member, and the expiries it makes during a schedule. These have an origin of their own, as all
+/// that a restored member writes has.
+const O: usize = 2 * M;
 const DOCS: usize = 24;
 /// What a clear stood on: only judges that had been told and had not begun, or others that had cleared against such.
 const TOLD: &str = "against told";
 const AFTER_TOLD: &str = "after one against told";
 const FOR_EVER: i64 = i64::MAX;
 /// Members and their writes: how far each origin is held.
-type V = [u64; M];
+type V = [u64; O];
+/// A stamp: when, in ms from the start, and by which origin.
+type At = (i64, usize);
 
 // -- the rules -----------------------------------------------------------------------------------------------------------
 
@@ -50,8 +59,77 @@ pub(crate) enum Rule {
     WhileAway,
 }
 
+/// What an expiry ends, and how it is counted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expiry {
+    /// (a), (b), (c): it is done everywhere at once.
+    AtOnce,
+    /// (o) An entry that travels. A delete like any other, as in 0.76.0: it beats every version with an older stamp.
+    BeatsOlder,
+    /// (d), (e): it beats the version it saw, and what that one beats.
+    BeatsSeen,
+}
+
+/// How long a member that is known must be neither listed nor reached before (e) leaves it out: as long as ADR-212 waits.
+const ABSENT: Duration = Duration::from_secs(600);
+
 thread_local! {
     static RULE: Cell<Rule> = const { Cell::new(Rule::Now) };
+    static EXPIRY: Cell<Expiry> = const { Cell::new(Expiry::AtOnce) };
+    /// (e): members that are level clear against each other, marked or not.
+    static LEVEL: Cell<bool> = const { Cell::new(false) };
+    /// Whether the member that is judged now has reached every member it knows of that is not absent.
+    static ASKED_ALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Asked by [`CatchUp::evaluate`] where no rule of its own clears the mark: under (e), a member that nobody it reached
+/// within the wait is ahead of, marked or not, and that has reached everybody it knows of but those that are absent.
+pub(crate) fn level_clears(tick: &Tick<'_>, window: &[&Reached]) -> bool {
+    LEVEL.get()
+        && ASKED_ALL.get()
+        && !tick.reached.is_empty()
+        && !tick.snapshot_pending
+        && window.iter().all(|peer| tick.mine_witnessed.covers(&peer.servable))
+}
+
+// -- the order -----------------------------------------------------------------------------------------------------------
+
+/// What was said last of a document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Word {
+    Version(Version),
+    /// A client's delete.
+    Deleted(At),
+    /// An expiry, and the version it was decided on.
+    Expired {
+        at: At,
+        saw: At,
+    },
+}
+
+impl Word {
+    fn at(&self) -> At {
+        match self {
+            Self::Version(v) => v.stamp(),
+            Self::Deleted(at) | Self::Expired { at, .. } => *at,
+        }
+    }
+    /// Its place in the one order of all that is said of a document. A write and a client's delete are at their stamp. An
+    /// expiry is directly above the version it saw, whenever it was made; of two of the same version the later is above.
+    fn place(&self) -> (At, Option<At>) {
+        match self {
+            Self::Expired { at, saw } if EXPIRY.get() == Expiry::BeatsSeen => (*saw, Some(*at)),
+            other => (other.at(), None),
+        }
+    }
+}
+
+/// The merge of a document: the highest place wins.
+fn merged(a: Option<Word>, b: Option<Word>) -> Option<Word> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.place() > a.place() { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Under (c) such a member says so by a reason without `catching_up`: 0.76.0 never sends that.
@@ -91,8 +169,8 @@ fn node(n: usize) -> NodeId {
 }
 fn vv(v: &V) -> VersionVector {
     let mut out = VersionVector::new();
-    for (i, at) in v.iter().enumerate().filter(|(_, at)| **at > 0) {
-        out.insert(Origin::new(node(i), Epoch::ZERO), Hlc::new(*at, 0));
+    for (o, at) in v.iter().enumerate().filter(|(_, at)| **at > 0) {
+        out.insert(Origin::new(node(o % M), Epoch::from_u64((o / M) as u64)), Hlc::new(*at, 0));
     }
     out
 }
@@ -133,17 +211,22 @@ impl Rng {
 // -- what is modelled ----------------------------------------------------------------------------------------------------
 
 /// A version of a document: the write `k` of the member `o`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Version {
     o: usize,
     k: u64,
     at: i64,
     expires: i64,
 }
+impl Version {
+    fn stamp(&self) -> At {
+        (self.at, self.o)
+    }
+}
 
 enum Answer {
     /// What it brings, and up to where.
-    Entries(V, Box<[Vec<u64>; M]>),
+    Entries(V, Box<[Vec<u64>; O]>),
     Horizon,
     /// The next entry is too large to be sent ("cannot replicate").
     Nothing,
@@ -169,7 +252,8 @@ enum Doing {
 }
 
 struct Pull {
-    grant: Option<V>,
+    /// How far the one that serves it was at the first page, and what it said of each document then.
+    grant: Option<(V, [Option<Word>; DOCS])>,
     left: usize,
     moved: Instant,
 }
@@ -191,7 +275,9 @@ struct Member {
     gone: bool,
     fresh: bool,
     level: V,
-    log: [BTreeSet<u64>; M],
+    log: [BTreeSet<u64>; O],
+    /// What it says of each document, where an expiry travels.
+    words: [Option<Word>; DOCS],
     collected: V,
     /// What it holds as a snapshot's state (ADR-224).
     state: V,
@@ -218,6 +304,9 @@ struct Member {
     expiry_at: Instant,
     contact_at: Instant,
     listed: BTreeSet<usize>,
+    /// When each peer was last listed or reached, since the start.
+    there: BTreeMap<usize, Instant>,
+    started: Instant,
     members: Members,
     alive: BTreeMap<usize, Instant>,
     /// Whether each peer said last that it is catching up.
@@ -320,6 +409,18 @@ struct Out {
     /// Clears by the rule and what they stood on, and those by a member that was behind any other.
     clears: BTreeMap<&'static str, usize>,
     behind: BTreeMap<&'static str, usize>,
+    /// Where an expiry travels: documents that a member expired from an old version while another member held a newer one, by
+    /// what let it do so. That is what `lost` and `gone` are in the other rules; here they are what the end shows.
+    decided: BTreeMap<&'static str, usize>,
+    decided_gone: BTreeMap<&'static str, usize>,
+    expiries: usize,
+    /// Documents that a member had as expired and then as a newer version.
+    back: usize,
+    /// Documents that members that are level show differently in the end. `apart`: one shows the newest version that any of
+    /// them was given, whose time is not up, and another does not. `apart_old`: one shows a version whose time is up, or an
+    /// older one than they were given: it was away for longer than retention, and the others have collected the tombstone.
+    apart: usize,
+    apart_old: usize,
     bad: Vec<String>,
     trace: Vec<String>,
 }
@@ -335,9 +436,14 @@ struct World {
     traced: bool,
     expiry: Duration,
     /// When each write was made, in ms from the start.
-    wrote: [Vec<i64>; M],
+    wrote: [Vec<i64>; O],
     docs: Vec<Vec<Version>>,
     deleted: Vec<bool>,
+    /// What each entry says of which document.
+    says: BTreeMap<(usize, u64), (usize, Word)>,
+    /// The newest version at the last expiry that was decided on an older one, and what let the member do it.
+    over: BTreeMap<usize, (At, &'static str)>,
+    came_back: BTreeSet<usize>,
 }
 
 impl World {
@@ -394,7 +500,7 @@ impl World {
     /// Whether one that holds `level` lacks history of `p`.
     fn lacks_history(&self, p: usize, level: &V) -> bool {
         let mine = &self.m[p];
-        let below = |of: &V| (0..M).any(|o| level[o] < mine.level[o].min(of[o]));
+        let below = |of: &V| (0..O).any(|o| level[o] < mine.level[o].min(of[o]));
         below(&mine.collected) || below(&mine.state)
     }
     fn is_behind(&self, level: &V) -> bool {
@@ -412,13 +518,13 @@ impl World {
         if let Some(u) = blocked {
             brought[p] = u - 1;
         }
-        if blocked.is_some() && !(0..M).any(|o| brought[o] > level[o]) {
+        if blocked.is_some() && !(0..O).any(|o| brought[o] > level[o]) {
             return Answer::Nothing;
         }
         let entries = std::array::from_fn(|o| {
             mine.log[o].range(level[o] + 1..).take_while(|k| **k <= brought[o]).copied().collect()
         });
-        let gap = (0..M).find_map(|o| {
+        let gap = (0..O).find_map(|o| {
             (level[o] + 1..=brought[o]).find(|k| !mine.log[o].contains(k)).map(|k| (o, k))
         });
         if let Some(gap) = gap {
@@ -437,6 +543,7 @@ impl World {
             facts: Some(Arc::clone(&said.facts)),
         });
         m.next_try.remove(&p);
+        m.there.insert(p, now);
         m.last.insert(p, (now, said));
         if m.r.chance(700) {
             m.c.as_ref().unwrap().replay_finished(node(p));
@@ -460,7 +567,12 @@ impl World {
         self.collect_before(i, self.ms() - self.cfg.ret_ms);
     }
     fn collect_before(&mut self, i: usize, cutoff: i64) {
-        for o in 0..M {
+        for word in &mut self.m[i].words {
+            if word.is_some_and(|w| !matches!(w, Word::Version(_)) && w.at().0 < cutoff) {
+                *word = None;
+            }
+        }
+        for o in 0..O {
             let gone: Vec<u64> =
                 self.m[i].log[o].iter().copied().filter(|k| self.at(o, *k) < cutoff).collect();
             let m = &mut self.m[i];
@@ -500,6 +612,7 @@ impl World {
             me.members.remove_for_test(&addr(*p));
             me.heard.remove(p);
         }
+        me.there.extend(listed.iter().map(|p| (*p, now)));
         me.listed = listed;
         me.tick += 1;
         me.tick_started = now;
@@ -590,7 +703,7 @@ impl World {
                 if self.lost(i, p, loss) {
                     return self.failed(i, p);
                 }
-                let grant = self.m[p].level;
+                let grant = (self.m[p].level, self.m[p].words);
                 let me = &mut self.m[i];
                 let (mut page, marked) = me.c.as_ref().unwrap().page_arrives(now);
                 marked.unwrap();
@@ -609,11 +722,15 @@ impl World {
                     return;
                 }
                 me.pulls.remove(&p);
+                let (grant, words) = grant;
                 for (o, grant) in grant.into_iter().enumerate() {
                     if grant > me.level[o] {
                         me.level[o] = grant;
                         me.state[o] = grant;
                     }
+                }
+                for (doc, word) in words.into_iter().enumerate() {
+                    self.hears(i, doc, word);
                 }
                 self.say(|_| format!("{i} has {p}'s snapshot"));
                 self.reached(i, said);
@@ -634,8 +751,13 @@ impl World {
             Answer::Nothing => return self.failed(i, p),
             Answer::Entries(brought, entries) => {
                 for (o, has) in entries.into_iter().enumerate() {
+                    let level = self.m[i].level[o];
+                    for k in has.iter().filter(|k| **k > level) {
+                        if let Some((doc, word)) = self.says.get(&(o, *k)).copied() {
+                            self.hears(i, doc, Some(word));
+                        }
+                    }
                     let m = &mut self.m[i];
-                    let level = m.level[o];
                     m.log[o].extend(has.into_iter().filter(|k| *k > level));
                     m.level[o] = level.max(brought[o]);
                 }
@@ -681,8 +803,36 @@ impl World {
         self.m[i].doing = Doing::AskedPage(said);
     }
 
+    /// `i` hears a word of `doc`.
+    fn hears(&mut self, i: usize, doc: usize, word: Option<Word>) {
+        let mine = &mut self.m[i].words[doc];
+        let was = std::mem::replace(mine, merged(*mine, word));
+        if matches!((was, *mine), (Some(Word::Expired { .. }), Some(Word::Version(_)))) {
+            self.came_back.insert(doc);
+        }
+    }
+
+    /// Whom `i` knows of: whom its marker has seen, and the origins of its vector.
+    fn knows(&self, i: usize) -> Vec<usize> {
+        let m = &self.m[i];
+        let marker = m.c.as_ref().and_then(|c| c.marker());
+        let seen = |p: usize| marker.as_ref().is_some_and(|m| m.seen.contains(&node(p)));
+        (0..M).filter(|p| *p != i && (m.level[*p] + m.level[M + p] > 0 || seen(*p))).collect()
+    }
+
+    /// Whether `i` has reached, within the wait, every member it knows of but those that are absent.
+    fn has_asked_all(&self, i: usize) -> bool {
+        let m = &self.m[i];
+        let within = |at: Instant, wait| self.now.duration_since(at) <= wait;
+        self.knows(i).iter().all(|p| {
+            m.last.get(p).is_some_and(|(at, _)| within(*at, WAIT))
+                || !within(m.there.get(p).map_or(m.started, |at| *at), ABSENT)
+        })
+    }
+
     fn judge(&mut self, i: usize, since: MarksSeen) {
         let now = self.now;
+        ASKED_ALL.set(LEVEL.get() && self.has_asked_all(i));
         let me = &self.m[i];
         let c = Arc::clone(me.c.as_ref().unwrap());
         let live: BTreeSet<NodeId> = me.members.node_ids();
@@ -783,11 +933,31 @@ impl World {
             if candidates.chain([i]).max_by_key(|p| (weight(*p), *p)) != Some(i) {
                 continue;
             }
-            let Some(mine) = self.held(doc, &me.level).filter(|v| v.expires <= at) else {
+            let travels = EXPIRY.get() != Expiry::AtOnce;
+            let mine = match me.words[doc] {
+                _ if !travels => self.held(doc, &me.level),
+                Some(Word::Version(v)) => Some(v),
+                _ => None,
+            };
+            let Some(mine) = mine.filter(|v| v.expires <= at) else {
                 continue;
             };
             let newest = *self.docs[doc].iter().max_by_key(|v| (v.at, v.o)).unwrap();
-            self.deleted[doc] = true;
+            if travels {
+                let word = Word::Expired { at: (at, M + i), saw: mine.stamp() };
+                self.wrote[M + i].push(at);
+                let k = self.wrote[M + i].len() as u64;
+                self.says.insert((M + i, k), (doc, word));
+                self.out.expiries += 1;
+                let me = &mut self.m[i];
+                me.level[M + i] = k;
+                me.log[M + i].insert(k);
+                me.words[doc] = merged(me.words[doc], Some(word));
+                assert_eq!(me.words[doc], Some(word), "an expiry ends what it saw");
+            } else {
+                self.deleted[doc] = true;
+            }
+            let me = &self.m[i];
             if newest.expires <= at {
                 continue;
             }
@@ -809,12 +979,74 @@ impl World {
                 None if linked => "never told, holder linked",
                 None => "never told",
             };
-            let out = if only_gone { &mut self.out.gone } else { &mut self.out.lost };
+            if travels {
+                self.over.insert(doc, (newest.stamp(), why));
+            }
+            let out = match (only_gone, travels) {
+                (true, false) => &mut self.out.gone,
+                (false, false) => &mut self.out.lost,
+                (true, true) => &mut self.out.decided_gone,
+                (false, true) => &mut self.out.decided,
+            };
             *out.entry(why).or_default() += 1;
             self.say(|_| {
                 format!("LOST ({why}, only one that is gone has it: {only_gone}): {i} expires {doc} from {mine:?}, newest {newest:?}")
             });
         }
+    }
+
+    /// What the end shows, where an expiry travels: the newest version of each document must be what the members that are
+    /// there say of it between them, unless its time was up, or only one that never comes back had it.
+    fn judge_the_end(&mut self) {
+        let at = self.ms();
+        let present: Vec<usize> = (0..self.m.len()).filter(|i| !self.m[*i].gone).collect();
+        let level = present.iter().all(|i| self.m[*i].level == self.m[present[0]].level);
+        for doc in 0..self.docs.len() {
+            let Some(newest) = self.docs[doc].iter().max_by_key(|v| v.stamp()).copied() else {
+                continue;
+            };
+            let word = |i: usize| self.m[i].words[doc];
+            let shows = |i: usize| match word(i) {
+                Some(Word::Version(v)) => Some(v.stamp()),
+                _ => None,
+            };
+            let is_apart = present.iter().any(|i| shows(*i) != shows(present[0]));
+            let there = present.iter().fold(None, |all, i| merged(all, word(*i)));
+            let given = |v: &&Version| present.iter().any(|i| self.m[*i].level[v.o] >= v.k);
+            let stands = self.docs[doc]
+                .iter()
+                .filter(given)
+                .max_by_key(|v| v.stamp())
+                .is_some_and(|v| v.expires > at && there == Some(Word::Version(*v)));
+            if level && is_apart {
+                let out = if stands { &mut self.out.apart } else { &mut self.out.apart_old };
+                *out += 1;
+                self.say(|w| {
+                    let words: Vec<_> = w.m.iter().map(|m| m.words[doc]).collect();
+                    format!("APART (stands: {stands}): {doc}, newest {newest:?}: {words:?}")
+                });
+            }
+            let word = |i: usize| self.m[i].words[doc];
+            if newest.expires <= at {
+                continue;
+            }
+            let says = |i: usize| self.m[i].level[newest.o] >= newest.k;
+            let gone: Vec<usize> = (0..self.m.len()).filter(|i| self.m[*i].gone).collect();
+            let with_gone = gone.iter().fold(there, |all, i| merged(all, word(*i)));
+            let (had, gone_had) = (present.iter().any(|i| says(*i)), gone.iter().any(|i| says(*i)));
+            let holds = |word: Option<Word>| word == Some(Word::Version(newest));
+            if holds(there) || !had && (holds(with_gone) || !gone_had) {
+                continue;
+            }
+            let why = match self.over.get(&doc) {
+                Some((over, why)) if *over == newest.stamp() => why,
+                _ => "by no expiry",
+            };
+            let out = if had { &mut self.out.lost } else { &mut self.out.gone };
+            *out.entry(why).or_default() += 1;
+            self.say(|_| format!("LOST IN THE END ({why}): {doc} is {there:?}, newest {newest:?}"));
+        }
+        self.out.back = self.came_back.len();
     }
 
     // -- starts and stops ------------------------------------------------------------------------------------------------
@@ -832,6 +1064,7 @@ impl World {
             c.arm_replay_at(Hlc::new(level, 0), None, now).unwrap();
         }
         m.c = Some(c);
+        m.started = now;
         m.starts_at = None;
         m.tick_at = now + ms(m.r.pick(500) as u64);
         m.gc_at = now + Duration::from_secs(15);
@@ -852,6 +1085,7 @@ impl World {
         m.told.clear();
         m.next_try.clear();
         m.listed.clear();
+        m.there.clear();
         m.members = Members::default();
         m.alive.clear();
         m.heard.clear();
@@ -869,10 +1103,11 @@ impl World {
             starts_at,
             gone: starts_at.is_none(),
             fresh: false,
-            level: [0; M],
+            level: [0; O],
             log: Default::default(),
-            collected: [0; M],
-            state: [0; M],
+            words: [None; DOCS],
+            collected: [0; O],
+            state: [0; O],
             unsend: Vec::new(),
             pulls: BTreeMap::new(),
             deferred: BTreeMap::new(),
@@ -893,6 +1128,8 @@ impl World {
             expiry_at: self.now,
             contact_at: self.now,
             listed: BTreeSet::new(),
+            there: BTreeMap::new(),
+            started: self.now,
             members: Members::default(),
             alive: BTreeMap::new(),
             heard: BTreeMap::new(),
@@ -948,6 +1185,8 @@ impl World {
         if cfg.ret_ms > 0 {
             self.collect_before(i, -ago - cfg.ret_ms);
         }
+        let level = self.m[i].level;
+        self.m[i].words = std::array::from_fn(|doc| self.held(doc, &level).map(Word::Version));
         if restored {
             // As the restore command leaves it.
             crate::catchup::write_marker(self.m[i].dir.path(), CatchUpReason::Restored).unwrap();
@@ -968,8 +1207,16 @@ impl World {
         if large {
             self.m[i].unsend.push(k);
         }
-        if !self.deleted[doc] && self.held(doc, &level).is_some_and(|v| v.expires > at) {
-            self.docs[doc].push(Version { o: i, k, at, expires: FOR_EVER });
+        let mine = match self.m[i].words[doc] {
+            _ if EXPIRY.get() == Expiry::AtOnce => self.held(doc, &level),
+            Some(Word::Version(v)) => Some(v),
+            _ => None,
+        };
+        if !self.deleted[doc] && mine.is_some_and(|v| v.expires > at) {
+            let v = Version { o: i, k, at, expires: FOR_EVER };
+            self.docs[doc].push(v);
+            self.says.insert((i, k), (doc, Word::Version(v)));
+            self.hears(i, doc, Some(Word::Version(v)));
         }
     }
 
@@ -980,15 +1227,16 @@ impl World {
     /// Whether `i` has reached every member that it knows of within the wait: by its marker and its own vector.
     fn has_reached_all(&self, i: usize) -> bool {
         let m = &self.m[i];
-        let Some(marker) = m.c.as_ref().and_then(|c| c.marker()) else { return false };
-        (0..M)
-            .filter(|p| *p != i && (m.level[*p] > 0 || marker.seen.contains(&node(*p))))
-            .all(|p| m.last.get(&p).is_some_and(|(at, _)| self.now.duration_since(*at) <= WAIT))
+        m.c.as_ref().is_some_and(|c| c.marker().is_some())
+            && self
+                .knows(i)
+                .iter()
+                .all(|p| m.last.get(p).is_some_and(|(at, _)| self.now.duration_since(*at) <= WAIT))
     }
 
     fn done(&self) -> bool {
-        let top = self.there().fold([0; M], |mut top: V, m| {
-            (0..M).for_each(|o| top[o] = top[o].max(m.level[o]));
+        let top = self.there().fold([0; O], |mut top: V, m| {
+            (0..O).for_each(|o| top[o] = top[o].max(m.level[o]));
             top
         });
         self.there().all(|m| m.up() && !m.is_set() && covers(&m.level, &top))
@@ -1011,6 +1259,9 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
         wrote: Default::default(),
         docs: vec![Vec::new(); DOCS],
         deleted: vec![false; DOCS],
+        says: BTreeMap::new(),
+        over: BTreeMap::new(),
+        came_back: BTreeSet::new(),
     };
     let has_away = cfg.away_ms > 0;
     let named = cfg.n + usize::from(has_away);
@@ -1043,6 +1294,8 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
             if w.r.chance(500) || next.is_some() {
                 w.docs[doc][v].expires = expires;
             }
+            let v = w.docs[doc][v];
+            w.says.insert((v.o, v.k), (doc, Word::Version(v)));
         }
     }
 
@@ -1192,6 +1445,9 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
         }
     }
     w.out.end_ms = w.ms();
+    if EXPIRY.get() != Expiry::AtOnce {
+        w.judge_the_end();
+    }
     if !w.out.settled {
         let levels: Vec<V> = w.there().map(|m| m.level).collect();
         if w.there().all(Member::is_set) {
@@ -1223,12 +1479,17 @@ fn count_seeds(outs: &[(u64, Out)], is: impl Fn(&Out) -> bool) -> Vec<u64> {
 fn sweep(case: &str, row: &str, base: impl Fn(u64) -> Cfg) {
     let env = |name: &str| std::env::var(name).ok();
     let which = env("RULE").unwrap_or_else(|| "a".into());
-    RULE.set(match &*which {
-        "a" => Rule::Now,
-        "b" => Rule::Strict,
-        "c" => Rule::WhileAway,
+    let (rule, expiry) = match &*which {
+        "a" => (Rule::Now, Expiry::AtOnce),
+        "b" => (Rule::Strict, Expiry::AtOnce),
+        "c" => (Rule::WhileAway, Expiry::AtOnce),
+        "o" => (Rule::Now, Expiry::BeatsOlder),
+        "d" | "e" => (Rule::Now, Expiry::BeatsSeen),
         other => panic!("no rule {other}"),
-    });
+    };
+    RULE.set(rule);
+    EXPIRY.set(expiry);
+    LEVEL.set(which == "e");
     if env("ROW").is_some_and(|only| only != row) {
         return;
     }
@@ -1238,6 +1499,7 @@ fn sweep(case: &str, row: &str, base: impl Fn(u64) -> Cfg) {
         println!("{case} {row} rule {which} seed {seed} {:?}", base(seed));
         out.trace.iter().for_each(|line| println!("{line}"));
         println!("lost {:?} gone {:?} settled {}", out.lost, out.gone, out.settled);
+        println!("decided {:?} {:?} back {}", out.decided, out.decided_gone, out.back);
         return;
     }
     let seeds: u64 = env("SEEDS").and_then(|s| s.parse().ok()).unwrap_or(300);
@@ -1285,6 +1547,34 @@ fn sweep(case: &str, row: &str, base: impl Fn(u64) -> Cfg) {
         "   for good, by the reasons {stuck_as:?}, not level {}",
         count_seeds(&outs, |out| out.stuck && !out.stuck_level).len()
     );
+    if EXPIRY.get() != Expiry::AtOnce {
+        let mut by: [BTreeMap<&str, usize>; 2] = Default::default();
+        for (_, out) in &outs {
+            for (sum, of) in by.iter_mut().zip([&out.decided, &out.decided_gone]) {
+                of.keys().for_each(|why| *sum.entry(why).or_default() += 1);
+            }
+        }
+        println!(
+            "   expired over a newer version: schedules {}, by cause {:?}, documents {}; the newer one gone for good: schedules {}, \
+             by cause {:?}",
+            count_seeds(&outs, |out| !out.decided.is_empty()).len(),
+            by[0],
+            outs.iter().map(|(_, out)| out.decided.values().sum::<usize>()).sum::<usize>(),
+            count_seeds(&outs, |out| !out.decided_gone.is_empty()).len(),
+            by[1],
+        );
+        println!(
+            "   expiries {}, came back: schedules {}, documents {}; level and show it differently: schedules {}, documents {}; \
+             an old version still shows: schedules {}, documents {}",
+            outs.iter().map(|(_, out)| out.expiries).sum::<usize>(),
+            count_seeds(&outs, |out| out.back > 0).len(),
+            outs.iter().map(|(_, out)| out.back).sum::<usize>(),
+            count_seeds(&outs, |out| out.apart > 0).len(),
+            outs.iter().map(|(_, out)| out.apart).sum::<usize>(),
+            count_seeds(&outs, |out| out.apart_old > 0).len(),
+            outs.iter().map(|(_, out)| out.apart_old).sum::<usize>(),
+        );
+    }
     println!("   seeds lost {lost:?}");
     println!("   seeds for good {stuck:?}");
     if !bad.is_empty() {
@@ -1527,4 +1817,112 @@ fn e02_two_halves_and_state() {
             }
         });
     }
+}
+
+// -- the merge alone ------------------------------------------------------------------------------------------------------
+
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    (0..n).fold(vec![Vec::new()], |all, i| {
+        let with = |order: Vec<usize>| {
+            (0..=order.len()).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, i);
+                order
+            })
+        };
+        all.into_iter().flat_map(with).collect()
+    })
+}
+
+/// Up to five writes, client's deletes and expiries of one document on three origins, each of which has heard what chance
+/// gave it and stamps above that.
+fn words_of_a_document(seed: u64) -> Vec<Word> {
+    let mut r = Rng::new(seed, 7);
+    let mut words: Vec<Word> = Vec::new();
+    let mut members = [(None, 0_i64); 3];
+    for _ in 0..2 + r.pick(4) {
+        let o = r.pick(3);
+        for word in &words {
+            if r.chance(500) {
+                members[o] = (merged(members[o].0, Some(*word)), members[o].1.max(word.at().0));
+            }
+        }
+        let (mine, clock) = members[o];
+        let at = (clock + 1 + r.pick(4) as i64, o);
+        let word = match mine {
+            Some(Word::Version(_)) if r.chance(150) => Word::Deleted(at),
+            Some(Word::Version(saw)) if r.chance(500) => Word::Expired { at, saw: saw.stamp() },
+            _ => Word::Version(Version { o, k: 0, at: at.0, expires: 0 }),
+        };
+        members[o] = (merged(mine, Some(word)), at.0);
+        words.push(word);
+    }
+    words
+}
+
+/// Every order, and any grouping with some of them twice, ends in the highest place; and a write or a client's delete
+/// that is the newest of them stands unless an expiry saw it.
+#[test]
+fn every_order_of_the_words_of_a_document_ends_the_same() {
+    EXPIRY.set(Expiry::BeatsSeen);
+    let (mut joined, mut stands, mut by_stamp_loses, mut pairwise_differs) = (0, 0, 0, 0);
+    for seed in 1..=20_000 {
+        let words = words_of_a_document(seed);
+        let end = words.iter().fold(None, |all, word| merged(all, Some(*word)));
+        let orders = orders(words.len());
+        for order in &orders {
+            joined += 1;
+            assert_eq!(
+                order.iter().fold(None, |all, i| merged(all, Some(words[*i]))),
+                end,
+                "{words:?}"
+            );
+        }
+        let mut r = Rng::new(seed, 8);
+        for _ in 0..8 {
+            let mut left: Vec<Option<Word>> = words.iter().copied().map(Some).collect();
+            left.push(left[r.pick(left.len())]);
+            while left.len() > 1 {
+                let (a, b) = (left.swap_remove(r.pick(left.len())), left.pop());
+                left.insert(0, merged(a, b.unwrap()));
+            }
+            assert_eq!(left[0], end, "{words:?}");
+        }
+        let said = |word: &&Word| !matches!(word, Word::Expired { .. });
+        let newest = *words.iter().filter(said).max_by_key(|word| word.at()).unwrap();
+        let expired =
+            words.iter().any(|w| matches!(w, Word::Expired { saw, .. } if *saw == newest.at()));
+        assert_eq!(end == Some(newest), !expired, "{words:?}");
+        if !expired && matches!(newest, Word::Version(_)) {
+            stands += 1;
+            // As it is in 0.76.0, by the stamp of the expiry.
+            let last = words.iter().max_by_key(|word| word.at()).unwrap();
+            by_stamp_loses += usize::from(matches!(last, Word::Expired { .. }));
+        }
+        // What looks the same and is no order: two expiries by their own stamps, and an expiry against anything else by what
+        // it saw.
+        let pairwise = |a: Word, b: Word| {
+            let b_wins = match (a, b) {
+                (Word::Expired { saw, .. }, b) if !matches!(b, Word::Expired { .. }) => {
+                    b.at() > saw
+                }
+                (a, Word::Expired { saw, .. }) if !matches!(a, Word::Expired { .. }) => {
+                    a.at() <= saw
+                }
+                (a, b) => b.at() > a.at(),
+            };
+            if b_wins { b } else { a }
+        };
+        let ends: Vec<Word> = orders
+            .iter()
+            .map(|order| order.iter().map(|i| words[*i]).reduce(pairwise).unwrap())
+            .collect();
+        pairwise_differs += usize::from(ends.iter().any(|end| *end != ends[0]));
+    }
+    println!(
+        "{joined} orders; the newest write stands in {stands}, by the stamp of the expiry it is lost in {by_stamp_loses}; \
+         by pairs {pairwise_differs} histories depend on the order"
+    );
+    assert!(stands > 1_000 && by_stamp_loses > 100 && pairwise_differs > 10);
 }

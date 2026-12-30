@@ -95,6 +95,8 @@ mod counter_type_tests;
 #[cfg(test)]
 mod depth_tests;
 #[cfg(test)]
+mod expiry_rule_tests;
+#[cfg(test)]
 mod floor_tests;
 #[cfg(test)]
 mod hand_built;
