@@ -125,7 +125,7 @@ fn the_stages_after_the_source_run_under_the_deadline_the_aggregation_sets() {
                               "as": "got" } }),
         json!({ "$unionWith": "absent" }),
     ] {
-        let stages = parse_pipeline(&json!([stage])).unwrap();
+        let stages = parse_pipeline(json!([stage])).unwrap();
         // No input document for `$unionWith`: with none, no loop after the stage has a row
         // to tick on (the answer is built from what it appended), so only the stage's own
         // looks at the deadline can cut it.
@@ -216,7 +216,7 @@ fn a_write_stage_that_is_not_cut_before_its_target_exists_goes_to_its_end() {
     // stage writes whole, leaving the deadline as the caller had it.
     let dir = tempfile::tempdir().unwrap();
     let state = state_with_data(&dir);
-    let stages = parse_pipeline(&json!([{ "$out": "dest" }])).unwrap();
+    let stages = parse_pipeline(json!([{ "$out": "dest" }])).unwrap();
     let plan = plan_sink(&state, &root(), "app", "orders", &stages).unwrap().unwrap();
     let docs = vec![doc! { "_id": 1 }, doc! { "_id": 2 }];
     let _deadline = Deadline::scope(Some(PLENTY));
@@ -574,7 +574,7 @@ fn a_write_stage_sets_the_deadline_aside_for_the_whole_of_its_write() {
     let mut next = 0;
     let mut reads = |n: i64| {
         next += 1;
-        let stages = parse_pipeline(&json!([{ "$out": format!("dest{next}") }])).unwrap();
+        let stages = parse_pipeline(json!([{ "$out": format!("dest{next}") }])).unwrap();
         let plan = plan_sink(&state, &root(), "app", "orders", &stages).unwrap().unwrap();
         let docs: Vec<bson::Document> = (0..n).map(|i| doc! { "_id": i }).collect();
         looks(|| write_sink(&state, plan, stages.last().unwrap(), docs).unwrap().into_done())

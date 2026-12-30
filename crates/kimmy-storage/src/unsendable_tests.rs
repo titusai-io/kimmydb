@@ -146,7 +146,7 @@ impl crate::ModifySpec for Pad {
         next.insert("pad", "x".repeat(self.0));
         Ok(Some(next))
     }
-    fn effects(&self, _: &Document) -> Option<std::result::Result<Effects, String>> {
+    fn effects(&self, _: &Document, _: &Document) -> Option<std::result::Result<Effects, String>> {
         let mut effects = Effects::new();
         effects.set(Path::flat("pad").unwrap(), Value::String("x".repeat(self.0)));
         Some(Ok(effects))

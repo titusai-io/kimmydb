@@ -292,7 +292,7 @@ fn a_path() -> impl Strategy<Value = String> {
 fn an_operation() -> impl Strategy<Value = (String, OpKind)> {
     let plain = || a_path().prop_filter("a rename's paths are plain", |p| !has_positional(p));
     prop_oneof![
-        5 => a_path().prop_map(|path| (path, OpKind::Set(Bson::Int32(1)))),
+        5 => a_path().prop_map(|path| (path, OpKind::Set(Bson::Int32(1).into()))),
         3 => a_path().prop_map(|path| (path, OpKind::Unset)),
         2 => (plain(), plain()).prop_map(|(from, to)| (from, OpKind::Rename(to))),
     ]

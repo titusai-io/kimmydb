@@ -250,9 +250,13 @@ pub trait ModifySpec {
     /// The update as effects, for a document of a `field` collection: what `apply` changes,
     /// as writes the document's merge state can keep next to a concurrent write of another
     /// field. `None` (the default) for a replacement or a spec that has none: the post-image
-    /// is then written as a replace. Called only for a `field` collection, on the document
-    /// `apply` was given; the post-image it carries must be the one `apply` answered.
-    fn effects(&self, _doc: &Document) -> Option<std::result::Result<Effects, String>> {
+    /// is then written as a replace. Called only for a `field` collection, with the document
+    /// `apply` was given and the one it answered.
+    fn effects(
+        &self,
+        _doc: &Document,
+        _next: &Document,
+    ) -> Option<std::result::Result<Effects, String>> {
         None
     }
 
@@ -1029,7 +1033,7 @@ impl Engine {
         }
         // A field collection takes an operator update as effects when the spec has them.
         let effects = match (coll.merge_policy == MergePolicy::Field, next.as_ref()) {
-            (true, Some(_)) => match spec.effects(&found.doc) {
+            (true, Some(next)) => match spec.effects(&found.doc, next) {
                 Some(Ok(effects)) => Some(effects),
                 Some(Err(e)) => {
                     return Err(StorageError::Core(

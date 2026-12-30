@@ -184,6 +184,7 @@ fn doors() -> Vec<At> {
         }),
         ("find eq indexed", "POST", "/find", |x| Some(format!(r#"{{"filter":{{"i":{x}}}}}"#))),
         ("count", "POST", "/count", |x| Some(format!(r#"{{"filter":{{"a":{x}}}}}"#))),
+        ("delete", "POST", "/delete", |x| Some(format!(r#"{{"filter":{{"i":{x}}}}}"#))),
         ("match", "POST", "/aggregate", |x| {
             Some(format!(r#"{{"pipeline":[{{"$match":{{"a":{x}}}}}]}}"#))
         }),
@@ -322,6 +323,8 @@ fn a_body_takes_no_more_than_the_figure_worked_out_from_its_bytes() {
             let figure = tally.takes(match door {
                 "insert" | "bulk of many" | "bulk of one" => Door::Insert,
                 "vectors bulk" | "vectors of one" | "vectors id" => Door::Vectors,
+                "count" | "delete" => Door::Filter,
+                door if door.starts_with("find ") => Door::Filter,
                 _ => Door::Other,
             });
 
@@ -332,6 +335,12 @@ fn a_body_takes_no_more_than_the_figure_worked_out_from_its_bytes() {
             let peak = (PEAK.load(Ordering::Relaxed) - before) as usize;
             if door == "partial index" {
                 node.send("DELETE", "/indexes/p", String::new());
+            }
+            // Registering the next one would read its filter.
+            if door == "webhook" && status == 200 {
+                let made: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                let path = format!("/webhooks/{}", made["id"].as_str().unwrap());
+                assert_eq!(node.send("DELETE", &path, String::new()).0, 200);
             }
 
             // Refused for what the body asks is measured as well, but not for how it is written.
@@ -376,7 +385,38 @@ fn a_body_takes_no_more_than_the_figure_worked_out_from_its_bytes() {
             }
         }
     }
+    dense(&runtime, &mut over);
     assert!(over.is_empty(), "over {MOST} of the figure: {over:#?}");
+}
+
+/// What each `[1]` of a body of 400 KB takes, which is a body in one form at a time and not in all
+/// of them (ADR-331): only one so long has its operands packed. The figures are what was
+/// measured, and a tenth more.
+fn dense(runtime: &tokio::runtime::Runtime, over: &mut Vec<String>) {
+    const MANY: usize = 100_000;
+    let list = format!("[{}]", vec!["[1]"; MANY].join(","));
+    let node = Node::start(runtime);
+    for (door, path, before, after, most) in [
+        ("find", "/find", r#"{"filter":{"a":{"$in":"#, "}}}", 545),
+        ("insert", "/docs", r#"{"a":"#, "}", 615),
+        ("update", "/update", r#"{"filter":{"_id":"zz"},"update":{"$set":{"a":"#, "}}}", 790),
+        // Over the field that the one before it wrote.
+        ("second", "/update", r#"{"filter":{"_id":"zz"},"update":{"$set":{"a":"#, "}}}", 940),
+    ] {
+        if door == "update" {
+            node.send("POST", "/docs", r#"{"_id":"zz"}"#.into());
+        }
+        let body = format!("{before}{list}{after}");
+        let live = LIVE.load(Ordering::Relaxed);
+        PEAK.store(live, Ordering::Relaxed);
+        let (status, answer) = node.send("POST", path, body);
+        assert!(status == 200, "{door}: {status} {answer}");
+        let each = (PEAK.load(Ordering::Relaxed) - live) as usize / MANY;
+        println!("{door:16} {each} bytes for each [1] of a long list");
+        if each > most {
+            over.push(format!("{door}: {each} bytes for each [1] of a long list, and not {most}"));
+        }
+    }
 }
 
 struct Node<'a> {

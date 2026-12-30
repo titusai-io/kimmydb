@@ -52,6 +52,9 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<SharedState> for
         state: &SharedState,
     ) -> Result<Self, Self::Rejection> {
         if req.extensions().get::<LoggedIn>().is_none() {
+            let mut req = req.map(request_memory::gather);
+            axum::extract::DefaultBodyLimit::max(request_memory::UNKNOWN_BODY_BYTES)
+                .apply(&mut req);
             let axum::Json(value) = axum::Json::<T>::from_request(req, state).await?;
             return Ok(Self(value));
         }

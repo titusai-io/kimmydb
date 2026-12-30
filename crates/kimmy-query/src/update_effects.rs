@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::filter::{self, Filter};
 use crate::path;
-use crate::update::{OpKind, Operation, Target, Update, apply_to_at, has_positional};
+use crate::update::{OpKind, Operand, Operation, Target, Update, apply_to_at, has_positional};
 use crate::update_places::places_of;
 
 /// The plan of one update on an existing document.
@@ -84,18 +84,38 @@ pub fn apply_with_effects(
     doc: &Document,
     now_ms: i64,
 ) -> Result<Plan> {
-    let at = match filter {
-        Some(f) if update.uses_matched_position() => filter::position(f, doc)?,
-        _ => None,
-    };
-    let mut next = update.starts_from(doc);
-    apply_to_at(update, &mut next, now_ms, Target::Existing, at.as_ref())?;
+    let at = position_of(update, filter, doc)?;
+    let mut post_image = update.starts_from(doc);
+    apply_to_at(update, &mut post_image, now_ms, Target::Existing, at.as_ref())?;
+    Ok(match effects_between(update, filter, doc, &post_image)? {
+        Some(effects) => Plan::Effects { effects, post_image },
+        None => Plan::Replace { post_image },
+    })
+}
+
+fn position_of(
+    update: &Update,
+    filter: Option<&Filter>,
+    doc: &Document,
+) -> Result<Option<filter::ArrayPosition>> {
+    match filter {
+        Some(f) if update.uses_matched_position() => filter::position(f, doc),
+        _ => Ok(None),
+    }
+}
+
+/// The effects of `update` on `doc`, of which it has made `next`: [`apply_with_effects`] for a caller
+/// that has the document after the update already. `None` for a replacement.
+pub fn effects_between(
+    update: &Update,
+    filter: Option<&Filter>,
+    doc: &Document,
+    next: &Document,
+) -> Result<Option<Effects>> {
+    let at = position_of(update, filter, doc)?;
     let operations = match update {
-        Update::Replace(_) => return Ok(Plan::Replace { post_image: next }),
-        Update::Pipeline(_) => {
-            let items = pipeline_items(doc, &next)?;
-            return Ok(Plan::Effects { effects: build(items, &next), post_image: next });
-        }
+        Update::Replace(_) => return Ok(None),
+        Update::Pipeline(_) => return Ok(Some(build(pipeline_items(doc, next)?, next))),
         Update::Operators(ops) => ops,
     };
     let places =
@@ -104,10 +124,10 @@ pub fn apply_with_effects(
     let mut hoisted = HashSet::new();
     for (op, places) in operations.iter().zip(&places) {
         places.each(doc, at.as_ref(), &mut |p| {
-            classify(op, p, doc, &next, &mut hoisted, &mut items)
+            classify(op, p, doc, next, &mut hoisted, &mut items)
         })?;
     }
-    Ok(Plan::Effects { effects: build(items, &next), post_image: next })
+    Ok(Some(build(items, next)))
 }
 
 /// The effects of a pipeline update (ADR-265): one `Set` per top-level field the stages changed
@@ -145,6 +165,15 @@ fn value_of(b: &Bson) -> Result<Value> {
     bson_to_value(b).map_err(bad)
 }
 
+/// The value a set wrote at `segs` of `post`: read there, so that one that is kept packed is not
+/// built once more beside it.
+fn operand_of(operand: &Operand, post: &Document, segs: &[&str]) -> Result<Value> {
+    match (operand, get_in(post, segs)) {
+        (Operand::Packed(_), Some(written)) => value_of(written),
+        _ => value_of(&operand.value()),
+    }
+}
+
 /// The value at `segs` through documents only.
 fn get_in<'a>(doc: &'a Document, segs: &[&str]) -> Option<&'a Bson> {
     let (last, parents) = segs.split_last()?;
@@ -171,12 +200,53 @@ fn outermost_array(doc: &Document, segs: &[&str]) -> Option<usize> {
     None
 }
 
+/// Whether both are the same value of a merge state. Neither is made whole for it: a long list
+/// would be there twice more. What a merge state cannot hold is refused wherever it stands.
 fn same(before: Option<&Bson>, after: Option<&Bson>) -> Result<bool> {
-    Ok(match (before, after) {
-        (None, None) => true,
-        (Some(b), Some(a)) => value_of(b)? == value_of(a)?,
-        _ => false,
-    })
+    match (before, after) {
+        (None, None) => Ok(true),
+        (Some(b), Some(a)) => {
+            check_held(b)?;
+            check_held(a)?;
+            equal(b, a)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether a merge state can hold `value`, as [`value_of`] says it.
+fn check_held(value: &Bson) -> Result<()> {
+    match value {
+        Bson::Array(items) => items.iter().try_for_each(check_held),
+        Bson::Document(fields) => fields.iter().try_for_each(|(_, value)| check_held(value)),
+        Bson::String(_) => Ok(()),
+        plain => value_of(plain).map(drop),
+    }
+}
+
+fn equal(b: &Bson, a: &Bson) -> Result<bool> {
+    match (b, a) {
+        (Bson::String(b), Bson::String(a)) => return Ok(b == a),
+        (Bson::Array(b), Bson::Array(a)) if b.len() == a.len() => {
+            for (b, a) in b.iter().zip(a) {
+                if !equal(b, a)? {
+                    return Ok(false);
+                }
+            }
+        }
+        (Bson::Document(b), Bson::Document(a)) if b.len() == a.len() => {
+            for ((b_name, b), (a_name, a)) in b.iter().zip(a) {
+                if b_name != a_name || !equal(b, a)? {
+                    return Ok(false);
+                }
+            }
+        }
+        (Bson::Array(_) | Bson::Document(_), _) | (_, Bson::Array(_) | Bson::Document(_)) => {
+            return Ok(false);
+        }
+        (b, a) => return Ok(value_of(b)? == value_of(a)?),
+    }
+    Ok(true)
 }
 
 /// The write that takes `segs` from its stored value to its value in `next`, as a leaf, or as the
@@ -463,9 +533,11 @@ fn creation_of(
     };
     match &op.kind {
         OpKind::SetOnInsert(v) if !crosses(&segs) => {
-            fx.set_on_insert.push((to_path(&segs)?, value_of(v)?));
+            fx.set_on_insert.push((to_path(&segs)?, operand_of(v, post, &segs)?));
         }
-        OpKind::Set(v) if !crosses(&segs) => fx.set.push((to_path(&segs)?, value_of(v)?)),
+        OpKind::Set(v) if !crosses(&segs) => {
+            fx.set.push((to_path(&segs)?, operand_of(v, post, &segs)?));
+        }
         OpKind::Unset if !crosses(&segs) => fx.set.push((to_path(&segs)?, Value::Unset)),
         // Amendment 7: an `$inc` on a path the filter wrote is the engine's post-image value at
         // that path, as a creation-tagged `$setOnInsert`: no slot, nothing silent when an

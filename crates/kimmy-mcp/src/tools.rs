@@ -671,7 +671,7 @@ impl KimmyMcp {
                     &auth,
                     &args.database,
                     &args.collection,
-                    &args.pipeline,
+                    args.pipeline,
                 ),
             );
         }
@@ -680,7 +680,7 @@ impl KimmyMcp {
             &auth,
             &args.database,
             &args.collection,
-            &args.pipeline,
+            args.pipeline,
             written,
         )
         .await;
@@ -809,12 +809,12 @@ impl KimmyMcp {
         };
         render(
             &self.state,
-            exec::update(
+            exec::update_owned(
                 &self.state,
                 &auth,
                 &args.database,
                 &args.collection,
-                &args.update,
+                args.update,
                 params,
             ),
         )

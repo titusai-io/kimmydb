@@ -142,7 +142,7 @@ re-authenticates on a short TTL is never throttled for succeeding. Tunable under
 
 **Authenticated requests carry three limits** ([ADR-099](decisions.md)), each
 defaulting to what the server always did: a body ceiling
-(`server.max_body_bytes`, 2 MiB; over it `413 payload_too_large`), a deadline
+(`server.max_body_bytes`, 2 MiB, and 64 KiB for a login; over it `413 payload_too_large`), a deadline
 for a request still waiting on its body or on an embedding provider
 (`server.request_timeout_secs`, 30 s; past it `503 timeout`, which also ends an aggregation or a read scan that has not finished, [ADR-266](decisions.md)), and — off unless
 an operator sets it — a per-principal request budget

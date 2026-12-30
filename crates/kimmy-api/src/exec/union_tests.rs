@@ -278,7 +278,7 @@ fn a_union_with_is_planned_and_listed_by_explain() {
         &root(),
         "app",
         "orders",
-        &json!([{"$unionWith": {"coll": "archive", "pipeline": [{"$match": {"n": 1}}]}}]),
+        json!([{"$unionWith": {"coll": "archive", "pipeline": [{"$match": {"n": 1}}]}}]),
     )
     .unwrap();
     let stage = &out["explain"]["stages"][0];

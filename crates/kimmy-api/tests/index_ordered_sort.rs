@@ -835,7 +835,7 @@ async fn post_id_sort_keys_fall_back_and_preserve_parallel_array_refusal() {
         &auth,
         "app",
         "post_id_idx",
-        &json!([{ "$sort": sort_after_id }]),
+        json!([{ "$sort": sort_after_id }]),
     )
     .unwrap();
     assert!(exp["explain"]["source"].get("sortByIndex").is_none());

@@ -68,7 +68,7 @@ impl ModifySpec for SetOne {
         next.insert("one", self.0);
         Ok(Some(next))
     }
-    fn effects(&self, _: &Document) -> Option<Result<Effects, String>> {
+    fn effects(&self, _: &Document, _: &Document) -> Option<Result<Effects, String>> {
         let mut effects = Effects::new();
         effects.set(Path::flat("one").unwrap(), Value::Int32(self.0));
         Some(Ok(effects))

@@ -62,7 +62,9 @@ pub enum Door {
     Insert,
     /// Vectors that the client made: their numbers are read as the 32-bit floats they are stored as.
     Vectors,
-    /// Everything else: a filter, an update, a pipeline, a call of a tool.
+    /// A filter, with the order and the fields that a read asks for.
+    Filter,
+    /// Everything else: an update, a pipeline, a call of a tool.
     Other,
 }
 
@@ -75,6 +77,11 @@ impl Door {
                 "/v1/db/{db}/coll/{coll}/docs/{id}/vectors"
                 | "/v1/db/{db}/coll/{coll}/vectors/bulk",
             ) => Self::Vectors,
+            Some(
+                "/v1/db/{db}/coll/{coll}/find"
+                | "/v1/db/{db}/coll/{coll}/count"
+                | "/v1/db/{db}/coll/{coll}/delete",
+            ) => Self::Filter,
             _ => Self::Other,
         }
     }
@@ -87,7 +94,7 @@ impl Door {
         match self {
             Self::Insert => Each {
                 byte: 10,
-                array: 250,
+                array: 150,
                 document: 500,
                 field: 350,
                 item: 215,
@@ -97,14 +104,23 @@ impl Door {
             Self::Vectors => {
                 Each { byte: 3, array: 480, document: 680, field: 750, item: 340, dot: 0, level: 0 }
             }
+            Self::Filter => Each {
+                byte: 11,
+                array: 860,
+                document: 2_620,
+                field: 2_030,
+                item: 960,
+                dot: 10,
+                level: 110,
+            },
             Self::Other => Each {
-                byte: 20,
-                array: 1_700,
-                document: 2_400,
-                field: 4_000,
-                item: 1_450,
-                dot: 100,
-                level: 3_100,
+                byte: 19,
+                array: 1_530,
+                document: 2_040,
+                field: 3_750,
+                item: 1_340,
+                dot: 95,
+                level: 3_080,
             },
         }
     }
@@ -113,7 +129,7 @@ impl Door {
 /// What a new document takes beside [`Door::Insert`] while it is written. The documents of a bulk
 /// insert are written one after the other, so it is counted for the largest of them.
 const WRITTEN: Each =
-    Each { byte: 0, array: 430, document: 200, field: 710, item: 325, dot: 0, level: 0 };
+    Each { byte: 0, array: 270, document: 200, field: 710, item: 325, dot: 0, level: 0 };
 
 /// What each document of a bulk insert takes beside what is in it: its `_id`, its entries in the
 /// collection and the oplog, and its part of the answer.
@@ -122,7 +138,7 @@ const LISTED_BYTES: usize = 1_700;
 /// What a read still has of its body when it goes through the documents: the query that was made of
 /// it, and at some doors the JSON as well. Measured as [`Door::each`] is.
 const KEPT_BY_A_READ: Each =
-    Each { byte: 5, array: 620, document: 1_250, field: 920, item: 500, dot: 135, level: 0 };
+    Each { byte: 5, array: 480, document: 880, field: 660, item: 320, dot: 125, level: 10 };
 
 /// Bytes of memory for each thing in a body.
 #[derive(Clone, Copy)]
@@ -385,7 +401,7 @@ impl Tally {
                 let largest = self.written.max(self.all.since(self.before).take(WRITTEN));
                 largest.saturating_add((self.ended + 1).saturating_mul(LISTED_BYTES))
             }
-            Door::Vectors | Door::Other => 0,
+            Door::Vectors | Door::Filter | Door::Other => 0,
         };
         self.all.take(door.each()).saturating_add(written)
     }
@@ -428,7 +444,7 @@ impl Account {
         let now = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_many_owned(units(bytes)).ok();
         let other = match door {
             Door::Insert | Door::Vectors => None,
-            Door::Other => Some(now(&self.others)?),
+            Door::Filter | Door::Other => Some(now(&self.others)?),
         };
         Some(Held { whole: now(&self.shares)?, other, keeps: u32::MAX })
     }
@@ -453,7 +469,7 @@ impl Account {
         let turn = async {
             let (share, other) = match door {
                 Door::Insert | Door::Vectors => (share(self.whole), None),
-                Door::Other => {
+                Door::Filter | Door::Other => {
                     let share = share(Self::for_others(self.whole));
                     (share, Some(Arc::clone(&self.others).acquire_many_owned(share).await?))
                 }
@@ -721,8 +737,71 @@ pub fn weigh(
         refused: None,
         turn: None,
         ended: false,
+        came: Gathered::default(),
+        most,
     };
     (Body::new(weighed), share)
+}
+
+/// The most that a request may send whose caller has not shown who it is: a login, which is a name
+/// and a password. It takes nothing from the account, so it must not be able to take much.
+pub const UNKNOWN_BODY_BYTES: usize = 64 * 1024;
+
+/// What has come of a body, in one buffer. A body can come in as many pieces as it has bytes, in
+/// chunks of one byte or from a client that sends them one by one, and a list of its pieces took
+/// forty times its length.
+#[derive(Debug, Default)]
+struct Gathered {
+    /// The first piece, which is all of most bodies and is not copied.
+    first: Bytes,
+    /// All of them, where there are more.
+    all: Vec<u8>,
+}
+
+impl Gathered {
+    fn len(&self) -> usize {
+        self.first.len() + self.all.len()
+    }
+
+    /// Add `piece`. `whole` is what the body has at most, if it says so.
+    fn add(&mut self, piece: Bytes, whole: Option<usize>) {
+        if self.len() == 0 {
+            self.first = piece;
+            return;
+        }
+        if self.all.is_empty() {
+            self.all.reserve_exact(whole.unwrap_or(0).max(self.first.len() + piece.len()));
+            self.all.extend_from_slice(&std::mem::take(&mut self.first));
+        }
+        self.all.extend_from_slice(&piece);
+    }
+
+    fn take(&mut self) -> Bytes {
+        let Self { first, all } = std::mem::take(self);
+        if all.is_empty() { first } else { all.into() }
+    }
+}
+
+/// `body` in one piece, for a request that takes nothing from the account. No more is read of it than
+/// tells that it is longer than [`UNKNOWN_BODY_BYTES`], which its caller refuses.
+pub fn gather(mut body: Body) -> Body {
+    let mut came = Gathered::default();
+    Body::from_stream(futures::stream::once(std::future::poll_fn(move |cx| {
+        loop {
+            match ready!(Pin::new(&mut body).poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    if let Ok(piece) = frame.into_data() {
+                        came.add(piece, None);
+                    }
+                    if came.len() > UNKNOWN_BODY_BYTES {
+                        return Poll::Ready(Ok(came.take()));
+                    }
+                }
+                Some(Err(error)) => return Poll::Ready(Err(error)),
+                None => return Poll::Ready(Ok(came.take())),
+            }
+        }
+    })))
 }
 
 type Turn = Pin<Box<dyn Future<Output = Result<Held, ApiError>> + Send>>;
@@ -777,6 +856,10 @@ struct WeighedBody {
     /// The wait for the share, once the body is complete.
     turn: Option<Turn>,
     ended: bool,
+    /// What has come of it, which goes on when the body is let in.
+    came: Gathered,
+    /// The most bytes it may have. The layer that refuses a longer one sees only what goes on.
+    most: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -784,7 +867,7 @@ struct WeighedBody {
 struct NotLetIn;
 
 impl WeighedBody {
-    /// The end of the body, which is an error for who reads it where it was not let in.
+    /// The end of the body: all of it, or an error for who reads it where it was not let in.
     fn end(
         &mut self,
         outcome: Result<Held, ApiError>,
@@ -793,7 +876,13 @@ impl WeighedBody {
         (self.place, self.room) = (None, None);
         let let_in = outcome.is_ok();
         self.share.put(outcome);
-        (!let_in).then(|| Err(axum::Error::new(NotLetIn)))
+        if let_in { self.all() } else { Some(Err(axum::Error::new(NotLetIn))) }
+    }
+
+    /// All that has come, unless that is nothing.
+    fn all(&mut self) -> Option<Result<Frame<Bytes>, axum::Error>> {
+        let all = self.came.take();
+        (!all.is_empty()).then(|| Ok(Frame::data(all)))
     }
 }
 
@@ -843,17 +932,29 @@ impl HttpBody for WeighedBody {
                 }
                 return Poll::Ready(this.end(Err(refusal)));
             }
-            if let Some(Ok(frame)) = &frame {
-                frame.data_ref().into_iter().for_each(|data| this.tally.count(data));
+            if let Some(Err(error)) = frame {
+                return Poll::Ready(Some(Err(error)));
+            }
+            let more = frame.is_some();
+            if let Some(Ok(piece)) = frame.map(|frame| frame.map(|frame| frame.into_data())) {
+                let Ok(piece) = piece else { continue };
+                this.tally.count(&piece);
+                let whole = HttpBody::size_hint(&this.inner).upper();
+                let whole = whole.map(|rest| usize::try_from(rest).unwrap_or(usize::MAX));
+                let whole = whole.map(|rest| (this.came.len() + piece.len()).saturating_add(rest));
+                this.came.add(piece, whole.map(|whole| whole.min(this.most)));
+                if this.came.len() > this.most {
+                    return Poll::Ready(this.all());
+                }
             }
             let takes = this.tally.takes(this.door);
             this.heavy |= takes >= LIGHT_BYTES;
-            if frame.is_some() {
-                return Poll::Ready(frame);
+            if more {
+                continue;
             }
             if takes < LIGHT_BYTES {
                 this.ended = true;
-                return Poll::Ready(None);
+                return Poll::Ready(this.all());
             }
             // It may be shorter than it might have been.
             if let Some(room) = &mut this.room {
@@ -874,7 +975,13 @@ impl HttpBody for WeighedBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let (rest, came) = (self.inner.size_hint(), self.came.len() as u64);
+        let mut all = SizeHint::new();
+        all.set_lower(rest.lower().saturating_add(came));
+        if let Some(most) = rest.upper() {
+            all.set_upper(most.saturating_add(came));
+        }
+        all
     }
 }
 
@@ -919,6 +1026,8 @@ pub(crate) struct LoggedIn;
 
 #[cfg(test)]
 mod tests {
+    use http_body_util::BodyExt;
+
     use super::*;
 
     fn tally(text: &str) -> Tally {
@@ -1221,6 +1330,43 @@ mod tests {
         assert!(share.refusal().is_none());
         drop((read, share));
         assert_eq!(memory.held(), 0);
+    }
+
+    /// `text` in pieces of one byte.
+    fn one_by_one(text: &str) -> Body {
+        let bytes: Vec<_> = text.bytes().map(|b| Ok::<_, axum::Error>(vec![b])).collect();
+        Body::from_stream(futures::stream::iter(bytes))
+    }
+
+    /// Of a body in pieces of one byte the list of its pieces took forty times its length.
+    #[tokio::test]
+    async fn a_body_goes_on_in_one_piece_however_it_came() {
+        let memory = account(100_000);
+        for (body, text) in [heavy(20_000), heavy(40)] {
+            for body in [body, one_by_one(&text)] {
+                let (mut body, _share) = weigh(&memory, Door::Insert, HERE, body, None, MOST);
+                let piece = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(piece, text.as_bytes());
+                assert!(body.frame().await.is_none());
+            }
+        }
+        // What comes in one piece is not copied.
+        let whole = Bytes::from(heavy(20_000).1);
+        let body = Body::from(whole.clone());
+        let (mut body, _share) = weigh(&memory, Door::Insert, HERE, body, None, MOST);
+        let piece = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!((piece.as_ptr(), piece.len()), (whole.as_ptr(), whole.len()));
+    }
+
+    /// The limit of a body's length is a layer over this one, and sees what goes on.
+    #[tokio::test]
+    async fn a_body_in_small_pieces_is_not_longer_than_others() {
+        let memory = account(100_000);
+        let (body, share) =
+            weigh(&memory, Door::Insert, HERE, one_by_one(&heavy(8_000).1), None, 2_000);
+        let refused = axum::body::to_bytes(body, 2_000).await.unwrap_err();
+        assert!(refused.to_string().contains("length limit"), "{refused}");
+        assert!(share.refusal().is_none());
     }
 
     #[tokio::test(start_paused = true)]

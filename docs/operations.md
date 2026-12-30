@@ -518,7 +518,7 @@ what a member can send is met first. Longer names and deeper paths make a field 
 ### Memory of the bodies of requests
 
 A body is limited in its bytes (`server.max_body_bytes`, 2 MiB), but JSON is far smaller than what is made of it. A body of
-1.9 MB can take 500 MB as a filter and more as an update, if it is nothing but very small values. So **all requests together may
+1.9 MB can take 240 MB as a filter and more as an update, if it is nothing but very small values. So **all requests together may
 take a quarter of the memory that the store leaves for their bodies**
 ([ADR-319](decisions.md#adr-319--the-bodies-of-requests-do-not-end-a-member)). What a body will take is worked out from its bytes
 before it is parsed. The request takes that from the account and gives it back when it has been answered. One that finds
@@ -550,10 +550,10 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
 - `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that
   were refused. A rise in it is more large bodies at one time than the member has memory for. Send smaller ones, or fewer at once, or give the
   member more memory.
-- **One request alone can still take more than a small member has left.** A body of 1.9 MB of nothing but lists of one number takes
-  some 450 MB as a filter and 600 MB as an update. A member of 1 GiB under load with its page cache full has about as much left, and
-  one such filter ended it in a test, as it did before this change. In proportion to its bytes a body takes less, so
-  `server.max_body_bytes` at 1 MiB halves that on such a member.
+- **One request alone still takes much, if its body is nothing but very small values.** A body of 1.9 MB of nothing but
+  lists of one number takes some 240 MB as a filter and 370 MB as an update. A member of 1 GiB with its page cache full has room for one of them
+  at a time, and they wait for each other.
+  In proportion to its bytes a body takes less, so `server.max_body_bytes` at 1 MiB halves that.
 
 ### Memory of the filters that are kept
 

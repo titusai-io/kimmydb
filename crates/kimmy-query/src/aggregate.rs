@@ -3007,6 +3007,10 @@ impl Writing {
 /// a missing value before the last segment is replaced by a new document that holds the rest of
 /// the path, so a scalar element of an array becomes one.
 pub(crate) fn write_stage_path(doc: &mut Document, name: &str, value: Bson) {
+    if !name.contains('.') {
+        doc.insert(name, value);
+        return;
+    }
     let segments: Vec<&str> = name.split('.').collect();
     write_in_document(doc, &segments, Some(&value));
 }

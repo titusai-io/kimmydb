@@ -585,6 +585,13 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: |
+            The body is over 64 KiB, which is the most for a caller that has not
+            shown who it is, or over `server.max_body_bytes` if that is less.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/WrongShape" }
         "429":
           $ref: "#/components/responses/RateLimited"

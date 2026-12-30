@@ -59,7 +59,12 @@ pub fn bson_to_value(b: &Bson) -> Result<Value, InvalidValue> {
             options: String::from(r.options.clone()),
         },
         Bson::Array(items) => {
-            Value::Array(items.iter().map(bson_to_value).collect::<Result<_, _>>()?)
+            // At its length: collected into a `Result` a list has room for four values at least.
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(bson_to_value(item)?);
+            }
+            Value::Array(values)
         }
         Bson::Document(d) => document_to_value(d)?,
         // the unsupported types returned above
@@ -123,7 +128,11 @@ pub fn value_to_bson(v: &Value) -> Result<Bson, InvalidValue> {
             })
         }
         Value::Array(items) => {
-            Bson::Array(items.iter().map(value_to_bson).collect::<Result<Vec<_>, _>>()?)
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(value_to_bson(item)?);
+            }
+            Bson::Array(values)
         }
         Value::Document(fields) => Bson::Document(fields_to_document(fields)?),
         Value::Map | Value::ImplicitMap => Bson::Document(Document::new()),
@@ -195,8 +204,8 @@ fn put_name(kind: u8, name: &str, out: &mut Vec<u8>) {
 }
 
 /// One element: the bytes that the encoder of [`value_to_bson`]'s value writes. A name is a
-/// segment of a path, which holds no NUL byte. The plain values are written here, and what has
-/// more to it is left to that encoder.
+/// segment of a path, which holds no NUL byte. The plain values, lists and documents are written
+/// here, without the BSON value between, and what has more to it is left to that encoder.
 pub(super) fn put_element(name: &str, v: &Value, out: &mut Vec<u8>) -> Result<(), InvalidValue> {
     let mut plain = |kind: u8, bytes: &[u8]| {
         put_name(kind, name, out);
@@ -217,9 +226,30 @@ pub(super) fn put_element(name: &str, v: &Value, out: &mut Vec<u8>) -> Result<()
         Value::Int32(n) => plain(0x10, &n.to_le_bytes()),
         Value::Int64(n) => plain(0x12, &n.to_le_bytes()),
         Value::Decimal128(b) => plain(0x13, b),
+        Value::Array(items) => {
+            put_name(0x04, name, out);
+            let start = begin_document(out);
+            for (at, item) in items.iter().enumerate() {
+                put_element(&at.to_string(), item, out)?;
+            }
+            end_document(start, out);
+        }
+        Value::Document(fields) => {
+            put_name(0x03, name, out);
+            let start = begin_document(out);
+            let mut names = std::collections::HashSet::with_capacity(fields.len());
+            for (name, v) in fields {
+                if !names.insert(name.as_str()) {
+                    return Err(InvalidValue::BadFieldName);
+                }
+                if name.contains('\0') {
+                    return Err(InvalidValue::NoBsonForm("a value BSON cannot encode"));
+                }
+                put_element(name, v, out)?;
+            }
+            end_document(start, out);
+        }
         Value::Unset
-        | Value::Array(_)
-        | Value::Document(_)
         | Value::Map
         | Value::ImplicitMap
         | Value::Binary { .. }
@@ -262,8 +292,18 @@ mod tests {
         end_document(start, &mut out);
         assert_eq!(out, bson::serialize_to_vec(&doc! { "in": { "x": false } }).unwrap());
 
-        let nothing = put_element("x", &Value::Unset, &mut Vec::new());
-        assert_eq!(nothing, Err(InvalidValue::NoBsonForm("unset")));
+        // what has no form is refused as its BSON value is, at any depth
+        let one = |name: &str, v| Value::Document(vec![(name.into(), v)]);
+        let twice = vec![("a".to_string(), Value::Null), ("a".to_string(), Value::Null)];
+        for bad in [Value::Unset, Value::Document(twice)] {
+            let why = value_to_bson(&bad).unwrap_err();
+            for nested in [bad.clone(), Value::Array(vec![Value::Null, one("b", bad)])] {
+                assert_eq!(put_element("x", &nested, &mut Vec::new()), Err(why.clone()));
+            }
+        }
+        let cut = one("a\0b", Value::Null);
+        assert!(bson::serialize_to_vec(&doc! { "x": value_to_bson(&cut).unwrap() }).is_err());
+        assert!(put_element("x", &cut, &mut Vec::new()).is_err());
     }
     use bson::{doc, oid::ObjectId};
 

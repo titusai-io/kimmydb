@@ -65,7 +65,8 @@ fn document_of(raw: &bson::RawDocument) -> Result<bson::Document, bson::error::E
     Ok(document)
 }
 
-fn value_of(raw: bson::RawBsonRef<'_>) -> Result<bson::Bson, bson::error::Error> {
+/// A value read as a [`bson::Bson`], its lists at the length they have.
+pub fn value_of(raw: bson::RawBsonRef<'_>) -> Result<bson::Bson, bson::error::Error> {
     use bson::{Bson, RawBsonRef};
     Ok(match raw {
         // The types nearly every field has come first and by themselves: through `Bson::try_from` they take longer.
@@ -79,7 +80,21 @@ fn value_of(raw: bson::RawBsonRef<'_>) -> Result<bson::Bson, bson::error::Error>
         RawBsonRef::Null => Bson::Null,
         RawBsonRef::Document(document) => Bson::Document(document_of(document)?),
         RawBsonRef::Array(values) => {
-            Bson::Array(values.into_iter().map(|value| value_of(value?)).collect::<Result<_, _>>()?)
+            // One of one value has no room for more. A vector that grows begins with room for four,
+            // which for a list of such lists is most of what it takes.
+            let mut values = values.into_iter().map(|value| value_of(value?));
+            let Some(first) = values.next().transpose()? else {
+                return Ok(Bson::Array(Vec::new()));
+            };
+            let Some(second) = values.next().transpose()? else {
+                return Ok(Bson::Array(vec![first]));
+            };
+            let mut all = Vec::with_capacity(4);
+            all.extend([first, second]);
+            for value in values {
+                all.push(value?);
+            }
+            Bson::Array(all)
         }
         RawBsonRef::JavaScriptCodeWithScope(code) => {
             Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {

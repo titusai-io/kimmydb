@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use kimmy_api::request_memory::Door;
+use kimmy_api::request_memory::{Door, UNKNOWN_BODY_BYTES};
 use kimmy_auth::{Grant, Principal, TokenIssuer, UserStore};
 use kimmy_storage::Engine;
 use serde_json::Value;
@@ -106,6 +106,23 @@ fn heavy_requests() -> [(&'static str, String); 4] {
         ("/mcp", call("insert", &format!(r#""document":{{"a":{list}}}"#))),
         ("/mcp", call("find", &format!(r#""filter":{{"a":{list}}}"#))),
     ]
+}
+
+/// Who has not logged in takes nothing from the account, and a login is short.
+#[tokio::test]
+async fn a_login_is_read_in_any_pieces_and_is_short() {
+    let node = Node::start().await;
+    let in_pieces = |text: &str| Body::new(OneByOne(text.as_bytes().to_vec().into()));
+    let login = r#"{"user":"root","password":"a-long-password"}"#;
+    let answer = node.send_body("/v1/auth/login", in_pieces(login), false).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+
+    let long = format!("{}{login}", " ".repeat(UNKNOWN_BODY_BYTES));
+    for body in [in_pieces(&long), Body::from(long.clone())] {
+        let answer = node.send_body("/v1/auth/login", body, false).await;
+        assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", answer.body);
+        assert!(answer.body.contains("payload_too_large"), "{}", answer.body);
+    }
 }
 
 /// The time is paused, so a wait takes none; a request that had to wait is refused after nine tenths
@@ -237,6 +254,22 @@ async fn a_read_gives_back_what_it_needs_no_more_over_rest_and_over_mcp() {
         assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
         assert!(!answer.body.contains(r#""isError":true"#), "{path}: {}", answer.body);
         assert_eq!(node.held(), 0, "{path}");
+    }
+}
+
+/// A body that comes one byte at a time, and does not say how long it is.
+struct OneByOne(axum::body::Bytes);
+
+impl http_body::Body for OneByOne {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let more = !self.0.is_empty();
+        std::task::Poll::Ready(more.then(|| Ok(http_body::Frame::data(self.0.split_to(1)))))
     }
 }
 

@@ -34,7 +34,7 @@ pub fn aggregate_explain(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl exec::PipelineJson,
 ) -> Result<Value, ApiError> {
     aggregate_explain_with_limits(state, auth, db, coll, pipeline, state.aggregate_limits())
 }
@@ -45,7 +45,7 @@ pub fn aggregate_explain_with_limits(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl exec::PipelineJson,
     limits: aggregate::Limits,
 ) -> Result<Value, ApiError> {
     let _span = exec::op_span("aggregate_explain", db, Some(coll)).entered();
@@ -140,7 +140,7 @@ pub fn database_explain(
     state: &SharedState,
     auth: &Auth,
     db: &str,
-    pipeline: &Value,
+    pipeline: impl exec::PipelineJson,
 ) -> Result<Value, ApiError> {
     let _span = exec::op_span("aggregate_explain", db, None).entered();
     kimmy_core::Error::validate_name(db)?;

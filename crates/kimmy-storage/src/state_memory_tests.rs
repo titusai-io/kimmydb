@@ -52,7 +52,7 @@ impl ModifySpec for One {
     fn changes_a_copy(&self) -> bool {
         !matches!(self, Self::Remove)
     }
-    fn effects(&self, _: &Document) -> Option<std::result::Result<Effects, String>> {
+    fn effects(&self, _: &Document, _: &Document) -> Option<std::result::Result<Effects, String>> {
         let mut effects = Effects::new();
         match self {
             Self::Set(name) => {
@@ -407,8 +407,12 @@ impl ModifySpec for Looks<'_> {
     fn changes_a_copy(&self) -> bool {
         self.0.changes_a_copy()
     }
-    fn effects(&self, doc: &Document) -> Option<std::result::Result<Effects, String>> {
-        self.0.effects(doc)
+    fn effects(
+        &self,
+        doc: &Document,
+        next: &Document,
+    ) -> Option<std::result::Result<Effects, String>> {
+        self.0.effects(doc, next)
     }
     fn upsert(&self) -> Option<std::result::Result<Document, String>> {
         None

@@ -34788,7 +34788,7 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 
 ## ADR-319 — The bodies of requests do not end a member
 
-**Status:** accepted, for 0.76.0. Adds to the body limit of [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit), which stays as it is. Nothing changes in the store or the protocol.
+**Status:** accepted, for 0.76.0. [ADR-331](#adr-331--a-body-is-in-memory-in-one-form-at-a-time) lowers the figures and adds a set of them for filters. Adds to the body limit of [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit), which stays as it is. Nothing changes in the store or the protocol.
 
 **The problem.** A body is limited in its bytes, 2 MiB unless an operator sets another figure, but JSON is far smaller than what is made of it. `[1],` is four bytes. As part of a filter it is a value with a vector of its own, once as JSON, once as BSON and again in the query and its plan. So a body of 1.9 MB with 480,000 lists of one number took 660 MB as the filter of a `find` and 300 MB as an insert. Four of them at one time ended a member of 2 GB, and a user who may only read could send them. The limits of the work of a request ([ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat), [ADR-315](#adr-315--memory-bounds-an-aggregation-and-no-number-of-documents)) begin after the body has been parsed.
 
@@ -35381,3 +35381,52 @@ Neither was taken. A client that loads large bodies by the hundred over a slow l
 - The dispatcher still parses every filter in each of its passes, the kept ones too, as it did before. One of 1.9 MB takes almost half a processor for that, also while nothing is written.
 - The list of the webhooks of a collection still has all their filters in memory at once. For the four above that is 570 MB more. No such filter can be registered now, so this is only for those of an earlier release: remove them by their ids.
 - What a stream of a client that does not read has in memory is not in this count.
+
+---
+
+## ADR-331 — A body is in memory in one form at a time
+
+**Status:** accepted, for 0.77.0. Changes the figures of [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) and not how it works. The answers, the messages and the limits of a request are the same as before. Nothing changes in the store or the protocol.
+
+**The problem.** ADR-319 bounds what many bodies take together, but one alone runs whatever it takes. 1.9 MB of `[1]` took 520 MB as a filter, 980 MB as an update and 1.3 GB in the pipeline of an update. That is 1.1 to 2.7 KB for an element of four bytes, and it ended a member of 1 GiB that had its page cache full. The bytes were in copies: the body, the JSON made of it, a copy of the part of it that is the filter, the BSON, and what the filter or the update keeps, all at one time. An update was worked out twice, once to write it and once to say what it had done. And before all that, a body in chunks of one byte was kept as a list of its chunks: 32 of 2 MB took 1.4 GB.
+
+**Decision.**
+
+1. **Each form is made from the one before it, which goes as it is used.** The JSON of a filter, an update or a pipeline is handed over and not lent, so a list is freed while the next form of it is made. This is one rule for REST and for the tools of MCP. Only an error that quotes its input keeps that piece.
+2. **A list has room for what it holds.** Lists of one value had room for four, once in each form.
+3. **A long operand of an update is kept as its bytes.** From 256 KiB on, the value of a `$set` and of the other operators is BSON as it is stored, a tenth of what the values take, and it is read once where it is written. So the update and the document that it makes are not in memory side by side.
+4. **An update is worked out once.** What it has done to the merge state is read from the document before and the one after it.
+5. **The pieces of a body are joined as they come**, in one buffer that has the length that the request states, or grows with what has come. This is done before the body has its share of the account, so the account sees what is there.
+6. **A login has 64 KiB.** One who is not logged in takes nothing from the account, so the body must not be able to take much. A longer one is answered `413`, as one over `server.max_body_bytes` is. A name and a password have a few hundred bytes, and a token of another provider comes in a header. A password has no greatest length, so one of more than 64,000 characters could be used before and cannot now.
+7. **The figures of ADR-319 are what a body takes now, and a filter has its own.** A list of one number in a `find` counts for 1.8 KB and not 3.2, and what a read keeps of it for 0.8 and not 1.1. So more requests run beside each other. A set for `find`, `count` and `delete` is worth it, because they are the most frequent and take half of what a pipeline does. The test of ADR-319 measures all of them as before.
+
+**Measured**, 1.9 MB of `[1]`, what the request allocates at its peak:
+
+| Door | Before | Now |
+|---|---:|---:|
+| `find` | 517 MB | 237 MB |
+| insert | 425 MB | 265 MB |
+| update with `$set` | 980 MB | 370 MB |
+| update with a pipeline | 1,293 MB | 606 MB |
+| `$project` with it as a constant | 958 MB | 496 MB |
+
+The process of a member with a memory limit of 1 GiB, no swap and 200,000 documents of 1.8 KB, one run each. The most memory, with 330 to 480 MB before the first request:
+
+| | Before | Now |
+|---|---:|---:|
+| Three `find` with 1.9 MB of `[1]`, one after the other | ended in one run, 941 MB in another | 596 MB |
+| Three updates with it | ended | 627 MB |
+| 32 `find` at one time | not measured | 734 MB, 30 answered and 2 refused after 27 s |
+| 32 updates at one time | not measured | 811 MB |
+| 32 bodies of 2 MB in chunks of one byte, without the documents | ended | 301 MB, all answered |
+
+The updates are answered `413 document_too_large` before and after, because the document that they make is over what [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member) lets one write take on this member. @@SPEED@@
+
+**Alternatives rejected.**
+- *To refuse a body whose figure is more than the member has.* Such a body is within every documented limit, the client can do nothing about it, and on a member with memory to spare it works today.
+- *To parse from the bytes into the query, with no JSON between.* That is a second parser for every operator, with error texts of its own. The JSON is half of what is left, and may be a later step.
+- *Packed operands of any size.* A short one is read more often than it is worth packing.
+
+**Costs.**
+- An error in a filter or an update is found after its JSON has been handed over, so each place that quotes its input has to take that part before.
+- The densest body still takes a hundred times its bytes. Beside a full page cache a member of 1 GiB has room for one of them, and the account sees to it that it is one.

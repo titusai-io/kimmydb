@@ -1325,13 +1325,13 @@ async fn aggregate_docs(
     JsonBody(body): JsonBody<AggregateRequest>,
 ) -> Result<Response, ApiError> {
     if body.explain {
-        let plan = crate::explain::aggregate_explain(&state, &auth, &db, &coll, &body.pipeline)?;
+        let plan = crate::explain::aggregate_explain(&state, &auth, &db, &coll, body.pipeline)?;
         return Ok(Json(plan).into_response());
     }
     // The answer's bytes stay charged to the node's pool until the body has been sent
     // (ADR-269): the lease rides in the response body. The answer is written once, as the body
     // itself, and counted as it was written.
-    let (answer, hold) = exec::aggregate_held(&state, &auth, &db, &coll, &body.pipeline).await?;
+    let (answer, hold) = exec::aggregate_held(&state, &auth, &db, &coll, body.pipeline).await?;
     aggregate_response(answer, hold)
 }
 
@@ -1343,10 +1343,10 @@ async fn aggregate_database(
     JsonBody(body): JsonBody<AggregateRequest>,
 ) -> Result<Response, ApiError> {
     if body.explain {
-        let plan = crate::explain::database_explain(&state, &auth, &db, &body.pipeline)?;
+        let plan = crate::explain::database_explain(&state, &auth, &db, body.pipeline)?;
         return Ok(Json(plan).into_response());
     }
-    let (answer, hold) = exec::aggregate_database_held(&state, &auth, &db, &body.pipeline).await?;
+    let (answer, hold) = exec::aggregate_database_held(&state, &auth, &db, body.pipeline).await?;
     aggregate_response(answer, hold)
 }
 
@@ -1556,7 +1556,7 @@ async fn update_docs(
         if_stamp: body.if_stamp,
         array_filters: body.array_filters,
     };
-    Ok(Json(exec::update(&state, &auth, &db, &coll, &body.update, params)?))
+    Ok(Json(exec::update_owned(&state, &auth, &db, &coll, body.update, params)?))
 }
 
 #[derive(Deserialize)]

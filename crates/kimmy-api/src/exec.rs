@@ -22,7 +22,7 @@ use kimmy_storage::CollectionMeta;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::json::{document_to_json, json_to_bson, json_to_document, json_to_document_owned};
+use crate::json::{document_to_json, json_to_bson_owned, json_to_document, json_to_document_owned};
 use crate::state::{Auth, SharedState};
 
 /// Default page size, so an unbounded `find` cannot be used to pull an entire
@@ -703,9 +703,10 @@ fn prepare_find(
     resolved: &kimmy_storage::Resolved,
     db: &str,
     coll: &str,
+    filter: Result<(filter::Filter, bool), ApiError>,
     params: &FindParams,
 ) -> Result<PreparedFind, ApiError> {
-    let filter = parse_filter(params.filter.as_ref())?;
+    let (filter, one_by_id) = filter?;
     let sort = match &params.sort {
         Some(v) => shape::parse_sort(&json_to_document(v)?)?,
         None => Vec::new(),
@@ -773,14 +774,8 @@ fn prepare_find(
     // the scan can stop once it has `skip + limit` matches.
     // A filter that is exactly one key `_id` with a literal value reads the one document by its
     // key and sorts nothing ([`shape::is_one_by_id`]): a document with parallel arrays among the
-    // sort keys is returned (q7s4k 103, q7s4l, q7s4m). Guarded behind `!is_id_order` so unsorted
-    // and `_id: 1` reads skip the redundant `json_to_document` conversion (ADR-293).
-    let one_by_id = !is_id_order
-        && params
-            .filter
-            .as_ref()
-            .and_then(|f| json_to_document(f).ok())
-            .is_some_and(|f| shape::is_one_by_id(&f));
+    // sort keys is returned (q7s4k 103, q7s4l, q7s4m).
+    let one_by_id = !is_id_order && one_by_id;
     let sorted = !is_id_order && (!one_by_id || matches!(resume_cursor, ResumeCursor::Sorted(_)));
     let window = skip.saturating_add(limit);
 
@@ -1145,12 +1140,13 @@ pub fn find_value_held(
     auth: &Auth,
     db: &str,
     coll: &str,
-    params: FindParams,
+    mut params: FindParams,
     written: fn(&Value) -> usize,
 ) -> Result<(Value, Option<Lease>), ApiError> {
     let _span = op_span("find", db, Some(coll)).entered();
     let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
-    let prepared = prepare_find(state, &resolved, db, coll, &params)?;
+    let filter = parse_filter_by_id(params.filter.take());
+    let prepared = prepare_find(state, &resolved, db, coll, filter, &params)?;
     let (stamps, explain) = (params.stamps, params.explain);
     drop(params);
     let made = Made::Values(written);
@@ -1245,7 +1241,7 @@ async fn find_response_inner(
     auth: &Auth,
     db: &str,
     coll: &str,
-    params: FindParams,
+    mut params: FindParams,
     client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
     auth.require(Action::Read, db, Some(coll))?;
@@ -1261,13 +1257,16 @@ async fn find_response_inner(
     // cheap preconditions hold. Any parse error on query parameters skips the
     // fast path so missing collections still report `404` ahead of `400`.
     let mut pre_resolved: Option<kimmy_storage::Resolved> = None;
+    // It is read once, also where the fast path then does not serve it.
+    let filter = parse_filter_by_id(params.filter.take());
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     let skip = params.skip.unwrap_or(0);
     if params.projection.is_none()
         && !params.explain
         && !kimmy_core::vector_meta::is_shadow(coll)
         && skip.saturating_add(limit) <= kimmy_storage::INLINE_COVERED_FIND_CAP
-        && let Some((filter, asked, id_cursor)) = try_prepare_inline_covered(&params, skip)
+        && let Ok((filter, _)) = &filter
+        && let Some((asked, id_cursor)) = try_prepare_inline_covered(filter, &params, skip)
         && !covers_are_charged(asked.len(), limit)
     {
         let continuable = skip == 0;
@@ -1296,7 +1295,7 @@ async fn find_response_inner(
                 page_params,
                 kimmy_storage::WalkScope::Request,
                 |meta| {
-                    plan::plan_covered_exact_find(&filter, &meta.indexes).map(|p| {
+                    plan::plan_covered_exact_find(filter, &meta.indexes).map(|p| {
                         kimmy_storage::CoveredExactKey { index_id: p.index_id, key: p.key }
                     })
                 },
@@ -1363,7 +1362,7 @@ async fn find_response_inner(
         Some(resolved) => resolved,
         None => collection_via(state, db, coll, For::Reading)?,
     };
-    let prepared = prepare_find(state, &resolved, db, coll, &params)?;
+    let prepared = prepare_find(state, &resolved, db, coll, filter, &params)?;
     if prepared.sorted && prepared.window > MAX_SORT_WINDOW {
         return Err(ApiError::bad_request(format!(
             "a sorted find holds `skip + limit` documents while it sorts, which may not exceed \
@@ -1472,9 +1471,10 @@ fn find_text_response(
 /// path. Returns `None` on any syntax error or ineligible shape so the caller
 /// falls through to the general path (which preserves `404`-before-`400` order).
 fn try_prepare_inline_covered(
+    filter: &filter::Filter,
     params: &FindParams,
     skip: usize,
-) -> Option<(filter::Filter, Vec<kimmy_core::Stamp>, Option<kimmy_core::Cursor>)> {
+) -> Option<(Vec<kimmy_core::Stamp>, Option<kimmy_core::Cursor>)> {
     if let Some(sort_val) = &params.sort {
         let sort_doc = json_to_document(sort_val).ok()?;
         let sort = shape::parse_sort(&sort_doc).ok()?;
@@ -1482,8 +1482,7 @@ fn try_prepare_inline_covered(
             return None;
         }
     }
-    let filter = parse_filter(params.filter.as_ref()).ok()?;
-    if filter.is_unfiltered() || plan::choose_primary_key(&filter).is_some() {
+    if filter.is_unfiltered() || plan::choose_primary_key(filter).is_some() {
         return None;
     }
     let asked = match params.covers.as_deref() {
@@ -1499,7 +1498,7 @@ fn try_prepare_inline_covered(
             kimmy_core::CursorToken::Sorted(_) => return None,
         },
     };
-    Some((filter, asked, id_cursor))
+    Some((asked, id_cursor))
 }
 
 /// A caller's `if_stamp`, decoded against the collection it is for: a stamp token for a `document`
@@ -1716,10 +1715,8 @@ pub fn count(
 ) -> Result<Value, ApiError> {
     let _span = op_span("count", db, Some(coll)).entered();
     let meta = authorize(state, auth, Action::Read, db, coll)?;
-    let filter = parse_filter(params.filter.as_ref())?;
-    let explain = params.explain;
-    drop(params);
-    count_resolved(state, &meta, &filter, explain)
+    let filter = parse_filter(params.filter)?;
+    count_resolved(state, &meta, &filter, params.explain)
 }
 
 /// Async HTTP `count` handler body: bounds concurrent blocking storage scans
@@ -1735,7 +1732,7 @@ pub async fn count_async(
     use tracing::Instrument;
     async move {
         let meta = authorize(state, auth, Action::Read, db, coll)?;
-        let filter = parse_filter(params.filter.as_ref())?;
+        let filter = parse_filter(params.filter)?;
         let _permit = if !filter.is_unfiltered() && plan::choose_primary_key(&filter).is_none() {
             Some(
                 state
@@ -1747,9 +1744,7 @@ pub async fn count_async(
         } else {
             None
         };
-        let explain = params.explain;
-        drop(params);
-        count_resolved(state, &meta, &filter, explain)
+        count_resolved(state, &meta, &filter, params.explain)
     }
     .instrument(op_span("count", db, Some(coll)))
     .await
@@ -2904,6 +2899,19 @@ pub fn update(
     update_json: &Value,
     params: WriteParams,
 ) -> Result<Value, ApiError> {
+    update_owned(state, auth, db, coll, update_json.clone(), params)
+}
+
+/// [`update`], for a caller that has the JSON for nothing else: it is gone when the update has been
+/// made of it.
+pub fn update_owned(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    update_json: Value,
+    mut params: WriteParams,
+) -> Result<Value, ApiError> {
     // One date for every `$$NOW` of the request's filter, update and `arrayFilters`.
     let _clock = kimmy_query::expr::RequestClock::open();
     let _span = op_span("update", db, Some(coll)).entered();
@@ -2912,8 +2920,8 @@ pub fn update(
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
     refuse_if_append_only(&meta, db, coll, "update")?;
-    let filter = parse_filter(params.filter.as_ref())?;
-    let update = parse_update(update_json, &params.array_filters)?;
+    let filter = parse_filter(params.filter.take())?;
+    let update = parse_update(update_json, std::mem::take(&mut params.array_filters))?;
     let expected = params.expected(&meta)?;
     let stop_after = if multi { None } else { Some(1) };
 
@@ -2972,15 +2980,16 @@ pub fn update(
 /// An update body and the request's `arrayFilters`, parsed together: the
 /// identifiers the paths use and the filters that define them are checked
 /// against each other, so neither is meaningful alone.
-fn parse_update(update_json: &Value, array_filters: &[Value]) -> Result<update::Update, ApiError> {
-    let filters = array_filters.iter().map(json_to_document).collect::<Result<Vec<_>, _>>()?;
+fn parse_update(update_json: Value, array_filters: Vec<Value>) -> Result<update::Update, ApiError> {
+    let filters =
+        array_filters.into_iter().map(json_to_document_owned).collect::<Result<Vec<_>, _>>()?;
     // An array is a pipeline update, a list of aggregation stages (ADR-265); a document
     // is operators or a replacement.
     if let Value::Array(stages) = update_json {
-        let stages = stages.iter().map(json_to_bson).collect::<Result<Vec<_>, _>>()?;
-        return Ok(update::parse_pipeline(&stages, &filters)?);
+        let stages = stages.into_iter().map(json_to_bson_owned).collect::<Result<Vec<_>, _>>()?;
+        return Ok(update::parse_pipeline_owned(stages, &filters)?);
     }
-    Ok(update::parse_with_filters(&json_to_document(update_json)?, &filters)?)
+    Ok(update::parse_owned(json_to_document_owned(update_json)?, &filters)?)
 }
 
 /// A positional projection names the element a filter matched, so a request
@@ -3299,19 +3308,13 @@ impl kimmy_storage::ModifySpec for Modify {
     fn effects(
         &self,
         doc: &Document,
+        next: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::Effects, String>> {
         let update = self.update.as_ref()?;
         let _writing = self.writing();
-        match kimmy_query::update_effects::apply_with_effects(
-            update,
-            Some(&*self.filter),
-            doc,
-            self.now,
-        ) {
-            Ok(kimmy_query::update_effects::Plan::Effects { effects, .. }) => Some(Ok(effects)),
-            Ok(kimmy_query::update_effects::Plan::Replace { .. }) => None,
-            Err(e) => Some(Err(Self::reported(&self.failures, e))),
-        }
+        kimmy_query::update_effects::effects_between(update, Some(&*self.filter), doc, next)
+            .map_err(|e| Self::reported(&self.failures, e))
+            .transpose()
     }
 
     fn upsert_effects(
@@ -3392,8 +3395,9 @@ impl kimmy_storage::ModifySpec for Gathering<'_> {
     fn effects(
         &self,
         doc: &Document,
+        next: &Document,
     ) -> Option<std::result::Result<kimmy_core::effects::Effects, String>> {
-        self.modify.effects(doc)
+        self.modify.effects(doc, next)
     }
 
     fn upsert_effects(
@@ -3429,7 +3433,7 @@ pub fn find_and_modify(
     auth: &Auth,
     db: &str,
     coll: &str,
-    spec: FindAndModifySpec,
+    mut spec: FindAndModifySpec,
 ) -> Result<String, ApiError> {
     // One date for every `$$NOW` of the request's filter, update and `arrayFilters`.
     let _clock = kimmy_query::expr::RequestClock::open();
@@ -3459,7 +3463,8 @@ pub fn find_and_modify(
         ));
     }
 
-    let filter = Arc::new(parse_filter(spec.filter.as_ref())?);
+    let (filter, one_by_id) = parse_filter_by_id(spec.filter.take())?;
+    let filter = Arc::new(filter);
     let sort = match &spec.sort {
         Some(value) => shape::parse_sort(&json_to_document(value)?)?,
         None => Vec::new(),
@@ -3467,16 +3472,7 @@ pub fn find_and_modify(
     // A filter that is exactly one key `_id` with a literal value reads the one document by its
     // key and sorts nothing, for the update, the upsert and the removal alike (q7s4l 36, 37, 52;
     // q7s4m).
-    let sort = if spec
-        .filter
-        .as_ref()
-        .and_then(|f| json_to_document(f).ok())
-        .is_some_and(|f| shape::is_one_by_id(&f))
-    {
-        Vec::new()
-    } else {
-        sort
-    };
+    let sort = if one_by_id { Vec::new() } else { sort };
     let projection = match &spec.projection {
         Some(value) => shape::parse_find_projection(&json_to_document(value)?)?.map(Arc::new),
         None => None,
@@ -3493,8 +3489,8 @@ pub fn find_and_modify(
              element",
         ));
     }
-    let update = match &spec.update {
-        Some(value) => Some(parse_update(value, &spec.array_filters)?),
+    let update = match spec.update.take() {
+        Some(value) => Some(parse_update(value, std::mem::take(&mut spec.array_filters))?),
         None => None,
     };
     if let (true, Some(projection), Some(update), ReturnDocument::After) =
@@ -3640,14 +3636,14 @@ pub fn delete(
     auth: &Auth,
     db: &str,
     coll: &str,
-    params: WriteParams,
+    mut params: WriteParams,
 ) -> Result<Value, ApiError> {
     let _span = op_span("delete", db, Some(coll)).entered();
     // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
     let _work = crate::limits::work_scope(state);
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize_delete(state, auth, db, coll)?;
-    let filter = parse_filter(params.filter.as_ref())?;
+    let filter = parse_filter(params.filter.take())?;
     let expected = params.expected(&meta)?;
     let stop_after = if multi { None } else { Some(1) };
 
@@ -4107,11 +4103,19 @@ pub fn index_to_json(index: &kimmy_storage::IndexMeta, unkeyed: u64) -> Value {
 // Helpers
 // ---------------------------------------------------------------------------
 
-pub fn parse_filter(value: Option<&Value>) -> Result<filter::Filter, ApiError> {
-    match value {
-        Some(v) => Ok(filter::parse(&json_to_document(v)?)?),
-        None => Ok(filter::Filter::AlwaysTrue),
-    }
+/// The filter of a request, made of its JSON, which is gone when the filter is there. The two and
+/// the BSON between them were in memory together, and a list of half a million short lists took
+/// half a gigabyte.
+pub fn parse_filter(value: Option<Value>) -> Result<filter::Filter, ApiError> {
+    parse_filter_by_id(value).map(|(filter, _)| filter)
+}
+
+/// [`parse_filter`], and whether it asks for one document by its `_id` ([`shape::is_one_by_id`]).
+fn parse_filter_by_id(value: Option<Value>) -> Result<(filter::Filter, bool), ApiError> {
+    let Some(value) = value else { return Ok((filter::Filter::AlwaysTrue, false)) };
+    let filter = json_to_document_owned(value)?;
+    let by_id = shape::is_one_by_id(&filter);
+    Ok((filter::parse_owned(filter)?, by_id))
 }
 
 /// Interpret a path segment as a document id.
@@ -4172,7 +4176,7 @@ pub async fn aggregate(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
 ) -> Result<Value, ApiError> {
     aggregate_with_limits(state, auth, db, coll, pipeline, state.aggregate_limits()).await
 }
@@ -4186,7 +4190,7 @@ pub async fn aggregate_with_limits(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
     limits: aggregate::Limits,
 ) -> Result<Value, ApiError> {
     use tracing::Instrument;
@@ -4202,7 +4206,7 @@ async fn aggregate_run(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
     limits: aggregate::Limits,
 ) -> Result<Value, ApiError> {
     Ok(aggregate_run_held(state, auth, db, coll, pipeline, limits, Shape::Value)
@@ -4260,7 +4264,7 @@ pub async fn aggregate_value_held(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
     written: fn(&Value) -> usize,
 ) -> Result<(Value, Option<kimmy_query::budget::Lease>), ApiError> {
     use tracing::Instrument;
@@ -4285,7 +4289,7 @@ pub async fn aggregate_held(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
 ) -> Result<(Answer, kimmy_query::budget::Lease), ApiError> {
     use tracing::Instrument;
     let (answer, _, hold) =
@@ -4303,7 +4307,7 @@ pub(crate) async fn aggregate_run_stats(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
     limits: aggregate::Limits,
 ) -> Result<(Value, Option<QueryStats>), ApiError> {
     let (answer, stats, _) =
@@ -4318,7 +4322,7 @@ pub async fn aggregate_database_held(
     state: &SharedState,
     auth: &Auth,
     db: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
 ) -> Result<(Answer, kimmy_query::budget::Lease), ApiError> {
     use tracing::Instrument;
     let limits = state.aggregate_limits();
@@ -4376,7 +4380,7 @@ async fn aggregate_run_held(
     auth: &Auth,
     db: &str,
     coll: &str,
-    pipeline: &Value,
+    pipeline: impl PipelineJson,
     limits: aggregate::Limits,
     shape: Shape,
 ) -> Result<(Answer, Option<QueryStats>, Option<kimmy_query::budget::Lease>), ApiError> {
@@ -5745,20 +5749,39 @@ fn write_sink(
     Ok(SinkReady::Done(body))
 }
 
-pub(crate) fn parse_pipeline(pipeline: &Value) -> Result<Vec<aggregate::Stage>, ApiError> {
-    Ok(aggregate::parse(&pipeline_documents(pipeline)?)?)
+pub(crate) fn parse_pipeline(
+    pipeline: impl PipelineJson,
+) -> Result<Vec<aggregate::Stage>, ApiError> {
+    Ok(aggregate::parse(&pipeline.into_documents()?)?)
 }
 
 /// [`parse_pipeline`] for a database-level pipeline, which begins with `$documents`.
-pub(crate) fn parse_database_pipeline(pipeline: &Value) -> Result<Vec<aggregate::Stage>, ApiError> {
-    Ok(aggregate::parse_database(&pipeline_documents(pipeline)?)?)
+pub(crate) fn parse_database_pipeline(
+    pipeline: impl PipelineJson,
+) -> Result<Vec<aggregate::Stage>, ApiError> {
+    Ok(aggregate::parse_database(&pipeline.into_documents()?)?)
 }
 
-fn pipeline_documents(pipeline: &Value) -> Result<Vec<bson::Document>, ApiError> {
-    let Some(array) = pipeline.as_array() else {
-        return Err(ApiError::bad_request("pipeline must be an array of stages"));
-    };
-    array.iter().map(json_to_document).collect()
+/// The JSON of a pipeline: of a caller that has it for nothing else, or lent. The first is gone
+/// when the stages have been read from it, which is what a long one costs least by.
+pub trait PipelineJson: Send {
+    /// Its stages, each a document.
+    fn into_documents(self) -> Result<Vec<bson::Document>, ApiError>;
+}
+
+impl PipelineJson for Value {
+    fn into_documents(self) -> Result<Vec<bson::Document>, ApiError> {
+        let Value::Array(stages) = self else {
+            return Err(ApiError::bad_request("pipeline must be an array of stages"));
+        };
+        stages.into_iter().map(json_to_document_owned).collect()
+    }
+}
+
+impl PipelineJson for &Value {
+    fn into_documents(self) -> Result<Vec<bson::Document>, ApiError> {
+        self.clone().into_documents()
+    }
 }
 
 /// The second authorization point of a stage that reads another collection (`$lookup`,
@@ -8499,7 +8522,7 @@ mod positional_answer {
             .unwrap();
         engine.insert(&target, doc! { "_id": "e0", "v": 0 }).unwrap();
 
-        let stages = parse_pipeline(&json!([{
+        let stages = parse_pipeline(json!([{
             "$merge": {
                 "into": "events",
                 "whenMatched": "replace",

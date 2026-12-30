@@ -12,6 +12,7 @@ use kimmy_core::{DocId, Error, Result};
 use crate::aggregate::{self, Limits, Stage};
 use crate::budget::BufferBudget;
 use crate::expr::Holding;
+use crate::update::Operand;
 
 /// The stage names a pipeline update may use.
 pub const ALLOWED_STAGES: [&str; 6] =
@@ -23,7 +24,7 @@ const ID_FIELD: &str = "_id";
 #[derive(Clone, Debug)]
 pub struct UpdatePipeline {
     /// The stages as written, which is what two pipelines are equal by.
-    source: Vec<Document>,
+    source: Operand,
     stages: Vec<Stage>,
 }
 
@@ -39,6 +40,11 @@ impl UpdatePipeline {
     /// stage that is wrong inside is refused as it is in an aggregation. `$$NOW` is the
     /// request's one date (the parse joins the clock the request already opened).
     pub fn parse(stages: &[Bson]) -> Result<Self> {
+        Self::parse_owned(stages.to_vec())
+    }
+
+    /// [`Self::parse`], which takes the stages: a long one is not in memory twice.
+    pub fn parse_owned(stages: Vec<Bson>) -> Result<Self> {
         // The same bound an aggregation has (`aggregate::MAX_PIPELINE_STAGES`), counted the same
         // way, in the words of an update: refused before any stage is read.
         let weight = aggregate::pipeline_weight(stages.iter().filter_map(Bson::as_document));
@@ -55,7 +61,7 @@ impl UpdatePipeline {
             let Bson::Document(doc) = stage else {
                 return Err(Error::InvalidUpdate(format!(
                     "each stage of a pipeline update is a document, found {}",
-                    crate::expr::type_name(stage)
+                    crate::expr::type_name(&stage)
                 )));
             };
             if let Some(name) = doc.keys().next().filter(|_| doc.len() == 1)
@@ -66,7 +72,7 @@ impl UpdatePipeline {
                      and $replaceRoot (or $replaceWith), found {name}"
                 )));
             }
-            source.push(doc.clone());
+            source.push(doc);
         }
         // One parse for all the stages, so the pipeline's regular expressions share one
         // budget as they do in an aggregation. A stage with a number of keys other than
@@ -78,7 +84,8 @@ impl UpdatePipeline {
                 "a pipeline update parsed to a stage it does not allow".into(),
             ));
         }
-        Ok(Self { source, stages: parsed })
+        let source = Bson::Array(source.into_iter().map(Bson::Document).collect());
+        Ok(Self { source: source.into(), stages: parsed })
     }
 
     /// Run the stages over `doc` and put the result back in it.

@@ -11,6 +11,7 @@ use kimmy_core::decimal::{Raw, decode_raw, pack_raw};
 use kimmy_core::limits::MAX_DOCUMENT_BYTES;
 use kimmy_core::matching::Listed;
 use kimmy_core::{DocId, Error, Result, deadline};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -58,9 +59,9 @@ pub struct ArrayFilter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpKind {
-    Set(Bson),
+    Set(Operand),
     /// Set only when an upsert inserts; a no-op on an existing document.
-    SetOnInsert(Bson),
+    SetOnInsert(Operand),
     Unset,
     Inc(Bson),
     Mul(Bson),
@@ -116,6 +117,59 @@ impl OpKind {
             OpKind::Pop(_) => "$pop",
             OpKind::Rename(_) => "$rename",
             OpKind::CurrentDate => "$currentDate",
+        }
+    }
+}
+
+/// What a value takes in memory from which a set keeps it packed: at most a few such values are in
+/// a request, and each is unpacked for every document it is written to.
+const PACKED_FROM: usize = 256 * 1024;
+
+/// The elements or fields of a value from which it is worth looking whether it must be copied.
+const LONG: usize = 1_000;
+
+/// The value of a `$set`. It is held beside the document that it is written into, for as long as
+/// the request runs, and as a tree of values a list of short lists takes a hundred times its
+/// length. So a large one is held as BSON bytes, and is a tree in the document alone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Plain(Bson),
+    /// A document with the value as its one field.
+    Packed(bson::RawDocumentBuf),
+}
+
+impl From<Bson> for Operand {
+    fn from(value: Bson) -> Self {
+        if !matches!(value, Bson::Array(_) | Bson::Document(_)) {
+            return Self::Plain(value);
+        }
+        let held = crate::budget::held_bytes_bson(&value);
+        if held < PACKED_FROM {
+            return Self::Plain(value);
+        }
+        // What has no BSON form stays as it is, and is refused where it is written.
+        let whole = bson::doc! { "": value };
+        match bson::RawDocumentBuf::try_from(&whole) {
+            Ok(packed) if packed.as_bytes().len() < held / 4 => {
+                // The encoder leaves room for as much again.
+                let mut bytes = packed.into_bytes();
+                bytes.shrink_to_fit();
+                Self::Packed(bson::RawDocumentBuf::from_bytes(bytes).expect("it was encoded here"))
+            }
+            _ => Self::Plain(whole.into_iter().next().expect("one field").1),
+        }
+    }
+}
+
+impl Operand {
+    /// The value, made anew where it is packed.
+    pub fn value(&self) -> Cow<'_, Bson> {
+        match self {
+            Self::Plain(value) => Cow::Borrowed(value),
+            Self::Packed(packed) => {
+                let value = packed.get("").ok().flatten().expect("the one field");
+                Cow::Owned(kimmy_core::record::value_of(value).expect("it was encoded here"))
+            }
         }
     }
 }
@@ -204,6 +258,11 @@ const ID_FIELD: &str = "_id";
 /// `arrayFilters`, which a pipeline update has no use for and which are refused
 /// (ADR-265). A positional `$` has nothing to name in one either.
 pub fn parse_pipeline(stages: &[Bson], array_filters: &[Document]) -> Result<Update> {
+    parse_pipeline_owned(stages.to_vec(), array_filters)
+}
+
+/// [`parse_pipeline`], which takes the stages: a long one is not in memory twice.
+pub fn parse_pipeline_owned(stages: Vec<Bson>, array_filters: &[Document]) -> Result<Update> {
     if !array_filters.is_empty() {
         return Err(Error::InvalidUpdate(
             "arrayFilters apply to update operators, not to a pipeline update: address array \
@@ -211,7 +270,7 @@ pub fn parse_pipeline(stages: &[Bson], array_filters: &[Document]) -> Result<Upd
                 .into(),
         ));
     }
-    Ok(Update::Pipeline(UpdatePipeline::parse(stages)?))
+    Ok(Update::Pipeline(UpdatePipeline::parse_owned(stages)?))
 }
 
 pub fn parse(doc: &Document) -> Result<Update> {
@@ -231,6 +290,12 @@ pub fn parse(doc: &Document) -> Result<Update> {
 /// always a misspelt identifier, and applying the update regardless would
 /// change elements the caller never selected.
 pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<Update> {
+    parse_owned(doc.clone(), array_filters)
+}
+
+/// [`parse_with_filters`] of a document that nobody needs afterwards: the update has its values, and
+/// is not a second copy of them.
+pub fn parse_owned(mut doc: Document, array_filters: &[Document]) -> Result<Update> {
     // One date for every `$$NOW` of the update and its `arrayFilters` (ADR-253).
     let _clock = crate::expr::RequestClock::open();
     let has_operators = doc.keys().any(|k| k.starts_with('$'));
@@ -247,7 +312,7 @@ pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<
                 "arrayFilters apply to update operators, not to a replacement document".into(),
             ));
         }
-        return Ok(Update::Replace(doc.clone()));
+        return Ok(Update::Replace(doc));
     }
 
     let filters = parse_array_filters(array_filters)?;
@@ -256,12 +321,12 @@ pub fn parse_with_filters(doc: &Document, array_filters: &[Document]) -> Result<
     let mut used = BTreeSet::new();
 
     let mut operations = Vec::new();
-    for (key, value) in doc {
+    for (key, value) in doc.iter_mut() {
         let op = &key[1..];
         let Bson::Document(targets) = value else {
             return Err(Error::InvalidUpdate(format!("${op} requires a document")));
         };
-        for (target_path, arg) in targets {
+        for (target_path, arg) in targets.iter_mut() {
             // `_id` itself may be named: a matched document is judged by the result
             // (see `settle_matched_id`), an inserted one by `settle_inserted_id`. A path
             // below it is refused, whatever the document holds (q7s2r.out r0177).
@@ -359,7 +424,31 @@ impl Update {
             Update::Replace(_) => {
                 doc.get(ID_FIELD).map(|id| (ID_FIELD.to_string(), id.clone())).into_iter().collect()
             }
-            Update::Operators(_) | Update::Pipeline(_) => doc.clone(),
+            Update::Operators(ops) => {
+                // Nothing reads a field that a `$set` writes whole: no other operation of the update
+                // may go near it. A long one stays out of the copy, with its place kept.
+                let long = |value: &Bson| {
+                    matches!(value, Bson::Array(items) if items.len() >= LONG)
+                        || matches!(value, Bson::Document(fields) if fields.len() >= LONG)
+                };
+                let written = |op: &&Operation| {
+                    matches!(op.kind, OpKind::Set(_))
+                        && op.path != ID_FIELD
+                        && !op.path.contains('.')
+                        && doc.get(&op.path).is_some_and(long)
+                };
+                let written: HashSet<&str> =
+                    ops.iter().filter(written).map(|op| op.path.as_str()).collect();
+                if written.is_empty() {
+                    return doc.clone();
+                }
+                let kept = |(name, value): (&String, &Bson)| {
+                    let left_out = written.contains(name.as_str());
+                    (name.clone(), if left_out { Bson::Null } else { value.clone() })
+                };
+                doc.iter().map(kept).collect()
+            }
+            Update::Pipeline(_) => doc.clone(),
         }
     }
 
@@ -654,7 +743,12 @@ fn touches_id(path: &str) -> bool {
     path == ID_FIELD || path.strip_prefix(ID_FIELD).is_some_and(|rest| rest.starts_with('.'))
 }
 
-fn parse_op(op: &str, arg: &Bson) -> Result<OpKind> {
+/// `value`, which leaves a `null` in its place.
+fn take(value: &mut Bson) -> Bson {
+    std::mem::replace(value, Bson::Null)
+}
+
+fn parse_op(op: &str, arg: &mut Bson) -> Result<OpKind> {
     let numeric = |arg: &Bson| -> Result<Bson> {
         match arg {
             Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_) => {
@@ -665,8 +759,8 @@ fn parse_op(op: &str, arg: &Bson) -> Result<OpKind> {
     };
 
     Ok(match op {
-        "set" => OpKind::Set(arg.clone()),
-        "setOnInsert" => OpKind::SetOnInsert(arg.clone()),
+        "set" => OpKind::Set(take(arg).into()),
+        "setOnInsert" => OpKind::SetOnInsert(take(arg).into()),
         "unset" => OpKind::Unset,
         "inc" => OpKind::Inc(numeric(arg)?),
         "mul" => OpKind::Mul(numeric(arg)?),
@@ -674,19 +768,19 @@ fn parse_op(op: &str, arg: &Bson) -> Result<OpKind> {
         // `$min`, `$max`, `$pull` and `$pullAll` compare their operand with
         // what is stored through the canonical order, which places a
         // `Decimal128` by its exact value, so they take any operand.
-        "min" => OpKind::Min(arg.clone()),
-        "max" => OpKind::Max(arg.clone()),
+        "min" => OpKind::Min(take(arg)),
+        "max" => OpKind::Max(take(arg)),
         "push" => match modifier_document(arg) {
-            Some(modifiers) => OpKind::PushEach(parse_push_each(modifiers)?),
-            None => OpKind::Push(arg.clone()),
+            Ok(modifiers) => OpKind::PushEach(parse_push_each(modifiers)?),
+            Err(value) => OpKind::Push(value),
         },
         "addToSet" => match modifier_document(arg) {
-            Some(modifiers) => OpKind::AddToSet(parse_add_to_set_each(modifiers)?),
-            None => OpKind::AddToSet(vec![arg.clone()]),
+            Ok(modifiers) => OpKind::AddToSet(parse_add_to_set_each(modifiers)?),
+            Err(value) => OpKind::AddToSet(vec![value]),
         },
         "pull" => parse_pull(arg)?,
         "pullAll" => match arg {
-            Bson::Array(values) => OpKind::PullAll(values.clone().into()),
+            Bson::Array(values) => OpKind::PullAll(std::mem::take(values).into()),
             _ => return Err(Error::InvalidUpdate("$pullAll requires an array of values".into())),
         },
         "pop" => match arg {
@@ -723,7 +817,7 @@ fn pull_is_condition(operand: &Bson) -> bool {
 /// `$pull`: a condition for an all-operator document or a regular expression,
 /// a query on each element for a document naming fields (q7s2j.out j1254),
 /// a value otherwise.
-fn parse_pull(arg: &Bson) -> Result<OpKind> {
+fn parse_pull(arg: &mut Bson) -> Result<OpKind> {
     if let Bson::RegularExpression(_) = arg {
         let mut pattern = Document::new();
         pattern.insert("$regex", arg.clone());
@@ -736,8 +830,8 @@ fn parse_pull(arg: &Bson) -> Result<OpKind> {
     {
         return Ok(OpKind::PullQuery(filter::parse_pull_query(doc)?));
     }
-    if let Bson::Document(doc) = arg
-        && pull_is_condition(arg)
+    if pull_is_condition(arg)
+        && let Bson::Document(doc) = arg
     {
         return Ok(OpKind::PullWhere(filter::parse_condition_document(doc)?));
     }
@@ -751,7 +845,7 @@ fn parse_pull(arg: &Bson) -> Result<OpKind> {
              fields alone, as a query on each document element"
         )));
     }
-    Ok(OpKind::Pull(arg.clone()))
+    Ok(OpKind::Pull(take(arg)))
 }
 
 /// `$bit`'s specification: a non-empty document of `and`, `or` and `xor`, each
@@ -794,22 +888,23 @@ fn parse_bit(arg: &Bson) -> Result<Vec<(BitOp, Bson)>> {
     Ok(steps)
 }
 
-/// The argument as a modifier document, if that is what it is.
+/// The argument as a modifier document, or, where it is none, taken as the value that it is.
 ///
 /// A document with any `$`-prefixed key is read as modifiers rather than as a
 /// value to push: pushing `{$each: [1]}` literally is never what a caller
 /// meant, and reading it as a value would hide a typo in a modifier name.
-fn modifier_document(arg: &Bson) -> Option<&Document> {
-    match arg {
-        Bson::Document(doc) if doc.keys().any(|k| k.starts_with('$')) => Some(doc),
-        _ => None,
+fn modifier_document(arg: &mut Bson) -> std::result::Result<&mut Document, Bson> {
+    if !matches!(arg, Bson::Document(doc) if doc.keys().any(|k| k.starts_with('$'))) {
+        return Err(take(arg));
     }
+    let Bson::Document(doc) = arg else { unreachable!("it was looked at above") };
+    Ok(doc)
 }
 
 /// The values of a modifier document's `$each`, which every modifier needs.
-fn each_values(op: &str, modifiers: &Document) -> Result<Vec<Bson>> {
-    match modifiers.get("$each") {
-        Some(Bson::Array(items)) => Ok(items.clone()),
+fn each_values(op: &str, modifiers: &mut Document) -> Result<Vec<Bson>> {
+    match modifiers.get_mut("$each") {
+        Some(Bson::Array(items)) => Ok(std::mem::take(items)),
         Some(_) => Err(Error::InvalidUpdate(format!("${op}: $each requires an array"))),
         None => Err(Error::InvalidUpdate(format!(
             "${op}: a modifier document requires $each (an array of values)"
@@ -818,14 +913,14 @@ fn each_values(op: &str, modifiers: &Document) -> Result<Vec<Bson>> {
 }
 
 /// Parse `{$each, $position, $sort, $slice}` for `$push`.
-fn parse_push_each(modifiers: &Document) -> Result<PushEach> {
+fn parse_push_each(modifiers: &mut Document) -> Result<PushEach> {
     let mut each = PushEach {
         values: each_values("push", modifiers)?,
         position: None,
         sort: None,
         slice: None,
     };
-    for (key, value) in modifiers {
+    for (key, value) in &*modifiers {
         match key.as_str() {
             "$each" => {}
             "$position" => each.position = Some(integer("$push: $position", value)?),
@@ -841,7 +936,7 @@ fn parse_push_each(modifiers: &Document) -> Result<PushEach> {
 
 /// Parse `{$each}` for `$addToSet`, which takes no other modifier: a set has
 /// no order to sort or position in, and no end to slice from.
-fn parse_add_to_set_each(modifiers: &Document) -> Result<Vec<Bson>> {
+fn parse_add_to_set_each(modifiers: &mut Document) -> Result<Vec<Bson>> {
     if let Some(other) = modifiers.keys().find(|k| *k != "$each") {
         return Err(Error::InvalidUpdate(format!("$addToSet: unrecognized clause {other:?}")));
     }
@@ -1324,7 +1419,9 @@ fn apply_one(
 
     match &op.kind {
         // Reached only from `apply_on_insert`, which is what makes it a set.
-        OpKind::Set(value) | OpKind::SetOnInsert(value) => set(doc, value.clone())?,
+        OpKind::Set(value) | OpKind::SetOnInsert(value) => {
+            set(doc, value.value().into_owned())?;
+        }
 
         OpKind::Unset => made.remove(doc, path)?,
 

@@ -243,7 +243,11 @@ impl crate::ModifySpec for SpecFx {
     fn apply(&self, _: &Document) -> Result<Option<Document>, String> {
         Ok(Some(self.post.clone()))
     }
-    fn effects(&self, _: &Document) -> Option<Result<kimmy_core::effects::Effects, String>> {
+    fn effects(
+        &self,
+        _: &Document,
+        _: &Document,
+    ) -> Option<Result<kimmy_core::effects::Effects, String>> {
         Some(Ok((self.fx)()))
     }
     fn upsert(&self) -> Option<Result<Document, String>> {
