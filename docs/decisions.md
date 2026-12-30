@@ -35119,11 +35119,13 @@ An update of all 89,100 fields of such a document, which is still made in the tu
 - A wide upsert over a deleted document with its `_id` is made in the turn: another write waited 1.4 s for one of the 900 paths, where it was 6.5 s.
 - An update of a document with that many fields is still made in the turn, because it depends on what is stored.
 
+---
+
 ## ADR-326 — What waits to be sent has a bound for each connection
 
 **Status:** accepted, for 0.77.0. Closes what [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers) left open: many pages that are each too small to be counted. Nothing changes in the store or the protocol.
 
-**The problem.** The first MiB of a page is not counted to the account of the pages, so that an ordinary page is answered whatever large ones hold. A connection of HTTP/2 may have 512 requests at one time since 0.76.0 ([ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member)), and the answer of each waits in memory until the client reads it. A client that asked for 1,000 pages of 1 MB on two connections and read none ended a member of 1 GiB within a second and a half. So did one that read 1,000 documents of 1 MB by their `_id`, which were counted nowhere.
+**The problem.** The first MiB of a page is not counted to the account of the pages, so that an ordinary page is answered whatever large ones hold. A connection of HTTP/2 may have 512 requests at one time since 0.76.0 ([ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member)), and the answer of each waits in memory until the client reads it. A client that asked for 1,000 pages of 1 MB on two connections and read none ended a member of 1 GiB within a second and a half. So did one that read 1,000 documents of 1 MB by their `_id`, which were counted nowhere, and one that read documents of 16 MB, whether it read the answers or not.
 
 **Decision.** The bytes that wait to be sent have a bound, and the number of requests has none beside the 512.
 
@@ -35138,7 +35140,7 @@ An update of all 89,100 fields of such a document, which is still made in the tu
 
    With 16 GiB of memory a connection may have all of its 512 requests answered with pages of 1 MiB, and nothing waits.
 3. **A read past the bound waits before it does its work, and is not refused.** It goes on when enough was sent, in the order in which the reads came, and those whose own connection has no room are passed over. While it waits it holds neither documents nor one of the permits of the scans. It waits as long as its request may take, and is then answered as every request that takes too long is.
-4. **The bound is asked for with the permit of the scan in hand.** There are as many of those as processors, so no more pages than that are made past the bound, however many requests come at one time. A read by many `_id`s has no such permit. It takes the room of a page before it begins.
+4. **The bound is asked for with the permit of the scan in hand.** There are as many of those as processors, so no more pages than that are made past the bound, however many requests come at one time. A read by many `_id`s has no such permit. It takes the room of a page before it begins. A read of one document by its `_id` takes room for the length of the document, which can be 16 MB, before it writes any of it. If there is none, it asks for that much when it stands in line. So the bound is passed by one answer at the most, however many wait.
 5. **A small answer does not wait.** A read by a few `_id`s or by the key of an index is begun without room, and if its answer stays under 64 KiB it is sent. Only when it comes to more is it let go, and made again in its turn. So a client that leaves large pages unread on a connection still has its small reads answered there, and a member with every byte of the bound taken still answers them.
 6. **Who waits because all connections together have no room takes it from answers that nobody reads**, by the rule of ADR-322: those unread for 30 s, the oldest first, and only if that is enough. The log line and the metric are the same. For the bound of its own connection nothing is ended: the client has only to read.
 
@@ -35152,13 +35154,13 @@ An update of all 89,100 fields of such a document, which is still made in the tu
 | Single documents | ended after 1.1 s | 137 to 201 MB |
 | 2,000 pages of a scan on ten connections | not measured | 128 to 238 MB |
 
-One run each. Meanwhile 512 small reads at one time on another connection were all answered within 0.1 s, and a small read by `_id` on each of the connections with the unread answers was answered too. Then the client read, and got every answer whole; the member took 451 MB at the most.
+One run each. Of single documents of 16 MB, 240 were asked for on eight connections at once. That ended 0.76.0 in each of three cases. Now the member took 329 MB with a client that reads, which got all of them, 333 MB with one that does not, and 327 MB with one that leaves. Meanwhile 512 small reads at one time on another connection were all answered within 0.1 s, and a small read by `_id` on each of the connections with the unread answers was answered too. Then the client read, and got every answer whole; the member took 451 MB at the most.
 
 **Speed.** With 32 clients, both versions in turns, a request takes about the instructions that it took: a document by its `_id` 0.3 to 0.5 % more, a page of 20 or of 100 documents of 1 KB 0.3 to 1.1 % more, and one of 95 documents of 10 KB 0.4 to 0.7 % less. The times were taken on a busy machine and say no more than that. Of finds by `_id` the new version answered 1.0 % more in a second (medians of 20 rounds), where two copies of the old one differed by 1.5 %.
 
 **Rejected.** *Fewer requests on a connection where there is less memory*: that holds back 512 small requests for the sake of a client that reads no large ones, and on a small member it would undo ADR-319. *To count the first MiB of a page to the account of the pages*: an ordinary page would be refused with `413` or `503` because of what others hold, where it only has to wait. *To take room for each read before it begins*: nothing says how large an answer will be, and with the room of a page for each, small reads would wait for the number of others after all.
 
-**Tests.** `unsent.rs` has the order of those that wait, the bound of one connection beside that of all, a request that gives up before and after its turn, and an answer that is not read any more. `a_read_waits_while_its_connection_has_too_much_that_is_not_sent` compares the answer of each path with the one that it gives without waiting, and has the small reads beside them. `pages_that_are_not_read_have_a_bound_and_small_requests_go_past_them` does it over HTTP/2 with 512 requests at one time.
+**Tests.** `unsent.rs` has the order of those that wait, the bound of one connection beside that of all, how many go on when each needs more than a page, a request that gives up before and after its turn, and an answer that is not read any more. `a_read_waits_while_its_connection_has_too_much_that_is_not_sent` compares the answer of each path with the one that it gives without waiting, and has the small reads beside them. `pages_that_are_not_read_have_a_bound_and_small_requests_go_past_them` does it over HTTP/2 with 512 requests at one time.
 
 **Costs.**
 - A client that stops reading 21 MiB of answers with 1 GiB of memory has its next large reads on that connection wait, up to the time of a request. One that wants the later answer before it reads the first ones waits for itself. Small reads by `_id` or by the key of an index go on. A small read that has to scan waits with the large ones.

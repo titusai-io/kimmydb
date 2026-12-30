@@ -10,7 +10,7 @@
 //! An answer of one piece ([`ANSWER_CHUNK_BYTES`]) is not counted, and a read that gives such a one
 //! by `_id` or by the key of an index does not wait, whatever else its connection has not read.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,9 +22,9 @@ use tokio::sync::oneshot;
 use crate::limits::{ANSWER_CHUNK_BYTES, HeldBody};
 use crate::unread::Unread;
 
-/// What a read that waited has until its answer is there: as much as a page may take before the
+/// What a read of a page has until its answer is there: as much as a page may take before the
 /// account of the pages counts it.
-const TURN_BYTES: usize = 1024 * 1024;
+pub(crate) const TURN_BYTES: usize = 1024 * 1024;
 
 /// How often those that wait look for answers that nobody reads any more.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -50,37 +50,42 @@ struct Inner {
 #[derive(Debug, Default)]
 struct State {
     held: usize,
-    of_each: HashMap<SocketAddr, usize>,
-    line: VecDeque<Waits>,
+    of_each: HashMap<Option<SocketAddr>, OfOne>,
+    /// The first in line of each connection that has room, by when it came. The others are not looked
+    /// at, however many they are.
+    ready: BTreeMap<u64, Option<SocketAddr>>,
+    /// The place of the next to come.
+    next: u64,
+}
+
+/// What one connection has, and who waits on it. What has no address is not held to its bound.
+#[derive(Debug, Default)]
+struct OfOne {
+    held: usize,
+    line: BTreeMap<u64, Waits>,
 }
 
 #[derive(Debug)]
 struct Waits {
-    client: Option<SocketAddr>,
+    bytes: usize,
     turn: oneshot::Sender<Room>,
 }
 
-impl State {
-    fn of(&self, client: Option<SocketAddr>) -> usize {
-        client.and_then(|client| self.of_each.get(&client)).copied().unwrap_or(0)
-    }
+/// The place of a request in the line, which it leaves when it gives up.
+struct Place<'a> {
+    of: &'a Arc<Inner>,
+    client: Option<SocketAddr>,
+    at: u64,
+}
 
-    fn add(&mut self, client: Option<SocketAddr>, bytes: usize) {
-        self.held += bytes;
-        if let Some(client) = client {
-            *self.of_each.entry(client).or_default() += bytes;
-        }
-    }
-
-    fn give_back(&mut self, client: Option<SocketAddr>, bytes: usize) {
-        self.held = self.held.saturating_sub(bytes);
-        if let Some(client) = client
-            && let Some(of) = self.of_each.get_mut(&client)
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut state = self.of.state();
+        if let Some(of) = state.of_each.get_mut(&self.client)
+            && of.line.remove(&self.at).is_some()
         {
-            *of = of.saturating_sub(bytes);
-            if *of == 0 {
-                self.of_each.remove(&client);
-            }
+            state.ready.remove(&self.at);
+            self.of.settle(&mut state, self.client);
         }
     }
 }
@@ -90,43 +95,70 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the connection of `client` has room, whatever the others have.
+    fn has_its_own(&self, state: &State, client: Option<SocketAddr>) -> bool {
+        client.is_none() || state.of_each.get(&client).is_none_or(|of| of.held < self.of_one)
+    }
+
     fn has_room(&self, state: &State, client: Option<SocketAddr>) -> bool {
-        state.held < self.all && state.of(client) < self.of_one
+        state.held < self.all && self.has_its_own(state, client)
+    }
+
+    /// After a change of what `client` has or of who waits on it: whether its first is ready.
+    fn settle(&self, state: &mut State, client: Option<SocketAddr>) {
+        let ready = self.has_its_own(state, client);
+        let Some(of) = state.of_each.get(&client) else { return };
+        match of.line.first_key_value() {
+            Some((at, _)) if ready => {
+                state.ready.insert(*at, client);
+            }
+            Some((at, _)) => {
+                state.ready.remove(at);
+            }
+            None if of.held == 0 => {
+                state.of_each.remove(&client);
+            }
+            None => {}
+        }
+    }
+
+    fn add(&self, state: &mut State, client: Option<SocketAddr>, bytes: usize) {
+        state.held += bytes;
+        state.of_each.entry(client).or_default().held += bytes;
+        self.settle(state, client);
+        self.held.store(state.held, Ordering::Relaxed);
     }
 
     /// Give `bytes` of `client` back, and their turn to those that wait first and can have it.
     fn give_back(self: &Arc<Self>, client: Option<SocketAddr>, bytes: usize) {
         let mut state = self.state();
-        state.give_back(client, bytes);
-        let (mut go, mut at) = (Vec::new(), 0);
-        while let Some(waits) = state.line.get(at) {
-            let (client, left) = (waits.client, waits.turn.is_closed());
-            if !left && state.held >= self.all {
-                break;
-            }
-            if !left && !self.has_room(&state, client) {
-                at += 1;
-                continue;
-            }
-            let waits = state.line.remove(at);
-            if !left {
-                state.add(client, TURN_BYTES);
-                go.extend(waits);
+        state.held = state.held.saturating_sub(bytes);
+        if let Some(of) = state.of_each.get_mut(&client) {
+            of.held = of.held.saturating_sub(bytes);
+        }
+        self.settle(&mut state, client);
+        let mut go = Vec::new();
+        while state.held < self.all
+            && let Some((at, client)) = state.ready.pop_first()
+        {
+            let waits = state.of_each.get_mut(&client).and_then(|of| of.line.remove(&at));
+            if let Some(waits) = waits {
+                self.add(&mut state, client, waits.bytes);
+                go.push((client, waits));
             }
         }
         self.held.store(state.held, Ordering::Relaxed);
         drop(state);
-        for Waits { client, turn } in go {
+        for (client, Waits { bytes, turn }) in go {
             // Of one that has left meanwhile it comes back, and is given back.
-            let _ = turn.send(Room { of: Arc::clone(self), client, bytes: TURN_BYTES });
+            let _ = turn.send(Room { of: Arc::clone(self), client, bytes });
         }
     }
 }
 
 impl Unsent {
     /// `all` for all connections, and `of_one` for each of them. A read begins while there is less,
-    /// so there can be more by the answers of the reads that are at work at one time. One can always
-    /// begin where there is nothing.
+    /// so there can be more by its answer, and one can always begin where there is nothing.
     pub(crate) fn new(all: usize, of_one: usize) -> Self {
         let (all, of_one) = (all.max(1), of_one.max(1));
         let (held, state, answers) = Default::default();
@@ -140,31 +172,35 @@ impl Unsent {
             || self.0.has_room(&self.0.state(), client)
     }
 
-    /// The room of an answer, if a read for `client` may begin now: for one that is not bound in
-    /// another way to how many are at work at one time.
-    pub(crate) fn room_now(&self, client: Option<SocketAddr>) -> Option<Room> {
+    /// The room of an answer of `bytes`, if a read for `client` may begin now: for one that is not
+    /// bound in another way to how many are at work at one time.
+    pub(crate) fn room_now(&self, client: Option<SocketAddr>, bytes: usize) -> Option<Room> {
         let mut state = self.0.state();
-        self.0.has_room(&state, client).then(|| self.add(&mut state, client, TURN_BYTES))
+        self.0.has_room(&state, client).then(|| self.add(&mut state, client, bytes))
     }
 
-    /// Wait until a read for `client` may begin. It has the room of an answer until its own is there.
+    /// Wait until a read for `client` may begin. It has room for `bytes` until its answer is there,
+    /// so whoever can know how long that will be says it.
     ///
     /// The wait has no end of its own: the request that waits has one.
-    pub(crate) async fn turn(&self, client: Option<SocketAddr>) -> Room {
+    pub(crate) async fn turn(&self, client: Option<SocketAddr>, bytes: usize) -> Room {
         let (turn, mut comes) = oneshot::channel();
-        {
+        let _place = {
             let mut state = self.0.state();
             if self.0.has_room(&state, client) {
-                return self.add(&mut state, client, TURN_BYTES);
+                return self.add(&mut state, client, bytes);
             }
-            state.line.retain(|waits| !waits.turn.is_closed());
-            state.line.push_back(Waits { client, turn });
-        }
+            let at = state.next;
+            state.next += 1;
+            state.of_each.entry(client).or_default().line.insert(at, Waits { bytes, turn });
+            self.0.settle(&mut state, client);
+            Place { of: &self.0, client, at }
+        };
         loop {
             match tokio::time::timeout(LOOK_EVERY, &mut comes).await {
                 Ok(Ok(room)) => return room,
                 // Nobody leaves the line without a turn.
-                Ok(Err(_)) => return self.count(client, TURN_BYTES),
+                Ok(Err(_)) => return self.count(client, bytes),
                 Err(_) => self.take_back(),
             }
         }
@@ -191,8 +227,7 @@ impl Unsent {
     }
 
     fn add(&self, state: &mut State, client: Option<SocketAddr>, bytes: usize) -> Room {
-        state.add(client, bytes);
-        self.0.held.store(state.held, Ordering::Relaxed);
+        self.0.add(state, client, bytes);
         Room { of: Arc::clone(&self.0), client, bytes }
     }
 
@@ -233,7 +268,8 @@ impl Unsent {
     fn held(&self) -> (usize, usize) {
         let state = self.0.state();
         assert_eq!(state.held, self.0.held.load(Ordering::Relaxed));
-        (state.held, state.line.len())
+        assert_eq!(state.held, state.of_each.values().map(|of| of.held).sum::<usize>());
+        (state.held, state.of_each.values().map(|of| of.line.len()).sum())
     }
 }
 
@@ -250,12 +286,18 @@ impl Room {
         self.bytes
     }
 
-    fn resize(&mut self, bytes: usize) {
+    /// Count `bytes` where that is more than what was asked for.
+    pub(crate) fn at_least(&mut self, bytes: usize) {
+        if bytes > self.bytes {
+            self.resize(bytes);
+        }
+    }
+
+    /// Count `bytes` in place of what was asked for.
+    pub(crate) fn resize(&mut self, bytes: usize) {
         let had = std::mem::replace(&mut self.bytes, bytes);
         if bytes > had {
-            let mut state = self.of.state();
-            state.add(self.client, bytes - had);
-            self.of.held.store(state.held, Ordering::Relaxed);
+            self.of.add(&mut self.of.state(), self.client, bytes - had);
         } else {
             self.of.give_back(self.client, had - bytes);
         }
@@ -308,11 +350,13 @@ mod tests {
         let second = unsent.send(answer(2), None, at(1));
         // It is over its bound by what was at work beside the last one.
         assert_eq!(unsent.held(), (3 * TURN_BYTES, 0));
-        assert!(!unsent.has_room(at(1)) && unsent.room_now(at(1)).is_none());
+        assert!(!unsent.has_room(at(1)) && unsent.room_now(at(1), TURN_BYTES).is_none());
         assert!(unsent.has_room(at(2)) && unsent.has_room(None));
 
-        let mut waits: Vec<_> =
-            [1, 1, 2, 3].into_iter().map(|port| Box::pin(unsent.turn(at(port)))).collect();
+        let mut waits: Vec<_> = [1, 1, 2, 3]
+            .into_iter()
+            .map(|port| Box::pin(unsent.turn(at(port), TURN_BYTES)))
+            .collect();
         let mut rooms: Vec<_> = waits.iter_mut().map(come).collect();
         assert!(rooms[0].is_none() && rooms[1].is_none(), "their connection has no room");
         assert!(rooms[2].is_some(), "this one has");
@@ -341,12 +385,33 @@ mod tests {
         assert!(unsent.0.state().of_each.is_empty());
     }
 
+    /// Who knows how long its answer will be has its turn when there is room for that, and no more
+    /// have one than fit, but for the last.
+    #[tokio::test]
+    async fn no_more_go_on_than_their_answers_have_room() {
+        let unsent = Unsent::new(8 * TURN_BYTES, 8 * TURN_BYTES);
+        let sent = unsent.send(answer(8), None, at(1));
+        let mut waits: Vec<_> =
+            (2..12).map(|port| Box::pin(unsent.turn(at(port), 5 * TURN_BYTES))).collect();
+        assert!(waits.iter_mut().all(|turn| come(turn).is_none()));
+        drop(sent);
+        let rooms: Vec<_> = waits.iter_mut().map(come).collect();
+        assert!(rooms[0].is_some() && rooms[1].is_some());
+        assert!(rooms[2..].iter().all(Option::is_none));
+        assert_eq!(unsent.held(), (10 * TURN_BYTES, 8));
+        drop(rooms);
+        assert_eq!(unsent.held(), (10 * TURN_BYTES, 6));
+        drop(waits);
+        assert_eq!(unsent.held(), (0, 0));
+    }
+
     /// A request that gave up leaves its place to the next one, before its turn and after it.
     #[tokio::test]
     async fn a_request_that_gives_up_takes_nothing_with_it() {
         let unsent = Unsent::new(TURN_BYTES, TURN_BYTES);
         let sent = unsent.send(answer(1), None, at(1));
-        let mut waits: Vec<_> = (2..6).map(|port| Box::pin(unsent.turn(at(port)))).collect();
+        let mut waits: Vec<_> =
+            (2..6).map(|port| Box::pin(unsent.turn(at(port), TURN_BYTES))).collect();
         assert!(waits.iter_mut().all(|turn| come(turn).is_none()));
         drop(waits.remove(0));
         drop(sent);
@@ -380,14 +445,14 @@ mod tests {
         let unsent = Unsent::new(2 * TURN_BYTES, TURN_BYTES);
         unsent.set_unread_after(NEVER);
         let mut unread = unsent.send(answer(1), None, at(1));
-        let own = tokio::time::timeout(Duration::from_secs(60), unsent.turn(at(1)));
+        let own = tokio::time::timeout(Duration::from_secs(60), unsent.turn(at(1), TURN_BYTES));
         unsent.set_unread_after(Duration::ZERO);
         assert!(own.await.is_err());
         assert_eq!(unsent.taken_back(), 0);
 
         unsent.set_unread_after(NEVER);
         let other = unsent.send(answer(1), None, at(2));
-        let mut waits = Box::pin(unsent.turn(at(3)));
+        let mut waits = Box::pin(unsent.turn(at(3), TURN_BYTES));
         assert!(tokio::time::timeout(Duration::from_secs(60), &mut waits).await.is_err());
         unsent.set_unread_after(Duration::ZERO);
         // `looked` goes by the clock of the system, which stands still for nobody.

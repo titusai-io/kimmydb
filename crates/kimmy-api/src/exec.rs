@@ -1385,7 +1385,7 @@ async fn find_response_inner(
         if let Some(keys) = &by_id {
             // On a worker there are as many at one time as there are workers.
             if !is_read_inline(keys, &prepared.filter, prepared.asked.len()) {
-                room = unsent.room_now(client);
+                room = unsent.room_now(client, crate::unsent::TURN_BYTES);
             }
             break None;
         }
@@ -1398,7 +1398,7 @@ async fn find_response_inner(
             break Some(permit);
         }
         drop(permit);
-        room = Some(unsent.turn(client).await);
+        room = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
     };
 
     let (stamps, explain) = (params.stamps, params.explain);
@@ -1420,7 +1420,7 @@ async fn find_response_inner(
     let output = match small {
         Some(output) => output,
         None => {
-            room = Some(unsent.turn(client).await);
+            room = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
             find(Held::new(state.page_memory()))?
         }
     };
@@ -1888,36 +1888,57 @@ async fn get_doc_response_inner(
         }
     };
 
-    let unsent = state.page_memory().unsent();
     let asked = covers.unwrap_or_default();
-    if let Some(answer) = read_doc(state, db, coll, (id, &doc_id), asked, unsent.has_room(client))?
-    {
-        return doc_response(state, answer, covers.is_some(), None, client);
+    let mut room = None;
+    loop {
+        let bytes = match read_doc(state, db, coll, (id, &doc_id), asked, &mut room, client)? {
+            Read::Made(answer) => {
+                return doc_response(state, answer, covers.is_some(), room, client);
+            }
+            Read::NoRoom(bytes) => bytes,
+        };
+        // Whoever has room goes on, also where the document has grown meanwhile.
+        room = Some(state.page_memory().unsent().turn(client, bytes).await);
     }
-    let room = unsent.turn(client).await;
-    let answer = read_doc(state, db, coll, (id, &doc_id), asked, true)?
-        .ok_or_else(|| ApiError::internal("a read with room found none"))?;
-    doc_response(state, answer, covers.is_some(), Some(room), client)
 }
 
 /// The version of a document, its text, and what it answers to `covers`.
 type DocAnswer = (String, Vec<u8>, Vec<bool>);
 
-/// The document `id`, or `None` if it is more than one piece and there is no `room` for that.
+/// What a read of one document came to.
+enum Read {
+    Made(DocAnswer),
+    /// It is of so many bytes, more than one piece, and the connection has no room for it.
+    NoRoom(usize),
+}
+
+/// The document `id`. One of more than one piece takes `room` for its length before any of its text
+/// is made, unless its read has some.
 fn read_doc(
     state: &SharedState,
     db: &str,
     coll: &str,
     (id, doc_id): (&str, &kimmy_core::DocId),
     asked: &[kimmy_core::Stamp],
-    room: bool,
-) -> Result<Option<DocAnswer>, ApiError> {
-    let fits = |bytes: usize| room || !crate::unsent::Unsent::counts(bytes);
-    let mut rendered: Option<DocAnswer> = None;
+    room: &mut Option<crate::unsent::Room>,
+    client: Option<std::net::SocketAddr>,
+) -> Result<Read, ApiError> {
+    // What the read had before takes no more where this is longer: it is counted, and goes on.
+    let mut fits = |bytes: usize| {
+        if let Some(room) = room {
+            room.at_least(bytes);
+        } else if crate::unsent::Unsent::counts(bytes) {
+            *room = state.page_memory().unsent().room_now(client, bytes);
+            return room.is_some();
+        }
+        true
+    };
+    let (mut rendered, mut length) = (None::<DocAnswer>, 0);
     let outcome = state
         .engine
         .read_versioned_covering_raw(db, coll, doc_id, asked, |version, body_bytes, covers| {
-            if !fits(body_bytes.len()) {
+            length = body_bytes.len();
+            if !fits(length) {
                 return Ok(());
             }
             let raw_doc = bson::RawDocument::from_bytes(body_bytes).map_err(|e| {
@@ -1953,7 +1974,12 @@ fn read_doc(
             }
         }
     };
-    Ok(answer.filter(|(_, text, _)| fits(text.len())))
+    Ok(match answer {
+        // The text is longer than what is stored, as a rule by little.
+        Some(answer) if fits(answer.1.len()) => Read::Made(answer),
+        Some((_, text, _)) => Read::NoRoom(text.len()),
+        None => Read::NoRoom(length),
+    })
 }
 
 fn doc_response(
