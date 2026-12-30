@@ -566,7 +566,8 @@ batch that it has, also when more streams are opened after it.
 processors, and no more than one for each 4 MiB of those 56 (14 with 1 GB). A stream has
 its turn from the read of a batch until it waits for something, such as a client that
 does not read or the end of the log, and stands at the end of the line for the next
-batch. None is refused, and one that has caught up needs no turn
+batch. None is refused. Streams that have caught up have turns of their own, as many
+again, so an event that comes now does not wait for those that read old ones
 ([ADR-327](decisions.md#adr-327--streams-that-are-behind-take-turns)).
 
 ```mermaid

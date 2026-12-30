@@ -157,7 +157,7 @@ pub struct Engine {
     /// Wakes the change streams after each publication. They read the entries from the log.
     pub(crate) published: broadcast::Sender<()>,
     /// The turns of the change streams that read ([`Engine::stream_turns`]).
-    pub(crate) stream_turns: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
+    pub(crate) stream_turns: std::sync::OnceLock<crate::watch::StreamTurns>,
     /// Collections buried without an entry of their own, one notice per burial
     /// or per sweep (ADR-229): what ends a collection-scope change stream and
     /// makes the vector cache forget a graph when no `DropCollection` entry

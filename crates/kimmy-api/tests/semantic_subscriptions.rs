@@ -592,6 +592,49 @@ async fn ws_semantic_watch_replays_from_start_and_resume_after() {
     assert_eq!(live["documentKey"]["_id"], "e4", "{live}");
 }
 
+/// Chunks that were replaced since are scored as the set that they were, also when the stream has read some of them and
+/// waits for its turn to read the others: not that nothing comes says that the set is whole, but the end of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_semantic_watch_scores_a_set_whole_while_others_have_the_turns() {
+    const DOCS: usize = 12;
+    let server = Server::start().await;
+    let tok = server.login("root", ROOT_PASSWORD).await;
+    server.create_collection_with_byo_vectors(&tok, "app", "events", 3, "cosine").await;
+    let chunk = |at: usize, vector: [f64; 3]| json!({ "chunk": at, "vector": vector, "text": "t" });
+    let (miss, hit) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    for i in 0..DOCS {
+        let id = format!("e{i}");
+        server.insert_doc(&tok, "app", "events", json!({ "_id": id, "body": "one" })).await;
+        // The one that matches is the last of its set, and the set is replaced.
+        let first = json!([chunk(0, miss), chunk(1, miss), chunk(2, miss), chunk(3, hit)]);
+        server.put_vectors(&tok, "app", "events", &id, first).await;
+        server.put_vectors(&tok, "app", "events", &id, json!([chunk(0, miss)])).await;
+    }
+    // From here on a stream reads one entry at a time, and between two of them others have the turns.
+    server.engine.set_merge_state_memory(1);
+    let turns = server.engine.turns_of_streams_that_are_behind();
+    let all = u32::try_from(turns.available_permits()).unwrap();
+    let others = tokio::spawn(async move {
+        loop {
+            let _all = turns.acquire_many(all).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    });
+
+    let sem = encode_query_param(&json!({ "vector": hit, "minScore": 0.8 }).to_string());
+    let path = format!("/v1/db/app/coll/events/watch?from_start=true&semantic={sem}");
+    let mut ws = server.ws_connect(&path, &tok).await.expect("from_start semantic ws");
+    let mut matched = Vec::new();
+    while matched.len() < DOCS
+        && let Some(event) = next_ws_json(&mut ws).await
+    {
+        assert_eq!(event["operationType"], "semanticMatch", "{event}");
+        matched.push(event["documentKey"]["_id"].as_str().unwrap().to_owned());
+    }
+    others.abort();
+    assert_eq!(matched, (0..DOCS).map(|i| format!("e{i}")).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn ws_semantic_watch_invalidates_on_vector_config_change_and_disable() {
     let server = Server::start().await;

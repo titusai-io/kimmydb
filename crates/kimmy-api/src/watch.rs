@@ -467,6 +467,8 @@ async fn pump(
         return;
     }
     loop {
+        // Whether the end of the log is of use: the chunks of one set that are gathered are all there then.
+        let gathers = pending_historical.is_some();
         tokio::select! {
             biased;
             () = async {
@@ -501,7 +503,13 @@ async fn pump(
                     Some(Ok(_)) => continue,
                 }
             }
-            event = stream.next(&state.engine) => {
+            event = async {
+                if gathers {
+                    stream.next_or_end(&state.engine).await
+                } else {
+                    stream.next(&state.engine).await.map(Some)
+                }
+            } => {
                 let Some(event) = event else {
                     if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take()) {
                         let _ = flush_pending_historical(
@@ -517,6 +525,25 @@ async fn pump(
                         .await;
                     }
                     break;
+                };
+                let Some(event) = event else {
+                    // The end of the log. Before it, that nothing comes says nothing of the set: a stream waits for its turn.
+                    if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take())
+                        && !flush_pending_historical(
+                            &mut socket,
+                            &state,
+                            ctx,
+                            filter.as_ref(),
+                            &mut emitted_sets,
+                            &mut skipped_since_send,
+                            &mut last_sent,
+                            pending,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
                 };
                 if let Some(ctx) = semantic.as_ref() {
                     match &event {
@@ -891,23 +918,6 @@ async fn pump(
                 }
                 skipped_since_send = 0;
                 last_sent = Instant::now();
-            }
-            () = tokio::task::yield_now(), if pending_historical.is_some() => {
-                if let (Some(ctx), Some(pending)) = (semantic.as_ref(), pending_historical.take())
-                    && !flush_pending_historical(
-                        &mut socket,
-                        &state,
-                        ctx,
-                        filter.as_ref(),
-                        &mut emitted_sets,
-                        &mut skipped_since_send,
-                        &mut last_sent,
-                        pending,
-                    )
-                    .await
-                {
-                    break;
-                }
             }
         }
     }
