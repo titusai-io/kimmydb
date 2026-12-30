@@ -602,6 +602,7 @@ struct PreparedFind {
     continuable: bool,
 }
 
+mod doc_text;
 mod find_page;
 use find_page::{Behind, Held, Kept, Made, Page};
 
@@ -1886,19 +1887,21 @@ async fn get_doc_response_inner(
     let asked = covers.unwrap_or_default();
     let mut room = None;
     loop {
-        let bytes = match read_doc(state, db, coll, (id, &doc_id), asked, &mut room, client)? {
+        let read = read_doc(state, db, coll, (id, &doc_id), asked, &mut room, client)?;
+        let bytes = match read {
             Read::Made(answer) => {
                 return doc_response(state, answer, covers.is_some(), room, client);
             }
             Read::NoRoom(bytes) => bytes,
         };
-        // Whoever has room goes on, also where the document has grown meanwhile.
+        // What it has goes back before it waits for all of it.
+        drop(room.take());
         room = Some(state.page_memory().unsent().turn(client, bytes).await);
     }
 }
 
 /// The version of a document, its text, and what it answers to `covers`.
-type DocAnswer = (String, Vec<u8>, Vec<bool>);
+type DocAnswer = (String, crate::limits::ChunkedBody, Vec<bool>);
 
 /// What a read of one document came to.
 enum Read {
@@ -1918,78 +1921,63 @@ fn read_doc(
     room: &mut Option<crate::unsent::Room>,
     client: Option<std::net::SocketAddr>,
 ) -> Result<Read, ApiError> {
-    // What the read had before takes no more where this is longer: it is counted, and goes on.
-    let mut fits = |bytes: usize| {
-        if let Some(room) = room {
-            room.at_least(bytes);
-        } else if crate::unsent::Unsent::counts(bytes) {
-            *room = state.page_memory().unsent().room_now(client, bytes);
-            return room.is_some();
-        }
-        true
-    };
-    let (mut rendered, mut length) = (None::<DocAnswer>, 0);
+    let unsent = state.page_memory().unsent();
+    let mut read = None;
     let outcome = state
         .engine
         .read_versioned_covering_raw(db, coll, doc_id, asked, |version, body_bytes, covers| {
-            length = body_bytes.len();
-            if !fits(length) {
-                return Ok(());
-            }
             let raw_doc = bson::RawDocument::from_bytes(body_bytes).map_err(|e| {
                 kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
             })?;
-            let mut buf = Vec::with_capacity(body_bytes.len().saturating_mul(2).max(128));
-            serde_json::to_writer(&mut buf, &crate::json::RawDocJson(raw_doc)).map_err(|e| {
-                kimmy_storage::StorageError::Corrupt(format!("json serialization failed: {e}"))
-            })?;
-            rendered = Some((version.encode(), buf, covers));
+            let doc = crate::json::RawDocJson(raw_doc);
+            let text =
+                doc_text::write(&doc, body_bytes.len(), unsent, room, client).map_err(|e| {
+                    kimmy_storage::StorageError::Corrupt(format!("json serialization failed: {e}"))
+                })?;
+            read = Some(text.map(|text| (version.encode(), text, covers)));
             Ok(())
         })
         .map_err(|e| map_collection_err(state, db, coll, e))?;
 
-    let answer = match outcome {
-        kimmy_storage::RawDocReadOutcome::Found => rendered,
-        kimmy_storage::RawDocReadOutcome::NotFound => {
-            return Err(ApiError::not_found(format!("no document with _id {id}")));
-        }
+    let read = match outcome {
+        kimmy_storage::RawDocReadOutcome::Found => read,
+        kimmy_storage::RawDocReadOutcome::NotFound => None,
         kimmy_storage::RawDocReadOutcome::Fallback(resolved) => {
             if state.engine.vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)? {
                 return Err(ApiError::vectors_settling(db, coll));
             }
             match state.engine.get_versioned_covering(&resolved.meta, doc_id, asked)? {
                 Some((version, doc, answers)) => {
-                    let mut buf = Vec::with_capacity(256);
-                    serde_json::to_writer(&mut buf, &crate::json::DocJson(&doc)).map_err(|e| {
+                    let (doc, stored) = (crate::json::DocJson(&doc), doc_text::UNKNOWN);
+                    let text = doc_text::write(&doc, stored, unsent, room, client);
+                    let text = text.map_err(|e| {
                         ApiError::internal(format!("could not write the answer: {e}"))
                     })?;
-                    Some((version.encode(), buf, answers))
+                    Some(text.map(|text| (version.encode(), text, answers)))
                 }
-                None => return Err(ApiError::not_found(format!("no document with _id {id}"))),
+                None => None,
             }
         }
     };
-    Ok(match answer {
-        // The text is longer than what is stored, as a rule by little.
-        Some(answer) if fits(answer.1.len()) => Read::Made(answer),
-        Some((_, text, _)) => Read::NoRoom(text.len()),
-        None => Read::NoRoom(length),
-    })
+    match read {
+        Some(read) => Ok(read.map_or_else(Read::NoRoom, Read::Made)),
+        None => Err(ApiError::not_found(format!("no document with _id {id}"))),
+    }
 }
 
 fn doc_response(
     state: &SharedState,
-    (stamp, buf, covers): DocAnswer,
+    (stamp, text, covers): DocAnswer,
     covers_present: bool,
     room: Option<crate::unsent::Room>,
     client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
-    let length = buf.len();
+    let length = text.len();
     let mut response = if crate::unsent::Unsent::counts(length) {
-        let body = crate::limits::HeldBody::new(buf.into(), None);
+        let body = crate::limits::HeldBody::from_chunks(text.into_chunks(), None);
         json_response_of(length, state.page_memory().unsent().send(body, room, client))
     } else {
-        json_bytes_response(buf)
+        json_bytes_response(text.into_one())
     };
     response.headers_mut().insert(
         axum::http::header::ETAG,

@@ -286,11 +286,15 @@ impl Room {
         self.bytes
     }
 
-    /// Count `bytes` where that is more than what was asked for.
-    pub(crate) fn at_least(&mut self, bytes: usize) {
-        if bytes > self.bytes {
-            self.resize(bytes);
+    /// Count `bytes`, which are more than what was asked for, if another could begin now.
+    pub(crate) fn grow(&mut self, bytes: usize) -> bool {
+        let mut state = self.of.state();
+        let has_room = self.of.has_room(&state, self.client);
+        if has_room {
+            let had = std::mem::replace(&mut self.bytes, bytes);
+            self.of.add(&mut state, self.client, bytes.saturating_sub(had));
         }
+        has_room
     }
 
     /// Count `bytes` in place of what was asked for.

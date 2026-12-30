@@ -764,3 +764,47 @@ async fn a_read_waits_while_its_connection_has_too_much_that_is_not_sent() {
         waits = left;
     }
 }
+
+/// A document whose text is six times as long as what is stored of it has room for its text before it
+/// is made: where each needs all of it, one is made after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_much_longer_than_its_document_has_room_for_all_of_it() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let escapes = "\u{1}".repeat(MIB);
+    let (state, _) = stored(&dir, &[doc! { "_id": "e", "s": &escapes }, doc! { "_id": "s" }]);
+    // All connections together may have 4 MiB that wait, and one of them 1.
+    let state = with_pages(&state, 8 * MIB);
+    let get = |id: &'static str, port: u16| {
+        let state = state.clone();
+        async move {
+            let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            get_doc_response(&state, &root(), "app", "orders", id, None, client).await.unwrap()
+        }
+    };
+    let expected = json!({ "_id": "e", "s": escapes }).to_string();
+    assert!(expected.len() > 6 * MIB);
+    let soon = std::time::Duration::from_secs(20);
+    let first = tokio::time::timeout(soon, get("e", 1)).await.expect("alone it does not wait");
+    let mut waits: Vec<_> = (2..8).map(|port| tokio::spawn(get("e", port))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(waits.iter().all(|read| !read.is_finished()), "all of the room is taken");
+    let mut answer = first;
+    loop {
+        let text = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert!(text == expected.as_bytes(), "{} bytes", text.len());
+        // It has its room until its last piece is let go.
+        drop(text);
+        if waits.is_empty() {
+            break;
+        }
+        let (next, _, left) = tokio::time::timeout(soon, futures::future::select_all(waits))
+            .await
+            .expect("their turn");
+        answer = next.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(left.iter().all(|read| !read.is_finished()), "two of 6 MiB in a room of 4");
+        waits = left;
+    }
+    assert!(state.page_memory().unsent().has_room(None));
+}

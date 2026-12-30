@@ -771,6 +771,14 @@ impl ChunkedBody {
         Self { chunks: vec![Bytes::from(bytes)], len }
     }
 
+    /// All of it in one piece: for a small one, which is in one as a rule.
+    pub(crate) fn into_one(mut self) -> Bytes {
+        match self.chunks.len() {
+            0 | 1 => self.chunks.pop().unwrap_or_default(),
+            _ => self.to_vec().into(),
+        }
+    }
+
     pub(crate) fn into_chunks(self) -> Vec<Bytes> {
         self.chunks
     }
