@@ -25,6 +25,15 @@ use anyhow::Context;
 /// `MIMALLOC_VERBOSE=1` output so any future ABI shift fails CI immediately.
 pub(crate) const MI_OPTION_ALLOW_THP: c_int = 43;
 
+/// Enum discriminant of `mi_option_page_reclaim_on_free`, asserted as [`MI_OPTION_ALLOW_THP`] is.
+///
+/// A page of the allocator that is full belongs to no thread, and whoever frees its last block frees it. With
+/// mimalloc's default of `0` the thread that filled it gets it back as soon as it frees one block of it. What others free
+/// there is then counted as used until that thread wants a block of the same size or ends, and a worker may wait for minutes. The
+/// page cache is filled by one worker and evicted by all, so a member of 1 GiB that had been read held up to 484 MiB for
+/// 319 MiB of cached pages. With `-1` such a page stays with none (ADR-334).
+pub(crate) const MI_OPTION_PAGE_RECLAIM_ON_FREE: c_int = 35;
+
 unsafe extern "C" {
     fn mi_option_set_default(option: c_int, value: c_long);
     fn mi_collect(force: bool);
@@ -35,6 +44,14 @@ unsafe extern "C" {
 pub(crate) fn give_back() {
     // SAFETY: it frees what no one holds, and may be called at any time from any thread.
     unsafe { mi_collect(true) }
+}
+
+/// Gives back what was freed more than a second ago. The allocator does so itself, but only when a thread frees more, so
+/// a member that has nothing to do after a large request would keep what that took. It costs a look at the clock
+/// where there is nothing to give back.
+pub(crate) fn give_back_what_was_freed_before() {
+    // SAFETY: as in `give_back`.
+    unsafe { mi_collect(false) }
 }
 
 /// [`give_back`], if this process holds more than half of the `memory` bytes that it may have. With less there is room for
@@ -64,7 +81,8 @@ pub(crate) fn on_a_thread_that_ends<T: Send>(work: impl FnOnce() -> T + Send) ->
     })
 }
 
-/// Sets mimalloc's default for `mi_option_allow_thp` to `0` (disabled).
+/// Sets mimalloc's defaults for `mi_option_allow_thp` to `0` (disabled) and for `mi_option_page_reclaim_on_free` to `-1`
+/// (never).
 ///
 /// In mimalloc's `src/options.c`, `mi_option_set_default` only writes
 /// `mi_options[option].value = value` when `desc->init != MI_OPTION_INITIALIZED`:
@@ -76,14 +94,15 @@ pub(crate) fn on_a_thread_that_ends<T: Send>(work: impl FnOnce() -> T + Send) ->
 ///   operator's value and marks `desc->init = MI_OPTION_INITIALIZED`.
 /// - Called after `_mi_auto_process_init`: no-op if `MIMALLOC_ALLOW_THP` was set
 ///   (`MI_OPTION_INITIALIZED`), and idempotent (`0`) otherwise.
-extern "C" fn disable_thp_by_default() {
-    // SAFETY: `MI_OPTION_ALLOW_THP` (43) is a valid `mi_option_t` index in the
-    // linked mimalloc 3.3.2 static library. `mi_option_set_default` performs only
-    // a bounds-checked write into mimalloc's static `mi_options` table — no
+extern "C" fn set_defaults() {
+    // SAFETY: both are valid `mi_option_t` indices in the linked mimalloc 3.3.2
+    // static library. `mi_option_set_default` performs only a bounds-checked
+    // write into mimalloc's static `mi_options` table — no
     // allocations, no TLS, no locks, and no libc calls — so it is sound to invoke
     // from an early `.init_array` constructor before `_mi_auto_process_init`.
     unsafe {
         mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
+        mi_option_set_default(MI_OPTION_PAGE_RECLAIM_ON_FREE, -1);
     }
 }
 
@@ -96,12 +115,12 @@ extern "C" fn disable_thp_by_default() {
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(link_section = ".init_array.00100")]
-static DISABLE_THP_DEFAULT_INIT: extern "C" fn() = disable_thp_by_default;
+static SET_DEFAULTS_INIT: extern "C" fn() = set_defaults;
 
-/// Ensures `mi_option_allow_thp` defaults to `0` on targets without the Linux
+/// Ensures the defaults of [`set_defaults`] on targets without the Linux
 /// `.init_array.00100` constructor (and acts as an idempotent fallback on Linux).
-pub(crate) fn ensure_thp_default() {
-    disable_thp_by_default();
+pub(crate) fn ensure_defaults() {
+    set_defaults();
 }
 
 #[cfg(test)]
@@ -166,6 +185,53 @@ mod tests {
         assert!(after + 128 * MIB < full, "{after} bytes of {full} after 192 MiB were freed");
     }
 
+    /// A worker fills the page cache and evicts a little of it, the others evict the rest while it waits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_others_free_is_not_kept_by_the_thread_that_made_it() {
+        const MIB: usize = 1 << 20;
+        let _alone = ALONE.lock();
+        let (made, taken) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // As large as a cached page of 16 KiB with its header, of which the allocator puts 25 on one of its own.
+            let mut blocks: Vec<Vec<u8>> = (0..12 * 1024).map(|_| vec![1; 16400]).collect();
+            let mut at = 0;
+            blocks.retain(|_| {
+                at += 1;
+                at % 20 != 0
+            });
+            made.send(blocks).unwrap();
+            stopped.recv().unwrap_err();
+        });
+        let blocks = taken.recv().unwrap();
+        let full = held();
+        drop(blocks);
+        give_back();
+        let after = held();
+        drop(stop);
+        worker.join().unwrap();
+        assert!(after + 128 * MIB < full, "{after} bytes of {full} after 182 MiB were freed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_freed_a_while_ago_is_given_back_with_no_one_freeing_more() {
+        const MIB: usize = 1 << 20;
+        let _alone = ALONE.lock();
+        let block = vec![1u8; 128 * MIB];
+        let full = held();
+        drop(block);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut after = held();
+        while after + 96 * MIB > full && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            give_back_what_was_freed_before();
+            after = held();
+        }
+        assert!(after + 96 * MIB < full, "{after} bytes of {full} after 128 MiB were freed");
+    }
+
     #[test]
     fn a_panic_on_the_thread_reaches_who_waits_for_it() {
         let panicked = std::panic::catch_unwind(|| {
@@ -185,9 +251,9 @@ mod tests {
 
         // On Linux, `.init_array.00100` must already have set the default before
         // `main()` and before mimalloc initialized. On non-Linux targets there is
-        // no pre-main constructor, so `main()` invokes `ensure_thp_default()`.
+        // no pre-main constructor, so `main()` invokes `ensure_defaults()`.
         #[cfg(not(target_os = "linux"))]
-        ensure_thp_default();
+        ensure_defaults();
 
         // SAFETY: `MI_OPTION_ALLOW_THP` is a valid `mi_option_t` index.
         let value = unsafe { mi_option_get(MI_OPTION_ALLOW_THP) };

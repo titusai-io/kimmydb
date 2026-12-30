@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     // On Linux this was already applied before mimalloc's own constructor via
     // `.init_array.00100`; calling it again here is idempotent and covers
     // non-Linux targets (ADR-288).
-    allocator::ensure_thp_default();
+    allocator::ensure_defaults();
 
     let cli = Cli::parse();
 

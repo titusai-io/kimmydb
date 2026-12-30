@@ -1,6 +1,6 @@
 //! `kimmyd` disables mimalloc Transparent Huge Pages (`allow_thp`) by default at
 //! startup while preserving the `MIMALLOC_ALLOW_THP` environment variable override
-//! ([ADR-288](../../../docs/decisions.md)).
+//! ([ADR-288](../../../docs/decisions.md)), and gives back what a large request freed.
 //!
 //! These tests run against the shipped `kimmyd` binary so they verify the real
 //! pre-main `.init_array` constructor ordering, mimalloc's `MIMALLOC_VERBOSE=1`
@@ -70,7 +70,7 @@ fn default_disables_thp_and_matches_option_index() {
     );
     // On Linux, the `.init_array.00100` constructor runs before mimalloc's
     // `_mi_options_post_init()`, so `MIMALLOC_VERBOSE=1` prints `allow_thp: 0`.
-    // On non-Linux targets, `ensure_thp_default()` runs in `main()` after
+    // On non-Linux targets, `ensure_defaults()` runs in `main()` after
     // `_mi_options_post_init()` has already printed.
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -79,6 +79,18 @@ fn default_disables_thp_and_matches_option_index() {
     );
     #[cfg(not(target_os = "linux"))]
     let _ = value;
+}
+
+/// The same for `page_reclaim_on_free`: a page that several threads free in stays with none of them.
+#[test]
+fn a_page_is_not_given_back_to_the_thread_that_filled_it() {
+    const EXPECTED_INDEX: usize = 35;
+    let options = run_kimmyd_verbose(&[("MIMALLOC_PAGE_RECLAIM_ON_FREE", "1")]);
+    let index = options.iter().position(|(name, _)| name == "page_reclaim_on_free");
+    assert_eq!(index, Some(EXPECTED_INDEX), "MI_OPTION_PAGE_RECLAIM_ON_FREE in allocator.rs");
+    assert_eq!(options[EXPECTED_INDEX].1, "1", "the environment still decides");
+    #[cfg(target_os = "linux")]
+    assert_eq!(run_kimmyd_verbose(&[])[EXPECTED_INDEX].1, "-1");
 }
 
 #[test]
@@ -117,6 +129,7 @@ mod linux_proc_thp {
 
     struct RunningNode {
         child: Child,
+        port: u16,
         _tmp: tempfile::TempDir,
     }
 
@@ -166,7 +179,7 @@ mod linux_proc_thp {
             assert!(Instant::now() < deadline, "timed out waiting for kimmyd on {addr}");
             std::thread::sleep(Duration::from_millis(25));
         }
-        RunningNode { child, _tmp: tmp }
+        RunningNode { child, port, _tmp: tmp }
     }
 
     fn proc_status_thp_enabled(pid: u32) -> Option<String> {
@@ -218,6 +231,50 @@ mod linux_proc_thp {
                 );
             }
         }
+    }
+
+    fn proc_status_anon_mib(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
+        line.split_whitespace().next().unwrap().parse::<u64>().unwrap() / 1024
+    }
+
+    /// What a large request freed is given back by a node that has nothing to do after it. The allocator alone does it
+    /// only when somebody frees more, and an idle node kept it for as long as it was looked at, 20 seconds.
+    #[tokio::test]
+    async fn an_idle_node_gives_back_what_a_large_request_freed() {
+        let node = spawn_kimmyd(&[("KIMMY_MAX_BODY_BYTES", "100000000")]);
+        let (pid, url) = (node.child.id(), |path| format!("http://127.0.0.1:{}{path}", node.port));
+        let http = reqwest::Client::new();
+        let start = Instant::now();
+        while !http.get(url("/readyz")).send().await.is_ok_and(|a| a.status() == 200) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the node is not ready");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let login = serde_json::json!({"user": "root", "password": "mimalloc-thp-test-password"});
+        let answer = http.post(url("/v1/auth/login")).json(&login).send().await.unwrap();
+        let answer: serde_json::Value = answer.json().await.unwrap();
+        let token = answer["token"].as_str().unwrap();
+        let before = proc_status_anon_mib(pid);
+
+        // Refused behind its last byte, so that nothing of it stays in the store or its page cache.
+        let body = format!("{{\"a\": \"{}\"", "z".repeat(90 << 20));
+        let sent = http.post(url("/v1/db/lab/coll/c/docs")).bearer_auth(token);
+        let sent = sent.header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(sent.status(), 400);
+        let after = proc_status_anon_mib(pid);
+        assert!(after >= before + 60, "{after} MiB after the request, {before} before it");
+
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut idle = after;
+        while idle > before + 30 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            idle = proc_status_anon_mib(pid);
+        }
+        assert!(
+            idle <= before + 30,
+            "{idle} MiB of {after} after ten idle seconds, {before} before"
+        );
     }
 }
 
