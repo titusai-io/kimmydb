@@ -35428,7 +35428,9 @@ The process of a member with a memory limit of 1 GiB, no swap and 200,000 docume
 | 32 updates at one time | not measured | 811 MB |
 | 32 bodies of 2 MB in chunks of one byte, without the documents | ended | 301 MB, all answered |
 
-The updates are answered `413 document_too_large` before and after, because the document that they make is over what [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member) lets one write take on this member. @@SPEED@@
+The updates are answered `413 document_too_large` before and after, because the document that they make is over what [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member) lets one write take on this member.
+
+The processor time of small requests was measured against the build before, in turns on one machine, 14 rounds each. An insert, a bulk of 100, the three kinds of update and an aggregation took between 2.3 % less and 1.6 % more, which is the noise of the measurement. A `find` by `_id` took 1 % less, one with a list of 100 `_id`s 8 % less, and one with a filter of 10 KB 16 % less. An insert that 20 change streams with a `$regex` filter read took 3.9 % more in one order of the two members and 1.3 % less in the other.
 
 **Alternatives rejected.**
 - *To refuse a body whose figure is more than the member has.* Such a body is within every documented limit, the client can do nothing about it, and on a member with memory to spare it works today.
