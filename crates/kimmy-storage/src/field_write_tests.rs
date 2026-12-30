@@ -359,7 +359,11 @@ impl crate::ModifySpec for Wide {
     fn apply(&self, doc: &Document) -> Result<Option<Document>, String> {
         Ok(Some(doc.clone()))
     }
-    fn effects(&self, _: &Document) -> Option<Result<kimmy_core::effects::Effects, String>> {
+    fn effects(
+        &self,
+        _: &Document,
+        _: &Document,
+    ) -> Option<Result<kimmy_core::effects::Effects, String>> {
         Some(Ok(kimmy_core::effects::Effects::new()))
     }
     fn upsert(&self) -> Option<Result<Document, String>> {
