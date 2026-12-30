@@ -497,6 +497,7 @@ async fn count_request(
     // refusal that did not happen. Its 401s are still challenged: an expired
     // token is exactly what a challenge is for.
     let is_refresh = request.uri().path() == "/v1/auth/refresh";
+    let http2 = request.version() == axum::http::Version::HTTP_2;
 
     let span = timed.then(|| request_span(&request)).filter(|s| !s.is_disabled());
     let mut response = match &span {
@@ -526,7 +527,8 @@ async fn count_request(
     if let Some(code) = response.extensions().get::<crate::error::ErrorCode>() {
         state.metrics.record_refused(*code);
     }
-    response
+    // The answers of an HTTP/2 connection take turns, and here is every one of them.
+    if http2 { crate::limits::in_pieces(response) } else { response }
 }
 
 /// Answer a refusal with the challenge RFC 6750 §3 requires.

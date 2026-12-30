@@ -649,6 +649,63 @@ impl<H: Unpin> HttpBody for HeldBody<H> {
     }
 }
 
+/// An answer over HTTP/2 that goes out in pieces of [`ANSWER_CHUNK_BYTES`] at most (ADR-329).
+///
+/// The answers of one connection take turns, a frame each. A client says how large a frame may be,
+/// and some say 1 MiB, so an answer in one piece of that size went out in one turn, and a small one
+/// waited for a megabyte of each answer beside it. The pieces are slices: nothing is copied.
+struct InPieces {
+    body: axum::body::Body,
+    /// What is left of the last piece that the body gave.
+    rest: Bytes,
+}
+
+/// `response` as one that lets others go between its pieces, where it is long enough for that.
+pub(crate) fn in_pieces(response: axum::response::Response) -> axum::response::Response {
+    let most = response.body().size_hint().upper();
+    if most.is_some_and(|bytes| bytes <= ANSWER_CHUNK_BYTES as u64) {
+        return response;
+    }
+    response.map(|body| axum::body::Body::new(InPieces { body, rest: Bytes::new() }))
+}
+
+impl HttpBody for InPieces {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.rest.is_empty() {
+            match std::task::ready!(Pin::new(&mut this.body).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) if data.len() > ANSWER_CHUNK_BYTES => this.rest = data,
+                    Ok(data) => return Poll::Ready(Some(Ok(Frame::data(data)))),
+                    Err(other) => return Poll::Ready(Some(Ok(other))),
+                },
+                end => return Poll::Ready(end),
+            }
+        }
+        let piece = this.rest.split_to(this.rest.len().min(ANSWER_CHUNK_BYTES));
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let (mut hint, rest) = (self.body.size_hint(), self.rest.len() as u64);
+        if let Some(most) = hint.upper() {
+            hint.set_upper(most + rest);
+        }
+        hint.set_lower(hint.lower() + rest);
+        hint
+    }
+}
+
 /// `body`, which is complete already, as one that keeps `hold` until it has been sent or is
 /// dropped ([`HeldBody`]): for a response that another crate has made out of what `hold` is
 /// charged for, as the MCP service does. A page of documents is one here too, and is ended as one if

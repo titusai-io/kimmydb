@@ -542,6 +542,9 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   of it that limits the connections, or more memory, bounds that.
 - **An HTTP/2 connection takes 512 requests at one time, and 448 bodies may wait on it.** The next body that would have to wait is answered `503`
   at once, so small requests get through beside those that wait. A client that has more large bodies under way takes a second connection.
+- **Give small requests a connection of their own beside a hundred or more large bodies on a slow link.** Some HTTP/2 clients send the heads of
+  their requests one after the other, each behind a part of every body that is on its way. With 150 bodies of 1.8 MB over 40 MB/s a small
+  `find` on the same connection waited up to 7 s at such a client before it was sent. With 32 it was 0.4 and 0.6 s.
 - **A quarter of the account, and of those that wait, is for new documents and vectors only**, so that reads that go on for long do not
   keep them out.
 - `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that

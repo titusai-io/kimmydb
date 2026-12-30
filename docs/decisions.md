@@ -35242,3 +35242,34 @@ A put that nothing goes past is as before, with its vectors encoded outside of t
 **Tests.** `a_put_that_another_goes_past_is_stored_after_it` has another put, alone and with a change of another field, between the read of a put and its write, for one document and for a batch, with vectors of the client and in a collection that the server embeds, and one with others that go past every time. `a_put_whose_text_changed_meanwhile_leaves_the_servers_vectors` and `a_batch_made_again_says_of_no_document_that_its_vectors_are_of_the_new_text` hold the rule of the fingerprint. `a_put_whose_document_has_not_come_is_refused_the_first_time` counts the tries. `a_put_whose_document_is_deleted_meanwhile_says_that_it_is_gone`. `a_put_and_a_delete_lower_than_the_set_held_are_refused_and_change_nothing` still holds the `503` where the document has not come.
 
 **Costs.** A put that was passed three times encodes its vectors while it holds the writer: those of one document, or of a whole batch. It reads the headers of the documents for that, and in a collection that the server embeds the documents, whose text it compares. A batch keeps its vectors until it is stored, beside what is encoded of them.
+
+---
+
+## ADR-329 — An answer over HTTP/2 has no more of a turn than 64 KiB
+
+**Status:** accepted, for 0.77.0. Goes with [ADR-326](#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection), which bounds what waits to be sent. Answers are the same, byte for byte.
+
+**The problem.** The answers of one HTTP/2 connection take turns, and a turn is a frame. The client says how large a frame may be. Some leave it at 16 KiB and some say 1 MiB, the HTTP library of Go among them. The pages of `find` and the answers of `aggregate` were handed over in pieces of 64 KiB, and other answers in one piece, so a document of 1 MB went out in one turn. Small answers were made at once, and then stood in the queue of the connection behind a megabyte of each answer in front of them.
+
+**Measured** with a client in Go that has 150 requests for 1 MB at one time on one connection over a link of 40 MB/s, and beside them one small `find` after the other. The slowest of these, from the fastest to the slowest run (three with the change, more without it):
+
+| 150 answers of 1 MB | 0.76.0 | Now |
+|---|---:|---:|
+| Documents by `GET` | 2.8 to 5.3 s | 0.72 to 0.74 s |
+| `find_and_modify` | 2.6 to 4.0 s | 0.70 to 0.72 s |
+| Pages of `find` | 0.72 to 0.78 s | 0.71 to 0.73 s |
+
+Nearly all of that time was spent at the member, in the queue of the connection. None was spent for a place among the requests, for memory or for a thread. The same small `find` on another connection took 59 ms at most meanwhile. What is left is two turns of 150 pieces, one for the head of the answer and one for its body, and what the system holds for the connection. The large answers take as long as before.
+
+**Decision.** What leaves over HTTP/2 is cut to pieces of 64 KiB in the one place that every answer goes through, so that a new route cannot forget it. ADR-326 cuts what a document by its `_id` is answered with already, because it counts it. The others follow here: `find_and_modify`, the vectors of a document. The pieces are slices of the answer, and nothing is copied. An answer that says that it is no longer than one piece is passed on as it is, and so is all of HTTP/1.1, where a connection has one answer at a time.
+
+**What stays: the bodies of large requests.** In the other direction a small request can wait for longer. With 150 requests of 1.8 MB at one time on the same connection and link, the first small `find` beside them took 3.3 to 7.3 s, and at most 0.5 s with 0.75.0. **It waits at the client and the member has not heard of it:** the library of Go writes the heads of requests one after the other, each behind a frame of every body that may send. Since [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) all of them may, because bodies that wait must not close the connection for the others. With 32 such requests it was 0.4 and 0.6 s. Two ways out were tried in a simulation of the member's windows:
+
+- *Four large bodies of a connection are read at one time*, as much as a connection could have on its way with 0.75.0. The small one takes 0.9 s. But 300 bodies over a link of 400 MB/s with a round trip of 20 ms take 10.7 s instead of 1.5 s, and 150 with one of 100 ms take 23 s instead of 0.9 s, which is near the time that a request may take.
+- *The same, and more of them when nothing has come for some milliseconds.* That is fast on the long links. On the slow one such gaps are there as well, and the small one waits for 4 to 8 s again.
+
+Neither was taken. A client that loads large bodies by the hundred over a slow link uses another connection for its small requests.
+
+**Tests.** `a_large_answer_has_no_more_of_a_turn_than_a_piece_of_it` asks for a document of 1 MB in five ways with a client that takes frames of 1 MiB, and looks at the longest frame of each answer.
+
+**Costs.** More frames for a large answer: nine bytes for each 64 KiB.

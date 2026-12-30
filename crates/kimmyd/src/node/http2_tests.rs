@@ -1,5 +1,6 @@
 //! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319), the
-//! answer of one whose client does not read it (ADR-322), and many of those (ADR-326).
+//! answer of one whose client does not read it (ADR-322), many of those (ADR-326), and small
+//! answers beside large ones (ADR-329).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -42,6 +43,8 @@ struct Exchange {
     ended: bool,
     /// The code that the node gave the request up with.
     reset: Option<u32>,
+    /// The longest frame of the answer.
+    longest: usize,
 }
 
 /// As much of an HTTP/2 client as this takes: it sends what the windows allow, for one request after
@@ -78,10 +81,14 @@ impl Client {
 
     /// Begin a request and say which it is.
     async fn post(&mut self, path: &str, body: String) -> usize {
+        self.ask("POST", path, body).await
+    }
+
+    async fn ask(&mut self, method: &str, path: &str, body: String) -> usize {
         let mut headers = Vec::new();
         let token = format!("Bearer {}", self.token);
         for (name, value) in [
-            (":method", "POST"),
+            (":method", method),
             (":scheme", "http"),
             (":authority", "localhost"),
             (":path", path),
@@ -106,7 +113,7 @@ impl Client {
             }
         }
         let nth = self.requests.len();
-        self.frame(1, 4, nth as u32 * 2 + 1, &headers).await;
+        self.frame(1, 4 | u8::from(body.is_empty()), nth as u32 * 2 + 1, &headers).await;
         self.requests.push(Exchange {
             left: body.into_bytes(),
             window: self.window_of_each,
@@ -114,6 +121,7 @@ impl Client {
             answer: Vec::new(),
             ended: false,
             reset: None,
+            longest: 0,
         });
         nth
     }
@@ -163,7 +171,11 @@ impl Client {
             8 => self.requests[nth].window += i64::from(number(&payload)),
             // `:status: 200` is one byte.
             1 => self.requests[nth].ok = payload[0] == 0x88,
-            0 => self.requests[nth].answer.extend(payload),
+            0 => {
+                let of = &mut self.requests[nth];
+                of.longest = of.longest.max(payload.len());
+                of.answer.extend(payload);
+            }
             3 => self.requests[nth].reset = Some(number(&payload)),
             7 => panic!("the node gave up the connection: {payload:?}"),
             _ => {}
@@ -343,4 +355,41 @@ async fn pages_that_are_not_read_have_a_bound_and_small_requests_go_past_them() 
         serde_json::from_slice::<serde_json::Value>(&of.answer).unwrap()["count"] == 5
     };
     assert!(client.requests[..PAGES].iter().all(whole));
+}
+
+/// A client can take frames of 1 MiB. The answers of its connection take turns by the frame, so none
+/// has more of a turn than 64 KiB, whatever route it comes from: a small one would wait for a
+/// megabyte of each large one beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_answer_has_no_more_of_a_turn_than_a_piece_of_it() {
+    const PIECE: usize = 64 * 1024;
+    let (state, addr, token, _dir) = node().await;
+    let coll = state.engine.create_collection("app", "c").unwrap();
+    let text = "x".repeat(1_000_000);
+    state.engine.insert(&coll, bson::doc! { "_id": 1, "s": &text }).unwrap();
+
+    let mut client = Client::connect(addr, token).await;
+    // SETTINGS: a window of 16 MiB for each request, and frames of up to 1 MiB.
+    let mut settings = Vec::new();
+    for (name, value) in [(4u16, 16u32 << 20), (5, 1 << 20)] {
+        settings.extend(name.to_be_bytes());
+        settings.extend(value.to_be_bytes());
+    }
+    client.frame(4, 0, 0, &settings).await;
+    client.frame(8, 0, 0, &(1u32 << 30).to_be_bytes()).await;
+    let set = r#"{"filter":{"_id":1},"update":{"$set":{"n":1}}}"#;
+    for (method, path, body) in [
+        ("GET", "docs/1", ""),
+        ("POST", "find", r#"{"filter":{"_id":1}}"#),
+        ("POST", "find", "{}"),
+        ("POST", "aggregate", r#"{"pipeline":[{"$match":{"_id":1}}]}"#),
+        ("POST", "find_and_modify", set),
+    ] {
+        let path = format!("/v1/db/app/coll/c/{path}");
+        let nth = client.ask(method, &path, body.into()).await;
+        assert_eq!(client.answers(nth..nth + 1).await, [true], "{path}");
+        let of = &client.requests[nth];
+        let whole = String::from_utf8_lossy(&of.answer).contains(&text);
+        assert_eq!((whole, of.longest), (true, PIECE), "{method} {path} {body}");
+    }
 }
