@@ -10,13 +10,13 @@ use bson::doc;
 use super::checkpoint::{CROWDED, DIRTY_BYTES, IDLE, pause};
 use super::hooks::SMALL;
 use super::in_a_test::{Hooks, with};
-use crate::Engine;
 use crate::engine::WriterHolder;
 use crate::error::StorageError;
 use crate::faults::copy_a_live_store;
 use crate::meta::CollectionMeta;
 use crate::tables::META;
 use crate::wal::Shape;
+use crate::{Engine, OpenOptions};
 
 fn file(dir: &Path) -> PathBuf {
     dir.join("kimmy.redb")
@@ -36,8 +36,17 @@ fn insert(e: &Engine, coll: &CollectionMeta, id: i64, bytes: usize) {
 
 /// Run `f` on an engine whose checkpoints are made by a thread, as a node's are, and stop that thread after it.
 fn scheduled(hooks: Hooks, f: impl FnOnce(&Arc<Engine>, &CollectionMeta)) {
+    scheduled_with(hooks, &OpenOptions::new(), f);
+}
+
+/// [`scheduled`], with what the open is asked for.
+fn scheduled_with(
+    hooks: Hooks,
+    options: &OpenOptions,
+    f: impl FnOnce(&Arc<Engine>, &CollectionMeta),
+) {
     let dir = tempfile::tempdir().unwrap();
-    let e = Arc::new(with(hooks, || Engine::open(&file(dir.path())).unwrap()));
+    let e = Arc::new(with(hooks, || Engine::open_with(&file(dir.path()), options).unwrap()));
     let coll = e.create_collection("shop", "orders").unwrap();
     let keeps = std::thread::spawn({
         let e = Arc::clone(&e);
@@ -369,6 +378,50 @@ fn a_disk_that_is_slower_than_the_writers_does_not_make_anybody_hold_the_writer(
         // Half of what the disk takes for all that may be held. A busy machine alone has made it a second.
         assert!(longest < Duration::from_secs(3), "the writer was held for {longest:?}");
     });
+}
+
+/// A small member asks for less than a large one, and on a disk that is slower than its writers it never holds much more than
+/// that: what one write adds, and no more.
+#[test]
+fn a_member_holds_no_more_for_the_file_than_its_open_asked_for() {
+    const MAY: usize = 8 << 20;
+    let hooks = || Hooks {
+        seeks: Some(Duration::from_micros(500)),
+        shape: Some(Shape::default()),
+        ..Default::default()
+    };
+    let most_held = |options: &OpenOptions, may: usize| {
+        let most = AtomicUsize::new(0);
+        scheduled_with(hooks(), options, |e, coll| {
+            assert_eq!(e.may_hold_for_the_file(), may);
+            let ends = Instant::now() + Duration::from_secs(5);
+            std::thread::scope(|scope| {
+                for writer in 0..4i64 {
+                    // UNSUPERVISED: joined at the end of the scope, in this test.
+                    scope.spawn(move || {
+                        let mut n = writer;
+                        while Instant::now() < ends {
+                            let docs = (0..20).map(|_| {
+                                n += 4;
+                                doc! { "_id": n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64), "pad": "x".repeat(20_000) }
+                            });
+                            e.insert_many(coll, docs.collect()).unwrap();
+                        }
+                    });
+                }
+                while Instant::now() < ends {
+                    most.fetch_max(e.commit_log_reading().held_bytes as usize, SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
+        most.into_inner()
+    };
+    let small = most_held(&OpenOptions::new().held_for_the_file(MAY), MAY);
+    assert!(small > MAY / 4, "premise: the disk is behind, {small}");
+    assert!(small <= MAY + (1 << 20), "{small} bytes were held where {MAY} may be");
+    let large = most_held(&OpenOptions::new(), 256 << 20);
+    assert!(large > 2 * MAY, "premise: without being asked it holds more, {large}");
 }
 
 /// An index drop is a durable commit of the database file, which has to wait for everything before it.

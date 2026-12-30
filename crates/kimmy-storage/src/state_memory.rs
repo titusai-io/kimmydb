@@ -24,16 +24,21 @@
 //!
 //! The pages of documents that clients read are the other large thing in that rest. So a write that is no small one says
 //! what it takes, and is refused if there is no room for it beside them ([`WriteRoom`], ADR-322).
+//!
+//! It has the writer then and cannot wait. Who can, before it asks for the writer, learns from
+//! [`crate::Engine::memory_of_an_update`] what an update will take, without decoding the document (ADR-334).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use bson::{Bson, Document};
+use bson::{Bson, Document, RawBsonRef, RawDocument};
 use kimmy_core::Error as CoreError;
 use kimmy_core::MergePolicy;
 use kimmy_core::limits::MAX_FIELD_POLICY_LEVELS;
 use kimmy_core::merge_state::{Extent, MergeState, PreparedFreshInsert};
+use redb::{ReadableDatabase, ReadableTable};
 
+use crate::codec::RawState;
 use crate::engine::WriteTxn;
 use crate::error::{Result, StorageError};
 use crate::field_write::{FieldWriter, state_of_any_insert};
@@ -73,6 +78,10 @@ const ANY_BODY_BYTE: usize =
 /// of index entries, which are pages and record (`tests/memory_of_a_commit.rs`).
 const KEPT_OF_A_STORED_BYTE: usize = 8;
 const KEPT_OF_AN_ENTRY_BYTE: usize = 4;
+
+/// At least what an update takes for one byte of a document of a `document` collection, which is there twice: an element
+/// has 3 bytes, and a document and an array have 8 for three of them.
+const ANY_COPIED_BYTE: usize = 2 * (ITEM / 3 + 3 * LARGER / 8) + BODY_BYTE;
 
 /// What a document that a filtered write has matched takes for a byte of its body, beside its fields and elements: what is
 /// in them, and the body as it is stored.
@@ -259,6 +268,30 @@ impl crate::Engine {
     pub(crate) fn make_room(&self, memory: usize) -> Result<()> {
         let share = self.memory_of_a_write();
         if memory > share / 8 { self.write_room.hold(memory, share) } else { Ok(()) }
+    }
+
+    /// What an update that adds nothing takes of memory for the largest document that `candidates` names by its key, in
+    /// bytes, or 0 where that is an ordinary write, for which [`Self::make_room`] asks for nothing. It is worked out from
+    /// the stored bytes, for one who does not have the writer yet: what is there may have changed when it has.
+    ///
+    /// Candidates that are found through an index or a scan are not looked up here, and are 0.
+    pub fn memory_of_an_update(
+        &self,
+        coll: &crate::CollectionMeta,
+        candidates: &crate::Candidates,
+    ) -> Result<usize> {
+        let ordinary = self.memory_of_a_write() / 8;
+        let crate::Candidates::Keys(keys) = candidates else { return Ok(0) };
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(crate::tables::DOCS)?;
+        let mut most = 0;
+        for key in keys {
+            let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else { continue };
+            let Some(stored) = crate::codec::doc_record_raw_parts(raw.value())? else { continue };
+            // What cannot be read is refused by the write itself.
+            most = most.max(memory_of_stored(&stored, ordinary).unwrap_or(0));
+        }
+        Ok(if most > ordinary { most } else { 0 })
     }
 
     /// [`crate::field_write::validate_insert`], with room for the state that a tombstone holds. An insert over nothing
@@ -513,4 +546,98 @@ fn count(value: &Bson, in_array: bool, extent: &mut Extent) {
         }
         _ => {}
     }
+}
+
+/// What an update that adds nothing takes over the record `stored`, as [`takes`] and [`StateMemory::admit_copies`] say, or 0
+/// where it cannot be more than an `ordinary` write takes. `None` if the record cannot be read.
+fn memory_of_stored(stored: &crate::codec::RawDocParts<'_>, ordinary: usize) -> Option<usize> {
+    let body = stored.body.len();
+    let state = match stored.state {
+        RawState::Without => {
+            if body.saturating_mul(ANY_COPIED_BYTE) <= ordinary {
+                return Some(0);
+            }
+            let doc = RawDocument::from_bytes(stored.body).ok()?;
+            let mut of = Extent::default();
+            for field in doc {
+                of.items += 1;
+                count_raw(field.ok()?.1, true, &mut of)?;
+            }
+            let copy = ITEM * of.items + DOCUMENT * of.documents + ARRAY * of.arrays;
+            return Some(2 * copy + BODY_BYTE * body);
+        }
+        RawState::Stored(state) => Some(state),
+        RawState::Fresh(_) => None,
+    };
+    let before = Before { state: state.unwrap_or_default(), document: None, body };
+    if at_most(before, body) <= ordinary {
+        return Some(0);
+    }
+    let doc = RawDocument::from_bytes(stored.body).ok()?;
+    let (mut in_state, mut bytes) = (Extent::default(), before.state.len());
+    let mut in_doc = Extent::default();
+    for field in doc {
+        count_raw(field.ok()?.1, false, &mut in_doc)?;
+    }
+    if let Some(state) = state {
+        in_state = MergeState::extent_of(state).ok()?;
+    } else {
+        // A fresh insert's state is built from the document.
+        add_raw_fields(doc, 1, 1, &mut in_state, &mut bytes)?;
+        (in_state.items, in_state.documents, in_state.arrays) =
+            (in_doc.items, in_doc.documents, in_doc.arrays);
+    }
+    Some(
+        CELL * in_state.cells
+            + NAME * in_state.names
+            + ITEM * (in_state.items + 2 * in_doc.items)
+            + DOCUMENT * (in_state.documents + 2 * in_doc.documents)
+            + ARRAY * (in_state.arrays + 2 * in_doc.arrays)
+            + STATE_BYTE * bytes
+            + BODY_BYTE * body,
+    )
+}
+
+/// [`add_fields`] for all fields of a document that has not been decoded.
+fn add_raw_fields(
+    doc: &RawDocument,
+    depth: usize,
+    above: usize,
+    extent: &mut Extent,
+    state: &mut usize,
+) -> Option<()> {
+    for field in doc {
+        let (name, value) = field.ok()?;
+        let name = name.as_str().len();
+        let path = above + name + if name < 128 { 1 } else { 4 };
+        extent.cells += 2;
+        extent.names += 3 * depth;
+        *state += 3 * path + STATE_OF_A_FIELD;
+        if let RawBsonRef::Document(inner) = value {
+            add_raw_fields(inner, depth + 1, path, extent, state)?;
+        }
+    }
+    Some(())
+}
+
+/// [`count`] for a value that has not been decoded.
+fn count_raw(value: RawBsonRef<'_>, in_array: bool, extent: &mut Extent) -> Option<()> {
+    match value {
+        RawBsonRef::Array(items) => {
+            extent.arrays += 1;
+            for item in items {
+                extent.items += 1;
+                count_raw(item.ok()?, true, extent)?;
+            }
+        }
+        RawBsonRef::Document(doc) => {
+            extent.documents += usize::from(in_array);
+            for field in doc {
+                extent.items += usize::from(in_array);
+                count_raw(field.ok()?.1, in_array, extent)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }

@@ -296,8 +296,9 @@ pub fn resolve(limit: Option<usize>, pool: Option<usize>, memory: Memory) -> Res
 }
 
 /// What one write of a document of a `field` collection may take of `memory` for its merge state (ADR-318): a quarter of
-/// what the store leaves of it, with the page cache full, a page of which takes 1.25 times its size, and with all held
-/// that may be held for the database file until a checkpoint is durable. One write has the writer at a time, so it is a
+/// what the store leaves of it, with the page cache full, a page of which takes 1.25 times its size, and with 256 MiB held
+/// for the database file until a checkpoint is durable. A small member holds less ([`crate::cachemem::held_for_the_file`]),
+/// and what that leaves is not shared out: it is for what no account counts. One write has the writer at a time, so it is a
 /// quarter for all of them, and half for one that adds nothing. Where the operator gave nearly all of the memory to the
 /// page cache it is a sixteenth of the memory, so that a member is not closed to ordinary documents.
 pub fn merge_state_share(memory: &Memory, page_cache: u64) -> usize {

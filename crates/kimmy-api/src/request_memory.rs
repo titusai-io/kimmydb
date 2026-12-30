@@ -596,6 +596,37 @@ impl RequestMemory {
         })
     }
 
+    /// Take `bytes` for the update of a very large document, or the whole account where it is more,
+    /// before the update asks for the writer (ADR-334): the bodies that are being parsed and answered
+    /// and the copies of such a document do not fit a small member together. The update must hold
+    /// nothing of the account yet, or two of them could wait for each other.
+    ///
+    /// The thread waits, as it does for the writer after this. Outside a runtime with threads to
+    /// spare nothing could end the wait, so there is none and the update goes on without.
+    fn take_for_an_update(
+        &self,
+        bytes: usize,
+        until: Option<Instant>,
+    ) -> Result<Option<Held>, ApiError> {
+        if let Some(held) = self.account.take_now(Door::Insert, bytes.min(self.bytes())) {
+            return Ok(Some(held));
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Ok(None) };
+        if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Ok(None);
+        }
+        let turn = self.account.take(Door::Insert, bytes, until);
+        let turn = kimmy_storage::blocking(|| runtime.block_on(turn));
+        turn.map(Some).map_err(|waited| {
+            self.refuse(format!(
+                "this update changes a very large document and takes up to {} MB of memory, and the \
+                 bodies of other requests have what it waited {:.1} s for; nothing was written",
+                bytes.div_ceil(1_000_000),
+                waited.as_secs_f64(),
+            ))
+        })
+    }
+
     /// A place in the line for a body of `bytes`. Where there is none the body is refused at once.
     fn line_up(&self, door: Door, bytes: usize, from: Connection) -> Result<Held, ApiError> {
         let unread = from.unread(bytes, self.bytes()).min(self.bytes());
@@ -1016,6 +1047,12 @@ pub fn keep(share: &Share) {
     }
 }
 
+/// Have the request of this task hold `held` as [`keep`] does.
+#[cfg(test)]
+pub(crate) fn keep_for_a_test(held: Held) {
+    KEPT.with(|kept| kept.replace(Some(held)));
+}
+
 /// The request of this task begins to read documents, with its body worked up into a query: it gives
 /// back what it needed only until then. A read can go on for as long as its request may.
 pub(crate) fn settle() {
@@ -1026,6 +1063,26 @@ pub(crate) fn settle() {
             held.settle();
         }
     });
+}
+
+/// The share of the bodies' memory that an update of what `candidates` name takes before it asks for
+/// the writer, and gives back when it is done: none for an ordinary one, and none for a request whose
+/// own body has a share already.
+pub(crate) fn before_an_update(
+    state: &crate::state::SharedState,
+    meta: &kimmy_storage::CollectionMeta,
+    candidates: &kimmy_storage::Candidates,
+) -> Result<Option<Held>, ApiError> {
+    if KEPT.try_with(|kept| kept.borrow().is_some()).unwrap_or(false) {
+        return Ok(None);
+    }
+    match state.engine.memory_of_an_update(meta, candidates)? {
+        0 => Ok(None),
+        bytes => {
+            let until = crate::limits::request_time_left().map(|left| Instant::now() + left);
+            state.request_memory().take_for_an_update(bytes, until)
+        }
+    }
 }
 
 /// The target of the event of a request that [`settle`]s.

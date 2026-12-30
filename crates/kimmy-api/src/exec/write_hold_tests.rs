@@ -1053,3 +1053,100 @@ fn a_deadline_that_passes_after_the_first_commit_does_not_cut_a_later_gather() {
     assert_eq!((&answered["matched"], &answered["commits"]), (&json!(30), &json!(3)));
     assert_eq!(changed(&state), 30);
 }
+
+/// The bodies of other requests and the update of a very large document draw from one account
+/// (ADR-334): the update waits for it before it has the writer, so that others write meanwhile, and
+/// holds it for as long as it writes. An ordinary update asks for nothing, and one whose own body
+/// has a share already does not wait for more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_the_writer() {
+    use crate::request_memory::{Door, RequestMemory, give_back_after, keep_for_a_test};
+    type Write = fn(&SharedState, i64, u64) -> Result<Value, ApiError>;
+    let by_update: Write = |state, id, x| {
+        let set = json!({ "$set": { "x": x } });
+        update(state, &root(), "app", "orders", &set, write(json!({ "_id": id }), false))
+    };
+    let by_find: Write = |state, id, x| {
+        let spec = FindAndModifySpec {
+            filter: Some(json!({ "_id": id })),
+            update: Some(json!({ "$set": { "x": x } })),
+            projection: Some(json!({ "x": 1 })),
+            ..Default::default()
+        };
+        find_and_modify(state, &root(), "app", "orders", spec)
+    };
+    const ACCOUNT: usize = 4 << 20;
+    for (name, write) in [("update", by_update), ("find_and_modify", by_find)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        state.set_request_memory(ACCOUNT);
+        state.engine.set_merge_state_memory(64 << 20);
+        let held = Arc::new(AtomicUsize::new(0));
+        let (of, seen) = (Arc::downgrade(state.request_memory()), Arc::clone(&held));
+        state.engine.set_room_of_large_writes(move |_| {
+            let held = of.upgrade().map_or(0, |of: Arc<RequestMemory>| of.held());
+            seen.store(held, Ordering::SeqCst);
+            Ok(Box::new(()))
+        });
+        state.engine.create_collection("app", "orders").unwrap();
+        let meta = state.engine.get_collection("app", "orders").unwrap();
+        let list = vec![doc! {}; 20_000];
+        for doc in [doc! { "_id": 1i64, "l": list }, doc! { "_id": 2i64 }] {
+            state.engine.insert(&meta, doc).unwrap();
+        }
+        let x_of = |id: i64| {
+            let doc = state.engine.get(&meta, &DocId::Int64(id)).unwrap().unwrap();
+            doc.get("x").and_then(|x| x.as_i64().or(x.as_i32().map(i64::from)))
+        };
+
+        let bodies = state.request_memory().take(Door::Insert, 1 << 20, None).await.unwrap();
+        let large = tokio::spawn({
+            let state = state.clone();
+            async move { write(&state, 1, 1) }
+        });
+        // It waits: what is set aside for it counts as held.
+        let from = Instant::now();
+        while state.request_memory().held() < ACCOUNT {
+            assert!(from.elapsed() < Duration::from_secs(20), "{name}: it does not wait");
+            assert!(!large.is_finished(), "{name}: it did not wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        write(&state, 2, 1).unwrap();
+        assert_eq!((x_of(1), x_of(2)), (None, Some(1)), "{name}: a small one goes on meanwhile");
+        assert!(!large.is_finished(), "{name}");
+
+        // One that holds a share itself goes on without another.
+        give_back_after(async {
+            keep_for_a_test(bodies);
+            write(&state, 1, 2).unwrap();
+        })
+        .await;
+        large.await.unwrap().unwrap();
+        assert_eq!(x_of(1), Some(1), "{name}: the one that waited came last");
+        assert_eq!(held.load(Ordering::SeqCst), ACCOUNT, "{name}: held as it writes");
+        assert_eq!(state.request_memory().held(), 0, "{name}: and given back");
+    }
+}
+
+/// An update that waits longer than its request may is refused, and has written nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_of_a_very_large_document_is_refused_when_the_bodies_keep_their_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = live_state(&dir);
+    state.set_request_memory(4 << 20);
+    state.engine.set_merge_state_memory(64 << 20);
+    state.engine.create_collection("app", "orders").unwrap();
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    state.engine.insert(&meta, doc! { "_id": 1i64, "l": vec![doc! {}; 20_000] }).unwrap();
+    let door = crate::request_memory::Door::Insert;
+    let _bodies = state.request_memory().take(door, 1, None).await.unwrap();
+    let before = oplog_len(&state);
+    let refused = crate::limits::within_request_deadline(Duration::from_millis(500), async {
+        updated(&state, json!({ "_id": 1 }))
+    })
+    .await;
+    let refused = refused.unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Timeout, "{refused:?}");
+    assert!(refused.message.contains("very large document"), "{}", refused.message);
+    assert_eq!((oplog_len(&state), state.request_memory().refusals()), (before, 1));
+}

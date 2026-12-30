@@ -500,3 +500,42 @@ fn a_large_write_has_room_for_as_long_as_it_has_the_writer() {
         }
     }
 }
+
+/// Who has not got the writer yet learns from the stored bytes what the update will ask room for when it has.
+#[test]
+fn what_an_update_takes_is_known_before_it_has_the_writer() {
+    let key = |id: &DocId| Candidates::Keys(vec![crate::docs::doc_key(id).unwrap()]);
+    for policy in [MergePolicy::Field, MergePolicy::Document] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let c = e.create_collection_with_policy("shop", "c", policy, None).unwrap();
+        let mut large = numbers(12_000);
+        large.insert("in", doc! { "a": { "b": 1 }, "l": vec![doc! { "x": [1, 2] }; 20_000] });
+        e.insert(&c, large).unwrap();
+        let mut small = numbers(10);
+        small.insert("_id", 2i64);
+        e.insert(&c, small).unwrap();
+        let known = |id: i64| e.memory_of_an_update(&c, &key(&DocId::Int64(id))).unwrap();
+        assert_eq!(known(1), 0, "{policy:?}: a write that may take any asks for nothing");
+
+        e.set_merge_state_memory(80 << 20);
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let of = Arc::clone(&asked);
+        e.set_room_of_large_writes(move |bytes| {
+            of.lock().push(bytes);
+            Ok(Box::new(()))
+        });
+        // Over the state of the insert, which is not stored, and then over one that is.
+        for set in [One::Set("f1"), One::Set("f2")] {
+            let known = known(1);
+            asked.lock().clear();
+            assert_eq!(e.modify_where(&c, &key(&ID), &set, None).unwrap().modified, 1);
+            let asked = asked.lock()[0];
+            assert!(known.abs_diff(asked) <= asked / 50, "{policy:?}: {known}, asked {asked}");
+        }
+        assert_eq!((known(2), known(3)), (0, 0), "{policy:?}: a small one, and none");
+        assert_eq!(e.memory_of_an_update(&c, &Candidates::Scan).unwrap(), 0);
+        assert!(e.delete(&c, &ID).unwrap());
+        assert_eq!(known(1), 0, "{policy:?}: deleted");
+    }
+}

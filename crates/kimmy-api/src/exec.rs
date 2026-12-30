@@ -3178,7 +3178,12 @@ fn write_matching(
     candidates: kimmy_storage::Candidates,
     modify: Modify,
     stop_after: Option<usize>,
-) -> kimmy_storage::Result<kimmy_storage::ModifyManyOutcome> {
+) -> Result<kimmy_storage::ModifyManyOutcome, ApiError> {
+    // A removal makes no copy of its document.
+    let _room = match modify.update {
+        Some(_) => crate::request_memory::before_an_update(state, meta, &candidates)?,
+        None => None,
+    };
     // A scan's candidates, and a multikey range's fallback, are the whole
     // collection walked in the write transaction: off the async worker
     // (ADR-199).
@@ -3192,6 +3197,7 @@ fn write_matching(
         }
         state.engine.modify_where(meta, &candidates, &modify, stop_after)
     })
+    .map_err(ApiError::from)
 }
 
 impl<'a> Gathering<'a> {
@@ -3586,6 +3592,11 @@ pub fn find_and_modify(
         answer: Some(answer.clone()),
         failures,
         memory: state.aggregate_memory().expressions().clone(),
+    };
+
+    let _room = match modify.update {
+        Some(_) => crate::request_memory::before_an_update(state, &meta, &candidates)?,
+        None => None,
     };
 
     // The last look before the transaction: an upsert on a primary key that is not there

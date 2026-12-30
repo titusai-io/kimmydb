@@ -42,13 +42,13 @@ pub(super) fn directory(database: &Path) -> Arc<dyn WalDir> {
     Arc::new(RealDir::new(super::directory(database)))
 }
 
-/// The sizes of what is held for the database file.
-pub(crate) fn limits() -> Limits {
+/// The sizes of what is held for the database file, of which `held` is what the open asked for.
+pub(crate) fn limits(held: Option<usize>) -> Limits {
     #[cfg(test)]
     if let Some(held) = in_a_test::now().held {
         return Limits { held, ..LIMITS };
     }
-    LIMITS
+    Limits { held: held.unwrap_or(LIMITS.held), ..LIMITS }
 }
 
 /// A rule that a test breaks to see that it is needed.

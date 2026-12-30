@@ -425,12 +425,12 @@ at once, they do not pass the bound. Up to 0.75.0 each of them could hold up to 
 that is being built is not in it: see [the setting](#configuration) `vector.index_cache.build_concurrency`.
 
 What the defaults add up to, with everything full: the page cache at 1.25 times its size, the graphs, the aggregation pool
-(a tenth), and the 256 MiB that can be held for the database file on a disk that is slow:
+(a tenth), and what can be held for the database file on a disk that is slow ([256 MiB, and 128 MiB with 1 GiB](#how-writes-wait-for-checkpoints)):
 
 | Memory of the member | `storage.cache_bytes` | `vector.index_cache.max_bytes` | All together |
 |---|---|---|---|
-| 1 GiB | 256 MiB | 512 MiB | **1,190 MiB, 116 %** |
-| 1.5 GiB | 256 MiB | 512 MiB | **1,242 MiB, 81 %** |
+| 1 GiB | 256 MiB | 512 MiB | **1,062 MiB, 104 %** |
+| 1.5 GiB | 256 MiB | 512 MiB | **1,178 MiB, 77 %** |
 | 2 GiB | 256 MiB | 512 MiB | 1,293 MiB, 63 % |
 | 3 GiB | 384 MiB | 512 MiB | 1,555 MiB, 51 % |
 | 4 GiB | 512 MiB | 512 MiB | 1,818 MiB, 44 % |
@@ -451,8 +451,8 @@ member of less than 2 GiB that has vector collections, set the caches:
 
 | Memory of the member | `storage.cache_bytes` | `vector.index_cache.max_bytes` | All together |
 |---|---|---|---|
-| 1 GiB | `134217728` (128 MiB) | `100663296` (96 MiB) | 614 MiB, 60 % |
-| 1.5 GiB | leave it unset (256 MiB) | `201326592` (192 MiB) | 922 MiB, 60 % |
+| 1 GiB | `134217728` (128 MiB) | `100663296` (96 MiB) | 486 MiB, 47 % |
+| 1.5 GiB | leave it unset (256 MiB) | `201326592` (192 MiB) | 858 MiB, 56 % |
 
 ```toml
 # A member of 1 GiB
@@ -487,7 +487,8 @@ stored.
 
 The memory is found as for [aggregations](#aggregation-memory): the limit of the cgroup, or the RAM. The startup log says
 the figure: `merge state memory: one write may take .. bytes (a quarter of what the store leaves of .., .. bytes)`. The store
-counts with 1.25 times `storage.cache_bytes`, a full page cache, and with the 256 MiB that can be held for the database file.
+counts with 1.25 times `storage.cache_bytes`, a full page cache, and with 256 MiB held for the database file. A member with
+less than 2 GiB [holds less](#how-writes-wait-for-checkpoints), and what that leaves stays free.
 There is no setting for it, but a larger page cache makes it less. It is never less than a sixteenth of the memory. What it
 comes to with the default page cache, for a document of short fields in one map:
 
@@ -548,6 +549,12 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   `find` on the same connection waited up to 7 s at such a client before it was sent. With 32 it was 0.4 and 0.6 s.
 - **A quarter of the account, and of those that wait, is for new documents and vectors only**, so that reads that go on for long do not
   keep them out.
+- **The update of a very large document takes from this account too**
+  ([ADR-334](decisions.md#adr-334--a-small-member-holds-less-for-its-file-and-very-large-updates-share-the-memory-of-the-bodies)).
+  An `update` or a `find_and_modify` that names its document by `_id` takes what the copies of the document take in memory, or the
+  whole account where that is more, before it waits for the writer. It does so from an eighth of the account on: with 1 GiB of memory
+  14 MiB of copies, which is some 250 KiB of order lines, with 4 GiB 100 MiB or 1.7 MiB of them. While such an update waits or runs,
+  other large bodies may wait for it, and small requests do not. The update of any smaller document takes nothing.
 - `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that
   were refused. A rise in it is more large bodies at one time than the member has memory for. Send smaller ones, or fewer at once, or give the
   member more memory.
@@ -1938,7 +1945,7 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_commit_log_wait_seconds_total{cause}` | Seconds that writes took for the commit log or a checkpoint beyond their own append. **`crowded`**: a transaction let time pass before it took the writer, because the disk was behind with what was committed. **`barrier`**: an index drop, or the index build of a collection of more than 10,000 documents, had the disk take what was committed so far, before it took the writer. **`no_room`**: commits made durable in the database file instead, because the log was full or `kimmy_storage_blocks_missing` is 1. **`memory`**: a write to the database file waited because as much was held in memory for it as may be. Purges, retention and peers' entries wait and are counted like clients' writes. **Alert on `crowded`, `no_room` and `memory` rising**: the disk does not keep up with what is written. When and how long each waits is in [Capacity](#how-writes-wait-for-checkpoints). On the OTLP bridge, `kimmy.commit_log.wait_seconds.<cause>` |
 | `kimmy_checkpoint_seconds` | Histogram of how long a checkpoint took, from its commit until the database file held it durably. Buckets run from 5 ms to 60 s. No client waits for one, so a long one alone is no problem; read it beside `kimmy_commit_log_uncovered_bytes`, which says whether they keep up. Its count is the checkpoints made; the last one of a stop, made while the store closes, is not in it. On the OTLP bridge its sum is `kimmy.checkpoint_seconds` and its count `kimmy.checkpoints` |
 | `kimmy_checkpoint_failures_total` | Checkpoints that failed. A storage error [stops the process](#what-a-shutdown-logs-and-what-a-start-says-about-the-last-one), so a node that serves reads 0, and a scrape that catches a 1 is the last one: **alert on the exit, status 70**, not on this. On the OTLP bridge, `kimmy.checkpoint.failures` |
-| `kimmy_checkpoint_held_bytes` | Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. It is part of `kimmy_process_resident_bytes` and is not in `storage.cache_bytes` ([Capacity](#capacity)). On the OTLP bridge, `kimmy.checkpoint.held_bytes` |
+| `kimmy_checkpoint_held_bytes` | Bytes of the database file held in memory until a checkpoint is durable: 256 MiB at most, and [less with less than 2 GiB of memory](#how-writes-wait-for-checkpoints). It is part of `kimmy_process_resident_bytes` and is not in `storage.cache_bytes` ([Capacity](#capacity)). On the OTLP bridge, `kimmy.checkpoint.held_bytes` |
 | `kimmy_store_repairs_total{rolled_back}` | What this process had to repair when it opened a store that had not been closed: `rolled_back="false"` kept every commit, and applied from the commit log those that only the log had (`kimmy_commit_log_applied_at_start`); `rolled_back="true"` found a last commit that was not whole and left it out. That is the commit the stop interrupted, which nobody was told had succeeded, or damage to the newest one; the two look the same. At most one per process, so each reads 0 or 1, and **every start after a kill or a crash reads 1 on the first**, also when nothing had to be applied. The start logs the repair of the database file at `WARN`, with a `rolled_back` of its own, and a frame that was left out in a line of its own. **After a clean shutdown either means the store is damaged**: stop the member and run [`kimmyd check-store`](#checking-a-store) ([ADR-204](decisions.md), [ADR-305](decisions.md)) |
 | `kimmy_oplog_entries` | Entries in the oplog now, read from the count the table keeps, so a scrape costs nothing however many. What a start that walks the oplog reads; see [Capacity](#capacity) for when one does and what it costs |
 | `kimmy_epoch_origins` | Gauge. Origins (node and epoch) in this member's own version vector, counted at the scrape. One per node and epoch that has written, so a restore adds one: the restored member writes under a new epoch. A count that keeps growing on a cluster that is not being restored is worth a look. See [ADR-273](decisions.md#adr-273--an-origin-is-a-node-and-an-epoch-and-a-stamp-carries-both). OTLP: `kimmy.epoch_origins`, unit `{origin}` |
@@ -2092,8 +2099,8 @@ the series; every series the endpoint exposes has a row.
 | `kimmy_aggregate_memory_limit_refusals_total` | Aggregations, and the finds, updates, deletes, find-and-modifies and filtered vector searches that hold the keys of an index range or the ids a filter admits (one counter for all of them), this member refused with `413 answer_too_large` because what they held (the documents read, each stage's input and output, groups and joined arrays, the answer, the keys of a range, the documents a write matches, the ids a filter admits) passed `aggregate.memory_limit_bytes`. The refusal names what held the memory. A rise is pipelines that read or build more than a request may hold: narrow the source with a leading `$match`, reduce what later stages hold with `$project`, `$limit` or `$match` after it, or raise the setting. On the OTLP bridge, `kimmy.aggregate.memory_limit_refusals` |
 | `kimmy_aggregate_memory_pool_refusals_total` | Aggregations, and the finds, writes and filtered vector searches that hold the keys of an index range or the ids a filter admits (one counter for all of them), this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because the node's aggregation memory pool is in use (`aggregate.memory_pool_bytes`, held by other requests). The request was within its own limit and nothing was done; the same request is answered when the others have finished. A rise is more concurrent large requests (of any of those kinds) than the pool is sized for. On the OTLP bridge, `kimmy.aggregate.memory_pool_refusals` |
 | `kimmy_aggregate_memory_pool_used_bytes` | The estimated bytes of the pool reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits (a gauge, 0 when none runs); compare it with `aggregate.memory_pool_bytes`. On the OTLP bridge, `kimmy.aggregate.memory_pool_used_bytes` |
-| `kimmy_request_body_memory_refusals_total` | Requests this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because the bodies of other requests had the memory that parsing and answering theirs takes ([Memory of the bodies of requests](#memory-of-the-bodies-of-requests)). Nothing was read or written. A rise is more large bodies at one time than the member has memory for. On the OTLP bridge, `kimmy.request.body_memory_refusals` |
-| `kimmy_request_body_memory_held_bytes` | The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them (a gauge, 0 when there are only small ones). It is at most the figure in the startup log. On the OTLP bridge, `kimmy.request.body_memory_held_bytes` |
+| `kimmy_request_body_memory_refusals_total` | Requests this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because the bodies of other requests had the memory that parsing and answering theirs, or the update of a very large document, takes ([Memory of the bodies of requests](#memory-of-the-bodies-of-requests)). Nothing was read or written. A rise is more large bodies at one time than the member has memory for. On the OTLP bridge, `kimmy.request.body_memory_refusals` |
+| `kimmy_request_body_memory_held_bytes` | The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them, and for updates of very large documents (a gauge, 0 when there are only small ones). It is at most the figure in the startup log. On the OTLP bridge, `kimmy.request.body_memory_held_bytes` |
 | `kimmy_page_memory_refusals_total` | Requests this member refused with `503 timeout` (`retry: wait`, `Retry-After: 1`) because large pages of documents, or updates of very large documents, had the memory that theirs takes ([Memory of pages of documents](#memory-of-pages-of-documents)). A refused update wrote nothing. A rise is clients that read large pages slowly, or many of them at one time. On the OTLP bridge, `kimmy.page.memory_refusals` |
 | `kimmy_page_memory_held_bytes` | The memory held for the pages of documents that are written or sent now, and for the updates of very large documents (a gauge, 0 when there are only pages of up to 1 MiB). It is at most the figure in the startup log. One that stays high is a client that does not read its page. On the OTLP bridge, `kimmy.page.memory_held_bytes` |
 | `kimmy_page_memory_taken_back_total` | Pages of documents that were ended before their end, because their clients had not read for 30 s and another request needed the memory, those of 64 KiB to 1 MiB among them. Each has a line at `WARN` with the address of the client. On the OTLP bridge, `kimmy.page.memory_taken_back` |
@@ -3521,8 +3528,8 @@ and 17): a client's write, a peer's entries, a purge, a retention pass and an in
 build. With the writer, everybody else would wait too. Each wait is a `cause` of
 `kimmy_commit_log_wait_seconds_total`:
 
-- `crowded`: once three eighths of the log (96 MiB), or half of the 256 MiB that may be
-  held in memory for the database file, is in use, each commit is charged the time that the disk takes for the
+- `crowded`: once three eighths of the log (96 MiB), or half of what may be held in
+  memory for the database file, is in use, each commit is charged the time that the disk takes for the
   pages it changed, and whoever wants the writer next lets that time pass first, **at
   most 5 s**. The writers are then as fast as the disk. If there is no room at all, which
   for the log is from three quarters on because its files are used again only whole, a
@@ -3539,6 +3546,12 @@ build. With the writer, everybody else would wait too. Each wait is a `cause` of
   every write while `kimmy_storage_blocks_missing` is 1.
 - `memory`: a write to the database file finds as much held in memory as may be, and
   waits, with the writer, until the disk has taken some of it.
+
+**What may be held for the database file is an eighth of the memory of the member**, 32 MiB
+at least and 256 MiB at most ([ADR-334](decisions.md#adr-334--a-small-member-holds-less-for-its-file-and-very-large-updates-share-the-memory-of-the-bodies)):
+64 MiB with 512 MiB, 128 MiB with 1 GiB, 256 MiB from 2 GiB up. The startup log says it: `database file
+memory: up to .. bytes are held until the disk has them (of .., .. bytes)`. There is no setting.
+Where the disk is slow, the writers of a small member therefore wait sooner than those of a large one.
 
 `crowded` and `barrier` are part of `kimmy_write_lock_wait_seconds`, and of no hold:
 where that histogram rises and `kimmy_write_lock_held_seconds` does not, the disk is

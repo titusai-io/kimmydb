@@ -3332,7 +3332,7 @@ fn render_commit_log(out: &mut String, log: &kimmy_storage::CommitLogReading) {
         "# HELP kimmy_checkpoint_failures_total Checkpoints that failed. A storage error stops the process (exit 70), so anything but 0 is the last this process has to say.\n\
          # TYPE kimmy_checkpoint_failures_total counter\n\
          kimmy_checkpoint_failures_total {}\n\
-         # HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. Part of the process's memory, outside storage.cache_bytes.\n\
+         # HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most, and less on a member with less than 2 GiB of memory. Part of the process's memory, outside storage.cache_bytes.\n\
          # TYPE kimmy_checkpoint_held_bytes gauge\n\
          kimmy_checkpoint_held_bytes {}\n\
          # HELP kimmy_storage_blocks_missing 1 while the disk had no room to allocate all of the database file: every commit is then made durable in that file, which is slower, and a write fails when the disk is full. Free space on the volume. 0 otherwise, also on a filesystem that cannot allocate ahead.\n\
@@ -3591,10 +3591,10 @@ fn render_request_memory(out: &mut String, readings: &StorageReadings) {
 
     let _ = write!(
         out,
-        "# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes. Counted on the member that refused, since start.\n\
+        "# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs, or the update of a very large document, takes. Counted on the member that refused, since start.\n\
          # TYPE kimmy_request_body_memory_refusals_total counter\n\
          kimmy_request_body_memory_refusals_total {}\n\
-         # HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them: at most the figure in the startup log. A small body holds nothing.\n\
+         # HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them, and for updates of very large documents: at most the figure in the startup log. A small body holds nothing.\n\
          # TYPE kimmy_request_body_memory_held_bytes gauge\n\
          kimmy_request_body_memory_held_bytes {}\n",
         readings.request_body_refusals, readings.request_body_held_bytes,
@@ -5701,10 +5701,10 @@ kimmy_aggregate_memory_pool_refusals_total 1612
 # HELP kimmy_aggregate_memory_pool_used_bytes The BSON bytes of the pool of aggregation memory reserved by running aggregations and by what finds, writes and filtered vector searches hold now: the keys of an index range, the documents a write matches, the ids a filter admits.
 # TYPE kimmy_aggregate_memory_pool_used_bytes gauge
 kimmy_aggregate_memory_pool_used_bytes 1613
-# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes. Counted on the member that refused, since start.
+# HELP kimmy_request_body_memory_refusals_total Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs, or the update of a very large document, takes. Counted on the member that refused, since start.
 # TYPE kimmy_request_body_memory_refusals_total counter
 kimmy_request_body_memory_refusals_total 1614
-# HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them: at most the figure in the startup log. A small body holds nothing.
+# HELP kimmy_request_body_memory_held_bytes The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them, and for updates of very large documents: at most the figure in the startup log. A small body holds nothing.
 # TYPE kimmy_request_body_memory_held_bytes gauge
 kimmy_request_body_memory_held_bytes 1615
 # HELP kimmy_page_memory_refusals_total Finds of a large page and updates of a very large document refused with 503 because other pages and such updates had the memory. Counted on the member that refused, since start.
@@ -5767,7 +5767,7 @@ kimmy_checkpoint_seconds_count 4
 # HELP kimmy_checkpoint_failures_total Checkpoints that failed. A storage error stops the process (exit 70), so anything but 0 is the last this process has to say.
 # TYPE kimmy_checkpoint_failures_total counter
 kimmy_checkpoint_failures_total 1703
-# HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most. Part of the process's memory, outside storage.cache_bytes.
+# HELP kimmy_checkpoint_held_bytes Bytes of the database file held in memory until a checkpoint is durable, 256 MiB at most, and less on a member with less than 2 GiB of memory. Part of the process's memory, outside storage.cache_bytes.
 # TYPE kimmy_checkpoint_held_bytes gauge
 kimmy_checkpoint_held_bytes 1705
 # HELP kimmy_storage_blocks_missing 1 while the disk had no room to allocate all of the database file: every commit is then made durable in that file, which is slower, and a write fails when the disk is full. Free space on the volume. 0 otherwise, also on a filesystem that cannot allocate ahead.

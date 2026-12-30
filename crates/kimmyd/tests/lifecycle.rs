@@ -395,6 +395,10 @@ async fn a_start_and_check_config_say_the_sizes_of_the_caches_and_where_they_cam
     let number = |text: &str| text.split(' ').next().unwrap().parse::<u64>().unwrap();
     let memory = number(derived.rsplit(" of ").next().unwrap());
     let after = |setting: &str| number(derived.split(&format!("{setting} ")).nth(1).unwrap());
+    // What the open store may hold for its file, from the same memory (ADR-334).
+    let held = (memory / 8).clamp(32 << 20, 256 << 20);
+    let said = format!("database file memory: up to {held} bytes are held");
+    assert!(run.log().contains(&said), "{said}: {}", run.log());
     assert_eq!(after("storage.cache_bytes"), (memory / 8).max(256 << 20), "{derived}");
     assert_eq!(after("vector.index_cache.max_bytes"), (memory / 8).max(512 << 20), "{derived}");
     assert_eq!(

@@ -34111,7 +34111,7 @@ This is the decision for the whole change. The log itself is `crates/kimmy-stora
 
 ## ADR-306 — A checkpoint's sync does not hold the writer, and the file's blocks are there before they are needed
 
-**Status:** accepted, for 0.74.0. Belongs to [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file), whose points 16 and 23 it carries out, and uses [ADR-188](#adr-188--a-storage-engine-that-hits-an-io-error-stops-the-process).
+**Status:** accepted, for 0.74.0. Belongs to [ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file), whose points 16 and 23 it carries out, and uses [ADR-188](#adr-188--a-storage-engine-that-hits-an-io-error-stops-the-process). How much is held (point 7) follows the memory of the member since [ADR-334](#adr-334--a-small-member-holds-less-for-its-file-and-very-large-updates-share-the-memory-of-the-bodies).
 
 With the log of ADR-305 a durable commit of the database file is a checkpoint. No client waits for it, but the storage engine makes it with the writer held, and its sync takes as long as the disk needs for everything that changed. This decision takes that sync out of the hold. The code is `crates/kimmy-storage/src/checkpoint_sync/`.
 
@@ -35506,3 +35506,46 @@ A client that does not read leaves 0.46 MB in the system with 336 KiB, where it 
 
 **Costs.**
 - Each stream whose client does not read still holds its event, with `full_document` the document too. 200 of them over documents of 1 MB leave a member of 1 GB some 180 MB. More of them, or larger documents, need more memory.
+
+---
+
+## ADR-334 — A small member holds less for its file, and very large updates share the memory of the bodies
+
+**Status:** accepted, for 0.77.0. Adds to [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) and [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers), and changes the figure in point 7 of [ADR-306](#adr-306--a-checkpoints-sync-does-not-hold-the-writer-and-the-files-blocks-are-there-before-they-are-needed). Nothing changes in the store or the protocol.
+
+**The problem.** Four clients that update a document as large as an update may be, beside three that send full bodies, ended a member with 1 GiB on a slow disk. Three things met. The bodies have an account of their own and had all of it. The update had its room too, from the account of the pages: such an update takes two and a half shares, 280 MiB with 1 GiB. And up to 256 MiB of the database file are held in memory until the disk has them, whatever memory the member has.
+
+**Decision.**
+
+1. **What may be held for the database file is an eighth of the memory of the member**, 32 MiB at least and 256 MiB at most: 64 MiB with 512 MiB, 128 MiB with 1 GiB, 192 MiB with 1.5 GiB, and 256 MiB as before from 2 GiB up. The memory is found as for the caches ([ADR-316](#adr-316--vector-builds-and-the-two-caches-follow-the-machine)), which have an eighth each too. The start says the figure, and there is no setting.
+2. **All that follows from the limit follows the memory with it** ([ADR-305](#adr-305--a-commit-is-durable-in-a-preallocated-log-before-it-is-in-the-database-file), point 17): a checkpoint is due when a quarter of it has changed, or 64 MiB, and writers let time pass before they take the writer from half of it on. So the changed pages that wait in the page cache for the next checkpoint are fewer too. No wait was added.
+3. **What this frees stays free.** The shares of [ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member), [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) and [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers) still count with 256 MiB held on every member. No request may take more than before. What no account counts has the difference: the raw text of bodies, the copies of a commit on its way to the log, and what the allocator keeps.
+4. **The update of a very large document draws from the account of the bodies as well.** It takes what the copies of its document take, or the whole account where that is more, so that no other large body is parsed or answered beside it. What it takes from the account of the pages stays as it is.
+5. **It takes that before it asks for the writer, and may wait for it there.** With the writer it could not wait, because the bodies that have the account wait for the writer themselves. So the stored document is looked up first, and what its copies will take is worked out from its bytes, without decoding it. Bodies and updates are served in the order they came. The wait is that of a body: nine tenths of the time the request has, and then `503 timeout` with `retry: wait`, with nothing written.
+6. **An update whose own body has a share of the account takes no more**, or two of them could wait for each other. So does a request on a runtime that has no thread to spare, which a member has not.
+7. **Small ones ask for nothing.** An update that takes less than an eighth of a share, 14 MiB with 1 GiB of memory, goes to the writer as before. Its document is looked up once more, and its fields are counted only from some 28 KB on with 1 GiB, or 4 KB in a `field` collection.
+
+**Measured** on a workstation, with a limit of 1 GiB and no swap, on an SSD that other synced writes keep busy, so that it takes 25 to 100 MB/s. Four clients set one field of a document at the bound, 40 times together, beside three that send bulk bodies which take the whole account, and a small insert every 30 ms. The builds ran in turns over the same store. The process may have 1,010 MB.
+
+| | Ended | Peak of the others | Longest wait of a small insert |
+|---|---:|---:|---:|
+| Before | 11 of 14 runs | 999 to 1,013 MB | 3 to 19 s |
+| 64 MiB held for the file, no shared account | 1 of 6 | 927 to 952 MB | 3 to 13 s |
+| Shared account, 256 MiB held | 0 of 7 | 926 to 974 MB, median 961 | 3 to 13 s |
+| Both, with 128 MiB held | 2 of 15 | 893 to 960 MB, median 922 | 1 to 12 s, and 28 and 58 s in the slowest phase of the disk |
+
+While the 40 updates were made, some four times as many small inserts and nearly twice as many bodies were answered as before.
+
+**It is not a cure.** The two runs that ended had 828 and 713 MB before the load began, and the one with 64 MiB 777 MB. All that came through began at 470 to 670 MB. An idle member had 350 to 540 MB after two scans of a store larger than its page cache, which counts as 320 MB when it is full, and up to 680 MB after one very large insert. Most of that is text of the scanned documents, in pages that have left the cache and that the allocator has not given back. That is for a decision of its own. Until then a member with 1 GiB can still be ended by this load, more rarely.
+
+**What it costs in speed** with 1 GiB, measured in turns of some seconds on the same disk, which itself varies far more than that: with 128 MiB held, bulk inserts of 100 documents by 32 clients, single inserts, and updates of single small documents lost nothing that stands out from that. With 64 or 96 MiB, bulk inserts of documents of 4 KB lost 33 to 42 %, because the writers wait from half of the figure on. So it is 128 MiB. From 2 GiB up the figure is what it was.
+
+**Rejected.** *An update that waits for the account with the writer*: the bodies that have it wait for the writer, so neither would go on. *An update that is refused where the bodies have the account*: under a load of bodies none would ever get through. *To find out with the writer that room is missing, let go and come again*: it is decoded twice, and the first time beside the bodies. *Larger shares from what a small member no longer holds for its file*: this is the memory that was missing.
+
+**Tests.** `a_member_holds_no_more_for_the_file_than_its_open_asked_for`, on a disk that is slower than four writers; `what_is_held_for_the_database_file_follows_the_memory_up_to_256_mib`; `a_write_may_take_a_quarter_of_what_the_store_leaves_for_its_merge_state` holds the shares to what they were; `the_store_of_a_small_member_holds_less_for_its_file` opens the store as a member of 1, 2 and 64 GiB does, and `a_start_and_check_config_say_the_sizes_of_the_caches_and_where_they_came_from` reads the line of the start. `what_an_update_takes_is_known_before_it_has_the_writer` compares the figure from the stored bytes with what the write asks for, in both kinds of collection. `the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_the_writer` has a small update go through while the large one waits, and `the_update_of_a_very_large_document_is_refused_when_the_bodies_keep_their_memory` looks at the refusal.
+
+**Costs.**
+- While the disk is very slow, writers of a member with 1 GiB wait for it from 64 MiB held on, and not from 128. The 40 updates of the measurement took 1.3 times as long (median of 7 pairs) as with the shared account alone.
+- Only members of 1 GiB were measured with less held. What a member with 512 MiB or 1.5 GiB gets, 64 and 192 MiB, follows from the rule.
+- An update that finds its document through an index or a scan, and not by its `_id`, is not looked up before it has the writer. It takes no share of the bodies' account and meets them as before. So does a replace, whose new document is a body and has its share, but not for the copy of the old one.
+- While a very large update waits, large bodies that came later wait behind it.

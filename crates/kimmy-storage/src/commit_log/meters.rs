@@ -157,6 +157,12 @@ impl Engine {
     pub fn commit_log_reading(&self) -> CommitLogReading {
         self.log.reading()
     }
+
+    /// How many bytes of the database file may be held in memory until a checkpoint is durable: what
+    /// [`crate::OpenOptions::held_for_the_file`] asked for.
+    pub fn may_hold_for_the_file(&self) -> usize {
+        self.log.checkpoints().file().backlog().limit
+    }
 }
 
 #[cfg(test)]

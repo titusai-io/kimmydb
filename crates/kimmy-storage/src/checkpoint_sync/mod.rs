@@ -116,7 +116,8 @@ pub(crate) struct Limits {
 }
 
 /// A checkpoint of 4 MiB of log was up to 144 MiB of pages (ADR-306), and the pages of later
-/// transactions are held beside it. An append to the log can have to wait for one piece.
+/// transactions are held beside it. An append to the log can have to wait for one piece. A small member holds
+/// less (ADR-334, [`crate::OpenOptions::held_for_the_file`]).
 pub(crate) const LIMITS: Limits = Limits { held: 256 << 20, pace: 1 << 20 };
 
 /// What the file has not been given yet.

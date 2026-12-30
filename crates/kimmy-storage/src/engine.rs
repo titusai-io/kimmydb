@@ -2157,6 +2157,7 @@ const REDB_CACHE_BYTES: usize = 1 << 30;
 #[derive(Clone, Debug, Default)]
 pub struct OpenOptions {
     cache_bytes: Option<usize>,
+    held_for_the_file: Option<usize>,
     force_rebuild: Option<&'static str>,
     /// The epoch a mint must be strictly above (D13 containment, ADR-274): a restore into a halted
     /// host's directory passes the newer epoch the marker names. Read at the mint, which starts
@@ -2172,6 +2173,14 @@ impl OpenOptions {
     /// A bound on redb's page cache, as [`Engine::open_with_cache`] takes.
     pub fn cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = Some(bytes);
+        self
+    }
+
+    /// How many bytes of the database file may be held in memory until a checkpoint is durable,
+    /// outside the page cache (ADR-306, ADR-334). Unset it is 256 MiB. The daemon sets it from the
+    /// memory it runs under.
+    pub fn held_for_the_file(mut self, bytes: usize) -> Self {
+        self.held_for_the_file = Some(bytes);
         self
     }
 
@@ -2231,13 +2240,7 @@ impl Engine {
     pub fn open_with(path: &Path, options: &OpenOptions) -> Result<Self> {
         let cleared =
             crate::format::check_before_open_with(path, &crate::format::BuildVersions::ours())?;
-        Self::open_cleared_forced(
-            path,
-            options.cache_bytes,
-            cleared,
-            options.force_rebuild,
-            options.epoch_floor,
-        )
+        Self::open_cleared_forced(path, cleared, options)
     }
 
     /// The read-write open, which only a [`crate::format::Cleared`] reaches.
@@ -2246,18 +2249,17 @@ impl Engine {
         cache_bytes: Option<usize>,
         cleared: crate::format::Cleared,
     ) -> Result<Self> {
-        Self::open_cleared_forced(path, cache_bytes, cleared, None, None)
+        Self::open_cleared_forced(path, cleared, &OpenOptions { cache_bytes, ..OpenOptions::new() })
     }
 
-    /// [`Self::open_cleared`], with the live counts and the digests rebuilt
-    /// whatever their marks say if `force_rebuild` names a reason.
+    /// [`Self::open_cleared`], with all that `options` ask. The live counts and the digests are
+    /// rebuilt whatever their marks say if `force_rebuild` names a reason.
     pub(crate) fn open_cleared_forced(
         path: &Path,
-        cache_bytes: Option<usize>,
         cleared: crate::format::Cleared,
-        force_rebuild: Option<&'static str>,
-        epoch_floor: Option<Epoch>,
+        options: &OpenOptions,
     ) -> Result<Self> {
+        let &OpenOptions { cache_bytes, held_for_the_file, force_rebuild, epoch_floor } = options;
         // Through a backend that meters what it is asked for, so a hold can
         // say how much of it was the disk (ADR-176). Opened exactly as
         // `Builder::create` opens it.
@@ -2295,7 +2297,7 @@ impl Engine {
         let ordered = crate::checkpoint_sync::OrderedFile::new(
             on_disk,
             std::sync::Arc::clone(&health),
-            crate::commit_log::limits(),
+            crate::commit_log::limits(held_for_the_file),
         );
         let backend = crate::hold_meter::MeteredBackend::new(
             std::sync::Arc::clone(&ordered),

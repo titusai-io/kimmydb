@@ -5,15 +5,15 @@
 //! ([`crate::aggmem`]), and never less than it was. An explicit setting always wins, also one that equals the old default.
 //!
 //! **An eighth, because of what else a member takes.** A page takes 1.25 times its size in memory, aggregations a tenth, and up
-//! to 256 MiB are held for the database file. With that a member of 3 GiB or more promises 38 to 51 % of its memory. A rebuild
-//! of a graph as large as its whole cache can take 16 % more, and the rest is for requests and the allocator. Under 3 GiB the
-//! two floors are what counts, and the sum is what it was before.
+//! to 256 MiB are held for the database file ([`held_for_the_file`]). With that a member of 3 GiB or more promises 38 to 51 %
+//! of its memory. A rebuild of a graph as large as its whole cache can take 16 % more, and
+//! the rest is for requests and the allocator. Under 3 GiB the two floors are what counts.
 
 use std::fmt;
 
 use crate::aggmem::Memory;
 
-/// The part of the memory that each cache may take.
+/// The part of the memory that each cache may take, and what is held for the database file.
 const SHARE: u64 = 8;
 
 /// The least the page cache is where nothing is set.
@@ -22,8 +22,18 @@ pub const LEAST_PAGES: u64 = 256 * 1024 * 1024;
 /// The least the cache of the vector graphs is where nothing is set.
 pub const LEAST_GRAPHS: u64 = kimmy_vector::DEFAULT_INDEX_CACHE_BYTES;
 
-/// The most of the database file that is held in memory until a checkpoint is durable, beside the page cache.
+/// The most of the database file that is held in memory until a checkpoint is durable, beside the page cache. The shares of
+/// what the store leaves count with it on every member, also where [`held_for_the_file`] is less: what that frees stays free.
 pub const HELD_FOR_THE_FILE: u64 = 256 * 1024 * 1024;
+
+/// The least that may be held for it: a checkpoint has a quarter of it to write, and one of a few pages would follow another.
+const LEAST_HELD: u64 = 32 * 1024 * 1024;
+
+/// How much of the database file a member with `memory` holds in memory until a checkpoint is durable (ADR-334): an eighth
+/// of that, as each cache, and [`HELD_FOR_THE_FILE`] at most, which is from 2 GiB up.
+pub fn held_for_the_file(memory: &Memory) -> u64 {
+    (memory.bytes / SHARE).clamp(LEAST_HELD, HELD_FOR_THE_FILE)
+}
 
 /// Where the size of a cache came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,11 +136,21 @@ mod tests {
         }
     }
 
-    /// What the defaults promise together: a page takes 1.25 times its size, and up to 256 MiB are held for the database file.
+    #[test]
+    fn what_is_held_for_the_database_file_follows_the_memory_up_to_256_mib() {
+        for (memory, held) in
+            [(128, 32), (512, 64), (1_024, 128), (1_536, 192), (2_048, 256), (65_536, 256)]
+        {
+            assert_eq!(held_for_the_file(&mib(memory)), held * MIB, "of {memory} MiB");
+        }
+        assert_eq!(HELD_FOR_THE_FILE, 256 * MIB, "what the shares count with");
+    }
+
+    /// What the defaults promise together: a page takes 1.25 times its size, and some of the database file is held.
     fn promised(memory: &Memory) -> u64 {
         let caches = Caches::resolve(None, None, memory);
         let pool = crate::aggmem::resolve(None, None, memory.clone()).pool as u64;
-        caches.pages.bytes * 5 / 4 + caches.graphs.bytes + pool + 256 * MIB
+        caches.pages.bytes * 5 / 4 + caches.graphs.bytes + pool + held_for_the_file(memory)
     }
 
     #[test]
@@ -140,10 +160,14 @@ mod tests {
             let promised = promised(&memory);
             assert!(promised * 10 <= memory.bytes * 6, "{promised} bytes of {gib} GiB");
         }
-        // Below, the floors are what counts, and it is what it was: too much for 1 GiB, which docs/operations.md says.
-        let before = |memory: &Memory| (320 + 512 + 256) * MIB + memory.bytes / 10;
-        for memory in [1_024, 1_536, 2_047, 2_048].map(mib) {
-            assert_eq!(promised(&memory), before(&memory), "{memory:?}");
+        // Below, the floors are what counts: 1 GiB has nothing left for requests, which docs/operations.md says.
+        for (memory, held) in [(1_024, 128), (1_536, 192), (2_048, 256)] {
+            let memory = mib(memory);
+            assert_eq!(
+                promised(&memory),
+                (320 + 512 + held) * MIB + memory.bytes / 10,
+                "{memory:?}"
+            );
         }
     }
 

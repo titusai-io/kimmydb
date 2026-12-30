@@ -697,6 +697,15 @@ fn arm_storage_switch_when_serving(
     true
 }
 
+/// How the store is opened on a member with `memory`: its page cache, and beside that what may be held for the database file
+/// on a slow disk (ADR-334).
+fn store_options(page_cache: usize, memory: &crate::aggmem::Memory) -> kimmy_storage::OpenOptions {
+    let held = crate::cachemem::held_for_the_file(memory);
+    kimmy_storage::OpenOptions::new()
+        .cache_bytes(page_cache)
+        .held_for_the_file(usize::try_from(held).unwrap_or(usize::MAX))
+}
+
 async fn start_and_serve(
     config: Config,
     opened: Arc<std::sync::atomic::AtomicBool>,
@@ -886,7 +895,8 @@ async fn start_and_serve(
     }
     // How large the page cache and the graph cache may grow, unset from the memory the process
     // runs under (ADR-316), and the line says from what. Neither is taken at once.
-    let caches = config.caches(&crate::aggmem::detect_system());
+    let memory = crate::aggmem::detect_system();
+    let caches = config.caches(&memory);
     info!(
         page_cache_bytes = caches.pages.bytes,
         graph_cache_bytes = caches.graphs.bytes,
@@ -901,7 +911,7 @@ async fn start_and_serve(
     // 2.1): the marker cannot be trusted alone, so this only asks the open to
     // delete the marks as its very first write, and the store carries the
     // decision from there.
-    let mut options = kimmy_storage::OpenOptions::new().cache_bytes(page_cache);
+    let mut options = store_options(page_cache, &memory);
     if lifecycle::digest_rebuild_forced(&previous) {
         options =
             options.force_rebuild("the previous run cannot be shown to have kept the digests");
@@ -943,6 +953,14 @@ async fn start_and_serve(
             );
         }
     };
+    let held = engine.may_hold_for_the_file();
+    info!(
+        limit_bytes = held,
+        source = %memory.origin,
+        "database file memory: up to {held} bytes are held until the disk has them (of {}, {} bytes)",
+        memory.origin,
+        memory.bytes
+    );
     // The mistaken-restore guard (ADR-274) runs on an epoch that has completed no handshake and
     // did not found its store (a restore's, a rewind's), where there is a membership to ask. Its
     // hold is taken here, as soon as the store can say so: before the catching-up state reaches
@@ -4268,6 +4286,19 @@ mod tests {
         let storage = crate::config::StorageConfig { max_clock_skew_secs: 7, ..Default::default() };
         super::apply_clock_bound(&engine, &storage);
         assert_eq!(engine.clock_bound().skew_ms, 7_000, "the configured value reached the engine");
+    }
+
+    /// A member of 1 GiB opens its store with less to hold for the database file than one with much memory (ADR-334).
+    #[test]
+    fn the_store_of_a_small_member_holds_less_for_its_file() {
+        for (gib, held) in [(1, 128 << 20), (2, 256 << 20), (64, 256 << 20)] {
+            let dir = tempfile::tempdir().unwrap();
+            let memory =
+                crate::aggmem::Memory { bytes: gib << 30, origin: crate::aggmem::Origin::Ram };
+            let options = super::store_options(8 << 20, &memory);
+            let engine = Engine::open_with(&dir.path().join(DATABASE_FILE), &options).unwrap();
+            assert_eq!(engine.may_hold_for_the_file(), held, "with {gib} GiB");
+        }
     }
 
     /// E43: a write of "this epoch has met a peer" that fails is made again. Left unwritten, the

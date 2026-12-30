@@ -1390,14 +1390,14 @@ impl TelemetryGuard {
             u64_observable_counter,
             "kimmy.request.body_memory_refusals",
             "{request}",
-            "Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs takes.",
+            "Requests refused with 503 because the bodies of other requests had the memory that parsing and answering theirs, or the update of a very large document, takes.",
             request_body_refusals
         );
         observe!(
             u64_observable_gauge,
             "kimmy.request.body_memory_held_bytes",
             "By",
-            "The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them.",
+            "The memory held for the bodies of the requests that are parsed or answered now, as worked out from what is in them, and for updates of very large documents.",
             request_body_held_bytes
         );
         observe!(
