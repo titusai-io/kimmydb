@@ -555,6 +555,24 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   one such filter ended it in a test, as it did before this change. In proportion to its bytes a body takes less, so
   `server.max_body_bytes` at 1 MiB halves that on such a member.
 
+### Memory of the filters that are kept
+
+A change stream has its `filter` in memory for as long as it is open, and a webhook for as long as it is registered. A
+filter is far larger there than in its text: a number in a list takes more than a hundred bytes. So **the filters of all open change
+streams together may take half as much memory as the bodies of requests, and those of all webhooks a quarter**
+([ADR-330](decisions.md#adr-330--the-filters-that-are-kept-do-not-end-a-member)). With 1 GiB of memory that is 56 and 28 MiB, with 2 GiB 184 and 92 MiB, and with 4 GiB 400
+and 200 MiB. The startup log says both: `filter memory: the filters of all open change streams together may take .. bytes`. There is no setting.
+
+- **A filter that takes less than 16 KiB is not counted and never refused for this.** That is a list of some 100 numbers.
+- **A stream whose filter finds no room is refused at the handshake** with `503 timeout`, `retry: wait` and `Retry-After`. The
+  room comes back when a stream ends, however it ends. Open it on another member, or with a smaller filter: a stream that filters
+  by a long list of ids can read all events and choose from them itself.
+- **A webhook whose filter finds no room is not registered**, with the same answer. The other filters that count are those of the
+  whole cluster, since a registration reaches every member.
+- **A registered webhook is never dropped for this.** A member that has more of them than it has room for keeps the filters that fit, reads
+  each of the others from its registration when its events are due, and lets it go again. Those deliveries are slower, and none is skipped.
+- A filter that takes more than the whole share is refused with `413 payload_too_large`, because waiting would not help.
+
 ### Documents that are made and deleted over and over
 
 A lock or a session that is inserted and deleted under the same `_id` keeps, in a collection with the merge policy `field`

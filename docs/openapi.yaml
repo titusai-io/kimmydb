@@ -3838,6 +3838,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: The `filter` takes more memory than the filters of all webhooks together may (ADR-330).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/WrongShape" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -3847,7 +3852,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-        "503": { $ref: "#/components/responses/ResolverBusy" }
+        "503":
+          description: |
+            `resolver_busy`: the host was not looked up, because the lookups this node allows at once were all
+            waiting. Or `timeout` with `retry: wait` (ADR-330): the filters of the other registered webhooks
+            have the memory that this `filter` takes. Nothing was written.
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /v1/db/{db}/coll/{coll}/webhooks/{id}:
     parameters:
@@ -3924,6 +3938,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: The `filter` takes more memory than the filters of all webhooks together may (ADR-330).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/WrongShape" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -3933,7 +3952,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-        "503": { $ref: "#/components/responses/ResolverBusy" }
+        "503":
+          description: |
+            `resolver_busy`: the host was not looked up, because the lookups this node allows at once were all
+            waiting. Or `timeout` with `retry: wait` (ADR-330): the filters of the other registered webhooks
+            have the memory that this `filter` takes. Nothing was written.
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
     delete:
       tags: [webhooks]
       operationId: removeWebhook
@@ -4210,6 +4238,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: The `filter` takes more memory than the filters of all change streams together may (ADR-330).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "426":
           description: |
             The connection cannot be upgraded at all — an HTTP/1.0 request, or
@@ -4241,6 +4274,8 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
           description: |
+            `timeout` with `retry: wait` (ADR-330): the filters of other open streams have the memory
+            that this `filter` takes. No stream was opened. Or
             `resume_not_yet` (ADR-279): the token was issued by another member,
             whose stream showed the client writes this member does not hold yet.
             Nothing is sent. `behind` names the members it waits for, and
@@ -4326,6 +4361,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: The `filter` takes more memory than the filters of all change streams together may (ADR-330).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "426":
           description: The connection cannot be upgraded to WebSocket.
           content:
@@ -4339,7 +4379,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
-          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet."
+          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet. Or `timeout` with `retry: wait` (ADR-330): the filters of other open streams have the memory that this `filter` takes."
           headers:
             Retry-After:
               schema: { type: integer }
@@ -4418,6 +4458,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: The `filter` takes more memory than the filters of all change streams together may (ADR-330).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "426":
           description: The connection cannot be upgraded to WebSocket.
           content:
@@ -4431,7 +4476,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
-          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet."
+          description: "`resume_not_yet` (ADR-279): the token references writes this member does not hold yet. Or `timeout` with `retry: wait` (ADR-330): the filters of other open streams have the memory that this `filter` takes."
           headers:
             Retry-After:
               schema: { type: integer }

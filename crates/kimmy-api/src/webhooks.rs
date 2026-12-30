@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::egress::EgressPolicy;
 use crate::error::ApiError;
+use crate::filter_memory::{LIGHT_BYTES, counted};
 use crate::semantic::{ResolvedSemantic, SEMANTIC_MATCH, SemanticInput, VECTOR_CONFIG_CHANGED};
 use crate::state::{Auth, SharedState};
 
@@ -443,9 +444,12 @@ pub async fn register(
         )));
     }
 
-    let filter = match &request.filter {
-        Some(value) => Some(crate::event_filter::EventFilter::from_json(value)?.0),
-        None => None,
+    let (filter, filter_bytes) = match &request.filter {
+        Some(value) => {
+            let (filter_doc, filter) = crate::event_filter::EventFilter::from_json(value)?;
+            (Some(filter_doc), filter.held_bytes())
+        }
+        None => (None, 0),
     };
 
     if let Some(max_attempts) = request.max_attempts {
@@ -513,6 +517,7 @@ pub async fn register(
     if subscription.semantic.is_some() {
         crate::semantic::check_webhook_cap_locked(state, db, coll)?;
     }
+    let _filters_guard = room_for_filter(state, &meta, filter_bytes, None)?;
 
     // The subscription and its progress in one transaction (ADR-192), and the
     // progress starts from *now*, not from the beginning of the retained
@@ -550,7 +555,7 @@ pub async fn register(
         scope.replace(&progress, &registered_id, registered, true)?;
         Ok(())
     })?;
-    drop(_cap_guard);
+    drop((_cap_guard, _filters_guard));
 
     tracing::warn!(
         target: "kimmy::audit",
@@ -638,6 +643,37 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
     Ok(json!({ "webhooks": out, "count": out.len() }))
 }
 
+/// Refuse a filter of `bytes` for which the filters of the other registered subscriptions, those but
+/// `itself`, leave no room ([`crate::filter_memory`]). The guard is held until it has been committed.
+fn room_for_filter<'a>(
+    state: &'a SharedState,
+    meta: &kimmy_storage::CollectionMeta,
+    bytes: usize,
+    itself: Option<&str>,
+) -> Result<Option<parking_lot::MutexGuard<'a, ()>>, ApiError> {
+    if bytes < LIGHT_BYTES {
+        return Ok(None);
+    }
+    let guard = state.webhook_filters_lock.lock();
+    state.filter_memory().webhook_fits(bytes, || {
+        let mut registered = 0usize;
+        kimmy_storage::blocking(|| {
+            state.engine.for_each_doc(meta, kimmy_storage::WalkScope::Request, |_id, document| {
+                let other = document.get_str("_id").ok() != itself;
+                // One after the other, so that they are not in memory together.
+                let filter = document.get_document("filter").ok().filter(|_| other);
+                let filter = filter
+                    .and_then(|raw| crate::event_filter::EventFilter::from_document(raw).ok());
+                registered = registered
+                    .saturating_add(filter.map_or(0, |filter| counted(filter.held_bytes())));
+                Ok(true)
+            })
+        })?;
+        Ok::<_, kimmy_storage::StorageError>(registered)
+    })?;
+    Ok(Some(guard))
+}
+
 /// Update an existing subscription's URL, operations, filter, or dead-letter policy.
 ///
 /// Preserves the subscription id, signing secret, `receiverToken`, audit fields, and
@@ -691,12 +727,12 @@ pub async fn update(
         auth.require(Action::Search, db, Some(coll))?;
     }
 
-    let parsed_filter = match &request.filter {
-        PatchField::Absent => PatchField::Absent,
-        PatchField::Clear => PatchField::Clear,
+    let (parsed_filter, filter_bytes) = match &request.filter {
+        PatchField::Absent => (PatchField::Absent, 0),
+        PatchField::Clear => (PatchField::Clear, 0),
         PatchField::Set(value) => {
-            let (filter_doc, _) = crate::event_filter::EventFilter::from_json(value)?;
-            PatchField::Set(filter_doc)
+            let (filter_doc, filter) = crate::event_filter::EventFilter::from_json(value)?;
+            (PatchField::Set(filter_doc), filter.held_bytes())
         }
     };
 
@@ -809,6 +845,8 @@ pub async fn update(
         crate::semantic::check_webhook_cap_locked(state, db, coll)?;
     }
 
+    let _filters_guard = room_for_filter(state, &meta, filter_bytes, Some(id))?;
+
     enum PatchOutcome {
         NotFound,
         Forbidden,
@@ -903,7 +941,7 @@ pub async fn update(
         }
         Ok(PatchOutcome::Updated(doc))
     })?;
-    drop(_cap_guard);
+    drop((_cap_guard, _filters_guard));
 
     let updated = match outcome {
         PatchOutcome::NotFound => {

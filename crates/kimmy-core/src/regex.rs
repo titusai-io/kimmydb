@@ -5,7 +5,7 @@
 //! (ADR-257), so that `kimmy-storage` can parse a validator without depending on
 //! the query crate (ADR-181). `kimmy-query` re-exports it from `filter`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex_automata::nfa::thompson::{Compiler, NFA, WhichCaptures};
 use regex_automata::util::captures::Captures;
@@ -154,7 +154,14 @@ pub struct RegexPattern {
     tables: usize,
     /// What a search in steps reads, made by the first one and shared by the clones.
     stepped: Arc<OnceLock<Stepped>>,
+    /// The cache of the last search under a [`SearchScope`], if it is small ([`SPARE_BYTES`]).
+    spare: Arc<Mutex<Option<Box<meta::Cache>>>>,
 }
+
+/// The cache of a search that a pattern keeps for the next [`SearchScope`]: one for all threads. To
+/// make one takes longer than most searches, and that of an ordinary pattern has a few kilobytes.
+/// It grows with the texts searched, and is let go when it has more than this.
+const SPARE_BYTES: usize = 8 * 1024;
 
 /// The most the engine is asked to do in one call, which no deadline can interrupt: the bytes of
 /// the text times the bytes of the compiled pattern. What a call takes follows from it, as each
@@ -249,6 +256,7 @@ impl RegexPattern {
             groups,
             tables,
             stepped: Arc::default(),
+            spare: Arc::default(),
         })
     }
 
@@ -266,6 +274,14 @@ impl RegexPattern {
     /// for each thread that has searched with it.
     pub fn search_bytes(&self) -> usize {
         self.tables
+    }
+
+    /// The memory the pattern takes in a filter that is kept, beside its own place there, in bytes:
+    /// its texts, what it compiled to, and three times as much for the programs of a search in steps,
+    /// which were measured at up to 2.4 times that. The caches of a search are not in it, but for the
+    /// small one that stays: who keeps a filter evaluates it under a [`SearchScope`].
+    pub fn held_bytes(&self) -> usize {
+        self.pattern.capacity() + self.options.capacity() + 4 * self.size + SPARE_BYTES
     }
 
     /// The pattern as the filter wrote it.
@@ -447,19 +463,96 @@ fn table_bytes(program: &NFA) -> usize {
 /// that has searched, for as long as there is the pattern: a computed pattern is held by its thread,
 /// and one of a validator by its collection. Where that is large it is held here, for one search.
 struct Engine<'a> {
+    pattern: &'a RegexPattern,
     regex: &'a meta::Regex,
     own: bool,
-    cache: Option<meta::Cache>,
+    cache: Option<Box<meta::Cache>>,
+}
+
+/// The caches of the searches on this thread, for as long as it lasts: a pattern keeps none but a
+/// small one, and one that is searched with many times in between has the same again.
+///
+/// It is for a filter that outlives the request it came with, as that of a change stream does. Each
+/// of its patterns would keep up to two caches of [`REGEX_CACHE_LIMIT_BYTES`] for each thread that
+/// has evaluated it, from the first event on until the stream ends.
+pub struct SearchScope {
+    outermost: bool,
+}
+
+/// A pattern, by what its clones share, and a cache for it.
+/// It is handed on several times in an evaluation, and is 1,400 bytes without what it points to.
+type ScopedCache = (Arc<Mutex<Option<Box<meta::Cache>>>>, Box<meta::Cache>);
+
+thread_local! {
+    static SCOPED: std::cell::RefCell<Option<Vec<ScopedCache>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl SearchScope {
+    /// Opening one while another is open joins it. Only the outermost closes it.
+    pub fn open() -> Self {
+        SCOPED.with_borrow_mut(|caches| {
+            let outermost = caches.is_none();
+            caches.get_or_insert_default();
+            Self { outermost }
+        })
+    }
+
+    fn is_open() -> bool {
+        SCOPED.with_borrow(Option::is_some)
+    }
+
+    fn take(pattern: &RegexPattern) -> Option<Box<meta::Cache>> {
+        SCOPED.with_borrow_mut(|caches| {
+            let caches = caches.as_mut()?;
+            match caches.iter().position(|(of, _)| Arc::ptr_eq(of, &pattern.spare)) {
+                Some(at) => Some(caches.swap_remove(at).1),
+                None => pattern.spare.try_lock().ok()?.take(),
+            }
+        })
+    }
+
+    /// As many are kept as a filter has patterns. Patterns that are computed may be more.
+    fn put(pattern: &RegexPattern, cache: Box<meta::Cache>) {
+        SCOPED.with_borrow_mut(|caches| {
+            if let Some(caches) = caches.as_mut().filter(|c| c.len() < REGEX_CONDITIONS_LIMIT) {
+                caches.push((Arc::clone(&pattern.spare), cache));
+            }
+        });
+    }
+}
+
+impl Drop for SearchScope {
+    fn drop(&mut self) {
+        if !self.outermost {
+            return;
+        }
+        for (spare, cache) in SCOPED.with_borrow_mut(Option::take).unwrap_or_default() {
+            // Another thread that has it now is about to leave one there itself.
+            if std::mem::size_of::<meta::Cache>() + cache.memory_usage() <= SPARE_BYTES
+                && let Ok(mut spare) = spare.try_lock()
+            {
+                *spare = Some(cache);
+            }
+        }
+    }
 }
 
 impl<'a> Engine<'a> {
     fn of(pattern: &'a RegexPattern) -> Self {
-        let own = pattern.tables > REGEX_CACHE_LIMIT_BYTES;
-        Self { regex: &pattern.compiled, own, cache: None }
+        let own = Self::is_large(pattern) || SearchScope::is_open();
+        Self { pattern, regex: &pattern.compiled, own, cache: None }
+    }
+
+    /// Whether the tables for the groups are too large to stay.
+    fn is_large(pattern: &RegexPattern) -> bool {
+        pattern.tables > REGEX_CACHE_LIMIT_BYTES
     }
 
     fn own(&mut self) -> Option<&mut meta::Cache> {
-        self.own.then(|| self.cache.get_or_insert_with(|| self.regex.create_cache()))
+        let (pattern, regex) = (self.pattern, self.regex);
+        let cache = || SearchScope::take(pattern).unwrap_or_else(|| Box::new(regex.create_cache()));
+        self.own.then(|| &mut **self.cache.get_or_insert_with(cache))
     }
 
     fn is_match(&mut self, text: &str) -> bool {
@@ -488,6 +581,14 @@ impl<'a> Engine<'a> {
 
     fn give_back(&mut self) {
         self.cache = None;
+    }
+}
+
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.take().filter(|_| !Self::is_large(self.pattern)) {
+            SearchScope::put(self.pattern, cache);
+        }
     }
 }
 
@@ -803,6 +904,48 @@ mod tests {
             .iter()
             .map(|m| (m.start, m.end))
             .collect()
+    }
+
+    #[test]
+    fn a_scope_lends_each_pattern_its_own_cache_and_ends_with_the_outermost() {
+        let texts = ["abab", "aab12", "", "12-34", "baaaaaaaaaaaaaaab"];
+        let of = |p: &str| RegexPattern::new(p, "").unwrap();
+        let patterns = [of(r"[ab]*a[ab]{3}[^ab]"), of(r"\d{2}-\d{2}"), of("(a|b)*a(a|b){2}$")];
+        let all = || -> Vec<_> {
+            let one = |p: &RegexPattern, t: &str| (p.is_match(t).unwrap(), p.find_all(t).unwrap());
+            texts.iter().flat_map(|t| patterns.iter().map(move |p| one(p, t))).collect()
+        };
+        let plain = all();
+        let kept = || SCOPED.with_borrow(|caches| caches.as_ref().map(Vec::len));
+        {
+            let _outer = SearchScope::open();
+            assert_eq!(all(), plain);
+            assert_eq!(kept(), Some(patterns.len()));
+            drop(SearchScope::open());
+            assert_eq!(all(), plain, "with the caches of the searches before");
+            assert_eq!(kept(), Some(patterns.len()));
+            assert!(patterns.iter().all(|p| p.spare.lock().unwrap().is_none()), "they are lent");
+        }
+        assert_eq!(kept(), None);
+
+        // A small one stays for the next scope, on whatever thread that is.
+        let spare = |p: &RegexPattern| p.spare.lock().unwrap().as_ref().map(|c| c.memory_usage());
+        assert!(spare(&patterns[1]).is_some_and(|bytes| bytes <= SPARE_BYTES));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _scope = SearchScope::open();
+                assert_eq!(all(), plain);
+                assert_eq!(spare(&patterns[1]), None, "it was taken");
+            });
+        });
+        // One that has grown does not.
+        let grows = of("(a|b)*a(a|b){10}$");
+        let text: String = (0..20_000_u32).map(|i| if i * i % 7 < 3 { 'a' } else { 'b' }).collect();
+        {
+            let _scope = SearchScope::open();
+            grows.is_match(&text).unwrap();
+        }
+        assert_eq!(spare(&grows), None);
     }
 
     #[test]

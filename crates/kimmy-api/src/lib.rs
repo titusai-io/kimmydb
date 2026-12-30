@@ -30,6 +30,7 @@ pub mod exec;
 pub mod expiry;
 pub mod explain;
 pub mod federation;
+pub mod filter_memory;
 pub mod json;
 pub mod limits;
 pub mod local_login;
@@ -193,6 +194,8 @@ pub fn state_with_all_policies(
         webhook_margin_warning: std::sync::OnceLock::new(),
         aggregate_memory: std::sync::OnceLock::new(),
         request_memory: std::sync::OnceLock::new(),
+        filter_memory: std::sync::OnceLock::new(),
+        webhook_filters_lock: parking_lot::Mutex::new(()),
         page_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),

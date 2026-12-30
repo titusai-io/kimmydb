@@ -50,7 +50,9 @@ pub struct Listed {
 }
 
 impl From<Vec<Bson>> for Listed {
-    fn from(values: Vec<Bson>) -> Self {
+    fn from(mut values: Vec<Bson>) -> Self {
+        // A list read from the store has grown, and a filter can be kept for long.
+        values.shrink_to_fit();
         let mut ordered: Vec<u32> =
             (0u32..).zip(&values).filter(|(_, v)| **v != Bson::Null).map(|(at, _)| at).collect();
         let null = ordered.len() < values.len();
@@ -85,6 +87,16 @@ impl Listed {
     /// order.
     fn find(&self, value: &Bson) -> Option<usize> {
         self.ordered.binary_search_by(|at| canonical_cmp(&self.values[*at as usize], value)).ok()
+    }
+
+    /// The bytes that the order of the values takes, beside the values.
+    pub fn order_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.ordered)
+    }
+
+    /// The bytes of the places its values stand in, without what they hold.
+    pub fn slot_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<Bson>()
     }
 
     /// [`value_equals`] for one of the listed values.

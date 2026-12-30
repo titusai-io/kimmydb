@@ -89,6 +89,14 @@ impl StrExpr {
         }
     }
 
+    /// The memory of the compiled pattern, in a filter that is kept.
+    pub(super) fn pattern_bytes(&self) -> usize {
+        match self {
+            StrExpr::Regex { compiled: Some(pattern), .. } => pattern.held_bytes(),
+            StrExpr::Regex { .. } | StrExpr::Trim { .. } | StrExpr::Replace { .. } => 0,
+        }
+    }
+
     pub(super) fn parse(name: &str, raw: &Bson, declared: &mut Declared) -> Result<Expr> {
         match name {
             "$trim" | "$ltrim" | "$rtrim" => {

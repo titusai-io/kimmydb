@@ -166,6 +166,12 @@ or unknown operation names).
     Read the document by its key and decide. The stream goes on with the next event. A filter
     that has no answer for a document, because an expression in it does not take a value of
     that type, does not match it. The evaluation ends when the client leaves.
+  - **The filters of all open streams have a share of the member's memory together**
+    ([Operations](operations.md#memory-of-the-filters-that-are-kept)), because a list of 30,000
+    numbers in one takes about 4 MB for as long as the stream is open. A stream whose filter finds no room
+    is refused at the handshake with `503 timeout`, `retry: wait` and `Retry-After`, and one whose filter takes
+    more than the whole share with `413 payload_too_large`. A filter that takes less than 16 KiB
+    is not counted and is never refused for this.
   - **Notification feed, not a materialized view:** a filtered stream announces
     matching events as they arrive. Updating a document so that it stops
     matching the filter does not emit a synthetic leave/delete event.

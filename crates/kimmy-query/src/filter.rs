@@ -13,13 +13,15 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::budget::{heap_block, kept_doc_heap, kept_heap, with_margin};
 use crate::expr::{self, Expr, all_of, any_of};
 use crate::path;
 use kimmy_core::json_schema::Schema;
 
 pub use kimmy_core::regex::{
     REGEX_CACHE_LIMIT_BYTES, REGEX_CONDITIONS_LIMIT, REGEX_PATTERN_LIMIT_BYTES,
-    REGEX_TOTAL_LIMIT_BYTES, RegexBudget, RegexPattern, check_regex_options, regex_compilations,
+    REGEX_TOTAL_LIMIT_BYTES, RegexBudget, RegexPattern, SearchScope, check_regex_options,
+    regex_compilations,
 };
 pub use kimmy_core::type_names::{TYPE_NAMES, type_name_of};
 
@@ -106,6 +108,41 @@ impl Filter {
         }
     }
 
+    /// The memory that the filter takes for as long as it is kept, in bytes: the values in it, which
+    /// are a multiple of their text, and the patterns with what they keep once they have searched.
+    /// It is an estimate, worked out as [`crate::budget::held_bytes`] is, and
+    /// `tests/kept_filter_memory.rs` holds it to what filters take.
+    pub fn held_bytes(&self) -> usize {
+        with_margin(std::mem::size_of::<Filter>() + self.heap_bytes())
+    }
+
+    /// What it holds beside its own place.
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let nested = |of: &[Filter]| of.iter().map(Filter::heap_bytes).sum::<usize>();
+        match self {
+            Filter::AlwaysTrue | Filter::SampleRate(_) => 0,
+            Filter::And(branches) | Filter::Or(branches) => {
+                heap_block(branches.items.capacity() * size_of::<Filter>())
+                    + heap_block(branches.written.capacity() * size_of::<usize>())
+                    + nested(&branches.items)
+            }
+            Filter::Nor(branches) => {
+                heap_block(branches.capacity() * size_of::<Filter>()) + nested(branches)
+            }
+            Filter::Field { path, conditions } => {
+                heap_block(path.capacity())
+                    + heap_block(conditions.capacity() * size_of::<Condition>())
+                    + conditions.iter().map(condition_heap).sum::<usize>()
+            }
+            Filter::Expr(e) => heap_block(size_of::<Expr>()) + e.heap_bytes(),
+            // The document, and the copies of values that the parsed form has.
+            Filter::JsonSchema(schema) => {
+                schema.held_bytes() + 2 * kept_doc_heap(schema.document())
+            }
+        }
+    }
+
     /// Verify that this filter AST (including any embedded `$expr` trees) stays
     /// within `max_depth` nesting levels and `max_nodes` total AST nodes.
     pub fn check_complexity(&self, max_depth: usize, max_nodes: usize) -> Result<()> {
@@ -154,6 +191,45 @@ impl Filter {
             }
             Filter::Expr(e) => e.check_complexity(max_depth, max_nodes, next, nodes),
         }
+    }
+}
+
+/// [`Filter::heap_bytes`] of a condition.
+fn condition_heap(condition: &Condition) -> usize {
+    use std::mem::size_of;
+    let listed = |of: &Listed| {
+        heap_block(of.slot_bytes())
+            + heap_block(of.order_bytes())
+            + of.iter().map(kept_heap).sum::<usize>()
+    };
+    let members = |of: &Members| {
+        listed(&of.values)
+            + heap_block(of.patterns.capacity() * size_of::<RegexPattern>())
+            + of.patterns.iter().map(|pattern| pattern.held_bytes()).sum::<usize>()
+    };
+    let boxed = |of: &Condition| heap_block(size_of::<Condition>()) + condition_heap(of);
+    match condition {
+        Condition::AlwaysTrue
+        | Condition::Exists(_)
+        | Condition::Size(_)
+        | Condition::Mod { .. }
+        | Condition::Bits { .. } => 0,
+        Condition::Both(a, b) => boxed(a) + boxed(b),
+        Condition::Eq(v)
+        | Condition::Ne(v)
+        | Condition::Gt(v)
+        | Condition::Gte(v)
+        | Condition::Lt(v)
+        | Condition::Lte(v) => kept_heap(v),
+        Condition::In(list) | Condition::Nin(list) | Condition::All(list) => listed(list),
+        Condition::InPatterns(of) | Condition::AllPatterns(of) => members(of),
+        Condition::Type(names) => {
+            heap_block(names.capacity() * size_of::<String>())
+                + names.iter().map(|name| heap_block(name.capacity())).sum::<usize>()
+        }
+        Condition::Regex(pattern) => pattern.held_bytes(),
+        Condition::ElemMatch(inner) => heap_block(size_of::<Filter>()) + inner.heap_bytes(),
+        Condition::Not(inner) => boxed(inner),
     }
 }
 
@@ -437,9 +513,14 @@ pub const MAX_SUBSCRIPTION_FILTER_NODES: usize = 256;
 /// enforcing depth and complexity bounds upfront on both the filter structure
 /// and any embedded `$expr` expressions.
 pub fn parse_subscription_filter(doc: &Document) -> Result<Filter> {
+    parse_subscription_filter_owned(doc.clone())
+}
+
+/// [`parse_subscription_filter`] of a document that nobody needs afterwards ([`parse_owned`]).
+pub fn parse_subscription_filter_owned(doc: Document) -> Result<Filter> {
     let mut expr_nodes = 0usize;
-    check_raw_filter_bounds(doc, 1, &mut expr_nodes)?;
-    let parsed = parse(doc)?;
+    check_raw_filter_bounds(&doc, 1, &mut expr_nodes)?;
+    let parsed = parse_owned(doc)?;
     parsed.check_complexity(MAX_SUBSCRIPTION_FILTER_DEPTH, MAX_SUBSCRIPTION_FILTER_NODES)?;
     Ok(parsed)
 }
@@ -513,7 +594,13 @@ fn check_raw_expr_bounds(value: &Bson, depth: usize, nodes: &mut usize) -> Resul
 /// ([`REGEX_CONDITIONS_LIMIT`], [`REGEX_TOTAL_LIMIT_BYTES`]), or to the
 /// budget of the enclosing pipeline when one is being parsed.
 pub fn parse(doc: &Document) -> Result<Filter> {
-    parse_scoped(doc, Scope::NONE)
+    parse_owned(doc.clone())
+}
+
+/// [`parse`] of a document that nobody needs afterwards. The filter has its values, and is not a
+/// second copy of them: a list of half a million short lists is some hundred megabytes.
+pub fn parse_owned(mut doc: Document) -> Result<Filter> {
+    parse_scoped(&mut doc, Scope::NONE)
 }
 
 /// Which names a parse binds for its `$expr` clauses, and what they mean.
@@ -540,7 +627,7 @@ impl Scope<'_> {
 /// beside the document's fields. A bare `"$$name"` string value is still a string
 /// here; the pipeline parser refuses it before this runs.
 pub fn parse_in_scope(doc: &Document, vars: &[String]) -> Result<Filter> {
-    parse_scoped(doc, Scope { vars, element: false, nested: false })
+    parse_scoped(&mut doc.clone(), Scope { vars, element: false, nested: false })
 }
 
 /// [`parse`] for an `arrayFilters` entry (ADR-209): the element is bound to
@@ -552,15 +639,16 @@ pub fn parse_in_scope(doc: &Document, vars: &[String]) -> Result<Filter> {
 /// document (a field, `$$ROOT`, `$$CURRENT`) is refused there, so that the
 /// element has one spelling.
 pub fn parse_with_vars(doc: &Document, vars: &[String]) -> Result<Filter> {
-    parse_scoped(doc, Scope { vars, element: true, nested: false })
+    parse_scoped(&mut doc.clone(), Scope { vars, element: true, nested: false })
 }
 
-fn parse_scoped(doc: &Document, scope: Scope<'_>) -> Result<Filter> {
+/// The values of `doc` go into the filter, and what is left of it is of no use.
+fn parse_scoped(doc: &mut Document, scope: Scope<'_>) -> Result<Filter> {
     let _budget = RegexBudget::open();
     let _clock = expr::RequestClock::open();
     let mut clauses = Vec::new();
 
-    for (key, value) in doc {
+    for (key, value) in doc.iter_mut() {
         if let Some(op) = key.strip_prefix('$') {
             clauses.push(parse_logical(op, value, scope)?);
         } else {
@@ -598,8 +686,8 @@ fn cheap_first<T>(items: Vec<T>, has_expr: fn(&T) -> bool) -> Vec<T> {
     cheap.into_iter().chain(expensive).collect()
 }
 
-fn parse_logical(op: &str, value: &Bson, scope: Scope<'_>) -> Result<Filter> {
-    let branches = |value: &Bson| -> Result<Vec<Filter>> {
+fn parse_logical(op: &str, value: &mut Bson, scope: Scope<'_>) -> Result<Filter> {
+    let branches = |value: &mut Bson| -> Result<Vec<Filter>> {
         let Bson::Array(items) = value else {
             return Err(Error::InvalidQuery(format!("${op} requires an array")));
         };
@@ -607,7 +695,7 @@ fn parse_logical(op: &str, value: &Bson, scope: Scope<'_>) -> Result<Filter> {
             return Err(Error::InvalidQuery(format!("${op} requires a non-empty array")));
         }
         let parsed = items
-            .iter()
+            .iter_mut()
             .map(|item| match item {
                 Bson::Document(d) => parse_scoped(d, scope),
                 _ => Err(Error::InvalidQuery(format!("${op} entries must be documents"))),
@@ -688,7 +776,7 @@ fn sample_rate(value: &Bson) -> Result<f64> {
 ///
 /// `path` is the field the conditions apply to, empty for an array element,
 /// and only names it in a refusal.
-fn parse_conditions(path: &str, value: &Bson, scope: Scope<'_>) -> Result<Vec<Condition>> {
+fn parse_conditions(path: &str, value: &mut Bson, scope: Scope<'_>) -> Result<Vec<Condition>> {
     // A regular expression written as a field's value is a pattern the field is
     // matched against, as `$regex` is, with the same refusals (an invalid pattern,
     // a possessive quantifier). `{$eq: /re/}` still compares it as a value.
@@ -696,9 +784,14 @@ fn parse_conditions(path: &str, value: &Bson, scope: Scope<'_>) -> Result<Vec<Co
         return Ok(vec![regex_condition(re.pattern.as_str(), re.options.as_str())?]);
     }
     let Bson::Document(doc) = value else {
-        return Ok(vec![Condition::Eq(value.clone())]);
+        return Ok(vec![Condition::Eq(take(value))]);
     };
     parse_document_conditions(path, doc, scope)
+}
+
+/// `value`, which leaves a `null` in its place.
+fn take(value: &mut Bson) -> Bson {
+    std::mem::replace(value, Bson::Null)
 }
 
 /// [`parse_conditions`] of a document, which is borrowed: a `$not` and an `$elemMatch` of
@@ -706,12 +799,12 @@ fn parse_conditions(path: &str, value: &Bson, scope: Scope<'_>) -> Result<Vec<Co
 /// copies of the innermost as there are levels, all alive together (ADR-320).
 fn parse_document_conditions(
     path: &str,
-    doc: &Document,
+    doc: &mut Document,
     scope: Scope<'_>,
 ) -> Result<Vec<Condition>> {
     // `{}` as a value is an equality match against an empty document.
     if !doc.keys().next().is_some_and(|first| first.starts_with('$')) {
-        return Ok(vec![Condition::Eq(Bson::Document(doc.clone()))]);
+        return Ok(vec![Condition::Eq(Bson::Document(std::mem::take(doc)))]);
     }
 
     if let Some(plain) = doc.keys().find(|k| !k.starts_with('$')) {
@@ -735,7 +828,7 @@ fn parse_document_conditions(
     };
 
     let conditions = doc
-        .iter()
+        .iter_mut()
         .map(|(key, arg)| parse_condition(path, &key[1..], arg, &sibling_options, scope))
         .collect::<Result<Vec<_>>>()?;
     Ok(cheap_first(conditions, condition_has_expr))
@@ -753,7 +846,7 @@ fn parse_document_conditions(
 /// fields, so `{$elemMatch: {$expr: {$gt: ["$qty", "$min"]}}}` compares two
 /// fields of one element. MongoDB refuses `$expr` under `$elemMatch` outright;
 /// accepting it here is a strict superset, noted in `docs/deviations.md`.
-fn parse_elem_match(doc: &Document, scope: Scope<'_>) -> Result<Filter> {
+fn parse_elem_match(doc: &mut Document, scope: Scope<'_>) -> Result<Filter> {
     const DOCUMENT_LEVEL: [&str; 6] =
         ["$and", "$or", "$nor", "$expr", "$jsonSchema", "$sampleRate"];
     let scalar_form = !doc.is_empty()
@@ -773,24 +866,27 @@ fn parse_elem_match(doc: &Document, scope: Scope<'_>) -> Result<Filter> {
 fn parse_condition(
     path: &str,
     op: &str,
-    arg: &Bson,
+    arg: &mut Bson,
     sibling_options: &str,
     scope: Scope<'_>,
 ) -> Result<Condition> {
-    let array_arg = |arg: &Bson| -> Result<Vec<Bson>> {
+    let array_arg = |arg: &mut Bson| -> Result<Vec<Bson>> {
         match arg {
-            Bson::Array(items) => Ok(items.clone()),
+            Bson::Array(items) => Ok(std::mem::take(items)),
             _ => Err(Error::InvalidQuery(format!("${op} requires an array"))),
         }
     };
 
     Ok(match op {
-        "eq" => Condition::Eq(arg.clone()),
-        "ne" => Condition::Ne(not_regex(arg)?.clone()),
-        "gt" => Condition::Gt(range_operand(path, arg)?.clone()),
-        "gte" => Condition::Gte(range_operand(path, arg)?.clone()),
-        "lt" => Condition::Lt(range_operand(path, arg)?.clone()),
-        "lte" => Condition::Lte(range_operand(path, arg)?.clone()),
+        "eq" => Condition::Eq(take(arg)),
+        "ne" => {
+            not_regex(arg)?;
+            Condition::Ne(take(arg))
+        }
+        "gt" => Condition::Gt(range_operand(path, arg)?),
+        "gte" => Condition::Gte(range_operand(path, arg)?),
+        "lt" => Condition::Lt(range_operand(path, arg)?),
+        "lte" => Condition::Lte(range_operand(path, arg)?),
         "in" => {
             let list = array_arg(arg)?;
             refuse_nested_operators("in", &list)?;
@@ -976,6 +1072,9 @@ fn is_regex_shaped(value: &Bson) -> bool {
 /// What that costs: a stored document shaped exactly `{$regex: ...}` cannot be found through
 /// `$in` or `$all`; `$eq` still finds it.
 fn split_members(list: Vec<Bson>) -> Result<(Vec<Bson>, Vec<RegexPattern>)> {
+    if !list.iter().any(is_regex_shaped) {
+        return Ok((list, Vec::new()));
+    }
     let mut values = Vec::new();
     let mut patterns = Vec::new();
     for member in list {
@@ -1040,7 +1139,7 @@ fn pattern_member(member: &Bson) -> Result<Option<RegexPattern>> {
 /// ones the pattern matches included, and over HTTP `{$ne: {$regex: "abc"}}`
 /// did the same through a document. `$eq` keeps comparing a regex as a value,
 /// as a regex written directly as a field's value does (`docs/deviations.md`).
-fn not_regex(operand: &Bson) -> Result<&Bson> {
+fn not_regex(operand: &Bson) -> Result<()> {
     if is_regex_shaped(operand) {
         return Err(Error::InvalidQuery(format!(
             "$ne cannot take a regular expression, and {operand} is one: $ne compares values, \
@@ -1049,7 +1148,7 @@ fn not_regex(operand: &Bson) -> Result<&Bson> {
              \"abc\"}}}}"
         )));
     }
-    Ok(operand)
+    Ok(())
 }
 
 /// Refuse a regular expression as the operand of `$gt`, `$gte`, `$lt` or `$lte`.
@@ -1058,13 +1157,13 @@ fn not_regex(operand: &Bson) -> Result<&Bson> {
 /// and a0242, q7s3a.out:5527, 7452, 9377, 11302, code 2, "Can't have RegEx as arg to predicate
 /// over field 'v'"), where it was compared with the other regular expressions, `MinKey` and
 /// `MaxKey` as one group. `$eq` still compares a regex as a value.
-fn range_operand<'a>(path: &str, operand: &'a Bson) -> Result<&'a Bson> {
+fn range_operand(path: &str, operand: &mut Bson) -> Result<Bson> {
     if matches!(operand, Bson::RegularExpression(_)) {
         return Err(Error::InvalidQuery(format!(
             "Can't have RegEx as arg to predicate over field '{path}'."
         )));
     }
-    Ok(operand)
+    Ok(take(operand))
 }
 
 /// Refuse a member of an `$in` or `$nin` list that is a document with a `$`-led key: the
@@ -1110,7 +1209,7 @@ fn is_elem_match_member(member: &Bson) -> bool {
 /// r0063), the reference's own refusals.
 fn all_elem_matches(
     path: &str,
-    list: &[Bson],
+    list: &mut [Bson],
     sibling_options: &str,
     scope: Scope<'_>,
 ) -> Result<Condition> {
@@ -1124,7 +1223,7 @@ fn all_elem_matches(
     let mut conditions = Vec::with_capacity(list.len());
     for member in list {
         let body = match member {
-            Bson::Document(d) => d.get("$elemMatch"),
+            Bson::Document(d) => d.get_mut("$elemMatch"),
             _ => None,
         };
         let Some(body) = body else {
@@ -2138,7 +2237,7 @@ pub fn parse_condition_document(doc: &Document) -> Result<Filter> {
         ));
     }
     let _budget = RegexBudget::open();
-    parse_elem_match(doc, Scope::NONE)
+    parse_elem_match(&mut doc.clone(), Scope::NONE)
 }
 
 /// Parse the document operand of an update's `$pull` that names fields (no key

@@ -1379,6 +1379,21 @@ async fn start_and_serve(
         memory.bytes
     );
     state.set_request_memory(limit_bytes);
+    // What filters may take for as long as a change stream is open or a webhook registered: half of
+    // that share and a quarter of it.
+    state.set_filter_memory(limit_bytes);
+    let filters = state.filter_memory();
+    info!(
+        streams_bytes = filters.of_streams(),
+        webhooks_bytes = filters.of_webhooks(),
+        source = %memory.origin,
+        "filter memory: the filters of all open change streams together may take {} bytes, and those \
+         of all webhooks {} (of what the store leaves of {}, {} bytes)",
+        filters.of_streams(),
+        filters.of_webhooks(),
+        memory.origin,
+        memory.bytes
+    );
     // What the pages of documents may take together (ADR-322): one and a half times that share. The
     // largest write takes two and a half, and leaves the pages an eighth, so that those of some
     // megabytes do not keep it out.

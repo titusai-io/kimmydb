@@ -36,6 +36,13 @@ is simply skipped. An event whose filter could not be evaluated, for want of tim
 for the events of one delivery) or of memory (`aggregate.expression_memory_bytes`), is not skipped: it is sent [without its
 document](#when-the-filter-could-not-be-evaluated).
 
+The filters of all webhooks have [a share of the member's memory](operations.md#memory-of-the-filters-that-are-kept)
+together. Registering or updating one whose filter finds no room there is refused with `503 timeout` and
+`retry: wait`, and one whose filter takes more than the whole share with `413 payload_too_large`. Nothing is
+written then. Filters that take less than 16 KiB are not counted. A member that has more registered filters than
+it has room for, from an earlier release or from a larger member of the cluster, keeps those that fit and reads each
+of the others when its events are due, so deliveries to those are slower and no event is skipped.
+
 An existing subscription's `url`, `operations`, `filter`, `semantic`,
 `maxAttempts`, or `deadLetterCollection` can be updated in place without
 rotating its signing secret or resetting delivery progress:

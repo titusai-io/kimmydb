@@ -90,6 +90,13 @@ impl Schema {
         &self.source
     }
 
+    /// The memory that the parsed schema takes in a filter that is kept, in bytes, but for the values
+    /// in it: those of `enum`, `minimum`, `maximum` and `multipleOf` are copies of what stands in
+    /// [`Self::document`].
+    pub fn held_bytes(&self) -> usize {
+        std::mem::size_of::<Node>() + self.root.held_bytes()
+    }
+
     /// Whether `doc` satisfies the schema.
     ///
     /// The work is that of the schema times that of the document at the most, so it looks at the
@@ -157,6 +164,89 @@ struct Node {
     min_items: Option<usize>,
     max_items: Option<usize>,
     unique_items: bool,
+}
+
+impl Node {
+    /// What the node holds beside its own place, but for its values ([`Schema::held_bytes`]).
+    fn held_bytes(&self) -> usize {
+        use std::mem::size_of;
+        /// What stands with each block of the heap and with each entry of a map.
+        const BESIDE: usize = 16;
+        let Node {
+            bson_type,
+            json_type,
+            enum_values,
+            all_of,
+            any_of,
+            one_of,
+            not,
+            minimum: _,
+            maximum: _,
+            multiple_of: _,
+            min_length: _,
+            max_length: _,
+            pattern,
+            required,
+            properties,
+            property_at,
+            additional_properties,
+            pattern_properties,
+            min_properties: _,
+            max_properties: _,
+            dependencies,
+            items,
+            additional_items,
+            min_items: _,
+            max_items: _,
+            unique_items: _,
+        } = self;
+        let text = |text: &String| BESIDE + text.capacity();
+        let texts = |of: &Vec<String>| {
+            of.capacity() * size_of::<String>() + of.iter().map(text).sum::<usize>()
+        };
+        let boxed = |node: &Node| BESIDE + size_of::<Node>() + node.held_bytes();
+        let nodes = |of: &Vec<Node>| {
+            of.capacity() * size_of::<Node>() + of.iter().map(Node::held_bytes).sum::<usize>()
+        };
+        let more = |of: &Additional| match of {
+            Additional::Allowed | Additional::Denied => 0,
+            Additional::Schema(node) => boxed(node),
+        };
+        let types = [bson_type, json_type].into_iter().flatten();
+        let named = properties.iter().map(|(name, node)| text(name) + node.held_bytes());
+        let matched = pattern_properties.iter();
+        let matched = matched.map(|(name, node)| name.held_bytes() + node.held_bytes());
+        let depends = dependencies.iter().map(|(name, on)| {
+            text(name)
+                + match on {
+                    Dependency::Properties(names) => texts(names),
+                    Dependency::Schema(node) => boxed(node),
+                }
+        });
+        types.map(|of| BESIDE + of.capacity() * size_of::<TypeSpec>()).sum::<usize>()
+            // The slots; what the values hold is counted with the document.
+            + enum_values.as_ref().map_or(0, |of| of.capacity() * size_of::<Bson>())
+            + [all_of, any_of, one_of].into_iter().map(nodes).sum::<usize>()
+            + not.as_deref().map_or(0, boxed)
+            + pattern.as_ref().map_or(0, |pattern| pattern.held_bytes())
+            + texts(required)
+            + properties.capacity() * size_of::<(String, Node)>()
+            + named.sum::<usize>()
+            // A map has a place for eight where it has seven.
+            + property_at.capacity() * 8 / 7 * (size_of::<(String, usize)>() + 1)
+            + property_at.keys().map(text).sum::<usize>()
+            + pattern_properties.capacity() * size_of::<(RegexPattern, Node)>()
+            + matched.sum::<usize>()
+            + dependencies.capacity() * size_of::<(String, Dependency)>()
+            + depends.sum::<usize>()
+            + match items {
+                Items::Unset => 0,
+                Items::All(node) => boxed(node),
+                Items::Each(of) => nodes(of),
+            }
+            + more(additional_properties)
+            + more(additional_items)
+    }
 }
 
 /// `minimum` or `maximum`, with the draft-4 flag that makes it exclusive.

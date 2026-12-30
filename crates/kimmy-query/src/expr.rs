@@ -1443,6 +1443,74 @@ impl Expr {
         }
     }
 
+    /// The memory that the expression holds beside its own place, in bytes, in a filter that is
+    /// kept. Exhaustive on purpose, with no catch-all arm.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use crate::budget::{heap_block, kept_heap};
+        use std::mem::size_of;
+        let text = |text: &String| heap_block(text.capacity());
+        let boxed = |e: &Expr| heap_block(size_of::<Expr>()) + e.heap_bytes();
+        let maybe = |e: &Option<Box<Expr>>| e.as_deref().map_or(0, boxed);
+        let list = |of: &Vec<Expr>| {
+            heap_block(of.capacity() * size_of::<Expr>())
+                + of.iter().map(Expr::heap_bytes).sum::<usize>()
+        };
+        let named = |of: &Vec<(String, Expr)>| {
+            heap_block(of.capacity() * size_of::<(String, Expr)>())
+                + of.iter().map(|(name, e)| text(name) + e.heap_bytes()).sum::<usize>()
+        };
+        // The children of an operator that keeps them in a box of its own, each in a box again, with a
+        // text beside it.
+        let family = |own: usize, children: Vec<&Expr>| {
+            let each = |e: &&Expr| 4 * size_of::<(String, Expr)>() + e.heap_bytes();
+            heap_block(own) + children.iter().map(each).sum::<usize>()
+        };
+        match self {
+            Expr::Field(path) => text(path),
+            Expr::Var { name, path } => text(name) + path.as_ref().map_or(0, text),
+            Expr::Literal(value) => kept_heap(value),
+            Expr::Op(_, args) => list(args),
+            Expr::Switch { branches, default } => {
+                heap_block(branches.capacity() * size_of::<(Expr, Expr)>())
+                    + branches
+                        .iter()
+                        .map(|(case, then)| case.heap_bytes() + then.heap_bytes())
+                        .sum::<usize>()
+                    + maybe(default)
+            }
+            Expr::Date(d) => family(size_of::<dates::DateExpr>(), d.children().collect()),
+            Expr::Convert { input, to: _, on_error, on_null } => {
+                boxed(input) + maybe(on_error) + maybe(on_null)
+            }
+            Expr::Let { vars, once, body } => {
+                named(vars) + heap_block(once.capacity()) + boxed(body)
+            }
+            Expr::Filter { input, as_name, cond, limit } => {
+                boxed(input) + text(as_name) + boxed(cond) + maybe(limit)
+            }
+            Expr::Map { input, as_name, body } => boxed(input) + text(as_name) + boxed(body),
+            Expr::Reduce { input, initial, body } => boxed(input) + boxed(initial) + boxed(body),
+            Expr::SortArray { input, order } => {
+                boxed(input)
+                    + match order {
+                        ArrayOrder::Whole(_) => 0,
+                        ArrayOrder::Keys(keys) => {
+                            heap_block(keys.capacity() * size_of::<SortKey>())
+                                + keys.iter().map(|key| text(&key.path)).sum::<usize>()
+                        }
+                    }
+            }
+            Expr::Zip { inputs, longest: _, defaults } => {
+                list(inputs) + defaults.as_ref().map_or(0, list)
+            }
+            Expr::Str(s) => family(size_of::<strings::StrExpr>(), s.children()) + s.pattern_bytes(),
+            Expr::Doc(d) => family(size_of::<docops::DocExpr>(), d.children()) + d.field_bytes(),
+            Expr::ArrayAcc(a) => family(size_of::<arrayacc::ArrayAcc>(), a.children()),
+            Expr::Object(fields) => named(fields),
+            Expr::Array(items) => list(items),
+        }
+    }
+
     /// Verify that this expression tree stays within `max_depth` and `max_nodes`
     /// (adding to the running `nodes` counter from `depth`). Exhaustive on purpose,
     /// with no catch-all arm.

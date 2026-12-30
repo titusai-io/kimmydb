@@ -35339,3 +35339,45 @@ Neither was taken. A client that loads large bodies by the hundred over a slow l
 **Tests.** `a_large_answer_has_no_more_of_a_turn_than_a_piece_of_it` asks for a document of 1 MB in five ways with a client that takes frames of 1 MiB, and looks at the longest frame of each answer.
 
 **Costs.** More frames for a large answer: nine bytes for each 64 KiB.
+
+---
+
+## ADR-330 — The filters that are kept do not end a member
+
+**Status:** accepted, for 0.77.0. Adds to [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member), which counts what a request takes until it has been answered. Nothing changes in the store or the protocol.
+
+**The problem.** A change stream has its filter for as long as it is open, and a webhook for as long as it is registered. Nothing counted them. A number in a list of a filter is two to six bytes of the text and 130 in memory, and a regular expression kept a cache for every thread that had evaluated it. The filter of a stream stands in its URL, so it has 64 KiB of text at most, and 200 streams with such a list took 950 MB. That of a webhook comes in a body, up to 2 MiB. Three webhooks with 1.9 MB of `[1]` ended a member of 1 GiB, and because webhooks are registered in the cluster, it ended again at every start.
+
+**Decision.**
+
+1. **A filter is counted for what it takes in memory, and not for the length of its text.** Each part of a parsed filter says what it holds: values with the blocks they are in, the tables of long lists, compiled patterns, the trees of `$expr`. `kimmy-query/tests/kept_filter_memory.rs` holds these figures against an allocator that counts.
+2. **The open streams of a member have half of what the bodies of requests may take, and the registered webhooks a quarter.** With 1 GiB of memory that is 56 and 28 MiB, with 2 GiB 184 and 92, with 4 GiB 400 and 200. There is no setting. Both are beside the account of the bodies.
+3. **A stream takes its share at the handshake and gives it back when nobody has the filter any more**: when the client has left, on an error, at a shutdown, when the collection is dropped. An evaluation that the stream has left behind keeps the share until it ends. All three kinds of stream, resumed ones too, go through the same place.
+4. **One that finds no room is refused before the upgrade** with `503 timeout`, `retry: wait` and `Retry-After`, as a request that finds no room in the pool of the aggregations. One whose filter takes more than the whole share is refused with `413 payload_too_large`, because waiting does not help it.
+5. **A filter under 16 KiB is not counted and never refused.** The connection of a stream takes more than that, so its filter is not what ends a member. Nearly all filters are that small.
+6. **A webhook is registered, or given another filter, only if its filter has room beside those of all webhooks registered.** These are read from the registry one after the other. Two that are registered at one time on one member are looked at one after the other. The answers are those of point 4, and nothing is written.
+7. **A registered webhook is neither dropped nor skipped for want of room.** A registration can come from an earlier release, from a larger member, or from two members at one time. The dispatcher keeps the filters that fit, in the order of the registrations. Each of the others is parsed when a batch of that subscription is planned and let go before the next, so at most one of them is in memory. Its deliveries are slower and complete.
+8. **A pattern has its caches only while a filter is evaluated.** The library keeps a cache for each thread that searches at the same time as another, and never gives one back. So each evaluation has one cache for each pattern of its filter, and drops it at its end. One of up to 8 KiB, which is that of an ordinary pattern, stays for the next evaluation on whatever thread, because it takes longer to make than most searches. It is counted.
+
+**Measured** with a memory limit of 1 GiB and no swap, one run each, the most memory of the process:
+
+| | Before | Now |
+|---|---:|---:|
+| 400 streams that filter by 32,484 numbers | ended by the 206th | 14 open, the others refused, 154 MB |
+| 300 streams with 16,242 lists of one number | ended by the 226th | 13 open, 140 MB |
+| 300 streams with a schema of 3,700 properties | ended by the 198th | 7 open, 204 MB |
+| 400 streams with a small filter | not measured | 400 open, 85 MB |
+| A start with four webhooks of 1.9 MB of `[1]` in the store | ended, at each start | 401 MB, each got every event |
+
+**Alternatives rejected.**
+- *A limit on the number of streams.* Thousands with small filters are ordinary, and take little.
+- *A limit on the text of a filter.* It says little about what is made of it, and would be a consequence of the smallest member.
+- *To count every filter.* Then a small stream would be refused because of large ones.
+- *To let the deliveries of the webhooks that do not fit wait.* Nothing would tell the operator but a log, and the events could leave the oplog before there is room.
+- *To refuse a registration for what other members have room for.* A member does not know their memory. Give the members of a cluster the same.
+
+**Costs.**
+- A client that opens many streams with long lists of ids is refused where the member went on as long as it lasted. It can read all events and choose itself, or use a larger member.
+- The dispatcher still parses every filter in each of its passes, the kept ones too, as it did before. One of 1.9 MB takes almost half a processor for that, also while nothing is written.
+- The list of the webhooks of a collection still has all their filters in memory at once. For the four above that is 570 MB more. No such filter can be registered now, so this is only for those of an earlier release: remove them by their ids.
+- What a stream of a client that does not read has in memory is not in this count.

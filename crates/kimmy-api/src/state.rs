@@ -178,6 +178,12 @@ pub struct AppState {
     /// What the bodies of requests may take together once they are parsed (ADR-319). Set once at
     /// startup from the memory the process runs under; unset reads as the default.
     pub(crate) request_memory: std::sync::OnceLock<Arc<crate::request_memory::RequestMemory>>,
+    /// What the filters that are kept may take, those of change streams and of webhooks
+    /// ([`crate::filter_memory`]).
+    pub(crate) filter_memory: std::sync::OnceLock<Arc<crate::filter_memory::FilterMemory>>,
+    /// Held from the count of the registered webhooks' filters to the commit of another large one,
+    /// so that two registered at one time are not both let in where there is room for one.
+    pub(crate) webhook_filters_lock: parking_lot::Mutex<()>,
     /// What the pages of documents of all `find`s may take together (ADR-322).
     pub(crate) page_memory: std::sync::OnceLock<crate::limits::PageMemory>,
     /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a
@@ -553,6 +559,17 @@ impl AppState {
     /// The account the bodies of requests are taken from.
     pub fn request_memory(&self) -> &Arc<crate::request_memory::RequestMemory> {
         self.request_memory.get_or_init(Default::default)
+    }
+
+    /// Choose the share of the memory that the filters of change streams and webhooks have
+    /// ([`crate::filter_memory`]). Called once, at startup; a second call is ignored.
+    pub fn set_filter_memory(&self, bytes: usize) {
+        let _ = self.filter_memory.set(Arc::new(crate::filter_memory::FilterMemory::new(bytes)));
+    }
+
+    /// The account the filters of change streams are taken from, and the bound of those of webhooks.
+    pub fn filter_memory(&self) -> &Arc<crate::filter_memory::FilterMemory> {
+        self.filter_memory.get_or_init(Default::default)
     }
 
     /// Choose what the pages of documents may take together, and what a write may take `beside` them

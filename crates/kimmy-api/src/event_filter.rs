@@ -25,7 +25,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::error::ApiError;
-use crate::json::json_to_document;
+use crate::json::{json_to_document, json_to_document_owned};
 
 /// Inputs for evaluating a subscription [`EventFilter`] against one change event.
 pub struct EventTarget<'a> {
@@ -67,14 +67,23 @@ impl EventFilter {
     pub fn from_json_str(raw: &str) -> Result<Self, ApiError> {
         let value: Value = serde_json::from_str(raw)
             .map_err(|e| ApiError::bad_request(format!("invalid filter JSON: {e}")))?;
-        let (_, parsed) = Self::from_json(&value)?;
-        Ok(parsed)
+        if !value.is_object() {
+            return Err(ApiError::bad_request("filter must be a JSON object"));
+        }
+        let filter = filter::parse_subscription_filter_owned(json_to_document_owned(value)?)?;
+        let reads_only_id = filter.reads_only_id();
+        Ok(Self { filter, reads_only_id })
     }
 
     /// Whether this filter reads only `_id` (or constants), so it can be evaluated against
     /// `documentKey` without reading or holding a full document.
     pub fn reads_only_id(&self) -> bool {
         self.reads_only_id
+    }
+
+    /// The memory that this filter takes for as long as it is kept, in bytes.
+    pub fn held_bytes(&self) -> usize {
+        self.filter.held_bytes()
     }
 
     /// Evaluate this filter against one change event using leaderless-safe semantics.
@@ -100,6 +109,8 @@ impl EventFilter {
     }
 
     fn answer(&self, target: &EventTarget<'_>, doc: &Document) -> kimmy_core::Result<bool> {
+        // The filter is kept, and its patterns are to keep nothing of this evaluation.
+        let _caches = filter::SearchScope::open();
         filter::matches(&self.filter, doc).or_else(|err| {
             if !err.is_deferrable() {
                 return Err(err);

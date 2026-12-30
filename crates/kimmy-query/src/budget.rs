@@ -281,7 +281,7 @@ fn doc_heap(doc: &Document) -> usize {
 /// the slack of the tables of documents that were built field by field.
 const HELD_MARGIN_SIXTEENTHS: usize = 2;
 
-fn with_margin(bytes: usize) -> usize {
+pub(crate) fn with_margin(bytes: usize) -> usize {
     bytes.saturating_add(bytes / 16 * HELD_MARGIN_SIXTEENTHS)
 }
 
@@ -296,6 +296,32 @@ pub fn held_bytes(doc: &Document) -> usize {
 /// accumulator value): its slot and what it holds.
 pub fn held_bytes_bson(value: &Bson) -> usize {
     with_margin(std::mem::size_of::<Bson>().saturating_add(value_heap(value)))
+}
+
+/// [`held_bytes_bson`] of a value that is kept for long, its arrays at the room they have: those of
+/// a request have none to spare, and a list of lists is counted at three times what it takes where
+/// each is taken for one that grew.
+pub fn kept_bytes(value: &Bson) -> usize {
+    with_margin(std::mem::size_of::<Bson>().saturating_add(kept_heap(value)))
+}
+
+/// What [`kept_bytes`] counts beside the value's own place.
+pub(crate) fn kept_heap(value: &Bson) -> usize {
+    match value {
+        Bson::Array(items) => {
+            let slots = heap_block(items.capacity().saturating_mul(std::mem::size_of::<Bson>()));
+            items.iter().fold(slots, |sum, item| sum.saturating_add(kept_heap(item)))
+        }
+        Bson::Document(doc) => kept_doc_heap(doc),
+        other => value_heap(other),
+    }
+}
+
+/// [`kept_heap`] of a document.
+pub(crate) fn kept_doc_heap(doc: &Document) -> usize {
+    doc.iter().fold(doc_frame(doc.len()), |sum, (key, value)| {
+        sum.saturating_add(heap_block(key.len())).saturating_add(kept_heap(value))
+    })
 }
 
 /// The block of an array of `len` elements that was copied or built to its length: what an

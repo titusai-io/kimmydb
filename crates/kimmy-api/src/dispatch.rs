@@ -77,6 +77,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::egress::EgressPolicy;
 use crate::event_filter::mark_not_evaluated;
+use crate::filter_memory::{LIGHT_BYTES, counted};
 use crate::semantic::{
     BoundedSetCache, ResolvedSemantic, SEMANTIC_MATCH, VECTOR_CONFIG_CHANGED, VectorSetKey,
     decode_vector_entry, render_webhook_semantic_match, score_chunks,
@@ -3569,6 +3570,9 @@ struct Job {
     operations: Vec<String>,
     /// Optional server-side filter predicate evaluated before delivery.
     filter: Option<crate::event_filter::EventFilter>,
+    /// The filter takes more than there was room for beside those of the others, so it is in memory
+    /// only while the batch of this subscription is planned: [`job_again`] reads it for that.
+    filter_apart: bool,
     /// Maximum consecutive delivery failures before giving up (`None` = retry forever).
     max_attempts: Option<u32>,
     /// Optional collection in `database` where dead-lettered events are written.
@@ -3661,6 +3665,125 @@ pub struct SubscriptionCounts {
     pub unreachable: u64,
 }
 
+/// The job that a registry record describes, or `None` for one that is skipped. A filter that takes
+/// more than `room` is left out ([`Job::filter_apart`]), and is not made where its values alone do.
+fn job_of(document: &Document, room: usize) -> Option<Job> {
+    let (Ok(id), Ok(url), Ok(secret), Ok(db), Ok(coll)) = (
+        document.get_str("_id"),
+        document.get_str("url"),
+        document.get_str("secret"),
+        document.get_str("database"),
+        document.get_str("collection"),
+    ) else {
+        return None;
+    };
+    // Derived rather than stored, so a collection dropped and recreated
+    // under the same name keeps working — ids come from the name (ADR-031).
+    let collection_id = kimmy_core::ids::CollectionId::derive(db, coll).0;
+    let operations: Vec<String> = document
+        .get_array("operations")
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    // One that is not counted is kept whatever the others take.
+    let room = room.max(LIGHT_BYTES - 1);
+    let mut filter_apart = false;
+    let filter = match document.get("filter") {
+        Some(raw @ bson::Bson::Document(_)) if kimmy_query::budget::kept_bytes(raw) > room => {
+            filter_apart = true;
+            None
+        }
+        Some(bson::Bson::Document(raw)) => {
+            match crate::event_filter::EventFilter::from_document(raw) {
+                Ok(parsed) => {
+                    filter_apart = parsed.held_bytes() > room;
+                    (!filter_apart).then_some(parsed)
+                }
+                Err(err) => {
+                    warn!(
+                        subscription = %id,
+                        error = %err.message,
+                        "a webhook registry record has an invalid filter; it is skipped"
+                    );
+                    return None;
+                }
+            }
+        }
+        None => None,
+        Some(_) => {
+            warn!(
+                subscription = %id,
+                "a webhook registry record has a non-document filter; it is skipped"
+            );
+            return None;
+        }
+    };
+    let max_attempts = match document.get("maxAttempts") {
+        None => None,
+        Some(_) => match crate::webhooks::stored_max_attempts(document) {
+            Some(n) => Some(n),
+            None => {
+                warn!(
+                    subscription = %id,
+                    "a webhook registry record has an invalid maxAttempts; it is skipped"
+                );
+                return None;
+            }
+        },
+    };
+    let dead_letter_collection = match document.get("deadLetterCollection") {
+        None => None,
+        Some(bson::Bson::String(s)) => Some(s.clone()),
+        Some(_) => {
+            warn!(
+                subscription = %id,
+                "a webhook registry record has a non-string deadLetterCollection; it is skipped"
+            );
+            return None;
+        }
+    };
+    let semantic = match document.get("semantic") {
+        Some(bson::Bson::Document(raw)) => match ResolvedSemantic::from_bson_doc(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                warn!(
+                    subscription = %id,
+                    error = %err.message,
+                    "a webhook registry record has an invalid semantic spec; it is skipped"
+                );
+                return None;
+            }
+        },
+        None => None,
+        Some(_) => {
+            warn!(
+                subscription = %id,
+                "a webhook registry record has a non-document semantic spec; it is skipped"
+            );
+            return None;
+        }
+    };
+    let shadow_id =
+        (semantic.is_some() && operations.iter().any(|o| o == SEMANTIC_MATCH)).then(|| {
+            kimmy_core::ids::CollectionId::derive(db, &kimmy_core::vector_meta::shadow_name(coll))
+        });
+    Some(Job {
+        id: id.to_string(),
+        url: url.to_string(),
+        secret: secret.to_string(),
+        database: db.to_string(),
+        collection: coll.to_string(),
+        collection_id,
+        operations,
+        filter,
+        filter_apart,
+        max_attempts,
+        dead_letter_collection,
+        semantic,
+        shadow_id,
+        keeps_token: document.get_bool("receiverToken").unwrap_or(false),
+    })
+}
+
 /// Every subscription the dispatcher can deliver.
 ///
 /// **A read that fails is an error, not an empty list** (ADR-187): an empty
@@ -3680,6 +3803,9 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
         return Ok(Vec::new());
     };
     let mut jobs: Vec<Job> = Vec::new();
+    // As much as the filters may take that are registered here. A larger peer can have let in more,
+    // and what an earlier release let in stands: those are read again when their job has its turn.
+    let mut room = state.filter_memory().of_webhooks();
     state.engine.for_each_flushed_doc_or_undecodable(
         &meta,
         kimmy_storage::WalkScope::Background,
@@ -3689,112 +3815,10 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
                 warn!(record = %key, "a webhook registry record does not decode; it is skipped");
                 return Ok(true);
             };
-            let (Ok(id), Ok(url), Ok(secret), Ok(db), Ok(coll)) = (
-                document.get_str("_id"),
-                document.get_str("url"),
-                document.get_str("secret"),
-                document.get_str("database"),
-                document.get_str("collection"),
-            ) else {
-                return Ok(true);
-            };
-            // Derived rather than stored, so a collection dropped and recreated
-            // under the same name keeps working — ids come from the name (ADR-031).
-            let collection_id = kimmy_core::ids::CollectionId::derive(db, coll).0;
-            let operations: Vec<String> = document
-                .get_array("operations")
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            let filter = match document.get("filter") {
-                Some(bson::Bson::Document(raw)) => {
-                    match crate::event_filter::EventFilter::from_document(raw) {
-                        Ok(parsed) => Some(parsed),
-                        Err(err) => {
-                            warn!(
-                                subscription = %id,
-                                error = %err.message,
-                                "a webhook registry record has an invalid filter; it is skipped"
-                            );
-                            return Ok(true);
-                        }
-                    }
-                }
-                None => None,
-                Some(_) => {
-                    warn!(
-                        subscription = %id,
-                        "a webhook registry record has a non-document filter; it is skipped"
-                    );
-                    return Ok(true);
-                }
-            };
-            let max_attempts = match document.get("maxAttempts") {
-                None => None,
-                Some(_) => match crate::webhooks::stored_max_attempts(&document) {
-                    Some(n) => Some(n),
-                    None => {
-                        warn!(
-                            subscription = %id,
-                            "a webhook registry record has an invalid maxAttempts; it is skipped"
-                        );
-                        return Ok(true);
-                    }
-                },
-            };
-            let dead_letter_collection = match document.get("deadLetterCollection") {
-                None => None,
-                Some(bson::Bson::String(s)) => Some(s.clone()),
-                Some(_) => {
-                    warn!(
-                        subscription = %id,
-                        "a webhook registry record has a non-string deadLetterCollection; it is skipped"
-                    );
-                    return Ok(true);
-                }
-            };
-            let semantic = match document.get("semantic") {
-                Some(bson::Bson::Document(raw)) => match ResolvedSemantic::from_bson_doc(raw) {
-                    Ok(parsed) => Some(parsed),
-                    Err(err) => {
-                        warn!(
-                            subscription = %id,
-                            error = %err.message,
-                            "a webhook registry record has an invalid semantic spec; it is skipped"
-                        );
-                        return Ok(true);
-                    }
-                },
-                None => None,
-                Some(_) => {
-                    warn!(
-                        subscription = %id,
-                        "a webhook registry record has a non-document semantic spec; it is skipped"
-                    );
-                    return Ok(true);
-                }
-            };
-            let shadow_id = (semantic.is_some() && operations.iter().any(|o| o == SEMANTIC_MATCH))
-                .then(|| {
-                    kimmy_core::ids::CollectionId::derive(
-                        db,
-                        &kimmy_core::vector_meta::shadow_name(coll),
-                    )
-                });
-            jobs.push(Job {
-                id: id.to_string(),
-                url: url.to_string(),
-                secret: secret.to_string(),
-                database: db.to_string(),
-                collection: coll.to_string(),
-                collection_id,
-                operations,
-                filter,
-                max_attempts,
-                dead_letter_collection,
-                semantic,
-                shadow_id,
-                keeps_token: document.get_bool("receiverToken").unwrap_or(false),
-            });
+            if let Some(job) = job_of(&document, room) {
+                room -= job.filter.as_ref().map_or(0, |filter| counted(filter.held_bytes()));
+                jobs.push(job);
+            }
             Ok(true)
         },
     )?;
@@ -3805,6 +3829,22 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
         }
     }
     Ok(standing)
+}
+
+/// The job of `id` as its record is now, for one whose filter was not kept ([`Job::filter_apart`]).
+fn job_again(state: &SharedState, id: &str) -> kimmy_storage::Result<Option<Job>> {
+    let Some(meta) = registry(&state.engine)? else { return Ok(None) };
+    let document =
+        state.engine.flushed_document(&meta, &kimmy_core::DocId::String(id.to_string()))?;
+    let job = document.as_ref().and_then(|document| job_of(document, usize::MAX));
+    Ok(job.map(|job| Job { filter_apart: true, ..job }))
+}
+
+/// The batch planned last needs its filter no more: let it go if it was not one to keep.
+fn let_filter_go(planned: &mut [Planned]) {
+    if let Some(last) = planned.last_mut().filter(|last| last.job.filter_apart) {
+        last.job.filter = None;
+    }
 }
 
 /// Where a scanned window ended: the oplog's end, or the last entry it examined.
@@ -4327,7 +4367,8 @@ async fn dispatch_round_owned(
                 }
             };
         }
-        'jobs: for job in jobs {
+        'jobs: for mut job in jobs {
+            let_filter_go(&mut planned);
             // A beat per subscription planned: a plan over a great many is long
             // and must not read as stuck.
             class_step::beat();
@@ -4350,6 +4391,21 @@ async fn dispatch_round_owned(
                 },
                 None => max_skip_windows.max(1),
             };
+            if job.filter_apart {
+                // The record as it is now, whole: a change since the list was read is as good as one
+                // before it, and no batch is planned from half of each.
+                let again = or_skip!(
+                    'jobs,
+                    job.id,
+                    job_again(state, &job.id),
+                    "could not read a webhook's filter; nothing is sent for the subscription this pass"
+                );
+                let Some(again) = again else { continue 'jobs };
+                job = again;
+                if backoff.sync_config(&job.id, &job.url, job.max_attempts) {
+                    state.webhook_unreachable.lock().remove(&job.id);
+                }
+            }
 
             // **T and visible physicals**: what this member holds of the collection's removals,
             // replacements, and served physical intervals, read FIRST in the subscription's pass,
@@ -5586,6 +5642,7 @@ async fn dispatch_round_owned(
                 break 'windows;
             }
         }
+        let_filter_go(&mut planned);
         // The owner checks ran: what this member owns, and a plan that read what it
         // needed is a local success.
         class_step::with_cell(|cell| cell.set_owned(owned_jobs));
@@ -6989,6 +7046,7 @@ pub(crate) mod tests {
             collection_id: 1,
             operations: Vec::new(),
             filter: None,
+            filter_apart: false,
             max_attempts: None,
             dead_letter_collection: None,
             semantic: None,
@@ -7358,6 +7416,36 @@ pub(crate) mod tests {
             "CLAIM 2: the page counts 3 active, and has no `invalidated` value: {out}"
         );
         assert_eq!(load_jobs(&state).unwrap().len(), 2, "the dispatcher skips the malformed one");
+    }
+
+    /// The parsed filters of all subscriptions together were in memory at each pass. Now there are
+    /// no more than may be registered here, and the others are read when their job has its turn.
+    #[test]
+    fn a_pass_keeps_no_more_filters_than_may_be_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let numbers: Vec<i32> = (0..1_000).collect();
+        let filter = bson::doc! { "n": { "$in": numbers } };
+        let one = crate::event_filter::EventFilter::from_document(&filter).unwrap().held_bytes();
+        state.set_filter_memory(4 * (2 * one + 100));
+        for id in ["wh_a", "wh_b", "wh_c", "wh_d"] {
+            let record = bson::doc! {
+                "url": format!("https://example.com/{id}"), "secret": "s", "database": "shop",
+                "collection": "orders", "operations": ["insert"], "filter": filter.clone(),
+            };
+            subscribe(&state, id, record);
+        }
+        let jobs = load_jobs(&state).unwrap();
+        assert_eq!(jobs.len(), 4, "none is left out");
+        let kept: Vec<_> = jobs.iter().filter(|job| !job.filter_apart).collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|job| job.filter.is_some()));
+        for apart in jobs.iter().filter(|job| job.filter_apart) {
+            assert!(apart.filter.is_none());
+            let again = job_again(&state, &apart.id).unwrap().unwrap();
+            assert!(again.filter_apart && again.filter.is_some());
+            assert_eq!((again.id, again.url), (apart.id.clone(), apart.url.clone()));
+        }
     }
 
     /// No subscription is stopped: a subscription whose stored record carries a `state` of `invalidated`, which only an
@@ -7839,6 +7927,7 @@ pub(crate) mod tests {
             collection_id: told.collection.0,
             operations: vec!["outReplaced".into()],
             filter: None,
+            filter_apart: false,
             max_attempts: None,
             dead_letter_collection: None,
             semantic: None,
@@ -15842,6 +15931,7 @@ pub(crate) mod tests {
             collection_id: kimmy_core::CollectionId::derive("shop", "orders").0,
             operations: Vec::new(),
             filter: None,
+            filter_apart: false,
             max_attempts: None,
             dead_letter_collection: None,
             semantic: None,

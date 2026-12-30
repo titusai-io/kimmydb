@@ -1247,3 +1247,174 @@ async fn a_webhook_sends_an_event_marked_whose_filter_runs_out_of_time_and_goes_
     assert!(events[0].get("fullDocument").is_none(), "{events:?}");
     assert_eq!(events[1]["fullDocument"]["n"], 2, "{events:?}");
 }
+
+/// A filter of `n` numbers, and what it is counted for.
+fn long_list(n: usize) -> (Value, usize) {
+    let filter = json!({ "n": { "$in": (0..n).collect::<Vec<_>>() } });
+    let bytes = kimmy_api::event_filter::EventFilter::from_json(&filter).unwrap().1.held_bytes();
+    (filter, bytes)
+}
+
+/// The filter of a stream is counted for as long as the stream is open, whichever scope it has and
+/// however it ends. One for which there is no room is refused, and an ordinary one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filters_of_open_streams_have_a_bound_and_give_it_back_when_they_end() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    let (filter, bytes) = long_list(2_000);
+    // Room for three.
+    server.state.set_filter_memory(2 * (3 * bytes + 100));
+    let memory = Arc::clone(server.state.filter_memory());
+    let held = async |many: usize| {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while memory.held() != many * bytes {
+            assert!(std::time::Instant::now() < end, "{} of {many} x {bytes}", memory.held());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    for name in ["orders", "gone"] {
+        server.post("/v1/db/shop/collections", Some(&root), json!({ "name": name })).await;
+    }
+    let mut token_stream = server.open_watch("/v1/db/shop/coll/orders/watch", &root).await;
+    let insert = |id: i32| {
+        let coll = server.engine.get_collection("shop", "orders").unwrap();
+        server.engine.insert(&coll, doc! { "_id": id, "n": 5 }).unwrap();
+    };
+    insert(1);
+    let token = read_event(&mut token_stream).await["resumeToken"].as_str().unwrap().to_string();
+
+    let query = format!("?filter={}", pct_encode(&filter.to_string()));
+    let [coll, gone] = ["orders", "gone"].map(|c| format!("/v1/db/shop/coll/{c}/watch{query}"));
+    let everywhere = format!("/v1/watch{query}");
+    // A new one, one that resumes and one of a scope of its own.
+    let mut first = server.open_watch(&gone, &root).await;
+    let mut second = server.open_watch(&format!("{coll}&resume_after={token}"), &root).await;
+    let third = server.open_watch(&everywhere, &root).await;
+    assert_eq!(memory.held(), 3 * bytes);
+
+    for path in [&coll, &everywhere, &format!("/v1/db/shop/watch{query}")] {
+        let (status, body) = server.refused(path, &root).await;
+        assert_eq!((status, &body["error"]), (503, &json!("timeout")), "{body}");
+        assert_eq!(body["retry"], "wait", "{body}");
+    }
+    assert_eq!(memory.held(), 3 * bytes, "who is refused holds nothing");
+    let small = pct_encode(r#"{"n":5}"#);
+    drop(server.open_watch(&format!("/v1/watch?filter={small}"), &root).await);
+
+    // The client goes.
+    drop(third);
+    held(2).await;
+    // The collection is dropped, and the stream says so and ends.
+    server.delete("/v1/db/shop/coll/gone", Some(&root)).await;
+    assert_eq!(read_event(&mut first).await["operationType"], "invalidate");
+    held(1).await;
+    // One that is refused for something else after its filter was read.
+    let (status, _) = server.refused(&format!("{coll}&resume_after=zz"), &root).await;
+    assert_eq!(status, 400);
+    let missing = coll.replace("orders", "none");
+    assert_eq!(server.refused(&missing, &root).await.0, 404);
+    held(1).await;
+    // The one that is left does its work, and there is room for others again.
+    insert(2);
+    assert_eq!(read_event(&mut second).await["documentKey"]["_id"], 2);
+    let again = server.open_watch(&coll, &root).await;
+    assert_eq!(memory.held(), 2 * bytes);
+    drop((again, second));
+    held(0).await;
+
+    // More than all of it: to wait would not help.
+    let (larger, _) = long_list(9_000);
+    let path = format!("/v1/watch?filter={}", pct_encode(&larger.to_string()));
+    let (status, body) = server.refused(&path, &root).await;
+    assert_eq!((status, &body["error"]), (413, &json!("payload_too_large")), "{body}");
+}
+
+/// The filters of the registered webhooks have a bound together, when one is made and when one is
+/// given another filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filters_of_registered_webhooks_have_a_bound() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    let (filter, bytes) = long_list(2_000);
+    server.state.set_filter_memory(4 * (2 * bytes + 100));
+    server.post("/v1/db/shop/collections", Some(&root), json!({ "name": "orders" })).await;
+    let hooks = "/v1/db/shop/coll/orders/webhooks";
+    let hook = |filter: &Value| json!({ "url": "http://127.0.0.1:9/hook", "filter": filter });
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let created = server.post(hooks, Some(&root), hook(&filter)).await;
+        assert_eq!(created.status, 200, "{:?}", created.body);
+        ids.push(format!("{hooks}/{}", created.body["id"].as_str().unwrap()));
+    }
+    let refused = server.post(hooks, Some(&root), hook(&filter)).await;
+    assert_eq!((refused.status, &refused.body["error"]), (503, &json!("timeout")));
+    assert_eq!(refused.body["retry"], "wait", "{:?}", refused.body);
+    // A small one is registered all the same, and may not be given a large one.
+    let small = server.post(hooks, Some(&root), hook(&json!({ "n": 5 }))).await;
+    assert_eq!(small.status, 200, "{:?}", small.body);
+    let small = format!("{hooks}/{}", small.body["id"].as_str().unwrap());
+    let large = json!({ "filter": filter });
+    assert_eq!(server.patch(&small, Some(&root), large.clone()).await.status, 503);
+    // One that has it may be given another of its size.
+    assert_eq!(server.patch(&ids[0], Some(&root), large.clone()).await.status, 200);
+
+    assert_eq!(server.delete(&ids[1], Some(&root)).await.status, 200);
+    assert_eq!(server.patch(&small, Some(&root), large).await.status, 200);
+    let (larger, _) = long_list(5_000);
+    let refused = server.post(hooks, Some(&root), hook(&larger)).await;
+    assert_eq!((refused.status, &refused.body["error"]), (413, &json!("payload_too_large")));
+}
+
+/// Webhooks whose filters take more than a member keeps, as a larger peer or an earlier release can
+/// have let in, are sent what their filters say, each its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn webhooks_with_more_filters_than_there_is_room_for_are_sent_their_events() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    server.state.set_filter_memory(4 * 1_000);
+    server.post("/v1/db/shop/collections", Some(&root), json!({ "name": "orders" })).await;
+    let (addr, seen, _) = webhook_receiver().await;
+    let mut backoff = dispatch::Backoff::default();
+    let registry = |engine: &Engine| {
+        engine
+            .get_collection(
+                kimmy_api::webhooks::WEBHOOKS_DB,
+                kimmy_api::webhooks::WEBHOOKS_COLLECTION,
+            )
+            .unwrap()
+    };
+    for from in [0i64, 1_000, 2_000] {
+        let created = server
+            .post(
+                "/v1/db/shop/coll/orders/webhooks",
+                Some(&root),
+                json!({ "url": format!("http://{addr}/{from}"), "filter": { "n": from } }),
+            )
+            .await;
+        assert_eq!(created.status, 200, "{:?}", created.body);
+        let id = kimmy_core::DocId::String(created.body["id"].as_str().unwrap().into());
+        let registry = registry(&server.engine);
+        let mut record = server.engine.get(&registry, &id).unwrap().unwrap();
+        let list: Vec<i64> = (from..from + 1_000).collect();
+        record.insert("filter", doc! { "n": { "$in": list } });
+        server.engine.replace(&registry, &id, record, false).unwrap();
+    }
+    let coll = server.engine.get_collection("shop", "orders").unwrap();
+    for n in [5i64, 1_005, 2_005, 3_005] {
+        server.engine.insert(&coll, doc! { "_id": n, "n": n }).unwrap();
+    }
+    let sent = || {
+        let mut ids: Vec<i64> = seen
+            .lock()
+            .iter()
+            .flat_map(|sent| sent["events"].as_array().cloned().unwrap())
+            .map(|event| event["documentKey"]["_id"].as_i64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    for _ in 0..4 {
+        run_dispatch(&server.state, &mut backoff).await;
+    }
+    assert_eq!(sent(), [5, 1_005, 2_005], "{:?}", seen.lock());
+}

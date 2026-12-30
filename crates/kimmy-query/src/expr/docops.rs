@@ -78,6 +78,14 @@ impl DocExpr {
         }
     }
 
+    /// The memory of the name it holds.
+    pub(super) fn field_bytes(&self) -> usize {
+        match self {
+            DocExpr::GetField { field, .. } | DocExpr::SetField { field, .. } => field.capacity(),
+            DocExpr::Type(_) => 0,
+        }
+    }
+
     /// Whether it reads `$$CURRENT` without being written to: a `$getField`
     /// with no `input`.
     pub(super) fn reads_current(&self) -> bool {

@@ -21,6 +21,7 @@ use tracing::{debug, warn};
 
 use crate::error::ApiError;
 use crate::event_filter::{EventFilter, EventTarget, WatchOperations, mark_not_evaluated};
+use crate::filter_memory::Share;
 use crate::json::{QueryParams, document_to_json};
 use crate::limits::RequestLimits;
 use crate::semantic::{
@@ -132,7 +133,7 @@ pub async fn watch_collection(
             "`resume_after` and `cursor_name` are mutually exclusive",
         ));
     }
-    let filter = StreamFilter::parse(q.filter.as_deref(), limits)?;
+    let filter = StreamFilter::parse(&state, q.filter.as_deref(), limits)?;
     let mut operations = match &q.operations {
         Some(raw) => Some(WatchOperations::parse_csv(raw)?),
         None => None,
@@ -343,7 +344,7 @@ fn open_watch(
     operations: Option<WatchOperations>,
     semantic: Option<SemanticWatchContext>,
 ) -> Result<Response, ApiError> {
-    let filter = StreamFilter::parse(q.filter.as_deref(), limits)?;
+    let filter = StreamFilter::parse(&state, q.filter.as_deref(), limits)?;
     let resume_after = match &q.resume_after {
         Some(raw) => Some(ResumeToken::decode_client(raw).map_err(|e| match e {
             kimmy_core::Error::MalformedResumeToken => ApiError::malformed_resume_token(raw),
@@ -1077,10 +1078,17 @@ async fn evaluate_and_emit_semantic(
 
 /// The filter of one stream, and how long it may take over one event.
 struct StreamFilter {
-    filter: EventFilter,
+    kept: Arc<KeptFilter>,
     /// What a request may take (`server.request_timeout_secs`): a `find` that asks the same of the
     /// same document has as long.
     time: Duration,
+}
+
+/// The filter, and what it takes of the node's memory until nobody has it: neither the stream nor
+/// an evaluation that the stream left behind.
+struct KeptFilter {
+    filter: EventFilter,
+    _share: Share,
 }
 
 /// What a filter says of an event.
@@ -1100,10 +1108,16 @@ enum Judged {
 const JUDGED_ON_THE_WORKER: Duration = kimmy_core::deadline::SLOW;
 
 impl StreamFilter {
-    fn parse(raw: Option<&str>, limits: RequestLimits) -> Result<Option<Self>, ApiError> {
+    fn parse(
+        state: &SharedState,
+        raw: Option<&str>,
+        limits: RequestLimits,
+    ) -> Result<Option<Self>, ApiError> {
         let Some(raw) = raw else { return Ok(None) };
         let filter = EventFilter::from_json_str(raw)?;
-        Ok(Some(StreamFilter { filter, time: limits.request_timeout }))
+        let _share = state.filter_memory().take(&filter)?;
+        let kept = Arc::new(KeptFilter { filter, _share });
+        Ok(Some(StreamFilter { kept, time: limits.request_timeout }))
     }
 
     /// Whether the event matches. The client is listened to meanwhile.
@@ -1117,7 +1131,7 @@ impl StreamFilter {
             let _deadline = Deadline::scope(Some(JUDGED_ON_THE_WORKER));
             let _memory = state.aggregate_memory().expressions().scope();
             let _no_wait = NoWait::now();
-            self.filter.matches_event(&target)
+            self.kept.filter.matches_event(&target)
         };
         match at_once {
             Ok(matches) => return Judged::Is(matches),
@@ -1148,7 +1162,7 @@ impl StreamFilter {
         let ended = |what: &str| kimmy_core::Error::Internal(what.to_string());
         let permit = Arc::clone(&state.walk_permits).acquire_owned().await;
         let permit = permit.map_err(|_| ended("the walks of this node are closed"))?;
-        let (filter, time, state) = (self.filter.clone(), self.time, Arc::clone(state));
+        let (kept, time, state) = (Arc::clone(&self.kept), self.time, Arc::clone(state));
         let operation = target.operation.to_string();
         let (doc_id, document) = (target.doc_id.cloned(), target.document.cloned());
         // UNSUPERVISED: one event's evaluation, awaited by its stream -- a panic in it is an event that
@@ -1158,7 +1172,7 @@ impl StreamFilter {
             let _deadline = Deadline::scope(Some(time));
             let _unwanted = deadline::end_when(unwanted);
             let _memory = state.aggregate_memory().expressions().scope();
-            filter.matches_event(&EventTarget {
+            kept.filter.matches_event(&EventTarget {
                 operation: &operation,
                 doc_id: doc_id.as_ref(),
                 document: document.as_ref(),
