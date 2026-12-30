@@ -35139,27 +35139,41 @@ One run each. Meanwhile 512 small reads at one time on another connection were a
 1. **There are as many turns as processors, and no more than there are whole batches in what the documents of one commit may take** ([ADR-086](#adr-086--a-multi-write-commits-in-bounded-chunks)): 14 with 1 GB of memory, and 16 on a machine with 16 processors from 2 GB on. More streams than processors do not come further together, only at the same time.
 2. **The turn begins before the read of a batch and lasts while the stream works on it**: the read, what each event shows, the rendering and the sending. The next batch is another turn, for which the stream stands at the end of the line. Streams get theirs in the order in which they ask, and none is refused.
 3. **A stream that waits for anything has no turn.** The task gives it back in the moment it waits, whatever for: a client that does not read, the end of the log, a filter that is evaluated elsewhere. So a client cannot keep one. When it reads on, the rest of the batch is made into events on a thread of the runtime, of which there are as many as processors.
-4. The workers for embeddings and summaries, which read the log in the same way, have the turn for the read alone. They wait for others with what they read.
+4. **A stream that has caught up does not stand behind those that read all of the log.** It has as many turns again, which only such streams take: those whose last read came to the end of the log, and those that were opened there. What it reads is what was written since. If that is more than one batch, it is behind and goes to the others.
+5. **That a stream gives nothing says nothing about the log**, because it may be waiting for its turn. Who has to know that all of it was read asks the stream, which says so at the end (`ChangeStream::next_or_end`). A semantic watch does, for chunks that were replaced since: it reads them one by one, and scores the set when it is whole.
+6. A stream whose client sends something meanwhile keeps its place in the line.
+7. The workers for embeddings and summaries read the log in the same way and take no turn. There is one of each.
 
 **Measured** as in ADR-323, with 1,000 documents of 1 MB, members of 1 GB without swap, and clients that do not read. The figures are the resident memory of the process before and at the most.
 
 | Watches that resume at once | 0.76.0 | Now |
 |---|---|---|
-| 50 | 536 to 846 MB | 526 to 580 MB |
-| 100 | ended after 1.3 s | 529 to 567 MB |
-| 200 | not measured | 535 to 578 MB |
-| 200 whose clients read, 30 of the documents | ended | 313 to 412 MB, every event sent |
-| 200 whose clients read, with `full_document`, 15 of the documents | ended | 192 to 676 MB, every event sent |
-| 50 with `full_document` whose clients do not read, 200 of the documents | 513 to 760 MB | 520 to 593 MB |
+| 50 | 536 to 846 MB | 528 to 572 MB |
+| 100 | ended after 1.3 s | 528 to 581 MB |
+| 200 | not measured | 538 to 604 MB |
+| 200 whose clients read, 30 of the documents | ended | 284 to 386 MB, every event sent |
+| 200 whose clients read, with `full_document`, 15 of the documents | ended | 242 to 717 MB, every event sent |
+| 50 with `full_document` whose clients do not read, 200 of the documents | 513 to 760 MB | 525 to 589 MB |
 | 100 of these | not measured | **ended** |
 
-One run each. Beside 50 streams that catch up on a member of 4 GB, the slowest of a hundred small reads took 8.3 ms (6.6 before), the slowest of all 19 ms (81 before), and the member 885 MB at the most (1,206 before).
+One run each. Beside 50 streams that catch up on a member of 4 GB, 99 of 100 small reads took no more than 6.4 ms, as before, the slowest of all 10 ms (164 before), and the member 881 MB at the most (1,228 before).
+
+An event that is written now reaches the watches that have caught up as soon as before, on a member of 4 GB, while others catch up over documents of 1 MB:
+
+| Others that catch up | | Half of the events within | 99 % within | The slowest |
+|---|---|---:|---:|---:|
+| 50, over 200 documents | 0.76.0 | 6.7 ms | 15.9 ms | 298 ms |
+| | Now | 7.8 ms | 19.4 ms | 29 ms |
+| 200, over 60 documents | 0.76.0 | 7.5 ms | 156 ms | 405 ms |
+| | Now | 7.8 ms | 21.7 ms | 55 ms |
+
+One run each. With one line for all streams, half of the events took up to 129 ms beside the 50.
 
 **Speed.** One stream and ten that resume over documents of 1 KB and of 4 KB take the same instructions as before, to 0.1 %. The times were taken in turns on a busy machine, with a second copy of the old version as the control. Ten streams took 6.4 % less time over 50,000 documents of 1 KB and 5.1 % less over as many of 4 KB (10 rounds; the control 1.5 and 1.6 % less). One stream took 0.7 % less over documents of 4 KB (10 rounds; the control 12.9 % more) and 5.5 % more over those of 1 KB (30 rounds; the control 8.1 % more). So for one stream the times do not show a difference of a few percent, in either direction.
 
 **Rejected.** *A bound on the reads alone*: 50 streams took 864 MB instead of 881, and 100 ended the member, because the read is only the first part of the work. *To give the thread back after each read, so that the events are made on the threads of the runtime*: 200 streams took no more than 631 MB, but they kept all of these threads busy, and nobody looked for what came on the sockets. Beside 50 streams that caught up, one small read in a hundred took over half a second and the slowest two seconds, where they take 6 and 9 ms. *A limit on the number of watches*: it would be right for one size of document.
 
-**Tests.** `many_streams_that_are_behind_work_in_their_turns`; `a_stream_has_a_turn_only_while_it_reads`, which also has the client that reads one event and no more.
+**Tests.** `many_streams_that_are_behind_work_in_their_turns`; `a_stream_has_a_turn_only_while_it_reads`, which also has the client that reads one event and no more; `a_stream_that_has_caught_up_does_not_wait_for_those_that_are_behind`; `the_end_of_the_log_is_not_a_wait_for_a_turn`; `an_abandoned_call_does_not_lose_its_place_in_the_line`; `ws_semantic_watch_scores_a_set_whole_while_others_have_the_turns`.
 
 **Costs.**
 - The turns are of the member and not of a user: whoever may watch can have all of them, for as long as the streams have something to read. Each batch goes to the end of the line, so the others come through, later.
