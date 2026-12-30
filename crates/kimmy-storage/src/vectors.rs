@@ -1173,8 +1173,7 @@ impl crate::Engine {
     ///
     /// A put that is lower than the set this member holds is refused ([`StorageError::DocumentNotHere`]): the vectors
     /// came before the document, and this member does not have the version they were made from yet. Or another put of the
-    /// same document went by since this one was made, which
-    /// [`Self::put_vectors_of_a_client_made_under_the_writer`] tells from it.
+    /// same document went by since this one was made, which the error tells from it (`make_again`).
     pub fn put_vectors_of_a_client(
         &self,
         parent: &CollectionMeta,
@@ -1387,9 +1386,10 @@ impl crate::Engine {
                 }
 
                 let held_kept = crate::vector_set::Held { rows: kept_rows };
-                if held_kept.highest().is_some_and(|highest| order.cmp_set(&highest).is_lt()) {
+                if let Some(highest) = held_kept.highest().filter(|h| order.cmp_set(h).is_lt()) {
                     crate::vector_removal::Unnamed::NeverStamped.say();
-                    return Err(not_here(parent, &document));
+                    let again = made_again_is_higher(&tables.docs, parent, &document, &highest)?;
+                    return Err(not_here(parent, &document, again));
                 }
 
                 let rewritten: std::collections::HashSet<&[u8]> =
@@ -2015,8 +2015,8 @@ impl crate::Engine {
 pub(crate) enum Put {
     /// The set was stored, over `replaced` vectors of the sets it replaced.
     Stored { stored: usize, replaced: usize },
-    /// The set is lower than the one held: nothing of it was stored.
-    Lower,
+    /// The set is lower than the one held, whose head this is: nothing of it was stored.
+    Lower(SetHead),
     /// The set was made from what a drop of the parent ended: nothing of it was stored.
     History,
 }
@@ -2054,7 +2054,7 @@ impl WriteScope<'_> {
     pub fn put_vectors(&mut self, shadow: &CollectionMeta, write: VectorWrite) -> Result<usize> {
         Ok(match self.put_a_set(shadow, write, false)? {
             Put::Stored { stored, .. } => stored,
-            Put::Lower | Put::History => 0,
+            Put::Lower(_) | Put::History => 0,
         })
     }
 
@@ -2175,11 +2175,11 @@ impl WriteScope<'_> {
             return Ok(Put::History);
         }
         let replaced = held.chunks();
-        if held.highest().is_some_and(|highest| order.cmp_set(&highest).is_lt()) {
+        if let Some(highest) = held.highest().filter(|highest| order.cmp_set(highest).is_lt()) {
             self.after_vector_rows_removed(shadow, &removed, &rewritten);
             // A local put is refused before any of its rows is stamped, so there is no row to name.
             crate::vector_removal::Unnamed::NeverStamped.say();
-            return Ok(Put::Lower);
+            return Ok(Put::Lower(highest));
         }
 
         // Every row of the run this write does not rewrite goes, each as a delete; a row at a key it does rewrite is
@@ -2250,7 +2250,11 @@ impl WriteScope<'_> {
     ) -> Result<usize> {
         let stored = match self.put_a_set(shadow, write, false)? {
             Put::Stored { stored, .. } => stored,
-            Put::Lower => return Err(not_here(parent, source)),
+            Put::Lower(highest) => {
+                let docs = self.txn().open_table(crate::tables::DOCS)?;
+                let again = made_again_is_higher(&docs, parent, source, &highest)?;
+                return Err(not_here(parent, source, again));
+            }
             Put::History => 0,
         };
         self.mark_if_left_without_a_vector(parent, source)?;
@@ -2265,7 +2269,7 @@ impl WriteScope<'_> {
         source: &DocId,
     ) -> Result<usize> {
         match crate::vector_set::stored_header_in(self.txn(), parent, source)? {
-            None => Err(not_here(parent, source)),
+            None => Err(not_here(parent, source, false)),
             Some((stamp, false)) => {
                 self.delete_vectors_a_delete_ends(parent, shadow, source, stamp)
             }
@@ -2278,7 +2282,8 @@ impl WriteScope<'_> {
                 let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
                 let ended = match self.put_a_set(shadow, write, false)? {
                     Put::Stored { replaced, .. } => replaced,
-                    Put::Lower => return Err(not_here(parent, source)),
+                    // Made from the stored version, under the writer.
+                    Put::Lower(_) => return Err(not_here(parent, source, false)),
                     Put::History => 0,
                 };
                 self.mark_if_left_without_a_vector(parent, source)?;
@@ -2473,7 +2478,7 @@ impl WriteScope<'_> {
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
         Ok(match self.put_a_set(shadow, write, false)? {
             Put::Stored { .. } => chunks,
-            Put::Lower | Put::History => 0,
+            Put::Lower(_) | Put::History => 0,
         })
     }
 }
@@ -2496,12 +2501,30 @@ fn clear_vector_cleanup_due_in_txn(
 }
 
 /// The refusal of a client's act on the vectors of `source` that this member cannot take yet.
-fn not_here(parent: &CollectionMeta, source: &DocId) -> StorageError {
+fn not_here(parent: &CollectionMeta, source: &DocId, make_again: bool) -> StorageError {
     StorageError::DocumentNotHere {
         db: parent.db.clone(),
         collection: parent.name.clone(),
         id: source.to_string(),
+        make_again,
     }
+}
+
+/// Whether a client's set of `source` that is lower than `held` would be higher if it were made again, of the document
+/// that `docs` has now. It would not where the set held is of a version above the stored one: the document has not come.
+/// A document that is gone is one to look at again, since that is another answer. So is a cleanup's marker that is
+/// ordered by lives, which this does not read.
+fn made_again_is_higher(
+    docs: &impl ReadableTable<(u64, &'static [u8]), &'static [u8]>,
+    parent: &CollectionMeta,
+    source: &DocId,
+    held: &SetHead,
+) -> Result<bool> {
+    let key = crate::docs::doc_key(source)?;
+    let Some(raw) = docs.get((parent.id.0, key.as_slice()))? else { return Ok(true) };
+    let (stamp, live) = crate::codec::doc_record_header(raw.value())?;
+    let by_lives = held.marker && parent.merge_policy == kimmy_core::MergePolicy::Field;
+    Ok(!live || by_lives || held.source_stamp <= stamp)
 }
 
 /// Where one document's chunks are read from: the engine's own read, or a

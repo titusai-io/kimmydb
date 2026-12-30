@@ -162,7 +162,14 @@ pub enum StorageError {
     #[error(
         "this member does not have the document `{id}` of `{db}`.`{collection}` at the version its vectors were made from yet;          nothing was changed: retry after it has"
     )]
-    DocumentNotHere { db: String, collection: String, id: String },
+    DocumentNotHere {
+        db: String,
+        collection: String,
+        id: String,
+        /// Whether a put made again can do better: the document stored here is not older than the set held, so it was
+        /// another put that went past this one, or the document has been deleted. `false` where its version has not come.
+        make_again: bool,
+    },
 
     /// A replicated entry or state of a `field` collection whose clock is more than the allowed
     /// skew ahead of this member's physical clock (U1). Nothing was written and nothing was

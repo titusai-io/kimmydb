@@ -427,7 +427,9 @@ member that holds no record of the document at all.
 
 **`PUT`s of one document at the same time** are all answered `200` where the document is there, and the set that was
 stored last stands, whole. So it is with a change of the document between them: the set is stored for the version that
-the member holds when it stores it.
+the member holds when it stores it. **Where the server embeds the collection and the text changed in between**, the set
+is not stored for the new text. The answer is `200`, the set is not in the count of `stored`, and the server's own
+vectors of the new text stand. In a batch that goes for each document by itself.
 
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
