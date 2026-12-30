@@ -246,8 +246,8 @@ struct W {
     seen_lives: BTreeSet<MStamp>,
     writers: BTreeMap<WriterId, usize>,
     lives: BTreeMap<MStamp, usize>,
-    /// An HLC to find again in what is written, and where the second pass wrote it.
-    marked: Option<(Hlc, Vec<usize>)>,
+    /// HLCs to find again in what is written, and where the second pass wrote each.
+    marked: Vec<(Hlc, Vec<usize>)>,
 }
 
 impl W {
@@ -328,8 +328,8 @@ impl W {
         }
     }
     fn hlc(&mut self, h: Hlc) {
-        if let (false, Some((marked, at))) = (self.scan, &mut self.marked)
-            && *marked == h
+        if !self.scan
+            && let Some((_, at)) = self.marked.iter_mut().find(|(marked, _)| *marked == h)
         {
             at.push(self.out.len());
         }
@@ -678,14 +678,14 @@ impl MergeState {
         }
     }
 
-    /// The body behind `head`: both tables, then the sections. The places of the HLC `marked` in what is given are
-    /// given with it.
+    /// The body behind `head`: both tables, then the sections. The places of each HLC of `marked` in what is
+    /// given are given with it.
     fn write_compact_body(
         &self,
         head: &[u8],
         records: bool,
-        marked: Option<Hlc>,
-    ) -> (Vec<u8>, Vec<usize>) {
+        marked: &[Hlc],
+    ) -> (Vec<u8>, Vec<Vec<usize>>) {
         let mut scan = W::scanning();
         self.write_sections(&mut scan, records);
         let (writers, lives) = (scan.seen_writers, scan.seen_lives);
@@ -699,7 +699,7 @@ impl MergeState {
         let mut w = W {
             writers: writers.iter().enumerate().map(|(i, x)| (*x, i)).collect(),
             lives: lives.iter().enumerate().map(|(i, x)| (*x, i)).collect(),
-            marked: marked.map(|hlc| (hlc, Vec::new())),
+            marked: marked.iter().map(|hlc| (*hlc, Vec::new())).collect(),
             ..W::after(out)
         };
         w.len(writers.len());
@@ -718,14 +718,14 @@ impl MergeState {
                 .contains(&(w.out.len() - before)),
             "the first pass counts what the second writes"
         );
-        (w.out, w.marked.map(|(_, at)| at).unwrap_or_default())
+        (w.out, w.marked.into_iter().map(|(_, at)| at).collect())
     }
 
     /// The compact body of the state: the model's `canon()` made binary (lives, dead, deletes,
     /// registers, slots, version vector, losses, the order state) behind
     /// its writer and life tables. Mutant memory (`Gen::vv`, `gens`) is not part of it.
     pub fn compact_bytes(&self) -> Vec<u8> {
-        self.write_compact_body(&[], true, None).0
+        self.write_compact_body(&[], true, &[]).0
     }
 
     /// Every writer the state mentions: the writer table of the compact form.
@@ -745,7 +745,7 @@ impl MergeState {
     /// of its joins) neither changes the digest nor makes a client's conditional write fail. It is
     /// [`MergeState::compact_hash`] of the state with its `losses` emptied; a state with none is hashed as it is.
     pub fn loss_free_hash(&self) -> [u8; 16] {
-        hash128(&self.write_compact_body(&[], false, None).0)
+        hash128(&self.write_compact_body(&[], false, &[]).0)
     }
 
     /// [`MergeState::loss_free_hash`] of an encoded state, read from its bytes **with no decode**: the hash of the
@@ -769,11 +769,11 @@ impl MergeState {
     /// [`MergeState::decode_compact`]: the magic, the format version byte (2 for a state with no loss record; 3 for
     /// one that holds some, followed by the loss-free hash), then [`MergeState::compact_bytes`].
     pub fn encode_compact(&self) -> Vec<u8> {
-        self.encode_compact_marking(None).0
+        self.encode_compact_marking(&[]).0
     }
 
-    /// [`MergeState::encode_compact`], and where in it the HLC `marked` is written.
-    pub(super) fn encode_compact_marking(&self, marked: Option<Hlc>) -> (Vec<u8>, Vec<usize>) {
+    /// [`MergeState::encode_compact`], and where in it each HLC of `marked` is written.
+    pub(super) fn encode_compact_marking(&self, marked: &[Hlc]) -> (Vec<u8>, Vec<Vec<usize>>) {
         let mut head = Vec::from(MAGIC);
         if self.losses.is_empty() {
             head.push(VERSION);

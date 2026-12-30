@@ -678,14 +678,14 @@ pub(crate) fn upsert(
 /// the state is not made a second time to be written.
 pub(crate) struct Creation {
     meta: Vec<u8>,
-    places: StampPlaces,
+    /// Of each stamp that it takes: the creation's, and that of the increments beside it.
+    places: Vec<StampPlaces>,
     body: Vec<u8>,
     alive: bool,
 }
 
 /// The dry run of [`upsert`]. `None` where the creation has to be made again to be written: over
-/// a stored state, whose deletes are ended by how old they are, and with the two stamps
-/// of one that increments beside its cells.
+/// a stored state, whose deletes are ended by how old they are.
 pub(crate) fn dry_upsert(
     writer: FieldWriter,
     prior: Option<MergeState>,
@@ -696,18 +696,18 @@ pub(crate) fn dry_upsert(
     CREATIONS_MADE.with(|n| n.set(n.get() + 1));
     let over_nothing = prior.is_none();
     let mut probe = provisional(writer.writer, prior.as_ref());
-    let mut minted = 0;
+    let mut minted = Vec::new();
     let mut mint = || {
-        minted += 1;
         probe.hlc.wall_ms += 1;
+        minted.push(probe.hlc);
         probe
     };
     let made = upserted(writer, prior, fx, doc, &mut mint)?;
-    let Some((state, Some(stamp))) = made else { return Ok(None) };
+    let Some((state, _)) = made else { return Ok(None) };
     let (alive, body) = rendered(&state, &writer.options())?;
-    let (meta, places) = state.encode_to_stamp(stamp.hlc);
+    let (meta, places) = state.encode_to_stamps(&minted);
     writer.admitted(&meta, &body)?;
-    Ok((over_nothing && minted == 1).then_some(Creation { meta, places, body, alive }))
+    Ok(over_nothing.then_some(Creation { meta, places, body, alive }))
 }
 
 #[cfg(test)]
@@ -717,15 +717,19 @@ thread_local! {
 }
 
 impl Creation {
-    /// What is stored, with the stamp that `mint` gives.
+    /// What is stored, with the stamps that `mint` gives.
     pub(crate) fn finish(
         self,
         writer: FieldWriter,
         mint: &mut dyn FnMut() -> Stamp,
     ) -> Result<Image> {
         let Self { mut meta, places, body, alive } = self;
-        let stamp = put_stamp(writer, &mut meta, &places, Hlc::ZERO, mint)?;
-        Ok(Image { meta, body, alive, stamp: Some(stamp), hash: None })
+        let mut stamp: Option<Stamp> = None;
+        for places in &places {
+            let top = stamp.map_or(Hlc::ZERO, |last| last.hlc);
+            stamp = Some(put_stamp(writer, &mut meta, places, top, mint)?);
+        }
+        Ok(Image { meta, body, alive, stamp, hash: None })
     }
 }
 
@@ -1148,7 +1152,7 @@ mod tests {
             x % n
         };
         let names = ["a", "b", "aa", "a1", "é", "0", "a-rather-long-name"];
-        let (mut digest, mut made, mut once, mut refused) = (Fnv(0xcbf2_9ce4_8422_2325), 0, 0, 0);
+        let (mut digest, mut made, mut twice, mut refused) = (Fnv(0xcbf2_9ce4_8422_2325), 0, 0, 0);
         for round in 0..4000 {
             let path = |below: &mut dyn FnMut(u64) -> u64| {
                 if below(40) == 0 {
@@ -1204,19 +1208,16 @@ mod tests {
                     digest.write(&image.body);
                     made += 1;
                     let mut again = Clock::new(wid(1));
-                    match dry_upsert(writer, None, &effects, &doc).unwrap() {
-                        Some(dry) => {
-                            assert_eq!(clock.calls, 1);
-                            let ready = dry.finish(writer, &mut || again.mint()).unwrap();
-                            assert_eq!(ready, image, "{filter} {doc}");
-                            once += 1;
-                        }
-                        None => assert_eq!(clock.calls, 2, "{filter} {doc}"),
-                    }
+                    let dry = dry_upsert(writer, None, &effects, &doc).unwrap();
+                    let ready = dry.expect("over nothing it is made once");
+                    let ready = ready.finish(writer, &mut || again.mint()).unwrap();
+                    assert_eq!(ready, image, "{filter} {doc}");
+                    assert_eq!(again.calls, clock.calls);
+                    twice += usize::from(clock.calls == 2);
                 }
             }
         }
-        assert!(once > 1000 && made - once > 100 && refused > 100, "{made} {once} {refused}");
+        assert!(made - twice > 1000 && twice > 100 && refused > 100, "{made} {twice} {refused}");
         assert_eq!((made, digest.finish()), (1591, 18_138_717_915_483_892_878));
     }
 

@@ -56,7 +56,7 @@ use crate::engine::{WriteTxn, WriterHolder, append_oplog, doc_range_after};
 use crate::error::{Result, StorageError};
 use crate::field_write::{self, Creation, FieldWriter};
 use crate::meta::CollectionMeta;
-use crate::state_memory::{Before, ORDINARY_STATE_BYTES, of_a_match};
+use crate::state_memory::{Before, ORDINARY_STATE_BYTES, Preparation, of_a_match};
 use crate::{Engine, codec, index, tables};
 
 /// The most documents one transaction of a `multi: true` filtered write may be configured to
@@ -112,7 +112,7 @@ pub enum Candidates {
 type Upsert = (Document, Option<UpsertEffects>);
 
 /// What [`crate::Engine::prepare_creation`] made of an upsert, and the writer that it was made as.
-struct Prepared {
+pub(crate) struct Prepared {
     doc: Document,
     effects: UpsertEffects,
     made: (FieldWriter, Creation),
@@ -742,7 +742,7 @@ impl Engine {
             let (meta, at, of) = (coll.clone(), Arc::clone(candidates), Arc::clone(spec));
             let done = self.submit_combined_mutation(move |engine, txn| {
                 let most = Some(MAX_COMBINED_EXAMINED);
-                Ok(match engine.find_and_modify_in_txn(txn, &meta, &at, &*of, most, None)? {
+                Ok(match engine.find_and_modify_in_txn(txn, &meta, &at, &*of, most, &mut None)? {
                     Some((outcome, entry)) => Combined::done(outcome, entry),
                     None => Combined::RunAlone,
                 })
@@ -751,7 +751,6 @@ impl Engine {
                 return result;
             }
         }
-        let (prepared, _held) = prepared.unzip();
         self.find_and_modify_with(coll, candidates, &**spec, prepared)
     }
 
@@ -759,20 +758,20 @@ impl Engine {
     /// 90,000 fields, render it and encode it takes a second, for which everybody else would wait. `None` for an
     /// ordinary one, which is made where it is written, as one is that is refused here, or whose document stands.
     ///
-    /// One is made at a time and kept until the end of the write, and it takes its room in memory beside the write that
-    /// has the writer (ADR-318, ADR-322).
-    fn prepare_creation<'e>(
-        &'e self,
+    /// One is made at a time, and it stands in the share of memory of the one writer: a write that needs that has it let
+    /// go ([`crate::state_memory::WriteRoom`], ADR-318), and it is made in the turn then.
+    pub(crate) fn prepare_creation(
+        &self,
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
-    ) -> Option<(Prepared, impl Sized + use<'e>)> {
+    ) -> Option<Preparation<'_>> {
         if coll.merge_policy != MergePolicy::Field || spec.expected_stamp().is_some() {
             return None;
         }
         let doc = spec.upsert()?.ok()?;
         if kimmy_core::merge_state::paths_len(&doc) <= ORDINARY_STATE_BYTES
-            || self.one_stands(coll, candidates).ok()?
+            || self.stands(coll, candidates, &doc).ok()?
         {
             return None;
         }
@@ -781,20 +780,37 @@ impl Engine {
             Some(left) => self.creation_turn.try_lock_for(left / 2),
             None => Some(self.creation_turn.lock()),
         })?;
+        // The one before may have been an upsert of the same document.
+        if self.stands(coll, candidates, &doc).ok()? {
+            return None;
+        }
         let effects = spec.upsert_effects(&doc)?.ok()?;
         let (_, doc) = self.identified(doc).ok()?;
         let writer = self.field_writer(coll).ok()?;
         let body = bson::serialize_to_vec(&doc).ok()?.len();
         let memory = writer.admit_memory(Before::NONE, &doc, body).ok()?;
-        let room = self.room_before_the_writer(memory).ok()?;
+        let preparation = self.write_room.prepare(turn, memory, self.memory_of_a_write())?;
         let made = field_write::dry_upsert(writer, None, &effects, &doc).ok()??;
-        Some((Prepared { doc, effects, made: (writer, made) }, (turn, room)))
+        preparation.keep(Prepared { doc, effects, made: (writer, made) });
+        Some(preparation)
     }
 
-    /// Whether one of the documents that `candidates` names by their keys stands.
-    fn one_stands(&self, coll: &CollectionMeta, candidates: &Candidates) -> Result<bool> {
-        let Candidates::Keys(keys) = candidates else { return Ok(false) };
+    /// Whether a creation of `doc` would be made for nothing: a document that `candidates` names by its key stands, or
+    /// there is a record under the `_id` of `doc`, which may be a deleted one.
+    fn stands(
+        &self,
+        coll: &CollectionMeta,
+        candidates: &Candidates,
+        doc: &Document,
+    ) -> Result<bool> {
         let docs = self.db().begin_read()?.open_table(tables::DOCS)?;
+        if let Some(id) = doc.get("_id") {
+            let key = crate::docs::doc_key(&DocId::try_from_bson(id)?)?;
+            if docs.get((coll.id.0, key.as_slice()))?.is_some() {
+                return Ok(true);
+            }
+        }
+        let Candidates::Keys(keys) = candidates else { return Ok(false) };
         for key in keys {
             kimmy_core::deadline::tick()?;
             if let Some(stored) = docs.get((coll.id.0, key.as_slice()))?
@@ -813,21 +829,21 @@ impl Engine {
         candidates: &Candidates,
         spec: &dyn ModifySpec,
     ) -> Result<ModifyOutcome> {
-        let (prepared, _held) = self.prepare_creation(coll, candidates, spec).unzip();
+        let prepared = self.prepare_creation(coll, candidates, spec);
         self.find_and_modify_with(coll, candidates, spec, prepared)
     }
 
-    fn find_and_modify_with(
+    pub(crate) fn find_and_modify_with(
         &self,
         coll: &CollectionMeta,
         candidates: &Candidates,
         spec: &dyn ModifySpec,
-        prepared: Option<Prepared>,
+        mut prepared: Option<Preparation<'_>>,
     ) -> Result<ModifyOutcome> {
         let txn = self.begin_write(WriterHolder::Write)?;
         // Unchanged, or nothing matched and nothing to insert: nothing was written, so nothing
         // is committed, minted or published, and the document keeps the stamp it had (ADR-208).
-        match self.find_and_modify_in_txn(&txn, coll, candidates, spec, None, prepared) {
+        match self.find_and_modify_in_txn(&txn, coll, candidates, spec, None, &mut prepared) {
             Ok(Some((outcome, Some(entry)))) => {
                 txn.commit()?;
                 self.publish(vec![entry]);
@@ -857,7 +873,7 @@ impl Engine {
         candidates: &Candidates,
         spec: &dyn ModifySpec,
         examine_at_most: Option<u64>,
-        prepared: Option<Prepared>,
+        prepared: &mut Option<Preparation<'_>>,
     ) -> Result<Option<(ModifyOutcome, Option<OplogEntry>)>> {
         // The best match is held while the others are looked at, and to write it: let go of
         // when the write is over.
@@ -873,7 +889,7 @@ impl Engine {
                 if spec.expected_stamp().is_some() {
                     return Err(StorageError::Stale { current: None });
                 }
-                let (doc, creation, made) = match prepared {
+                let (doc, creation, made) = match prepared.as_ref().and_then(Preparation::take) {
                     Some(Prepared { doc, effects, made }) => (doc, Some(effects), Some(made)),
                     None => match Self::upsert_of(coll, spec)? {
                         Some((doc, effects)) => (doc, effects, None),
@@ -901,6 +917,8 @@ impl Engine {
             }
         };
 
+        // A creation is not needed, and its place is free for this write.
+        drop(prepared.take());
         let (next, entry) = self.modify_in_txn(txn, coll, &chosen, spec)?;
         let written = entry.as_ref().and_then(|entry| entry.body.as_ref()).map_or(0, |b| b.len());
         let long = chosen.body.len().max(written) > ORDINARY_STATE_BYTES;

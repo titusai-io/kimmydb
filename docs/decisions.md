@@ -35092,9 +35092,10 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 **Decision.**
 
 1. **Paths are compared eight bytes at a time**, and two that lie in one string by their lengths alone. The order is the one that it was, and so is what is stored.
-2. **A creation is made once.** The stamp is put into the state that was made to see whether it is refused, as it is for an update. A creation over a deleted document, and one that increments beside other fields and so takes two stamps, is still made twice.
+2. **A creation is made once.** The stamp is put into the state that was made to see whether it is refused, as it is for an update; a creation that increments beside other fields takes two stamps, and both are put in. A creation over a deleted document is still made twice.
 3. **The creation of a wide upsert is made before the write has the writer.** An upsert is wide if the paths of its document take more than 64 KiB. In its turn the write looks for a match as before, and writes what was made if there is none and no deleted document has the `_id`. In every other case it goes on as if nothing had been made, and what was refused outside of the turn is refused in it, in the same words.
-4. **One such creation is in memory at a time**, from before it is made until it is written, and it takes its room in the account of the large writes and the pages ([ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member), [ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers)) beside the write that has the writer. If there is no room the creation is made in the turn.
+4. **One such creation is in memory at a time, and it stands in the share of the one writer** ([ADR-318](#adr-318--the-merge-state-of-a-wide-document-does-not-end-a-member)), from before it is made until it is written. It takes nothing from the account of the pages ([ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers)), and no write is refused because of it: one that needs so much that the two would take more than the share has the creation let go first, and waits for that if it is being made. The upsert makes it again in its turn. While such a write has the writer, none is prepared. An upsert that finds its document lets its creation go at once.
+5. **None is prepared for nothing where one look-up tells**: a document that the filter names by its `_id` stands, or a record is there under the `_id` of the new document, a deleted one included. It is looked up before the wait for the one before it, and after.
 
 **Measured.** An upsert of 900 paths of 99 names each, on a loaded machine with small inserts into another collection beside it. 0.76.0 is the released binary, one run; the new build is not a static one and was given a comparison of bytes that looks at one after another, as the released one has, two runs.
 
@@ -35103,13 +35104,17 @@ A change stream also stood in the ring of the last 1,024 published entries, whic
 | the filter, with a `$set` | 7.7 s | 7.6 s | 1.1 and 1.6 s | 0.19 and 0.23 s |
 | the filter, with a pipeline | 7.8 s | 7.6 s | 1.5 and 1.6 s | 0.24 and 0.25 s |
 | the `$set` | 7.5 s | 7.4 s | 1.4 and 1.5 s | 0.19 and 0.28 s |
+| the filter, with an `$inc` | 7.7 s | 7.5 s | 0.8 and 1.0 s | 0.13 and 0.14 s |
+| the filter, with an `$inc` and a `$set` | 4.9 s | 4.8 s | 0.8 and 1.1 s | 0.15 and 0.18 s |
 
 An update of all 89,100 fields of such a document, which is still made in the turn, took 5.2 s in 0.76.0 and takes 2.0 s, and an insert waited 4.9 s and waits 1.8 s.
 
-**Rejected.** To make every creation outside of the turn: an ordinary one takes microseconds, and an upsert that finds its document would pay for it each time. To decide by a read first whether anything matches: that is done where the filter names the `_id`, which is one look-up, and not for a scan, which would walk the collection twice.
+**Rejected.** To make every creation outside of the turn: an ordinary one takes microseconds, and an upsert that finds its document would pay for it each time. To decide by a read first whether anything matches: that is done by look-up, and not for a scan, which would walk the collection twice. To take the room of a prepared creation from the account of the pages: a large write that found the account full was refused with `503`, which it was not before.
 
-**Tests.** `an_upsert_leaves_the_document_and_the_state_that_it_always_left` compares 4,000 random upserts byte for byte with what 0.76.0 stored; `a_wide_upsert_is_made_before_it_has_the_writer`; `paths_order_and_are_equal_as_their_segments`; `origins_order_as_their_bytes`.
+**Tests.** `an_upsert_leaves_the_document_and_the_state_that_it_always_left` compares 4,000 random upserts byte for byte with what 0.76.0 stored; `a_wide_upsert_is_made_before_it_has_the_writer`; `a_wide_upsert_with_an_increment_is_made_once_and_before_its_turn`; `a_write_that_needs_the_memory_has_a_prepared_creation_let_go`, and `a_write_that_needs_the_memory_waits_for_a_creation_that_is_being_made`; `without_the_memory_or_the_turn_a_wide_upsert_is_made_where_it_is_written`; `a_wide_upsert_is_refused_in_the_same_words_and_leaves_the_place_free`; `paths_order_and_are_equal_as_their_segments`; `origins_order_as_their_bytes`.
 
 **Costs.**
 - A wide upsert whose filter does not name the `_id`, and that finds a document, has made a creation for nothing. It costs that request time and nobody else.
+- A write that needs the memory of a creation that is being made waits for it with the writer. Beside a stream of such writes a wide upsert is made in the turn, as before.
+- A wide upsert over a deleted document with its `_id` is made in the turn: another write waited 1.4 s for one of the 900 paths, where it was 6.5 s.
 - An update of a document with that many fields is still made in the turn, because it depends on what is stored.

@@ -26,6 +26,7 @@
 //! what it takes, and is refused if there is no room for it beside them ([`WriteRoom`], ADR-322).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bson::{Bson, Document};
 use kimmy_core::Error as CoreError;
@@ -37,6 +38,7 @@ use crate::engine::WriteTxn;
 use crate::error::{Result, StorageError};
 use crate::field_write::{FieldWriter, state_of_any_insert};
 use crate::index::ENTRY_BYTES_ENDING_A_COMMIT;
+use crate::modify::Prepared;
 
 /// What a write takes for each register, counter slot and order entry of the state, and for each name in their paths; for
 /// each element of an array and each field of a document in one, each such document and each array, in the state and in
@@ -111,11 +113,64 @@ type TakeRoom = dyn Fn(usize) -> kimmy_core::Result<Room> + Send + Sync;
 pub(crate) struct WriteRoom {
     take: OnceLock<Box<TakeRoom>>,
     held: parking_lot::Mutex<Option<Room>>,
+    /// What the write that has the writer said it takes, if it is no small one.
+    writing: AtomicUsize,
+    /// The creation that is made before its write has the writer. There is one at a time, and it stands in the share of
+    /// the one writer: a write that needs the memory gets it.
+    prepared: parking_lot::Mutex<Place>,
+    let_go: parking_lot::Condvar,
+}
+
+/// The place of a creation that is made before its write has the writer.
+#[derive(Default)]
+struct Place {
+    /// What it takes, from before it is made until it is written or let go; 0 for none, and for an ordinary one.
+    memory: usize,
+    /// The creation, once it is made.
+    made: Option<Prepared>,
+    /// Another write needs the memory: it is let go as soon as it is made.
+    unwanted: bool,
+}
+
+/// The use of the one [`Place`], by who has `turn`. However it ends, the place is free then.
+pub(crate) struct Preparation<'e> {
+    room: &'e WriteRoom,
+    _turn: parking_lot::MutexGuard<'e, ()>,
+}
+
+impl Preparation<'_> {
+    /// Keep what was made for the write, unless another write needs the memory.
+    pub(crate) fn keep(&self, made: Prepared) {
+        let mut place = self.room.prepared.lock();
+        if place.unwanted {
+            drop(made);
+            place.memory = 0;
+            self.room.let_go.notify_all();
+        } else {
+            place.made = Some(made);
+        }
+    }
+
+    /// What was made, for the write that has the writer now. `None` if another write had it let go.
+    pub(crate) fn take(&self) -> Option<Prepared> {
+        let mut place = self.room.prepared.lock();
+        place.memory = 0;
+        place.made.take()
+    }
+}
+
+impl Drop for Preparation<'_> {
+    fn drop(&mut self) {
+        *self.room.prepared.lock() = Place::default();
+        self.room.let_go.notify_all();
+    }
 }
 
 impl WriteRoom {
-    /// Room for `bytes`, in the place of what the writer has: it has one document at a time.
-    fn hold(&self, bytes: usize) -> Result<()> {
+    /// Room for `bytes`, in the place of what the writer has: it has one document at a time. If they and a creation that
+    /// is prepared are more than `share`, that one is let go first.
+    fn hold(&self, bytes: usize, share: usize) -> Result<()> {
+        self.have_let_go(bytes, share);
         if let Some(take) = self.take.get() {
             let mut held = self.held.lock();
             drop(held.take());
@@ -124,15 +179,51 @@ impl WriteRoom {
         Ok(())
     }
 
-    /// Room for `bytes` of a write that does not have the writer: beside the one that has it, whose `share` the account
-    /// leaves out.
-    fn beside(&self, bytes: usize, share: usize) -> Result<Option<Room>> {
-        let take = |take: &TakeRoom| take(bytes.saturating_add(share).saturating_add(share / 8));
-        Ok(self.take.get().map(|room| take(&**room)).transpose()?)
+    fn have_let_go(&self, bytes: usize, share: usize) {
+        let mut place = self.prepared.lock();
+        self.writing.store(bytes, Relaxed);
+        if place.memory == 0 || place.memory.saturating_add(bytes) <= share {
+            return;
+        }
+        place.unwanted = true;
+        if place.made.take().is_some() {
+            place.memory = 0;
+        }
+        // One that is being made needs neither the writer nor anything of this write, and ends.
+        while place.memory > 0 {
+            self.let_go.wait(&mut place);
+        }
+        drop(place);
+        give_back();
+    }
+
+    /// The place for a creation of `memory` bytes, by who has `turn`. `None` if the write that has the writer needs so
+    /// much that they would take more than `share` together.
+    pub(crate) fn prepare<'e>(
+        &'e self,
+        turn: parking_lot::MutexGuard<'e, ()>,
+        memory: usize,
+        share: usize,
+    ) -> Option<Preparation<'e>> {
+        let mut place = self.prepared.lock();
+        let writing = self.writing.load(Relaxed);
+        if writing > 0 && writing.saturating_add(memory) > share {
+            return None;
+        }
+        *place = Place { memory, ..Place::default() };
+        Some(Preparation { room: self, _turn: turn })
+    }
+
+    /// What the creation that is prepared takes, and whether it is made.
+    #[cfg(test)]
+    pub(crate) fn prepared(&self) -> (usize, bool) {
+        let place = self.prepared.lock();
+        (place.memory, place.made.is_some())
     }
 
     /// The writer is let go. Whether it had room.
     pub(crate) fn leave(&self) -> bool {
+        self.writing.store(0, Relaxed);
         self.held.lock().take().is_some()
     }
 }
@@ -166,13 +257,8 @@ impl crate::Engine {
     /// Make room for a write that has the writer and takes `memory` bytes, as [`StateMemory::admit`] says. A small one asks
     /// for nothing.
     pub(crate) fn make_room(&self, memory: usize) -> Result<()> {
-        if memory > self.memory_of_a_write() / 8 { self.write_room.hold(memory) } else { Ok(()) }
-    }
-
-    /// Room for a write of `memory` bytes that is made before it has the writer, until what is returned is dropped.
-    pub(crate) fn room_before_the_writer(&self, memory: usize) -> Result<Option<Room>> {
         let share = self.memory_of_a_write();
-        if memory > share / 8 { self.write_room.beside(memory, share) } else { Ok(None) }
+        if memory > share / 8 { self.write_room.hold(memory, share) } else { Ok(()) }
     }
 
     /// [`crate::field_write::validate_insert`], with room for the state that a tombstone holds. An insert over nothing

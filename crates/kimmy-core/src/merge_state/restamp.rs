@@ -42,7 +42,15 @@ impl MergeState {
     /// [`MergeState::encode_compact`], and where in it `made_at` is: the HLC of the write that made
     /// this state, which is above every other.
     pub fn encode_to_stamp(&self, made_at: Hlc) -> (Vec<u8>, StampPlaces) {
-        let (bytes, places) = self.encode_compact_marking(Some(made_at));
-        (bytes, StampPlaces(places))
+        let (bytes, mut places) = self.encode_to_stamps(&[made_at]);
+        (bytes, places.pop().expect("one for each"))
+    }
+
+    /// [`MergeState::encode_to_stamp`] of a state that several writes made one after the other, at `made_at`, which
+    /// are above every other HLC and are to be put in in the same order. Over no state that is a creation and the
+    /// increments beside it.
+    pub fn encode_to_stamps(&self, made_at: &[Hlc]) -> (Vec<u8>, Vec<StampPlaces>) {
+        let (bytes, places) = self.encode_compact_marking(made_at);
+        (bytes, places.into_iter().map(StampPlaces).collect())
     }
 }

@@ -349,7 +349,7 @@ pub struct Engine {
     /// Held to decode a merge state that is no ordinary one, by who does not have the writer ([`Engine::read_state`]).
     pub(crate) wide_state_turn: parking_lot::Mutex<()>,
     /// Held from before the creation of a wide upsert is made until it is written ([`Engine::prepare_creation`]): one at a
-    /// time is in memory beside the write that has the writer.
+    /// time is in memory.
     pub(crate) creation_turn: parking_lot::Mutex<()>,
     /// Whether a test has lifted the caps of a client write (ADR-250), to store a row
     /// a peer could have carried that no client could write.

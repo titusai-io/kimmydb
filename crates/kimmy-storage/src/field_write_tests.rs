@@ -314,13 +314,28 @@ impl crate::ModifySpec for SpecUpsert {
 /// An upsert of 1,500 fields with long names, whose creation takes long to make.
 struct Wide {
     matches: bool,
+    how: How,
     /// How often its effects were asked for.
     asked: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    Sets,
+    /// With an increment beside them, which takes a stamp of its own.
+    Increments,
+    /// Its effects are refused.
+    Refused,
+    /// Two of its effects are on one path.
+    Overlaps,
+}
+
 impl Wide {
     fn new(matches: bool) -> Self {
-        Self { matches, asked: Default::default() }
+        Self { matches, how: How::Sets, asked: Default::default() }
+    }
+    fn that(how: How) -> Self {
+        Self { how, ..Self::new(false) }
     }
     fn names() -> impl Iterator<Item = String> {
         (0..1500).map(|i| format!("a-field-with-a-long-name-of-some-fifty-bytes-{i:05}"))
@@ -345,7 +360,12 @@ impl crate::ModifySpec for Wide {
     }
     fn upsert(&self) -> Option<Result<Document, String>> {
         let fields = Self::names().map(|name| (name, bson::Bson::from(1)));
-        Some(Ok(fields.chain([("_id".to_string(), bson::Bson::from(9_i64))]).collect()))
+        let mut doc: Document =
+            fields.chain([("_id".to_string(), bson::Bson::from(9_i64))]).collect();
+        if self.how == How::Increments {
+            doc.insert("n", 2);
+        }
+        Some(Ok(doc))
     }
     fn upsert_effects(
         &self,
@@ -353,14 +373,23 @@ impl crate::ModifySpec for Wide {
     ) -> Option<Result<kimmy_core::effects::UpsertEffects, String>> {
         use kimmy_core::merge_state::{Path, Value};
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.how == How::Refused {
+            return Some(Err("this update makes no document".to_string()));
+        }
         let set = Self::names().map(|name| (Path::flat(&name).unwrap(), Value::Int32(1)));
-        Some(Ok(kimmy_core::effects::UpsertEffects { set: set.collect(), ..Default::default() }))
+        let mut set: Vec<_> = set.collect();
+        if self.how == How::Overlaps {
+            set.push(set[7].clone());
+        }
+        let by = (self.how == How::Increments).then(|| (Path::flat("n").unwrap(), Value::Int32(2)));
+        let inc = by.into_iter().collect();
+        Some(Ok(kimmy_core::effects::UpsertEffects { set, inc, ..Default::default() }))
     }
 }
 
 /// The creation of a wide upsert is made while somebody else has the writer, once, and is what is
 /// written: the same record as one made in the write. Where its document stands none is made, and
-/// over a deleted one it is made again, with the delete in it.
+/// over a deleted one it is made in the turn, with the delete in it.
 #[test]
 fn a_wide_upsert_is_made_before_it_has_the_writer() {
     use crate::field_write::{CREATIONS_MADE, FieldWriter, upsert};
@@ -401,10 +430,193 @@ fn a_wide_upsert_is_made_before_it_has_the_writer() {
 
     e.delete(&f, &DocId::Int64(9)).unwrap();
     let spec = Wide::new(false);
-    assert_eq!(made(&spec, &key), (false, true, 2));
+    assert_eq!(made(&spec, &key), (false, true, 1));
+    assert!(e.prepare_creation(&f, &Candidates::Scan, &Wide::new(false)).is_none());
     let state = MergeState::decode_compact(record().meta.as_deref().unwrap()).unwrap();
     assert!(!state.deletes.is_empty());
     assert_eq!(e.get(&f, &DocId::Int64(9)).unwrap().unwrap().len(), 1501);
+}
+
+/// A member whose writes may take `SHARE`, of which a creation of [`Wide`] takes a part.
+const SHARE: usize = 40 << 20;
+
+fn a_member_with_a_share() -> (Engine, CollectionMeta, tempfile::TempDir) {
+    let (e, dir) = open();
+    let (f, _) = pair(&e);
+    e.set_merge_state_memory(SHARE);
+    (e, f, dir)
+}
+
+/// The place of a prepared creation is free, and the next one can be made.
+#[track_caller]
+fn the_place_is_free(e: &Engine) {
+    assert_eq!(e.write_room.prepared(), (0, false));
+    assert!(e.creation_turn.try_lock().is_some());
+}
+
+/// An increment beside other fields takes a second stamp. Both are put into the creation that was
+/// made before the turn.
+#[test]
+fn a_wide_upsert_with_an_increment_is_made_once_and_before_its_turn() {
+    use crate::Candidates;
+    use crate::ModifySpec;
+    use crate::field_write::{CREATIONS_MADE, upsert};
+    let (e, f, _d) = a_member_with_a_share();
+    let spec = Wide::that(How::Increments);
+    assert!(e.prepare_creation(&f, &Candidates::Scan, &spec).is_some());
+    let before = CREATIONS_MADE.get();
+    e.find_and_modify(&f, &Candidates::Scan, &spec).unwrap();
+    assert_eq!(CREATIONS_MADE.get() - before, 1);
+
+    let stored = crate::codec::decode_doc_record_with_meta(&raw(&e, &f, 9).unwrap()).unwrap();
+    let state = MergeState::decode_compact(stored.meta.as_deref().unwrap()).unwrap();
+    assert_eq!((state.lives.len(), state.slots.len()), (1, 1));
+    let created = state.lives.keys().next().unwrap().hlc;
+    assert!(created < stored.stamp.hlc, "two stamps");
+    let doc = e.identified(spec.upsert().unwrap().unwrap()).unwrap().1;
+    let effects = spec.upsert_effects(&doc).unwrap().unwrap();
+    let mut stamps = [created, stored.stamp.hlc].into_iter();
+    let mut mint = || kimmy_core::Stamp { hlc: stamps.next().unwrap(), ..stored.stamp };
+    let image = upsert(e.field_writer(&f).unwrap(), None, &effects, &doc, &mut mint);
+    let image = image.unwrap().unwrap();
+    assert_eq!((stored.body, stored.meta), (image.body, Some(image.meta)));
+}
+
+/// A prepared creation stands in the share of the one writer. It takes nothing from the account of
+/// the pages, it stays beside a write that leaves it enough, and one that does not has it let go
+/// and is not refused. It is made in its turn then.
+#[test]
+fn a_write_that_needs_the_memory_has_a_prepared_creation_let_go() {
+    use crate::Candidates;
+    use crate::field_write::CREATIONS_MADE;
+    let (e, f, _d) = a_member_with_a_share();
+    let taken = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let account = std::sync::Arc::clone(&taken);
+    e.set_room_of_large_writes(move |bytes| {
+        account.lock().push(bytes);
+        Ok(Box::new(()))
+    });
+    std::thread::scope(|scope| {
+        let held = e.hold_writer(crate::engine::WriterHolder::Write);
+        let writes = scope.spawn(|| {
+            let before = CREATIONS_MADE.get();
+            let out = e.find_and_modify(&f, &Candidates::Scan, &Wide::new(false)).unwrap();
+            (out.upserted.is_some(), CREATIONS_MADE.get() - before)
+        });
+        let from = std::time::Instant::now();
+        while !e.write_room.prepared().1 {
+            assert!(from.elapsed().as_secs() < 30, "it is made while the writer is held");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let memory = e.write_room.prepared().0;
+        assert!(memory > 0 && memory < SHARE / 2, "premise: {memory}");
+        assert!(taken.lock().is_empty());
+        e.make_room(SHARE - memory).unwrap();
+        assert_eq!(e.write_room.prepared(), (memory, true));
+        e.make_room(SHARE - memory + 1).unwrap();
+        assert_eq!(e.write_room.prepared(), (0, false));
+        assert_eq!(*taken.lock(), [SHARE - memory, SHARE - memory + 1]);
+        e.write_room.leave();
+        drop(held);
+        assert_eq!(writes.join().unwrap(), (true, 2));
+    });
+    the_place_is_free(&e);
+    assert_eq!(e.get(&f, &DocId::Int64(9)).unwrap().unwrap().len(), 1501);
+}
+
+/// The memory of a creation that is being made is not free yet: a write that needs it waits until
+/// it is made, and it is let go then, or until it is given up.
+#[test]
+fn a_write_that_needs_the_memory_waits_for_a_creation_that_is_being_made() {
+    use crate::Candidates;
+    let (e, f, _d) = a_member_with_a_share();
+    let preparation = e.prepare_creation(&f, &Candidates::Scan, &Wide::new(false)).unwrap();
+    let mut made = preparation.take();
+    drop(preparation);
+    for is_made in [true, false] {
+        let turn = e.creation_turn.lock();
+        let preparation = e.write_room.prepare(turn, SHARE / 4, SHARE).unwrap();
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| e.make_room(SHARE));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!write.is_finished());
+            if is_made {
+                preparation.keep(made.take().unwrap());
+                write.join().unwrap().unwrap();
+                assert!(preparation.take().is_none());
+            } else {
+                drop(preparation);
+                write.join().unwrap().unwrap();
+            }
+        });
+        e.write_room.leave();
+        the_place_is_free(&e);
+    }
+}
+
+/// Where the write that has the writer needs the memory, none is prepared, and the upsert is
+/// written all the same. So it is where the turn to prepare does not come in time.
+#[test]
+fn without_the_memory_or_the_turn_a_wide_upsert_is_made_where_it_is_written() {
+    use crate::Candidates;
+    use crate::field_write::CREATIONS_MADE;
+    let (e, f, _d) = a_member_with_a_share();
+    let spec = Wide::new(false);
+    e.make_room(SHARE).unwrap();
+    assert!(e.prepare_creation(&f, &Candidates::Scan, &spec).is_none());
+    the_place_is_free(&e);
+    e.write_room.leave();
+    assert!(e.prepare_creation(&f, &Candidates::Scan, &spec).is_some());
+    the_place_is_free(&e);
+
+    let turn = e.creation_turn.lock();
+    let before = CREATIONS_MADE.get();
+    let from = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(2);
+    let write = async { e.find_and_modify(&f, &Candidates::Scan, &spec) };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let out = runtime.block_on(crate::with_write_wait_budget(budget, write)).unwrap();
+    assert!(from.elapsed() >= budget / 2, "it waited for half of its time");
+    assert!(out.upserted.is_some());
+    assert_eq!(CREATIONS_MADE.get() - before, 1);
+    drop(turn);
+}
+
+/// A wide upsert that is refused before its turn is refused in it, in the words of one that nothing
+/// was prepared for. Nothing is minted or written, and however an upsert ends, the place of its
+/// creation is free.
+#[test]
+fn a_wide_upsert_is_refused_in_the_same_words_and_leaves_the_place_free() {
+    use crate::Candidates;
+    let (e, f, _d) = a_member_with_a_share();
+    e.insert(&f, doc! { "_id": 1_i64, Wide::names().next().unwrap(): 1 }).unwrap();
+    let refused = |spec: &Wide| {
+        let was = (e.commits(), e.clock_last());
+        assert!(e.prepare_creation(&f, &Candidates::Scan, spec).is_none());
+        let before = e.find_and_modify(&f, &Candidates::Scan, spec).unwrap_err();
+        let inside = e.find_and_modify_with(&f, &Candidates::Scan, spec, None).unwrap_err();
+        assert_eq!(format!("{before} {before:?}"), format!("{inside} {inside:?}"));
+        assert_eq!((e.commits(), e.clock_last()), was);
+        the_place_is_free(&e);
+        before.to_string()
+    };
+    let said = refused(&Wide::that(How::Refused));
+    assert!(said.contains("this update makes no document"), "{said}");
+    refused(&Wide::that(How::Overlaps));
+    e.set_merge_state_memory(1 << 20);
+    refused(&Wide::new(false));
+    e.set_merge_state_memory(SHARE);
+    let field = vec![crate::meta::IndexField::ascending(Wide::names().next().unwrap())];
+    e.create_index("app", "f", field, true, None).unwrap();
+    let (f, spec) = (e.get_collection("app", "f").unwrap(), Wide::new(false));
+    let before = e.find_and_modify(&f, &Candidates::Scan, &spec).unwrap_err();
+    let inside = e.find_and_modify_with(&f, &Candidates::Scan, &spec, None).unwrap_err();
+    assert_eq!(before.to_string(), inside.to_string());
+    the_place_is_free(&e);
+
+    let out = e.find_and_modify(&f, &Candidates::Scan, &Wide::new(true)).unwrap();
+    assert!(out.matched);
+    the_place_is_free(&e);
 }
 
 #[test]
