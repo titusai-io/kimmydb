@@ -229,6 +229,8 @@ pub struct PageMemory {
     unread: Arc<crate::unread::Unread>,
     /// What waits to be sent and is not counted here, since it is too small for it.
     unsent: crate::unsent::Unsent,
+    /// The answers that are too small for that too.
+    small: crate::unsent::Unsent,
 }
 
 /// How a page words a refusal.
@@ -251,7 +253,8 @@ const LARGE_WRITE_REMEDY: &str = "keep the parts of a large document in document
 impl PageMemory {
     /// `bytes` for all pages, which one page may have while no other needs any, and `beside` them
     /// what a write may take without asking. The pages that are not counted here may have half as much
-    /// waiting to be sent, and those of one connection an eighth (ADR-326).
+    /// waiting to be sent, and those of one connection an eighth. Answers of one piece may have half
+    /// of either beside that (ADR-326).
     pub fn new(bytes: usize, beside: usize) -> Self {
         let named = kimmy_query::budget::Named {
             memory: "memory for pages of documents and large writes",
@@ -263,7 +266,8 @@ impl PageMemory {
         let take_back: kimmy_query::budget::TakeBack = Box::new(move |bytes| of.take_back(bytes));
         let pool = kimmy_query::budget::MemoryPool::named(bytes, named, Some(take_back));
         let unsent = crate::unsent::Unsent::new(bytes / 2, bytes / 8);
-        Self { pool, beside, unread, unsent }
+        let small = crate::unsent::Unsent::of_small(bytes / 4, bytes / 16);
+        Self { pool, beside, unread, unsent, small }
     }
 
     /// `body` as one that has `room`, which is of this account, until it has been sent, or until
@@ -292,6 +296,23 @@ impl PageMemory {
     /// The answers that wait to be sent and are not counted here.
     pub(crate) fn unsent(&self) -> &crate::unsent::Unsent {
         &self.unsent
+    }
+
+    /// Those of one piece, which wait for no larger ones.
+    pub(crate) fn small(&self) -> &crate::unsent::Unsent {
+        &self.small
+    }
+
+    /// Wait until the connection of `client` has room for a small answer. It has some as a rule, and
+    /// then nothing is counted before the answer is there.
+    pub(crate) async fn turn_of_small(
+        &self,
+        client: Option<std::net::SocketAddr>,
+    ) -> Option<crate::unsent::Room> {
+        if self.small.has_room(client) {
+            return None;
+        }
+        Some(self.small.turn(client, ANSWER_CHUNK_BYTES).await)
     }
 
     /// From how many bytes on a page is a large one.

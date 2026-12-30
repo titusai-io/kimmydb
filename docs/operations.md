@@ -638,7 +638,8 @@ them all of it (three eighths of what the store leaves of .., .. bytes)`. There 
 - **What waits to be sent has its own bound, for each connection and for all**: an eighth of the figure for the pages, and half of it. With
   1 GiB of memory these are 21 and 84 MiB, with 2 GiB 69 and 276. Answers of more than 64 KiB to a `find` or to a read of one document count
   until they have been sent, and those over 1 MiB in the account above instead. **A read past the bound is not refused. It waits before it does
-  its work**, for as long as a request may take. Small reads by `_id` or by the key of an index go past it. A client that has many large answers
+  its work**, for as long as a request may take. Small reads by `_id` or by the key of an index go past it, and have a bound of their own of half the size: 10.5 and 42 MiB with 1 GiB of memory, for
+  answers from 4 to 64 KiB. A client that has many large answers
   under way on one HTTP/2 connection and does not read them holds up itself, so read them as they come, or take fewer at one time
   ([ADR-326](decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
 - **`413 answer_too_large`** that names `the page of documents` is for one page over the limit. A smaller `limit` with `nextCursor`

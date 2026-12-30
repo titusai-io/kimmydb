@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::error::ApiError;
 use crate::json::{document_to_json, json_to_bson_owned, json_to_document, json_to_document_owned};
 use crate::state::{Auth, SharedState};
+use crate::unsent::Rooms;
 
 /// Default page size, so an unbounded `find` cannot be used to pull an entire
 /// collection into memory by accident.
@@ -1178,6 +1179,22 @@ pub fn find_value_held(
     Ok((body, output.page))
 }
 
+/// A document as a response, counted among what waits to be sent ([`crate::unsent`]). `rooms` is what
+/// its read waited for, if it did.
+pub(crate) fn json_counted(
+    state: &crate::state::AppState,
+    text: crate::limits::ChunkedBody,
+    rooms: crate::unsent::Rooms,
+    client: Option<std::net::SocketAddr>,
+) -> axum::response::Response {
+    let (length, pages) = (text.len(), state.page_memory());
+    if crate::unsent::Unsent::counts(length) {
+        let body = pages.unsent().send_document(text.into_one(), rooms.large, client);
+        return json_response_of(length, body);
+    }
+    json_bytes_response(pages.small().send_small(text.into_one(), rooms.small, client))
+}
+
 pub(crate) fn json_bytes_response(body: impl Into<axum::body::Bytes>) -> axum::response::Response {
     let body = body.into();
     let len = body.len();
@@ -1254,6 +1271,7 @@ async fn find_response_inner(
         .into());
     }
 
+    let small = state.page_memory().turn_of_small(client).await;
     // Attempt the single-snapshot inline covered exact-key fast path when all
     // cheap preconditions hold. Any parse error on query parameters skips the
     // fast path so missing collections still report `404` ahead of `400`.
@@ -1345,7 +1363,15 @@ async fn find_response_inner(
                     explain: None,
                 };
                 behind.write(&mut text)?;
-                return Ok(find_text_response(state, text, held.into_lease()?, None, None, client));
+                let rooms = Rooms { small, large: None };
+                return Ok(find_text_response(
+                    state,
+                    text,
+                    held.into_lease()?,
+                    None,
+                    rooms,
+                    client,
+                ));
             }
             Some(kimmy_storage::CoveredExactPageOutcome::Fallback(resolved)) => {
                 if state
@@ -1407,7 +1433,7 @@ async fn find_response_inner(
     let find = |held: Held<'_>| {
         execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY, held)
     };
-    let small = if by_id.is_some() && room.is_none() && !unsent.has_room(client) {
+    let found = if by_id.is_some() && room.is_none() && !unsent.has_room(client) {
         // A few documents by their `_id`: they are small as a rule, and then nothing waits.
         let over = std::cell::Cell::new(false);
         match find(Held::small(state.page_memory(), &over)) {
@@ -1417,7 +1443,7 @@ async fn find_response_inner(
     } else {
         Some(find(Held::new(state.page_memory()))?)
     };
-    let output = match small {
+    let output = match found {
         Some(output) => output,
         None => {
             room = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
@@ -1438,32 +1464,36 @@ async fn find_response_inner(
         drop(page_stamps);
         covers.release(listed);
     }
-    Ok(find_text_response(state, text, page, covers, room, client))
+    Ok(find_text_response(state, text, page, covers, Rooms { small, large: room }, client))
 }
 
 /// The answer of a `find`. It is in pieces, and what it takes is held until it has been sent, as
-/// the answer of an aggregation is. `room` is what its read waited for ([`crate::unsent`]).
+/// the answer of an aggregation is. `rooms` is what its read waited for ([`crate::unsent`]).
 fn find_text_response(
     state: &SharedState,
     text: crate::limits::ChunkWriter,
     page: Option<Lease>,
     covers: Option<Lease>,
-    room: Option<crate::unsent::Room>,
+    rooms: Rooms,
     client: Option<std::net::SocketAddr>,
 ) -> axum::response::Response {
-    let body = text.finish();
-    match (page, body.chunks()) {
-        (None, _) if crate::unsent::Unsent::counts(body.len()) => {
-            let length = body.len();
+    let (body, pages) = (text.finish(), state.page_memory());
+    let length = body.len();
+    match page {
+        Some(room) => {
             let body = crate::limits::HeldBody::from_chunks(body.into_chunks(), covers);
-            json_response_of(length, state.page_memory().unsent().send(body, room, client))
+            json_response_of(length, pages.send(body, room, client))
         }
-        (None, [one]) if covers.is_none() => json_bytes_response(one.clone()),
-        (None, _) => json_chunks_response(body, covers),
-        (Some(room), _) => {
-            let length = body.len();
+        None if crate::unsent::Unsent::counts(length) => {
             let body = crate::limits::HeldBody::from_chunks(body.into_chunks(), covers);
-            json_response_of(length, state.page_memory().send(body, room, client))
+            json_response_of(length, pages.unsent().send(body, rooms.large, client))
+        }
+        None => {
+            let answer = pages.small().send_small(body.into_one(), rooms.small, client);
+            json_bytes_response(match covers {
+                Some(covers) => crate::unsent::on_its_way(answer, covers),
+                None => answer,
+            })
         }
     }
 }
@@ -1885,18 +1915,18 @@ async fn get_doc_response_inner(
     };
 
     let asked = covers.unwrap_or_default();
-    let mut room = None;
+    let mut rooms = Rooms { small: state.page_memory().turn_of_small(client).await, large: None };
     loop {
-        let read = read_doc(state, db, coll, (id, &doc_id), asked, &mut room, client)?;
+        let read = read_doc(state, db, coll, (id, &doc_id), asked, &mut rooms.large, client)?;
         let bytes = match read {
             Read::Made(answer) => {
-                return doc_response(state, answer, covers.is_some(), room, client);
+                return doc_response(state, answer, covers.is_some(), rooms, client);
             }
             Read::NoRoom(bytes) => bytes,
         };
         // What it has goes back before it waits for all of it.
-        drop(room.take());
-        room = Some(state.page_memory().unsent().turn(client, bytes).await);
+        drop(rooms.large.take());
+        rooms.large = Some(state.page_memory().unsent().turn(client, bytes).await);
     }
 }
 
@@ -1969,16 +1999,10 @@ fn doc_response(
     state: &SharedState,
     (stamp, text, covers): DocAnswer,
     covers_present: bool,
-    room: Option<crate::unsent::Room>,
+    rooms: Rooms,
     client: Option<std::net::SocketAddr>,
 ) -> Result<axum::response::Response, ApiError> {
-    let length = text.len();
-    let mut response = if crate::unsent::Unsent::counts(length) {
-        let body = crate::limits::HeldBody::from_chunks(text.into_chunks(), None);
-        json_response_of(length, state.page_memory().unsent().send(body, room, client))
-    } else {
-        json_bytes_response(text.into_one())
-    };
+    let mut response = json_counted(state, text, rooms, client);
     response.headers_mut().insert(
         axum::http::header::ETAG,
         axum::http::HeaderValue::from_str(&format!("\"{stamp}\""))

@@ -17,7 +17,7 @@ use axum::body::{Bytes, HttpBody};
 use http_body::{Frame, SizeHint};
 use kimmy_query::budget::Lease;
 
-use crate::limits::HeldBody;
+use crate::limits::{ANSWER_CHUNK_BYTES, HeldBody};
 use crate::unsent;
 
 /// How long a connection may take nothing of a page before the page counts as not read.
@@ -34,8 +34,8 @@ pub(crate) const UNREAD_AFTER: Duration = Duration::from_secs(30);
 pub(crate) enum Room {
     /// Of the account of the pages.
     Large(Lease),
-    /// Of what may wait to be sent beside that.
-    Small(unsent::Room),
+    /// Of what may wait to be sent beside that. Each piece on its way has it too, until it is written.
+    Small(Arc<unsent::Room>),
 }
 
 impl Room {
@@ -44,6 +44,15 @@ impl Room {
             Self::Large(lease) => lease.bytes(),
             Self::Small(room) => room.bytes(),
         }
+    }
+
+    /// Give it back, but for the pieces that are on their way: how much that is.
+    fn give_back(self) -> usize {
+        let has = self.bytes();
+        let Self::Small(room) = self else { return has };
+        let on_their_way = (Arc::strong_count(&room) - 1) * ANSWER_CHUNK_BYTES;
+        room.resize(on_their_way.min(has));
+        has.saturating_sub(on_their_way)
     }
 }
 
@@ -55,7 +64,7 @@ impl From<Lease> for Room {
 
 impl From<unsent::Room> for Room {
     fn from(room: unsent::Room) -> Self {
-        Self::Small(room)
+        Self::Small(Arc::new(room))
     }
 }
 
@@ -116,19 +125,19 @@ impl Unread {
             }
             // Its client may have read on since it was looked at.
             let Some(left) = page.end(now, after) else { continue };
-            let room = left.room.bytes();
+            let Left { body, room, since } = left;
             tracing::warn!(
                 parent: None,
                 client = page.client.map(tracing::field::display),
-                bytes = room,
-                unread_secs = (now - left.since).as_secs(),
+                bytes = room.bytes(),
+                unread_secs = (now - since).as_secs(),
                 "a page of documents that its client did not read any more was ended, because another \
                  request needed the memory"
             );
             // Its pieces first, and then the room they had: another page has it at once.
-            drop(left);
+            drop(body);
             self.taken_back.fetch_add(1, Ordering::Relaxed);
-            taken += room;
+            taken += room.give_back();
         }
         taken > 0
     }
@@ -136,6 +145,11 @@ impl Unread {
     /// How many pages lost their room.
     pub(crate) fn taken_back(&self) -> u64 {
         self.taken_back.load(Ordering::Relaxed)
+    }
+
+    /// After what time an answer counts as not read.
+    pub(crate) fn after(&self) -> Duration {
+        *lock(&self.after)
     }
 
     pub(crate) fn set_after(&self, after: Duration) {
@@ -211,7 +225,12 @@ impl HttpBody for PageBody {
         }
         let Some(left) = &mut state.left else { return Poll::Ready(None) };
         left.since = Instant::now();
-        let polled = Pin::new(&mut left.body).poll_frame(cx);
+        let mut polled = Pin::new(&mut left.body).poll_frame(cx);
+        if let (Poll::Ready(Some(Ok(frame))), Room::Small(room)) = (&mut polled, &left.room)
+            && let Some(piece) = frame.data_mut()
+        {
+            *piece = unsent::on_its_way(std::mem::take(piece), Arc::clone(room));
+        }
         if matches!(polled, Poll::Ready(None)) {
             state.left = None;
         }
