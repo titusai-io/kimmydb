@@ -16,6 +16,10 @@ breaking changes and says so here; a `0.x.PATCH` bump never does.
 
 - **A member says for whom it waits before it drops the dead lives of documents that are made and deleted over and over ([ADR-321](docs/decisions.md#adr-321--a-document-that-is-made-and-deleted-over-and-over-keeps-its-deletes-and-not-its-dead-lives)).** `GET /v1/topology` names the nodes and the reason in `spentLivesWaitFor`, and the metric `kimmy_spent_lives_waits_for` counts them. Until now a node that was gone for good, and still counted, showed in nothing but the size of such documents.
 
+### Fixed
+
+- **Vectors of one document that are written at the same time are not refused as if the document were missing.** Of 800 puts by 16 clients of the vectors of one document, 247 were answered `503 document_not_here`, though the member held the document all the time. The same went for an item of `vectors/bulk`, which took the whole batch with it, and for a put beside a change of the document. Such a put is stored after the one that went past it now. `503 document_not_here` keeps its meaning: this member does not have that version of the document yet ([ADR-328](docs/decisions.md#adr-328--a-put-of-vectors-that-another-went-past-is-made-again-under-the-writer)).
+
 ## 0.76.0 - 2026-12-29
 
 Many requests that could end a node are refused or bounded now, a write that could never be sent to the other members is refused, and a peer keeps up with a bulk load. What needs more memory than a member has is refused, and the bounds follow the memory of the member.

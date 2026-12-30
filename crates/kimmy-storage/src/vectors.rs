@@ -1172,7 +1172,9 @@ impl crate::Engine {
     /// document has none ([`VectorRecord::empty_set`]).
     ///
     /// A put that is lower than the set this member holds is refused ([`StorageError::DocumentNotHere`]): the vectors
-    /// came before the document, and this member does not have the version they were made from yet.
+    /// came before the document, and this member does not have the version they were made from yet. Or another put of the
+    /// same document went by since this one was made, which
+    /// [`Self::put_vectors_of_a_client_made_under_the_writer`] tells from it.
     pub fn put_vectors_of_a_client(
         &self,
         parent: &CollectionMeta,
@@ -1225,7 +1227,8 @@ impl crate::Engine {
             || shadow.merge_policy != kimmy_core::MergePolicy::Document
             || shadow.validator.is_some()
         {
-            return self.put_vectors_of_a_client_many_fallback(parent, shadow, items);
+            return self
+                .put_vectors_of_a_client_made_under_the_writer(parent, shadow, || Ok(items));
         }
 
         let txn = self.begin_write(WriterHolder::Embedding)?;
@@ -1238,7 +1241,8 @@ impl crate::Engine {
         };
         if !shadow_indexes.is_empty() {
             txn.abort()?;
-            return self.put_vectors_of_a_client_many_fallback(parent, shadow, items);
+            return self
+                .put_vectors_of_a_client_made_under_the_writer(parent, shadow, || Ok(items));
         }
 
         let outcome: Result<(usize, Vec<kimmy_core::OplogEntry>, bool)> = (|| {
@@ -1541,13 +1545,30 @@ impl crate::Engine {
         }
     }
 
-    fn put_vectors_of_a_client_many_fallback(
+    /// [`Self::put_vectors_of_a_client_many`], with the sets made by `make` **while this holds the writer**, and put one
+    /// after the other.
+    ///
+    /// Whoever makes a set before it has the writer can find a higher one held when it gets there: another put of the
+    /// same document has gone by, made later or from a newer version. `DocumentNotHere` is right for a set from above
+    /// the stored document and wrong for that. A put that is refused so again and again comes here, reads the document
+    /// inside `make` and gives its set a new id: no put can go by any more, so what is refused here is refused for the
+    /// document. Reads inside `make` see what the last commit left, and nothing commits until this has.
+    pub fn put_vectors_of_a_client_made_under_the_writer<E: From<StorageError>>(
         &self,
         parent: &CollectionMeta,
         shadow: &CollectionMeta,
-        items: Vec<VectorWrite>,
-    ) -> Result<usize> {
-        self.write_batch(WriterHolder::Embedding, |scope| {
+        make: impl FnOnce() -> std::result::Result<Vec<VectorWrite>, E>,
+    ) -> std::result::Result<usize, E> {
+        let mut not_made = None;
+        let stored = self.write_batch(WriterHolder::Embedding, |scope| {
+            let items = match make() {
+                Ok(items) => items,
+                Err(e) => {
+                    // Nothing is written, so nothing is committed.
+                    not_made = Some(e);
+                    return Ok(0);
+                }
+            };
             let mut total_stored = 0usize;
             for write in items {
                 let source = write.document.clone();
@@ -1558,7 +1579,11 @@ impl crate::Engine {
                 }
             }
             Ok(total_stored)
-        })
+        })?;
+        match not_made {
+            Some(e) => Err(e),
+            None => Ok(stored),
+        }
     }
 
     /// A client's delete of the vectors of `source`, a document of `parent`, read against the stored record of the

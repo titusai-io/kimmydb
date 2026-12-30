@@ -714,6 +714,67 @@ fn build_client_records_parts(
     }
 }
 
+/// The set `records` of the document `doc_id` once more, of the document as it is stored now and with a new id. `None`
+/// where the document is gone.
+fn made_again(
+    engine: &kimmy_storage::Engine,
+    meta: &kimmy_storage::CollectionMeta,
+    config: &VectorConfig,
+    doc_id: &DocId,
+    records: &mut [kimmy_core::VectorRecord],
+) -> kimmy_storage::Result<Option<kimmy_storage::VectorWrite>> {
+    let Some(read) = engine.read_source(meta, doc_id, &[])? else { return Ok(None) };
+    let Some(document) = read.document.as_ref() else { return Ok(None) };
+    let made_of = config
+        .provider
+        .embeds_server_side()
+        .then(|| kimmy_storage::text_fingerprint(&kimmy_storage::extract_text(document, config)));
+    let set = engine.new_vector_set();
+    for record in records.iter_mut() {
+        record.source_hlc = read.stamp.hlc;
+        record.source_node = read.stamp.node;
+        record.source_epoch = read.stamp.epoch;
+        record.source_lives.clone_from(&read.lives);
+        record.set = set;
+        // A client's empty set is of the version alone.
+        if !record.is_empty_set() {
+            record.source_oldest = read.oldest;
+            record.text_fp = made_of;
+        }
+    }
+    kimmy_storage::VectorWrite::encode(doc_id, &kimmy_core::ChunkSource::from(doc_id), records)
+        .map(Some)
+}
+
+/// How often a put that another went past is made again before it holds the writer for that.
+const AGAIN_WITHOUT_THE_WRITER: usize = 2;
+
+/// Store the sets of a put that another went past (ADR-328).
+///
+/// A put reads the document and makes its set before it has the writer. Where another put of the same document is
+/// stored in between, the set is lower than the one held, and the storage refuses it with the answer for a document
+/// that has not come yet. `make` gives the sets of the documents as they are stored when it is called, which are above
+/// what is held then. The last time it is called with the writer held: nothing goes past, and what is refused still is
+/// refused for the document. Not at once, because every put that waits for the writer meanwhile would then be passed by
+/// this one.
+fn put_again(
+    state: &SharedState,
+    meta: &kimmy_storage::CollectionMeta,
+    shadow: &kimmy_storage::CollectionMeta,
+    mut make: impl FnMut() -> Result<Vec<kimmy_storage::VectorWrite>, ApiError>,
+) -> Result<usize, ApiError> {
+    for _ in 0..AGAIN_WITHOUT_THE_WRITER {
+        let writes = make()?;
+        #[cfg(test)]
+        tests::the_puts_document_is_read();
+        match state.engine.put_vectors_of_a_client_many(meta, shadow, writes) {
+            Err(kimmy_storage::StorageError::DocumentNotHere { .. }) => {}
+            stored => return Ok(stored?),
+        }
+    }
+    state.engine.put_vectors_of_a_client_made_under_the_writer(meta, shadow, make)
+}
+
 /// Store client-supplied vectors for many documents in one atomic commit
 /// (ADR-294).
 ///
@@ -816,57 +877,53 @@ pub async fn put_vectors_bulk(
     // Pre-encode all VectorWrites off the async worker and outside the write
     // lock (ADR-149), then commit every document's chunk set in one atomic txn.
     let stored = kimmy_storage::blocking(|| {
+        let mut sets = Vec::with_capacity(doc_count);
         let mut writes = Vec::with_capacity(doc_count);
+        let mut make = |doc_id: DocId, stamp, oldest, lives: &[_], made_of, chunks| {
+            let set = state.engine.new_vector_set();
+            let records = build_client_records_parts(
+                &doc_id, stamp, oldest, lives, made_under, made_of, set, chunks,
+            );
+            writes.push(kimmy_storage::VectorWrite::encode(
+                &doc_id,
+                &kimmy_core::ChunkSource::from(&doc_id),
+                &records,
+            )?);
+            sets.push((doc_id, records));
+            Ok::<(), ApiError>(())
+        };
         match bulk_reads {
             BulkReads::Meta(reads) => {
                 for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
-                    let set = state.engine.new_vector_set();
-                    let records = build_client_records_parts(
-                        &doc_id,
-                        read.stamp,
-                        read.oldest,
-                        &read.lives,
-                        made_under,
-                        None,
-                        set,
-                        chunks,
-                    );
-                    let write = kimmy_storage::VectorWrite::encode(
-                        &doc_id,
-                        &kimmy_core::ChunkSource::from(&doc_id),
-                        &records,
-                    )?;
-                    writes.push(write);
+                    make(doc_id, read.stamp, read.oldest, &read.lives, None, chunks)?;
                 }
             }
             BulkReads::Full(reads) => {
                 for ((doc_id, read), chunks) in doc_ids.into_iter().zip(reads).zip(chunk_lists) {
-                    let set = state.engine.new_vector_set();
                     let made_of = read
                         .document
                         .as_ref()
                         .map(|document| kimmy_storage::extract_text(document, &config))
                         .map(|text| kimmy_storage::text_fingerprint(&text));
-                    let records = build_client_records_parts(
-                        &doc_id,
-                        read.stamp,
-                        read.oldest,
-                        &read.lives,
-                        made_under,
-                        made_of,
-                        set,
-                        chunks,
-                    );
-                    let write = kimmy_storage::VectorWrite::encode(
-                        &doc_id,
-                        &kimmy_core::ChunkSource::from(&doc_id),
-                        &records,
-                    )?;
-                    writes.push(write);
+                    make(doc_id, read.stamp, read.oldest, &read.lives, made_of, chunks)?;
                 }
             }
         }
-        state.engine.put_vectors_of_a_client_many(&meta, &shadow, writes)
+        #[cfg(test)]
+        tests::the_puts_document_is_read();
+        match state.engine.put_vectors_of_a_client_many(&meta, &shadow, writes) {
+            Err(kimmy_storage::StorageError::DocumentNotHere { .. }) => {
+                put_again(&state, &meta, &shadow, || {
+                    let again = |(i, (doc_id, records)): (usize, &mut (DocId, Vec<_>))| {
+                        let gone = format!("item at index {i}: no document with _id {doc_id}");
+                        made_again(&state.engine, &meta, &config, doc_id, records)?
+                            .ok_or_else(|| ApiError::not_found(gone))
+                    };
+                    sets.iter_mut().enumerate().map(again).collect()
+                })
+            }
+            stored => stored.map_err(ApiError::from),
+        }
     })?;
 
     Ok(Json(json!({ "documents": doc_count, "stored": stored })))
@@ -979,7 +1036,7 @@ pub async fn put_document_vectors(
     // One id for the whole put, minted here: every record of the set carries it, and a set is ordered by the version of
     // the document it was made from and then by this id.
     let set = state.engine.new_vector_set();
-    let records: Vec<kimmy_core::VectorRecord> = if body.is_empty() {
+    let mut records: Vec<kimmy_core::VectorRecord> = if body.is_empty() {
         // A put of no chunks says this version of the document has none: the client's empty set, which carries no
         // fingerprint, so a collection the server embeds makes the vectors again.
         vec![kimmy_core::VectorRecord::empty_set(
@@ -1023,7 +1080,16 @@ pub async fn put_document_vectors(
     // collection has ended is not stored, and is no error.
     #[cfg(test)]
     tests::the_puts_document_is_read();
-    let stored = state.engine.put_vectors_of_a_client(&meta, &shadow, &doc_id, &records)?;
+    let stored = match state.engine.put_vectors_of_a_client(&meta, &shadow, &doc_id, &records) {
+        Err(kimmy_storage::StorageError::DocumentNotHere { .. }) => {
+            put_again(&state, &meta, &shadow, || {
+                made_again(&state.engine, &meta, &config, &doc_id, &mut records)?
+                    .map(|write| vec![write])
+                    .ok_or_else(|| ApiError::not_found(format!("no document with _id {id}")))
+            })?
+        }
+        stored => stored?,
+    };
     // The client's empty set is not a chunk: a put of none stored none.
     let stored = if records.iter().all(|record| record.is_empty_set()) { 0 } else { stored };
 
@@ -3827,6 +3893,164 @@ mod tests {
                 .await
                 .unwrap();
         answer
+    }
+
+    /// What another request does between the read of a put and its write.
+    #[derive(Clone, Copy, Debug)]
+    enum InBetween {
+        /// It puts the vectors of the document.
+        Puts,
+        /// It changes the document and puts the vectors of the new version.
+        ChangesAndPuts,
+        /// It deletes the document, and its vectors go with it.
+        Deletes,
+        /// Others put the vectors of the document each time.
+        PutEachTime,
+    }
+
+    /// A hook that sets itself again.
+    fn again_and_again(other: impl Fn() + 'static) -> Box<dyn FnOnce()> {
+        Box::new(move || {
+            other();
+            AFTER_THE_PUTS_READ.with(|hook| *hook.borrow_mut() = Some(again_and_again(other)));
+        })
+    }
+
+    /// Two puts of the vectors of one document at one time: the other one is stored between the read of the first and
+    /// its write, so the first has the lower set. Of `app.docs`, embedded by the server where `embedded`, with documents
+    /// 1 to 3, the vectors of 2 are written. Returns the answer, and the text and the fingerprint of the text of each
+    /// chunk that is held of 1, 2 and 3 then.
+    #[allow(clippy::type_complexity)]
+    async fn a_put_that_another_goes_past(
+        between: InBetween,
+        bulk: bool,
+        embedded: bool,
+    ) -> (Result<Value, ApiError>, [Vec<(String, Option<[u8; 16]>)>; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = live_state(&dir);
+        let engine = std::sync::Arc::clone(&state.engine);
+        engine.create_collection("app", "docs").unwrap();
+        let ollama =
+            ProviderConfig::Ollama { model: "none".into(), endpoint: "http://127.0.0.1:9".into() };
+        let provider = if embedded { ollama } else { ProviderConfig::Byo {} };
+        engine.configure_vectors("app", "docs", VectorConfig { provider, ..config() }).unwrap();
+        let docs = engine.get_collection("app", "docs").unwrap();
+        let shadow = engine.vector_collection("app", "docs").unwrap().unwrap();
+        for i in 1..=3i64 {
+            engine.insert(&docs, bson::doc! { "_id": i, "text": "original text" }).unwrap();
+        }
+        let two = DocId::Int64(2);
+        let (within, id) = (std::sync::Arc::clone(&engine), two.clone());
+        let another_puts = move |docs: &_, shadow: &_| {
+            let read = within.read_source(docs, &id, &[]).unwrap().expect("premise: held");
+            let set = within.new_vector_set();
+            let chunk = |n| ChunkInput { chunk: n, vector: vec![1.0, 0.0], text: "another".into() };
+            let records = build_client_records_parts(
+                &id,
+                read.stamp,
+                read.oldest,
+                &read.lives,
+                None,
+                None,
+                set,
+                vec![chunk(0), chunk(1)],
+            );
+            assert_eq!(within.put_vectors_of_a_client(docs, shadow, &id, &records).unwrap(), 2);
+        };
+        another_puts(&docs, &shadow);
+        let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, within) = (std::rc::Rc::clone(&fired), std::sync::Arc::clone(&engine));
+        let (of, held_in) = (docs.clone(), shadow.clone());
+        let each_time = matches!(between, InBetween::PutEachTime);
+        AFTER_THE_PUTS_READ.with(|hook| {
+            let other = move || {
+                match between {
+                    InBetween::Puts | InBetween::PutEachTime => another_puts(&of, &held_in),
+                    InBetween::ChangesAndPuts => {
+                        let changed = bson::doc! { "_id": 2i64, "text": "changed text" };
+                        within.replace(&of, &DocId::Int64(2), changed, false).unwrap();
+                        another_puts(&of, &held_in);
+                    }
+                    InBetween::Deletes => {
+                        assert!(within.delete(&of, &DocId::Int64(2)).unwrap());
+                        let gone = within
+                            .delete_vectors_of_a_gone_document(&of, &held_in, &DocId::Int64(2))
+                            .unwrap();
+                        assert_eq!(gone, 2, "premise: its vectors go, and what ended them stays");
+                    }
+                }
+                seen.set(seen.get() + 1);
+            };
+            *hook.borrow_mut() =
+                Some(if each_time { again_and_again(other) } else { Box::new(other) });
+        });
+        let auth = Auth(kimmy_auth::Principal::superuser("test"));
+        let mine =
+            || vec![ChunkInput { chunk: 0, vector: vec![0.0, 1.0], text: "the client's".into() }];
+        let answer = if bulk {
+            let items = (1..=3).map(|i| BulkVectorItem { id: json!(i), chunks: mine() }).collect();
+            let path = ("app".to_string(), "docs".to_string());
+            put_vectors_bulk(State(state.clone()), auth, Path(path), JsonBody(items)).await
+        } else {
+            let path = ("app".to_string(), "docs".to_string(), "2".to_string());
+            put_document_vectors(State(state.clone()), auth, Path(path), JsonBody(mine())).await
+        };
+        AFTER_THE_PUTS_READ.with(|hook| hook.borrow_mut().take());
+        let times = if each_time { 1 + AGAIN_WITHOUT_THE_WRITER } else { 1 };
+        assert_eq!(fired.get(), times, "premise: how often others came between");
+        let held = [1, 2, 3].map(|i| {
+            let records = engine.get_vectors(&shadow, &DocId::Int64(i)).unwrap();
+            records.into_iter().map(|r| (r.text, r.text_fp)).collect()
+        });
+        (answer.map(|Json(answer)| answer), held)
+    }
+
+    /// **The document is there, so the put is not refused as if it were not.** It makes its set again and is the last
+    /// of the two, whole: the other had two chunks.
+    #[tokio::test]
+    async fn a_put_that_another_goes_past_is_stored_after_it() {
+        for between in [InBetween::Puts, InBetween::ChangesAndPuts, InBetween::PutEachTime] {
+            for (bulk, embedded) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (answer, held) = a_put_that_another_goes_past(between, bulk, embedded).await;
+                let answer = answer.unwrap_or_else(|e| {
+                    panic!("CLAIM ({between:?}, bulk {bulk}): it is stored: {:?} {e:?}", e.status)
+                });
+                let text = match between {
+                    InBetween::ChangesAndPuts => "changed text",
+                    _ => "original text",
+                };
+                let of = |text| {
+                    ("the client's", embedded.then(|| kimmy_storage::text_fingerprint(text)))
+                };
+                let mut want = [Vec::new(), vec![of(text)], Vec::new()];
+                if bulk {
+                    (want[0], want[2]) = (vec![of("original text")], vec![of("original text")]);
+                }
+                let held = held.each_ref().map(|chunks| {
+                    chunks.iter().map(|(text, fp)| (text.as_str(), *fp)).collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    (answer["stored"].as_u64(), held),
+                    (Some(if bulk { 3 } else { 1 }), want),
+                    "CLAIM ({between:?}, bulk {bulk}, embedded {embedded}): one whole set, of the version that is \
+                     stored, is held of each document"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_put_whose_document_is_deleted_meanwhile_says_that_it_is_gone() {
+        for bulk in [false, true] {
+            let (answer, held) =
+                a_put_that_another_goes_past(InBetween::Deletes, bulk, false).await;
+            let refused = answer.expect_err("CLAIM: nothing is stored for it");
+            assert_eq!(
+                (refused.status, held),
+                (StatusCode::NOT_FOUND, [vec![], vec![], vec![]]),
+                "CLAIM (bulk {bulk}): the answer is that of a document that is gone, and nothing is stored: {refused:?}"
+            );
+        }
     }
 
     /// The control of the test above: the document has not moved, so the client's set is current and the put leaves no
