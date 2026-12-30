@@ -34788,7 +34788,7 @@ A member of 2 GB that was sent a document of 400,000 fields by a larger one was 
 
 ## ADR-319 — The bodies of requests do not end a member
 
-**Status:** accepted, for 0.76.0. [ADR-331](#adr-331--a-body-is-in-memory-in-one-form-at-a-time) lowers the figures and adds a set of them for filters. Adds to the body limit of [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit), which stays as it is. Nothing changes in the store or the protocol.
+**Status:** accepted, for 0.76.0. [ADR-331](#adr-331--a-body-is-in-memory-in-one-form-at-a-time) lowers the figures and adds a set of them for filters, and [ADR-332](#adr-332--the-buffers-of-the-connections-share-an-amount-of-memory) bounds the buffers of the connections. Adds to the body limit of [ADR-099](#adr-099--authenticated-routes-carry-a-request-timeout-an-explicit-body-ceiling-and-a-per-principal-rate-limit), which stays as it is. Nothing changes in the store or the protocol.
 
 **The problem.** A body is limited in its bytes, 2 MiB unless an operator sets another figure, but JSON is far smaller than what is made of it. `[1],` is four bytes. As part of a filter it is a value with a vector of its own, once as JSON, once as BSON and again in the query and its plan. So a body of 1.9 MB with 480,000 lists of one number took 660 MB as the filter of a `find` and 300 MB as an insert. Four of them at one time ended a member of 2 GB, and a user who may only read could send them. The limits of the work of a request ([ADR-314](#adr-314--what-one-request-may-nest-name-and-repeat), [ADR-315](#adr-315--memory-bounds-an-aggregation-and-no-number-of-documents)) begin after the body has been parsed.
 
@@ -35430,3 +35430,41 @@ The updates are answered `413 document_too_large` before and after, because the 
 **Costs.**
 - An error in a filter or an update is found after its JSON has been handed over, so each place that quotes its input has to take that part before.
 - The densest body still takes a hundred times its bytes. Beside a full page cache a member of 1 GiB has room for one of them, and the account sees to it that it is one.
+
+---
+
+## ADR-332 — The buffers of the connections share an amount of memory
+
+**Status:** accepted, for 0.77.0. Closes a point that [ADR-319](#adr-319--the-bodies-of-requests-do-not-end-a-member) left open. Nothing changes in the store or the protocol.
+
+**The problem.** A body that waits for its turn is not read, but part of it has come. It is in two buffers. The kernel has one for each connection, begins with 128 KiB and lets it grow to several megabytes for a client that sends fast, and it counts to the memory of the container. The HTTP server has another, which grows to 400 KB as long as each read fills it. So a thousand clients that began to send 1.9 MB in the same second took 1.1 GB before one of those bodies was parsed, and ended a member of 1 GiB.
+
+**Decision.**
+
+1. **All connections of the HTTP listener share an amount for each of the two buffers**: a sixteenth of what the store leaves of the memory, which is a quarter of the account for the bodies. That is 28 MiB each with 1 GiB of memory, 92 with 2 GiB and 200 with 4 GiB. Each connection has an equal part, so it gets less the more there are.
+2. **The buffer of the kernel is set only when there are many.** While the part is 256 KiB or more, up to 112 connections with 1 GiB of memory, 368 with 2 GiB and 800 with 4 GiB, the kernel sizes it as it does without this. Beyond that it is set to 128 KiB and then to 64 KiB, and never to less. The size follows the number of connections with the next read of each, also for those that were open before.
+3. **One read brings no more than the part, and never less than 16 KiB.** The server doubles its buffer after a read that filled it, so this bounds the buffer. The bodies are joined by the member in any case (ADR-331), so it is not seen by what reads them. It begins to matter at 64 connections with 1 GiB of memory.
+4. **No connection is refused or closed for this, and no header or URL may be shorter than before.** A limit on the buffer of the server would also have been one on them.
+5. **What a client may send of a request over HTTP/2 before it is read follows the memory.** It is in memory of the server and not in either buffer. It was 256 KiB on every member, so a thousand such requests had 256 MB there. Now all 512 requests of a connection may have a quarter of the account, which is 64 KiB each with 1 GiB of memory, 184 KiB with 2 GiB, and 256 KiB as before from 3 GiB on.
+6. It is the same with TLS, where it applies to what comes from the network.
+
+**Measured** with a memory limit of 1 GiB and no swap, the most memory of the process and of the buffers in the kernel. All clients begin in the same second, each with a body of 1.8 to 1.9 MB:
+
+| | Before | Now |
+|---|---:|---:|
+| 1,000 with bulk inserts, 200,000 documents in the store | ended in one run, 845 and 223 MB in another | 846 and 46 MB |
+| 1,000 with filters of `[1]`, 200,000 documents in the store | ended | 828 and 45 MB, 909 and 44 MB in another run |
+| 2,000 with bulk inserts, an empty store | ended, with 709 MB in the kernel | 822 and 81 MB |
+| 200 connections over HTTP/2, each with five bulk inserts, an empty store | ended | 847 and 20 MB |
+
+The page cache of the store, up to 268 MB, is in all of them. Most of these requests are refused with `503` and `retry: wait` at once, as ADR-319 has it: there is an end to those that wait.
+
+**Alternatives rejected.**
+- *Not to accept a connection while the memory is short.* It would keep out the health check and small requests, and does nothing for connections that are open and idle until all send at once.
+- *One small size for all connections.* A client that is far away needs a large buffer to send fast, and on a large member nothing speaks against it.
+- *To leave it to the operator* (`net.ipv4.tcp_rmem`). That is the setting of the host or the pod, and few would know to set it.
+
+**Costs.**
+- With hundreds of connections on a small member, one that sends a large body over a long distance is slower: 64 KiB for each round trip.
+- Below 64 KiB and 16 KiB for a connection the two amounts are no longer held, which begins at about 450 and 1,800 connections with 1 GiB of memory. Ten thousand clients that all send large bodies at one time still need a larger member.
+- What the member sends to clients that do not read is not in this.

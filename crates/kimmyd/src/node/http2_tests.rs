@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use kimmy_api::request_memory::Door;
+use kimmy_api::request_memory::{Door, WAIT_ON_ONE_CONNECTION};
 use kimmy_auth::{Grant, Principal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -30,7 +30,15 @@ async fn node() -> (kimmy_api::SharedState, SocketAddr, String, tempfile::TempDi
     let addr = listener.local_addr().unwrap();
     let front = crate::front::Front::ready(app);
     let never = std::future::pending::<()>();
-    tokio::spawn(serve(listener, front, None, never, DRAIN_TIMEOUT, || {}, Default::default()));
+    tokio::spawn(serve(
+        (listener, ConnectionMemory::of(ACCOUNT)),
+        front,
+        None,
+        never,
+        DRAIN_TIMEOUT,
+        || {},
+        Default::default(),
+    ));
     (state, addr, token, dir)
 }
 

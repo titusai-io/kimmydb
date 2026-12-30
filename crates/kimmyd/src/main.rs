@@ -5,6 +5,7 @@ mod allocator;
 mod cachemem;
 mod cli;
 mod config;
+mod connection_memory;
 mod facts;
 mod front;
 mod lifecycle;
