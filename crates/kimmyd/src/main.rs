@@ -2,6 +2,7 @@
 
 mod aggmem;
 mod allocator;
+mod backlog;
 mod cachemem;
 mod cli;
 mod config;

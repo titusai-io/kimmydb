@@ -3202,7 +3202,6 @@ have that, and administering a federated deployment means keeping at least one
 local account and its password. That is the intended cost: the break-glass
 account is the point, and one that exists only in the IdP is not break-glass.
 
-
 ---
 
 ## ADR-068 — Telemetry attribute privacy: names are off by default
@@ -32238,7 +32237,6 @@ decimal `_id` and a decimal-bound definition.
 ---
 
 
-
 ---
 
 ## ADR-266 — The request deadline ends synchronous work at its next check
@@ -35237,7 +35235,7 @@ One run each. Of single documents of 16 MB, 240 were asked for on eight connecti
 - Four connections that nobody reads can keep the others from pages of more than 64 KiB for up to 30 s. After that a page of another connection waits about a second, for as long as those are there. That is what the bound for all of them costs. Without it such connections ended the member.
 - A page between 64 KiB and 1 MiB can be ended now too when it has not been read for 30 s and others wait.
 - **Open:** a request that waits takes about 14 KB itself. 100 connections with 500 unread requests each for documents of 65 KB took 799 MB on a member of 1 GB, and 150 ended it. The bound is for what is answered, and not for how many requests or connections there are.
-- **Open:** the `find` tool of MCP is counted from 1 MiB on, as before, and so is not held by this bound. The document that `findAndModify` answers with is not counted either: it is a write, which would have to wait before it is made, or be made and then wait.
+- The `find` tool of MCP is counted and waits as a `find` over REST, but it does not know a small read before it is made, so a small one waits with the large ones of its connection. The document that `findAndModify` answers with is counted and does not wait: the write is done.
 
 ---
 
@@ -35267,7 +35265,7 @@ One run each. Of single documents of 16 MB, 240 were asked for on eight connecti
 | 200 whose clients read, 30 of the documents | ended | 284 to 386 MB, every event sent |
 | 200 whose clients read, with `full_document`, 15 of the documents | ended | 242 to 717 MB, every event sent |
 | 50 with `full_document` whose clients do not read, 200 of the documents | 513 to 760 MB | 525 to 589 MB |
-| 100 of these | not measured | **ended** |
+| 100 of these | not measured | ended, and 515 to 713 MB since [ADR-333](#adr-333--what-the-system-keeps-for-a-client-that-does-not-read) |
 
 One run each. Beside 50 streams that catch up on a member of 4 GB, 99 of 100 small reads took no more than 6.4 ms, as before, the slowest of all 10 ms (164 before), and the member 881 MB at the most (1,228 before).
 
@@ -35290,7 +35288,7 @@ One run each. With one line for all streams, half of the events took up to 129 m
 
 **Costs.**
 - The turns are of the member and not of a user: whoever may watch can have all of them, for as long as the streams have something to read. Each batch goes to the end of the line, so the others come through, later.
-- **Open:** each event that is ready for a client that does not read is held as before, and with `full_document` its document too, in the text and in the buffers of the connection. That is what grows with the number of streams now: 100 of these over documents of 1 MB still end a member of 1 GB.
+- Each event that is ready for a client that does not read is held as before, and with `full_document` its document too, as a text. That is what grows with the number of streams now. What the connection kept beside it, which was more, has a bound since [ADR-333](#adr-333--what-the-system-keeps-for-a-client-that-does-not-read).
 
 ---
 
@@ -35473,3 +35471,38 @@ The page cache of the store, up to 268 MB, is in all of them. Most of these requ
 - With hundreds of connections on a small member, one that sends a large body over a long distance is slower: 64 KiB for each round trip.
 - Below 64 KiB and 16 KiB for a connection the two amounts are no longer held, which begins at about 450 and 1,800 connections with 1 GiB of memory. Ten thousand clients that all send large bodies at one time still need a larger member.
 - What the member sends to clients that do not read is not in this.
+
+---
+
+## ADR-333 — What the system keeps for a client that does not read
+
+**Status:** accepted, for 0.77.0. Closes what [ADR-327](#adr-327--streams-that-are-behind-take-turns) left open: many watches with `full_document` whose clients do not read. Nothing changes in the store, in the protocol or in what a client is sent.
+
+**The problem.** 100 such watches over documents of 1 MB ended a member of 1 GB. Each stream holds one event with its document, and that is 1 MB. The rest was in the system: what the member writes to a connection is copied to a buffer there, which Linux lets grow to 4 MiB for each connection. It counts to the memory of the container, and no account of the member sees it. On a member with 4 GB the buffers of 100 such connections took 402 MB, and the streams themselves 280.
+
+**Decision.** A connection keeps no more than a bound that is not on its way yet.
+
+1. **The bound is a 512th of what the pages of documents may take together** ([ADR-322](#adr-322--a-page-of-documents-costs-once-what-it-answers)): 336 KiB with 1 GiB of memory, 1.1 MiB with 2, 2.3 MiB with 4. From about 7 GiB on it would be more than the 4 MiB of the system, and is not set. It is never less than 64 KiB.
+2. **It is for what waits, and not for what was sent and is not confirmed yet** (`TCP_NOTSENT_LOWAT`). A client that is far away and reads fast has as much on its way as before. So it is no size of the send buffer, which would hold such clients back.
+3. It is set on the listener, and each connection has it from there, with HTTP/1.1, HTTP/2 and TLS. It is on Linux only. Elsewhere nothing changes. If the system refuses it, the member says so in the log and starts.
+4. **Nobody waits for a client that does not read, and no stream is ended for it.** The task of its stream waits for the connection, as before, and has neither a turn nor anything else that others need.
+
+**Measured** as in ADR-327, documents of 1 MB, `full_document`, a member of 1 GB without swap, one run each:
+
+| Watches that resume at once | Before | Now |
+|---|---|---|
+| 100 whose clients do not read | ended | 515 to 713 MB |
+| 200 whose clients do not read | not measured | 511 to 842 MB |
+| 100 whose clients read, 30 of the documents | not measured | 299 to 574 MB |
+| 200 whose clients read, 15 of the documents | 242 to 717 MB | 227 to 674 MB |
+
+A client that does not read leaves 0.46 MB in the system with 336 KiB, where it left 4.07 MB. Beside 50 streams that catch up on a member of 4 GB, 99 of 100 small reads took no more than 5.4 ms (6.4 before), and the slowest of all 7.3 ms.
+
+**Speed.** Against 0.76.0, in turns, on a member of 1 GB, where the bound is lowest: with a round trip of 50 ms one stream of 20,000 documents of 1 KB took 1.32 s where it took 1.31 s, and one of 100 documents of 1 MB 2.01 s where it took 2.04 s. Without a delay the two were 2 to 4 % and 1 % apart, where runs of one version were 10 % apart and more. Answers of 1 MB over the same connection came as fast as before at 50 ms.
+
+**Rejected.** *An account of the events that wait, as [ADR-326](#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection) has it for answers*: a stream that has no room would wait for clients that do not read, and those that do would get their events late or never. *A smaller send buffer (`SO_SNDBUF`)*: it is also what is on its way, so a client 50 ms away would get no more than one buffer in that time.
+
+**Tests.** `the_system_keeps_no_more_than_the_bound_for_a_client_that_does_not_read`, which also has a client that then reads all of it; `the_bound_follows_the_memory_until_the_system_has_a_lower_one`.
+
+**Costs.**
+- Each stream whose client does not read still holds its event, with `full_document` the document too. 200 of them over documents of 1 MB leave a member of 1 GB some 180 MB. More of them, or larger documents, need more memory.

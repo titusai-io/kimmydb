@@ -130,8 +130,18 @@ async fn authenticate(
     if fired.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(kimmy_api::ApiError::timeout(limits.request_timeout));
     }
-    let Some(mut lease) = hold.take() else { return Ok(response) };
     let (parts, body) = response.into_parts();
+    let failed = |e: axum::Error| {
+        kimmy_api::ApiError::new(
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            kimmy_api::error::ErrorCode::Internal,
+            e.to_string(),
+        )
+    };
+    let Some(mut lease) = hold.take() else {
+        let sent = kimmy_api::count_until_sent(&state, body, from.client());
+        return Ok(Response::from_parts(parts, sent.await.map_err(failed)?));
+    };
     // The response has been written: the value and the text it was written from are gone, and what
     // waits for the client is the body.
     if let Some(left) = http_body::Body::size_hint(&body).exact() {
@@ -139,14 +149,7 @@ async fn authenticate(
         lease.release(lease.bytes().saturating_sub(left));
     }
     let sent = kimmy_api::hold_until_sent(&state, body, lease, from.client());
-    let body = sent.await.map_err(|e| {
-        kimmy_api::ApiError::new(
-            http::StatusCode::INTERNAL_SERVER_ERROR,
-            kimmy_api::error::ErrorCode::Internal,
-            e.to_string(),
-        )
-    })?;
-    Ok(Response::from_parts(parts, body))
+    Ok(Response::from_parts(parts, sent.await.map_err(failed)?))
 }
 
 /// The memory a tool's answer is charged to (ADR-269), put here by the tool and kept by the
@@ -168,6 +171,12 @@ impl AnswerHold {
             *hold.0.lock().unwrap_or_else(PoisonError::into_inner) = lease;
         }
     }
+}
+
+/// The address of the client that made the call.
+pub(crate) fn client(ctx: &RequestContext<RoleServer>) -> Option<std::net::SocketAddr> {
+    let parts = ctx.extensions.get::<http::request::Parts>()?;
+    Connection::of(parts.version, &parts.extensions).client()
 }
 
 /// When this request's time began, carried in its extensions to the tool call (rmcp copies

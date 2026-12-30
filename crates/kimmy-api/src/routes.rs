@@ -1496,6 +1496,7 @@ struct FindAndModifyRequest {
 async fn find_and_modify(
     State(state): State<SharedState>,
     auth: Auth,
+    client: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((db, coll)): Path<(String, String)>,
     JsonBody(body): JsonBody<FindAndModifyRequest>,
 ) -> Result<Response, ApiError> {
@@ -1521,7 +1522,10 @@ async fn find_and_modify(
         array_filters: body.array_filters,
     };
     let answer = exec::find_and_modify(&state, &auth, &db, &coll, spec)?;
-    Ok(exec::json_bytes_response(answer.into_bytes()))
+    // It is counted among what waits to be sent. The write is done, so it does not wait for room.
+    let client = client.map(|Extension(ConnectInfo(client))| client);
+    let answer = crate::limits::ChunkedBody::from_vec(answer.into_bytes());
+    Ok(exec::json_counted(&state, answer, Default::default(), client))
 }
 
 #[derive(Deserialize)]

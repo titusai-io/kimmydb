@@ -23356,6 +23356,61 @@ async fn an_aggregate_answer_keeps_the_pool_charged_until_its_body_is_sent_or_dr
     assert_eq!(pool.used(), 0, "an abandoned answer gives its bytes back");
 }
 
+/// The document that a `find_and_modify` answers with counts among what waits to be sent (ADR-326).
+/// The write itself does not wait for room, whatever the connection has.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_a_find_and_modify_counts_until_it_is_sent_and_the_write_does_not_wait() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let server = Server::start().await;
+    // One connection may have 1 MiB that waits.
+    server.state.set_page_memory(8 << 20, 0);
+    let token = server.root().await;
+    let docs = "/v1/db/fm/coll/texts/docs";
+    let made = json!({ "_id": "a", "n": 0, "text": "x".repeat(600_000) });
+    for (path, body) in [("/v1/db/fm/collections", json!({ "name": "texts" })), (docs, made)] {
+        let status = server.post(path, Some(&token), body).await.status;
+        assert!((200..300).contains(&status), "{path}: {status}");
+    }
+    let call = |port: u16, method: &str, path: String, body: String| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let client = SocketAddr::from(([127, 0, 0, 1], port));
+        request.extensions_mut().insert(axum::extract::ConnectInfo(client));
+        kimmy_api::router(Arc::clone(&server.state)).oneshot(request)
+    };
+    let modify = || {
+        let body = json!({ "filter": { "_id": "a" }, "update": { "$inc": { "n": 1 } } });
+        call(1, "POST", "/v1/db/fm/coll/texts/find_and_modify".into(), body.to_string())
+    };
+    let get = |port| call(port, "GET", format!("{docs}/a"), String::new());
+    let soon = std::time::Duration::from_secs(20);
+
+    let mut unread = Vec::new();
+    for _ in 0..4 {
+        let answer = tokio::time::timeout(soon, modify()).await.expect("it does not wait").unwrap();
+        assert_eq!(answer.status(), 200);
+        unread.push(answer);
+    }
+    let mut waits = std::pin::pin!(get(1));
+    let short = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, &mut waits).await.is_err(), "a read waits for them");
+    let other = tokio::time::timeout(soon, get(2)).await.expect("another connection does not");
+    assert_eq!(other.unwrap().status(), 200);
+    for answer in unread {
+        assert!(answer.into_body().collect().await.unwrap().to_bytes().len() > 600_000);
+    }
+    let read = tokio::time::timeout(soon, waits).await.expect("its turn").unwrap();
+    let read = read.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(serde_json::from_slice::<Value>(&read).unwrap()["n"], 4);
+}
+
 /// An aggregate over `zmem` whose answer is `n` documents of about 1 MiB each.
 fn mebibyte_answers() -> Value {
     json!({ "pipeline": [

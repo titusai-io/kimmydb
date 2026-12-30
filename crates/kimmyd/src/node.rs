@@ -763,6 +763,12 @@ async fn start_and_serve(
         .await
         .with_context(|| format!("binding {}", config.server.bind))
         .map_err(failed_before_open)?;
+    // Before the first connection is accepted, which takes it from the listener.
+    let memory = crate::aggmem::detect_system();
+    let backlog = crate::backlog::of(&memory, config.caches(&memory).pages.bytes);
+    if let Err(error) = crate::backlog::bound(&listener, backlog) {
+        warn!(%error, "what the system keeps for a client that does not read has no bound");
+    }
     let local = listener.local_addr().unwrap_or(config.server.bind);
     let front = crate::front::Front::new();
     // Filled once the engine and the metrics exist: the drain deadline's hook

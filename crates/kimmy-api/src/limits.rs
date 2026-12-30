@@ -727,22 +727,58 @@ impl HttpBody for InPieces {
     }
 }
 
-/// `body`, which is complete already, as one that keeps `hold` until it has been sent or is
-/// dropped ([`HeldBody`]): for a response that another crate has made out of what `hold` is
-/// charged for, as the MCP service does. A page of documents is one here too, and is ended as one if
-/// `client` does not read it ([`PageMemory`]).
-pub async fn hold_until_sent(
+/// Room for one more answer to `client` ([`crate::unsent`]), waited for where there is none. For a
+/// read whose answer another crate makes, which drops the room when the read is done: the answer is
+/// counted by [`count_until_sent`].
+pub async fn room_to_send(
     state: &crate::state::AppState,
-    mut body: axum::body::Body,
-    hold: kimmy_query::budget::Lease,
+    client: Option<std::net::SocketAddr>,
+) -> impl Send + use<> {
+    let pages = state.page_memory();
+    let (small, unsent) = (pages.turn_of_small(client).await, pages.unsent());
+    let has_room = unsent.has_room(client);
+    let large =
+        if has_room { None } else { Some(unsent.turn(client, crate::unsent::TURN_BYTES).await) };
+    crate::unsent::Rooms { small, large }
+}
+
+/// `body`, which is complete already and is held by no lease, as one that is counted among what
+/// waits to be sent ([`crate::unsent`]), unless it is small. It does not wait: it is there.
+pub async fn count_until_sent(
+    state: &crate::state::AppState,
+    body: axum::body::Body,
     client: Option<std::net::SocketAddr>,
 ) -> Result<axum::body::Body, axum::Error> {
+    let Some(length) = HttpBody::size_hint(&body).exact() else { return Ok(body) };
+    let (pages, chunks) = (state.page_memory(), chunks_of(body).await?);
+    if crate::unsent::Unsent::counts(usize::try_from(length).unwrap_or(usize::MAX)) {
+        return Ok(pages.unsent().send(HeldBody::from_chunks(chunks, None), None, client));
+    }
+    let answer = ChunkedBody::from_chunks(chunks).into_one();
+    Ok(axum::body::Body::from(pages.small().send_small(answer, None, client)))
+}
+
+async fn chunks_of(mut body: axum::body::Body) -> Result<Vec<Bytes>, axum::Error> {
     let mut chunks = Vec::new();
     while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
         if let Ok(data) = frame?.into_data() {
             chunks.push(data);
         }
     }
+    Ok(chunks)
+}
+
+/// `body`, which is complete already, as one that keeps `hold` until it has been sent or is
+/// dropped ([`HeldBody`]): for a response that another crate has made out of what `hold` is
+/// charged for, as the MCP service does. A page of documents is one here too, and is ended as one if
+/// `client` does not read it ([`PageMemory`]).
+pub async fn hold_until_sent(
+    state: &crate::state::AppState,
+    body: axum::body::Body,
+    hold: kimmy_query::budget::Lease,
+    client: Option<std::net::SocketAddr>,
+) -> Result<axum::body::Body, axum::Error> {
+    let chunks = chunks_of(body).await?;
     let pages = state.page_memory();
     Ok(if hold.draws_on(pages.pool()) {
         pages.send(HeldBody::from_chunks(chunks, None), hold, client)
@@ -790,6 +826,11 @@ impl ChunkedBody {
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         let len = bytes.len();
         Self { chunks: vec![Bytes::from(bytes)], len }
+    }
+
+    pub(crate) fn from_chunks(chunks: Vec<Bytes>) -> Self {
+        let len = chunks.iter().map(Bytes::len).sum();
+        Self { chunks, len }
     }
 
     /// All of it in one piece: for a small one, which is in one as a rule.

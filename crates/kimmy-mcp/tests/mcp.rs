@@ -1815,6 +1815,15 @@ async fn call_unread(
     collection: &str,
     more: Value,
 ) -> http::Response<axum::body::Body> {
+    call_unread_from(server, None, (tool, collection, more)).await
+}
+
+/// [`call_unread`] over the connection of `client`.
+async fn call_unread_from(
+    server: &Server,
+    client: Option<std::net::SocketAddr>,
+    (tool, collection, more): (&str, &str, Value),
+) -> http::Response<axum::body::Body> {
     use tower::ServiceExt;
 
     let mut arguments = json!({ "database": "sales", "collection": collection });
@@ -1823,13 +1832,16 @@ async fn call_unread(
         "name": tool,
         "arguments": arguments,
     }});
-    let request = http::Request::post("/mcp")
+    let mut request = http::Request::post("/mcp")
         .header("host", "127.0.0.1")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .header("authorization", format!("Bearer {}", server.root()))
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
+    if let Some(client) = client {
+        request.extensions_mut().insert(axum::extract::ConnectInfo(client));
+    }
     let app = kimmy_mcp::mcp_router(Arc::clone(&server.state), Vec::new(), unhurried());
     app.oneshot(request).await.unwrap()
 }
@@ -1905,6 +1917,42 @@ async fn the_page_of_a_find_that_nobody_reads_gives_up_its_room() {
         }
     }
     assert_eq!((memory.pool().used(), memory.pool().holders()), (0, 0));
+}
+
+/// The pages of up to 1 MiB that the `find` tool answers count among what waits to be sent, as they
+/// do over REST (ADR-326): where a connection has too much of that, its next one waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_find_waits_while_its_connection_has_too_much_that_is_not_sent() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    // One connection may have 1 MiB that waits.
+    server.state.set_page_memory(8 << 20, 0);
+    server.engine.create_collection("sales", "texts").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let text = "x".repeat(1_000);
+    let docs = (0..200).map(|i| bson::doc! { "_id": i, "text": &text }).collect();
+    server.engine.insert_many(&meta, docs).unwrap();
+    let find = |port: u16| {
+        let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        call_unread_from(&server, client, ("find", "texts", json!({ "limit": 200 })))
+    };
+    let soon = std::time::Duration::from_secs(20);
+    let unread = [find(1).await, find(1).await, find(1).await];
+    assert_eq!(server.state.page_memory().pool().used(), 0, "none is in the account of the pages");
+    let mut waits = std::pin::pin!(find(1));
+    let short = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, &mut waits).await.is_err(), "it waits");
+    let other = tokio::time::timeout(soon, find(2)).await.expect("another connection does not");
+    let other = other.into_body().collect().await.unwrap().to_bytes();
+    assert!((400_000..1 << 20).contains(&other.len()), "{}", other.len());
+
+    let [first, second, third] = unread;
+    assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), other);
+    drop((second, third));
+    let answer = tokio::time::timeout(soon, waits).await.expect("its turn");
+    assert_eq!(answer.into_body().collect().await.unwrap().to_bytes(), other);
 }
 
 /// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
